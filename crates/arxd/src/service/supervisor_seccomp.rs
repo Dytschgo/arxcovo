@@ -5,6 +5,10 @@
 //! to every later thread and child, and keeps it across exec. Denials return
 //! `EPERM` so a caller sees an ordinary refusal; an unsupported syscall ABI
 //! kills the whole process, as in the qualifier fence.
+//!
+//! The same audited installer also loads the ADR 0101 `arx-lookup` no-exec
+//! filter (owner 2026-12-14, Option 1A): any `execve` or `execveat` kills the
+//! whole lookup process, so a running lookup can never become another image.
 
 use sha2::{Digest, Sha256};
 use std::mem::{align_of, offset_of, size_of};
@@ -27,6 +31,8 @@ const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 const LEGACY_X32_START: u32 = 512;
 const LEGACY_X32_END_EXCLUSIVE: u32 = 548;
 const SYS_CLONE: u32 = 56;
+const SYS_EXECVE: u32 = 59;
+const SYS_EXECVEAT: u32 = 322;
 const SYS_PRCTL: u32 = 157;
 const SYS_UNSHARE: u32 = 272;
 const SYS_SETNS: u32 = 308;
@@ -140,19 +146,58 @@ const fn supervisor_policy() -> [BpfInsn; 26] {
     ]
 }
 
+/// The `arx-lookup` no-exec policy. Branch offsets as in
+/// [`supervisor_policy`]; the shared kill verdict sits at 11.
+const fn lookup_no_exec_policy() -> [BpfInsn; 12] {
+    use BpfInsn as Insn;
+
+    [
+        Insn::statement(LOAD_WORD_ABS, ARCH_OFFSET), // 0
+        // i386 compat and every other audit architecture die here.
+        Insn::branch(JUMP_EQ, AUDIT_ARCH_X86_64, 1, 0), // 1
+        Insn::statement(RETURN, KILL_PROCESS),          // 2
+        Insn::statement(LOAD_WORD_ABS, NR_OFFSET),      // 3
+        // Every x32 call dies, including its execve and execveat, and so does
+        // the legacy 512..=547 range that Linux before 5.4 also dispatched.
+        Insn::branch(JUMP_GE, X32_SYSCALL_BIT, 2, 0), // 4
+        Insn::branch(JUMP_GE, LEGACY_X32_START, 0, 2), // 5
+        Insn::branch(JUMP_GE, LEGACY_X32_END_EXCLUSIVE, 1, 0), // 6
+        Insn::statement(RETURN, KILL_PROCESS),        // 7
+        Insn::branch(JUMP_EQ, SYS_EXECVE, 2, 0),      // 8
+        Insn::branch(JUMP_EQ, SYS_EXECVEAT, 1, 0),    // 9
+        Insn::statement(RETURN, ALLOW),               // 10
+        Insn::statement(RETURN, KILL_PROCESS),        // 11
+    ]
+}
+
 /// SHA-256 of the reviewed x86-64 instruction bytes in kernel field order.
 pub(crate) const SUPERVISOR_POLICY_SHA256: [u8; 32] = [
     0xff, 0xd6, 0x37, 0xed, 0x5a, 0xcc, 0x84, 0xff, 0x3b, 0x3e, 0x32, 0x14, 0xb7, 0xa5, 0x8c, 0xff,
     0xeb, 0x11, 0x71, 0x10, 0x92, 0xfe, 0x92, 0x9b, 0x1d, 0x47, 0x0b, 0x2d, 0xe3, 0x2a, 0xb7, 0x56,
 ];
 
-fn verified_policy_digest(program: &[BpfInsn]) -> Option<[u8; 32]> {
+/// SHA-256 of the reviewed `arx-lookup` no-exec instruction bytes.
+pub(crate) const LOOKUP_NO_EXEC_POLICY_SHA256: [u8; 32] = [
+    0x61, 0xf5, 0xd2, 0x3f, 0xe4, 0xd5, 0x5e, 0x92, 0xaf, 0xbb, 0x95, 0xa6, 0xcd, 0x24, 0xd4, 0x80,
+    0x0f, 0x2a, 0x16, 0x88, 0xf2, 0x0c, 0x04, 0xc6, 0xaa, 0xc7, 0xad, 0x0c, 0x0e, 0x72, 0x98, 0xeb,
+];
+
+fn policy_digest(program: &[BpfInsn]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     for &instruction in program {
         hasher.update(instruction.to_le_bytes());
     }
-    let digest = hasher.finalize().into();
+    hasher.finalize().into()
+}
+
+fn verified_policy_digest(program: &[BpfInsn]) -> Option<[u8; 32]> {
+    let digest = policy_digest(program);
     (digest == SUPERVISOR_POLICY_SHA256).then_some(digest)
+}
+
+fn verified_lookup_digest(program: &[BpfInsn]) -> Option<[u8; 32]> {
+    let digest = policy_digest(program);
+    (digest == LOOKUP_NO_EXEC_POLICY_SHA256).then_some(digest)
 }
 
 /// Installs the pinned supervisor filter on every thread of the calling
@@ -194,6 +239,57 @@ pub(crate) fn install_supervisor_filter() -> std::io::Result<[u8; 32]> {
             "supervisor seccomp pin mismatch",
         )
     })?;
+    install_filter(&program)?;
+    Ok(digest)
+}
+
+/// Sets NNP and installs the pinned `arx-lookup` no-exec filter on every
+/// thread of the calling process, returning its digest once the kernel
+/// accepts it. From then on any `execve` or `execveat` by any thread kills
+/// the whole process (`SECCOMP_RET_KILL_PROCESS`, Linux 4.14 and later).
+///
+/// Only the disposable lookup process may call this: it is permanent.
+///
+/// # Errors
+///
+/// Returns an error if NNP cannot be set or read back, the program differs
+/// from the pin, the kernel cannot confirm process-wide kill, or installation
+/// fails or does not synchronize.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+pub(crate) fn install_lookup_no_exec_filter() -> std::io::Result<[u8; 32]> {
+    use rustix::thread::{no_new_privs, set_no_new_privs};
+    use std::io;
+
+    // The lookup unit already sets NoNewPrivileges=yes; setting it again is
+    // idempotent and keeps the filter loadable without CAP_SYS_ADMIN.
+    set_no_new_privs(true)?;
+    if !no_new_privs()? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "lookup seccomp requires NNP",
+        ));
+    }
+    let program = lookup_no_exec_policy();
+    let digest = verified_lookup_digest(&program)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "lookup seccomp pin mismatch"))?;
+    install_filter(&program)?;
+    Ok(digest)
+}
+
+/// The one kernel entry for both pinned programs: confirm process-wide kill,
+/// then load `program` with TSYNC on every thread of the calling process.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+fn install_filter(program: &[BpfInsn]) -> std::io::Result<()> {
+    use std::io;
+
     let filter = libc::sock_fprog {
         len: u16::try_from(program.len()).map_err(io::Error::other)?,
         filter: program.as_ptr().cast_mut().cast(),
@@ -223,12 +319,12 @@ pub(crate) fn install_supervisor_filter() -> std::io::Result<[u8; 32]> {
         )
     };
     if result > 0 {
-        return Err(io::Error::other("supervisor filter was not synchronized"));
+        return Err(io::Error::other("seccomp filter was not synchronized"));
     }
     if result < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(digest)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,4 +1,7 @@
-use super::{SUPERVISOR_POLICY_SHA256, supervisor_policy, verified_policy_digest};
+use super::{
+    LOOKUP_NO_EXEC_POLICY_SHA256, SUPERVISOR_POLICY_SHA256, lookup_no_exec_policy,
+    supervisor_policy, verified_lookup_digest, verified_policy_digest,
+};
 
 struct SeccompData {
     nr: u32,
@@ -36,7 +39,16 @@ impl SeccompData {
 /// Runs the exact instruction bytes. Each visited pc is recorded, so tests can
 /// show that every instruction is reachable and every jump lands in bounds.
 fn trace(data: &SeccompData, visited: &mut [bool; 26]) -> u32 {
-    let instructions = supervisor_policy().map(super::BpfInsn::to_le_bytes);
+    run(
+        &supervisor_policy().map(super::BpfInsn::to_le_bytes),
+        data,
+        visited,
+    )
+}
+
+/// Runs any exact instruction byte program, recording each visited pc.
+fn run(instructions: &[[u8; 8]], data: &SeccompData, visited: &mut [bool]) -> u32 {
+    assert_eq!(instructions.len(), visited.len());
     let data = data.to_le_bytes();
     let mut accumulator = 0;
     let mut pc = 0;
@@ -276,4 +288,69 @@ fn thread_and_process_creation_and_exec_stay_allowed() {
         let data = SeccompData::call(nr, &[0x1000_0000, 0x2000_0000]);
         assert_eq!(interpret(&data), ALLOW, "syscall {nr}");
     }
+}
+
+fn lookup(data: &SeccompData, visited: &mut [bool; 12]) -> u32 {
+    run(
+        &lookup_no_exec_policy().map(super::BpfInsn::to_le_bytes),
+        data,
+        visited,
+    )
+}
+
+const EXECVE: u32 = 59;
+const EXECVEAT: u32 = 322;
+
+#[test]
+fn the_lookup_no_exec_program_bytes_match_their_own_pin() {
+    let mut program = lookup_no_exec_policy();
+    assert_eq!(
+        verified_lookup_digest(&program),
+        Some(LOOKUP_NO_EXEC_POLICY_SHA256)
+    );
+    // Neither pin accepts the other program.
+    assert_eq!(verified_policy_digest(&program), None);
+    assert_eq!(verified_lookup_digest(&supervisor_policy()), None);
+    program[11].k = ALLOW;
+    assert_eq!(verified_lookup_digest(&program), None);
+}
+
+#[test]
+fn the_lookup_filter_kills_every_exec_and_allows_everything_else() {
+    let mut visited = [false; 12];
+    for nr in [EXECVE, EXECVEAT] {
+        assert_eq!(lookup(&SeccompData::native(nr), &mut visited), KILL);
+        // Whatever the arguments.
+        assert_eq!(
+            lookup(&SeccompData::call(nr, &[1, 2, 3, u64::MAX]), &mut visited),
+            KILL
+        );
+    }
+    // x32 execve (520) and execveat (545), with or without the x32 bit, and
+    // any other x32 number die; so does every foreign audit architecture.
+    for nr in [0x4000_0208, 0x4000_0221, 520, 545, 0x4000_0000] {
+        assert_eq!(lookup(&SeccompData::native(nr), &mut visited), KILL, "{nr}");
+    }
+    for arch in [0x4000_0003, 0xc000_00b7, 0] {
+        for nr in [0, EXECVE, 11] {
+            let data = SeccompData {
+                arch,
+                ..SeccompData::native(nr)
+            };
+            assert_eq!(lookup(&data, &mut visited), KILL);
+        }
+    }
+    // Ordinary calls the lookup needs pass, including clone, prctl, unshare
+    // and the neighbours of both exec numbers.
+    for nr in [0, 1, 56, 58, 60, 157, 272, 321, 323, 435, 511, 548] {
+        assert_eq!(
+            lookup(&SeccompData::native(nr), &mut visited),
+            ALLOW,
+            "{nr}"
+        );
+    }
+    assert!(visited.iter().all(|&seen| seen), "unreached: {visited:?}");
+    let program = lookup_no_exec_policy();
+    assert_eq!((program[10].code, program[10].k), (0x06, ALLOW));
+    assert_eq!((program[11].code, program[11].k), (0x06, KILL));
 }
