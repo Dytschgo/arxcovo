@@ -411,6 +411,31 @@ const entryVerifierSteps = [
     env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}', ARX_ENTRY_VERIFY_REQUIRE_ELF: '1' },
     run: "python3 -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry_elf.py'",
   },
+  {
+    name: 'Build, audit and smoke-test the static B1 attestor entry',
+    if: "runner.os == 'Linux'",
+    shell: 'bash',
+    env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}' },
+    run: `set -euo pipefail
+rustup target add x86_64-unknown-linux-musl
+cargo build --locked --release --package arxcovo-b1 --target x86_64-unknown-linux-musl
+b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
+python3 -I -B tools/ci/entry_verify/verify_entry.py "$b1" --allow-gate-write-symbol ARX_ENTRY_ROLE_GATE --gated-symbol arx_b1_role3_entry --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3
+python3 -I -B - "$b1" <<'PY'
+import subprocess, sys
+image, abi = sys.argv[1], "--unit-abi=d2-1"
+# Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
+cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
+         (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),
+         ([image, abi], {}, 3), (["arxcovo-b1", abi], {"A": "1"}, 3))
+for argv, env, want in cases:
+    got = subprocess.run(argv, executable=image, env=env, stdin=subprocess.DEVNULL).returncode
+    if got != want:
+        sys.exit(f"FAIL arxcovo-b1 argv={argv[1:]} env={sorted(env)} exited {got}, want {want}")
+print(f"PASS arxcovo-b1 Role 3 smoke: {len(cases)} vectors")
+PY
+`,
+  },
 ];
 
 function assertEntryVerifierSteps(workflowText) {
@@ -420,8 +445,32 @@ function assertEntryVerifierSteps(workflowText) {
   assert.deepEqual(found, entryVerifierSteps);
   const first = rust.steps.indexOf(found[0]);
   assert.equal(rust.steps[first + 1], found[1]);
+  assert.equal(rust.steps[first + 2], found[2]);
   assert.equal(rust.steps[first - 1].name, 'Check static SQLite staging and reporter offline');
 }
+
+test('the Linux Rust job builds the static B1 attestor, audits its entry with the Role 3 gate and smoke-tests it', () => {
+  assertEntryVerifierSteps(workflow);
+  const head = "      - name: Build, audit and smoke-test the static B1 attestor entry\n        if: runner.os == 'Linux'\n";
+  const build = '          cargo build --locked --release --package arxcovo-b1 --target x86_64-unknown-linux-musl\n';
+  const gate = ' --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3\n';
+  const accepted = '          cases = ((["arxcovo-b1", abi], {}, 0),';
+  const strict = '          set -euo pipefail\n';
+  for (const needle of [head, build, gate, accepted, strict]) assert.ok(workflow.includes(needle), needle);
+  for (const mutated of [
+    workflow.replace(head, head.replace("runner.os == 'Linux'", "runner.os == 'macOS'")),
+    workflow.replace(build, build.replace('--locked ', '')),
+    workflow.replace(build, build.replace(' --release', '')),
+    workflow.replace(gate, ' --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:4\n'),
+    workflow.replace(gate, '\n'),
+    workflow.replace(accepted, '          cases = ((["arxcovo-b1", abi], {}, 3),'),
+    workflow.replace(strict, ''),
+    workflow.replace(head, head.replace('        if:', '        continue-on-error: true\n        if:')),
+  ]) {
+    assert.notEqual(mutated, workflow);
+    assert.throws(() => assertEntryVerifierSteps(mutated), { code: 'ERR_ASSERTION' });
+  }
+});
 
 test('the Rust job runs the Proof 3 entry verifier offline on every OS and on compiled ELF fixtures on Linux', () => {
   assertEntryVerifierSteps(workflow);
@@ -533,6 +582,31 @@ test('Rust retains every native, Python and package validation with exact comman
           TEMP: \${{ runner.temp }}
           ARX_ENTRY_VERIFY_REQUIRE_ELF: '1'
         run: python3 -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry_elf.py'`,
+    `name: Build, audit and smoke-test the static B1 attestor entry
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --package arxcovo-b1 --target x86_64-unknown-linux-musl
+          b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
+          python3 -I -B tools/ci/entry_verify/verify_entry.py "$b1" --allow-gate-write-symbol ARX_ENTRY_ROLE_GATE --gated-symbol arx_b1_role3_entry --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3
+          python3 -I -B - "$b1" <<'PY'
+          import subprocess, sys
+          image, abi = sys.argv[1], "--unit-abi=d2-1"
+          # Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
+          cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
+                   (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),
+                   ([image, abi], {}, 3), (["arxcovo-b1", abi], {"A": "1"}, 3))
+          for argv, env, want in cases:
+              got = subprocess.run(argv, executable=image, env=env, stdin=subprocess.DEVNULL).returncode
+              if got != want:
+                  sys.exit(f"FAIL arxcovo-b1 argv={argv[1:]} env={sorted(env)} exited {got}, want {want}")
+          print(f"PASS arxcovo-b1 Role 3 smoke: {len(cases)} vectors")
+          PY`,
     `if: runner.os == 'Linux'
         run: cargo fmt --all --check`,
     `name: Check tracked Rust formatting
@@ -1197,9 +1271,65 @@ function assertNoCargoProfileOverride(files, readFile) {
       const code = error?.code ? ` (${error.code})` : '';
       throw new Error(`${path} must be readable to check Cargo profiles${code}`, { cause: error });
     }
-    assert.doesNotMatch(text, /^\s*\[\s*profile\b/m, `${path} must not override Cargo profiles`);
+    // ADR 0101 Proof 3 pins the codegen of the pre-relocation entry crate only;
+    // the daemon and every runtime dependency keep the stock profiles.
+    const rest = path === '../Cargo.toml' ? withoutPinnedEntryProfile(text) : text;
+    assert.doesNotMatch(rest, /^\s*\[\s*profile\b/m, `${path} must not override Cargo profiles`);
   }
 }
+
+const entryProfileHeader = '[profile.release.package.arx-entry]';
+const entryProfileKeys = ['opt-level = 1', 'codegen-units = 1'];
+const entryProfile = `${entryProfileHeader}\n${entryProfileKeys.join('\n')}\n`;
+
+// Removes the one pinned arx-entry table after checking all of it: every line
+// from its header to the next table header or EOF. Only blank lines and `#`
+// comment lines may sit between the two pinned keys and the next table.
+function withoutPinnedEntryProfile(text) {
+  const lines = text.replaceAll('\r\n', '\n').split('\n');
+  const headers = lines.flatMap((line, index) => (line.trim() === entryProfileHeader ? [index] : []));
+  if (headers.length === 0) return lines.join('\n');
+  assert.equal(headers.length, 1, `${entryProfileHeader} must appear once`);
+  const [start] = headers;
+  let end = start + 1;
+  while (end < lines.length && !lines[end].trimStart().startsWith('[')) end += 1;
+  const body = lines.slice(start + 1, end).filter(line => line.trim() !== '' && !line.trimStart().startsWith('#'));
+  assert.deepEqual(body, entryProfileKeys, `${entryProfileHeader} must hold exactly ${entryProfileKeys.join(', ')}`);
+  return [...lines.slice(0, start), ...lines.slice(end)].join('\n');
+}
+
+test('Cargo profile policy admits only the exact pinned arx-entry release profile', () => {
+  const files = [{ path: '../Cargo.toml', required: true }];
+  const manifest = `[workspace]\nresolver = "3"\n\n${entryProfile}\n[patch.crates-io]\n`;
+  for (const accepted of [
+    manifest,
+    manifest.replaceAll('\n', '\r\n'),
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\n\n# pinned by ADR 0101\n\n'),
+    `[workspace]\nresolver = "3"\n\n${entryProfile}`,
+  ]) {
+    assertNoCargoProfileOverride(files, () => accepted);
+  }
+  assert.ok(readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8').replaceAll('\r\n', '\n').includes(entryProfile));
+  for (const mutated of [
+    manifest.replace('opt-level = 1', 'opt-level = 2'),
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\ndebug = true\n'),
+    // A key after a blank line still belongs to the arx-entry table.
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\n\n\ndebug = true\n'),
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\n# pinned\n\nstrip = false\n'),
+    manifest.replace('[patch.crates-io]\n', '') + 'debug = true\n',
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\nopt-level = 1\n'),
+    manifest.replace('opt-level = 1\ncodegen-units = 1\n', 'codegen-units = 1\n'),
+    manifest.replace('opt-level = 1', 'opt-level = 1 # x'),
+    manifest.replace('package.arx-entry', 'package.arxd'),
+    manifest + entryProfile,
+    manifest + '[profile.release]\nlto = true\n',
+    manifest + '[profile.release.package.arxd]\nopt-level = 1\n',
+  ]) {
+    assert.throws(() => assertNoCargoProfileOverride(files, () => mutated), { code: 'ERR_ASSERTION' }, mutated);
+  }
+  assert.throws(() => assertNoCargoProfileOverride([{ path: '../.cargo/config.toml', required: true }], () => entryProfile),
+    { code: 'ERR_ASSERTION' });
+});
 
 test('Cargo profile policy skips only a missing optional config and fails closed on every other read', () => {
   const clean = Object.fromEntries(cargoPolicyFiles.map(file => [file.path, '[package]\nname = "arxcovo"\n']));

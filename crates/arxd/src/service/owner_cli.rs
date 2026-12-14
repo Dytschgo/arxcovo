@@ -390,9 +390,44 @@ pub(super) const UNIT_ABI: Option<&str> = Some("--unit-abi=d2-1");
 const UNIT_ABI: Option<&str> = None;
 
 /// The entire reserved service prefix is synchronous, including ABI rejection.
+///
+/// In the static musl image, `service run` and `service stop-cleanup` run only
+/// through their role gates (ADR 0101, Proof 3): the ELF entry has validated
+/// the exact vector, and the gate admits only that role's entry token. These
+/// router checks remain defense in depth.
 #[must_use]
 pub fn service_entry(args: &[OsString]) -> i32 {
-    route_service(args, UNIT_ABI, super::run)
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl",
+        not(test)
+    ))]
+    {
+        route_service(args, UNIT_ABI, super::entry_gate::service_run)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl",
+        not(test)
+    )))]
+    {
+        route_service(args, UNIT_ABI, super::run)
+    }
+}
+
+/// `service stop-cleanup`: role-gated in the static musl image.
+#[cfg(target_os = "linux")]
+fn stop_cleanup() -> super::ExitCode {
+    #[cfg(all(target_arch = "x86_64", target_env = "musl", not(test)))]
+    {
+        super::entry_gate::stop_cleanup()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_env = "musl", not(test))))]
+    {
+        super::native::ordinary::stop_cleanup()
+    }
 }
 
 pub(super) fn route_service(
@@ -406,7 +441,7 @@ pub(super) fn route_service(
         && verb == "stop-cleanup"
         && tag == expected
     {
-        return super::native::ordinary::stop_cleanup() as i32;
+        return stop_cleanup() as i32;
     }
     let matched = match (args, abi) {
         ([prefix, verb], None) => prefix == "service" && verb == "run",
