@@ -36,6 +36,8 @@ pub(super) mod guest_manager;
 ))]
 #[path = "native_transport.rs"]
 pub(super) mod native_transport;
+#[path = "exchange_production.rs"]
+pub(super) mod production;
 use custody::Snapshot;
 pub(super) use custody::{Sample, Step};
 use std::collections::BTreeSet;

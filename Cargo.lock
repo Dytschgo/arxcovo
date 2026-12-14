@@ -72,6 +72,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arx-lookup"
+version = "0.1.0"
+dependencies = [
+ "arxd",
+ "rustix",
+]
+
+[[package]]
 name = "arxcovo-b1"
 version = "0.1.0"
 dependencies = [
