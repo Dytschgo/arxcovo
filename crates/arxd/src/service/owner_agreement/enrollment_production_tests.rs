@@ -439,15 +439,18 @@ fn release_manifest_is_strict() {
         format!("{}\n{}\n", lines[0], lines[1]),
         text.replace("  arxd", " arxd"),
         text.replace("  arxd", "  /usr/local/libexec/arxcovo/arxd"),
+        // Uppercase hex: the image digest has letters, unlike `[1; 32]`.
         text.replacen(
-            &hex::encode([1; 32]),
-            &hex::encode([1; 32]).to_uppercase(),
+            &hex::encode(image_digest()),
+            &hex::encode(image_digest()).to_uppercase(),
             1,
         ),
         text.replacen(&hex::encode([1; 32]), &hex::encode([0; 32]), 1),
         text.replace('\n', "\r\n"),
         format!("{text}{}", "#".repeat(512)),
     ] {
+        // Every case must really change the manifest.
+        assert_ne!(bad.as_bytes(), good.as_slice(), "no-op case");
         assert!(manifest_digests(bad.as_bytes()).is_err(), "{bad:?}");
     }
 }

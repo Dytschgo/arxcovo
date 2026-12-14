@@ -32,6 +32,8 @@ const NO_RECORD: &str = "io.systemd.UserDatabase.NoRecordFound";
 const MESSAGE_BYTES: usize = 64 << 10;
 /// Membership replies per call.
 const MEMBERSHIPS: usize = 256;
+/// Longest accepted login shell, glibc's `PATH_MAX`.
+const SHELL_BYTES: usize = 4096;
 
 /// Where to ask, and which UID must own both the socket node and the
 /// listener (root for the system multiplexer).
@@ -64,6 +66,8 @@ pub(super) struct User {
     pub(super) name: String,
     pub(super) uid: u32,
     pub(super) gid: u32,
+    /// The record's own login shell, compared exactly with the host's.
+    pub(super) shell: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +173,30 @@ fn text(value: Option<&Value>) -> Observation<String> {
     Ok(text.to_owned())
 }
 
+/// The record's login shell. systemd falls back to a build- and
+/// disposition-dependent default when a record has none, and a per-machine
+/// section may override it, so an absent, overridden, empty or malformed
+/// shell is unverifiable.
+fn shell(record: &Map<String, Value>) -> Observation<String> {
+    let overridden = match record.get("perMachine") {
+        None => false,
+        Some(Value::Array(sections)) => sections
+            .iter()
+            .any(|section| section.as_object().is_none_or(|m| m.contains_key("shell"))),
+        Some(_) => true,
+    };
+    require(!overridden)?;
+    let shell = record.get("shell").and_then(Value::as_str).ok_or(Missing)?;
+    require(
+        !shell.is_empty()
+            && shell.len() <= SHELL_BYTES
+            && shell.trim() == shell
+            && !shell.contains(':')
+            && !shell.chars().any(char::is_control),
+    )?;
+    Ok(shell.to_owned())
+}
+
 fn record(parameters: &Map<String, Value>) -> Observation<&Map<String, Value>> {
     require(
         parameters
@@ -236,7 +264,13 @@ pub(super) fn answer(query: Query<'_>, messages: &[&[u8]]) -> Observation<Answer
                 Query::Uid(asked) => uid == asked,
                 _ => false,
             })?;
-            Ok(Answer::User(User { name, uid, gid }))
+            let shell = shell(record)?;
+            Ok(Answer::User(User {
+                name,
+                uid,
+                gid,
+                shell,
+            }))
         }
         Query::GroupName(_) | Query::Gid(_) => {
             let name = text(record.get("groupName"))?;
@@ -314,7 +348,9 @@ fn send(fd: &OwnedFd, mut bytes: &[u8], until: Ns) -> Observation<()> {
     Ok(())
 }
 
-/// Read whole messages until `done` says the last one ended the reply.
+/// Read whole messages until `done` says the last one ended the reply. Every
+/// message, its terminator included, is at most [`MESSAGE_BYTES`]: a frame
+/// is measured before it is decoded, however the reads split it.
 fn receive(
     fd: &OwnedFd,
     until: Ns,
@@ -333,6 +369,7 @@ fn receive(
         };
         pending.extend_from_slice(chunk.get(..n).ok_or(Missing)?);
         while let Some(end) = pending.iter().position(|b| *b == 0) {
+            require(end < MESSAGE_BYTES)?;
             let message: Vec<u8> = pending.drain(..=end).take(end).collect();
             let finished = done(&message)?;
             messages.push(message);
@@ -343,6 +380,7 @@ fn receive(
                 return Ok(messages);
             }
         }
+        // An unterminated remainder must still leave room for its `\0`.
         require(pending.len() < MESSAGE_BYTES)?;
     }
 }

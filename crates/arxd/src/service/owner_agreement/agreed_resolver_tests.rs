@@ -296,59 +296,123 @@ fn the_host_disarms_before_readiness_and_after_every_connection() {
     assert_eq!(fired.load(Ordering::SeqCst), 0);
 }
 
+/// Names the child's handshake socket; set only in the re-executed child.
 const SEAL_CHILD: &str = "ARX_LOOKUP_SEAL_CHILD";
+/// The child's one-byte report that its seal is installed.
+const SEALED: u8 = b'S';
+/// The parent's one-byte order to attempt the exec.
+const EXEC: u8 = b'X';
+
+/// The re-executed child, killed and reaped on every exit path unless the
+/// test already reaped it.
+struct Reaped(Option<std::process::Child>);
+
+impl Reaped {
+    /// Wait for the child's exit until `deadline`; a child still running then
+    /// is killed and reaped, and the test fails.
+    fn wait(&mut self, deadline: Instant) -> std::process::ExitStatus {
+        let child = self.0.as_mut().expect("child");
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                self.0 = None;
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the sealed child never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 /// Real kernel evidence for Option 1A, in a re-executed copy of this test
 /// binary so the runner itself is never sealed: the production seal reports
-/// `NoNewPrivs: 1` and `Seccomp: 2`, and a later exec is killed (`SIGSYS`).
+/// `NoNewPrivs: 1` and `Seccomp: 2` to an outside reader, and a later exec
+/// is killed (`SIGSYS`). The two sides meet on a dedicated Unix socket, not
+/// on stdout, which libtest also writes to.
 #[test]
 fn the_production_seal_kills_any_later_exec() {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, Stdio};
 
-    if std::env::var_os(SEAL_CHILD).is_some() {
+    if let Some(path) = std::env::var_os(SEAL_CHILD) {
+        let mut parent = UnixStream::connect(path).expect("connect");
+        parent
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
         seal().expect("seal");
-        println!("arx-lookup-sealed");
-        std::io::stdout().flush().unwrap();
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line).unwrap();
+        parent.write_all(&[SEALED]).expect("report");
+        let mut order = [0; 1];
+        parent.read_exact(&mut order).expect("order");
+        assert_eq!(order, [EXEC]);
         let error = Command::new("/bin/true").exec();
         // Unreachable under the seal: the exec is killed, not refused.
         eprintln!("exec returned: {error}");
         std::process::exit(3);
     }
+    let dir = std::env::temp_dir().join(format!("arx-seal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let path = module_path!();
     let name = format!(
         "{}::the_production_seal_kills_any_later_exec",
         path.split_once("::").map_or(path, |(_, rest)| rest)
     );
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
-        .env(SEAL_CHILD, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut sealed_line = false;
-    let mut line = String::new();
-    while stdout.read_line(&mut line).unwrap() > 0 {
-        if line.trim_end() == "arx-lookup-sealed" {
-            sealed_line = true;
-            break;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut child = Reaped(Some(
+        Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(SEAL_CHILD, &socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    ));
+    let pid = child.0.as_ref().unwrap().id();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "the child never connected");
+                assert!(
+                    child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                    "the child exited before connecting"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept: {error}"),
         }
-        line.clear();
-    }
-    assert!(sealed_line, "the child never reported its seal");
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+        .unwrap();
+    let mut report = [0; 1];
+    stream
+        .read_exact(&mut report)
+        .expect("the child never reported its seal");
+    assert_eq!(report, [SEALED]);
     // `arxd`'s own every-sample evidence, read from outside the child.
-    let status = HostDisk.status(child.id()).unwrap();
+    let status = HostDisk.status(pid).unwrap();
     let facts = status_facts(&status).unwrap();
-    assert_eq!(facts.pid, child.id());
+    assert_eq!(facts.pid, pid);
     assert!(facts.nnp && facts.seccomp == Some(2) && sealed(&facts));
-    child.stdin.take().unwrap().write_all(b"exec\n").unwrap();
-    let exit = child.wait().unwrap();
+    stream.write_all(&[EXEC]).unwrap();
+    let exit = child.wait(deadline);
     assert_eq!(exit.signal(), Some(libc::SIGSYS), "{exit:?}");
 }
 

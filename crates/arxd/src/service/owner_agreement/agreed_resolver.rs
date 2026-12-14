@@ -6,14 +6,20 @@
 //! lookup service's enrollment. A bare `linux_owner_account` refuses, so no
 //! un-agreed lookup can slip through once it is wired.
 //!
-//! Scope (owner 2026-12-14, Option 3A). [`AgreedResolver`] belongs to
-//! `arxd.service` alone: the service process's own peer checks require the
+//! Scope (owner 2026-12-14, Option 3A, ADR 0101). [`AgreedResolver`] belongs
+//! to `arxd.service` alone: the service process's own peer checks require the
 //! `arxd.service` main task, so no standalone CLI could qualify through it.
-//! The standalone `install`, `configure` and `StartPreflight` CLI paths keep
-//! the static-musl `/etc/passwd` and `/etc/group` resolution, while
-//! `arxd.service` always enforces a fresh live agreement at every start and
-//! revalidation before it opens any runtime surface. Stop cleanup stays
-//! lookup-free.
+//! 3A exempts exactly one flow from the every-call live comparison: the owner
+//! binding write in standalone owner CLI `install` and `configure`, with its
+//! associated CLI validation (`from_linux_owner_request` and
+//! `ServiceConfig::parse` in that flow), which keeps the static-musl
+//! `/etc/passwd` and `/etc/group` resolution and claims no agreement. CLI
+//! `Operation::StartPreflight` (`arxd service start`, `Action::Start`) is
+//! **not** exempt: it stays under the every-call live-comparison rule unless
+//! Dylan extends 3A. `arxd.service` always enforces a fresh live
+//! [`AgreedResolver`] agreement at every start and revalidation before it
+//! opens any runtime surface or accepts requests; a CLI-written binding never
+//! satisfies it. Stop cleanup stays lookup-free.
 #![forbid(unsafe_code)]
 
 use super::custody_production::{Bounded, Bracket, Held, ProductionCustody, Watch, Watchdog, hold};

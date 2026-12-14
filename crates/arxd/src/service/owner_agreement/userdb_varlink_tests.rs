@@ -12,12 +12,34 @@ fn message(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 
-fn user_reply(name: &str, uid: u32, gid: Option<u32>) -> Vec<u8> {
-    let mut record = json!({ "userName": name, "uid": uid, "disposition": "regular" });
+fn user_record(name: &str, uid: u32, gid: Option<u32>) -> Value {
+    let mut record = json!({
+        "userName": name,
+        "uid": uid,
+        "disposition": "regular",
+        "shell": "/bin/bash",
+    });
     if let Some(gid) = gid {
         record["gid"] = json!(gid);
     }
+    record
+}
+
+fn record_reply(record: &Value) -> Vec<u8> {
     message(&json!({ "parameters": { "record": record, "incomplete": false } }))
+}
+
+fn user_reply(name: &str, uid: u32, gid: Option<u32>) -> Vec<u8> {
+    record_reply(&user_record(name, uid, gid))
+}
+
+fn owner() -> User {
+    User {
+        name: "owner".into(),
+        uid: 1000,
+        gid: 1000,
+        shell: "/bin/bash".into(),
+    }
 }
 
 fn group_reply(name: &str, gid: u32) -> Vec<u8> {
@@ -97,11 +119,7 @@ fn every_call_names_the_multiplexer_and_its_one_method() {
 
 #[test]
 fn a_record_must_be_the_one_asked_for() {
-    let owner = Answer::User(User {
-        name: "owner".into(),
-        uid: 1000,
-        gid: 1000,
-    });
+    let owner = Answer::User(owner());
     assert_eq!(
         decode(
             Query::UserName("owner"),
@@ -223,6 +241,67 @@ fn malformed_or_unexpected_messages_refuse() {
 }
 
 #[test]
+fn the_login_shell_is_kept_and_must_be_well_formed() {
+    let mut zsh = user_record("owner", 1000, Some(1000));
+    zsh["shell"] = json!("/usr/bin/zsh");
+    for query in [Query::UserName("owner"), Query::Uid(1000)] {
+        assert_eq!(
+            decode(query, &[record_reply(&zsh)]),
+            Some(Answer::User(User {
+                shell: "/usr/bin/zsh".into(),
+                ..owner()
+            }))
+        );
+    }
+    // A per-machine section without a shell leaves the record's own.
+    let mut sectioned = user_record("owner", 1000, Some(1000));
+    sectioned["perMachine"] = json!([{ "matchMachineId": ["0"], "memberOf": ["users"] }]);
+    assert_eq!(
+        decode(Query::UserName("owner"), &[record_reply(&sectioned)]),
+        Some(Answer::User(owner()))
+    );
+    let base = user_record("owner", 1000, Some(1000));
+    let mut bad = Vec::new();
+    // Absent: systemd's fallback is build- and disposition-dependent.
+    let mut absent = base.clone();
+    absent.as_object_mut().unwrap().remove("shell");
+    bad.push(absent);
+    for shell in [
+        json!(""),
+        json!(null),
+        json!(1),
+        json!(true),
+        json!(["/bin/bash"]),
+        json!({ "path": "/bin/bash" }),
+        json!(" /bin/bash"),
+        json!("/bin/bash "),
+        json!("/bin/ba:sh"),
+        json!("/bin/ba\nsh"),
+        json!("/bin/ba\u{0}sh"),
+        json!(format!("/{}", "a".repeat(SHELL_BYTES))),
+    ] {
+        let mut record = base.clone();
+        record["shell"] = shell;
+        bad.push(record);
+    }
+    // A per-machine shell override, or a malformed per-machine list.
+    for sections in [
+        json!([{ "matchMachineId": ["0"], "shell": "/bin/sh" }]),
+        json!(["x"]),
+        json!({ "shell": "/bin/sh" }),
+    ] {
+        let mut record = base.clone();
+        record["perMachine"] = sections;
+        bad.push(record);
+    }
+    for record in &bad {
+        for query in [Query::UserName("owner"), Query::Uid(1000)] {
+            assert!(decode(query, &[record_reply(record)]).is_none(), "{record}");
+        }
+    }
+}
+
+#[test]
 fn memberships_are_the_streamed_replies_for_this_user_only() {
     let q = Query::Memberships("owner");
     assert_eq!(
@@ -272,6 +351,9 @@ enum Act {
     Reply(Vec<u8>),
     /// Write these bytes at once, then hold the connection open.
     Whole(Vec<u8>),
+    /// Write all but the last `n` bytes, pause until the client has read
+    /// them, then write the rest in one final write.
+    Tail(Vec<u8>, usize),
     /// Close without replying.
     Close,
     /// Never answer.
@@ -358,6 +440,13 @@ fn mock(act: Act) -> Mock {
             Act::Whole(reply) => {
                 let _ = stream.write_all(&reply);
             }
+            Act::Tail(reply, n) => {
+                let (head, tail) = reply.split_at(reply.len() - n);
+                let _ = stream.write_all(head);
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = stream.write_all(tail);
+            }
             Act::Close => return,
             Act::Stall => {}
         }
@@ -390,14 +479,7 @@ fn soon(ms: u64) -> Ns {
 fn a_matching_record_over_the_socket_is_an_answer() {
     let server = mock(Act::Reply(framed(&[user_reply("owner", 1000, Some(1000))])));
     let answer = query(server.endpoint(), Query::UserName("owner"), soon(5_000));
-    assert_eq!(
-        answer.ok(),
-        Some(Answer::User(User {
-            name: "owner".into(),
-            uid: 1000,
-            gid: 1000
-        }))
-    );
+    assert_eq!(answer.ok(), Some(Answer::User(owner())));
     let request = server.request();
     assert_eq!(
         request["method"],
@@ -480,4 +562,64 @@ fn a_missing_foreign_or_non_socket_endpoint_refuses() {
     // An expired deadline refuses before connecting.
     let server = mock(Act::Reply(framed(&[user_reply("owner", 1000, None)])));
     assert!(query(server.endpoint(), Query::UserName("owner"), 0).is_err());
+}
+
+/// `reply` padded with JSON whitespace to exactly `framed` bytes, its `\0`
+/// terminator included.
+fn padded_reply(mut reply: Vec<u8>, framed: usize) -> Vec<u8> {
+    assert!(reply.len() < framed);
+    reply.resize(framed - 1, b' ');
+    reply.push(0);
+    reply
+}
+
+fn padded(framed: usize) -> Vec<u8> {
+    padded_reply(user_reply("owner", 1000, Some(1000)), framed)
+}
+
+#[test]
+fn a_frame_at_the_cap_including_its_terminator_is_an_answer() {
+    let frame = padded(MESSAGE_BYTES);
+    assert_eq!(frame.len(), MESSAGE_BYTES);
+    for act in [
+        Act::Whole(frame.clone()),
+        Act::Reply(frame.clone()),
+        Act::Tail(frame, 100),
+    ] {
+        let server = mock(act);
+        assert_eq!(
+            query(server.endpoint(), Query::UserName("owner"), soon(5_000)).ok(),
+            Some(Answer::User(owner()))
+        );
+    }
+}
+
+#[test]
+fn a_frame_one_byte_over_the_cap_refuses_before_decoding() {
+    let frame = padded(MESSAGE_BYTES + 1);
+    assert_eq!(frame.len(), MESSAGE_BYTES + 1);
+    // The final read carries the terminator across the cap: the held
+    // remainder is under the cap until then.
+    for act in [
+        Act::Tail(frame.clone(), 100),
+        Act::Tail(frame.clone(), 1),
+        Act::Whole(frame.clone()),
+        Act::Reply(frame),
+    ] {
+        let server = mock(act);
+        assert!(query(server.endpoint(), Query::UserName("owner"), soon(5_000)).is_err());
+    }
+    // A later frame in a stream is measured the same way.
+    let mut stream = framed(&[membership("owner", "users", true)]);
+    let last = membership("owner", "sudo", false);
+    let mut over = stream.clone();
+    over.extend_from_slice(&padded_reply(last.clone(), MESSAGE_BYTES + 1));
+    let server = mock(Act::Tail(over, 100));
+    assert!(query(server.endpoint(), Query::Memberships("owner"), soon(5_000)).is_err());
+    stream.extend_from_slice(&padded_reply(last, MESSAGE_BYTES));
+    let server = mock(Act::Tail(stream, 100));
+    assert_eq!(
+        query(server.endpoint(), Query::Memberships("owner"), soon(5_000)).ok(),
+        Some(Answer::Memberships(vec!["users".into(), "sudo".into()]))
+    );
 }

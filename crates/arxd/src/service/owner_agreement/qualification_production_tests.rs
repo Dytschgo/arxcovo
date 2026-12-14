@@ -145,10 +145,15 @@ impl Fake {
 }
 
 fn user(name: &str, uid: u32, gid: u32) -> Option<Answer> {
+    user_with_shell(name, uid, gid, "/bin/bash")
+}
+
+fn user_with_shell(name: &str, uid: u32, gid: u32, shell: &str) -> Option<Answer> {
     Some(Answer::User(User {
         name: name.into(),
         uid,
         gid,
+        shell: shell.into(),
     }))
 }
 
@@ -604,6 +609,60 @@ fn a_divergent_userdb_record_refuses() {
     };
     assert_eq!(complete(&mut fake), Err(Error::Unverified));
     assert!(fake.asked.is_empty());
+}
+
+#[test]
+fn the_userdb_shell_must_equal_the_host_shell_both_ways() {
+    let agreeing = || {
+        Fake::default()
+            .script(Query::UserName("owner"), user("owner", 1000, 1000))
+            .script(Query::Uid(1000), user("owner", 1000, 1000))
+    };
+    // The same shell by name and by UID passes.
+    let mut fake = agreeing();
+    assert_eq!(complete(&mut fake), Ok(()));
+    // Forward or reverse: same name, UID and GID, another shell.
+    for query in [Query::UserName("owner"), Query::Uid(1000)] {
+        let mut fake = agreeing().script(query, user_with_shell("owner", 1000, 1000, "/bin/sh"));
+        assert_eq!(complete(&mut fake), Err(Error::Unverified), "{query:?}");
+        // A shell userdb could not verify (absent, empty, non-string or
+        // malformed) decodes as unavailable evidence.
+        let mut fake = agreeing().script(query, None);
+        assert_eq!(complete(&mut fake), Err(Error::Unavailable), "{query:?}");
+    }
+    // The host's reverse record alone disagrees with userdb on the shell.
+    let mut fake = agreeing();
+    let mut other = answers(RAW);
+    other.reverse = Lookup::One(Passwd {
+        shell: b"/usr/bin/zsh",
+        ..OWNER
+    });
+    assert_eq!(
+        live(Role::Service, &mut fake).verify_complete(other, PACKING),
+        Err(Error::Unverified)
+    );
+    // A definitive negative is explained only by a held row with the host's
+    // exact shell.
+    let shells: [(&'static [u8], &'static [u8]); 2] = [
+        (b"/usr/bin/zsh", b"/bin/bash"),
+        (b"/bin/bash", b"/usr/bin/zsh"),
+    ];
+    for (forward, reverse) in shells {
+        let mut fake = Fake::default();
+        let mut other = answers(RAW);
+        other.forward = Lookup::One(Passwd {
+            shell: forward,
+            ..OWNER
+        });
+        other.reverse = Lookup::One(Passwd {
+            shell: reverse,
+            ..OWNER
+        });
+        assert_eq!(
+            live(Role::Service, &mut fake).verify_complete(other, PACKING),
+            Err(Error::Unverified)
+        );
+    }
 }
 
 #[test]

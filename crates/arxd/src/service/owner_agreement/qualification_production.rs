@@ -291,18 +291,22 @@ impl<'h, S: Source, G> Live<'h, S, G> {
         .unwrap_or_default()
     }
 
-    // A userdb user that agrees, or a definitive negative the held files
-    // fully explain.
+    // A userdb user that agrees on name, UID, primary GID and exact login
+    // shell, or a definitive negative the held files fully explain.
     fn user(&mut self, query: Query<'_>, host: Passwd<'_>) -> Result<(), Error> {
         let explained = |answer: &Answer, this: &Self| match answer {
             Answer::User(user) => {
-                user.name == host.login && user.uid == host.uid && user.gid == host.primary_gid
+                user.name == host.login
+                    && user.uid == host.uid
+                    && user.gid == host.primary_gid
+                    && user.shell.as_bytes() == host.shell
             }
             Answer::Absent => this.held_rows(|passwd, _| {
                 passwd.iter().any(|row| {
                     row.login == host.login
                         && row.uid == host.uid
                         && row.primary_gid == host.primary_gid
+                        && row.shell == host.shell
                 })
             }),
             _ => false,
