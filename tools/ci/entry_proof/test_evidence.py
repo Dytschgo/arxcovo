@@ -112,16 +112,22 @@ def trace(kind):
             "last": 231, "exit_group_arg": status}
 
 
+def after(a):
+    # The driver samples the next `pre` before ResetFailedUnit/Reload/StartUnit:
+    # PID 1 still reports exactly the previous activation's settled record.
+    return copy.deepcopy(a["final"])
+
+
 def passing():
     clock = Clock()
     life = {}
     life["cold_start"] = stop_case(clock, snap(stop_post=[post()]))
-    life["failed_start"] = refused_case(clock, life["cold_start"]["final"], evidence.LAYOUT)
-    life["clean_stop"] = stop_case(clock, life["failed_start"]["final"])
-    life["crash_restart"] = crash_case(clock, life["clean_stop"]["final"])
-    life["daemon_reload"] = stop_case(clock, life["crash_restart"]["final"], reload_mid=True)
+    life["failed_start"] = refused_case(clock, after(life["cold_start"]), evidence.LAYOUT)
+    life["clean_stop"] = stop_case(clock, after(life["failed_start"]))
+    life["crash_restart"] = crash_case(clock, after(life["clean_stop"]))
+    life["daemon_reload"] = stop_case(clock, after(life["crash_restart"]), reload_mid=True)
     environment = {}
-    pre = life["daemon_reload"]["final"]
+    pre = after(life["daemon_reload"])
     for name, entry in evidence.ENVIRONMENT.items():
         if name in evidence.FILTERED:
             # PID 1 strips the entry in SetEnvironment; nothing is started.
@@ -131,7 +137,7 @@ def passing():
         a = refused_case(clock, pre, 3)
         environment[name] = {"manager_environment": evidence._merge(evidence.BASELINE, entry),
                              "activation": a, "restored_environment": list(evidence.BASELINE)}
-        pre = a["final"]
+        pre = after(a)
     return {
         "schema": evidence.SCHEMA, "nonce": NONCE.hex(),
         "manager": {"baseline_environment": list(evidence.BASELINE), "unit_object": evidence.UNIT_OBJECT},
@@ -440,6 +446,101 @@ class Verdicts(unittest.TestCase):
         def skipped(s):
             s["environment"]["mainpidfdid"]["activation"] = None
         self.check(skipped, "environment mainpidfdid activation")
+
+    def test_fixture_is_continuous_with_fifteen_distinct_invocations(self):
+        summary = passing()
+        chain = evidence._chain(summary)
+        self.assertEqual([label for label, _, _ in chain][:6], [
+            "lifecycle cold_start", "lifecycle failed_start", "lifecycle clean_stop",
+            "lifecycle crash_restart", "lifecycle daemon_reload", "environment lang_altered"])
+        self.assertEqual(len(chain), 14)
+        self.assertNotIn("environment mainpid", [label for label, _, _ in chain])
+        for (_, _, previous), (_, _, current) in zip(chain, chain[1:]):
+            self.assertEqual(current["pre"], previous["final"])
+        ids = [a[key]["invocation"] for _, _, a in chain for key in ("running", "crash", "restart", "final")
+               if a[key] is not None]
+        self.assertEqual(len(set(ids)), 15)
+
+    def test_copied_lifecycle_case_fails(self):
+        # Each case passes alone; only the order of the transcript exposes it.
+        def mutate(s):
+            s["lifecycle"]["clean_stop"] = copy.deepcopy(s["lifecycle"]["cold_start"])
+        self.check(mutate, "lifecycle clean_stop continuity")
+
+        def rebased(s):
+            # Re-based on the previous record, the copy's main record is stale.
+            life = s["lifecycle"]
+            life["clean_stop"] = copy.deepcopy(life["cold_start"])
+            life["clean_stop"]["pre"] = copy.deepcopy(life["failed_start"]["final"])
+        self.check(rebased, "lifecycle clean_stop activation-floor")
+
+    def test_duplicated_environment_activation_fails(self):
+        def mutate(s):
+            a = s["environment"]["lang_altered"]["activation"]
+            for name in evidence.ENVIRONMENT:
+                if name not in evidence.FILTERED:
+                    s["environment"][name]["activation"] = copy.deepcopy(a)
+        self.check(mutate, "environment language continuity")
+
+    def test_broken_unit_continuity_fails(self):
+        chain = [(label, name) for label, name, _ in evidence._chain(passing())]
+        for label, name in chain[1:]:
+            def mutate(s, name=name):
+                row = s["lifecycle"][name] if name in s["lifecycle"] else s["environment"][name]["activation"]
+                row["pre"]["sub"] = "reloading"
+            with self.subTest(case=label):
+                self.check(mutate, f"{label} continuity")
+        # Every PID 1 field the cases do not already bind on `pre`.
+        for key, change in (("active", "failed"), ("sub", "failed"), ("result", "exit-code"), ("main_pid", 7),
+                            ("control_pid", 7), ("exec_main_pid", 4242), ("exec_main_code", 2),
+                            ("exec_main_status", 9), ("exec_main_start", -1), ("exec_main_exit", -1),
+                            ("inactive_exit", -1), ("active_enter", -1), ("invocation", "d" * 32),
+                            ("n_restarts", 0), ("stop_post", [])):
+            def field(s, key=key, change=change):
+                pre = s["lifecycle"]["daemon_reload"]["pre"]
+                pre[key] = pre[key] + change if type(change) is int and change < 0 else change
+            with self.subTest(key=key):
+                self.check(field, "lifecycle daemon_reload continuity")
+
+        def post(s):
+            s["environment"]["lc_ctype"]["activation"]["pre"]["stop_post"][0]["pid"] += 1
+        self.check(post, "environment lc_ctype continuity")
+
+    def test_reused_invocation_fails(self):
+        def restart(s):
+            # The automatic restart kept the crashed run's ID.
+            a = s["lifecycle"]["crash_restart"]
+            a["restart"]["invocation"] = a["final"]["invocation"] = a["running"]["invocation"]
+            s["lifecycle"]["daemon_reload"]["pre"]["invocation"] = a["running"]["invocation"]
+        self.check(restart, "lifecycle auto_restart invocation")
+
+        def across(source, target, then):
+            def mutate(s):
+                reused = source(s)["final"]["invocation"]
+                a = target(s)
+                for row in ("running", "crash", "restart", "final"):
+                    if a[row] is not None:
+                        a[row]["invocation"] = reused
+                then(s)["pre"]["invocation"] = reused
+            return mutate
+
+        life = lambda name: lambda s: s["lifecycle"][name]  # noqa: E731
+        env = lambda name: lambda s: s["environment"][name]["activation"]  # noqa: E731
+        for label, mutate in (
+                ("lifecycle to environment", across(life("cold_start"), env("lc_ctype"), env("term"))),
+                ("environment to environment", across(env("language"), env("colorterm"), env("no_color"))),
+                ("lifecycle to lifecycle", across(life("cold_start"), life("daemon_reload"), env("lang_altered"))),
+                ("failed start to environment", across(life("failed_start"), env("extra_entry"),
+                                                       env("mainpidfdid")))):
+            with self.subTest(case=label):
+                self.check(mutate, "activations invocation-distinct")
+
+        def crash_id(s):
+            # The crashed run's ID reused by a later environment activation.
+            reused = s["lifecycle"]["crash_restart"]["crash"]["invocation"]
+            s["environment"]["no_color"]["activation"]["final"]["invocation"] = reused
+            s["environment"]["extra_entry"]["activation"]["pre"]["invocation"] = reused
+        self.check(crash_id, "activations invocation-distinct")
 
     def test_altered_lang_replaces_the_baseline_entry(self):
         merged = evidence._merge(evidence.BASELINE, "LANG=C")

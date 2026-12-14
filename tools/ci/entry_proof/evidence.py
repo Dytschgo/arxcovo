@@ -471,6 +471,51 @@ def _direct(name, t, expected):
         case.need(t["exit"] == USAGE, "ordinary-status")
 
 
+# New invocation IDs each activation acquires: one per driver StartUnit, and
+# the automatic restart's own in `crash_restart`.
+NEW_INVOCATIONS = {"crash_restart": 2}
+
+
+def _chain(summary):
+    """Every activation in the driver's order, as (label, name, activation).
+
+    `entry_driver.rs` runs the five lifecycle activations, then each
+    environment row in `ENVIRONMENT` order; a filtered row starts nothing.
+    """
+    rows = [(f"lifecycle {name}", name, summary["lifecycle"][name]) for name in LIFECYCLE]
+    rows += [(f"environment {name}", name, summary["environment"][name]["activation"])
+             for name in ENVIRONMENT if name not in FILTERED]
+    return rows
+
+
+def _continuity(chain):
+    """Each activation began where the previous one ended.
+
+    The driver samples `pre` before `ResetFailedUnit`, any reload and
+    `StartUnit`, and the previous `final` after it settled. Between the two
+    it only renames `/var/lib/arxcovo` around `failed_start` and changes the
+    manager environment between environment rows: neither touches a property
+    PID 1 reports for the unit, and the driver unit's reference keeps the
+    unit loaded. So every field of `pre` is the previous `final`: a case
+    copied from another activation, or replayed out of order, cannot fit.
+    """
+    for (_, _, previous), (label, _, current) in zip(chain, chain[1:]):
+        _need(current["pre"] == previous["final"], f"{label} continuity")
+
+
+def _distinct_invocations(chain):
+    """Every activation acquired its own new invocation IDs, none reused."""
+    seen, expected = set(), 0
+    for _, name, a in chain:
+        count = NEW_INVOCATIONS.get(name, 1)
+        ids = {a[key]["invocation"] for key in ("running", "crash", "restart", "final") if a[key] is not None}
+        _need(len(ids) == count and a["pre"]["invocation"] not in ids
+              and all(re.fullmatch(r"[0-9a-f]{32}", i) for i in ids), "activations invocation-distinct")
+        seen |= ids
+        expected += count
+    _need(len(seen) == expected, "activations invocation-distinct")
+
+
 def evaluate(summary):
     """Return fixed verdict labels, or raise ProofError naming the failed check."""
     manager = summary["manager"]
@@ -484,6 +529,9 @@ def evaluate(summary):
     _daemon_reload(life["daemon_reload"])
     for name, injected in ENVIRONMENT.items():
         (_filtered if name in FILTERED else _environment)(name, summary["environment"][name], injected)
+    chain = _chain(summary)
+    _continuity(chain)
+    _distinct_invocations(chain)
     for name, expected in DIRECT.items():
         _direct(name, summary["direct"][name], expected)
     return {

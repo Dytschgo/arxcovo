@@ -8,6 +8,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import binaries  # noqa: E402
@@ -126,6 +127,7 @@ class Build(unittest.TestCase):
 
 
 UID = 1001
+HASH = "aabbccdd11223344"  # Cargo 1.95: exactly 16 lowercase hex digits.
 
 
 def info(ino=7, nlink=1, mode=stat.S_IFREG | 0o755, uid=UID, dev=3, size=4096):
@@ -151,34 +153,46 @@ class CargoLinks(unittest.TestCase):
 
     def test_ordinary_cargo_pair_in_deps_is_accepted(self):
         exe = info(nlink=2)
-        self.check(exe, [("arxd-0123abcd", info(nlink=2)), ("arxd-0123abcd.d", info(ino=9)),
+        self.check(exe, [(f"arxd-{HASH}", info(nlink=2)), (f"arxd-{HASH}.d", info(ino=9)),
                          ("libother-1.rlib", info(ino=10))])
-        self.check(exe, [("arxcovo_b1-feedface", info(nlink=2))], name="arxcovo-b1")
+        self.check(exe, [("arxcovo_b1-0123456789abcdef", info(nlink=2))], name="arxcovo-b1")
+
+    def test_deps_alias_needs_the_full_cargo_basename(self):
+        # The only other link must be named exactly `<crate>-<16 lowercase hex>`.
+        exe = info(nlink=2)
+        for name, entry in (("arxd", "arxd-"), ("arxd", "arxd-not-a-hash"), ("arxd", f"arxd-{HASH}.d"),
+                            ("arxd", f"arxd-{HASH.upper()}"), ("arxd", f"arxd-{HASH[:8]}"),
+                            ("arxd", f"arxd-{HASH}0"), ("arxd", f"arxd-{HASH[:15]}g"), ("arxd", f"xarxd-{HASH}"),
+                            ("arxd", f"arxd-{HASH}\n"), ("arxd", f"arxd_{HASH}"), ("arxd", f"arxcovo_b1-{HASH}"),
+                            ("arxcovo-b1", "arxcovo_b1-XYZ"), ("arxcovo-b1", f"arxcovo-b1-{HASH}"),
+                            ("arxcovo-b1", f"arxd-{HASH}")):
+            with self.subTest(entry=entry):
+                self.refuse(exe, [(entry, info(nlink=2))], name=name)
 
     def test_external_alias_outside_deps_is_refused(self):
         # Two links, but the second is not in deps/: an alias somewhere else.
         exe = info(nlink=2)
-        self.refuse(exe, [("arxd-0123abcd", info(ino=8, nlink=1))])
+        self.refuse(exe, [(f"arxd-{HASH}", info(ino=8, nlink=1))])
         self.refuse(exe, [])
-        self.refuse(exe, [("arxd-0123abcd", info(nlink=2, dev=4))])
-        self.refuse(exe, [("arxd-0123abcd", info(nlink=2))], deps=None)
+        self.refuse(exe, [(f"arxd-{HASH}", info(nlink=2, dev=4))])
+        self.refuse(exe, [(f"arxd-{HASH}", info(nlink=2))], deps=None)
 
     def test_unexpected_names_or_kinds_in_deps_are_refused(self):
         exe = info(nlink=2)
         for entries in ([("evil", info(nlink=2))],
-                        [("arxcovo_b1-1", info(nlink=2))],
-                        [("arxd-1", info(nlink=2)), ("arxd-2", info(nlink=2))],
-                        [("arxd-1", info(nlink=2, mode=stat.S_IFREG | 0o777))],
-                        [("arxd-1", info(nlink=2, uid=0))]):
+                        [(f"arxcovo_b1-{HASH}", info(nlink=2))],
+                        [(f"arxd-{HASH}", info(nlink=2)), ("arxd-0123456789abcdef", info(nlink=2))],
+                        [(f"arxd-{HASH}", info(nlink=2, mode=stat.S_IFREG | 0o777))],
+                        [(f"arxd-{HASH}", info(nlink=2, uid=0))]):
             with self.subTest(entries=entries):
                 self.refuse(exe, entries)
         for deps in (info(ino=2, mode=stat.S_IFDIR | 0o777), info(ino=2, mode=stat.S_IFDIR | 0o755, uid=0),
                      info(ino=2, mode=stat.S_IFLNK | 0o777), info(ino=2, mode=stat.S_IFDIR | 0o755, dev=9)):
             with self.subTest(deps=deps):
-                self.refuse(exe, [("arxd-1", info(nlink=2))], deps=deps)
+                self.refuse(exe, [(f"arxd-{HASH}", info(nlink=2))], deps=deps)
 
     def test_three_links_are_refused(self):
-        self.refuse(info(nlink=3), [("arxd-1", info(nlink=3))])
+        self.refuse(info(nlink=3), [(f"arxd-{HASH}", info(nlink=3))])
         self.refuse(info(nlink=0), [])
 
     def test_symlinks_writable_and_foreign_files_are_refused(self):
@@ -189,6 +203,80 @@ class CargoLinks(unittest.TestCase):
                 self.refuse(exe, [])
 
 
+ELF = b"\x7fELF\x02\x01" + b"\0" * 58
+
+
+class ReadRaces(unittest.TestCase):
+    """`read_release` re-admits the path, its links and the open file after the read."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.release = Path(self.directory.name) / "release"
+        self.release.mkdir()
+        self.exe = self.release / "arxd"
+        self.exe.write_bytes(ELF)
+        self.pair = [(f"arxd-{HASH}", info(nlink=2, size=len(ELF)))]
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def read(self, links, fstats):
+        """Run `read_release` with each `lstat` view and each `fstat` in turn."""
+        links, fstats = iter(links), iter(fstats)
+        with mock.patch.object(binaries, "_links", lambda path: next(links)), \
+                mock.patch.object(binaries.os, "fstat", lambda fd: next(fstats)):
+            return binaries.read_release(self.exe, 1024, uid=UID)
+
+    def refuse(self, links, fstats):
+        result = None
+        with self.assertRaises(ValueError):
+            result = self.read(links, fstats)
+        self.assertIsNone(result)
+
+    def view(self, nlink, entries=None):
+        return info(nlink=nlink, size=len(ELF)), (DEPS if nlink == 2 else None), (
+            (self.pair if entries is None else entries) if nlink == 2 else ())
+
+    def test_unchanged_single_and_cargo_pair_read(self):
+        for nlink in (1, 2):
+            with self.subTest(nlink=nlink):
+                view = self.view(nlink)
+                self.assertEqual(self.read([view, view], [view[0], view[0]]), ELF)
+
+    def test_link_added_during_read_refuses(self):
+        # 1 -> 2: the post-read path is even a valid Cargo pair, but the link
+        # count moved while the bytes were read.
+        one, two = self.view(1), self.view(2)
+        self.refuse([one, two], [one[0], two[0]])
+        self.refuse([one, two], [one[0], one[0]])  # Only the path view changed.
+        self.refuse([one, one], [one[0], two[0]])  # Only the open file changed.
+        # 2 -> 3: a third link appeared beside the Cargo pair.
+        three = info(nlink=3, size=len(ELF)), DEPS, [(f"arxd-{HASH}", info(nlink=3, size=len(ELF)))]
+        self.refuse([two, three], [two[0], three[0]])
+        self.refuse([two, two], [two[0], three[0]])
+        self.refuse([two, three], [two[0], two[0]])
+
+    def test_link_removed_or_file_replaced_during_read_refuses(self):
+        one, two = self.view(1), self.view(2)
+        self.refuse([two, one], [two[0], one[0]])
+        replaced = info(ino=99, size=len(ELF)), None, ()
+        self.refuse([one, replaced], [one[0], one[0]])
+        grown = info(size=len(ELF) + 1), None, ()
+        self.refuse([one, grown], [one[0], grown[0]])
+        # The open file is already not the admitted one.
+        self.refuse([one, one], [info(ino=99, size=len(ELF)), one[0]])
+
+    def test_post_read_sibling_must_still_be_the_cargo_pair(self):
+        two = self.view(2)
+        renamed = self.view(2, [(f"arxd-{HASH}.d", info(nlink=2, size=len(ELF)))])
+        self.refuse([two, renamed], [two[0], two[0]])
+
+    def test_short_read_refuses(self):
+        one = self.view(1)
+        with mock.patch.object(binaries, "_read_bytes", lambda stream, size: ELF[:-1]):
+            self.refuse([one, one], [one[0], one[0]])
+
+
 @unittest.skipUnless(os.name == "posix" and hasattr(os, "getuid"), "POSIX links and modes")
 class CargoLinksOnDisk(unittest.TestCase):
     def setUp(self):
@@ -196,7 +284,7 @@ class CargoLinksOnDisk(unittest.TestCase):
         self.release = Path(self.directory.name) / "release"
         (self.release / "deps").mkdir(parents=True, mode=0o755)
         os.chmod(self.release / "deps", 0o755)
-        self.deps = self.release / "deps" / "arxd-0123abcd"
+        self.deps = self.release / "deps" / f"arxd-{HASH}"
         self.deps.write_bytes(b"\x7fELF\x02\x01" + b"\0" * 58)
         os.chmod(self.deps, 0o755)
         self.exe = self.release / "arxd"
@@ -229,6 +317,29 @@ class CargoLinksOnDisk(unittest.TestCase):
         os.symlink(self.deps, self.exe)
         with self.assertRaises(ValueError):
             binaries.read_release(self.exe, 1024)
+
+    def race(self, link):
+        real = binaries._read_bytes
+
+        def read(stream, size):
+            data = real(stream, size)
+            os.link(self.deps, link)  # A new link appears while the bytes are read.
+            return data
+        result = None
+        with mock.patch.object(binaries, "_read_bytes", read), self.assertRaises(ValueError):
+            result = binaries.read_release(self.exe, 1024)
+        self.assertIsNone(result)
+
+    def test_link_added_during_read_refuses_on_disk(self):
+        self.exe.write_bytes(self.deps.read_bytes())
+        os.chmod(self.exe, 0o755)
+        self.deps.unlink()
+        self.deps = self.exe
+        self.race(self.release / "deps" / f"arxd-{HASH}")  # 1 -> 2, a valid Cargo pair afterwards.
+
+    def test_third_link_added_during_read_refuses_on_disk(self):
+        os.link(self.deps, self.exe)
+        self.race(Path(self.directory.name) / "alias")  # 2 -> 3.
 
 
 if __name__ == "__main__":

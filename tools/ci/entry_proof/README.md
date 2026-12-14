@@ -29,7 +29,7 @@ read-only dispatch check, never QEMU.
    - `dispatch.confirm()` requires this run to be the only dispatch of `linux-entry-proof-live.yml` for that SHA, and main to still point at it.
 2. **Build and audit** (`binaries.py`).
    - One locked, offline release `x86_64-unknown-linux-musl` build produces `arxd` and `arxcovo-b1`. It uses the pinned static SQLite/musl recipe, and the bound-SQLite inventory check runs on its messages.
-   - Each executable is read once into a private copy. Cargo normally hard-links `release/<bin>` from `release/deps/<crate>-<hash>`, so two links pass only when the other is that one private regular file in the same target's `deps/`; a third link, a symlink, a writable or foreign file, or any alias outside `deps/` refuses.
+   - Each executable is read once into a private copy. Cargo normally hard-links `release/<bin>` from `release/deps/<crate>-<hash>`, so two links pass only when the other is that one private regular file in the same target's `deps/`, named exactly `<crate>-` plus 16 lowercase hex digits; a third link, a symlink, a writable or foreign file, or any alias outside `deps/` refuses. The path, its links and the open file are checked again after the read, so a link added, removed or replaced while the bytes were read refuses and returns nothing.
    - `readelf` confirms a static PIE.
    - Before sealing, `tools/ci/entry_verify/verify_entry.py` runs with GNU objdump on those exact bytes:
      - `arxd` with `arx_gated_service_run=arx_role_gate_service_run:1`, `arx_gated_stop_cleanup=arx_role_gate_stop_cleanup:2` and `arx_gated_b1_actor=arx_role_gate_b1_actor:4`;
@@ -58,6 +58,8 @@ The driver talks to PID 1's private bus (`/run/systemd/private`). Before each ac
 It also records the `/run/arxcovo/arxd.sock` endpoint, the activation directories and a fingerprint of the state files. Only absence (`NotFound`) reads as "absent"; any other observation error fails the driver. An activation begins only on a new, non-empty `InvocationID` read after any reload. The final snapshot is read 300 ms after the terminal state, past PID 1's GC sweep.
 
 Every snapshot must report `RestartMode=normal`. The `running`, `crash` and `final` snapshots of one activation must carry the same main record (invocation, `ExecMainPID`, `ExecMainStartTimestamp`, `I`, READY time and `NRestarts`), so a collected-and-reloaded blank unit or a stale record fails.
+
+Across cases, in the driver's order (the five lifecycle activations, then each environment row that started one), every activation's `pre` must equal the previous activation's `final` field for field: the driver samples `pre` before `ResetFailedUnit`, any reload and `StartUnit`, and nothing between the two changes a property PID 1 reports for the unit. The 14 activations must also acquire 15 distinct invocation IDs (the crash and its automatic restart one each), so a case copied from another, or one ID reused anywhere, fails.
 
 | Case | Driven by | Accepted when (beyond exit status) |
 | --- | --- | --- |

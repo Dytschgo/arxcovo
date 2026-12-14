@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 if __package__:
@@ -93,22 +94,28 @@ def artifacts(metadata, messages, release_dir):
     return found
 
 
-def _deps_stem(name):
-    # Cargo names a binary target's deps file after its crate name.
-    return name.replace("-", "_") + "-"
+def _deps_name(name):
+    """The exact `deps/` file name pattern of one binary target.
+
+    Cargo 1.95 names it `<crate>-<hash>`, the crate name with `-` as `_` and
+    the metadata hash as exactly 16 lowercase hex digits
+    (`compilation_files.rs`), with no extension.
+    """
+    return re.compile(rf"{re.escape(name.replace('-', '_'))}-[0-9a-f]{{16}}")
 
 
 def link_check(info, deps, deps_entries, name, uid):
     """Admit one top-level release executable by its `lstat` and its links.
 
     `info` is the executable's `lstat`. A single link passes. Cargo 1.95
-    normally hard-links `release/<name>` from `release/deps/<name>-<hash>` on
+    normally hard-links `release/<name>` from `release/deps/<crate>-<hash>` on
     the same filesystem, so exactly two links also pass when the only other
     link is one private regular file in the same target's `deps/` directory
-    (`deps` is its `lstat`, `deps_entries` the `(name, lstat)` pairs of that
-    directory). With two links accounted for there is no alias anywhere
-    else. Any third link, a symlink, a writable or foreign file, or a second
-    link outside `deps/` refuses.
+    with exactly that name (`deps` is its `lstat`, `deps_entries` the
+    `(name, lstat)` pairs of that directory). With two links accounted for
+    there is no alias anywhere else. Any third link, a symlink, a writable or
+    foreign file, or a second link outside `deps/` or under any other name
+    refuses.
     """
     _require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_mode & stat.S_IXUSR
              and not info.st_mode & 0o6022 and info.st_nlink in (1, 2))
@@ -120,14 +127,13 @@ def link_check(info, deps, deps_entries, name, uid):
                if (other.st_dev, other.st_ino) == (info.st_dev, info.st_ino)]
     _require(len(aliases) == 1)
     (entry, other), = aliases
-    _require(entry.startswith(_deps_stem(name)) and "/" not in entry
+    _require(type(entry) is str and _deps_name(name).fullmatch(entry) is not None
              and stat.S_ISREG(other.st_mode) and other.st_nlink == 2
              and (other.st_mode, other.st_uid, other.st_size) == (info.st_mode, info.st_uid, info.st_size))
 
 
-def read_release(path, limit, uid=None):
-    """Read exactly the bytes of one release executable, refusing aliases."""
-    uid = os.getuid() if uid is None else uid
+def _links(path):
+    """The executable's `lstat`, plus its `deps/` directory when it has two links."""
     info = path.lstat()
     deps, entries = None, ()
     if info.st_nlink == 2:
@@ -136,13 +142,48 @@ def read_release(path, limit, uid=None):
         _require(stat.S_ISDIR(deps.st_mode))
         with os.scandir(directory) as listing:
             entries = [(entry.name, entry.stat(follow_symlinks=False)) for entry in listing]
+    return info, deps, entries
+
+
+def _admit(path, uid):
+    info, deps, entries = _links(path)
     link_check(info, deps, entries, path.name, uid)
-    _require(0 < info.st_size <= limit)
-    with path.open("rb") as stream:
+    return info
+
+
+_IDENTITY = ("st_dev", "st_ino", "st_nlink", "st_mode", "st_uid", "st_size", "st_mtime_ns", "st_ctime_ns")
+
+
+def _same(a, b):
+    """The same inode with the same links, mode, owner, size and change times."""
+    return all(getattr(a, key, None) == getattr(b, key, None) for key in _IDENTITY)
+
+
+def _read_bytes(stream, size):
+    return stream.read(size)
+
+
+def read_release(path, limit, uid=None):
+    """Read exactly the bytes of one release executable, refusing aliases.
+
+    The path and its links are admitted before the open and again after the
+    read, and the open file is `fstat`ed before and after the read: a link
+    added or removed, or the file changed or replaced, while the bytes were
+    read refuses and returns nothing.
+    """
+    uid = os.getuid() if uid is None else uid
+    before = _admit(path, uid)
+    _require(0 < before.st_size <= limit)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
         opened = os.fstat(stream.fileno())
-        _require(os.path.samestat(info, opened) and opened.st_nlink == info.st_nlink)
-        data = stream.read(info.st_size + 1)
-    _require(len(data) == info.st_size and data.startswith(b"\x7fELF\x02\x01"))
+        _require(_same(before, opened))
+        data = _read_bytes(stream, before.st_size + 1)
+        read = os.fstat(stream.fileno())
+    after = _admit(path, uid)
+    _require(_same(before, read) and _same(before, after)
+             and len(data) == before.st_size == read.st_size == after.st_size
+             and data.startswith(b"\x7fELF\x02\x01"))
     return data
 
 
