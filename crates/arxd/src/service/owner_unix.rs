@@ -181,6 +181,7 @@ fn allowed(l: &Layout, op: &Operation) -> Result<(), Error> {
                     || (l.platform() == Platform::Linux && path == Path::new(DROPIN_PATH)))
         }
         Operation::Expect(_) | Operation::StartPreflight | Operation::ProvisionState => true,
+        Operation::PostStopSettled | Operation::RetirePostStop => l.platform() == Platform::Linux,
         Operation::RemoveConstant { path, expected } => artifact(l, path, expected),
         Operation::AtomicConfig {
             path,
@@ -219,7 +220,7 @@ mod imp {
         time::{Duration, Instant},
     };
 
-    use super::super::owner_query::{self, Artifact, Query, Status};
+    use super::super::owner_query::{self, Artifact, Query, Status, Unit};
 
     // Only tests can choose a different root or expected identity. Production
     // always starts at / and requires native root:root, including real IDs.
@@ -524,6 +525,68 @@ mod imp {
         fs: Fs,
         runner: Runner,
         skipped: usize,
+        evidence: Evidence,
+    }
+    /// What one plan that ends in the Linux post-stop proof has observed.
+    /// systemd forgets `Result` and `InvocationID` on unit garbage
+    /// collection or `reset-failed`; the plan does not (ADR 0101 step 2).
+    #[derive(Default)]
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    struct Evidence {
+        /// The plan contains [`Operation::PostStopSettled`].
+        tracking: bool,
+        /// The one non-empty `InvocationID` any observation reported.
+        invocation: Option<[u8; 16]>,
+        /// What the passed proof of this plan established; `None` is no proof.
+        proof: Option<Proof>,
+    }
+    /// The state root as one passed post-stop proof saw it. An existing root
+    /// stays held, with its identity, until the retirement of the same plan.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    enum Proof {
+        /// No state root existed.
+        NoStateDir,
+        /// The held state root `(dev, ino)` held no receipt.
+        EmptyDir { dir: File, dev: u64, ino: u64 },
+        /// The held state root `(dev, ino)` held exactly these receipt bytes
+        /// in the file with inode `file` on the same device.
+        Receipt {
+            dir: File,
+            dev: u64,
+            ino: u64,
+            receipt: Vec<u8>,
+            file: u64,
+        },
+    }
+    #[cfg(any(target_os = "linux", test))]
+    impl Proof {
+        fn receipt(&self) -> Option<&[u8]> {
+            match self {
+                Self::Receipt { receipt, .. } => Some(receipt),
+                Self::NoStateDir | Self::EmptyDir { .. } => None,
+            }
+        }
+    }
+    impl Evidence {
+        /// A failed or unsuccessful result is never cleared by a later reset,
+        /// so it refuses at once, before any further vector. Two different
+        /// invocations within one stop are ambiguous and refuse too.
+        fn record(&mut self, unit: &Unit) -> Result<(), Error> {
+            if !self.tracking {
+                return Ok(());
+            }
+            if !unit.succeeded || unit.query == Query::Ours(owner_query::State::Failed) {
+                return Err(Error::Manager);
+            }
+            match (self.invocation, unit.invocation) {
+                (Some(seen), Some(now)) if seen != now => Err(Error::Manager),
+                (None, Some(now)) => {
+                    self.invocation = Some(now);
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
     }
     impl Manager {
         pub(super) fn new() -> Result<Self, Error> {
@@ -543,6 +606,7 @@ mod imp {
                 fs,
                 runner: Runner::Native,
                 skipped: 0,
+                evidence: Evidence::default(),
             })
         }
         pub(super) fn read_config(&self) -> Result<Option<Vec<u8>>, Error> {
@@ -563,12 +627,19 @@ mod imp {
             for op in operations {
                 allowed(&self.layout, op)?;
             }
-            for op in operations {
-                self.apply(op)?;
-            }
-            Ok(())
+            self.evidence = Evidence {
+                tracking: operations.contains(&Operation::PostStopSettled),
+                ..Evidence::default()
+            };
+            let result = operations.iter().try_for_each(|op| self.apply(op));
+            self.evidence.tracking = false;
+            result
         }
         fn observe(&mut self) -> Result<(Query, Artifact), Error> {
+            self.observe_unit()
+                .map(|(unit, primary)| (unit.query, primary))
+        }
+        fn observe_unit(&mut self) -> Result<(Unit, Artifact), Error> {
             let primary = self.fs.artifact(
                 self.layout.artifact(),
                 if self.layout.platform() == Platform::Linux {
@@ -585,9 +656,53 @@ mod imp {
             if primary == Artifact::Foreign {
                 return Err(Error::Foreign);
             }
-            let query = self.runner.query(&self.fs, self.layout.platform());
-            query.gate(Gate::Always, primary)?;
-            Ok((query, primary))
+            let unit = self.runner.unit(&self.fs, self.layout.platform());
+            unit.query.gate(Gate::Always, primary)?;
+            self.evidence.record(&unit)?;
+            Ok((unit, primary))
+        }
+        /// ADR 0101 upgrade step 2, by the outgoing binary after its stop.
+        /// The manager, the receipt, the running generation and the runtime
+        /// directory are read fresh; the invocation is every one the plan
+        /// observed, so a later reset cannot make an observed activation
+        /// look never activated or vouched for by an older receipt.
+        #[cfg(any(target_os = "linux", test))]
+        fn post_stop_settled(&mut self) -> Result<(), Error> {
+            use crate::service::post_stop_receipt::{self as receipt, Observation};
+            if self.layout.platform() != Platform::Linux {
+                return Err(Error::Layout);
+            }
+            let (unit, _) = self.observe_unit()?;
+            let (proof, committing) = self.fs.proof(self.layout.state())?;
+            let runtime_clean = self
+                .fs
+                .runtime_clean(self.layout.endpoint().parent().ok_or(Error::Layout)?)?;
+            let generation = self.runner.generation()?;
+            receipt::verify(&Observation {
+                settled: unit.settled(),
+                manager_invocation: self.evidence.invocation.or(unit.invocation),
+                receipt: proof.receipt(),
+                generation,
+                runtime_clean,
+                committing,
+            })
+            .map_err(|_| Error::Manager)?;
+            self.evidence.proof = Some(proof);
+            Ok(())
+        }
+        /// The last step of a Linux uninstall: retire exactly the receipt the
+        /// proof of this plan accepted, or flush the absence it proved, in the
+        /// state root that proof held.
+        #[cfg(any(target_os = "linux", test))]
+        fn retire_post_stop(&mut self) -> Result<(), Error> {
+            if self.layout.platform() != Platform::Linux {
+                return Err(Error::Layout);
+            }
+            let Some(proof) = self.evidence.proof.take() else {
+                return Err(Error::Manager);
+            };
+            self.fs
+                .retire_receipt(self.layout.state(), proof, |dir| self.runner.flush(dir))
         }
         pub(super) fn status(&mut self) -> Result<Status, Error> {
             let (q, a) = self.observe()?;
@@ -600,6 +715,158 @@ mod imp {
         pub(super) fn provision(&self) -> Result<(), Error> {
             identity()?;
             self.fs.provision(self.layout.state())
+        }
+    }
+    #[cfg(any(target_os = "linux", test))]
+    impl Fs {
+        /// The held private state root, when it exists.
+        fn receipt_root(&self, state: &Path) -> Result<Option<File>, Error> {
+            let Some((p, n)) = self.parent(state)? else {
+                return Ok(None);
+            };
+            let Some(dir) = self.open_at(&p, &n, true)? else {
+                return Ok(None);
+            };
+            self.check(&dir, true, Some(0o700))?;
+            Ok(Some(dir))
+        }
+        /// The receipt in `dir`: no-follow, a single-link regular `0600` file
+        /// owned like the root on its device, without ACLs, at most
+        /// `RECEIPT_MAX` bytes and unchanged after its read.
+        fn receipt_in(&self, dir: &File) -> Result<Option<(File, Vec<u8>)>, Error> {
+            use crate::service::post_stop_receipt::{RECEIPT, RECEIPT_MAX};
+            let leaf = name(RECEIPT)?;
+            let Some(mut file) = self.open_at(dir, &leaf, false)? else {
+                return Ok(None);
+            };
+            let bytes = self.bytes(&mut file, 0o600, RECEIPT_MAX)?;
+            self.same(dir, &leaf, &file)?;
+            let (root, own) = (
+                dir.metadata().map_err(|_| Error::Permissions)?,
+                file.metadata().map_err(|_| Error::Permissions)?,
+            );
+            if root.dev() != own.dev() {
+                return Err(Error::Permissions);
+            }
+            Ok(Some((file, bytes)))
+        }
+        /// The post-stop receipt bytes. An absent state root holds none.
+        #[cfg(test)]
+        fn receipt(&self, state: &Path) -> Result<Option<Vec<u8>>, Error> {
+            let Some(dir) = self.receipt_root(state)? else {
+                return Ok(None);
+            };
+            Ok(self.receipt_in(&dir)?.map(|(_, bytes)| bytes))
+        }
+        /// Whether any object, of any type, exists at the commit guard name
+        /// in `dir`. Only `ENOENT` is absence; any other error refuses.
+        fn committing(&self, dir: &File) -> Result<bool, Error> {
+            use crate::service::post_stop_receipt::COMMITTING;
+            match rustix::fs::statat(dir, COMMITTING, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(rustix::io::Errno::NOENT) => Ok(false),
+                Err(_) => Err(Error::Permissions),
+            }
+        }
+        /// The state root and receipt the proof sees, and whether a commit
+        /// guard is in that root. An existing root is held with its identity.
+        fn proof(&self, state: &Path) -> Result<(Proof, bool), Error> {
+            let Some(dir) = self.receipt_root(state)? else {
+                return Ok((Proof::NoStateDir, false));
+            };
+            let root = dir.metadata().map_err(|_| Error::Permissions)?;
+            let (dev, ino) = (root.dev(), root.ino());
+            let current = self.receipt_in(&dir)?;
+            let committing = self.committing(&dir)?;
+            let proof = match current {
+                None => Proof::EmptyDir { dir, dev, ino },
+                Some((file, receipt)) => Proof::Receipt {
+                    file: file.metadata().map_err(|_| Error::Permissions)?.ino(),
+                    dir,
+                    dev,
+                    ino,
+                    receipt,
+                },
+            };
+            Ok((proof, committing))
+        }
+        /// Retire what `proof` established. The state root name must still
+        /// identify the held root, without a commit guard. A proven receipt is
+        /// unlinked only while it is still the same file with exactly the
+        /// proven bytes, then the held root is flushed: a crash leaves either
+        /// the proven receipt, which the same outgoing generation proves again
+        /// on retry, or none. Proven receipt absence flushes the held root
+        /// again, so an earlier retirement whose flush failed or never ran
+        /// becomes durable before success. A root that never existed holds
+        /// nothing to flush, but one that appeared since refuses. A vanished
+        /// or replaced root, or a vanished, replaced or new receipt, refuses.
+        fn retire_receipt(
+            &self,
+            state: &Path,
+            proof: Proof,
+            flush: impl FnOnce(&File) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            use crate::service::post_stop_receipt::RECEIPT;
+            let (dir, dev, ino, proven) = match proof {
+                Proof::NoStateDir => {
+                    return match self.receipt_root(state) {
+                        Ok(None) => Ok(()),
+                        Ok(Some(_)) | Err(_) => Err(Error::Manager),
+                    };
+                }
+                Proof::EmptyDir { dir, dev, ino } => (dir, dev, ino, None),
+                Proof::Receipt {
+                    dir,
+                    dev,
+                    ino,
+                    receipt,
+                    file,
+                } => (dir, dev, ino, Some((receipt, file))),
+            };
+            let named = self.receipt_root(state)?.ok_or(Error::Manager)?;
+            let now = named.metadata().map_err(|_| Error::Permissions)?;
+            if (now.dev(), now.ino()) != (dev, ino) || self.committing(&dir)? {
+                return Err(Error::Manager);
+            }
+            match (proven, self.receipt_in(&dir)?) {
+                (None, None) => flush(&dir),
+                (Some((receipt, inode)), Some((file, bytes))) => {
+                    let own = file.metadata().map_err(|_| Error::Permissions)?;
+                    if bytes != receipt || own.ino() != inode {
+                        return Err(Error::Manager);
+                    }
+                    let leaf = name(RECEIPT)?;
+                    self.same(&dir, &leaf, &file)?;
+                    if crate::unix_ffi::unlinkat(dir.as_fd(), &leaf, 0).is_err() {
+                        return Err(Error::Permissions);
+                    }
+                    flush(&dir)
+                }
+                _ => Err(Error::Manager),
+            }
+        }
+        /// No `.arxd-*` activation residue and no `arxd.sock` in the runtime
+        /// directory. An absent directory is clean; a huge one refuses.
+        fn runtime_clean(&self, runtime: &Path) -> Result<bool, Error> {
+            use crate::service::post_stop_receipt::residue;
+            let Some((p, n)) = self.parent(runtime)? else {
+                return Ok(true);
+            };
+            let Some(dir) = self.open_at(&p, &n, true)? else {
+                return Ok(true);
+            };
+            self.check(&dir, true, Some(0o755))?;
+            let entries = rustix::fs::Dir::read_from(&dir).map_err(|_| Error::Permissions)?;
+            for (seen, entry) in entries.enumerate() {
+                let entry = entry.map_err(|_| Error::Permissions)?;
+                if seen >= 4096 {
+                    return Err(Error::Permissions);
+                }
+                if residue(entry.file_name().to_bytes()) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
     }
     impl Fs {
@@ -731,6 +998,10 @@ mod imp {
                     let (q, a) = self.observe()?;
                     q.expect(*expect, a, self.layout.platform())
                 }
+                #[cfg(any(target_os = "linux", test))]
+                Operation::PostStopSettled => self.post_stop_settled(),
+                #[cfg(any(target_os = "linux", test))]
+                Operation::RetirePostStop => self.retire_post_stop(),
                 Operation::Verify {
                     path,
                     policy,
@@ -795,37 +1066,84 @@ mod imp {
         Native,
         #[cfg(test)]
         Script {
-            queries: std::collections::VecDeque<Query>,
+            queries: std::collections::VecDeque<Unit>,
             results: std::collections::VecDeque<Result<(), Error>>,
             calls: Vec<Vec<String>>,
+            generation: [u8; 32],
+            /// Every directory flush through [`Runner::flush`] fails.
+            flush_fails: bool,
         },
     }
+    /// A manager observation that only knows the unit state: a settled
+    /// `Result=success` and no invocation. macOS has neither field.
+    #[cfg(test)]
+    fn settled_unit(query: Query) -> Unit {
+        Unit {
+            query,
+            succeeded: true,
+            invocation: None,
+        }
+    }
     impl Runner {
-        fn query(&mut self, fs: &Fs, platform: Platform) -> Query {
+        fn unit(&mut self, fs: &Fs, platform: Platform) -> Unit {
             #[cfg(test)]
             if let Self::Script { queries, calls, .. } = self {
                 calls.push(vec!["query".into()]);
                 return queries.pop_front().expect("unexpected query");
             }
+            let unknown = Unit {
+                query: Query::Unknown,
+                succeeded: false,
+                invocation: None,
+            };
             let (program, args, cap) = match platform {
                 Platform::Linux => ("/usr/bin/systemctl", owner_query::SYSTEMD_QUERY, 4096),
                 Platform::Macos => ("/bin/launchctl", owner_query::LAUNCHD_QUERY, 65536),
-                _ => return Query::Unknown,
+                Platform::Windows => return unknown,
             };
             if fs
                 .verify(Path::new(program), Policy::BinaryIntegrity, true)
                 .is_err()
             {
-                return Query::Unknown;
+                return unknown;
             }
             if platform == Platform::Macos {
-                return super::launchd_capture::native_query();
+                // launchd reports neither a result nor an invocation.
+                return Unit {
+                    query: super::launchd_capture::native_query(),
+                    ..unknown
+                };
             }
             match bounded(program, args, Some(cap), Duration::from_secs(10)) {
-                Ok(bytes) if platform == Platform::Linux => owner_query::systemd(true, &bytes),
-                Ok(_) => Query::Unknown,
-                Err(_) => Query::Unknown,
+                Ok(bytes) => owner_query::systemd_unit(true, &bytes),
+                Err(_) => unknown,
             }
+        }
+        /// SHA-256 of the running owner binary, already pinned by
+        /// [`Manager::new`] to the installed image.
+        #[cfg(any(target_os = "linux", test))]
+        fn generation(&self) -> Result<[u8; 32], Error> {
+            match self {
+                #[cfg(test)]
+                Self::Script { generation, .. } => Ok(*generation),
+                #[cfg(target_os = "linux")]
+                Self::Native => crate::service::post_stop_receipt::linux::running_generation()
+                    .map_err(|_| Error::Layout),
+                #[cfg(not(target_os = "linux"))]
+                Self::Native => Err(Error::Layout),
+            }
+        }
+        /// Flush a held directory; a script can make it fail.
+        #[cfg(any(target_os = "linux", test))]
+        fn flush(&self, dir: &File) -> Result<(), Error> {
+            #[cfg(test)]
+            if let Self::Script {
+                flush_fails: true, ..
+            } = self
+            {
+                return Err(Error::Permissions);
+            }
+            dir.sync_all().map_err(|_| Error::Permissions)
         }
         fn command(&mut self, fs: &Fs, program: &str, args: &[&str]) -> Result<(), Error> {
             #[cfg(test)]
@@ -962,783 +1280,7 @@ mod imp {
         result
     }
     #[cfg(test)]
-    mod fixtures {
-        use super::*;
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        fn fixture() -> (tempfile::TempDir, Fs) {
-            assert_ne!(
-                crate::unix_ffi::effective_uid(),
-                0,
-                "ordinary-user fixtures only"
-            );
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let fs = Fs {
-                root: File::open(dir.path()).unwrap(),
-                uid: crate::unix_ffi::effective_uid(),
-                gid: crate::unix_ffi::effective_gid(),
-            };
-            (dir, fs)
-        }
-        #[test]
-        fn owner_gate_requires_all_real_and_effective_ids() {
-            let _gate: fn() -> Result<(), Error> = require_owner;
-            let _read: fn() -> Result<Option<Vec<u8>>, Error> = super::super::read_config;
-            assert_eq!(owner_identity([0; 4]), Ok(()));
-            for i in 0..4 {
-                let mut ids = [0; 4];
-                ids[i] = 1;
-                assert_eq!(owner_identity(ids), Err(Error::OwnerRequired));
-            }
-        }
-        #[test]
-        fn previous_read_is_bounded_private_no_follow_and_optional() {
-            for platform in [Platform::Linux, Platform::Macos] {
-                let (dir, m) = manager(platform, vec![], vec![]);
-                assert_eq!(m.read_config(), Ok(None));
-                for path in m.layout.private_dirs() {
-                    let mut current = std::path::PathBuf::from("/");
-                    for part in parts(path).unwrap() {
-                        current.push(part);
-                        m.fs.directory(&current, if &current == path { 0o700 } else { 0o755 })
-                            .unwrap();
-                    }
-                }
-                assert_eq!(m.read_config(), Ok(None));
-                let target = dir
-                    .path()
-                    .join(m.layout.config().strip_prefix("/").unwrap());
-                std::fs::write(&target, b"previous bytes").unwrap();
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
-                assert_eq!(m.read_config(), Ok(Some(b"previous bytes".to_vec())));
-                let config_directory = target.parent().unwrap();
-                std::fs::set_permissions(config_directory, std::fs::Permissions::from_mode(0o750))
-                    .unwrap();
-                assert_eq!(m.read_config(), Err(Error::Permissions));
-                std::fs::set_permissions(config_directory, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
-                assert_eq!(m.read_config(), Err(Error::Permissions));
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
-                std::fs::write(
-                    &target,
-                    vec![b'x'; super::super::super::config::MAX_CONFIG_BYTES + 1],
-                )
-                .unwrap();
-                assert_eq!(m.read_config(), Err(Error::Config));
-                std::fs::remove_file(&target).unwrap();
-                symlink("missing", &target).unwrap();
-                assert_eq!(m.read_config(), Err(Error::Permissions));
-                assert!(calls(&m).is_empty());
-            }
-        }
-        fn another_member_group() -> u32 {
-            let mut groups = [0 as libc::gid_t; 1024];
-            // SAFETY: groups is writable and the count is its capacity in elements.
-            let n = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
-            assert!(n >= 0, "fixture groups available");
-            groups[..n as usize]
-                .iter()
-                .copied()
-                .find(|g| *g != crate::unix_ffi::effective_gid())
-                .expect("fixture requires another own member group")
-        }
-        #[test]
-        fn ancestor_group_role_and_new_object_ownership() {
-            let (dir, fs) = fixture();
-            let other = another_member_group();
-            let traversal = dir.path().join("traversal");
-            std::fs::create_dir(&traversal).unwrap();
-            std::fs::set_permissions(&traversal, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let parent = File::open(&traversal).unwrap();
-            assert!(crate::unix_ffi::fchown(parent.as_fd(), fs.uid, other).is_ok());
-            assert!(fs.check(&parent, true, None).is_err()); // binary leaf stays strict
-            assert!(fs.check(&parent, true, Some(0o700)).is_err());
-            assert!(fs.check(&parent, true, Some(0o755)).is_err());
-            let accepted = fs.parent(Path::new("/traversal/child")).is_ok();
-            assert_eq!(accepted, native::os::PLATFORM == Platform::Macos);
-            for bits in [0o775, 0o757, 0o1755, 0o2755, 0o4755] {
-                std::fs::set_permissions(&traversal, std::fs::Permissions::from_mode(bits))
-                    .unwrap();
-                assert!(fs.parent(Path::new("/traversal/child")).is_err());
-            }
-            std::fs::set_permissions(&traversal, std::fs::Permissions::from_mode(0o755)).unwrap();
-            #[cfg(target_os = "macos")]
-            {
-                fs.directory(Path::new("/traversal/child"), 0o755).unwrap();
-                let child = traversal.join("child");
-                let before = std::fs::metadata(&child).unwrap();
-                assert!(
-                    before.uid() == fs.uid
-                        && before.gid() == fs.gid
-                        && before.mode() & 0o7777 == 0o755
-                );
-                fs.directory(Path::new("/traversal/child"), 0o755).unwrap();
-                assert!(std::fs::metadata(&child).unwrap().ino() == before.ino());
-                fs.create(&parent, &name("new-file").unwrap(), b"fixed", 0o600)
-                    .unwrap();
-                let m = std::fs::metadata(traversal.join("new-file")).unwrap();
-                assert!(m.uid() == fs.uid && m.gid() == fs.gid && m.mode() & 0o7777 == 0o600);
-                assert!(
-                    Command::new("/bin/chmod")
-                        .args(["+a", "everyone allow read"])
-                        .arg(&traversal)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-                assert!(fs.parent(Path::new("/traversal/child")).is_err());
-                assert!(
-                    Command::new("/bin/chmod")
-                        .arg("-N")
-                        .arg(&traversal)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-            }
-            // Existing mismatched child is refused without changing ownership or mode.
-            fs.directory(Path::new("/existing"), 0o755).unwrap();
-            let child = File::open(dir.path().join("existing")).unwrap();
-            assert!(crate::unix_ffi::fchown(child.as_fd(), fs.uid, other).is_ok());
-            let before = child.metadata().unwrap();
-            assert!(fs.directory(Path::new("/existing"), 0o755).is_err());
-            let after = child.metadata().unwrap();
-            assert!(
-                before.ino() == after.ino()
-                    && before.gid() == after.gid()
-                    && before.mode() == after.mode()
-            );
-            symlink("traversal", dir.path().join("alias")).unwrap();
-            assert!(fs.parent(Path::new("/alias/child")).is_err());
-            std::fs::write(dir.path().join("regular"), b"fixed").unwrap();
-            assert!(fs.parent(Path::new("/regular/child")).is_err());
-        }
-        fn manager(
-            platform: Platform,
-            queries: Vec<Query>,
-            results: Vec<Result<(), Error>>,
-        ) -> (tempfile::TempDir, Manager) {
-            let (dir, fs) = fixture();
-            let layout = Layout::for_test(platform);
-            let mut paths = vec![layout.artifact().parent().unwrap().to_path_buf()];
-            if platform == Platform::Linux {
-                paths.push(Path::new(DROPIN_PATH).parent().unwrap().to_path_buf());
-            }
-            for path in paths {
-                let mut current = std::path::PathBuf::from("/");
-                for part in parts(&path).unwrap() {
-                    current.push(part);
-                    fs.directory(&current, 0o755).unwrap();
-                }
-            }
-            (
-                dir,
-                Manager {
-                    layout,
-                    fs,
-                    skipped: 0,
-                    runner: Runner::Script {
-                        queries: queries.into(),
-                        results: results.into(),
-                        calls: vec![],
-                    },
-                },
-            )
-        }
-        fn cmd(platform: Platform, verb: &'static str, when: Gate) -> Operation {
-            Operation::Command {
-                program: if platform == Platform::Linux {
-                    "/usr/bin/systemctl"
-                } else {
-                    "/bin/launchctl"
-                },
-                args: if verb == "bootstrap" {
-                    vec![verb, "system", owner_query::PLIST_PATH]
-                } else if platform == Platform::Linux {
-                    vec![verb, "arxd.service"]
-                } else {
-                    vec![verb, owner_query::LAUNCHD_TARGET]
-                },
-                when,
-            }
-        }
-        fn calls(m: &Manager) -> Vec<Vec<String>> {
-            match &m.runner {
-                Runner::Script { calls, .. } => calls.clone(),
-                _ => panic!("script only"),
-            }
-        }
-        #[test]
-        fn scripted_whole_uninstall_orders_commands_and_removes_only_after_proof() {
-            use super::super::super::owner_plan::{Action, OwnerContext, owner_plan};
-            for platform in [Platform::Linux, Platform::Macos] {
-                let q = Query::Ours(if platform == Platform::Linux {
-                    owner_query::State::Stopped
-                } else {
-                    owner_query::State::Loaded
-                });
-                let queries = if platform == Platform::Linux {
-                    vec![q, q, q, Query::Absent]
-                } else {
-                    vec![q, q, Query::Absent]
-                };
-                let (_dir, mut m) = manager(platform, queries, vec![Ok(()), Ok(()), Ok(())]);
-                let mut current = std::path::PathBuf::from("/");
-                for part in parts(m.layout.binary().parent().unwrap()).unwrap() {
-                    current.push(part);
-                    m.fs.directory(&current, 0o755).unwrap();
-                }
-                m.fs.constant(m.layout.binary(), b"fixture binary", false)
-                    .unwrap();
-                for path in m.layout.private_dirs() {
-                    let local = _dir.path().join(path.strip_prefix("/").unwrap());
-                    if local.exists() {
-                        std::fs::set_permissions(local, std::fs::Permissions::from_mode(0o700))
-                            .unwrap();
-                    }
-                }
-
-                let bytes = if platform == Platform::Linux {
-                    UNIT
-                } else {
-                    PLIST
-                };
-                m.fs.constant(m.layout.artifact(), bytes, false).unwrap();
-                let plan = owner_plan(
-                    &m.layout,
-                    &OwnerContext {
-                        admin: true,
-                        running_binary: m.layout.binary(),
-                    },
-                    Action::Uninstall,
-                )
-                .unwrap();
-                m.execute(plan.operations()).unwrap();
-                assert_eq!(
-                    m.fs.artifact(m.layout.artifact(), bytes).unwrap(),
-                    Artifact::Absent
-                );
-                let observed = calls(&m);
-                let verbs: Vec<_> = observed.iter().map(|v| v[0].as_str()).collect();
-                assert_eq!(
-                    verbs,
-                    if platform == Platform::Linux {
-                        vec![
-                            "query",
-                            "query",
-                            "disable",
-                            "query",
-                            "stop",
-                            "query",
-                            "daemon-reload",
-                        ]
-                    } else {
-                        vec!["query", "disable", "query", "bootout", "query"]
-                    }
-                );
-            }
-        }
-        #[test]
-        fn scripted_fresh_gates_skip_and_bootstrap_once() {
-            let (_dir, mut m) = manager(
-                Platform::Macos,
-                vec![Query::Absent, Query::Ours(owner_query::State::Loaded)],
-                vec![Ok(())],
-            );
-            let op = cmd(Platform::Macos, "bootstrap", Gate::NotLoaded);
-            m.execute(&[op.clone(), op]).unwrap();
-            assert_eq!(m.skipped, 1);
-            assert_eq!(
-                calls(&m),
-                vec![
-                    vec!["query"],
-                    vec!["bootstrap", "system", owner_query::PLIST_PATH],
-                    vec!["query"]
-                ]
-            );
-        }
-        #[test]
-        fn scripted_halts_on_unknown_foreign_active_and_stop_proof() {
-            for (q, error) in [
-                (Query::Unknown, Error::Manager),
-                (Query::Foreign, Error::Foreign),
-                (Query::Ours(owner_query::State::Running), Error::Active),
-            ] {
-                let (_dir, mut m) = manager(Platform::Linux, vec![q], vec![]);
-                assert_eq!(
-                    m.execute(&[
-                        Operation::Expect(owner_query::Expect::Installable),
-                        cmd(Platform::Linux, "disable", Gate::Always)
-                    ]),
-                    Err(error)
-                );
-                assert_eq!(calls(&m), vec![vec!["query"]]);
-            }
-            for q in [Query::Unknown, Query::Ours(owner_query::State::Running)] {
-                let (_dir, mut m) = manager(Platform::Linux, vec![q], vec![Ok(())]);
-                m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
-                let ops = [
-                    cmd(Platform::Linux, "stop", Gate::Always),
-                    Operation::Expect(owner_query::Expect::Unloaded),
-                    Operation::RemoveConstant {
-                        path: m.layout.artifact().into(),
-                        expected: UNIT,
-                    },
-                ];
-                assert_eq!(m.execute(&ops), Err(Error::Manager));
-                assert_eq!(
-                    m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
-                    Artifact::Identical
-                );
-                assert_eq!(calls(&m), vec![vec!["stop", "arxd.service"], vec!["query"]]);
-            }
-        }
-        #[test]
-        fn scripted_command_failure_halts_suffix_and_allowlist_scanned_first() {
-            let (_dir, mut m) = manager(Platform::Linux, vec![], vec![Err(Error::Manager)]);
-            let stop = cmd(Platform::Linux, "stop", Gate::Always);
-            assert_eq!(
-                m.execute(&[stop.clone(), stop.clone()]),
-                Err(Error::Manager)
-            );
-            assert_eq!(calls(&m).len(), 1);
-            let (_dir, mut m) = manager(Platform::Linux, vec![], vec![]);
-            let forbidden = Operation::EnsureDirectory {
-                path: "/outside".into(),
-                policy: Policy::PrivateDirectory,
-            };
-            assert_eq!(m.execute(&[stop, forbidden]), Err(Error::Layout));
-            assert!(calls(&m).is_empty());
-        }
-        #[test]
-        fn scripted_constants_check_all_artifacts_and_preserve_installed_choice() {
-            let (_dir, mut m) = manager(
-                Platform::Linux,
-                vec![Query::Ours(owner_query::State::Stopped)],
-                vec![],
-            );
-            m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
-            m.execute(&[Operation::Constant {
-                path: DROPIN_PATH.into(),
-                bytes: DROPIN,
-                when: ConstantGate::UnitAbsent,
-            }])
-            .unwrap();
-            assert_eq!(
-                m.fs.artifact(Path::new(DROPIN_PATH), DROPIN).unwrap(),
-                Artifact::Absent
-            );
-            m.fs.constant(Path::new(DROPIN_PATH), b"foreign", false)
-                .unwrap();
-            assert_eq!(m.status(), Err(Error::Foreign));
-        }
-        #[test]
-        fn ordinary_process_timeout_and_output_bounds() {
-            assert_ne!(crate::unix_ffi::effective_uid(), 0);
-            let start = Instant::now();
-            assert_eq!(
-                bounded("/bin/sleep", &["5"], None, Duration::from_millis(100)),
-                Err(Error::Manager)
-            );
-            assert!(start.elapsed() < Duration::from_secs(2));
-            assert_eq!(
-                bounded("/bin/echo", &["1234"], Some(4), Duration::from_secs(1)),
-                Err(Error::Manager)
-            );
-            assert_eq!(
-                bounded("/bin/echo", &["1234"], Some(5), Duration::from_secs(1)).unwrap(),
-                b"1234\n"
-            );
-            assert_eq!(
-                bounded("/bin/false", &[], None, Duration::from_secs(1)),
-                Err(Error::Manager)
-            );
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn start_submitter_keeps_the_manifest_lock_across_exec() {
-            use rustix::fs::{FlockOperation::NonBlockingLockExclusive, flock};
-            let dir = tempfile::tempdir().unwrap();
-            let manifest = dir.path().join("manifest");
-            let ready = dir.path().join("ready");
-            let finish = dir.path().join("finish");
-            let holder = std::fs::File::create_new(&manifest).unwrap();
-            flock(&holder, NonBlockingLockExclusive).unwrap();
-            let stdin = Stdio::from(holder.try_clone().unwrap());
-            let second = std::fs::File::open(&manifest).unwrap();
-            std::thread::scope(|threads| {
-                let child = threads.spawn(|| {
-                    bounded_with_stdin(
-                        "/bin/sh",
-                        &[
-                            "-c",
-                            "touch \"$1\"; while ! test -e \"$2\"; do sleep 0.01; done",
-                            "submitter",
-                            ready.to_str().unwrap(),
-                            finish.to_str().unwrap(),
-                        ],
-                        None,
-                        Duration::from_secs(5),
-                        stdin,
-                    )
-                });
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !ready.exists() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                assert!(ready.exists());
-                drop(holder);
-                assert!(flock(&second, NonBlockingLockExclusive).is_err());
-                std::fs::File::create_new(&finish).unwrap();
-                child.join().unwrap().unwrap();
-                flock(&second, NonBlockingLockExclusive).unwrap();
-            });
-        }
-        #[test]
-        fn cas_refuses_stale_missing_and_unsafe_existing_objects() {
-            let (dir, fs) = fixture();
-            fs.directory(Path::new("/config"), 0o700).unwrap();
-            let path = Path::new("/config/arxd.json");
-            fs.config(path, b"first", &None).unwrap();
-            assert!(fs.config(path, b"takeover", &None).is_err());
-            assert!(
-                fs.config(path, b"takeover", &Some(b"stale".to_vec()))
-                    .is_err()
-            );
-            assert_eq!(
-                std::fs::read(dir.path().join("config/arxd.json")).unwrap(),
-                b"first"
-            );
-            fs.config(path, b"second", &Some(b"first".to_vec()))
-                .unwrap();
-            assert_eq!(
-                std::fs::read(dir.path().join("config/arxd.json")).unwrap(),
-                b"second"
-            );
-            std::fs::hard_link(
-                dir.path().join("config/arxd.json"),
-                dir.path().join("alias"),
-            )
-            .unwrap();
-            assert!(
-                fs.config(path, b"third", &Some(b"second".to_vec()))
-                    .is_err()
-            );
-            assert_eq!(std::fs::read(dir.path().join("alias")).unwrap(), b"second");
-        }
-        #[test]
-        fn no_takeover_of_modes_symlinks_ancestors_or_wrong_identity() {
-            let (dir, fs) = fixture();
-            fs.directory(Path::new("/private"), 0o700).unwrap();
-            fs.constant(Path::new("/unit"), b"fixed", false).unwrap();
-            fs.constant(Path::new("/unit"), b"fixed", false).unwrap();
-            assert!(fs.constant(Path::new("/unit"), b"other", false).is_err());
-            assert!(fs.constant(Path::new("/unit"), b"other", true).is_err());
-            std::fs::set_permissions(
-                dir.path().join("unit"),
-                std::fs::Permissions::from_mode(0o666),
-            )
-            .unwrap();
-            assert!(fs.constant(Path::new("/unit"), b"fixed", false).is_err());
-            assert_eq!(
-                std::fs::metadata(dir.path().join("unit")).unwrap().mode() & 0o777,
-                0o666
-            );
-            symlink("private", dir.path().join("link")).unwrap();
-            assert!(fs.directory(Path::new("/link/new"), 0o700).is_err());
-            std::fs::set_permissions(
-                dir.path().join("private"),
-                std::fs::Permissions::from_mode(0o777),
-            )
-            .unwrap();
-            assert!(
-                fs.config(Path::new("/private/config"), b"x", &None)
-                    .is_err()
-            );
-            let wrong = Fs {
-                root: fs.root.try_clone().unwrap(),
-                uid: fs.uid + 1,
-                gid: fs.gid,
-            };
-            assert!(
-                wrong
-                    .verify(Path::new("/unit"), Policy::BinaryIntegrity, true)
-                    .is_err()
-            );
-            assert!(!dir.path().join("private/config").exists());
-        }
-        #[test]
-        fn empty_store_prerequisites_are_private_and_never_replace_state() {
-            let (dir, fs) = fixture();
-            fs.directory(Path::new("/state"), 0o700).unwrap();
-            fs.provision(Path::new("/state")).unwrap();
-            fs.provision(Path::new("/state")).unwrap();
-            for n in [
-                "activity.lock",
-                "activity.sqlite3",
-                "activity.sqlite3-journal",
-            ] {
-                let m = std::fs::metadata(dir.path().join("state").join(n)).unwrap();
-                assert_eq!(m.mode() & 0o777, 0o600);
-                assert_eq!(m.len(), 0);
-            }
-            std::fs::write(dir.path().join("state/activity.sqlite3"), b"existing state").unwrap();
-            assert!(fs.provision(Path::new("/state")).is_err());
-            assert_eq!(
-                std::fs::read(dir.path().join("state/activity.sqlite3")).unwrap(),
-                b"existing state"
-            );
-        }
-        fn header() -> Vec<u8> {
-            let mut h = b"SQLite format 3\0".to_vec();
-            h.extend_from_slice(&[0, 0, 1, 1]);
-            h
-        }
-        #[test]
-        fn retained_and_partial_state_preserve_existing_objects() {
-            for retained in [false, true] {
-                for missing in [
-                    "activity.lock",
-                    "activity.sqlite3",
-                    "activity.sqlite3-journal",
-                ] {
-                    let (dir, fs) = fixture();
-                    fs.directory(Path::new("/state"), 0o700).unwrap();
-                    let mut before = Vec::new();
-                    for n in [
-                        "activity.lock",
-                        "activity.sqlite3",
-                        "activity.sqlite3-journal",
-                    ] {
-                        if n == missing {
-                            continue;
-                        }
-                        let bytes = if retained && n == "activity.sqlite3" {
-                            header()
-                        } else if retained && n.ends_with("journal") {
-                            b"retained recovery journal".to_vec()
-                        } else {
-                            vec![]
-                        };
-                        let (p, leaf) = fs.parent(&Path::new("/state").join(n)).unwrap().unwrap();
-                        fs.create(&p, &leaf, &bytes, 0o600).unwrap();
-                        let path = dir.path().join("state").join(n);
-                        before.push((path.clone(), bytes, std::fs::metadata(path).unwrap()));
-                    }
-                    fs.provision(Path::new("/state")).unwrap();
-                    for (path, bytes, old) in before {
-                        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-                        let new = std::fs::metadata(path).unwrap();
-                        assert_eq!(
-                            (new.ino(), new.mode(), new.uid(), new.gid()),
-                            (old.ino(), old.mode(), old.uid(), old.gid())
-                        );
-                    }
-                    assert!(dir.path().join("state").join(missing).exists());
-                }
-            }
-        }
-        #[test]
-        fn unsafe_state_refuses_before_creating_missing_members() {
-            for bad in [
-                "wal", "shm", "header", "mode", "symlink", "hardlink", "lock", "held",
-            ] {
-                let (dir, fs) = fixture();
-                fs.directory(Path::new("/state"), 0o700).unwrap();
-                let base = dir.path().join("state");
-                let n = match bad {
-                    "wal" => "activity.sqlite3-wal",
-                    "shm" => "activity.sqlite3-shm",
-                    "lock" | "held" => "activity.lock",
-                    _ => "activity.sqlite3",
-                };
-                let (p, leaf) = fs.parent(&Path::new("/state").join(n)).unwrap().unwrap();
-                let f = fs
-                    .create(
-                        &p,
-                        &leaf,
-                        if matches!(bad, "header" | "lock") {
-                            b"bad"
-                        } else {
-                            b""
-                        },
-                        0o600,
-                    )
-                    .unwrap();
-                if bad == "mode" {
-                    std::fs::set_permissions(base.join(n), std::fs::Permissions::from_mode(0o644))
-                        .unwrap();
-                }
-                if bad == "hardlink" {
-                    std::fs::hard_link(base.join(n), base.join("alias")).unwrap();
-                }
-                if bad == "symlink" {
-                    std::fs::remove_file(base.join(n)).unwrap();
-                    symlink("absent", base.join(n)).unwrap();
-                }
-                if bad == "held" {
-                    assert!(
-                        crate::unix_ffi::flock(f.as_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok()
-                    );
-                }
-                assert!(fs.provision(Path::new("/state")).is_err(), "{bad}");
-                assert!(!base.join("activity.sqlite3-journal").exists());
-                if n != "activity.lock" {
-                    assert!(!base.join("activity.lock").exists());
-                }
-            }
-        }
-        struct FakeResolver;
-        impl crate::service::config::Resolver for FakeResolver {
-            fn account(&self, value: &str) -> Result<crate::service::config::Account, Error> {
-                if value != "1001" {
-                    return Err(Error::AccountMissing);
-                }
-                Ok(crate::service::config::Account {
-                    identity: value.into(),
-                    gid: Some(1001),
-                    kind: crate::service::config::AccountKind::User,
-                    administrative: false,
-                })
-            }
-            fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
-                panic!("preflight must not observe workspace")
-            }
-        }
-        #[test]
-        fn preflight_optional_endpoint_and_static_inventory() {
-            let (dir, fs) = fixture();
-            let layout = Layout::for_test(Platform::Linux);
-            for path in [
-                layout.binary().parent().unwrap(),
-                layout.config().parent().unwrap(),
-                layout.state(),
-                layout.endpoint().parent().unwrap().parent().unwrap(),
-            ] {
-                let mut current = std::path::PathBuf::from("/");
-                for part in parts(path).unwrap() {
-                    current.push(part);
-                    let mode = if layout.private_dirs().contains(&current) {
-                        0o700
-                    } else {
-                        0o755
-                    };
-                    fs.directory(&current, mode).unwrap();
-                }
-            }
-            let config = serde_json::json!({"schema":"arxd-service/1","client":{"identity":"1001"},"build_account":{"name":"missing-builder","identity":"1002","gid":1002},"rights":"standard","workspace":"/work","environment":{"PATH":"/usr/bin"},"limits":{"max_concurrent_runs":1,"memory_bytes":1024,"pids":32},"agents":[{"principal":"test","token_sha256":"a".repeat(64)}],"granted_batch_right":false});
-            for (path, bytes, mode) in [
-                (layout.config(), serde_json::to_vec(&config).unwrap(), 0o600),
-                (layout.binary(), b"binary".to_vec(), 0o755),
-            ] {
-                let (p, n) = fs.parent(path).unwrap().unwrap();
-                fs.create(&p, &n, &bytes, mode).unwrap();
-            }
-            fs.provision(layout.state()).unwrap();
-            assert_eq!(fs.preflight(&layout, &FakeResolver), Ok(()));
-            // Each protected prerequisite is required, independently of endpoint absence.
-            for path in [
-                layout.binary(),
-                layout.config(),
-                &layout.state().join("activity.lock"),
-            ] {
-                let actual = dir.path().join(path.strip_prefix("/").unwrap());
-                let held = actual.with_extension("fixture-held");
-                std::fs::rename(&actual, &held).unwrap();
-                assert!(fs.preflight(&layout, &FakeResolver).is_err());
-                std::fs::rename(held, actual).unwrap();
-            }
-            let endpoint = layout.endpoint().parent().unwrap();
-            fs.directory(endpoint, 0o755).unwrap();
-            assert_eq!(fs.preflight(&layout, &FakeResolver), Ok(()));
-            let actual = dir.path().join(endpoint.strip_prefix("/").unwrap());
-            std::fs::set_permissions(&actual, std::fs::Permissions::from_mode(0o777)).unwrap();
-            assert!(fs.preflight(&layout, &FakeResolver).is_err());
-            assert_eq!(std::fs::metadata(&actual).unwrap().mode() & 0o777, 0o777);
-            std::fs::remove_dir(&actual).unwrap();
-            symlink("missing", &actual).unwrap();
-            assert!(fs.preflight(&layout, &FakeResolver).is_err());
-            std::fs::remove_file(&actual).unwrap();
-            std::fs::write(&actual, b"file").unwrap();
-            assert!(fs.preflight(&layout, &FakeResolver).is_err());
-            std::fs::remove_file(&actual).unwrap();
-            std::fs::write(
-                dir.path()
-                    .join(layout.state().strip_prefix("/").unwrap())
-                    .join("activity.sqlite3"),
-                b"invalid",
-            )
-            .unwrap();
-            assert!(fs.preflight(&layout, &FakeResolver).is_err());
-        }
-        #[test]
-        fn publisher_and_state_locks_refuse_concurrent_writers() {
-            let (dir, fs) = fixture();
-            fs.directory(Path::new("/config"), 0o700).unwrap();
-            let parent = File::open(dir.path().join("config")).unwrap();
-            assert!(crate::unix_ffi::flock(parent.as_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok());
-            assert!(
-                fs.config(Path::new("/config/arxd.json"), b"x", &None)
-                    .is_err()
-            );
-            assert!(!dir.path().join("config/arxd.json").exists());
-            fs.directory(Path::new("/state"), 0o700).unwrap();
-            fs.provision(Path::new("/state")).unwrap();
-            let lock = File::open(dir.path().join("state/activity.lock")).unwrap();
-            lock.try_lock().unwrap();
-            assert!(fs.provision(Path::new("/state")).is_err());
-            assert_eq!(
-                std::fs::metadata(dir.path().join("state/activity.sqlite3"))
-                    .unwrap()
-                    .len(),
-                0
-            );
-        }
-        #[test]
-        fn caller_admin_claim_does_not_grant_native_authority() {
-            assert_ne!(
-                crate::unix_ffi::effective_uid(),
-                0,
-                "ordinary-user refusal only"
-            );
-            let l = Layout::system().unwrap();
-            let p = super::super::super::owner_plan::owner_plan(
-                &l,
-                &super::super::super::owner_plan::OwnerContext {
-                    admin: true,
-                    running_binary: l.binary(),
-                },
-                super::super::super::owner_plan::Action::Start,
-            )
-            .unwrap();
-            assert_eq!(super::super::execute(&p), Err(Error::OwnerRequired));
-            assert_eq!(super::super::status(), Err(Error::OwnerRequired));
-        }
-        #[test]
-        fn unsafe_lexical_paths_and_optional_symlinks_refuse() {
-            let (dir, fs) = fixture();
-            for p in ["relative", "//etc", "/a/../b", "/a/./b", "/a//b", "/a\\b"] {
-                assert!(parts(Path::new(p)).is_err());
-            }
-            assert!(
-                fs.verify(Path::new("/missing/child"), Policy::PrivateFile, false)
-                    .is_ok()
-            );
-            symlink("missing", dir.path().join("link")).unwrap();
-            assert!(
-                fs.verify(Path::new("/link/child"), Policy::PrivateFile, false)
-                    .is_err()
-            );
-        }
-    }
+    mod fixtures;
 }
 
 #[cfg(test)]
