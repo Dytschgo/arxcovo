@@ -1,14 +1,15 @@
 //! ADR 0101 D2-2 production surface of the audited account exchange.
 //!
 //! The protocol, comparison, custody brackets and peer checks are the
-//! unchanged `Runtime` exchange. This module adds only the fixed production
+//! audited `Runtime` exchange. This module adds the fixed production
 //! endpoint, a sanitized refusal class for callers and logs, the dormant
-//! static-`arxd` client entry and the fail-closed service loop.
+//! static-`arxd` client entry, the long-running service loop and the dormant
+//! service activation.
 //!
 //! Nothing here is reachable at `d2-1`. The service refuses before it binds
 //! because no release generation enrolls it, and no owner call site calls
-//! [`Runtime::agree`]. The D2-2 switch supplies the enrolled pins, manager,
-//! custody and qualification adapters.
+//! [`Runtime::agree`]. The atomic D2-2 switch supplies the enrolled pins,
+//! manager, custody and qualification adapters and then calls `service::activate`.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -118,36 +119,194 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
     }
 }
 
-/// Serve exchanges one at a time until the first refusal, which ends the
-/// service. The audited ledger never evicts a challenge or connection, so a
-/// replacement process needs a fresh enrolled generation (ADR 0101).
-pub(in super::super) fn serve_until_refused(
-    mut horizon: impl FnMut() -> Observation<Ns>,
-    mut serve: impl FnMut(Ns) -> Checked<()>,
-) -> LookupRefusal {
-    loop {
-        let Ok(until) = horizon() else {
-            return LookupRefusal::Unavailable;
-        };
-        if let Err(stop) = serve(until) {
-            return stop.into();
+/// Why the `arx-lookup` service stopped. A refused connection never stops
+/// it. Labels carry no account values, paths or peer identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// A refusal no later connection can clear: no enrollment, lost own
+    /// custody of the enrolled view, or a ledger whose every slot is held by
+    /// an attempt that never rotates out.
+    Refused(LookupRefusal),
+    /// The listener could not be bound, failed, or the wait for the next
+    /// connection lost its clock.
+    Listener,
+    /// `NOTIFY_SOCKET` was set but readiness could not be delivered.
+    Readiness,
+    /// The process's own credentials changed or could not be rechecked.
+    Credentials,
+}
+
+impl Stopped {
+    /// A fixed label for diagnostics.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Refused(refusal) => refusal.label(),
+            Self::Listener => "listener",
+            Self::Readiness => "readiness",
+            Self::Credentials => "credentials",
+        }
+    }
+}
+
+/// The `arx-lookup` process around the service loop.
+pub trait Host {
+    /// Called exactly once, after the endpoint is bound and listening and
+    /// before the first accept. `false` stops the service before it serves.
+    fn ready(&mut self) -> bool;
+    /// Recheck the process's own credentials after every connection.
+    fn healthy(&mut self) -> bool;
+}
+
+/// Each accepted connection starts a fresh service horizon of this length.
+/// The candidate's absolute request deadline must fall inside it.
+pub(super) const WINDOW: Ns = 60 * 1_000_000_000;
+
+// A refusal that no later connection can clear ends the service. Every other
+// refusal belongs to one connection, which has already been closed, and an
+// unauthenticated peer never reaches a ledger slot (`Runtime::begin`).
+fn fatal(stop: &Stop) -> bool {
+    matches!(stop, Stop::Enrollment | Stop::Custody)
+}
+
+impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_, K, M, C, T> {
+    /// Serve exchanges one at a time. A refused, malformed or unauthorized
+    /// connection is closed and the loop continues. It stops only when the
+    /// next horizon is unavailable, on a [`fatal`] refusal, an exhausted
+    /// ledger, or a failed health check. `SIGTERM` keeps its default action.
+    pub(in super::super) fn serve_loop(
+        &mut self,
+        mut horizon: impl FnMut(&mut Self) -> Observation<Ns>,
+        mut serve: impl FnMut(&mut Self, Ns) -> Checked<()>,
+        mut healthy: impl FnMut(&mut Self) -> Option<Stopped>,
+    ) -> Stopped {
+        loop {
+            let Ok(until) = horizon(self) else {
+                return Stopped::Listener;
+            };
+            match serve(self, until) {
+                Err(stop) if fatal(&stop) => return Stopped::Refused(stop.into()),
+                Err(_) if self.exhausted() => {
+                    return Stopped::Refused(LookupRefusal::Unavailable);
+                }
+                Ok(()) | Err(_) => {}
+            }
+            if let Some(stopped) = healthy(self) {
+                return stopped;
+            }
         }
     }
 }
 
 /// The `arx-lookup` service body after its own entry checks pass. At `d2-1`
 /// no release generation enrolls the service, so it refuses before binding
-/// [`ENDPOINT`] or reading any account or manager state.
+/// [`ENDPOINT`], reading any account or manager state, or signalling
+/// readiness. The D2-2 switch replaces `enrolled` with the production
+/// enrollment and hands it to [`service::activate`].
 #[must_use]
-pub fn run() -> LookupRefusal {
+pub fn run(host: &mut impl Host) -> Stopped {
+    let _ = host;
     match enrolled() {
         Ok(never) => match never {},
-        Err(refusal) => refusal,
+        Err(refusal) => Stopped::Refused(refusal),
     }
 }
 
 fn enrolled() -> Result<std::convert::Infallible, LookupRefusal> {
     Err(LookupRefusal::NotEnrolled)
+}
+
+/// The dormant production activation over the native kernel transport.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in super::super) mod service {
+    use super::super::native_transport::{Monotonic, NativeKernel, Pidfd};
+    use super::super::{Candidate, Missing, Pins, Role};
+    use super::{
+        Call, Checked, Clock, Custody, Host, Manager, Ns, Observation, Qualification, Runtime,
+        Stopped, WINDOW,
+    };
+
+    /// What the release generation enrolls for the production service. The
+    /// candidate is static `arxd`, so it is enrolled as root.
+    pub(in super::super::super) struct Enrollment<'a, M, C, F> {
+        pub(in super::super::super) pins: Pins<'a>,
+        pub(in super::super::super) manager: M,
+        pub(in super::super::super) custody: C,
+        /// A fresh qualification for each authenticated request.
+        pub(in super::super::super) qualify: F,
+    }
+
+    /// Bind the fixed endpoint, signal readiness, then serve until a stop.
+    /// Order: enrolled pins, bind and listen, readiness, first accept.
+    pub(in super::super::super) fn activate<M, C, Q, F>(
+        enrollment: Enrollment<'_, M, C, F>,
+        host: &mut impl Host,
+    ) -> Stopped
+    where
+        M: Manager<Pidfd>,
+        C: Custody<Pidfd>,
+        Q: Qualification,
+        F: FnMut(Call<'_>) -> Observation<Q>,
+    {
+        let Enrollment {
+            pins,
+            manager,
+            custody,
+            mut qualify,
+        } = enrollment;
+        let Ok(kernel) = NativeKernel::production_service() else {
+            return Stopped::Listener;
+        };
+        start(
+            Runtime::enrolled(
+                Role::Service,
+                pins,
+                Candidate::Root,
+                (kernel, manager, custody, Monotonic),
+            ),
+            host,
+            |rt, until| rt.serve(until, &mut qualify),
+        )
+    }
+
+    // Everything after the bind, shared with the tests' own listener.
+    pub(super) fn start<'a, M: Manager<Pidfd>, C: Custody<Pidfd>>(
+        runtime: Checked<Runtime<'a, NativeKernel, M, C, Monotonic>>,
+        host: &mut impl Host,
+        serve: impl FnMut(&mut Runtime<'a, NativeKernel, M, C, Monotonic>, Ns) -> Checked<()>,
+    ) -> Stopped {
+        let mut runtime = match runtime {
+            Ok(runtime) => runtime,
+            Err(stop) => return Stopped::Refused(stop.into()),
+        };
+        if !runtime.kernel.listening() {
+            return Stopped::Listener;
+        }
+        if !host.ready() {
+            return Stopped::Readiness;
+        }
+        runtime.serve_loop(
+            |rt| {
+                rt.kernel.await_connection()?;
+                Monotonic.now()?.checked_add(WINDOW).ok_or(Missing)
+            },
+            serve,
+            |rt| {
+                if !rt.kernel.listening() {
+                    Some(Stopped::Listener)
+                } else if !host.healthy() {
+                    Some(Stopped::Credentials)
+                } else {
+                    None
+                }
+            },
+        )
+    }
 }
 
 // The tests use the native kernel transport, which exists only on these

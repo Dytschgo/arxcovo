@@ -2,7 +2,9 @@
 //!
 //! PID 1 starts it from `arx-lookup.service` as the static `arx-lookup`
 //! identity. It checks its own credentials first. At `d2-1` no release
-//! generation enrolls it, so it then refuses before binding its endpoint.
+//! generation enrolls it, so it then refuses before binding its endpoint or
+//! signalling readiness. Once enrolled it serves until stopped: a refused
+//! connection never ends it, and `SIGTERM` keeps its default action.
 //! Diagnostics are fixed labels without IDs, paths or account values.
 #![forbid(unsafe_code)]
 
@@ -10,31 +12,17 @@ use std::process::ExitCode;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn run() -> u8 {
-    use arxd::service::account_lookup::{self, LookupRefusal};
+    use arxd::service::account_lookup;
     if cfg!(target_feature = "crt-static") {
         return refuse(arx_lookup::Refusal::Libc);
     }
-    if let Err(refusal) = linux::status()
-        .and_then(|facts| arx_lookup::check(&facts))
-        .and_then(linux::kernel_agrees)
-    {
-        return refuse(refusal);
-    }
-    let stopped = account_lookup::run();
+    let uid = match linux::credentials() {
+        Ok(uid) => uid,
+        Err(refusal) => return refuse(refusal),
+    };
+    let stopped = account_lookup::run(&mut linux::Process { uid });
     eprintln!("arx-lookup: stopped service={}", stopped.label());
-    // A distinct status per class, 80..=89. Exhaustive on purpose.
-    80 + match stopped {
-        LookupRefusal::NotEnrolled => 0,
-        LookupRefusal::Unavailable => 1,
-        LookupRefusal::Expired => 2,
-        LookupRefusal::Peer => 3,
-        LookupRefusal::Malformed => 4,
-        LookupRefusal::Stale => 5,
-        LookupRefusal::Custody => 6,
-        LookupRefusal::Unverified => 7,
-        LookupRefusal::Disagreement => 8,
-        LookupRefusal::Ineligible => 9,
-    }
+    linux::status_of(stopped)
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
@@ -49,9 +37,21 @@ fn refuse(refusal: arx_lookup::Refusal) -> u8 {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod linux {
-    use arx_lookup::{Facts, Refusal, STATUS_LIMIT, parse};
-    use rustix::{fs::fstatfs, process};
-    use std::{fs::File, io::Read};
+    use arx_lookup::{Facts, READY, Readiness, Refusal, STATUS_LIMIT, parse};
+    use arxd::service::account_lookup::{Host, LookupRefusal, Stopped};
+    use rustix::{
+        fs::fstatfs,
+        net::{self, AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType},
+        process,
+    };
+    use std::{
+        fs::File,
+        io::Read,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt},
+        },
+    };
 
     const PROC_SUPER_MAGIC: rustix::fs::FsWord = 0x9fa0;
 
@@ -70,7 +70,7 @@ mod linux {
     }
 
     /// The kernel's own credential calls must report the same identity.
-    pub(super) fn kernel_agrees(uid: u32) -> Result<(), Refusal> {
+    pub(super) fn kernel_agrees(uid: u32) -> Result<u32, Refusal> {
         let ids = [
             process::getuid().as_raw(),
             process::geteuid().as_raw(),
@@ -78,9 +78,200 @@ mod linux {
             process::getegid().as_raw(),
         ];
         if ids == [uid; 4] {
-            Ok(())
+            Ok(uid)
         } else {
             Err(Refusal::Status)
+        }
+    }
+
+    /// Every entry check, in order. The same checks rerun after each
+    /// connection.
+    pub(super) fn credentials() -> Result<u32, Refusal> {
+        status()
+            .and_then(|facts| arx_lookup::check(&facts))
+            .and_then(kernel_agrees)
+    }
+
+    /// Send one `READY=1` datagram. Any short or failed send refuses.
+    pub(super) fn send_ready(address: &SocketAddrUnix) -> bool {
+        let Ok(fd) = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        ) else {
+            return false;
+        };
+        matches!(
+            net::sendto(&fd, READY, SendFlags::NOSIGNAL, address),
+            Ok(sent) if sent == READY.len()
+        )
+    }
+
+    /// Unset `NOTIFY_SOCKET` sends nothing. Otherwise it must name the fixed
+    /// system notification socket, a root-owned socket node, and the send
+    /// must complete.
+    pub(super) fn ready(value: Option<&[u8]>) -> bool {
+        match arx_lookup::readiness(value) {
+            Some(Readiness::Unmanaged) => true,
+            Some(Readiness::Notify) => {
+                let path = arx_lookup::NOTIFY_PATH;
+                let Ok(node) = std::fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if !node.file_type().is_socket() || node.uid() != 0 || node.gid() != 0 {
+                    return false;
+                }
+                SocketAddrUnix::new(path).is_ok_and(|address| send_ready(&address))
+            }
+            None => false,
+        }
+    }
+
+    /// The service's process hooks. `uid` is the identity admitted at entry.
+    pub(super) struct Process {
+        pub(super) uid: u32,
+    }
+
+    impl Host for Process {
+        fn ready(&mut self) -> bool {
+            let value = std::env::var_os("NOTIFY_SOCKET");
+            ready(value.as_deref().map(OsStrExt::as_bytes))
+        }
+
+        fn healthy(&mut self) -> bool {
+            credentials() == Ok(self.uid)
+        }
+    }
+
+    /// A distinct status per stop class: 80..=89 for refusals (exhaustive
+    /// on purpose), then 90..=92.
+    pub(super) fn status_of(stopped: Stopped) -> u8 {
+        match stopped {
+            Stopped::Refused(refusal) => {
+                80 + match refusal {
+                    LookupRefusal::NotEnrolled => 0,
+                    LookupRefusal::Unavailable => 1,
+                    LookupRefusal::Expired => 2,
+                    LookupRefusal::Peer => 3,
+                    LookupRefusal::Malformed => 4,
+                    LookupRefusal::Stale => 5,
+                    LookupRefusal::Custody => 6,
+                    LookupRefusal::Unverified => 7,
+                    LookupRefusal::Disagreement => 8,
+                    LookupRefusal::Ineligible => 9,
+                }
+            }
+            Stopped::Listener => 90,
+            Stopped::Readiness => 91,
+            Stopped::Credentials => 92,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::BTreeSet;
+
+        fn scratch() -> std::path::PathBuf {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "arx-lookup-notify-{}-{}-{nanos}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn ready_datagram_reaches_a_listening_notify_socket() {
+            let dir = scratch();
+            let path = dir.join("notify");
+            let listener = net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::DGRAM,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            let address = SocketAddrUnix::new(path.as_os_str().as_bytes()).unwrap();
+            net::bind(&listener, &address).unwrap();
+            assert!(send_ready(&address));
+            let mut buffer = [0u8; 64];
+            let (read, _) =
+                net::recv(&listener, &mut buffer[..], net::RecvFlags::DONTWAIT).unwrap();
+            assert_eq!(&buffer[..read], READY);
+            drop(listener);
+            // Nothing listens any more: the send must refuse.
+            assert!(!send_ready(&address));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn ready_refuses_an_unsendable_or_invalid_notify_socket() {
+            assert!(ready(None));
+            let missing = scratch();
+            let path = missing.join("absent");
+            assert!(!send_ready(
+                &SocketAddrUnix::new(path.as_os_str().as_bytes()).unwrap()
+            ));
+            std::fs::remove_dir_all(missing).unwrap();
+            // Refused before any socket is opened. The fixed path itself is
+            // not exercised here: on a systemd test host it would notify PID 1.
+            for bad in [&b""[..], b"@notify", b"/tmp/notify", b"relative"] {
+                assert!(!ready(Some(bad)));
+            }
+        }
+
+        #[test]
+        fn stop_statuses_are_distinct_and_keep_the_d2_1_refusal() {
+            let all = [
+                Stopped::Refused(LookupRefusal::NotEnrolled),
+                Stopped::Refused(LookupRefusal::Unavailable),
+                Stopped::Refused(LookupRefusal::Expired),
+                Stopped::Refused(LookupRefusal::Peer),
+                Stopped::Refused(LookupRefusal::Malformed),
+                Stopped::Refused(LookupRefusal::Stale),
+                Stopped::Refused(LookupRefusal::Custody),
+                Stopped::Refused(LookupRefusal::Unverified),
+                Stopped::Refused(LookupRefusal::Disagreement),
+                Stopped::Refused(LookupRefusal::Ineligible),
+                Stopped::Listener,
+                Stopped::Readiness,
+                Stopped::Credentials,
+            ];
+            let statuses: BTreeSet<u8> = all.iter().map(|s| status_of(*s)).collect();
+            assert_eq!(statuses, (80..=92).collect());
+            let labels: BTreeSet<&str> = all.iter().map(|s| s.label()).collect();
+            assert_eq!(labels.len(), all.len());
+            assert_eq!(status_of(Stopped::Refused(LookupRefusal::NotEnrolled)), 80);
+        }
+
+        #[test]
+        fn d2_1_service_stops_unenrolled_without_signalling_readiness() {
+            struct Spy(usize);
+            impl Host for Spy {
+                fn ready(&mut self) -> bool {
+                    self.0 += 1;
+                    true
+                }
+                fn healthy(&mut self) -> bool {
+                    self.0 += 1;
+                    true
+                }
+            }
+            let mut spy = Spy(0);
+            assert_eq!(
+                arxd::service::account_lookup::run(&mut spy),
+                Stopped::Refused(LookupRefusal::NotEnrolled)
+            );
+            assert_eq!(spy.0, 0);
         }
     }
 }

@@ -27,5 +27,5 @@ mod transport_uapi;
 
 /// The `arx-lookup` binary's entry into the audited exchange (ADR 0101).
 pub mod account_lookup {
-    pub use super::account_exchange::production::{ENDPOINT, LookupRefusal, run};
+    pub use super::account_exchange::production::{ENDPOINT, Host, LookupRefusal, Stopped, run};
 }
