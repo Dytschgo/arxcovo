@@ -537,10 +537,35 @@ mod imp {
         tracking: bool,
         /// The one non-empty `InvocationID` any observation reported.
         invocation: Option<[u8; 16]>,
-        /// The proof of this plan passed.
-        proved: bool,
-        /// The receipt bytes the proof accepted; `None` is no receipt.
-        proven: Option<Vec<u8>>,
+        /// What the passed proof of this plan established; `None` is no proof.
+        proof: Option<Proof>,
+    }
+    /// The state root as one passed post-stop proof saw it. An existing root
+    /// stays held, with its identity, until the retirement of the same plan.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    enum Proof {
+        /// No state root existed.
+        NoStateDir,
+        /// The held state root `(dev, ino)` held no receipt.
+        EmptyDir { dir: File, dev: u64, ino: u64 },
+        /// The held state root `(dev, ino)` held exactly these receipt bytes
+        /// in the file with inode `file` on the same device.
+        Receipt {
+            dir: File,
+            dev: u64,
+            ino: u64,
+            receipt: Vec<u8>,
+            file: u64,
+        },
+    }
+    #[cfg(any(target_os = "linux", test))]
+    impl Proof {
+        fn receipt(&self) -> Option<&[u8]> {
+            match self {
+                Self::Receipt { receipt, .. } => Some(receipt),
+                Self::NoStateDir | Self::EmptyDir { .. } => None,
+            }
+        }
     }
     impl Evidence {
         /// A failed or unsuccessful result is never cleared by a later reset,
@@ -648,13 +673,7 @@ mod imp {
                 return Err(Error::Layout);
             }
             let (unit, _) = self.observe_unit()?;
-            let (current, committing) = match self.fs.receipt_root(self.layout.state())? {
-                Some(dir) => (
-                    self.fs.receipt_in(&dir)?.map(|(_, bytes)| bytes),
-                    self.fs.committing(&dir)?,
-                ),
-                None => (None, false),
-            };
+            let (proof, committing) = self.fs.proof(self.layout.state())?;
             let runtime_clean = self
                 .fs
                 .runtime_clean(self.layout.endpoint().parent().ok_or(Error::Layout)?)?;
@@ -662,31 +681,28 @@ mod imp {
             receipt::verify(&Observation {
                 settled: unit.settled(),
                 manager_invocation: self.evidence.invocation.or(unit.invocation),
-                receipt: current.as_deref(),
+                receipt: proof.receipt(),
                 generation,
                 runtime_clean,
                 committing,
             })
             .map_err(|_| Error::Manager)?;
-            self.evidence.proved = true;
-            self.evidence.proven = current;
+            self.evidence.proof = Some(proof);
             Ok(())
         }
         /// The last step of a Linux uninstall: retire exactly the receipt the
-        /// proof of this plan accepted, or flush the absence it proved.
+        /// proof of this plan accepted, or flush the absence it proved, in the
+        /// state root that proof held.
         #[cfg(any(target_os = "linux", test))]
         fn retire_post_stop(&mut self) -> Result<(), Error> {
             if self.layout.platform() != Platform::Linux {
                 return Err(Error::Layout);
             }
-            if !std::mem::take(&mut self.evidence.proved) {
+            let Some(proof) = self.evidence.proof.take() else {
                 return Err(Error::Manager);
-            }
-            let proven = self.evidence.proven.take();
+            };
             self.fs
-                .retire_receipt(self.layout.state(), proven.as_deref(), |dir| {
-                    self.runner.flush(dir)
-                })
+                .retire_receipt(self.layout.state(), proof, |dir| self.runner.flush(dir))
         }
         pub(super) fn status(&mut self) -> Result<Status, Error> {
             let (q, a) = self.observe()?;
@@ -752,44 +768,82 @@ mod imp {
                 Err(_) => Err(Error::Permissions),
             }
         }
-        /// Unlink the receipt only when it still holds exactly the `proven`
-        /// bytes, then `flush` the root. This is one atomic transition: a
-        /// crash leaves either the proven receipt, which the same outgoing
-        /// generation proves again on retry, or none. A plan that proved
-        /// absence flushes the held root again, so an earlier retirement
-        /// whose flush failed or never ran becomes durable before success; a
-        /// root that never existed holds nothing to flush. A proven receipt
-        /// or root that vanished before retirement refuses.
+        /// The state root and receipt the proof sees, and whether a commit
+        /// guard is in that root. An existing root is held with its identity.
+        fn proof(&self, state: &Path) -> Result<(Proof, bool), Error> {
+            let Some(dir) = self.receipt_root(state)? else {
+                return Ok((Proof::NoStateDir, false));
+            };
+            let root = dir.metadata().map_err(|_| Error::Permissions)?;
+            let (dev, ino) = (root.dev(), root.ino());
+            let current = self.receipt_in(&dir)?;
+            let committing = self.committing(&dir)?;
+            let proof = match current {
+                None => Proof::EmptyDir { dir, dev, ino },
+                Some((file, receipt)) => Proof::Receipt {
+                    file: file.metadata().map_err(|_| Error::Permissions)?.ino(),
+                    dir,
+                    dev,
+                    ino,
+                    receipt,
+                },
+            };
+            Ok((proof, committing))
+        }
+        /// Retire what `proof` established. The state root name must still
+        /// identify the held root, without a commit guard. A proven receipt is
+        /// unlinked only while it is still the same file with exactly the
+        /// proven bytes, then the held root is flushed: a crash leaves either
+        /// the proven receipt, which the same outgoing generation proves again
+        /// on retry, or none. Proven receipt absence flushes the held root
+        /// again, so an earlier retirement whose flush failed or never ran
+        /// becomes durable before success. A root that never existed holds
+        /// nothing to flush, but one that appeared since refuses. A vanished
+        /// or replaced root, or a vanished, replaced or new receipt, refuses.
         fn retire_receipt(
             &self,
             state: &Path,
-            proven: Option<&[u8]>,
+            proof: Proof,
             flush: impl FnOnce(&File) -> Result<(), Error>,
         ) -> Result<(), Error> {
             use crate::service::post_stop_receipt::RECEIPT;
-            let Some(dir) = self.receipt_root(state)? else {
-                return if proven.is_none() {
-                    Ok(())
-                } else {
-                    Err(Error::Manager)
-                };
+            let (dir, dev, ino, proven) = match proof {
+                Proof::NoStateDir => {
+                    return match self.receipt_root(state) {
+                        Ok(None) => Ok(()),
+                        Ok(Some(_)) | Err(_) => Err(Error::Manager),
+                    };
+                }
+                Proof::EmptyDir { dir, dev, ino } => (dir, dev, ino, None),
+                Proof::Receipt {
+                    dir,
+                    dev,
+                    ino,
+                    receipt,
+                    file,
+                } => (dir, dev, ino, Some((receipt, file))),
             };
-            let Some((file, bytes)) = self.receipt_in(&dir)? else {
-                return if proven.is_none() {
-                    flush(&dir)
-                } else {
-                    Err(Error::Manager)
-                };
-            };
-            if proven != Some(bytes.as_slice()) {
+            let named = self.receipt_root(state)?.ok_or(Error::Manager)?;
+            let now = named.metadata().map_err(|_| Error::Permissions)?;
+            if (now.dev(), now.ino()) != (dev, ino) || self.committing(&dir)? {
                 return Err(Error::Manager);
             }
-            let leaf = name(RECEIPT)?;
-            self.same(&dir, &leaf, &file)?;
-            if crate::unix_ffi::unlinkat(dir.as_fd(), &leaf, 0).is_err() {
-                return Err(Error::Permissions);
+            match (proven, self.receipt_in(&dir)?) {
+                (None, None) => flush(&dir),
+                (Some((receipt, inode)), Some((file, bytes))) => {
+                    let own = file.metadata().map_err(|_| Error::Permissions)?;
+                    if bytes != receipt || own.ino() != inode {
+                        return Err(Error::Manager);
+                    }
+                    let leaf = name(RECEIPT)?;
+                    self.same(&dir, &leaf, &file)?;
+                    if crate::unix_ffi::unlinkat(dir.as_fd(), &leaf, 0).is_err() {
+                        return Err(Error::Permissions);
+                    }
+                    flush(&dir)
+                }
+                _ => Err(Error::Manager),
             }
-            flush(&dir)
         }
         /// No `.arxd-*` activation residue and no `arxd.sock` in the runtime
         /// directory. An absent directory is clean; a huge one refuses.

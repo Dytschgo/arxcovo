@@ -612,35 +612,214 @@ fn scripted_retirement_requires_the_proven_receipt() {
     put(&m, RECEIPT, &done);
     assert_eq!(m.execute(&[Operation::RetirePostStop]), Err(Error::Manager));
     assert_eq!(receipt(&m), Some(done.clone()));
-    // A receipt replaced after the proof is kept.
-    let (dir, mut m) = manager_units(Platform::Linux, vec![stopped(true, None)], vec![]);
+    let (dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
     layout(&m);
-    put(&m, RECEIPT, &done);
-    m.execute(&[Operation::PostStopSettled]).unwrap();
-    std::fs::remove_file(state_path(&dir, &m).join(RECEIPT)).unwrap();
-    put(&m, RECEIPT, &other);
-    let retire = |m: &Manager, proven: Option<&[u8]>| {
-        m.fs.retire_receipt(m.layout.state(), proven, |dir| m.runner.flush(dir))
+    let state = state_path(&dir, &m);
+    let proof = |m: &Manager| m.fs.proof(m.layout.state()).unwrap().0;
+    let retire = |m: &Manager, proof: Proof| {
+        m.fs.retire_receipt(m.layout.state(), proof, |d| m.runner.flush(d))
     };
-    assert_eq!(retire(&m, Some(done.as_slice())), Err(Error::Manager));
+    // A receipt replaced after the proof is kept.
+    put(&m, RECEIPT, &done);
+    let proven = proof(&m);
+    std::fs::remove_file(state.join(RECEIPT)).unwrap();
+    put(&m, RECEIPT, &other);
+    assert_eq!(retire(&m, proven), Err(Error::Manager));
     assert_eq!(receipt(&m), Some(other.clone()));
-    // A receipt that appeared after a never-activated proof is kept too.
-    assert_eq!(retire(&m, None), Err(Error::Manager));
+    // So is the same bytes in a different file.
+    let proven = proof(&m);
+    put(&m, "alias", &other);
+    std::fs::rename(state.join("alias"), state.join(RECEIPT)).unwrap();
+    assert_eq!(retire(&m, proven), Err(Error::Manager));
     assert_eq!(receipt(&m), Some(other.clone()));
-    // The proven receipt is unlinked and the root flushed.
-    retire(&m, Some(other.as_slice())).unwrap();
+    // A receipt that appeared after a proof of its absence is kept too.
+    std::fs::remove_file(state.join(RECEIPT)).unwrap();
+    let absent = proof(&m);
+    assert!(matches!(absent, Proof::EmptyDir { .. }));
+    put(&m, RECEIPT, &other);
+    assert_eq!(retire(&m, absent), Err(Error::Manager));
+    assert_eq!(receipt(&m), Some(other.clone()));
+    // Any commit guard at retirement keeps the proven receipt.
+    let proven = proof(&m);
+    put(&m, COMMITTING, b"");
+    assert_eq!(retire(&m, proven), Err(Error::Manager));
+    assert_eq!(receipt(&m), Some(other.clone()));
+    std::fs::remove_file(state.join(COMMITTING)).unwrap();
+    // The proven receipt is unlinked and the held root flushed, and fails
+    // with that flush.
+    fail_flush(&mut m, true);
+    assert_eq!(retire(&m, proof(&m)), Err(Error::Permissions));
+    assert_eq!(receipt(&m), None);
+    put(&m, RECEIPT, &other);
+    fail_flush(&mut m, false);
+    retire(&m, proof(&m)).unwrap();
     assert_eq!(receipt(&m), None);
     // A proven receipt that vanished is not a retirement.
-    assert_eq!(retire(&m, Some(other.as_slice())), Err(Error::Manager));
+    put(&m, RECEIPT, &other);
+    let proven = proof(&m);
+    std::fs::remove_file(state.join(RECEIPT)).unwrap();
+    assert_eq!(retire(&m, proven), Err(Error::Manager));
     // Proven absence flushes the held root and fails with its flush.
-    retire(&m, None).unwrap();
+    retire(&m, proof(&m)).unwrap();
     fail_flush(&mut m, true);
-    assert_eq!(retire(&m, None), Err(Error::Permissions));
-    // A root that never existed holds nothing to flush, but a proven
-    // receipt there vanished with it.
-    std::fs::remove_dir_all(state_path(&dir, &m)).unwrap();
-    retire(&m, None).unwrap();
-    assert_eq!(retire(&m, Some(other.as_slice())), Err(Error::Manager));
+    assert_eq!(retire(&m, proof(&m)), Err(Error::Permissions));
+    // A root that never existed holds nothing to flush; one that appeared
+    // after that proof refuses.
+    std::fs::remove_dir_all(&state).unwrap();
+    let never = proof(&m);
+    assert!(matches!(never, Proof::NoStateDir));
+    retire(&m, never).unwrap();
+    let never = proof(&m);
+    fail_flush(&mut m, false);
+    layout(&m);
+    assert_eq!(retire(&m, never), Err(Error::Manager));
+    // A proven receipt whose root vanished refuses.
+    put(&m, RECEIPT, &other);
+    let proven = proof(&m);
+    std::fs::remove_dir_all(&state).unwrap();
+    assert_eq!(retire(&m, proven), Err(Error::Manager));
+}
+/// Astra R3, in both generation orders: an outgoing uninstall retry whose
+/// proof held an existing state root without a receipt flushes exactly that
+/// root before success. The state root renamed aside before the retirement,
+/// or replaced there by an empty private directory, refuses even when no
+/// flush would fail; an intact root succeeds or fails with its flush, and a
+/// fresh retry over the restored root finishes.
+#[test]
+fn scripted_absent_receipt_retry_retires_only_in_the_held_state_root() {
+    for (outgoing, incoming) in [(OUTGOING, INCOMING), (INCOMING, OUTGOING)] {
+        for cut in [Cut::AfterUnlink, Cut::FailedFlush] {
+            for change in ["intact failing", "intact", "renamed aside", "replaced"] {
+                let label = format!(
+                    "{:02x} -> {:02x} {cut:?} {change}",
+                    outgoing[0], incoming[0]
+                );
+                let (dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+                installed(&m);
+                layout(&m);
+                put(&m, RECEIPT, &record(INVOCATION, outgoing).done());
+                let uninstall = plan(&m, Action::Uninstall);
+                let (retire, before) = uninstall.split_last().unwrap();
+                assert!(retire == &Operation::RetirePostStop, "{label}");
+                let seen = stopped(true, Some(INVOCATION));
+                script(&mut m, outgoing, vec![seen; 5], 3);
+                // 1. The retiring unlink is interrupted or its flush fails.
+                if matches!(cut, Cut::FailedFlush) {
+                    fail_flush(&mut m, true);
+                    assert_eq!(m.execute(&uninstall), Err(Error::Permissions), "{label}");
+                } else {
+                    m.execute(before).unwrap();
+                    let state = state_path(&dir, &m);
+                    std::fs::remove_file(state.join(RECEIPT)).unwrap();
+                }
+                assert_eq!(receipt(&m), None, "{label}");
+                // 2. The retry with a reset manager proves receipt absence in
+                // the existing state root, through the reload.
+                script(&mut m, outgoing, vec![settled_unit(Query::Absent); 5], 1);
+                m.evidence = Evidence {
+                    tracking: true,
+                    ..Evidence::default()
+                };
+                for op in before {
+                    m.apply(op).unwrap();
+                }
+                assert!(
+                    matches!(m.evidence.proof, Some(Proof::EmptyDir { .. })),
+                    "{label}"
+                );
+                // 3. The state root changes before the retirement.
+                let state = state_path(&dir, &m);
+                let aside = state.with_file_name("aside");
+                let expected = match change {
+                    "intact failing" => {
+                        fail_flush(&mut m, true);
+                        Err(Error::Permissions)
+                    }
+                    "intact" => {
+                        fail_flush(&mut m, false);
+                        Ok(())
+                    }
+                    "renamed aside" => {
+                        std::fs::rename(&state, &aside).unwrap();
+                        fail_flush(&mut m, true);
+                        Err(Error::Manager)
+                    }
+                    _ => {
+                        std::fs::rename(&state, &aside).unwrap();
+                        // A safe private root without a receipt, but another one.
+                        m.fs.directory(m.layout.state(), 0o700).unwrap();
+                        assert_eq!(receipt(&m), None, "{label}");
+                        fail_flush(&mut m, false);
+                        Err(Error::Manager)
+                    }
+                };
+                assert_eq!(m.apply(retire), expected, "{label}");
+                if expected.is_err() {
+                    // A fresh retry over the restored root finishes.
+                    if aside.exists() {
+                        if state.exists() {
+                            std::fs::remove_dir(&state).unwrap();
+                        }
+                        std::fs::rename(&aside, &state).unwrap();
+                    }
+                    script(&mut m, outgoing, vec![settled_unit(Query::Absent); 5], 1);
+                    fail_flush(&mut m, false);
+                    m.execute(&uninstall).unwrap();
+                }
+                assert_eq!(receipt(&m), None, "{label}");
+                assert_eq!(
+                    m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
+                    Artifact::Absent,
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+/// A whole outgoing uninstall whose state root never existed retires
+/// nothing and needs no flush; a state root that appears between its proof
+/// and its retirement refuses, and a fresh retry then flushes that root.
+#[test]
+fn scripted_never_created_state_root_retires_without_a_flush() {
+    for generation in [OUTGOING, INCOMING] {
+        let label = format!("{:02x}", generation[0]);
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+        installed(&m);
+        let uninstall = plan(&m, Action::Uninstall);
+        script(&mut m, generation, vec![stopped(true, None); 5], 3);
+        fail_flush(&mut m, true);
+        assert_eq!(m.execute(&uninstall), Ok(()), "{label}");
+        assert_eq!(
+            m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
+            Artifact::Absent,
+            "{label}"
+        );
+        // Mid-plan appearance.
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+        installed(&m);
+        let uninstall = plan(&m, Action::Uninstall);
+        let (retire, before) = uninstall.split_last().unwrap();
+        script(&mut m, generation, vec![stopped(true, None); 5], 3);
+        m.evidence = Evidence {
+            tracking: true,
+            ..Evidence::default()
+        };
+        for op in before {
+            m.apply(op).unwrap();
+        }
+        assert!(
+            matches!(m.evidence.proof, Some(Proof::NoStateDir)),
+            "{label}"
+        );
+        layout(&m);
+        assert_eq!(m.apply(retire), Err(Error::Manager), "{label}");
+        // The retry proves absence in that root and fails with its flush.
+        script(&mut m, generation, vec![settled_unit(Query::Absent); 5], 1);
+        fail_flush(&mut m, true);
+        assert_eq!(m.execute(&uninstall), Err(Error::Permissions), "{label}");
+        script(&mut m, generation, vec![settled_unit(Query::Absent); 5], 1);
+        m.execute(&uninstall).unwrap();
+    }
 }
 /// ADR 0101 step 2 in both generation orders: a receipt this plan proved
 /// that vanishes, alone or with its state root, between the proof and the
