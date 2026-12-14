@@ -409,7 +409,7 @@ impl<'h> Bus<'h> {
         }
     }
 
-    /// SASL `EXTERNAL` for UID 0 with `NEGOTIATE_UNIX_FD`, then `BEGIN`.
+    /// SASL `EXTERNAL` for UID 0, then `NEGOTIATE_UNIX_FD` and `BEGIN` together.
     #[cfg_attr(
         all(arx_entry_text, not(test)),
         unsafe(link_section = ".text.arx_entry")
@@ -426,7 +426,13 @@ impl<'h> Bus<'h> {
             return Err(Refuse::BusAuth);
         }
         self.start += len;
-        self.send_all(b"NEGOTIATE_UNIX_FD\r\n", -1)?;
+        // `BEGIN` travels with `NEGOTIATE_UNIX_FD`, as sd-bus's own client
+        // sends it (systemd v259.5 `bus-socket.c:745-769`): PID 1 is RUNNING
+        // before it answers `AGREE_UNIX_FD`. A separate `BEGIN` can share one
+        // read with the first call, whose pidfd then arrives while PID 1 is
+        // still authenticating; `bus-socket.c:671,584-588` fails that read
+        // with `-EIO` and drops the connection.
+        self.send_all(b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n", -1)?;
         let len = self.sasl_line()?;
         let agreed = match crate::text::sub(self.unread(), 0, len) {
             Some(line) => eq(line, b"AGREE_UNIX_FD\r\n"),
@@ -439,7 +445,7 @@ impl<'h> Bus<'h> {
         if self.start != self.end {
             return Err(Refuse::BusAuth); // the server spoke out of turn
         }
-        self.send_all(b"BEGIN\r\n", -1)
+        Ok(())
     }
 
     /// Discard `total` bytes of a message, streaming past the buffer.

@@ -74,6 +74,13 @@ pub(crate) type PropKey = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 pub(crate) type Hook = Box<dyn FnMut(&mut Server, &Call, usize) -> Action>;
 
+/// One bus transfer entry made, as the kernel accepted or returned it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Wire {
+    Sent(Vec<u8>),
+    Received(Vec<u8>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Nul,
@@ -135,6 +142,8 @@ pub(crate) struct Server {
     pub passed: Vec<i64>,
     /// Every SASL line entry sent.
     pub sasl: Vec<Vec<u8>>,
+    /// Every successful `send` and `recv` on the bus, in order.
+    pub wire: Vec<Wire>,
     phase: Phase,
     inbuf: Vec<u8>,
     outbox: VecDeque<u8>,
@@ -178,6 +187,7 @@ impl Server {
             calls: Vec::new(),
             passed: Vec::new(),
             sasl: Vec::new(),
+            wire: Vec::new(),
             phase: Phase::Nul,
             inbuf: Vec::new(),
             outbox: VecDeque::new(),
@@ -833,6 +843,7 @@ impl Host {
         } else {
             data.len().min(w.bus.send_limit)
         };
+        w.bus.wire.push(Wire::Sent(data[..n].to_vec()));
         w.bus.receive(&data[..n], passed);
         n as i64
     }
@@ -857,6 +868,7 @@ impl Host {
             n = n.min(w.bus.fragment);
         }
         let chunk: Vec<u8> = w.bus.outbox.drain(..n).collect();
+        w.bus.wire.push(Wire::Received(chunk.clone()));
         write(buf, &chunk) as i64
     }
 

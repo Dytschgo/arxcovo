@@ -6,7 +6,7 @@ use std::vec;
 use std::vec::Vec;
 
 use super::dbus::{self, Head, Val};
-use super::mock::{Action, Server};
+use super::mock::{Action, Server, Wire};
 use super::{Fixture, INVOCATION, PID, accepts, invocation_bytes, refuses};
 use crate::Token;
 use crate::host::PeerCred;
@@ -62,6 +62,39 @@ fn the_client_speaks_only_the_fixed_protocol() {
                 assert_eq!(call.unix_fds, 0);
             }
         }
+    }
+}
+
+/// `BEGIN` goes out with `NEGOTIATE_UNIX_FD` in one write, before entry reads
+/// `AGREE_UNIX_FD`, so the first call (carrying the pidfd) can never share a
+/// PID 1 read with `BEGIN` while PID 1 is still authenticating.
+#[test]
+fn begin_is_pipelined_with_negotiate_unix_fd() {
+    for f in both_roles() {
+        let (result, h) = f.run();
+        assert!(result.is_ok(), "{result:?}");
+        let w = h.w.borrow();
+        assert_eq!(
+            w.bus.wire[..4],
+            [
+                Wire::Sent(b"\0AUTH EXTERNAL 30\r\n".to_vec()),
+                Wire::Received(w.bus.ok_line.clone()),
+                Wire::Sent(b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n".to_vec()),
+                Wire::Received(b"AGREE_UNIX_FD\r\n".to_vec()),
+            ]
+        );
+        // The next write is the first D-Bus call, not a separate `BEGIN`.
+        match &w.bus.wire[4] {
+            Wire::Sent(call) => assert_eq!(call.first(), Some(&b'l'), "{call:?}"),
+            other @ Wire::Received(_) => panic!("expected the first call, got {other:?}"),
+        }
+        let begins = w
+            .bus
+            .wire
+            .iter()
+            .filter(|t| matches!(t, Wire::Sent(d) if d.windows(5).any(|x| x == b"BEGIN")))
+            .count();
+        assert_eq!(begins, 1);
     }
 }
 

@@ -182,6 +182,17 @@ class Driver(unittest.TestCase):
         self.has('if ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL) < 0 '
                  '{ return fail("setoptions"); }')
 
+    def test_begin_is_pipelined_with_auth(self):
+        # One write carries AUTH and BEGIN before `OK` is read, and no lone
+        # BEGIN follows: a separate BEGIN can share a PID 1 read with the first
+        # call and strand it (systemd v259.5 bus-socket.c:432-447).
+        connect = FLAT.split("fnconnect()->io::Result<Bus>{")[1].split("fncall(")[0]
+        pipelined = flat('s.write_all(b"\\0AUTH EXTERNAL 30\\r\\nBEGIN\\r\\n")?;')
+        self.assertEqual(connect.count(pipelined), 1, connect)
+        self.assertLess(connect.index(pipelined), connect.index(flat("read_line(&mut s)?")))
+        self.assertEqual(connect.count("write_all("), 1, connect)
+        self.assertEqual(SOURCE.count("BEGIN\\r\\n"), 1)
+
     def test_std_only_and_bounded(self):
         self.assertNotIn("extern crate", SOURCE)
         uses = re.findall(r"^use ([a-z_]+)::", SOURCE, re.M)
