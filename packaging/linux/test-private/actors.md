@@ -39,20 +39,35 @@ resolved against the verified cgroup2 mount root one component at a time without
 following links or crossing mounts, the launch module
 (`crates/arxd/src/service/launch/actor_leaf.rs`) creates and pins:
 
-| Node | Owner | Contract |
-| --- | --- | --- |
-| `<unit>` | root | no processes; `cgroup.subtree_control` exactly `cpu cpuset memory pids`, read back |
-| `<unit>/supervisor` | root | the main PID; never changed by the launch |
-| `<unit>/.control` | root | PID 1's post-stop; never changed by the launch |
-| `<unit>/actor` | root | internal node; the same four controllers, read back; equal effective CPU and memory-node sets |
-| `<unit>/actor/process` | root | the stage's `actor_leaf`: an empty, childless `domain` with no subtree controllers before birth |
-| `<unit>/actor/workloads` | installing owner | the delegated workload branch |
+| Node | Owner | Mode | Contract |
+| --- | --- | --- | --- |
+| `<unit>` | root | searchable | no processes; `cgroup.subtree_control` exactly `cpu cpuset memory pids`, read back |
+| `<unit>/supervisor` | root | | the main PID; never changed by the launch |
+| `<unit>/.control` | root | | PID 1's post-stop; never changed by the launch |
+| `<unit>/actor` | root | `0711` | internal node; the same four controllers, read back; equal effective CPU and memory-node sets |
+| `<unit>/actor/process` | root | `0700` | the stage's `actor_leaf`: an empty, childless `domain` with no subtree controllers before birth |
+| `<unit>/actor/workloads` | root, then installing owner | `0700`, then `0711` | the delegated workload branch |
 
-The owner receives exactly the `actor/workloads` directory, its `cgroup.procs`,
-`cgroup.threads` and `cgroup.subtree_control`, and `actor/cgroup.procs`, the
-common-ancestor file the kernel requires for an actor-to-workload move. The unit
-root, `actor`, `actor/process` and all their other control files stay root's, so
-the owner never holds a mutable parent of the actor's leaf. Because
+Custody has two phases. Preparation creates, pins and verifies the tree with
+every directory and control file root's and no owner grant, so root control
+holds through B1 birth and final Role 4 authentication. Only after that does the
+C2 controller hand over the workload branch. The owner then receives exactly the
+`cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control` of
+`actor/workloads`, `actor/cgroup.procs` (the common-ancestor file the kernel
+requires for an actor-to-workload move) and, last, the `actor/workloads`
+directory itself. Every granted file is opened through the same constrained
+resolution as other operations and checked for the pinned mount and device
+before its owner changes on that handle; a refused check changes nothing. The
+unit root, `actor`, `actor/process` and all their other control files stay
+root's, so the owner never holds a mutable parent of the actor's leaf.
+
+The packaged `UMask=0077` makes every new cgroup directory `0700`, and the
+supervisor has no DAC override or read-search capability. Each created
+directory's mode is therefore set on its held handle and read back: `actor`
+gives search only, so the owner reaches its grants; `workloads` stays root's
+`0700` while the supervisor looks up its files, and after handover keeps other
+search so the supervisor can re-verify the delegation without read or write
+access. The service umask and capabilities are unchanged. Because
 `actor/cgroup.procs` also lets the owner move the actor into a workload leaf,
 exact live membership and exclusivity are checked at registration and every use
 (PR C2/C3); a held directory alone proves neither. An existing `actor` subtree

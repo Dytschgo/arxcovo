@@ -127,9 +127,11 @@ Golden vector: with B1 bytes `00…1f` and `arxd` bytes `20…3f`, the preimage 
 `5f40233a51788cda09da5cf8acc47d5bf50644dfa32825a7eb915340533373e5`.
 
 The reader refuses a closure that is not the closure of the staged B1 and the
-release's `arxd`. The launch also derives it independently from the verified
-`release.sha256` and compares it at startup and at staged use. The daemon never
-generates the stage. Roles 1 and 2, the unit, its drop-ins, environment profiles
+release's `arxd`. PR C1 provides the helpers that derive the closure
+independently from the verified `release.sha256` and compare it with the staged
+value; the C2 launch controller wires that comparison into pre-start and
+staged-use enforcement, and until then nothing enforces it at those points. The
+daemon never generates the stage. Roles 1 and 2, the unit, its drop-ins, environment profiles
 and lookup are bound separately.
 
 ## Owner enrollment record (`owner-enrollment.v1`, 364 bytes, little endian)

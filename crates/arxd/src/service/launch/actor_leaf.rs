@@ -7,22 +7,36 @@
 //! <unit>/                 root; +cpu +cpuset +memory +pids; no processes
 //! <unit>/supervisor/      root; DelegateSubgroup, the main PID (never touched here)
 //! <unit>/.control/        root; PID 1's post-stop (never touched here)
-//! <unit>/actor/           root internal node; the same four controllers
-//! <unit>/actor/process/   root domain leaf: empty before birth, childless, no controllers
-//! <unit>/actor/workloads/ the owner's delegated workload branch
+//! <unit>/actor/           root internal node 0711; the same four controllers
+//! <unit>/actor/process/   root domain leaf 0700: empty before birth, childless, no controllers
+//! <unit>/actor/workloads/ root 0700 until handover, then the owner's delegated branch 0711
 //! ```
 //!
-//! The unit root, `actor`, `actor/process` and every control file of theirs stay
-//! root-controlled, so the owner never holds a mutable parent of the actor's leaf. The owner
-//! receives exactly the directory and `cgroup.procs`, `cgroup.threads` and
-//! `cgroup.subtree_control` of `actor/workloads`, plus `actor/cgroup.procs`: the common
-//! ancestor file the kernel requires for an actor → workload move. That file also lets the
-//! owner move the actor into a workload leaf, so live membership and exclusivity are a
-//! registration and per-use check (C2/C3), never assumed from these pins. Teardown is the
-//! root-owned `actor/cgroup.kill` through the held pin, then recursive `populated 0`; the
-//! supervisor never removes a directory in the delegated space and never adopts a stale
-//! subtree. The relative leaf from the stage is a fixed typed value, never a path prefix
-//! or a peer credential.
+//! Custody has two phases. [`prepare`] builds, pins and verifies the tree with every
+//! directory and control file root's and no owner grant: root control holds through B1
+//! birth and final Role 4 authentication (Astra D2-2 PR C review §3). Only then does C2
+//! call [`PreparedActorLeaf::delegate_workloads`], which grants the owner exactly the
+//! `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control` of `actor/workloads`,
+//! `actor/cgroup.procs` (the common ancestor file the kernel requires for an actor →
+//! workload move) and, last, the `actor/workloads` directory itself. The unit root, `actor`,
+//! `actor/process` and their other control files stay root-controlled, so the owner never
+//! holds a mutable parent of the actor's leaf. `actor/cgroup.procs` also lets the owner move
+//! the actor into a workload leaf, so live membership and exclusivity are a registration
+//! and per-use check (C2/C3), never assumed from these pins.
+//!
+//! The packaged `UMask=0077` narrows every `mkdirat` to 0700, and the supervisor holds no
+//! `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH`. Every created directory therefore has its
+//! mode set on the held handle and read back: `actor` gives group and other search only,
+//! so the owner reaches its delegated files; `workloads` stays root's while the supervisor
+//! still looks up its files by name, and after handover keeps other search so the
+//! supervisor can re-verify the delegation without read or write access. Ownership changes
+//! use a handle from the same constrained resolution as every other operation, checked for
+//! the pinned mount and device before the change and named again after it.
+//!
+//! Teardown is the root-owned `actor/cgroup.kill` through the held pin, then recursive
+//! `populated 0`; the supervisor never removes a directory in the delegated space and never
+//! adopts a stale subtree. The relative leaf from the stage is a fixed typed value, never a
+//! path prefix or a peer credential.
 //!
 //! Shared R4/M3 hierarchy setup keeps `+memory +pids`; only this module enables the four.
 //! Dormant: no caller creates the tree until the C2 launch controller. Linux behaviour is
@@ -62,6 +76,17 @@ const ROOT_FILES: [&str; 4] = [
     "cgroup.subtree_control",
     "cgroup.kill",
 ];
+/// `actor`: root `rwx`, group and other search only (the owner's route to its grants).
+pub(crate) const ACTOR_MODE: u32 = 0o711;
+/// `actor/process` always, and `actor/workloads` until handover: root only.
+pub(crate) const PRIVATE_MODE: u32 = 0o700;
+/// `actor/workloads` after handover: owner `rwx`; other search keeps the supervisor's
+/// name lookups for re-verification without read or write.
+pub(crate) const WORKLOADS_MODE: u32 = 0o711;
+/// Group and other search: the owner may reach a root directory as either.
+const SEARCH: u32 = 0o011;
+const GROUP_OTHER_WRITE: u32 = 0o022;
+const OWNER_WRITE: u32 = 0o200;
 
 /// One cgroup name: nonempty, at most 255 bytes, not `.`/`..`, no `/` or NUL, not a
 /// `cgroup.` control-file name, printable ASCII.
@@ -133,7 +158,7 @@ pub(crate) enum Kind {
     Other,
 }
 
-/// What a no-follow `statx` reports for one object.
+/// What `statx` reports for one object resolved without links or mount crossings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Meta {
     pub(crate) node: Node,
@@ -143,23 +168,38 @@ pub(crate) struct Meta {
     pub(crate) mode: u32,
 }
 
-/// The kernel operations the custody needs. Implementations must open one component at a
-/// time relative to a held directory, never follow links or cross mounts, bound every read,
-/// and report `Ok(None)` only for a proven-absent child.
+/// The kernel operations the custody needs. Implementations resolve one component at a
+/// time relative to a held directory (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`), never use a path-based stat or ownership
+/// call, require a cgroup2 object, bound every read, and report `Ok(None)` only for a
+/// proven-absent child. The caller has no DAC override: lookups need search permission.
 pub(crate) trait CgroupTree {
     type Dir;
+    /// One control file opened through the constrained resolution, for a change on it.
+    type File;
     /// The cgroup2 mount root, checked as a cgroup2 filesystem and a mount root.
     fn root(&self) -> std::io::Result<Self::Dir>;
     fn open_dir(&self, parent: &Self::Dir, name: &str) -> std::io::Result<Option<Self::Dir>>;
-    /// `mkdirat` mode 0755; an existing name is an error.
+    /// `mkdirat` mode 0755, narrowed by the process umask (packaged `UMask=0077`: 0700);
+    /// the caller sets and reads back the required mode. An existing name is an error.
     fn make_dir(&self, parent: &Self::Dir, name: &str) -> std::io::Result<()>;
+    /// `statx` of the held directory itself.
     fn meta(&self, dir: &Self::Dir) -> std::io::Result<Meta>;
-    fn meta_at(&self, dir: &Self::Dir, file: &str) -> std::io::Result<Meta>;
+    /// `statx` of one named child or control file through a constrained path-only handle.
+    fn meta_at(&self, dir: &Self::Dir, name: &str) -> std::io::Result<Meta>;
     fn is_cgroup2(&self, dir: &Self::Dir) -> std::io::Result<bool>;
     fn read(&self, dir: &Self::Dir, file: &str) -> std::io::Result<Vec<u8>>;
     fn write(&self, dir: &Self::Dir, file: &str, bytes: &[u8]) -> std::io::Result<()>;
-    /// `fchown` of the directory itself (`None`) or a no-follow `chownat` of one file.
-    fn chown(&self, dir: &Self::Dir, file: Option<&str>, owner: (u32, u32)) -> std::io::Result<()>;
+    /// Opens one control file read-only through the constrained resolution.
+    fn open_file(&self, dir: &Self::Dir, file: &str) -> std::io::Result<Self::File>;
+    /// `statx` of an opened control file.
+    fn file_meta(&self, file: &Self::File) -> std::io::Result<Meta>;
+    /// `fchown` of an opened control file.
+    fn chown_file(&self, file: &Self::File, owner: (u32, u32)) -> std::io::Result<()>;
+    /// `fchown` of the held directory itself.
+    fn chown_dir(&self, dir: &Self::Dir, owner: (u32, u32)) -> std::io::Result<()>;
+    /// `fchmod` of the held directory itself.
+    fn chmod_dir(&self, dir: &Self::Dir, mode: u32) -> std::io::Result<()>;
     /// Names of the child directories (bounded).
     fn children(&self, dir: &Self::Dir) -> std::io::Result<Vec<String>>;
 }
@@ -167,9 +207,10 @@ pub(crate) trait CgroupTree {
 /// Which custody step refused. Every refusal leaves launch unavailable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Refusal {
-    /// Not a cgroup2 mount root, or a root owner.
+    /// Not a searchable cgroup2 mount root, or a root owner.
     Root,
-    /// The unit path does not resolve as root-owned directories on the root's mount.
+    /// The unit path does not resolve as searchable root-owned directories on the root's
+    /// mount and device.
     Unit,
     /// The supervisor subgroup is missing or not root-owned.
     Supervisor,
@@ -181,7 +222,8 @@ pub(crate) enum Refusal {
     Cpuset,
     /// The process leaf is not an empty, childless domain without subtree controllers.
     Process,
-    /// Ownership differs from the exact delegation contract.
+    /// Ownership, identity or access mode differs from the exact contract of this phase,
+    /// or setting it failed.
     Delegation,
     /// A walked name no longer resolves to its held object.
     Drift,
@@ -189,8 +231,9 @@ pub(crate) enum Refusal {
     Populated,
 }
 
-/// The held M1 tree and the identities pinned at creation.
-pub(crate) struct HeldActorTree<D> {
+/// The held M1 directories and the identities pinned at creation. On its own it supports
+/// only teardown ([`kill`], [`drained`]); the phase types add birth and verification.
+pub(crate) struct ActorTree<D> {
     unit_path: UnitCgroup,
     owner: (u32, u32),
     root: Node,
@@ -202,11 +245,7 @@ pub(crate) struct HeldActorTree<D> {
     workloads: (D, Node),
 }
 
-impl<D> HeldActorTree<D> {
-    /// The held process leaf directory: the only `CLONE_INTO_CGROUP` target (C2).
-    pub(crate) fn process(&self) -> &D {
-        &self.process.0
-    }
+impl<D> ActorTree<D> {
     /// `(unit, supervisor, actor, process, workloads)` identities.
     pub(crate) fn nodes(&self) -> [Node; 5] {
         [
@@ -216,6 +255,107 @@ impl<D> HeldActorTree<D> {
             self.process.1,
             self.workloads.1,
         ]
+    }
+}
+
+/// Phase 1: the root-only tree. Every directory and control file is root's and the owner
+/// holds no grant. C2 births B1 into [`Self::process`] and calls
+/// [`Self::delegate_workloads`] only after final Role 4 authentication.
+pub(crate) struct PreparedActorLeaf<D>(ActorTree<D>);
+
+/// Phase 2: the tree after the narrow workload handover.
+pub(crate) struct DelegatedActorLeaf<D>(ActorTree<D>);
+
+/// A refused handover: the first [`Refusal`] and the held tree, for teardown only.
+pub(crate) struct Refused<D> {
+    pub(crate) refusal: Refusal,
+    pub(crate) tree: Box<ActorTree<D>>,
+}
+
+/// Which ownership contract a verification requires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Grants {
+    /// Root-only: phase 1.
+    Closed,
+    /// The four delegated files and the workloads directory belong to the owner.
+    Open,
+}
+
+impl<D> PreparedActorLeaf<D> {
+    /// The held process leaf directory: the only `CLONE_INTO_CGROUP` target (C2).
+    pub(crate) fn process(&self) -> &D {
+        &self.0.process.0
+    }
+
+    pub(crate) fn tree(&self) -> &ActorTree<D> {
+        &self.0
+    }
+
+    /// Per-use custody check of the root-only tree. It does not establish membership
+    /// (C2/C3 do, from the spawn pidfd and registration).
+    ///
+    /// # Errors
+    ///
+    /// The first [`Refusal`].
+    pub(crate) fn verify<T: CgroupTree<Dir = D>>(&self, t: &T) -> Result<(), Refusal> {
+        verify(t, &self.0, Grants::Closed)
+    }
+
+    /// [`Self::verify`], and the leaf has no process yet: the state required before birth.
+    ///
+    /// # Errors
+    ///
+    /// The first [`Refusal`].
+    pub(crate) fn verify_unborn<T: CgroupTree<Dir = D>>(&self, t: &T) -> Result<(), Refusal> {
+        self.verify(t)?;
+        let p = &self.0.process.0;
+        check(
+            text(t, p, "cgroup.procs", Refusal::Process)?.is_empty()
+                && text(t, p, "cgroup.threads", Refusal::Process)?.is_empty(),
+            Refusal::Process,
+        )
+    }
+
+    /// Phase 2, for C2 after B1 birth and final Role 4 authentication only. Re-verifies the
+    /// root-only tree, opens and checks every granted file before the first change, grants
+    /// the files on those handles and names each again, then sets the workloads mode and
+    /// owner on its held handle last, and verifies the whole delegated contract.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`]: the first [`Refusal`] with the held tree for teardown. A refusal before
+    /// the first change leaves every grant closed.
+    pub(crate) fn delegate_workloads<T: CgroupTree<Dir = D>>(
+        self,
+        t: &T,
+    ) -> Result<DelegatedActorLeaf<D>, Refused<D>> {
+        match hand_over(t, &self.0) {
+            Ok(()) => Ok(DelegatedActorLeaf(self.0)),
+            Err(refusal) => Err(Refused {
+                refusal,
+                tree: Box::new(self.0),
+            }),
+        }
+    }
+}
+
+impl<D> DelegatedActorLeaf<D> {
+    /// The held process leaf directory.
+    pub(crate) fn process(&self) -> &D {
+        &self.0.process.0
+    }
+
+    pub(crate) fn tree(&self) -> &ActorTree<D> {
+        &self.0
+    }
+
+    /// Per-use custody check of the delegated tree. It does not establish membership.
+    ///
+    /// # Errors
+    ///
+    /// The first [`Refusal`].
+    pub(crate) fn verify<T: CgroupTree<Dir = D>>(&self, t: &T) -> Result<(), Refusal> {
+        verify(t, &self.0, Grants::Open)
     }
 }
 
@@ -253,19 +393,56 @@ fn four() -> BTreeSet<String> {
     CONTROLLERS.iter().map(|&c| c.to_owned()).collect()
 }
 
-/// A root-owned directory on `mount`, not writable by group or other.
+/// The object is on the pinned cgroup2 mount and device.
+fn on_root(m: &Meta, root: Node) -> bool {
+    m.node.mount == root.mount && m.node.dev == root.dev
+}
+
+/// A root-owned directory on the pinned mount, not writable by group or other.
+fn is_root_dir(m: &Meta, root: Node) -> bool {
+    m.kind == Kind::Directory && on_root(m, root) && m.uid == 0 && m.mode & GROUP_OTHER_WRITE == 0
+}
+
+/// A root-owned control file on the pinned mount, not writable by group or other.
+fn is_root_file(m: &Meta, root: Node) -> bool {
+    m.kind == Kind::Regular && on_root(m, root) && m.uid == 0 && m.mode & GROUP_OTHER_WRITE == 0
+}
+
+/// A delegated control file on the pinned mount: the owner's user and group, writable by
+/// the owner and by nobody else.
+fn is_owner_file(m: &Meta, root: Node, owner: (u32, u32)) -> bool {
+    m.kind == Kind::Regular
+        && on_root(m, root)
+        && (m.uid, m.gid) == owner
+        && m.mode & OWNER_WRITE != 0
+        && m.mode & GROUP_OTHER_WRITE == 0
+}
+
 fn root_dir<T: CgroupTree>(
     t: &T,
     dir: &T::Dir,
-    mount: u64,
+    root: Node,
     refusal: Refusal,
 ) -> Result<Node, Refusal> {
     let m = t.meta(dir).map_err(|_| refusal)?;
-    check(
-        m.kind == Kind::Directory && m.node.mount == mount && m.uid == 0 && m.mode & 0o022 == 0,
-        refusal,
-    )?;
+    check(is_root_dir(&m, root), refusal)?;
     Ok(m.node)
+}
+
+/// One control file meets the contract: root's, or the owner's when `owner` is given.
+fn file_ok<T: CgroupTree>(
+    t: &T,
+    dir: &T::Dir,
+    file: &str,
+    root: Node,
+    owner: Option<(u32, u32)>,
+) -> Result<(), Refusal> {
+    let m = t.meta_at(dir, file).map_err(|_| Refusal::Delegation)?;
+    let ok = match owner {
+        None => is_root_file(&m, root),
+        Some(owner) => is_owner_file(&m, root, owner),
+    };
+    check(ok, Refusal::Delegation)
 }
 
 fn child<T: CgroupTree>(
@@ -288,6 +465,16 @@ fn create<T: CgroupTree>(t: &T, parent: &T::Dir, name: &str) -> Result<T::Dir, R
     }
     t.make_dir(parent, name).map_err(|_| Refusal::Stale)?;
     child(t, parent, name, Refusal::Drift)
+}
+
+/// Sets `mode` on a held root-owned directory and reads it back exactly.
+fn set_mode<T: CgroupTree>(t: &T, dir: &T::Dir, node: Node, mode: u32) -> Result<(), Refusal> {
+    t.chmod_dir(dir, mode).map_err(|_| Refusal::Delegation)?;
+    let m = t.meta(dir).map_err(|_| Refusal::Delegation)?;
+    check(
+        m.node == node && m.uid == 0 && m.mode == mode,
+        Refusal::Delegation,
+    )
 }
 
 /// Enables exactly the four controllers below `dir` and reads them back.
@@ -321,110 +508,167 @@ fn effective<T: CgroupTree>(t: &T, upper: &T::Dir, lower: &T::Dir) -> Result<(),
     Ok(())
 }
 
-/// Ownership of one control file.
-fn owned<T: CgroupTree>(t: &T, dir: &T::Dir, file: &str, uid: u32) -> Result<(), Refusal> {
-    let m = t.meta_at(dir, file).map_err(|_| Refusal::Delegation)?;
+/// The exact ownership and access contract of one phase. Root keeps the unit (searchable),
+/// `actor` ([`ACTOR_MODE`]), `actor/process` ([`PRIVATE_MODE`]) and every control file
+/// except the grants. Closed: `actor/workloads` is root's at [`PRIVATE_MODE`] and no file is
+/// the owner's. Open: the owner holds `actor/workloads` (no group or other write) and
+/// exactly its three delegated files and `actor/cgroup.procs`.
+fn delegation<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>, grants: Grants) -> Result<(), Refusal> {
+    let root = h.root;
+    let u = t.meta(&h.unit.0).map_err(|_| Refusal::Delegation)?;
     check(
-        m.kind == Kind::Regular && m.uid == uid && m.mode & 0o022 == 0,
+        is_root_dir(&u, root) && u.node == h.unit.1 && u.mode & SEARCH == SEARCH,
         Refusal::Delegation,
-    )
-}
-
-/// The exact delegation contract: only `actor/workloads` (directory and its three files)
-/// and `actor/cgroup.procs` belong to the owner; every other checked object is root's.
-fn delegation<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<(), Refusal> {
-    let uid = h.owner.0;
-    for (dir, node) in [&h.unit, &h.actor, &h.process] {
+    )?;
+    for ((dir, node), mode) in [(&h.actor, ACTOR_MODE), (&h.process, PRIVATE_MODE)] {
+        let m = t.meta(dir).map_err(|_| Refusal::Delegation)?;
         check(
-            root_dir(t, dir, h.root.mount, Refusal::Delegation)? == *node,
+            is_root_dir(&m, root) && m.node == *node && m.mode == mode,
             Refusal::Delegation,
         )?;
     }
+    let granted = (grants == Grants::Open).then_some(h.owner);
     for file in ROOT_FILES {
-        owned(t, &h.unit.0, file, 0)?;
-        owned(t, &h.process.0, file, 0)?;
-        let actor_owner = if file == "cgroup.procs" { uid } else { 0 };
-        owned(t, &h.actor.0, file, actor_owner)?;
+        file_ok(t, &h.unit.0, file, root, None)?;
+        file_ok(t, &h.process.0, file, root, None)?;
+        let actor_owner = if file == "cgroup.procs" {
+            granted
+        } else {
+            None
+        };
+        file_ok(t, &h.actor.0, file, root, actor_owner)?;
     }
     let w = t.meta(&h.workloads.0).map_err(|_| Refusal::Delegation)?;
-    check(
-        w.kind == Kind::Directory && w.node == h.workloads.1 && (w.uid, w.gid) == h.owner,
-        Refusal::Delegation,
-    )?;
+    let dir_ok = w.node == h.workloads.1
+        && match grants {
+            Grants::Closed => is_root_dir(&w, root) && w.mode == PRIVATE_MODE,
+            Grants::Open => {
+                w.kind == Kind::Directory
+                    && on_root(&w, root)
+                    && (w.uid, w.gid) == h.owner
+                    && w.mode & GROUP_OTHER_WRITE == 0
+            }
+        };
+    check(dir_ok, Refusal::Delegation)?;
     for file in DELEGATED {
-        owned(t, &h.workloads.0, file, uid)?;
+        file_ok(t, &h.workloads.0, file, root, granted)?;
     }
-    owned(t, &h.workloads.0, "cgroup.kill", 0)
+    file_ok(t, &h.workloads.0, "cgroup.kill", root, None)
 }
 
-/// Creates the M1 tree beneath the manager's unit cgroup and pins every level.
+/// Creates the root-only M1 tree beneath the manager's unit cgroup and pins every level
+/// (phase 1). No ownership changes: every directory and control file stays root's.
 ///
 /// # Errors
 ///
 /// The first [`Refusal`]; partial directories stay for the manager's teardown, since the
-/// supervisor never removes a directory it may have delegated.
+/// supervisor never removes a directory in the delegated space.
 pub(crate) fn prepare<T: CgroupTree>(
     t: &T,
     unit_path: &UnitCgroup,
     owner: (u32, u32),
-) -> Result<HeldActorTree<T::Dir>, Refusal> {
+) -> Result<PreparedActorLeaf<T::Dir>, Refusal> {
     check(owner.0 != 0 && owner.1 != 0, Refusal::Root)?;
     let root = t.root().map_err(|_| Refusal::Root)?;
     check(t.is_cgroup2(&root).unwrap_or(false), Refusal::Root)?;
     let root_meta = t.meta(&root).map_err(|_| Refusal::Root)?;
-    check(root_meta.kind == Kind::Directory, Refusal::Root)?;
-    let mount = root_meta.node.mount;
+    check(
+        root_meta.kind == Kind::Directory && root_meta.mode & SEARCH == SEARCH,
+        Refusal::Root,
+    )?;
+    let pin = root_meta.node;
     let mut walk = Vec::with_capacity(unit_path.0.len());
     let mut dir = root;
     for name in &unit_path.0 {
         dir = child(t, &dir, name, Refusal::Unit)?;
-        walk.push(root_dir(t, &dir, mount, Refusal::Unit)?);
+        let m = t.meta(&dir).map_err(|_| Refusal::Unit)?;
+        // The owner must traverse every level to reach its grants.
+        check(
+            is_root_dir(&m, pin) && m.mode & SEARCH == SEARCH,
+            Refusal::Unit,
+        )?;
+        walk.push(m.node);
     }
     let unit_node = *walk.last().ok_or(Refusal::Unit)?;
     check(
         text(t, &dir, "cgroup.procs", Refusal::Unit)?.is_empty(),
         Refusal::Unit,
     )?;
-    let supervisor = child(t, &dir, SUPERVISOR, Refusal::Supervisor)?;
-    let supervisor = root_dir(t, &supervisor, mount, Refusal::Supervisor)?;
+    let supervisor = t
+        .meta_at(&dir, SUPERVISOR)
+        .map_err(|_| Refusal::Supervisor)?;
+    check(is_root_dir(&supervisor, pin), Refusal::Supervisor)?;
     let unit = dir;
     // A surviving subtree refuses before the unit is changed at all.
     check(matches!(t.open_dir(&unit, ACTOR), Ok(None)), Refusal::Stale)?;
     enable(t, &unit)?;
     let actor = create(t, &unit, ACTOR)?;
-    let actor_node = root_dir(t, &actor, mount, Refusal::Drift)?;
+    let actor_node = root_dir(t, &actor, pin, Refusal::Drift)?;
+    set_mode(t, &actor, actor_node, ACTOR_MODE)?;
     enable(t, &actor)?;
     effective(t, &unit, &actor)?;
     let process = create(t, &actor, PROCESS)?;
-    let process_node = root_dir(t, &process, mount, Refusal::Drift)?;
+    let process_node = root_dir(t, &process, pin, Refusal::Drift)?;
+    set_mode(t, &process, process_node, PRIVATE_MODE)?;
     let workloads = create(t, &actor, WORKLOADS)?;
-    let workloads_node = root_dir(t, &workloads, mount, Refusal::Drift)?;
+    let workloads_node = root_dir(t, &workloads, pin, Refusal::Drift)?;
+    set_mode(t, &workloads, workloads_node, PRIVATE_MODE)?;
     effective(t, &actor, &process)?;
-    t.chown(&workloads, None, owner)
-        .map_err(|_| Refusal::Delegation)?;
-    for file in DELEGATED {
-        t.chown(&workloads, Some(file), owner)
-            .map_err(|_| Refusal::Delegation)?;
-    }
-    t.chown(&actor, Some("cgroup.procs"), owner)
-        .map_err(|_| Refusal::Delegation)?;
-    let held = HeldActorTree {
+    let held = PreparedActorLeaf(ActorTree {
         unit_path: unit_path.clone(),
         owner,
-        root: root_meta.node,
+        root: pin,
         walk,
         unit: (unit, unit_node),
-        supervisor,
+        supervisor: supervisor.node,
         actor: (actor, actor_node),
         process: (process, process_node),
         workloads: (workloads, workloads_node),
-    };
-    verify_unborn(t, &held)?;
+    });
+    held.verify_unborn(t)?;
     Ok(held)
 }
 
+/// The phase 2 handover. See [`PreparedActorLeaf::delegate_workloads`].
+fn hand_over<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>) -> Result<(), Refusal> {
+    // Root control holds through this check: no grant exists yet.
+    verify(t, h, Grants::Closed)?;
+    let files = DELEGATED
+        .iter()
+        .map(|&file| (&h.workloads.0, file))
+        .chain([(&h.actor.0, "cgroup.procs")]);
+    // Every granted file is opened and checked before the first change.
+    let mut opened = Vec::with_capacity(DELEGATED.len() + 1);
+    for (dir, file) in files {
+        let handle = t.open_file(dir, file).map_err(|_| Refusal::Delegation)?;
+        let m = t.file_meta(&handle).map_err(|_| Refusal::Delegation)?;
+        check(
+            is_root_file(&m, h.root) && m.mode & OWNER_WRITE != 0,
+            Refusal::Delegation,
+        )?;
+        opened.push((dir, file, handle, m.node));
+    }
+    for (_, _, handle, _) in &opened {
+        t.chown_file(handle, h.owner)
+            .map_err(|_| Refusal::Delegation)?;
+    }
+    for (dir, file, _, node) in &opened {
+        let m = t.meta_at(dir, file).map_err(|_| Refusal::Delegation)?;
+        check(
+            m.node == *node && is_owner_file(&m, h.root, h.owner),
+            Refusal::Delegation,
+        )?;
+    }
+    // Last, after every lookup inside it as its root owner: the directory itself.
+    let (workloads, node) = &h.workloads;
+    set_mode(t, workloads, *node, WORKLOADS_MODE)?;
+    t.chown_dir(workloads, h.owner)
+        .map_err(|_| Refusal::Delegation)?;
+    verify(t, h, Grants::Open)
+}
+
 /// Every name from a fresh root still resolves to its held object.
-fn rewalk<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<(), Refusal> {
+fn rewalk<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>) -> Result<(), Refusal> {
     let root = t.root().map_err(|_| Refusal::Drift)?;
     check(t.is_cgroup2(&root).unwrap_or(false), Refusal::Drift)?;
     check(
@@ -439,16 +683,19 @@ fn rewalk<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<(), Refusal
             Refusal::Drift,
         )?;
     }
-    let named = |parent: &T::Dir, name: &str| -> Result<(T::Dir, Node), Refusal> {
-        let d = child(t, parent, name, Refusal::Drift)?;
-        let n = t.meta(&d).map_err(|_| Refusal::Drift)?.node;
-        Ok((d, n))
+    // Leaves are named through path-only handles: the delegated workloads directory gives
+    // the supervisor search but not read.
+    let named = |parent: &T::Dir, name: &str| -> Result<Node, Refusal> {
+        Ok(t.meta_at(parent, name).map_err(|_| Refusal::Drift)?.node)
     };
-    check(named(&dir, SUPERVISOR)?.1 == h.supervisor, Refusal::Drift)?;
-    let (actor, actor_node) = named(&dir, ACTOR)?;
-    check(actor_node == h.actor.1, Refusal::Drift)?;
-    check(named(&actor, PROCESS)?.1 == h.process.1, Refusal::Drift)?;
-    check(named(&actor, WORKLOADS)?.1 == h.workloads.1, Refusal::Drift)?;
+    check(named(&dir, SUPERVISOR)? == h.supervisor, Refusal::Drift)?;
+    let actor = child(t, &dir, ACTOR, Refusal::Drift)?;
+    check(
+        t.meta(&actor).map_err(|_| Refusal::Drift)?.node == h.actor.1,
+        Refusal::Drift,
+    )?;
+    check(named(&actor, PROCESS)? == h.process.1, Refusal::Drift)?;
+    check(named(&actor, WORKLOADS)? == h.workloads.1, Refusal::Drift)?;
     // The held handles themselves still name the pinned objects.
     for (d, n) in [&h.unit, &h.actor, &h.process, &h.workloads] {
         check(
@@ -460,14 +707,9 @@ fn rewalk<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<(), Refusal
     check(distinct.len() == 5, Refusal::Drift)
 }
 
-/// Per-use custody check: identities, controllers, a childless controller-free domain
-/// leaf and the exact delegation. It does not establish membership (C2/C3 do, from the
-/// spawn pidfd and registration).
-///
-/// # Errors
-///
-/// The first [`Refusal`].
-pub(crate) fn verify<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<(), Refusal> {
+/// Identities, controllers, a childless controller-free domain leaf and the exact
+/// ownership contract of `grants`.
+fn verify<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>, grants: Grants) -> Result<(), Refusal> {
     rewalk(t, h)?;
     for dir in [&h.unit.0, &h.actor.0] {
         check(
@@ -485,24 +727,7 @@ pub(crate) fn verify<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<
     )?;
     effective(t, &h.unit.0, &h.actor.0)?;
     effective(t, &h.actor.0, p)?;
-    delegation(t, h)
-}
-
-/// [`verify`], and the leaf has no process yet: the state required before birth.
-///
-/// # Errors
-///
-/// The first [`Refusal`].
-pub(crate) fn verify_unborn<T: CgroupTree>(
-    t: &T,
-    h: &HeldActorTree<T::Dir>,
-) -> Result<(), Refusal> {
-    verify(t, h)?;
-    check(
-        text(t, &h.process.0, "cgroup.procs", Refusal::Process)?.is_empty()
-            && text(t, &h.process.0, "cgroup.threads", Refusal::Process)?.is_empty(),
-        Refusal::Process,
-    )
+    delegation(t, h, grants)
 }
 
 /// Kills every task in the actor subtree through the held, root-owned `actor/cgroup.kill`.
@@ -512,8 +737,8 @@ pub(crate) fn verify_unborn<T: CgroupTree>(
 ///
 /// [`Refusal::Delegation`] when the kill file is not root's; [`Refusal::Populated`] when
 /// the kernel refuses the write.
-pub(crate) fn kill<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<(), Refusal> {
-    owned(t, &h.actor.0, "cgroup.kill", 0)?;
+pub(crate) fn kill<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>) -> Result<(), Refusal> {
+    file_ok(t, &h.actor.0, "cgroup.kill", h.root, None)?;
     t.write(&h.actor.0, "cgroup.kill", b"1")
         .map_err(|_| Refusal::Populated)
 }
@@ -524,7 +749,7 @@ pub(crate) fn kill<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<()
 /// # Errors
 ///
 /// [`Refusal::Populated`] for an unreadable or malformed `cgroup.events`.
-pub(crate) fn drained<T: CgroupTree>(t: &T, h: &HeldActorTree<T::Dir>) -> Result<bool, Refusal> {
+pub(crate) fn drained<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>) -> Result<bool, Refusal> {
     let events = text(t, &h.actor.0, "cgroup.events", Refusal::Populated)?;
     let mut populated = None;
     for line in events.lines() {

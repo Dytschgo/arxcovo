@@ -1,7 +1,9 @@
 //! The real cgroup2 adapter: `openat2` one component at a time beneath a held directory
-//! (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`),
-//! no-follow `statx` with the mount id, bounded reads and whole writes. Safe `rustix`
-//! wrappers only. **Unverified on real hardware.**
+//! (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`) for
+//! every lookup, including `statx` (through an `O_PATH` handle) and ownership changes
+//! (through an `O_RDONLY` handle), each checked as a cgroup2 object; bounded reads and
+//! whole writes; `fchown`/`fchmod` on held handles only. Safe `rustix` wrappers only.
+//! **Unverified on real hardware.**
 #![forbid(unsafe_code)]
 
 use super::{CgroupTree, Kind, Meta, Node};
@@ -10,7 +12,7 @@ use rustix::fs::{
 };
 use std::{
     io::{Error, ErrorKind, Result},
-    os::fd::OwnedFd,
+    os::fd::{AsFd, OwnedFd},
 };
 
 /// The unified hierarchy's conventional mount point.
@@ -75,23 +77,56 @@ fn mask() -> StatxFlags {
     StatxFlags::BASIC_STATS | StatxFlags::MNT_ID
 }
 
+fn statx_fd(fd: impl AsFd) -> Result<Meta> {
+    meta_of(&fs::statx(fd, "", AtFlags::EMPTY_PATH, mask())?)
+}
+
+fn cgroup2(fd: impl AsFd) -> Result<bool> {
+    // `f_type` is a signed word on some targets; compare its bit pattern.
+    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+    let magic = fs::fstatfs(fd)?.f_type as u64;
+    Ok(magic == CGROUP2_MAGIC)
+}
+
+/// One component beneath `dir` through the constrained resolution, on cgroup2 only.
+fn constrained(dir: &OwnedFd, name: &str, flags: OFlags) -> Result<OwnedFd> {
+    let fd = fs::openat2(
+        dir,
+        one(name)?,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        resolve(),
+    )?;
+    if !cgroup2(&fd)? {
+        return Err(invalid("not a cgroup2 object"));
+    }
+    Ok(fd)
+}
+
+fn owner((uid, gid): (u32, u32)) -> (Option<fs::Uid>, Option<fs::Gid>) {
+    (Some(fs::Uid::from_raw(uid)), Some(fs::Gid::from_raw(gid)))
+}
+
 /// The production cgroup2 tree rooted at `/sys/fs/cgroup`.
 pub(crate) struct KernelTree;
 
 impl CgroupTree for KernelTree {
     type Dir = OwnedFd;
+    type File = OwnedFd;
 
     fn root(&self) -> Result<OwnedFd> {
-        let fd = fs::openat(
+        // An absolute path cannot be `BENEATH` and crosses `/sys`; no link is followed.
+        let fd = fs::openat2(
             CWD,
             ROOT,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
         )?;
         let st = fs::statx(&fd, "", AtFlags::EMPTY_PATH, mask())?;
         let root = st.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT)
             && st.stx_attributes.contains(StatxAttributes::MOUNT_ROOT);
-        if !root || !self.is_cgroup2(&fd)? {
+        if !root || !cgroup2(&fd)? {
             return Err(invalid("not the cgroup2 mount root"));
         }
         Ok(fd)
@@ -116,33 +151,19 @@ impl CgroupTree for KernelTree {
     }
 
     fn meta(&self, dir: &OwnedFd) -> Result<Meta> {
-        meta_of(&fs::statx(dir, "", AtFlags::EMPTY_PATH, mask())?)
+        statx_fd(dir)
     }
 
-    fn meta_at(&self, dir: &OwnedFd, file: &str) -> Result<Meta> {
-        meta_of(&fs::statx(
-            dir,
-            one(file)?,
-            AtFlags::SYMLINK_NOFOLLOW,
-            mask(),
-        )?)
+    fn meta_at(&self, dir: &OwnedFd, name: &str) -> Result<Meta> {
+        statx_fd(constrained(dir, name, OFlags::PATH)?)
     }
 
     fn is_cgroup2(&self, dir: &OwnedFd) -> Result<bool> {
-        // `f_type` is a signed word on some targets; compare its bit pattern.
-        #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
-        let magic = fs::fstatfs(dir)?.f_type as u64;
-        Ok(magic == CGROUP2_MAGIC)
+        cgroup2(dir)
     }
 
     fn read(&self, dir: &OwnedFd, file: &str) -> Result<Vec<u8>> {
-        let fd = fs::openat2(
-            dir,
-            one(file)?,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-            resolve(),
-        )?;
+        let fd = constrained(dir, file, OFlags::RDONLY)?;
         let mut out = vec![0; READ_MAX + 1];
         let mut len = 0;
         loop {
@@ -160,13 +181,7 @@ impl CgroupTree for KernelTree {
     }
 
     fn write(&self, dir: &OwnedFd, file: &str, bytes: &[u8]) -> Result<()> {
-        let fd = fs::openat2(
-            dir,
-            one(file)?,
-            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-            resolve(),
-        )?;
+        let fd = constrained(dir, file, OFlags::WRONLY)?;
         // A cgroup control write is one whole record.
         if rustix::io::write(&fd, bytes)? != bytes.len() {
             return Err(invalid("short cgroup write"));
@@ -174,18 +189,26 @@ impl CgroupTree for KernelTree {
         Ok(())
     }
 
-    fn chown(&self, dir: &OwnedFd, file: Option<&str>, (uid, gid): (u32, u32)) -> Result<()> {
-        let (uid, gid) = (Some(fs::Uid::from_raw(uid)), Some(fs::Gid::from_raw(gid)));
-        match file {
-            None => Ok(fs::fchown(dir, uid, gid)?),
-            Some(file) => Ok(fs::chownat(
-                dir,
-                one(file)?,
-                uid,
-                gid,
-                AtFlags::SYMLINK_NOFOLLOW,
-            )?),
-        }
+    fn open_file(&self, dir: &OwnedFd, file: &str) -> Result<OwnedFd> {
+        constrained(dir, file, OFlags::RDONLY)
+    }
+
+    fn file_meta(&self, file: &OwnedFd) -> Result<Meta> {
+        statx_fd(file)
+    }
+
+    fn chown_file(&self, file: &OwnedFd, to: (u32, u32)) -> Result<()> {
+        let (uid, gid) = owner(to);
+        Ok(fs::fchown(file, uid, gid)?)
+    }
+
+    fn chown_dir(&self, dir: &OwnedFd, to: (u32, u32)) -> Result<()> {
+        let (uid, gid) = owner(to);
+        Ok(fs::fchown(dir, uid, gid)?)
+    }
+
+    fn chmod_dir(&self, dir: &OwnedFd, mode: u32) -> Result<()> {
+        Ok(fs::fchmod(dir, Mode::from_raw_mode(mode))?)
     }
 
     fn children(&self, dir: &OwnedFd) -> Result<Vec<String>> {

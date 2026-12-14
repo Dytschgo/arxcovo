@@ -356,8 +356,10 @@ impl PrivateStage {
     pub(in crate::service) fn launch(&self) -> crate::service::launch::LaunchPins {
         self.0.launch
     }
-    /// Domain-separated digest over every pinned asset (length, full and verity digests), both
-    /// exec closures and the enrolled QEMU distribution: the asset generation receipts bind.
+    /// Domain-separated digest over the four workload asset pins (length, full and verity
+    /// digests), the qualifier and guest exec closures and the enrolled QEMU distribution: the
+    /// asset generation receipts bind. The v3 `b1_attestor` pin and `launch_closure` are not
+    /// part of it; they travel separately in [`Self::launch`] (`LaunchPins`).
     pub(in crate::service) fn asset_generation(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let a = self.0.host_pins.assets;

@@ -24,9 +24,10 @@ pub(crate) struct ImagePin {
 /// The stage v3 launch tuple, typed end to end (stage → witness → deployment → compose).
 ///
 /// `actor_leaf` is the fixed relative leaf beneath the manager's unit cgroup. It is never
-/// joined into a path or compared as a prefix: C2 resolves the unit's manager `ControlGroup`
-/// and pins the leaf through [`actor_leaf::prepare`], and peer checks bind that held leaf,
-/// the spawn pidfd, birth and registration, not this value.
+/// joined into a path or compared as a prefix: C2 resolves the unit's manager `ControlGroup`,
+/// pins the root-only leaf through [`actor_leaf::prepare`] and hands over the workload branch
+/// only after final authentication, and peer checks bind that held leaf, the spawn pidfd,
+/// birth and registration, not this value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LaunchPins {
     pub(crate) actor_leaf: ActorLeaf,
