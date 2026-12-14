@@ -17,6 +17,15 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKER = [sys.executable, "-I", "-B", ROOT / "scripts/check-bound-sqlite.py"]
+ENTRY_VERIFIER = [sys.executable, "-I", "-B", ROOT / "tools/ci/entry_verify/verify_entry.py"]
+# The release daemon's pre-relocation entry (ADR 0101, Proof 3): every role
+# token reaches its gated body only through its sized role-gate caller.
+ENTRY_GATE = "ARX_ENTRY_ROLE_GATE"
+ENTRY_ROLE_GATES = (
+    ("arx_gated_service_run", "arx_role_gate_service_run", 1),
+    ("arx_gated_stop_cleanup", "arx_role_gate_stop_cleanup", 2),
+    ("arx_gated_b1_actor", "arx_role_gate_b1_actor", 4),
+)
 TARGET = "x86_64-unknown-linux-musl"
 BUILD = ["--package", "arxd", "--release", "--target", TARGET, "--message-format=json"]
 # The full libtest crate dominates the cold build. Keep the actual daemon and
@@ -427,6 +436,20 @@ def check_extension_link(label, candidate, work, env, *, daemon):
     print(f"PASS {label} linked SQLite VFS slots and pinned no-lookup musl provider", flush=True)
 
 
+def entry_audit_command(executable):
+    command = [*ENTRY_VERIFIER, executable, "--allow-gate-write-symbol", ENTRY_GATE]
+    for target, caller, token in ENTRY_ROLE_GATES:
+        command += ["--gated-symbol", target, "--role-gate", f"{target}={caller}:{token}"]
+    return command
+
+
+def check_entry(label, candidate, work, env):
+    # GNU objdump on PATH supplies the listing; the verifier's report stays private.
+    run(f"{label} pre-relocation entry audit", entry_audit_command(candidate.executable), work, env)
+    print(f"PASS {label} pre-relocation entry audit: _arx_entry, "
+          f"{len(ENTRY_ROLE_GATES)} sized role gates", flush=True)
+
+
 def check_unit_routes(unit):
     unit_arg = "--unit-abi=d2-1"
     binary = "/usr/local/libexec/arxcovo/arxd"
@@ -535,6 +558,7 @@ def main():
         harness = build_candidate("arxd library tests", HARNESS,
                                   metadata, work, env, compiler, test=True)
         check_pair(daemon, harness)
+        check_entry("release arxd", daemon, work, env)
         check_extension_link("release arxd", daemon, work, env, daemon=True)
         check_extension_link("arxd library tests", harness, work, env, daemon=False)
         run_tests(harness.executable, work, env)

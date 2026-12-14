@@ -426,6 +426,32 @@ class RunStaticSqlite(unittest.TestCase):
                     static.build_candidate("build", [], metadata_path, root,
                                            {"CARGO_TARGET_DIR": str(root)}, "musl-gcc", test=True)
 
+    def test_release_daemon_entry_audit_pins_all_three_role_gates(self):
+        image = Path("/scratch/target/x86_64-unknown-linux-musl/release/arxd")
+        command = static.entry_audit_command(image)
+        self.assertEqual(command[:4], [sys.executable, "-I", "-B",
+                                       static.ROOT / "tools/ci/entry_verify/verify_entry.py"])
+        self.assertEqual(command[4:], [
+            image, "--allow-gate-write-symbol", "ARX_ENTRY_ROLE_GATE",
+            "--gated-symbol", "arx_gated_service_run",
+            "--role-gate", "arx_gated_service_run=arx_role_gate_service_run:1",
+            "--gated-symbol", "arx_gated_stop_cleanup",
+            "--role-gate", "arx_gated_stop_cleanup=arx_role_gate_stop_cleanup:2",
+            "--gated-symbol", "arx_gated_b1_actor",
+            "--role-gate", "arx_gated_b1_actor=arx_role_gate_b1_actor:4",
+        ])
+        candidate = static.Candidate(image, "0" * 64, image, "0" * 64)
+        with patch.object(static, "run", return_value=b"private report") as invoke, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            static.check_entry("release arxd", candidate, "work", {"VAR": "x"})
+        invoke.assert_called_once_with("release arxd pre-relocation entry audit", command,
+                                       "work", {"VAR": "x"})
+        self.assertNotIn("private", output.getvalue())
+        self.assertIn("PASS release arxd pre-relocation entry audit", output.getvalue())
+        with patch.object(static, "run", side_effect=static.RunError("audit exited with status 1")):
+            with self.assertRaisesRegex(static.RunError, "^audit exited with status 1$"):
+                static.check_entry("release arxd", candidate, "work", {})
+
     def test_both_images_retain_the_same_sqlite_bytes(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TMP"]) as temporary:
             root = Path(temporary)

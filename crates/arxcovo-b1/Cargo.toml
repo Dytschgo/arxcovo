@@ -1,0 +1,17 @@
+[package]
+name = "arxcovo-b1"
+description = "Minimal static B1 attestor PIE for Proof 3 Role 3 (ADR 0101)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "arxcovo-b1"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+arx-entry = { path = "../arx-entry" }

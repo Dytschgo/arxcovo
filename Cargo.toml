@@ -1,6 +1,6 @@
 [workspace]
 exclude = ["vendor/libsqlite3-sys-0.35.0"]
-members = ["crates/arxd", "crates/arx-guest"]
+members = ["crates/arxd", "crates/arx-entry", "crates/arx-guest", "crates/arxcovo-b1"]
 resolver = "3"
 
 [workspace.package]
@@ -8,6 +8,15 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.95"
+
+# The pre-relocation entry (ADR 0101, Proof 3). At opt-level 1 LLVM runs no
+# loop or SLP vectorizer, so the audited entry code keeps to the integer and
+# scalar instructions that tools/ci/entry_verify/verify_entry.py admits. One
+# codegen unit keeps every entry function in one LLVM module, so inlining and
+# nounwind inference see the whole entry.
+[profile.release.package.arx-entry]
+opt-level = 1
+codegen-units = 1
 
 [patch.crates-io]
 libsqlite3-sys = { path = "vendor/libsqlite3-sys-0.35.0" }
