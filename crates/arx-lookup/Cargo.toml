@@ -11,4 +11,4 @@ rust-version.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arxd = { path = "../arxd" }
-rustix = { version = "=1.1.6", features = ["fs", "process"] }
+rustix = { version = "=1.1.6", features = ["fs", "net", "process"] }

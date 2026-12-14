@@ -1,3 +1,60 @@
+## Docs Batch 67 — main `56a57561f` (2026-12-14)
+
+**The pre-D2-2 [ADR 0101 amendment](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-14-pre-d2-2-amendment) is merged, and three more dormant D2-2 slices ([#978](https://github.com/Dytschgo/arxcovo/pull/978), [#980](https://github.com/Dytschgo/arxcovo/pull/980) and [#981](https://github.com/Dytschgo/arxcovo/pull/981)) landed at `d2-1` / `0xc1`.** Last merged PR: [#981](https://github.com/Dytschgo/arxcovo/pull/981) (`56a57561f53f264813d089312c0e8529b8eda446`, tree `cc926e5bb`). Standing auto-continue retry counter: **1 of 3 used**. Installed Linux host paths, KVM, Sentinel installed-service paths, live Proof 2 and Proof 3 on these new heads, and LH-07/08 remain **unverified on real hardware**.
+
+This batch records #977–#981. Each merge tree matched its final PR head tree. Each merged head had `agent-review` success and passed the `verify` checks on all three platforms.
+
+- [#977](https://github.com/Dytschgo/arxcovo/pull/977) (`b00e4df66`, tree `8c405b0b0`): Docs Batch 66. Claude Sonnet 5.5 high built it and Neon high [reviewed](https://github.com/Dytschgo/arxcovo/pull/977#issuecomment-7690820898) it.
+- [#979](https://github.com/Dytschgo/arxcovo/pull/979) (`0203f0d47`, tree `8ac80a71d`, fix 1 of 3): docs-only ADR 0101 amendment recording Dylan's four 2026-12-14 pre-D2-2 decisions. Claude Opus 5.5 high built it. The Astra high security and ADR review failed at [R1](https://github.com/Dytschgo/arxcovo/pull/979#issuecomment-7691890334) on three findings and passed at [R2](https://github.com/Dytschgo/arxcovo/pull/979#issuecomment-7692040831). Neon high passed [R1](https://github.com/Dytschgo/arxcovo/pull/979#issuecomment-7691902273) and [R2](https://github.com/Dytschgo/arxcovo/pull/979#issuecomment-7692040283).
+
+### D2-2 PR B1: two-profile `Manager.Version` table
+
+[#980](https://github.com/Dytschgo/arxcovo/pull/980) merged as `0c2b4d61c` (tree `ce597309f`). Claude Opus 5.5 high built it.
+
+- [`crates/arx-entry`](../crates/arx-entry) now holds a closed two-row table, `259.5-0ubuntu3` or `262.1-1-arch`, chosen by the exact Manager `Version` and returned from RIP-relative `match` arms.
+- 117 tests passed. All 194 relocations out of `.text.arx_entry` are PC-relative into `.rodata`, with no GOT or `.data.rel.ro`.
+- The Arch row was tested offline only.
+
+It passed the Astra high [ADR and pre-relocation review](https://github.com/Dytschgo/arxcovo/pull/980#issuecomment-7692614847) and the Neon high [`agent-review`](https://github.com/Dytschgo/arxcovo/pull/980#issuecomment-7692687379) on the first round. `ratchet`, `authority fence`, the hosted `arxcovo-b1` `verify_entry` step and all three `verify` checks passed.
+
+### D2-2 Slice 1c: per-task exec monitor
+
+[#978](https://github.com/Dytschgo/arxcovo/pull/978) merged as `7141e4e31` (tree `9b522b78a`, fix 1 of 3). Claude Opus 5.5 high built and fixed it.
+
+- Adds a per-task, non-inheriting `perf_event_open` monitor with `remove_on_exec` (bit 36), a read-only control-page `mmap` and a monotonic `GenerationMonitor` in [`exec_monitor.rs`](../crates/arxd/src/service/exec_monitor.rs). The hangup check after exec or exit is immediate, with no retry.
+- 19 portable unit tests, plus the [`exec_monitor_hosted`](../crates/arxd/tests/exec_monitor_hosted.rs) real-kernel binary, which has no `unsafe`.
+- Nothing in `arxd` arms it yet.
+
+Both R1 reviews failed: [Astra](https://github.com/Dytschgo/arxcovo/pull/978#issuecomment-7691804533) (the hosted test retried past the exec it was meant to catch) and [Neon](https://github.com/Dytschgo/arxcovo/pull/978#issuecomment-7691910903) (a new pedantic Clippy warning). Both R2 reviews passed ([Astra](https://github.com/Dytschgo/arxcovo/pull/978#issuecomment-7692442838), [Neon](https://github.com/Dytschgo/arxcovo/pull/978#issuecomment-7692454918)), followed by a Neon [post-sync review](https://github.com/Dytschgo/arxcovo/pull/978#issuecomment-7693159265). All three `verify` checks passed.
+
+The hosted Ubuntu job logged `exec_monitor_perf=skipped paranoid=4 errno=13`, so the four kernel pass-path cases did not run there. The coordinator reports 3 of 3 non-root Sentinel real-kernel runs logging `exec_monitor_perf=pass paranoid=2` on `7.2.15-4-omarchy`; this batch did not rerun or check them, and they do not exercise the installed service. The advisory `ratchet` check is red at `unsafe_blocks: 791 -> 795`, with `clippy_pedantic_warnings: 7 -> 7`.
+
+### D2-2 PR B0: production lookup exchange hardening
+
+[#981](https://github.com/Dytschgo/arxcovo/pull/981) merged as `56a57561f` (tree `cc926e5bb`, fix 1 of 3). Claude Opus 5.5 high built and fixed it.
+
+- Role-aware enrollment allows a UID 0 candidate only in production.
+- Peers are authenticated before any ledger slot, and a refused connection no longer stops the service.
+- Production rotates only completed records, oldest first, after their deadline. Proof 2 stays non-evicting.
+- Adds a nonblocking `READY=1` datagram to `/run/systemd/notify` only.
+- Production `Manager`, `Custody`, `Qualification` and pin sources are not implemented; the service still refuses `NotEnrolled`.
+
+Both R1 reviews failed: [Astra](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7693474375) (Proof 2's runtime had lost a guarantee, among three security blockers) and [Neon](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7693551482). Both R2 reviews passed: the mandatory [Astra security review](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7694659526), which answered yes to both owner gates (Proof 2 unweakened, and no further ADR amendment needed), and the Neon [`agent-review`](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7694681645). The [hosted Ubuntu job](https://github.com/Dytschgo/arxcovo/actions/runs/49256761427/job/151540462444) passed 214 distinct `service::owner_agreement::*` tests and 20 `arx-lookup` tests (its log has 216 `owner_agreement` `PASS` lines because nextest reprints two in its summary). All three `verify` checks, `ratchet` and `authority fence` passed.
+
+### Owner decisions and run budget
+
+The [2026-12-14 activation addendum](adr/0101-limited-root-service-handshake.md#arx-lookup-activation-and-d2-3-run-budget-addendum-2026-12-14) records:
+
+- Dylan's `arx-lookup` production activation rules, approved inside D2-2.
+- A **separate allowance for the two D2-3 frozen-commit runs** (Proof 2 with production `arx-lookup`, Proof 3 at `d2-2` / `0x1c1`). The shared retry cap stays at **1 of 3 used**, with 2 retries remaining for failures those runs find.
+- P1/B2 adapter implementation notes, gated on a per-item Astra security review. The `Restart=no`, local NSS allowlist and lookup pin notes are pre-approved under the 2026-12-12 standing rule. The CLI lookup note is an unapproved proposal, so the every-call live-comparison rule is unchanged.
+
+### In flight and remaining
+
+**In-flight preparation** (no PR was open for these when this batch was written): P1 production adapters, P2 post-stop receipts and P3 the release manifest and build script.
+
+**Remaining path:** B2, the atomic `0x1c1` / `d2-2` switch → C, B1 and M1 launch → D, Step 3c-2 (B2 witness) → D2-3 → Steps 3d and 3e → Steps 4 and 5 → Sentinel LH-07/08. TEST stays closed.
+
 ## Docs Batch 66 — main `b3c30e1c7` (2026-12-14)
 
 **Both unblocked dormant D2-2 foundation slices ([#975](https://github.com/Dytschgo/arxcovo/pull/975) and [#976](https://github.com/Dytschgo/arxcovo/pull/976)) merged at `d2-1` / `0xc1`; the D2-2 release switch awaits Dylan's 4-point pre-D2-2 [ADR 0101](adr/0101-limited-root-service-handshake.md) decision via the babysitter.** Last merged PR: [#976](https://github.com/Dytschgo/arxcovo/pull/976) (`b3c30e1c7e50568c4560b69583f4382781c56026`, tree `af3c399c3`). Standing auto-continue retry counter remains **1 of 3 used**. Installed Linux host paths, KVM, Sentinel and LH-07/08 remain **unverified on real hardware**.
