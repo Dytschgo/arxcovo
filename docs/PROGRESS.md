@@ -39,7 +39,7 @@ The hosted Ubuntu job logged `exec_monitor_perf=skipped paranoid=4 errno=13`, so
 - Adds a nonblocking `READY=1` datagram to `/run/systemd/notify` only.
 - Production `Manager`, `Custody`, `Qualification` and pin sources are not implemented; the service still refuses `NotEnrolled`.
 
-Both R1 reviews failed: [Astra](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7693474375) (Proof 2's runtime had lost a guarantee, among three security blockers) and [Neon](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7693551482). Both R2 reviews passed: the mandatory [Astra security review](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7694659526), which answered yes to both owner gates (Proof 2 unweakened, and no further ADR amendment needed), and the Neon [`agent-review`](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7694681645). The hosted Ubuntu run had 216 passing `owner_agreement` tests. All three `verify` checks, `ratchet` and `authority fence` passed.
+Both R1 reviews failed: [Astra](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7693474375) (Proof 2's runtime had lost a guarantee, among three security blockers) and [Neon](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7693551482). Both R2 reviews passed: the mandatory [Astra security review](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7694659526), which answered yes to both owner gates (Proof 2 unweakened, and no further ADR amendment needed), and the Neon [`agent-review`](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7694681645). The [hosted Ubuntu job](https://github.com/Dytschgo/arxcovo/actions/runs/49256761427/job/151540462444) passed 214 distinct `service::owner_agreement::*` tests and 20 `arx-lookup` tests (its log has 216 `owner_agreement` `PASS` lines because nextest reprints two in its summary). All three `verify` checks, `ratchet` and `authority fence` passed.
 
 ### Owner decisions and run budget
 
@@ -47,7 +47,7 @@ The [2026-12-14 activation addendum](adr/0101-limited-root-service-handshake.md#
 
 - Dylan's `arx-lookup` production activation rules, approved inside D2-2.
 - A **separate allowance for the two D2-3 frozen-commit runs** (Proof 2 with production `arx-lookup`, Proof 3 at `d2-2` / `0x1c1`). The shared retry cap stays at **1 of 3 used**, with 2 retries remaining for failures those runs find.
-- P1/B2 adapter implementation notes, pre-approved under the 2026-12-12 standing rule and gated on a per-item Astra security review.
+- P1/B2 adapter implementation notes, gated on a per-item Astra security review. The `Restart=no`, local NSS allowlist and lookup pin notes are pre-approved under the 2026-12-12 standing rule. The CLI lookup note is an unapproved proposal, so the every-call live-comparison rule is unchanged.
 
 ### In flight and remaining
 
