@@ -39,6 +39,7 @@ fn main() {
 mod hosted {
     use arxd::service::exec_monitor_for_hosted_test::{
         ExecMonitor, ExecMonitorError, GenerationMonitor, InvalidationReason, MonitorState,
+        check_invalidated_immediately,
     };
     use rustix::{
         event::{PollFd, PollFlags, Timespec, poll},
@@ -58,7 +59,7 @@ mod hosted {
         },
         process::{self, Child, Command, Stdio},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     const TEST_NAME: &str = "exec_monitor_hosted";
@@ -276,24 +277,15 @@ mod hosted {
         }
     }
 
-    /// Waits for the hangup, then checks that it never recovers.
-    fn await_hangup(mode: &str, generation: &GenerationMonitor<ExecMonitor>) {
-        let deadline = Instant::now() + STEP;
-        loop {
-            match generation.verify_before_use() {
-                Err(InvalidationReason::Hangup) => break,
-                Ok(()) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                other => panic!("{mode}: expected a hangup, got {other:?}"),
-            }
-        }
-        for _ in 0..3 {
-            assert_eq!(
-                generation.verify_before_use(),
-                Err(InvalidationReason::Hangup),
-                "{mode}: invalidation is permanent"
-            );
-        }
-        assert!(generation.is_invalidated());
+    /// Requires the hangup on the very first check after the event completed
+    /// (the new image reported `HELD`, or the task was reaped), with no
+    /// retry, then that it never recovers.
+    fn assert_hangup_immediately(mode: &str, generation: &GenerationMonitor<ExecMonitor>) {
+        assert_eq!(
+            check_invalidated_immediately(generation, InvalidationReason::Hangup),
+            Ok(()),
+            "{mode}: the first check after the event must already hang up"
+        );
     }
 
     /// A duplicate of the dead event is refused as a new monitor.
@@ -322,7 +314,7 @@ mod hosted {
         let status = case.child.wait().expect("wait for child A");
         assert!(status.success(), "{mode}: {status:?}");
         assert!(!pidfd_live(&case.pidfd), "{mode} exited");
-        await_hangup("task exit", &case.generation);
+        assert_hangup_immediately("task exit", &case.generation);
         assert_refused_after_hangup("task exit", case.spare);
         println!("exec_monitor_hosted case=permitted-child-exec ok");
         println!("exec_monitor_hosted case=task-exit ok");
@@ -334,7 +326,7 @@ mod hosted {
         send_byte(&case.channel, LIVE_ACK);
         // The new single-threaded image is running, so exec has completed.
         expect_byte(&case.channel, HELD);
-        await_hangup(mode, &case.generation);
+        assert_hangup_immediately(mode, &case.generation);
         assert!(pidfd_live(&case.pidfd), "{mode}: the process survives exec");
         let running = case.child.try_wait().expect("try_wait");
         assert!(running.is_none(), "{mode}: still running");

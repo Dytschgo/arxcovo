@@ -322,17 +322,16 @@ impl<B: MonitorBackend> GenerationMonitor<B> {
     /// Opens a generation only if arming succeeded. A refused arming yields
     /// a generation that is closed from the start and never opens.
     pub fn from_arming<E>(armed: Result<B, E>) -> Self {
-        match armed {
-            Ok(backend) => Self::new(backend),
-            Err(_) => {
-                let closed = Self {
-                    backend: None,
-                    invalidated: AtomicBool::new(false),
-                    reason: OnceLock::new(),
-                };
-                closed.invalidate(InvalidationReason::ArmingRefused);
-                closed
-            }
+        if let Ok(backend) = armed {
+            Self::new(backend)
+        } else {
+            let closed = Self {
+                backend: None,
+                invalidated: AtomicBool::new(false),
+                reason: OnceLock::new(),
+            };
+            closed.invalidate(InvalidationReason::ArmingRefused);
+            closed
         }
     }
 
@@ -385,6 +384,51 @@ impl<B: MonitorBackend> GenerationMonitor<B> {
             None
         }
     }
+}
+
+/// How a check right after a completed event differed from an immediate,
+/// permanent invalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImmediateCheckFailure {
+    /// The generation was already invalidated before the first check, so
+    /// that check could not observe the event.
+    AlreadyInvalidated(InvalidationReason),
+    /// The first check after the event returned this instead.
+    FirstCheck(Result<(), InvalidationReason>),
+    /// A repeated check returned this instead.
+    NotPermanent(Result<(), InvalidationReason>),
+}
+
+/// Checks, without any retry, that the very first `verify_before_use` after
+/// a completed event already reports `expected`, then that three repeated
+/// checks keep it.
+///
+/// Call it only after the event is known to be complete, such as the new
+/// image acknowledging that exec finished or the task being reaped. A
+/// backend that is still `Live` on that first check fails, even if it would
+/// invalidate on a later one.
+///
+/// # Errors
+///
+/// The first observation that differed.
+pub fn check_invalidated_immediately<B: MonitorBackend>(
+    generation: &GenerationMonitor<B>,
+    expected: InvalidationReason,
+) -> Result<(), ImmediateCheckFailure> {
+    if let Some(reason) = generation.recorded() {
+        return Err(ImmediateCheckFailure::AlreadyInvalidated(reason));
+    }
+    let first = generation.verify_before_use();
+    if first != Err(expected) {
+        return Err(ImmediateCheckFailure::FirstCheck(first));
+    }
+    for _ in 0..3 {
+        let repeated = generation.verify_before_use();
+        if repeated != Err(expected) || !generation.is_invalidated() {
+            return Err(ImmediateCheckFailure::NotPermanent(repeated));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(
@@ -443,7 +487,10 @@ mod linux {
     impl ControlPage {
         fn map(fd: BorrowedFd<'_>) -> Result<Self, ExecMonitorError> {
             let len = rustix::param::page_size();
-            // SAFETY: the null hint lets the kernel choose a fresh address,
+            if len == 0 {
+                return Err(ExecMonitorError::Map(libc::EINVAL));
+            }
+            // SAFETY: `len` is nonzero and the null hint lets the kernel choose a fresh address,
             // so no existing mapping is replaced. A shared read-only map of
             // one page at offset 0 of a perf event is its user control page
             // with zero data pages. This process never reads or writes it
@@ -546,6 +593,7 @@ mod linux {
         }
 
         /// One non-blocking observation of the event.
+        #[must_use]
         pub fn poll_state(&self) -> MonitorState {
             let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
             match poll(&mut fds, Some(&Timespec::default())) {
@@ -566,6 +614,7 @@ mod linux {
         }
 
         /// The event descriptor without its control page mapping.
+        #[must_use]
         pub fn into_fd(self) -> OwnedFd {
             let Self { page, fd } = self;
             drop(page);

@@ -97,8 +97,8 @@ mod exec_monitor;
 #[doc(hidden)]
 pub mod exec_monitor_for_hosted_test {
     pub use super::exec_monitor::{
-        ExecMonitor, ExecMonitorError, GenerationMonitor, InvalidationReason, MonitorBackend,
-        MonitorState,
+        ExecMonitor, ExecMonitorError, GenerationMonitor, ImmediateCheckFailure,
+        InvalidationReason, MonitorBackend, MonitorState, check_invalidated_immediately,
     };
 }
 #[cfg(unix)]

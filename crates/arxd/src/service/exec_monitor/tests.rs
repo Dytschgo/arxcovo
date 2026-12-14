@@ -1,11 +1,12 @@
 use super::{
     ATTR_DISABLED, ATTR_ENABLE_ON_EXEC, ATTR_EXCLUDE_HV, ATTR_EXCLUDE_KERNEL, ATTR_INHERIT,
     ATTR_INHERIT_THREAD, ATTR_REMOVE_ON_EXEC, ATTR_SIGTRAP, ExecMonitorError, GenerationMonitor,
-    InvalidationReason, MonitorBackend, MonitorState, PERF_FLAG_FD_CLOEXEC, PerfEventAttr,
-    classify_open_errno, classify_revents,
+    ImmediateCheckFailure, InvalidationReason, MonitorBackend, MonitorState, PERF_FLAG_FD_CLOEXEC,
+    PerfEventAttr, check_invalidated_immediately, classify_open_errno, classify_revents,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     mem::{align_of, offset_of, size_of},
 };
 
@@ -375,4 +376,85 @@ fn errors_and_reasons_render_distinctly() {
     rendered.sort();
     rendered.dedup();
     assert_eq!(rendered.len(), count);
+}
+
+/// A backend that replays a fixed script of observations, then stays on the
+/// last one.
+struct Scripted {
+    script: RefCell<VecDeque<MonitorState>>,
+    last: Cell<MonitorState>,
+}
+
+impl Scripted {
+    fn new(script: &[MonitorState]) -> Self {
+        Self {
+            script: RefCell::new(script.iter().copied().collect()),
+            last: Cell::new(MonitorState::Live),
+        }
+    }
+}
+
+impl MonitorBackend for Scripted {
+    fn poll_state(&self) -> MonitorState {
+        if let Some(next) = self.script.borrow_mut().pop_front() {
+            self.last.set(next);
+        }
+        self.last.get()
+    }
+}
+
+const HUNG_UP: MonitorState = MonitorState::Invalidated(InvalidationReason::Hangup);
+
+#[test]
+fn immediate_check_rejects_a_hangup_that_arrives_one_poll_late() {
+    // A delayed-invalidation backend: still live on the first check after
+    // the event, hung up from the second check on.
+    let generation = GenerationMonitor::new(Scripted::new(&[MonitorState::Live, HUNG_UP]));
+    assert_eq!(
+        check_invalidated_immediately(&generation, InvalidationReason::Hangup),
+        Err(ImmediateCheckFailure::FirstCheck(Ok(())))
+    );
+    // The late hangup is still latched afterwards; it was never tolerated.
+    assert_eq!(
+        generation.verify_before_use(),
+        Err(InvalidationReason::Hangup)
+    );
+}
+
+#[test]
+fn immediate_check_accepts_a_hangup_on_the_first_check() {
+    let generation = GenerationMonitor::new(Scripted::new(&[HUNG_UP, MonitorState::Live]));
+    assert_eq!(
+        check_invalidated_immediately(&generation, InvalidationReason::Hangup),
+        Ok(())
+    );
+    assert!(generation.is_invalidated());
+}
+
+#[test]
+fn immediate_check_rejects_another_first_reason() {
+    let generation = GenerationMonitor::new(Scripted::new(&[MonitorState::Invalidated(
+        InvalidationReason::Error,
+    )]));
+    assert_eq!(
+        check_invalidated_immediately(&generation, InvalidationReason::Hangup),
+        Err(ImmediateCheckFailure::FirstCheck(Err(
+            InvalidationReason::Error
+        )))
+    );
+}
+
+#[test]
+fn immediate_check_rejects_a_generation_invalidated_before_the_event() {
+    let generation = GenerationMonitor::new(Scripted::new(&[HUNG_UP]));
+    assert_eq!(
+        generation.verify_before_use(),
+        Err(InvalidationReason::Hangup)
+    );
+    assert_eq!(
+        check_invalidated_immediately(&generation, InvalidationReason::Hangup),
+        Err(ImmediateCheckFailure::AlreadyInvalidated(
+            InvalidationReason::Hangup
+        ))
+    );
 }
