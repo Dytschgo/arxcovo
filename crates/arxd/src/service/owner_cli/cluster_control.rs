@@ -187,19 +187,15 @@ impl Terminal {
 
     fn foreground(&self) -> io::Result<()> {
         let file = self.0.get_ref();
-        if termios::tcgetsid(file).is_ok_and(|session| process::getsid(None) == Ok(session))
-            && termios::tcgetpgrp(file).is_ok_and(|group| {
-                // Rustix assumes this syscall succeeds. A policy can deny it;
-                // libc's -1 then fails to match the terminal's positive group.
-                // SAFETY: getpgrp takes no arguments and returns a pid_t.
-                let current_group = unsafe { libc::getpgrp() };
-                group.as_raw_pid() == current_group
-            })
-        {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::PermissionDenied.into())
-        }
+        foreground_owned(
+            || termios::tcgetsid(file),
+            || process::getsid(None),
+            || termios::tcgetpgrp(file),
+            // Rustix assumes this syscall succeeds. A policy can deny it;
+            // libc's -1 then fails to match the terminal's positive group.
+            // SAFETY: getpgrp takes no arguments and returns a pid_t.
+            || unsafe { libc::getpgrp() },
+        )
     }
 
     async fn acquire_paste(
@@ -295,6 +291,24 @@ impl Terminal {
             }
         }
         Ok(())
+    }
+}
+
+// Each lookup runs only after the previous check passes, as in a direct
+// short-circuit expression. A negative current group never matches the
+// terminal's group, which rustix represents only as a positive pid.
+fn foreground_owned(
+    terminal_session: impl FnOnce() -> rustix::io::Result<process::Pid>,
+    session: impl FnOnce() -> rustix::io::Result<process::Pid>,
+    terminal_group: impl FnOnce() -> rustix::io::Result<process::Pid>,
+    current_group: impl FnOnce() -> libc::pid_t,
+) -> io::Result<()> {
+    if terminal_session().is_ok_and(|terminal| session() == Ok(terminal))
+        && terminal_group().is_ok_and(|group| group.as_raw_pid() == current_group())
+    {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
     }
 }
 
