@@ -549,8 +549,11 @@ must still refuse if the lookup service is unavailable.
 
 **Live comparison.** Apply this to every native `linux_owner_account` call in
 D2-2, including `from_linux_owner_request`, bound configuration revalidation
-and each `linux_owner_preflight`. Repeat even within one request. Keep unrelated
-client and dedicated lookups unchanged. A legacy UID-only configuration still
+and each `linux_owner_preflight`. Repeat even within one request. *2026-12-14 note:
+for CLI preflight processes only, `from_linux_owner_request` stays advisory;
+`arxd.service` always enforces this comparison. This narrowing is subject to the
+P1/B2 security review ([activation addendum](#arx-lookup-activation-and-d2-3-run-budget-addendum-2026-12-14)).*
+Keep unrelated client and dedicated lookups unchanged. A legacy UID-only configuration still
 cannot pass bound preflight. Keep [ADR 0091](0091-linux-owner-account-service-profile.md)
 and [ADR 0094](0094-installing-owner-execution-accounts.md) eligibility and execution fences.
 
@@ -1293,9 +1296,10 @@ generation before exec or worker threads. This refines the old-generation post-s
 rule of [packaging option A](#owner-decision-2026-12-12-d2-2-packaging-option-a) and the
 [account lookup release rules](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
 
-**Not decided here.** The `arx-lookup` ledger cap and eviction, its `Restart=` policy
-and its UID-0 peer policy remain tracked D2-2 activation items. This amendment does not
-decide them.
+**Decided later.** The `arx-lookup` ledger cap and eviction, its `Restart=` policy and
+its UID-0 peer policy were left open here. The
+[activation addendum](#arx-lookup-activation-and-d2-3-run-budget-addendum-2026-12-14)
+now records them.
 
 **Sequencing.** This amendment needs an independent cross-family security/ADR review
 and must merge before any D2-2 switch code. The auto-continue live-run cap continues
@@ -1303,6 +1307,61 @@ unchanged: **1 of 3** used, by Proof 3 (see [`docs/PROGRESS.md`](../PROGRESS.md)
 standing owner decisions). Merging this ADR starts no new allowance. Anything beyond
 this amended ADR escalates to Dylan through the babysitter. Sentinel, KVM, installed
 Linux service paths and LH-07 and LH-08 remain **unverified on real hardware**.
+
+###### `arx-lookup` activation and D2-3 run budget addendum (2026-12-14)
+
+Items 1 and 2 are Dylan's direct follow-up decisions of 2026-12-14, relayed by the
+babysitter. Item 3 is different: its notes are pre-approved through the babysitter
+under Dylan's 2026-12-12 standing rule on recommendations.
+
+**1. `arx-lookup` production activation, approved inside D2-2.** Proof 2's guarantees
+stay unweakened.
+
+- Role-aware enrollment accepts UID 0 only for an explicitly enrolled
+  `Role::Candidate` end, including when the `Service` side checks it as its peer. That
+  end must be exactly 0:0. `Role::Service` is never root. Proof 2 keeps non-root
+  enrollment and its original non-evicting ledger (`Rotation::Never`).
+- An unauthorized peer is refused before it consumes a challenge-ledger slot, and
+  `arx-lookup` keeps running. A fatal self-custody, enrollment, listener or
+  self-credential failure stops it cleanly.
+- Production `arx-lookup` rotates only the oldest completed record, and only after
+  that record's own deadline has passed, so ordinary use never halts at 256. Active
+  and aborted records never rotate.
+- `arx-lookup` signals readiness with `READY=1`, on the root-owned
+  `/run/systemd/notify` only, and orders with `arxd.service`.
+
+[#981](https://github.com/Dytschgo/arxcovo/pull/981) implements the role, peer,
+rotation and readiness-datagram behavior, dormant at `d2-1` / `0xc1`. The unit and
+ordering changes belong to the D2-2 switch. Because aborted records never rotate, a
+ledger filled by them is still exhausted.
+
+**2. D2-3 frozen-commit run budget.** The two planned qualification runs on the frozen
+D2-3 commit (Proof 2 with the production `arx-lookup`, and Proof 3 at `d2-2` / `0x1c1`)
+have a **separate allowance**. They do not count against the shared auto-continue retry
+cap. That cap stays at **1 of 3 used**, leaving 2 retries for failures those runs find,
+under the existing conditions: a cause proven offline, a fix inside this ADR and an
+independent cross-family review.
+
+**3. P1/B2 production adapter implementation notes.** Each note is gated on an
+independent Codex `gpt-6.3-astra` security review of P1/B2 that covers it item by item.
+They are not evidence of an implementation.
+
+- CLI preflight lookups (`from_linux_owner_request`) stay advisory on ordinary glibc
+  NSS (`NativeResolver`). `arxd.service` always enforces live `arx-lookup`.
+  `ExecStopPost` performs no lookup. See [Live comparison](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
+- `arx-lookup.service` keeps `Restart=no` for v1: a fatal custody or credential change
+  stops it and it stays stopped (fail closed).
+- Production `Qualification` validates `/etc/nsswitch.conf`. It permits only the local
+  `files` and `systemd` providers, with `[SUCCESS=merge]` permitted on `group`. It
+  refuses `nscd`, `sssd`, remote and unknown providers.
+- `arxd` at `0x1c1` lacks `CAP_SYS_PTRACE`, so it cannot read another UID's
+  `/proc/<pid>/exe`. It therefore pins `arx-lookup` by its systemd unit definition
+  (`ExecStart`, `User=arx-lookup`, zero drop-ins, empty capability sets) plus the
+  SHA-256 of the root-owned file on disk, verified against the compiled digest and
+  `/usr/local/libexec/arxcovo/release.sha256`. A file check does not by itself prove
+  what a running process loaded. The P1/B2 security gate must review the
+  swap-after-verify (TOCTOU) risk against the
+  [account lookup rules](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
