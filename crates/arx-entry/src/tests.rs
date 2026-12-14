@@ -12,6 +12,7 @@ mod environment;
 mod freshness;
 mod grounding;
 mod kernel;
+mod profile;
 mod roles;
 
 use std::string::String;
@@ -95,6 +96,37 @@ pub(crate) fn stop_post(start: u64) -> StopPost {
     }
 }
 
+/// One row of the two-profile `systemd` table, as the tests spell it.
+pub(crate) struct Row {
+    pub version: &'static str,
+    pub path: &'static str,
+    pub lang: &'static str,
+    /// The exact Manager `Environment`, in order.
+    pub manager: [&'static str; 2],
+}
+
+/// Row 1, the Proof 3 guest.
+pub(crate) const UBUNTU: Row = Row {
+    version: "259.5-0ubuntu3",
+    path: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+    lang: "C.UTF-8",
+    manager: [
+        "LANG=C.UTF-8",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+    ],
+};
+
+/// Row 2, Sentinel.
+pub(crate) const ARCH: Row = Row {
+    version: "262.1-1-arch",
+    path: "/usr/local/sbin:/usr/local/bin:/usr/bin",
+    lang: "en_US.UTF-8",
+    manager: [
+        "LANG=en_US.UTF-8",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
+    ],
+};
+
 /// A process image: `argv`, `envp` and the world it starts in.
 pub(crate) struct Fixture {
     pub argv: Vec<Vec<u8>>,
@@ -130,14 +162,12 @@ impl Fixture {
         w.std[1] = journal(JOURNAL_INO_1);
         w.std[2] = journal(JOURNAL_INO_2);
         let b = &mut w.bus;
+        b.set(MANAGER_OBJECT, MANAGER_IFACE, b"Version", s(UBUNTU.version));
         b.set(
             MANAGER_OBJECT,
             MANAGER_IFACE,
             b"Environment",
-            strings(&[
-                "LANG=C.UTF-8",
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
-            ]),
+            strings(&UBUNTU.manager),
         );
         b.unit("InvocationID", Val::Ay(invocation_bytes(INVOCATION)));
         b.service("Environment", strings(&[]));
@@ -171,9 +201,33 @@ impl Fixture {
         );
         f.set("MEMORY_PRESSURE_WATCH", &watch_path());
         f.set("MEMORY_PRESSURE_WRITE", "c29tZSAyMDAwMDAgMjAwMDAwMAA=");
-        f.set("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin");
-        f.set("LANG", "C.UTF-8");
+        f.set("PATH", UBUNTU.path);
+        f.set("LANG", UBUNTU.lang);
         f
+    }
+
+    /// Put this fixture on `row`: Manager `Version`, the service's `PATH`
+    /// and `LANG`, and Manager `Environment`, all from that one row.
+    pub fn on(mut self, row: &Row) -> Fixture {
+        self.version(row.version);
+        self.set("PATH", row.path);
+        self.set("LANG", row.lang);
+        self.manager_environment(&row.manager);
+        self
+    }
+
+    /// Serve this Manager `Version` string.
+    pub fn version(&mut self, version: &str) {
+        self.w
+            .bus
+            .set(MANAGER_OBJECT, MANAGER_IFACE, b"Version", s(version));
+    }
+
+    /// Serve this Manager `Environment`.
+    pub fn manager_environment(&mut self, env: &[&str]) {
+        self.w
+            .bus
+            .set(MANAGER_OBJECT, MANAGER_IFACE, b"Environment", strings(env));
     }
 
     /// A valid Role 1 world: `ExecStart` of `arxd.service` in `start`.

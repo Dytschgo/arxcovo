@@ -2,11 +2,14 @@
 //! (ADR 0101, the per-key table and "Role and freshness grounding").
 //!
 //! The order is fixed: the closed allowlist, the kernel facts (descriptor
-//! inventory, credentials, pinned values, files, cgroup, PSI, journal
-//! stream), then one Decision B1 bus session that brackets every property
-//! read between two `GetUnitByPIDFD` + `InvocationID` rounds, with
-//! `ExecStopPost` read last in Role 2. Every descriptor entry opens is closed
-//! on every path, and the inventory is checked again at the end.
+//! inventory, credentials, profile-independent pinned values, files, cgroup,
+//! PSI, journal stream), then one Decision B1 bus session that brackets every
+//! property read between two `GetUnitByPIDFD` + `InvocationID` rounds, with
+//! `ExecStopPost` read last in Role 2. The session reads Manager `Version`
+//! first, selects one row of the two-profile table from it, and only then
+//! compares `PATH`, `LANG` and Manager `Environment` with that row. Every
+//! descriptor entry opens is closed on every path, and the inventory is
+//! checked again at the end.
 
 use core::mem::MaybeUninit;
 
@@ -16,6 +19,7 @@ use crate::host::{
     AF_UNIX, EINTR, S_IFDIR, S_IFMT, S_IFREG, S_IFSOCK, SOCK_STREAM, SockOpt, Stat, Sys,
 };
 use crate::pins;
+use crate::profile::Profile;
 use crate::refuse::Refuse;
 use crate::text::{
     Id128, Stack, byte, eq, filled, find, is, parse_decimal, parse_id128_hex, put_decimal, sub,
@@ -260,7 +264,12 @@ fn credentials(h: &Sys, e: &Env) -> Result<i64, Refuse> {
     }
 }
 
-/// The canonical value of every pinned key. Returns the invocation ID.
+/// The canonical value of every profile-independent pinned key. Returns the
+/// invocation ID.
+///
+/// `PATH` and `LANG` are profile values: the allowlist has already required
+/// each exactly once and bounded its syntax, and the bus session compares
+/// them with the row that Manager `Version` selects.
 #[cfg_attr(
     all(arx_entry_text, not(test)),
     unsafe(link_section = ".text.arx_entry")
@@ -281,12 +290,6 @@ fn pinned_values(h: &Sys, e: &Env, role: Service) -> Result<Id128, Refuse> {
     }
     if !is(e.get(h, env::RUNTIME_DIRECTORY), pins::RUNTIME_DIRECTORY) {
         return Err(Refuse::RuntimeDirectoryValue);
-    }
-    if !is(e.get(h, env::PATH), pins::PINNED_MANAGER_PATH) {
-        return Err(Refuse::PathValue);
-    }
-    if !is(e.get(h, env::LANG), pins::PINNED_LANG) {
-        return Err(Refuse::LangValue);
     }
     if role == Service::StopCleanup {
         match e.get(h, env::SERVICE_RESULT) {
@@ -643,6 +646,35 @@ fn string_is(
     if same { Ok(()) } else { Err(refuse) }
 }
 
+/// Manager `Version`, mapped to its row of the two-profile table.
+#[cfg_attr(
+    all(arx_entry_text, not(test)),
+    unsafe(link_section = ".text.arx_entry")
+)]
+#[inline(never)]
+fn manager_profile(bus: &mut Bus<'_>) -> Result<Profile, Refuse> {
+    let mut rd = bus.get(pins::MANAGER_OBJECT, MANAGER_INTERFACE, b"Version", b"s")?;
+    let profile = Profile::of_version(rd.string()?);
+    shape(&rd)?;
+    profile
+}
+
+/// The service's `PATH` and `LANG` are the pair of `profile`'s row.
+#[cfg_attr(
+    all(arx_entry_text, not(test)),
+    unsafe(link_section = ".text.arx_entry")
+)]
+#[inline(never)]
+fn profile_values(h: &Sys, e: &Env, profile: Profile) -> Result<(), Refuse> {
+    if !is(e.get(h, env::PATH), profile.path()) {
+        return Err(Refuse::PathValue);
+    }
+    if !is(e.get(h, env::LANG), profile.lang()) {
+        return Err(Refuse::LangValue);
+    }
+    Ok(())
+}
+
 /// An `as` property equal to `want` (`want[i]` for i < count) element by
 /// element.
 #[cfg_attr(
@@ -697,7 +729,13 @@ fn session(bus: &mut Bus<'_>, h: &Sys, e: &Env, s: &Session<'_>) -> Result<(), R
     bus.unit_by_pidfd(s.pid, s.id)?;
     bus.invocation(s.id)?;
 
-    // PATH and LANG: the sorted manager environment, and no unit additions.
+    // The profile row, inside the invocation bracket, before any
+    // profile-specific value is compared.
+    let profile = manager_profile(bus)?;
+    profile_values(h, e, profile)?;
+
+    // PATH and LANG: the row's sorted manager environment, and no unit
+    // additions.
     {
         let mut rd = bus.get(
             pins::MANAGER_OBJECT,
@@ -707,8 +745,8 @@ fn session(bus: &mut Bus<'_>, h: &Sys, e: &Env, s: &Session<'_>) -> Result<(), R
         )?;
         let ok = strings_are(
             &mut rd,
-            Some(b"LANG=C.UTF-8"),
-            Some(b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"),
+            Some(profile.manager_lang()),
+            Some(profile.manager_path()),
         )?;
         shape(&rd)?;
         if !ok {

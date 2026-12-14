@@ -20,7 +20,12 @@ A1 (refuse post-stop when `MAINPID` or `MAINPIDFDID` is present), B1 (a bounded
 pre-relocation client of PID 1's `/run/systemd/private` D-Bus endpoint), the closed
 per-role environment allowlist pinned to `systemd v259.5`, and the minimal Proof 3
 scope for the static B1 attestor and actor re-entry `argv`. The owner rejected
-options A2, A3 and B2 of that decision.
+options A2, A3 and B2 of that decision. On 2026-12-14 the owner approved the
+[pre-D2-2 amendment](#owner-decision-2026-12-14-pre-d2-2-amendment): a closed
+two-profile systemd table, no listener descriptor store in v1, an explicit D2-3 check
+list, and fixed paths with matched-generation upgrade and release pins. The owner
+rejected per-build single profiles, `FileDescriptorStoreMax >= 8`, keeping the shipping
+credential history row in D2-3, and versioned generation directories.
 
 ## Decision
 
@@ -111,39 +116,44 @@ the protected launch manifest. A successor never registers at its predecessor's 
 
 Use one root-owned installation lock outside the service-cleaned subtree for all legitimate
 mutations of **both** names and their ancestry. Hold it from before lookup until cleanup
-and pin retirement. Use `RuntimeDirectoryPreserve=yes` and explicitly
-`FileDescriptorStorePreserve=restart`. For each name, after bind and before serving,
-register four role-named slots with PID 1: held parent, no-follow `O_PATH` pin of the
-pathname inode, original supervisor pidfd and write-sealed manifest. The manifest binds
-its slots to the listener role, parent/leaf identity, basename, installation, stage,
-boot, unit revision and invocation. Use `NotifyAccess=main`, bounded
-`FileDescriptorStoreMax=` sized for both sets plus storage, and `FDPOLL=0` for these
-pins. Verify manager receipt and inventory. The listening descriptions stay close-on-exec
-and out of the store, launch manifest and child fd transfers. Keep these slots distinct
-from P0 storage activation. [systemd descriptor store](https://systemd.io/FILE_DESCRIPTOR_STORE/)
+and pin retirement. Use `RuntimeDirectoryPreserve=yes`.
+
+**v1 stores no listener descriptor in PID 1**
+([2026-12-14 decision 2](#no-listener-descriptor-store-in-v1-2026-12-14)). Keep
+`FileDescriptorStoreMax=0` and the inherited descriptor set exactly `{0, 1, 2}`, as
+[entry](#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1) checks.
+For each name, after bind and before serving, the supervisor itself holds the parent, a
+no-follow `O_PATH` pin of the pathname inode and a record that binds them to the
+listener role, parent/leaf identity, basename, installation, stage, boot, unit revision
+and invocation. These in-process pins end with the activation. The listening
+descriptions stay close-on-exec and out of the launch manifest and child fd transfers.
+*Superseded for v1 on 2026-12-14:* the earlier design registered four role-named slots
+per name with PID 1 (held parent, pathname pin, original supervisor pidfd and
+write-sealed manifest) under `FileDescriptorStorePreserve=restart` and a bounded
+`FileDescriptorStoreMax=`. A listener store needs a future ADR-approved unit revision
+with its own entry grounding. [systemd descriptor store](https://systemd.io/FILE_DESCRIPTOR_STORE/)
 
 - **Completed stop or failed open.** Close admission, revoke and drain sessions, close both
   listeners, then under the lock revalidate each present parent/name against its retained
-  inode, type, IDs, ACL and manifest. Unlink only the exact held leaf, sync its parent,
-  then retire its slots and confirm manager removal. Finish before releasing the lock or
-  reporting clean shutdown. An absent never-created listener needs no cleanup. Failed
-  comparison or sync is an incomplete cleanup. A completed systemd stop can discard store
-  entries while the directory survives. Never rely on those entries surviving a later start.
-- **Crash restart.** Acquire the same lock and validate each returned slot set against
-  the protected predecessor deployment, boot, revision and manager activation. Require
-  exit on the original pidfd, retirement of old grants, drainage of the old actor and
-  workload subgroups and no pending predecessor jobs. For each retained name a bounded
-  probe with that listener's socket type must return `ECONNREFUSED`. Check the held parent against the anchored live
-  directory, validate mounts in their own namespaces, and compare the no-follow named
-  object with the **held** pathname inode and its exact metadata. Hold lock and pins
-  through `unlinkat` and parent sync, then retire the slots. Bind fresh listeners only after the successor independently
-  passes its stage and P1 checks. Never reuse a listening connection.
-- **Ambiguous leaf.** A foreign same-shape socket, a live listener, an incomplete slot
-  set, a surviving name after pin loss or a crash between bind and registration stays
-  in place. An empty name with a complete retired predecessor can be reconciled only
-  after the same drainage and parent checks. Fail TEST closed for either disputed name.
-  Ordinary service readiness is independent of TEST listener creation and cleanup.
-  [systemd store preservation](https://www.freedesktop.org/software/systemd/man/258/systemd.service.html#FileDescriptorStorePreserve=)
+  inode, type, IDs, ACL and record. Unlink only the exact held leaf and sync its parent.
+  Finish before releasing the lock or reporting clean shutdown. An absent never-created
+  listener needs no cleanup. Failed comparison or sync is an incomplete cleanup. Cold
+  start and clean stop do not depend on a descriptor store.
+- **Crash restart.** After an uncleaned stop (a crash, SIGKILL or incomplete cleanup), no
+  held pin survives to compare a remaining private name against. The successor never
+  reclaims such a name. It is a disputed leaf below. Ordinary READY still starts
+  cleanly, and TEST stays closed until `/run` clears on reboot. When neither private
+  name survives, acquire the same lock and require retirement of old grants, drainage of
+  the old actor and workload subgroups and no pending predecessor jobs. Check the parent
+  against the anchored live directory and validate mounts in their own namespaces. How
+  the successor establishes predecessor exit without a stored pidfd belongs to the D2-2
+  implementation and its independent review. If it cannot, TEST stays closed. Bind fresh
+  listeners only after the successor independently passes its stage and P1 checks.
+  Never reuse a listening connection.
+- **Ambiguous leaf.** A foreign same-shape socket, a live listener, any private name that
+  survives an uncleaned stop and a crash between bind and cleanup stay in place. Fail
+  TEST closed for either disputed name until `/run` clears on reboot. Ordinary service
+  readiness is independent of TEST listener creation and cleanup.
 
 Change `crates/arxd/src/service/linux_test_installed/actor.rs` together at `ACTOR_SOCKET`
 (356), `serve` (396–399) and `serve_on` (477–482). Connect every lane to the new listener and
@@ -177,8 +187,10 @@ pin retirement.
    authenticated stage-digest-bound control may open TEST lazily. Serialize eager and
    staged opens in one construction slot, revalidate selection and pins there and cancel
    pending waits on shutdown. Run P0, store opening/reconciliation and P1 before binding
-   either listener. Register the B1 and P2 pins, then start one fixed attestor for this
-   activation under M1. A P1 failure creates neither listener.
+   either listener. Hold the B1 and P2 pins locally in the supervisor process (the
+   in-process pins under [v1](#ownership-of-both-listener-names), never a PID 1 store
+   entry), then start one fixed attestor for this activation under M1. A P1 failure
+   creates neither listener.
 3. Authenticate the final actor, enroll the three P2 lanes and publish the record under
    (a). The service's control-lane `Enrolled` write (`authority.rs:323–337`) grants
    only a provisional session. Start servicing its bounded issuer-open grant reads
@@ -217,8 +229,13 @@ fresh UTC and monotonic deadlines. Under the protected parent lock it syncs and 
 the files and publishes the preparation last. The daemon cannot mint that preparation.
 If a predecessor release remains publicly enabled, its existing authorized withdrawal
 and recovery to a verified inactive preimage must finish first. An unavailable recovery
-keeps TEST closed. The positive restart fixture can crash after the predecessor's
-staged handshake while the selection is still inactive.
+keeps TEST closed. Under [v1 Option B](#no-listener-descriptor-store-in-v1-2026-12-14)
+a crash after P3, with both private listeners live, leaves both names behind and cannot
+yield the positive restart: TEST stays closed until `/run` clears on reboot. The positive
+restart fixture therefore crashes the predecessor at a separate **no-name crash point**,
+after READY while the selection is still inactive and before either private name is
+bound. The positive journey also requires verified predecessor exit. A separate negative case makes that exit evidence unavailable and requires ordinary
+READY up and TEST closed, even after explicit re-staging.
 
 After READY, submit the authenticated staged qualify to that **same successor**.
 `stage_peer` pins the new digest at ACK. `open_staged_effects` rereads it under the
@@ -227,8 +244,10 @@ spend and the single-run authority of its confirmed commit at ADR 0100's LH-03 g
 A spent-row readback cannot revive a run. Re-staging reopens neither a spent B1 slot
 nor an earlier activation. On a successor still eligible for its first launch, require
 P1, actual M1 birth/registration, issuer-ready and P3. Public selection or dispatch
-also requires its existing release gates. Socket cleanup can remove a verified old
-leaf without granting permission for any of these steps.
+also requires its existing release gates. Only the still-pinned activation that bound a
+leaf may remove it, in its own cleanup under the
+[installation lock](#ownership-of-both-listener-names). A successor never removes a
+predecessor's leaf, and that cleanup grants no permission for any of these steps.
 
 ## (c) Authenticate the process in both directions
 
@@ -435,7 +454,7 @@ ordinary entry closure (measured static image, linked initialization code and in
 policy) with final environment validation at entry, validation of zero initial securebits,
 and the inherited NNP seccomp filter specified under
 [Privileged interval and independent evidence](#privileged-interval-and-independent-evidence).
-TEST stays closed until B1 and all D2-3 checks pass.
+TEST stays closed until B1 and all [D2-3 checks](#d2-3-check-list-2026-12-14) pass.
 
 Enroll the exact images independently of the files they authenticate. Before PID 1 can
 execute a D2-2 start or post-stop command, protect the bytes and their names against
@@ -443,7 +462,8 @@ replacement through any ancestor or writable alias. Bind both commands, unit/dro
 rights, ABI, argv and environment policy to that release. Complete the old post-stop with
 the old generation and retain it until its activations drain. Test interrupted upgrade and
 rollback in both directions. Resume only with a matched generation or refuse before exec.
-A private stage cannot supply ordinary startup protection.
+The [2026-12-14 upgrade sequence](#matched-generation-upgrade-and-release-pins-2026-12-14)
+fixes the order. A private stage cannot supply ordinary startup protection.
 
 ##### Owner decision 2026-12-12 (D2-2 environment, option C)
 
@@ -766,8 +786,9 @@ requires. The exit status is only a consistency check.
 
 **Roles.** Only the exact `argv` selects a role. Environment data never selects
 one. In the table below, `<tag>` is the release's compiled unit ABI tag. For D2-1 it
-is `d2-1` (`crates/arxd/src/service/owner_cli.rs:388`). The D2-2 release bumps it under
-[unit ABI option A](#owner-decision-2026-12-11-unit-abi-option-a). Proof 3 exercises
+is `d2-1` (`crates/arxd/src/service/owner_cli.rs:388`). The D2-2 release bumps it to
+`d2-2` under [unit ABI option A](#owner-decision-2026-12-11-unit-abi-option-a) and the
+[2026-12-14 upgrade sequence](#matched-generation-upgrade-and-release-pins-2026-12-14). Proof 3 exercises
 the candidate's compiled tag and does not change the installed unit.
 
 | Role | Image and caller | Exact `argv` | Environment |
@@ -880,10 +901,19 @@ In the table, `<unit cgroup>` is the unit's cgroup path without that last compon
 - `LD_*`, `NSS_*`, `GLIBC_TUNABLES`, and `SYSTEMD_*` other than `SYSTEMD_EXEC_PID`;
 - any unknown, duplicate, empty, malformed or over-limit entry.
 
+**Per-profile values (2026-12-14).** The `PATH`, `LANG` and Manager `Environment`
+values above, and the locale bullet, are row 1 (`259.5-0ubuntu3`) of the
+[two-profile systemd table](#two-profile-systemd-table-2026-12-14). Row 2
+(`262.1-1-arch`) pins `PATH=/usr/local/sbin:/usr/local/bin:/usr/bin` from Arch's
+`10-arch` environment generator and `LANG=en_US.UTF-8` from `/etc/locale.conf`, with no
+`LANGUAGE` or `LC_*` key. Every other key, presence condition, forbidden key and
+grounding above applies to both rows. Entry selects exactly one row from Manager
+`Version` and never mixes values across rows.
+
 [Option C](#owner-decision-2026-12-12-d2-2-environment-option-c) still treats the
 manager environment as root-equivalent. The `PATH` and locale checks therefore establish
-consistency, not provenance. A root-level change to the manager environment refuses entry
-and blocks the transition.
+consistency, not provenance. A root-level change to the manager environment that alters
+an observed value refuses entry and blocks the transition.
 
 **Role and freshness grounding for Roles 1 and 2.** `GetUnitByPIDFD` establishes unit membership and the invocation. It does not show
 which command is running, `ExecStart` or `ExecStopPost`. Entry therefore grounds the
@@ -1042,6 +1072,10 @@ against recorded or synthetic PID 1 replies.
 **Version pin.** The allowlist applies only to `systemd v259.5`. Later releases add
 keys, including CPU and IO pressure keys. Any systemd version change requires a fresh
 audit of every producer above and a new allowlist pin before entry accepts that version.
+**Amended 2026-12-14.** The audited `262.1-1-arch` row of the
+[two-profile systemd table](#two-profile-systemd-table-2026-12-14) is that new pin for
+Sentinel. Row 1 keeps `259.5-0ubuntu3` for the Proof 3 guest. Every other `Version`
+refuses.
 
 **Proof 3 scope (bounded exception).** This decision authorizes only:
 
@@ -1072,9 +1106,203 @@ land three independently reviewed PRs in order:
 The owner's standing auto-continue rule applies to Proof 3 live runs after this
 amendment merges. Proof 2 and Proof 3 share one cap of three additional live runs,
 counted from 2026-12-13 21:19 in [`docs/PROGRESS.md`](../PROGRESS.md) (standing owner
-decisions, line 28). Merging this ADR starts no new allowance. Each retry needs an exact
+decisions, 2026-12-13). Merging this ADR starts no new allowance. Each retry needs an exact
 cause proven offline, a fix inside this ADR, and an independent cross-family review.
 Anything beyond this ADR or that shared cap returns to the owner.
+
+##### Owner decision 2026-12-14 (pre-D2-2 amendment)
+
+**Decision.** Dylan himself approved four pre-D2-2 decisions on 2026-12-14, relayed
+by the babysitter. They settle the systemd profile, the listener descriptor store, the
+D2-3 check list and release upgrade before any D2-2 switch code. The owner rejected one
+alternative in each: a single compile-time profile per build, `FileDescriptorStoreMax >= 8`,
+keeping the shipping credential history row in D2-3, and versioned generation
+directories. Everything else in this ADR stands, including S1, M1, B1, B2, decision A1,
+all freezes, wire formats, `assets.launch_closure`, review gates and stop rules. D2-1
+stays at exactly `0xc1` with TEST closed until the D2-2 release ships.
+
+###### Two-profile systemd table (2026-12-14)
+
+**Table.** `arx-entry` pins a closed table of exactly two rows. The key is the exact
+D-Bus `org.freedesktop.systemd1.Manager` `Version` string. Each row fixes `PATH`,
+`LANG` and the exact Manager `Environment`. There is no fallback, prefix or range match
+and no mixing of values across rows. Any other `Version` refuses.
+
+| Row | Host | `Version` | `PATH` | `LANG` | Manager `Environment`, exact and in this order |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Proof 3 guest | `259.5-0ubuntu3` | `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin` | `C.UTF-8` | `["LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"]` |
+| 2 | Sentinel | `262.1-1-arch` | `/usr/local/sbin:/usr/local/bin:/usr/bin` | `en_US.UTF-8` | `["LANG=en_US.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin"]` |
+
+Row 1 is the [per-key allowlist](#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)
+and its Proof 3 evidence, unchanged. Row 2 uses the same keys, presence conditions,
+forbidden keys, descriptor inventory and grounding. Only its `PATH`, `LANG` and Manager
+`Environment` differ.
+
+**Audit of row 2.** A read-only source and package audit on 2026-12-14 compared upstream
+`v262.1` (commit `73612ea502d53baf9b0df4336cfc296a7ee0d524`) with `v259.5`
+(`b3d8fc43e9cb531d958c17ef2cd93b374bc14e8a`). It built and ran nothing and touched
+nothing on Sentinel. Upstream lines below are in `v262.1` under `src/`. The upstream tag
+signature was not verified.
+
+- Arch `systemd 262.1-1` (packaging tag `262.1-1`,
+  `83e49870f69d70cce91321b165a69ef788c869be`) builds upstream `v262.1` with exactly one
+  patch, which renames device access groups. No Arch patch, backport or revert changes
+  the audited producers: `core/exec-invoke.c`, `core/service.c`, `core/cgroup.h`,
+  `core/main.c`, and the server side of `sd-bus` SASL, `GetUnitByPIDFD` and Manager
+  `Environment`.
+- `arxd.service` gains no environment key. `service_spawn_internal` is byte-identical
+  between the two releases. The only key names new to `v262.1` are `CPU_PRESSURE_*` and
+  `IO_PRESSURE_*`. Under `DefaultCPUPressureWatch=auto` and `DefaultIOPressureWatch=auto`,
+  PID 1 emits them only for a unit with an explicit CPU weight or quota or an IO setting
+  (`core/cgroup.h:369`, gated at `core/exec-invoke.c:5801–5838`). `Delegate=` sets
+  neither (`core/load-fragment.c:3949`). This also holds under the future M1
+  `Delegate=cpu cpuset memory pids`. Both families stay forbidden in both rows.
+- `ManagerEnvironment=` affects PID 1's own environment only (`core/main.c:2972`), not
+  the service Manager `Environment`. The system manager builds the child environment
+  from a clean list (`core/manager.c:666–686`). Sentinel's manager-only
+  `SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=30` is therefore absent from
+  `systemctl show-environment`.
+- Arch compiles `systemd` with merged `/usr/sbin -> bin`, so the compiled `PATH` is
+  `/usr/local/bin:/usr/bin`. Sentinel's `PATH=/usr/local/sbin:/usr/local/bin:/usr/bin`
+  comes from the sole system environment generator,
+  `/usr/lib/systemd/system-environment-generators/10-arch`, shipped by Arch
+  `filesystem 2025.10.12-1` (SHA-256
+  `ed0cb4f1db4021f8c3b5ce78fdf91d2c0624708f58f36c9cf867f4d93c3bc6da`). `LANG` comes
+  from `/etc/locale.conf`.
+- Descriptors stay `{0, 1, 2}`. Private bus server authentication is byte-identical
+  (`libsystemd/sd-bus/bus-socket.c:359`). Header field codes, `GetUnitByPIDFD`,
+  Manager `Environment`, `Version` and every service property that entry reads keep
+  their types. The `v259.5` citations behind the freshness and reload grounding were
+  **not** re-verified line by line in `v262.1`.
+
+Read-only non-root Sentinel observations on 2026-12-14 match row 2: Manager `Version`,
+`pacman -Q systemd` (`262.1-1`) and `pacman -Q filesystem`, the generator's bytes and
+digest, `/etc/locale.conf` and `systemctl show-environment`. Row 2 is source-audited
+and checked only against those observations. Live Arch boot and service execution under
+row 2 remain **unverified on real hardware**.
+
+**Implementation contract.** Over `/run/systemd/private`, `arx-entry` reads Manager
+`Version` and selects exactly one row before it matches any profile-specific `PATH`,
+`LANG` or Manager `Environment` value. It accepts `PATH` and `LANG` only as a pair from
+that row and confirms the pair against the bus. Encode the row values as RIP-relative
+`match` arms, never as a static slice table in `.data.rel.ro`, so `.text.arx_entry`
+stays relocation-free. Today the values are single literals
+(`crates/arx-entry/src/ground.rs:285–290`, duplicated at `:710–711`), and the `envp`
+check (`pinned_values`, `:111`) runs before the bus phase (`:125`). The D2-2 code must
+bind that early check to the row it reads later.
+
+**Host operation.** Arch has already published `262.1-2` and `262.2-1`. A rebuild bumps
+`pkgrel` and so changes `Version`. Holding `systemd`, `systemd-libs` and `filesystem` on
+Sentinel is a root operation. It needs a Path A one-use secret card that Dylan himself
+authorizes in the sentinel thread.
+
+*Operational rule.* Treat any upgrade of `systemd`, `systemd-libs` or `filesystem` (and
+so the `10-arch` generator), a new system environment generator, `DefaultEnvironment=`,
+`systemctl set-environment`, a `/etc/locale.conf` change, or a kernel `locale.*` or
+`systemd.setenv=` argument as out of profile. Each needs a fresh audit and a newly
+pinned row before the service runs on that host again.
+
+*Runtime refusal.* `arx-entry` detects at runtime only a changed Manager `Version`, or an
+observed Manager `Environment`, service `PATH` or `LANG` value that fails the selected
+row. It still reads `Version` inside the invocation bracket (**Invocation binding** under
+[Proof 3 entry grounding](#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)).
+A generator or configuration change that produces identical bytes is not detected at
+runtime and adds no provenance check. It stays under the root-equivalent host trust of
+[option C](#owner-decision-2026-12-12-d2-2-environment-option-c) and the Dylan-authorized
+Path A package hold above.
+
+###### No listener descriptor store in v1 (2026-12-14)
+
+**Option B.** v1 stores no listener descriptor in PID 1. Keep `FileDescriptorStoreMax=0`
+and the inherited set exactly `{0, 1, 2}` for `arxd.service`. Entry already checks both
+(`crates/arx-entry/src/ground.rs:155–171,779–781`), and Proof 3 exercised them. The
+[listener ownership rules](#ownership-of-both-listener-names) and the listener row in
+[Acceptance](#acceptance) are amended to match.
+
+- Cold start and clean stop are unaffected.
+- After an uncleaned crash that leaves a private socket name behind, ordinary READY still
+  starts cleanly. TEST stays closed until `/run` clears on reboot.
+- Option A (`FileDescriptorStoreMax >= 8`, with entry grounding for every `LISTEN_*`
+  and `FDSTORE` descriptor and new live proofs) is rejected.
+
+The M1 move to `Delegate=cpu cpuset memory pids` belongs to M1 packaging
+(`packaging/linux/arxd.service:17`, `crates/arxd/src/exec/hierarchy/setup.rs:181` and
+`crates/arxd/src/exec/hierarchy/a4.rs:86`). The D2-2 ordinary switch does not need it,
+and it emits no CPU or IO pressure key (decision 1).
+
+###### D2-3 check list (2026-12-14)
+
+D2-3 passes only when all seven items pass on **one frozen commit**:
+
+1. Prerequisite Proofs 1–3 pass.
+2. Both static PIEs, `arxd` and `arxcovo-b1`, are packaged, pass `verify_entry` and
+   match the [closure pin](#privileged-interval-and-independent-evidence).
+3. The zero initial securebits check and the inherited NNP supervisor seccomp filter are
+   active.
+4. The D2-2 entry vectors, the `0x1c1` [strict mask predicates](#strict-mask-predicates),
+   the mixed-generation pairs and the interrupted upgrade and rollback tests pass in CI
+   ([Acceptance](#acceptance) rows "D2-2 entry proof" and "S1 capability predicates").
+5. The hosted-runnable B1 launcher refusal tests pass (row "B1 launcher and final entry").
+6. The production `arx-lookup` passes the [paired NSS proof](#paired-nss-proof).
+7. An independent cross-family security review (Codex `gpt-6.3-astra` high) and an
+   independent product/code review pass.
+
+Outside D2-3:
+
+- The "D2-2 lifecycle qualification" row (the full Arch guest lifecycle) and the other
+  hardware rows stay in the deferred Sentinel hardware qualification
+  ([option C](#acceptance)).
+- The "Shipping credential history before deployment" row moves to the Step 5 /
+  TEST-open gate. This breaks its circular dependency on the Step 3e P0/P1 producers.
+- Step 3c-2 (B2) and the real-KVM rows stay in their own steps.
+
+###### Matched-generation upgrade and release pins (2026-12-14)
+
+Keep the fixed installed paths under `/usr/local/libexec/arxcovo/` and a matched
+generation. Versioned generation directories with an atomic switch are rejected; they
+conflict with the pinned Role 1 and Role 2 `argv[0]`.
+
+Upgrade in this order. For rollback, repeat steps 1–5 with source and target swapped,
+so the new binary is the outgoing generation and the old binary the incoming one. The
+safety checks keep the same order.
+
+1. Stop the service with the outgoing binary.
+2. Verify a successful post-stop. The owner status query must require
+   `ActiveState=inactive` and `Result=success`, and must refuse `failed`. Today it reads
+   no `Result` (`crates/arxd/src/service/owner_query.rs:6–10`), and `expect` accepts a
+   `failed` unit (`crates/arxd/src/service/owner_query.rs:113,120`). Those two fields
+   are necessary but not sufficient. systemd discards execution results when it unloads
+   a unit or on `reset-failed`, so an unloaded or reset unit can report `inactive` and
+   `success` without proving cleanup
+   ([unit garbage collection](https://man7.org/linux/man-pages/man5/systemd.unit.5.html#UNIT_GARBAGE_COLLECTION)).
+   Also require completion evidence bound to the outgoing generation and to the
+   activation being stopped, showing that its pinned post-stop completed successfully.
+   Refuse if that evidence is missing, lost or ambiguous, including after an
+   interruption. How D2-2 produces and retains that evidence belongs to its
+   implementation and independent review.
+3. Uninstall with the outgoing binary.
+4. Replace the root-owned files.
+5. Install and start with the incoming binary.
+
+Bump the unit ABI tag from `d2-1` (`crates/arxd/src/service/owner_cli.rs:388`,
+`packaging/linux/arxd.service:9–10`) to `d2-2`. Compile the `arxcovo-b1` digest into
+`arxd`. At install, verify the release SHA-256 list: extend
+`crates/arxd/src/service/owner_plan.rs` to verify `arxd`, `arxcovo-b1` and `arx-lookup`.
+An interrupted upgrade or rollback in either direction must refuse a mismatched
+generation before exec or worker threads. This refines the old-generation post-stop
+rule of [packaging option A](#owner-decision-2026-12-12-d2-2-packaging-option-a) and the
+[account lookup release rules](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
+
+**Not decided here.** The `arx-lookup` ledger cap and eviction, its `Restart=` policy
+and its UID-0 peer policy remain tracked D2-2 activation items. This amendment does not
+decide them.
+
+**Sequencing.** This amendment needs an independent cross-family security/ADR review
+and must merge before any D2-2 switch code. The auto-continue live-run cap continues
+unchanged: **1 of 3** used, by Proof 3 (see [`docs/PROGRESS.md`](../PROGRESS.md),
+standing owner decisions). Merging this ADR starts no new allowance. Anything beyond
+this amended ADR escalates to Dylan through the babysitter. Sentinel, KVM, installed
+Linux service paths and LH-07 and LH-08 remain **unverified on real hardware**.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
@@ -1083,7 +1311,9 @@ The [reserved service router](0018-owner-cli-wiring.md#decisions) in D2-1 accept
 only `service run --unit-abi=d2-1` for service entry. It refuses bare `service run`
 and any other unit ABI before creating any worker thread. A match still requires
 all live credential checks. Bump the tag with each later unit ABI, including the
-D2-2 switch to `0x1c1`, and require the same exact match.
+D2-2 switch to `0x1c1` (tag `d2-2`,
+[2026-12-14](#matched-generation-upgrade-and-release-pins-2026-12-14)), and require the
+same exact match.
 
 The legacy and D2-1 standard units both use `0xc1`. The D2-1 binary rejects the
 legacy unit's bare command. Conversely, the pre-D2-1 binary at `f57df46b` routes
@@ -1515,7 +1745,18 @@ provisioning is no longer a dependency. The guest, build and capacity requiremen
 stay binding for the deferred Linux hardware qualification on Sentinel. The originally
 specified host was a GitHub-hosted Ubuntu 24.04 x64 larger runner (16 vCPU / 64 GB) with
 QEMU system emulation; stock `ubuntu-24.04` is too small for this guest. Pin the Arch guest to **8 vCPU and 32 GiB RAM**
-(`-smp 8 -m 32G`), Linux 6.18 and systemd v258 as PID 1. Set the staged fixture demand
+(`-smp 8 -m 32G`) and Linux 6.18. *Amended 2026-12-14:* the earlier pin named systemd v258
+as PID 1, which matches no row of the closed
+[two-profile systemd table](#two-profile-systemd-table-2026-12-14). The guest's own PID 1
+must match row 2 exactly: Arch `systemd 262.1-1` (with its matching `systemd-libs`) reporting Manager
+`Version` `262.1-1-arch`, Arch `filesystem 2025.10.12-1` with its audited `10-arch`
+generator (SHA-256 `ed0cb4f1db4021f8c3b5ce78fdf91d2c0624708f58f36c9cf867f4d93c3bc6da`)
+as the sole system environment generator, `LANG=en_US.UTF-8` from `/etc/locale.conf`,
+and Manager `Environment` exactly as row 2. The Sentinel host's own manager cannot
+qualify a different guest PID 1. Row 1 (`259.5-0ubuntu3`) stays the separate Ubuntu
+Proof 3 guest. The table stays closed: no third row and no mixing. If the guest cannot
+match row 2 exactly, this qualification is blocked and escalates under the 2026-12-14
+**Sequencing** rule. Set the staged fixture demand
 to 2 vCPU, 2 GiB guest RAM and 1 GiB overhead. In the Arch guest record actual
 `available_parallelism` and `MemAvailable`; assert the real deployment check sees
 at least 2 CPUs after halving and at least 3 GiB after subtracting 16 GiB. Fail on
@@ -1523,7 +1764,8 @@ lower effective capacity. Do not stub or override `native/deployment.rs:138–16
 [GitHub larger-runner specifications](https://docs.github.com/en/actions/reference/runners/larger-runners)
 
 Run the generated M1 service profile, cgroup v2, real UIDs and shared-GID negative
-fixture in that guest. Qualify ACLs, fd-store handback, socket pidfds, manager lookups,
+fixture in that guest. Qualify ACLs, the absent listener descriptor store
+([v1](#no-listener-descriptor-store-in-v1-2026-12-14)), socket pidfds, manager lookups,
 sender credentials, immutable image custody, original perf events, namespace filter,
 child clone/exec and guarded effects under the shipped rights. Record release, kernel,
 systemd, effective unit and actual per-thread capability fields. Run the positive S1
@@ -1600,18 +1842,18 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 
 | Case | Required result |
 | --- | --- |
-| D2-2 entry proof | Exercise valid and invalid vectors, including both sides of each presence condition, at both direct commands and B1, and verify the reused actor image enforces its minimal policy. Inject an unknown key, duplicate, forbidden tunable, over-limit value, stale valid ID, wrong endpoint, swapped fd roles, capacity/count confusion, wrong exit class/status, incorrect result, missing or spurious fields and unavailable evidence. Require immediate failure before any other work, including cleanup or registration. Reject fixtures with initialization before validation. |
-| D2-2 lifecycle qualification | In the deferred pinned guest verify actual vectors against independent manager and kernel records on cold start without a stage, failed start and post-stop, normal stop, crash and automatic restart. Reload between start and cleanup and before the next start. Inject an unlisted global default between spawns and require fresh refusal on each affected entry. Interrupt upgrade and rollback with old cleanup pending. Require old-generation cleanup or a blocked transition. |
+| D2-2 entry proof | Exercise valid and invalid vectors, including both sides of each presence condition, at both direct commands and B1, and verify the reused actor image enforces its minimal policy. Inject an unknown key, duplicate, forbidden tunable, over-limit value, stale valid ID, wrong endpoint, swapped fd roles, capacity/count confusion, wrong exit class/status, incorrect result, missing or spurious fields and unavailable evidence. Require immediate failure before any other work, including cleanup or registration. Reject fixtures with initialization before validation. Cover both rows of the [two-profile systemd table](#two-profile-systemd-table-2026-12-14): a `Version` outside the table and any cross-row `PATH`, `LANG` or Manager `Environment` mix refuse. *D2-3 item 4 ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
+| D2-2 lifecycle qualification | In the deferred pinned guest verify actual vectors against independent manager and kernel records on cold start without a stage, failed start and post-stop, normal stop, crash and automatic restart. Reload between start and cleanup and before the next start. Inject an unlisted global default between spawns and require fresh refusal on each affected entry. Interrupt upgrade and rollback with old cleanup pending. Require old-generation cleanup or a blocked transition. *Outside D2-3; stays in the deferred Sentinel hardware qualification ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
 | Ordinary bootstrap | For eager startup and lazy open, pause the first ordinary TID before its drop/readback. Require no Tokio runtime, worker clone, callback, input or READY. Resume and verify the first serving and later worker profiles and the eligible main TID. Timeout or a bootstrap retaining P8 fails startup. |
 | Launch eligibility | Test never-eligible startup, eligible staged wait, claim racing close, terminal spawn failure and successful birth. After closure, a correct main TID with B=0x1c1, E within 0xc1 and only P8 in excess must refuse at the role observers. With P8 removed on every TID and the same B, require success. Refuse changed revisions and a second launch. |
 | Credential history | Trace the legitimate sequence from service exec, both bootstrap TIDs and the first root B1 exec and static initialization through the final actor. Reject forbidden calls or arguments even when the final masks match. Qualify the exact measured image/environment. An incomplete independent trace fails. |
-| Shipping credential history before deployment | Once real shipping P0/P1 producers exist, boot the exact shipping service and launch artifacts through PID 1 with those producers. Apply the same closure audit and independent outside-guest kernel trace above, from before service exec through both child execs, final actor registration and P3. Require the ordered kernel-copied arguments, results, credential commits and exec fixups to match the approved transitions. Bind the passing record to the exact image, closure, environment and policy digests. Deployment must refuse without that matching shipping record. Present the CI-only storage fixture artifact’s passing record for the shipping bytes and require refusal. This qualification may stop at P3 before KVM. Installed guest acceptance is a separate run. |
+| Shipping credential history before deployment | Once real shipping P0/P1 producers exist, boot the exact shipping service and launch artifacts through PID 1 with those producers. Apply the same closure audit and independent outside-guest kernel trace above, from before service exec through both child execs, final actor registration and P3. Require the ordered kernel-copied arguments, results, credential commits and exec fixups to match the approved transitions. Bind the passing record to the exact image, closure, environment and policy digests. Deployment must refuse without that matching shipping record. Present the CI-only storage fixture artifact’s passing record for the shipping bytes and require refusal. This qualification may stop at P3 before KVM. Installed guest acceptance is a separate run. *Moved out of D2-3 to the Step 5 / TEST-open gate ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
 | M1 stage and role ID | Drive the strict five-file reader through P0/P1, P2 registration and P3 with version 3 and the exact leaf. Refuse a retired actor-unit field, wrong or nested leaf, mixed versions, sibling task, or the inherited manager invocation offered as the actor role ID. |
-| Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. Restage for the successor and repeat the positive journey with a distinct child. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. |
+| Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash the predecessor at the no-name crash point (after READY, selection inactive, neither private name bound) and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. With verified predecessor exit, restage for the successor and repeat the positive journey with a distinct child. Repeat with predecessor exit evidence unavailable: ordinary READY is up and TEST stays closed, even after restaging. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. *In v1 the successor journey applies only when the crash left neither private name behind; a crash with both listeners live after P3 cannot yield it, and TEST stays closed until `/run` clears on reboot ([2026-12-14](#no-listener-descriptor-store-in-v1-2026-12-14)).* |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
-| Listener ownership on stop and restart | Complete a clean stop/start with both names removed, parent syncs complete and no retained slots needed. Crash with both names live and recover from both verified pin sets. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, lost pins or bind before registration). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
-| B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, an external loader dependency, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. |
-| S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Require exactly `0xc1` for the installed service in D2-1 and exactly `0x1c1` in D2-2. Exercise production entry with matched and crossed binary/unit pairs for legacy ↔ D2-1 (same mask, different unit ABI) and D2-1 ↔ D2-2. Test upgrade and rollback, including restart after interruption in each direction. Require runtime entry for valid matches and refusal before any worker starts for a mixed pair or wrong bound. Refuse any superset of the release mask, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the D2-2 service mask. |
+| Listener ownership on stop and restart | *Amended 2026-12-14 ([no listener store in v1](#no-listener-descriptor-store-in-v1-2026-12-14)); the earlier case recovered from both verified PID 1 pin sets.* Verify `FileDescriptorStoreMax=0` and the inherited set `{0, 1, 2}`. Complete a clean stop/start with both names removed and parent syncs complete. Crash with both names live after P3. On restart require ordinary READY, TEST closed and both leaves unchanged until `/run` clears on reboot; this case never yields the positive restart. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, a name left by an uncleaned stop or a crash between bind and cleanup). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
+| B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, an external loader dependency, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. *The hosted-runnable refusals are D2-3 item 5 ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
+| S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Require exactly `0xc1` for the installed service in D2-1 and exactly `0x1c1` in D2-2. Exercise production entry with matched and crossed binary/unit pairs for legacy ↔ D2-1 (same mask, different unit ABI) and D2-1 ↔ D2-2. Test upgrade and rollback, including restart after interruption in each direction. Require runtime entry for valid matches and refusal before any worker starts for a mixed pair or wrong bound. Refuse any superset of the release mask, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the D2-2 service mask. Follow the [2026-12-14 upgrade sequence](#matched-generation-upgrade-and-release-pins-2026-12-14). Required negative case: unload and reload the unit, or run `reset-failed`, so that it reports a superficially good `ActiveState=inactive` and `Result=success` pair with the activation-bound post-stop completion evidence missing. Upgrade and rollback must both refuse before uninstall or file replacement. *D2-3 item 4 ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
 | Four-namespace comparison | Compare the supervisor and B1 child before drop and assert **four actual equal pairs**, distinct pinned cgroups, one manager unit/invocation and distinct registered role IDs. Test different mount objects with identical paths, substitute each namespace handle and try a sibling in the right leaf. Each refuses. |
 | Queued authority reply | For each of grant and child, hold the actual receiver after the sender queues a challenge-correct reply (use the protocol fixture above for verb 2 until its installed producer exists). Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before grant return and require refusal. Include mutex wait in the cutoff and reject a wrong sender on a later fragment in both directions. |
 | Production child acceptance — revocation | Run two cuts through `InstalledIssuer::child` on the real-KVM production path above once its journal-backed child producer exists. First, revoke during `OwnerChildProof::observe` after its last successful binding exchange. Let observation finish successfully and require the issuer’s original guard to reject the completed provisional proof before return. In a separate run let the issuer return the real proof, then revoke before the consuming decision. Require the consumer to reject the original operation binding before publishing paused state. Neither run may authorize a guest effect. A transport-only refusal or a pre-observed child cannot establish that the guard survives observation. |
