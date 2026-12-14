@@ -1,6 +1,6 @@
 [workspace]
 exclude = ["vendor/libsqlite3-sys-0.35.0"]
-members = ["crates/arxd", "crates/arx-entry", "crates/arx-guest", "crates/arxcovo-b1"]
+members = ["crates/arxd", "crates/arx-entry", "crates/arx-guest", "crates/arx-lookup", "crates/arxcovo-b1"]
 resolver = "3"
 
 [workspace.package]

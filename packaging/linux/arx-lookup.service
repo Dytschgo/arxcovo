@@ -1,0 +1,30 @@
+# ADR 0101 account lookup service. Dormant at d2-1: the installer does not
+# ship this unit, and the binary refuses before binding until a release
+# generation enrolls it. Static identity only (lookup identity option 1).
+[Unit]
+Description=Arxcovo account lookup service
+After=dbus.service
+
+[Service]
+Type=exec
+User=arx-lookup
+Group=arx-lookup
+ExecStart=/usr/local/libexec/arxcovo/arx-lookup
+Restart=no
+TimeoutStopSec=5s
+# Limited-root arxd holds no DAC override, so the socket node must admit its
+# connect. The exchange authenticates every peer from kernel credentials.
+RuntimeDirectory=arxcovo-lookup
+RuntimeDirectoryMode=0755
+UMask=0000
+StandardInput=null
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RemoveIPC=yes
+LimitCORE=0

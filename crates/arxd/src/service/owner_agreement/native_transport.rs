@@ -207,6 +207,19 @@ impl NativeKernel {
         Self::listen_at(&SocketAddrUnix::new(ENDPOINT)?).map_err(Into::into)
     }
 
+    /// The static `arxd` client of the enrolled production lookup service.
+    pub(in super::super) fn production_candidate() -> Observation<Self> {
+        Ok(Self::candidate_at(SocketAddrUnix::new(
+            super::production::ENDPOINT,
+        )?))
+    }
+
+    /// `arx-lookup.service` owns the protected parent directory. Bind fails
+    /// if the directory is missing or the leaf already exists.
+    pub(in super::super) fn production_service() -> Observation<Self> {
+        Self::listen_at(&SocketAddrUnix::new(super::production::ENDPOINT)?).map_err(Into::into)
+    }
+
     fn candidate_at(address: SocketAddrUnix) -> Self {
         Self(Endpoint::Candidate(address))
     }

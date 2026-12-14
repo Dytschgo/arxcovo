@@ -13,6 +13,22 @@ LINUX = ROOT / "packaging/linux/arxd.service"
 PLIST = ROOT / "packaging/macos/com.arxcovo.arxd.plist"
 OWNER_QUERY = ROOT / "crates/arxd/src/service/owner_query.rs"
 LAYOUT = ROOT / "crates/arxd/src/service/layout.rs"
+LOOKUP = ROOT / "packaging/linux/arx-lookup.service"
+SYSUSERS = ROOT / "packaging/linux/arx-lookup.sysusers.conf"
+LOOKUP_LIB = ROOT / "crates/arx-lookup/src/lib.rs"
+EXCHANGE = ROOT / "crates/arxd/src/service/owner_agreement/exchange_production.rs"
+# ADR 0101 lookup identity option 1 and the ROADMAP hardening set. The whole
+# [Service] section is pinned so any added, dropped or changed key fails.
+LOOKUP_SERVICE = {
+    "Type": "exec", "User": "arx-lookup", "Group": "arx-lookup",
+    "ExecStart": "/usr/local/libexec/arxcovo/arx-lookup", "Restart": "no",
+    "TimeoutStopSec": "5s", "RuntimeDirectory": "arxcovo-lookup",
+    "RuntimeDirectoryMode": "0755", "UMask": "0000", "StandardInput": "null",
+    "NoNewPrivileges": "yes", "CapabilityBoundingSet": "", "AmbientCapabilities": "",
+    "RestrictNamespaces": "yes", "RestrictSUIDSGID": "yes", "ProtectSystem": "strict",
+    "ProtectHome": "read-only", "PrivateTmp": "yes", "RemoveIPC": "yes", "LimitCORE": "0",
+}
+LOOKUP_ACCOUNT = 'u! arx-lookup - "Arxcovo account lookup" / /usr/sbin/nologin'
 
 
 # Rust char literal such as '"', '\\', '\n' or '\u{7f}'; lifetimes never match.
@@ -161,11 +177,28 @@ def check_contract(owner_query, layout, plist, unit):
     require(arms["_"] == (plist["ProgramArguments"][0], "PLIST_PATH"))
 
 
-def read_unit():
+def read_unit(path=LINUX):
     parser = configparser.ConfigParser(interpolation=None, strict=True)
     parser.optionxform = str
-    parser.read_string(LINUX.read_text(encoding="utf-8"))
+    parser.read_string(path.read_text(encoding="utf-8"))
     return parser
+
+
+def check_lookup(unit, sysusers, lookup_lib, exchange):
+    """Raise AssertionError unless the dormant lookup packaging is exact."""
+    require(unit.sections() == ["Unit", "Service"])
+    require(dict(unit["Unit"]) == {"Description": "Arxcovo account lookup service",
+                                   "After": "dbus.service"})
+    service = dict(unit["Service"])
+    require(service == LOOKUP_SERVICE)
+    require(not any(key.startswith("DynamicUser") for section in unit.sections()
+                    for key in unit[section]))
+    require(service["ExecStart"] == rust_str_consts(lookup_lib)["BINARY"])
+    endpoint = rust_str_consts(exchange)["ENDPOINT"]
+    require(endpoint == f"/run/{service['RuntimeDirectory']}/exchange.sock")
+    rows = [line for line in sysusers.splitlines() if line and not line.startswith("#")]
+    require(rows == [LOOKUP_ACCOUNT])
+    require(rows[0].split(" ")[1] == service["User"] == service["Group"])
 
 
 class Artifacts(unittest.TestCase):
@@ -246,6 +279,70 @@ class Artifacts(unittest.TestCase):
         self.assertEqual({k for k in service if k.startswith("Exec")}, {"ExecStart", "ExecStopPost"})
         self.assertEqual(service["UMask"], "0077")
 
+    def lookup_inputs(self):
+        return (read_unit(LOOKUP), SYSUSERS.read_text(encoding="utf-8"),
+                LOOKUP_LIB.read_text(encoding="utf-8"), EXCHANGE.read_text(encoding="utf-8"))
+
+    def test_lookup_unit_is_hardened_static_and_dormant(self):
+        check_lookup(*self.lookup_inputs())
+        service = read_unit(LOOKUP)["Service"]
+        for key, value in [("ProtectSystem", "strict"), ("ProtectHome", "read-only"),
+                           ("PrivateTmp", "yes"), ("RemoveIPC", "yes"),
+                           ("NoNewPrivileges", "yes"), ("CapabilityBoundingSet", ""),
+                           ("AmbientCapabilities", ""), ("RestrictNamespaces", "yes"),
+                           ("RestrictSUIDSGID", "yes"), ("LimitCORE", "0"),
+                           ("User", "arx-lookup"), ("Group", "arx-lookup")]:
+            self.assertEqual(service[key], value, key)
+        self.assertNotIn("DynamicUser", service)
+        self.assertNotIn("Install", read_unit(LOOKUP))
+        # d2-1 stays unchanged: arxd neither starts nor orders on the lookup unit.
+        self.assertNotIn("arx-lookup", LINUX.read_text(encoding="utf-8"))
+
+    def test_lookup_contract_rejects_drift(self):
+        unit, sysusers, lookup_lib, exchange = self.lookup_inputs()
+
+        def changed(section, key, value):
+            edited = read_unit(LOOKUP)
+            if value is None:
+                edited.remove_option(section, key)
+            else:
+                if not edited.has_section(section):
+                    edited.add_section(section)
+                edited[section][key] = value
+            return edited
+
+        units = [
+            changed("Service", "ProtectSystem", None), changed("Service", "ProtectSystem", "full"),
+            changed("Service", "ProtectHome", "yes"), changed("Service", "ProtectHome", None),
+            changed("Service", "PrivateTmp", "no"), changed("Service", "RemoveIPC", None),
+            changed("Service", "NoNewPrivileges", "no"),
+            changed("Service", "CapabilityBoundingSet", "CAP_SETUID"),
+            changed("Service", "AmbientCapabilities", "CAP_NET_BIND_SERVICE"),
+            changed("Service", "RestrictNamespaces", "no"), changed("Service", "RestrictSUIDSGID", None),
+            changed("Service", "LimitCORE", "infinity"), changed("Service", "DynamicUser", "yes"),
+            changed("Unit", "DynamicUser", "yes"), changed("Service", "User", "root"),
+            changed("Service", "Group", "root"), changed("Service", "User", None),
+            changed("Service", "ExecStart", "/usr/local/libexec/arxcovo/arxd service run"),
+            changed("Service", "ExecStartPre", "/bin/true"), changed("Service", "Restart", "always"),
+            changed("Service", "RuntimeDirectory", "arxcovo"),
+            changed("Service", "PrivateUsers", "yes"), changed("Install", "WantedBy", "multi-user.target"),
+        ]
+        for index, edited in enumerate(units):
+            with self.assertRaises(AssertionError, msg=index):
+                check_lookup(edited, sysusers, lookup_lib, exchange)
+        for index, args in enumerate([
+            (unit, sysusers.replace("u! ", "u "), lookup_lib, exchange),
+            (unit, sysusers.replace("/usr/sbin/nologin", "/bin/bash"), lookup_lib, exchange),
+            (unit, sysusers.replace("arx-lookup -", "arx-lookup 982"), lookup_lib, exchange),
+            (unit, sysusers + "u! arx-build - - / /usr/sbin/nologin\n", lookup_lib, exchange),
+            (unit, "# no account\n", lookup_lib, exchange),
+            (unit, sysusers, lookup_lib.replace("libexec/arxcovo/arx-lookup", "bin/arx-lookup"), exchange),
+            (unit, sysusers, lookup_lib, exchange.replace("/run/arxcovo-lookup/", "/run/arxcovo/")),
+        ]):
+            self.assertNotEqual(args, (unit, sysusers, lookup_lib, exchange), index)
+            with self.assertRaises(AssertionError, msg=index):
+                check_lookup(*args)
+
     def test_plist(self):
         value = plistlib.loads(PLIST.read_bytes())
         self.assertEqual(value["Label"], "com.arxcovo.arxd")
@@ -256,7 +353,7 @@ class Artifacts(unittest.TestCase):
         self.assertEqual(value["Umask"], 63)
 
     def test_no_interpolation(self):
-        for path in [LINUX, LINUX.parent / "50-arxcovo-standard-rights.conf", PLIST]:
+        for path in [LINUX, LINUX.parent / "50-arxcovo-standard-rights.conf", PLIST, LOOKUP, SYSUSERS]:
             text = path.read_text(encoding="utf-8")
             for forbidden in ["$", "%", "/bin/sh", "cmd.exe", "powershell"]:
                 self.assertNotIn(forbidden, text)
@@ -265,6 +362,11 @@ class Artifacts(unittest.TestCase):
     def test_native_systemd_verify(self):
         # Read-only syntax validation. No systemctl or manager mutation.
         subprocess.run(["systemd-analyze", "verify", str(LINUX)], check=True, timeout=20, capture_output=True)
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("systemd-analyze") and pathlib.Path("/usr/local/libexec/arxcovo/arx-lookup").is_file(), "Linux systemd-analyze or fixed lookup binary unavailable")
+    def test_native_lookup_systemd_verify(self):
+        # Read-only syntax validation. No systemctl, sysusers or manager mutation.
+        subprocess.run(["systemd-analyze", "verify", str(LOOKUP)], check=True, timeout=20, capture_output=True)
 
     @unittest.skipUnless(sys.platform == "darwin" and shutil.which("plutil"), "macOS plutil unavailable")
     def test_native_plutil(self):

@@ -1,0 +1,14 @@
+[package]
+name = "arx-lookup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# ADR 0101 account lookup service. A dynamic system-glibc PIE that uses the
+# host's default NSS dispatch. It shares no build script, linker script or
+# entry with the static musl `arxd`.
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arxd = { path = "../arxd" }
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
