@@ -309,10 +309,17 @@ def _lookup_hints(hints):
             )
 
 
+# Gates a role's sealed entry point never sets (guest_live.rs). The observer
+# stops after bus discovery: it opens no manager session and never the port.
+_UNREACHABLE_GATES = {"observer": ("manager", "port")}
+
+
 def _role_hints(role):
     clock_key = "guest_clock" if role == "candidate" else f"{role}_clock"
+    skip = _UNREACHABLE_GATES.get(role, ())
     hints = {4 + 6 * i + j: f"{role}_gate={gate} {clock_key}={clock}"
-             for i, gate in enumerate(_GATES) for j, clock in enumerate(_CLOCK)}
+             for i, gate in enumerate(_GATES) if gate not in skip
+             for j, clock in enumerate(_CLOCK)}
     for status, stage in enumerate(_STAGES, 102):
         if status not in _ROLE_STAGES[role]:
             continue
