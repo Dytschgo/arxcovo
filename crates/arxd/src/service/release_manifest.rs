@@ -6,11 +6,19 @@
 //! [`verify_running_arxd`] into the install and start plans, and
 //! [`verify_for_lookup`] into `arx-lookup`.
 //!
-//! Trust root: the compiled constants pin `arxcovo-b1` and `arx-lookup`
-//! independently of the manifest. The `arxd` line is only a consistency
-//! check, because whoever can replace `arxd` can also replace the manifest.
-//! `arxd` authenticity rests on the operator checking the published digests
-//! before installing it, and on root-only custody afterwards.
+//! Trust root: in the stage-2 `arxd`, the compiled constants pin
+//! `arxcovo-b1` and `arx-lookup` independently of the manifest. The `arxd`
+//! line is only a consistency check, because whoever can replace `arxd` can
+//! also replace the manifest. `arxd` authenticity rests on the operator
+//! checking the published digests before installing it, and on root-only
+//! custody afterwards.
+//!
+//! The stage-1 `arx-lookup` is built without release digests (both
+//! constants are `None`) and cannot embed its own final hash, so
+//! [`verify_for_lookup`] trusts root-only custody of the manifest and checks
+//! its own `/proc/self/exe` against it. [`verify_release`] and
+//! [`verify_running_arxd`] always require both compiled digests. None of the
+//! three authenticates a separate live process or its in-memory state.
 #![forbid(unsafe_code)]
 
 mod compiled {
@@ -77,7 +85,8 @@ pub enum ReleaseError {
     /// The manifest is not the exact three-line `sha256sum` list.
     MalformedManifest,
     /// The object is a symlink, not the expected type, multiply linked, has
-    /// the wrong owner or mode, carries a POSIX ACL, or is oversized.
+    /// the wrong owner or mode, carries a POSIX ACL or file capability, or is
+    /// oversized.
     Untrusted(Object),
     /// The object could not be opened, read or measured.
     Unreadable(Object),
@@ -117,7 +126,8 @@ impl fmt::Display for ReleaseError {
 impl std::error::Error for ReleaseError {}
 
 /// The expected compiled digests. Only [`Pins::COMPILED`] is used outside
-/// tests; tests pass their own so they need no release build.
+/// tests; tests pass their own so they need no release build. Only the
+/// stage-2 `arxd` policies consult them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pins {
     pub b1: Option<Digest>,

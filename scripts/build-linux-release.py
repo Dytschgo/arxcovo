@@ -21,7 +21,7 @@ binaries (mode 0755) and release.sha256, ready for root to install into
 import argparse
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
@@ -97,6 +97,16 @@ def absolute_directory(raw, label):
     return path
 
 
+def absolute_program(raw, label):
+    """An explicit absolute compiler path; the build never searches PATH for it."""
+    require(isinstance(raw, (str, os.PathLike)) and str(raw), f"{label} is required")
+    text = str(raw)
+    # A POSIX absolute path is accepted on any host, so offline tests run anywhere.
+    require(PurePosixPath(text).is_absolute() or Path(text).is_absolute(),
+            f"{label} must be an absolute path")
+    return text
+
+
 def base_env(environ, target_dir):
     """The caller's environment without any release variable or musl CC.
 
@@ -124,7 +134,8 @@ def stage1_env(base):
 
 
 def stage2_env(base, b1, lookup):
-    require(DIGEST.fullmatch(b1) and DIGEST.fullmatch(lookup),
+    require(isinstance(b1, str) and isinstance(lookup, str)
+            and DIGEST.fullmatch(b1) and DIGEST.fullmatch(lookup),
             "stage 1 digest is not 64 lowercase hex digits")
     return {**stage1_env(base), RELEASE: "1", B1_DIGEST: b1, LOOKUP_DIGEST: lookup}
 
@@ -201,9 +212,8 @@ def build_release(*, out_dir, target_dir, environ, musl_cc=None, objdump=None, o
     """Run both stages, both audits, then write the manifest. Returns the digests."""
     out_dir = absolute_directory(out_dir, "--out-dir")
     target_dir = absolute_directory(target_dir, "--target-dir or CARGO_TARGET_DIR")
-    musl_cc = musl_cc or environ.get(MUSL_CC)
-    require(musl_cc, "a musl C compiler is required (--musl-cc)")
-    musl_cc = str(musl_cc)
+    musl_cc = absolute_program(musl_cc or environ.get(MUSL_CC),
+                               f"a musl C compiler (--musl-cc or {MUSL_CC})")
     base = base_env(environ, target_dir)
     prepare_out_dir(out_dir)
 

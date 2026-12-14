@@ -19,6 +19,7 @@ use std::{
 
 const ACL_ACCESS: &CStr = c"system.posix_acl_access";
 const ACL_DEFAULT: &CStr = c"system.posix_acl_default";
+const CAPABILITY: &CStr = c"security.capability";
 /// The largest accepted release binary; bounds the hash work.
 const BINARY_MAX: u64 = 512 * 1024 * 1024;
 const RUNNING_IMAGE: &str = "/proc/self/exe";
@@ -89,18 +90,50 @@ impl<'a> ReleaseLayout<'a> {
 
 /// Which binary the running process must be.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Running<'a> {
-    pub(crate) binary: Binary,
+struct Running<'a> {
+    binary: Binary,
     /// `/proc/self/exe` outside tests. Opened following links, since the
     /// procfs entry is a magic link; its inode must equal the held binary's.
-    pub(crate) image: &'a str,
+    image: &'a str,
 }
 
-impl Running<'static> {
-    const fn current(binary: Binary) -> Self {
-        Self {
-            binary,
-            image: RUNNING_IMAGE,
+/// What a verification trusts beyond the root-owned tree and manifest.
+#[derive(Clone, Copy, Debug)]
+enum Policy<'a> {
+    /// Stage-2 `arxd`: both compiled digests, already required present.
+    /// With `image`, the running process must also be the installed `arxd`.
+    Compiled {
+        b1: Digest,
+        lookup: Digest,
+        image: Option<&'a str>,
+    },
+    /// Stage-1 `arx-lookup`: no compiled digests. The running process must be
+    /// the installed `arx-lookup`, measured against its manifest line.
+    Lookup { image: &'a str },
+}
+
+impl Policy<'_> {
+    const fn compiled(&self, binary: Binary) -> Option<Digest> {
+        match (self, binary) {
+            (Self::Compiled { b1, .. }, Binary::B1) => Some(*b1),
+            (Self::Compiled { lookup, .. }, Binary::Lookup) => Some(*lookup),
+            _ => None,
+        }
+    }
+
+    const fn running(&self) -> Option<Running<'_>> {
+        match *self {
+            Self::Compiled { image: None, .. } => None,
+            Self::Compiled {
+                image: Some(image), ..
+            } => Some(Running {
+                binary: Binary::Arxd,
+                image,
+            }),
+            Self::Lookup { image } => Some(Running {
+                binary: Binary::Lookup,
+                image,
+            }),
         }
     }
 }
@@ -108,19 +141,29 @@ impl Running<'static> {
 /// A verified release set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Verified {
+    /// The manifest digests, each equal to its held binary's SHA-256. For
+    /// `arx-lookup`, [`Manifest::arxd`] is its manifest-verified `arxd` pin.
     pub manifest: Manifest,
     /// SHA-256 of the exact manifest bytes: the release identity.
     pub release: Digest,
 }
 
-/// Verify the installed release set against the compiled digests.
+/// Stage-2 `arxd`: verify the installed release set against the compiled
+/// `arxcovo-b1` and `arx-lookup` digests and the manifest.
+///
+/// Both compiled digests are mandatory and are refused before any
+/// filesystem access when either is `None`. Beyond the checks shared with
+/// [`verify_for_lookup`], each pinned binary must equal its compiled digest,
+/// so a replaced manifest cannot vouch for a replaced `arxcovo-b1` or
+/// `arx-lookup`. This is point-in-time evidence about files on disk; it does
+/// not authenticate any separate live process or its memory.
 ///
 /// # Errors
 ///
 /// Any [`ReleaseError`]; [`ReleaseError::UnpinnedReleaseBuild`] in every
-/// development build.
+/// development or stage-1 build.
 pub fn verify_release() -> Result<Verified, ReleaseError> {
-    verify(Pins::COMPILED, &ReleaseLayout::INSTALLED, None)
+    verify_release_in(Pins::COMPILED, &ReleaseLayout::INSTALLED)
 }
 
 /// [`verify_release`], and the running process must be the installed `arxd`.
@@ -129,35 +172,80 @@ pub fn verify_release() -> Result<Verified, ReleaseError> {
 ///
 /// As [`verify_release`], or [`ReleaseError::RunningImage`].
 pub fn verify_running_arxd() -> Result<Verified, ReleaseError> {
-    verify(
-        Pins::COMPILED,
-        &ReleaseLayout::INSTALLED,
-        Some(Running::current(Binary::Arxd)),
-    )
+    verify_arxd_in(Pins::COMPILED, &ReleaseLayout::INSTALLED, RUNNING_IMAGE)
 }
 
-/// For `arx-lookup`: [`verify_release`], and the running process must be the
-/// installed `arx-lookup`. This also checks `arxd` against the manifest.
+/// Stage-1 `arx-lookup`: verify the installed release set against the
+/// root-owned manifest, and that this process is the installed `arx-lookup`.
+///
+/// `arx-lookup` is built in stage 1 without release digests and cannot embed
+/// the hash of its own final image, so this uses no compiled digest. It still
+/// walks the held `O_NOFOLLOW` chain from `/`, requires root ownership,
+/// strict modes, single links, no POSIX ACL and no file capability, parses
+/// the exact three-line manifest, hashes all three held binaries against it,
+/// requires `/proc/self/exe` to be the held `arx-lookup` inode with that
+/// manifest digest, and re-measures every held object afterwards.
+///
+/// The trust root is therefore root-only custody of the release directory;
+/// only `arxd` ([`verify_release`]) adds the compiled pins. The returned
+/// [`Verified::manifest`] carries the manifest-verified `arxd` digest. It is
+/// point-in-time evidence about files on disk and its own image; it does not
+/// authenticate a separate live `arxd` or its memory.
 ///
 /// # Errors
 ///
-/// As [`verify_release`], or [`ReleaseError::RunningImage`].
+/// Any [`ReleaseError`] except [`ReleaseError::UnpinnedReleaseBuild`] and
+/// [`ReleaseError::CompiledMismatch`].
 pub fn verify_for_lookup() -> Result<Verified, ReleaseError> {
+    verify_lookup_in(&ReleaseLayout::INSTALLED, RUNNING_IMAGE)
+}
+
+/// The [`verify_release`] policy over `layout`. `pins` are refused before any
+/// filesystem access when either is `None`.
+pub(crate) fn verify_release_in(
+    pins: Pins,
+    layout: &ReleaseLayout<'_>,
+) -> Result<Verified, ReleaseError> {
+    let (b1, lookup) = pins.require()?;
     verify(
-        Pins::COMPILED,
-        &ReleaseLayout::INSTALLED,
-        Some(Running::current(Binary::Lookup)),
+        Policy::Compiled {
+            b1,
+            lookup,
+            image: None,
+        },
+        layout,
     )
 }
 
-/// The verifier. `pins` are refused before any filesystem access when
-/// either is `None`.
-pub(crate) fn verify(
+/// The [`verify_running_arxd`] policy over `layout`, with `image` as the
+/// running process image.
+pub(crate) fn verify_arxd_in(
     pins: Pins,
     layout: &ReleaseLayout<'_>,
-    running: Option<Running<'_>>,
+    image: &str,
 ) -> Result<Verified, ReleaseError> {
-    let (b1_pin, lookup_pin) = pins.require()?;
+    let (b1, lookup) = pins.require()?;
+    verify(
+        Policy::Compiled {
+            b1,
+            lookup,
+            image: Some(image),
+        },
+        layout,
+    )
+}
+
+/// The [`verify_for_lookup`] policy over `layout`, with `image` as the
+/// running process image.
+pub(crate) fn verify_lookup_in(
+    layout: &ReleaseLayout<'_>,
+    image: &str,
+) -> Result<Verified, ReleaseError> {
+    verify(Policy::Lookup { image }, layout)
+}
+
+/// The verifier shared by every policy.
+fn verify(policy: Policy<'_>, layout: &ReleaseLayout<'_>) -> Result<Verified, ReleaseError> {
     let chain = Chain::open(layout)?;
     let directory = chain.release();
     let manifest = Held::open(directory, MANIFEST_NAME, Object::Manifest, layout.owner)?;
@@ -176,19 +264,14 @@ pub(crate) fn verify(
     let parsed = Manifest::parse(&bytes)?;
     for (binary, held) in Binary::ALL.into_iter().zip(&binaries) {
         let actual = held.hash()?;
-        let compiled = match binary {
-            Binary::B1 => Some(b1_pin),
-            Binary::Lookup => Some(lookup_pin),
-            Binary::Arxd => None,
-        };
-        if compiled.is_some_and(|pin| pin != actual) {
+        if policy.compiled(binary).is_some_and(|pin| pin != actual) {
             return Err(ReleaseError::CompiledMismatch(binary));
         }
         if parsed.digest(binary) != actual {
             return Err(ReleaseError::ManifestMismatch(binary));
         }
     }
-    if let Some(running) = running {
+    if let Some(running) = policy.running() {
         let index = Binary::ALL
             .iter()
             .position(|binary| *binary == running.binary)
@@ -270,16 +353,30 @@ impl Stamp {
     }
 }
 
-fn without_acl(file: &File, directory: bool) -> bool {
-    let absent = |name| fs::fgetxattr_query(file, name) == Err(rustix::io::Errno::NODATA);
-    absent(ACL_ACCESS) && (!directory || absent(ACL_DEFAULT))
+/// An extended attribute counts as absent only on `ENODATA`; a present value,
+/// `EOPNOTSUPP` or any other error refuses.
+fn absent(query: rustix::io::Result<usize>) -> bool {
+    query == Err(rustix::io::Errno::NODATA)
+}
+
+/// No POSIX ACL on any object; directories also carry no default ACL, and
+/// release binaries carry no file capability.
+fn without_extras(file: &File, object: Object) -> bool {
+    let query = |name| absent(fs::fgetxattr_query(file, name));
+    query(ACL_ACCESS)
+        && match object {
+            Object::Ancestor => query(ACL_DEFAULT),
+            Object::Binary(_) => query(CAPABILITY),
+            Object::Manifest | Object::Running => true,
+        }
 }
 
 /// The policy each object kind must meet.
 fn trusted(object: Object, stamp: Stamp, owner: ExpectedOwner) -> bool {
     (stamp.uid, stamp.gid) == (owner.uid, owner.gid)
         && match object {
-            Object::Ancestor => stamp.kind == FileType::Directory && stamp.mode & 0o022 == 0,
+            // No set-ID, sticky, group or other write bits, as installed custody.
+            Object::Ancestor => stamp.kind == FileType::Directory && stamp.mode & 0o7022 == 0,
             Object::Manifest => {
                 stamp.kind == FileType::RegularFile
                     && stamp.links == 1
@@ -336,7 +433,7 @@ impl Chain {
         owner: ExpectedOwner,
     ) -> Result<(File, Box<OsStr>, Stamp), ReleaseError> {
         let stamp = Stamp::of(&file).ok_or(ReleaseError::Unreadable(Object::Ancestor))?;
-        if !trusted(Object::Ancestor, stamp, owner) || !without_acl(&file, true) {
+        if !trusted(Object::Ancestor, stamp, owner) || !without_extras(&file, Object::Ancestor) {
             return Err(ReleaseError::Untrusted(Object::Ancestor));
         }
         Ok((file, name.into(), stamp))
@@ -396,7 +493,7 @@ impl Held {
             .map_err(|errno| refusal(errno, object))?
             .into();
         let stamp = Stamp::of(&file).ok_or(ReleaseError::Unreadable(object))?;
-        if !trusted(object, stamp, owner) || !without_acl(&file, false) {
+        if !trusted(object, stamp, owner) || !without_extras(&file, object) {
             return Err(ReleaseError::Untrusted(object));
         }
         Ok(Self {

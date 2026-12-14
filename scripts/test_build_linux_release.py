@@ -205,8 +205,10 @@ class Manifest(Fixture):
             release.manifest_text(dict(reversed(list(good.items()))))
         with self.assertRaises(release.RunError):
             release.manifest_text({k: good[k] for k in release.ORDER[:2]})
-        for b1, lookup in ((good["arxd"].upper(), good["arxd"]), (good["arxd"], "")):
-            with self.assertRaises(release.RunError):
+        for b1, lookup in ((good["arxd"].upper(), good["arxd"]), (good["arxd"], ""),
+                           (None, good["arxd"]), (good["arxd"], None),
+                           (good["arxd"].encode(), good["arxd"]), (good["arxd"], 7)):
+            with self.subTest(b1=b1, lookup=lookup), self.assertRaises(release.RunError):
                 release.stage2_env({}, b1, lookup)
 
 
@@ -265,6 +267,24 @@ class FailClosed(Fixture):
         with self.assertRaises(release.RunError):
             self.build(musl_cc=None, environ={k: v for k, v in self.environ.items()
                                               if k != release.MUSL_CC})
+
+    def test_relative_or_non_string_musl_cc_refuses_before_any_run(self):
+        for musl_cc in ("musl-gcc", "bin/musl-gcc", "./musl-gcc", 7):
+            with self.subTest(source="argument", musl_cc=musl_cc):
+                self.setUp()
+                runner = FakeRunner(self.target)
+                with self.assertRaises(release.RunError):
+                    self.build(runner, musl_cc=musl_cc)
+                self.assertEqual(runner.calls, [])
+                self.assertFalse(self.out.exists())
+        for musl_cc in ("musl-gcc", "bin/musl-gcc"):
+            with self.subTest(source="environment", musl_cc=musl_cc):
+                self.setUp()
+                runner = FakeRunner(self.target)
+                with self.assertRaises(release.RunError):
+                    self.build(runner, musl_cc=None,
+                               environ={**self.environ, release.MUSL_CC: musl_cc})
+                self.assertEqual(runner.calls, [])
 
     def test_empty_existing_out_dir_is_accepted(self):
         self.out.mkdir()

@@ -40,7 +40,11 @@ impl Stage {
             uid: meta.uid(),
             gid: meta.gid(),
         };
-        assert_eq!(meta.mode() & 0o022, 0, "tempdir must not be group writable");
+        assert_eq!(
+            meta.mode() & 0o7022,
+            0,
+            "tempdir must be a plain private directory"
+        );
         let mut path = dir.path().to_path_buf();
         for part in PARTS {
             path.push(part);
@@ -93,20 +97,28 @@ impl Stage {
     }
 
     fn verify(&self) -> Result<Verified, ReleaseError> {
-        verify(Self::pins(), &self.layout(), None)
+        verify_release_in(Self::pins(), &self.layout())
     }
 
     fn verify_with(&self, pins: Pins) -> Result<Verified, ReleaseError> {
-        verify(pins, &self.layout(), None)
+        verify_release_in(pins, &self.layout())
     }
 
-    fn verify_running(&self, binary: Binary, image: &Path) -> Result<Verified, ReleaseError> {
-        let image = image.to_str().unwrap();
-        verify(
-            Self::pins(),
-            &self.layout(),
-            Some(Running { binary, image }),
-        )
+    /// The stage-2 `verify_running_arxd` policy with `image` as the process.
+    fn verify_arxd(&self, image: &Path) -> Result<Verified, ReleaseError> {
+        verify_arxd_in(Self::pins(), &self.layout(), image.to_str().unwrap())
+    }
+
+    /// The stage-1 `verify_for_lookup` policy with `image` as the process.
+    fn verify_lookup(&self, image: &Path) -> Result<Verified, ReleaseError> {
+        verify_lookup_in(&self.layout(), image.to_str().unwrap())
+    }
+
+    fn expected(&self) -> Verified {
+        Verified {
+            manifest: Self::manifest(),
+            release: sha(&stdfs::read(self.path(MANIFEST_NAME)).unwrap()),
+        }
     }
 
     fn directory(&self) -> File {
@@ -156,29 +168,171 @@ fn release_manifest_unpinned_build_refuses_before_any_filesystem_access() {
     // A missing tree is never opened: the pin check comes first.
     let missing = ReleaseLayout::for_test("/nonexistent/arxcovo", LIBEXEC_TEST, stage.owner);
     assert_eq!(
-        verify(
+        verify_release_in(
             Pins {
                 b1: None,
                 lookup: digest
             },
             &missing,
-            None
         ),
         Err(ReleaseError::UnpinnedReleaseBuild)
     );
     assert_eq!(
-        verify(Stage::pins(), &missing, None),
+        verify_arxd_in(
+            Pins {
+                b1: digest,
+                lookup: None
+            },
+            &missing,
+            RUNNING_IMAGE,
+        ),
+        Err(ReleaseError::UnpinnedReleaseBuild)
+    );
+    assert_eq!(
+        verify_release_in(Stage::pins(), &missing),
         Err(ReleaseError::Unreadable(Object::Ancestor))
     );
 }
 
 #[test]
-fn release_manifest_production_entry_points_refuse_development_builds() {
+fn release_manifest_production_arxd_entry_points_refuse_development_builds() {
     if COMPILED_B1_SHA256.is_none() || COMPILED_LOOKUP_SHA256.is_none() {
-        for result in [verify_release(), verify_running_arxd(), verify_for_lookup()] {
+        for result in [verify_release(), verify_running_arxd()] {
             assert_eq!(result, Err(ReleaseError::UnpinnedReleaseBuild));
         }
     }
+    // The lookup never consults compiled pins. Here `/` is not a release
+    // tree and this harness is not `arx-lookup`, so it refuses on custody.
+    assert!(!matches!(
+        verify_for_lookup(),
+        Ok(_) | Err(ReleaseError::UnpinnedReleaseBuild | ReleaseError::CompiledMismatch(_))
+    ));
+}
+
+/// The pins `arx-lookup` is built with: stage 1 strips every release variable.
+const STAGE_ONE: Pins = Pins {
+    b1: None,
+    lookup: None,
+};
+
+#[test]
+fn release_manifest_stage_one_pins_refuse_both_arxd_policies() {
+    let stage = Stage::new();
+    assert_eq!(
+        stage.verify_with(STAGE_ONE),
+        Err(ReleaseError::UnpinnedReleaseBuild)
+    );
+    assert_eq!(
+        verify_arxd_in(
+            STAGE_ONE,
+            &stage.layout(),
+            stage.path("arxd").to_str().unwrap()
+        ),
+        Err(ReleaseError::UnpinnedReleaseBuild)
+    );
+}
+
+#[test]
+fn release_manifest_stage_one_lookup_verifies_a_matching_release() {
+    // The test build has the stage-1 pin state, as `arx-lookup` does, unless
+    // the suite was run with release digests.
+    if COMPILED_B1_SHA256.is_none() && COMPILED_LOOKUP_SHA256.is_none() {
+        assert_eq!(Pins::COMPILED, STAGE_ONE);
+    }
+    let stage = Stage::new();
+    let verified = stage.verify_lookup(&stage.path("arx-lookup")).unwrap();
+    assert_eq!(verified, stage.expected());
+    // The manifest-verified arxd pin `arx-lookup` gets.
+    assert_eq!(verified.manifest.arxd, sha(&content(Binary::Arxd)));
+}
+
+#[test]
+fn release_manifest_stage_one_lookup_refuses_a_mismatched_image() {
+    let stage = Stage::new();
+    // Same bytes, another inode.
+    let copy = stage.dir.path().join("arx-lookup-copy");
+    stdfs::copy(stage.path("arx-lookup"), &copy).unwrap();
+    chmod(&copy, 0o755);
+    let lookup = ReleaseError::RunningImage(Binary::Lookup);
+    assert_eq!(stage.verify_lookup(&copy), Err(lookup));
+    // Another installed binary is not arx-lookup.
+    for other in [Binary::B1, Binary::Arxd] {
+        assert_eq!(
+            stage.verify_lookup(&stage.path(other.name())),
+            Err(lookup),
+            "{other:?}"
+        );
+    }
+    // This test harness is not the staged image.
+    assert_eq!(stage.verify_lookup(Path::new(RUNNING_IMAGE)), Err(lookup));
+    // A missing image refuses.
+    assert_eq!(
+        stage.verify_lookup(&stage.dir.path().join("absent")),
+        Err(lookup)
+    );
+
+    // An installed arx-lookup that differs from its manifest line refuses
+    // even when it is the running image.
+    let stage = Stage::new();
+    stage.write_binary(Binary::Lookup, b"\x7fELF another lookup\n");
+    assert_eq!(
+        stage.verify_lookup(&stage.path("arx-lookup")),
+        Err(ReleaseError::ManifestMismatch(Binary::Lookup))
+    );
+    // A matching manifest is accepted: for the lookup, root-only custody of
+    // the manifest is the trust root.
+    let mut manifest = Stage::manifest();
+    manifest.lookup = sha(b"\x7fELF another lookup\n");
+    stage.write_manifest(manifest.render().as_bytes());
+    assert_eq!(
+        stage
+            .verify_lookup(&stage.path("arx-lookup"))
+            .map(|v| v.manifest),
+        Ok(manifest)
+    );
+    // The stage-2 arxd policy still refuses it on the compiled lookup pin.
+    assert_eq!(
+        stage.verify(),
+        Err(ReleaseError::CompiledMismatch(Binary::Lookup))
+    );
+}
+
+#[test]
+fn release_manifest_stage_one_lookup_refuses_tampered_peers_and_custody() {
+    for binary in [Binary::B1, Binary::Arxd] {
+        let stage = Stage::new();
+        stage.write_binary(binary, b"tampered");
+        assert_eq!(
+            stage.verify_lookup(&stage.path("arx-lookup")),
+            Err(ReleaseError::ManifestMismatch(binary)),
+            "{binary:?}"
+        );
+    }
+    let stage = Stage::new();
+    chmod(&stage.path(MANIFEST_NAME), 0o664);
+    assert_eq!(
+        stage.verify_lookup(&stage.path("arx-lookup")),
+        Err(ReleaseError::Untrusted(Object::Manifest))
+    );
+    let stage = Stage::new();
+    chmod(&stage.libexec(), 0o775);
+    assert_eq!(
+        stage.verify_lookup(&stage.path("arx-lookup")),
+        Err(ReleaseError::Untrusted(Object::Ancestor))
+    );
+    let stage = Stage::new();
+    stage.write_manifest(b"not a manifest\n");
+    assert_eq!(
+        stage.verify_lookup(&stage.path("arx-lookup")),
+        Err(ReleaseError::MalformedManifest)
+    );
+    let stage = Stage::new();
+    let link = stage.dir.path().join("lookup.link");
+    stdfs::hard_link(stage.path("arx-lookup"), &link).unwrap();
+    assert_eq!(
+        stage.verify_lookup(&stage.path("arx-lookup")),
+        Err(ReleaseError::Untrusted(LOOKUP))
+    );
 }
 
 #[test]
@@ -365,6 +519,107 @@ fn release_manifest_writable_directory_refuses() {
 }
 
 #[test]
+fn release_manifest_special_bits_on_a_directory_refuse() {
+    for depth in 0..=PARTS.len() {
+        for mode in [0o1755, 0o2755, 0o4755, 0o3755] {
+            let stage = Stage::new();
+            let path = PARTS[..depth]
+                .iter()
+                .fold(stage.dir.path().to_path_buf(), |path, part| path.join(part));
+            let before = stdfs::metadata(&path).unwrap().mode() & 0o7777;
+            chmod(&path, mode);
+            // Some filesystems drop a set-ID bit on a directory chmod; only
+            // a bit that stuck can be asserted.
+            if stdfs::metadata(&path).unwrap().mode() & 0o7000 == 0 {
+                chmod(&path, before);
+                continue;
+            }
+            assert_eq!(
+                stage.verify(),
+                Err(ReleaseError::Untrusted(Object::Ancestor)),
+                "depth {depth} {mode:o}"
+            );
+            chmod(&path, before);
+        }
+    }
+}
+
+#[test]
+fn release_manifest_ancestor_policy_refuses_every_special_or_shared_write_bit() {
+    let stage = Stage::new();
+    let directory = stage.directory();
+    let base = Stamp::of(&directory).unwrap();
+    assert!(trusted(Object::Ancestor, base, stage.owner));
+    for bit in [0o4000, 0o2000, 0o1000, 0o020, 0o002] {
+        let stamp = Stamp {
+            mode: base.mode | bit,
+            ..base
+        };
+        assert!(!trusted(Object::Ancestor, stamp, stage.owner), "{bit:o}");
+    }
+}
+
+#[test]
+fn release_manifest_xattr_is_absent_only_on_enodata() {
+    use rustix::io::Errno;
+    assert!(absent(Err(Errno::NODATA)));
+    for query in [
+        Ok(0),
+        Ok(20),
+        Err(Errno::OPNOTSUPP),
+        Err(Errno::PERM),
+        Err(Errno::ACCESS),
+        Err(Errno::IO),
+    ] {
+        assert!(!absent(query), "{query:?}");
+    }
+    // The staged binaries carry no capability, so the real query is ENODATA.
+    let stage = Stage::new();
+    for binary in Binary::ALL {
+        let file = File::open(stage.path(binary.name())).unwrap();
+        assert_eq!(
+            fs::fgetxattr_query(&file, CAPABILITY),
+            Err(Errno::NODATA),
+            "{binary:?}"
+        );
+        assert!(without_extras(&file, Object::Binary(binary)));
+    }
+}
+
+#[test]
+fn release_manifest_file_capability_on_a_binary_refuses() {
+    // VFS_CAP_REVISION_2 granting CAP_NET_BIND_SERVICE (bit 10) permitted.
+    let mut cap = 0x0200_0000_u32.to_le_bytes().to_vec();
+    for word in [1_u32 << 10, 0, 0, 0] {
+        cap.extend_from_slice(&word.to_le_bytes());
+    }
+    for (binary, object) in [
+        (Binary::B1, B1),
+        (Binary::Lookup, LOOKUP),
+        (Binary::Arxd, ARXD),
+    ] {
+        let stage = Stage::new();
+        let path = stage.path(binary.name());
+        match fs::setxattr(&path, CAPABILITY, &cap, fs::XattrFlags::empty()) {
+            Ok(()) => {
+                assert_eq!(stage.verify(), Err(ReleaseError::Untrusted(object)));
+                assert_eq!(
+                    stage.verify_lookup(&stage.path("arx-lookup")),
+                    Err(ReleaseError::Untrusted(object))
+                );
+            }
+            // Setting a file capability needs CAP_SETFCAP; the policy is
+            // covered by `release_manifest_xattr_is_absent_only_on_enodata`.
+            Err(rustix::io::Errno::PERM | rustix::io::Errno::OPNOTSUPP) => {
+                eprintln!("skipped: cannot set security.capability unprivileged");
+                return;
+            }
+            Err(error) => panic!("setxattr: {error}"),
+        }
+    }
+}
+
+#[test]
 fn release_manifest_unexpected_owner_refuses() {
     let stage = Stage::new();
     for owner in [
@@ -379,7 +634,7 @@ fn release_manifest_unexpected_owner_refuses() {
     ] {
         let layout = ReleaseLayout::for_test(&stage.root, LIBEXEC_TEST, owner);
         assert_eq!(
-            verify(Stage::pins(), &layout, None),
+            verify_release_in(Stage::pins(), &layout),
             Err(ReleaseError::Untrusted(Object::Ancestor))
         );
     }
@@ -417,41 +672,29 @@ fn release_manifest_missing_or_nonregular_binary_refuses() {
 }
 
 #[test]
-fn release_manifest_running_image_must_be_the_installed_binary() {
+fn release_manifest_running_arxd_must_be_the_installed_arxd() {
     let stage = Stage::new();
-    assert!(
-        stage
-            .verify_running(Binary::Arxd, &stage.path("arxd"))
-            .is_ok()
-    );
-    // `verify_for_lookup`: arx-lookup checks itself and arxd.
-    assert!(
-        stage
-            .verify_running(Binary::Lookup, &stage.path("arx-lookup"))
-            .is_ok()
-    );
+    assert_eq!(stage.verify_arxd(&stage.path("arxd")), Ok(stage.expected()));
     // Same bytes, another inode.
     let copy = stage.dir.path().join("arxd-copy");
     stdfs::copy(stage.path("arxd"), &copy).unwrap();
-    assert_eq!(
-        stage.verify_running(Binary::Arxd, &copy),
-        Err(ReleaseError::RunningImage(Binary::Arxd))
-    );
+    let arxd = ReleaseError::RunningImage(Binary::Arxd);
+    assert_eq!(stage.verify_arxd(&copy), Err(arxd));
     // Another installed binary is not the claimed one.
-    assert_eq!(
-        stage.verify_running(Binary::Arxd, &stage.path("arx-lookup")),
-        Err(ReleaseError::RunningImage(Binary::Arxd))
-    );
+    assert_eq!(stage.verify_arxd(&stage.path("arx-lookup")), Err(arxd));
     // This test harness is not the staged image.
+    assert_eq!(stage.verify_arxd(Path::new(RUNNING_IMAGE)), Err(arxd));
+    // The compiled pins still apply with a running image.
     assert_eq!(
-        stage.verify_running(Binary::Arxd, Path::new(RUNNING_IMAGE)),
-        Err(ReleaseError::RunningImage(Binary::Arxd))
-    );
-    // A tampered lookup still refuses on its own manifest line first.
-    stage.write_binary(Binary::Arxd, b"tampered");
-    assert_eq!(
-        stage.verify_running(Binary::Lookup, &stage.path("arx-lookup")),
-        Err(ReleaseError::ManifestMismatch(Binary::Arxd))
+        verify_arxd_in(
+            Pins {
+                lookup: Some(sha(b"another lookup")),
+                ..Stage::pins()
+            },
+            &stage.layout(),
+            stage.path("arxd").to_str().unwrap(),
+        ),
+        Err(ReleaseError::CompiledMismatch(Binary::Lookup))
     );
 }
 
@@ -516,14 +759,14 @@ fn release_manifest_layout_refuses_non_normal_components() {
     ] {
         let layout = ReleaseLayout::for_test(&stage.root, libexec, stage.owner);
         assert_eq!(
-            verify(Stage::pins(), &layout, None),
+            verify_release_in(Stage::pins(), &layout),
             Err(ReleaseError::Untrusted(Object::Ancestor)),
             "{libexec:?}"
         );
     }
     let relative = ReleaseLayout::for_test("relative", LIBEXEC_TEST, stage.owner);
     assert_eq!(
-        verify(Stage::pins(), &relative, None),
+        verify_release_in(Stage::pins(), &relative),
         Err(ReleaseError::Untrusted(Object::Ancestor))
     );
 }
