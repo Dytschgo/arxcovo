@@ -23,6 +23,34 @@ pub const SYSTEM_MAX: u32 = 999;
 /// systemd's `DynamicUser=` allocation range.
 pub const DYNAMIC: RangeInclusive<u32> = 61_184..=65_519;
 
+/// systemd's notification socket for system services. `arx-lookup.service`
+/// has no root directory, so PID 1 passes exactly this path.
+pub const NOTIFY_PATH: &str = "/run/systemd/notify";
+
+/// The one readiness datagram, sent once after the endpoint listens.
+pub const READY: &[u8] = b"READY=1";
+
+/// How the service reports readiness, from `NOTIFY_SOCKET`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    /// Unset: no readiness protocol (`Type=exec`). Nothing is sent.
+    Unmanaged,
+    /// Exactly [`NOTIFY_PATH`]: send [`READY`] there.
+    Notify,
+}
+
+/// Classify the raw `NOTIFY_SOCKET` value. Any other value, including an
+/// abstract or relative address, an empty value or a different path, is
+/// `None` and the service must stop rather than serve unannounced.
+#[must_use]
+pub fn readiness(value: Option<&[u8]>) -> Option<Readiness> {
+    match value {
+        None => Some(Readiness::Unmanaged),
+        Some(path) if path == NOTIFY_PATH.as_bytes() => Some(Readiness::Notify),
+        Some(_) => None,
+    }
+}
+
 /// Why the service refused at entry. Labels carry no IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
