@@ -21,6 +21,7 @@ use crate::{
         layout::Layout,
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
+        owner_agreement::installed_service_resolver,
         unix::bootstrap::require_actor_launch,
     },
     vm::linux_installed::{
@@ -54,7 +55,9 @@ fn current_stage(layout: &Layout) -> Option<PrivateStage> {
     let boot = witness::host_boot_id().ok()?;
     let release = layout.state().join("linux-test");
     let spent = |nonce: &[u8; 32]| release_store::preparation_spent(&release, nonce);
-    read_private_stage(layout, invocation, boot, &spent)
+    // Only a service whose release verified holds the live-agreement resolver.
+    let resolver = installed_service_resolver()?;
+    read_private_stage(layout, resolver, invocation, boot, &spent)
         .ok()
         .flatten()
 }

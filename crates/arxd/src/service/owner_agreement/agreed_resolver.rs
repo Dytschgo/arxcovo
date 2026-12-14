@@ -1,31 +1,39 @@
-//! ADR 0101 D2-2 dormant owner resolver and the two role compositions.
+//! ADR 0101 D2-2 owner resolver and the two role compositions.
 //!
-//! [`AgreedResolver`] resolves every Linux owner lookup through the account
-//! agreement. Nothing constructs it at `d2-1`: the atomic D2-2 switch wires
-//! it into the service's configuration load and Linux backend, and flips the
-//! lookup service's enrollment. A bare `linux_owner_account` refuses, so no
-//! un-agreed lookup can slip through once it is wired.
+//! [`AgreedResolver`] resolves every Linux owner lookup of `arxd.service`
+//! through the live account agreement with `arx-lookup`. The D2-2 switch
+//! builds it once per service process from this process's own verified
+//! release ([`service_resolver`]) and uses it for the configuration load,
+//! every revalidation and the Linux backend. A bare `linux_owner_account`
+//! refuses, so no un-agreed lookup can slip through.
 //!
-//! Scope (owner 2026-12-14, Option 3A, ADR 0101). [`AgreedResolver`] belongs
-//! to `arxd.service` alone: the service process's own peer checks require the
-//! `arxd.service` main task, so no standalone CLI could qualify through it.
-//! 3A exempts exactly one flow from the every-call live comparison: the owner
-//! binding write in standalone owner CLI `install` and `configure`, with its
-//! associated CLI validation (`from_linux_owner_request` and
-//! `ServiceConfig::parse` in that flow), which keeps the static-musl
-//! `/etc/passwd` and `/etc/group` resolution and claims no agreement. CLI
-//! `Operation::StartPreflight` (`arxd service start`, `Action::Start`) is
-//! **not** exempt: it stays under the every-call live-comparison rule unless
-//! Dylan extends 3A. `arxd.service` always enforces a fresh live
-//! [`AgreedResolver`] agreement at every start and revalidation before it
-//! opens any runtime surface or accepts requests; a CLI-written binding never
-//! satisfies it. Stop cleanup stays lookup-free.
+//! Scope (owner 2026-12-14, Options 3A and S1, ADR 0101). [`AgreedResolver`]
+//! belongs to `arxd.service` alone: the service process's own peer checks
+//! require the `arxd.service` main task, so no standalone CLI could qualify
+//! through it. Exactly two standalone owner CLI flows are exempt from the
+//! every-call live comparison and keep the static-musl `/etc/passwd` and
+//! `/etc/group` resolution, claiming no agreement:
+//!
+//! - 3A: the owner binding write in `install` and `configure`, with its
+//!   associated CLI validation (`from_linux_owner_request` and
+//!   `ServiceConfig::parse` in that flow);
+//! - S1: `Operation::StartPreflight` under `arxd service start`
+//!   (`Action::Start`), whose Linux plan runs `systemctl start` before
+//!   `systemctl enable`, so a start that the service refuses never enables it.
+//!
+//! The exception follows the CLI flow, not the function. `arxd.service`
+//! (`Type=notify`) always enforces a fresh live agreement, including the 2A
+//! `io.systemd.Multiplexer` cross-check, at every start and revalidation
+//! before it sends `READY=1`, opens any runtime surface or accepts requests;
+//! a CLI-written binding or a passed CLI start preflight never satisfies it.
+//! Stop cleanup stays lookup-free.
 #![forbid(unsafe_code)]
 
 use super::custody_production::{Bounded, Bracket, Held, ProductionCustody, Watch, Watchdog, hold};
-use super::enrollment_production::{Disk, Enrolled, Expected, HostDisk, require};
+use super::enrollment_production::{Disk, Enrolled, Expected, HostDisk, now, require};
 use super::manager_production::{
-    Identity, ManagerWatch, ProductionManager, lookup_identity, sealed, status_facts,
+    CANDIDATE, Identity, LOOKUP_SYSUSERS, ManagerWatch, ProductionManager, SERVICE,
+    lookup_identity, sealed, status_facts,
 };
 use super::native_transport::{Monotonic, NativeKernel};
 use super::production::{Host, LookupRefusal, Stopped, service};
@@ -38,8 +46,12 @@ use crate::service::{
         NativeResolver,
         owner_handles::{FixedAccounts, Origin},
     },
+    release_manifest::{ReleaseError, Verified},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 /// An owned copy of one call site, for the bounded worker.
 #[derive(Clone)]
@@ -73,8 +85,8 @@ impl OwnedSite {
 
 type Check = dyn Fn(Site<'_>, Ns) -> Result<Agreement, LookupRefusal> + Send + Sync;
 
-/// The service process's owner resolver once D2-2 is switched on.
-pub(super) struct AgreedResolver {
+/// The service process's owner resolver (D2-2).
+pub(in crate::service) struct AgreedResolver {
     check: Arc<Check>,
     bounded: Bounded,
     budget: Duration,
@@ -360,11 +372,105 @@ pub(super) fn serve_enrolled<O: Origin, D: Disk + Clone>(
 /// the seal from its own procfs status: NNP and filter-mode seccomp.
 pub(super) fn seal() -> Observation<()> {
     crate::service::supervisor_seccomp::install_lookup_no_exec_filter().map_err(|_| Missing)?;
+    confirm_sealed()
+}
+
+/// This process's own procfs status shows the seal: `NoNewPrivs: 1` and
+/// filter-mode `Seccomp: 2`. Installs nothing.
+pub(super) fn confirm_sealed() -> Observation<()> {
     let pid = rustix::process::getpid()
         .as_raw_nonzero()
         .get()
         .cast_unsigned();
     require(sealed(&status_facts(&HostDisk.status(pid)?)?))
+}
+
+/// Each `arxd` owner check, from a fresh enrollment to the post-exchange
+/// recheck, runs under this absolute cutoff from its start.
+pub(super) const CHECK_BUDGET: Duration = Duration::from_secs(10);
+
+/// The `arx-lookup` enrollment, manager connection and bind run under this
+/// absolute cutoff from the verified release; the watchdog enforces it.
+pub(super) const STARTUP_BUDGET: Ns = 10 * 1_000_000_000;
+
+/// The enrollment inputs of a verified release, for either role. `manifest`
+/// is the exact canonical manifest text the verifier hashed and parsed
+/// ([`crate::service::release_manifest::Manifest::render`] round-trips it).
+pub(super) fn expected<'a>(manifest: &'a [u8], verified: &Verified) -> Expected<'a> {
+    Expected {
+        manifest,
+        lookup_digest: verified.manifest.lookup,
+        candidate: CANDIDATE,
+        service: SERVICE,
+        sysusers: LOOKUP_SYSUSERS,
+    }
+}
+
+/// The production `arx-lookup` service once its process is sealed: confirm
+/// the seal, verify the root-owned release against this process's own image
+/// (which yields the manifest-verified `arxd` pin), enroll and serve. The
+/// seal check, the verifier and the service body are injected so tests need
+/// no installed release and never seal the runner. Every refusal here comes
+/// before any account read, bind or readiness.
+pub(super) fn serve_release<H: Host>(
+    host: &mut H,
+    confirm: impl FnOnce() -> Observation<()>,
+    verify: impl FnOnce() -> Result<Verified, ReleaseError>,
+    serve: impl FnOnce(&Expected<'_>, &mut H, Ns) -> Stopped,
+) -> Stopped {
+    if confirm().is_err() {
+        return Stopped::Refused(LookupRefusal::Unavailable);
+    }
+    let Ok(verified) = verify() else {
+        return Stopped::Refused(LookupRefusal::NotEnrolled);
+    };
+    let manifest = verified.manifest.render();
+    let Some(startup) = now().ok().and_then(|t| t.checked_add(STARTUP_BUDGET)) else {
+        return Stopped::Refused(LookupRefusal::Expired);
+    };
+    serve(&expected(manifest.as_bytes(), &verified), host, startup)
+}
+
+/// The production `arx-lookup` body for a process that sealed itself before
+/// its credential checks: [`serve_release`] over the installed release, then
+/// [`serve_sealed`], whose seal step confirms the seal once more.
+pub(super) fn serve_installed(host: &mut impl Host) -> Stopped {
+    serve_release(
+        host,
+        confirm_sealed,
+        crate::service::release_manifest::verify_for_lookup,
+        |expected, host, startup| serve_sealed(expected, host, startup, confirm_sealed),
+    )
+}
+
+static SERVICE_RESOLVER: OnceLock<AgreedResolver> = OnceLock::new();
+
+/// `arxd.service`'s one owner resolver. The first call verifies this
+/// process's own release with `verify` (production:
+/// [`crate::service::release_manifest::verify_running_arxd`], which requires
+/// both compiled digests and the root-owned `release.sha256`) and fails
+/// closed on any refusal, leaving no resolver; later calls reuse it. Each of
+/// its owner checks re-enrolls against the same manifest bytes.
+///
+/// # Errors
+///
+/// The verifier's [`ReleaseError`].
+pub(in crate::service) fn service_resolver(
+    verify: impl FnOnce() -> Result<Verified, ReleaseError>,
+) -> Result<&'static AgreedResolver, ReleaseError> {
+    if let Some(resolver) = SERVICE_RESOLVER.get() {
+        return Ok(resolver);
+    }
+    let verified = verify()?;
+    // One allocation per service process, alive for its whole lifetime.
+    let manifest: &'static [u8] = Box::leak(verified.manifest.render().into_bytes().into());
+    let expected: &'static Expected<'static> = Box::leak(Box::new(expected(manifest, &verified)));
+    Ok(SERVICE_RESOLVER.get_or_init(|| AgreedResolver::production(expected, CHECK_BUDGET)))
+}
+
+/// The resolver [`service_resolver`] built in this process, if any.
+pub(in crate::service) fn installed_service_resolver() -> Option<&'static AgreedResolver> {
+    SERVICE_RESOLVER.get()
 }
 
 /// The production `arx-lookup` service for a verified release: sealed

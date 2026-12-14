@@ -69,7 +69,7 @@ fn post_stop_in(
         .split(' ');
     assert_eq!(command.next(), Some("/usr/local/libexec/arxcovo/arxd"));
     let args: Vec<_> = command.map(OsString::from).collect();
-    assert_eq!(args, ["service", "stop-cleanup", "--unit-abi=d2-1"]);
+    assert_eq!(args, ["service", "stop-cleanup", "--unit-abi=d2-2"]);
     let mut wire = config::tests::fixture();
     wire["rights"] = serde_json::to_value(rights).unwrap();
     StopFixture {
@@ -77,6 +77,7 @@ fn post_stop_in(
         invocation: invocation.into(),
         inventory: serde_json::to_vec(&wire).unwrap(),
         profile: stop_profile(bound, nnp),
+        written: std::cell::Cell::default(),
         state: state.try_clone().unwrap(),
         boot: BOOT,
         generation: GENERATION,
@@ -85,7 +86,7 @@ fn post_stop_in(
 }
 
 fn standard_stop(parent: &File, invocation: &str) -> i32 {
-    post_stop(parent, invocation, Rights::Standard, 0xc1, true)
+    post_stop(parent, invocation, Rights::Standard, 0x1c1, true)
 }
 
 fn identity(path: &Path) -> (u64, u64) {
@@ -225,15 +226,15 @@ async fn post_stop_checks_live_bound_and_inventory_before_cleanup_including_admi
     let pin = temp.path().join(format!(".arxd-{PREVIOUS}/pin"));
     let stop = |rights, bound, nnp| post_stop(&parent, PREVIOUS, rights, bound, nnp);
     // Even without an activation, a rejected start must not pass its stop gate.
-    assert_eq!(stop(Rights::Standard, 0x1c1, true), ExitCode::Layout as i32);
+    assert_eq!(stop(Rights::Standard, 0xc1, true), ExitCode::Layout as i32);
     drop(publish_in(&parent, PREVIOUS, geteuid(), getegid()).unwrap());
     let original = identity(&public);
     for (rights, bound, nnp, expected) in [
-        (Rights::Standard, 0x1c1, true, ExitCode::Layout),
+        (Rights::Standard, 0xc1, true, ExitCode::Layout),
         (Rights::Standard, 0xc0, true, ExitCode::Layout),
-        (Rights::Standard, 0xc1, false, ExitCode::Layout),
+        (Rights::Standard, 0x1c1, false, ExitCode::Layout),
         (Rights::Standard, 0x3ff, false, ExitCode::Config),
-        (Rights::Admin, 0xc1, true, ExitCode::Config),
+        (Rights::Admin, 0x1c1, true, ExitCode::Config),
     ] {
         assert_eq!(stop(rights, bound, nnp), expected as i32);
         assert_eq!(identity(&public), original);
@@ -406,7 +407,7 @@ async fn post_stop_completion_receipt_binds_its_own_activation() {
         }
         let before = read(&held, RECEIPT).unwrap();
         drop(publish_in(&parent, PREVIOUS, geteuid(), getegid()).unwrap());
-        assert_eq!(stop(&held, 0xc1), ExitCode::Layout as i32);
+        assert_eq!(stop(&held, 0x1c1), ExitCode::Layout as i32);
         // Cleanup itself completed; only the evidence is withheld.
         assert!(!public.try_exists().unwrap());
         assert_eq!(read(&held, RECEIPT).unwrap(), before);
@@ -417,21 +418,21 @@ async fn post_stop_completion_receipt_binds_its_own_activation() {
     open_in(&held, &activation(PREVIOUS)).unwrap();
     drop(publish_in(&parent, PREVIOUS, geteuid(), getegid()).unwrap());
     // A refused profile check runs no cleanup and leaves the receipt open.
-    assert_eq!(stop(&held, 0x1c1), ExitCode::Layout as i32);
+    assert_eq!(stop(&held, 0xc1), ExitCode::Layout as i32);
     assert!(public.try_exists().unwrap());
     assert_eq!(
         read(&held, RECEIPT).unwrap(),
         Some(activation(PREVIOUS).open())
     );
     // The same activation's clean post-stop completes the receipt.
-    assert_eq!(stop(&held, 0xc1), ExitCode::Clean as i32);
+    assert_eq!(stop(&held, 0x1c1), ExitCode::Clean as i32);
     assert!(!public.try_exists().unwrap());
     assert_eq!(
         read(&held, RECEIPT).unwrap(),
         Some(activation(PREVIOUS).done())
     );
     // A repeated post-stop of that activation keeps the same bytes.
-    assert_eq!(stop(&held, 0xc1), ExitCode::Clean as i32);
+    assert_eq!(stop(&held, 0x1c1), ExitCode::Clean as i32);
     assert_eq!(
         read(&held, RECEIPT).unwrap(),
         Some(activation(PREVIOUS).done())
@@ -470,7 +471,7 @@ async fn post_stop_refuses_an_unsafe_open_receipt() {
         }
         let before = identity(&open);
         assert_eq!(
-            post_stop_in(&parent, &held, PREVIOUS, Rights::Standard, 0xc1, true),
+            post_stop_in(&parent, &held, PREVIOUS, Rights::Standard, 0x1c1, true),
             ExitCode::Layout as i32,
             "{label}"
         );

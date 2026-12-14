@@ -191,6 +191,7 @@ fn manager_units(
                 calls: vec![],
                 generation: OUTGOING,
                 flush_fails: false,
+                release: Ok(()),
             },
             evidence: Evidence::default(),
         },
@@ -288,6 +289,102 @@ fn scripted_whole_uninstall_orders_commands_and_removes_only_after_proof() {
                 vec!["query", "disable", "query", "bootout", "query"]
             }
         );
+    }
+}
+/// The scripted Linux Start plan without its filesystem guards and the
+/// config preflight, which need a real installed host.
+fn linux_start(m: &Manager) -> Vec<Operation> {
+    use super::super::super::owner_plan::{Action, OwnerContext, owner_plan};
+    owner_plan(
+        &m.layout,
+        &OwnerContext {
+            admin: true,
+            running_binary: m.layout.binary(),
+        },
+        Action::Start,
+    )
+    .unwrap()
+    .operations()
+    .iter()
+    .filter(|op| !matches!(op, Operation::Verify { .. } | Operation::StartPreflight))
+    .cloned()
+    .collect()
+}
+#[test]
+fn scripted_linux_start_verifies_the_release_and_enables_only_after_a_start() {
+    let stopped = settled_unit(Query::Ours(owner_query::State::Stopped));
+    // A refused release stops the plan before any manager vector.
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+    m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+    let Runner::Script { release, .. } = &mut m.runner else {
+        panic!("script only")
+    };
+    *release = Err(Error::Layout);
+    assert_eq!(m.execute(&linux_start(&m)), Err(Error::Layout));
+    assert_eq!(calls(&m), vec![vec!["verify-release"]]);
+    // A failed start (the live agreement never reached READY=1) leaves the
+    // unit disabled.
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![Err(Error::Manager)]);
+    m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+    assert_eq!(m.execute(&linux_start(&m)), Err(Error::Manager));
+    assert_eq!(
+        calls(&m),
+        vec![
+            vec!["verify-release"],
+            vec!["query"],
+            vec!["start", "arxd.service"]
+        ]
+    );
+    // Only a started service is enabled.
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![Ok(()), Ok(())]);
+    m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+    m.execute(&linux_start(&m)).unwrap();
+    assert_eq!(
+        calls(&m),
+        vec![
+            vec!["verify-release"],
+            vec!["query"],
+            vec!["start", "arxd.service"],
+            vec!["enable", "arxd.service"]
+        ]
+    );
+}
+#[test]
+fn scripted_lookup_stop_follows_its_pinned_unit_and_foreign_lookup_files_refuse() {
+    let stopped = settled_unit(Query::Ours(owner_query::State::Stopped));
+    // Absent: skipped without a manager vector.
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+    m.execute(&[Operation::StopLookup]).unwrap();
+    assert_eq!(m.skipped, 1);
+    assert!(calls(&m).is_empty());
+    // The pinned unit: one fixed stop.
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![Ok(())]);
+    m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
+        .unwrap();
+    m.execute(&[Operation::StopLookup]).unwrap();
+    assert_eq!(calls(&m), vec![vec!["stop", "arx-lookup.service"]]);
+    // A foreign unit or account policy refuses, and so does every manager
+    // observation while one is present.
+    for path in [LOOKUP_UNIT_PATH, LOOKUP_SYSUSERS_PATH] {
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![]);
+        m.fs.directory(Path::new(path).parent().unwrap(), 0o755)
+            .unwrap();
+        m.fs.constant(Path::new(path), b"foreign\n", false).unwrap();
+        m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+        if path == LOOKUP_UNIT_PATH {
+            assert_eq!(m.execute(&[Operation::StopLookup]), Err(Error::Foreign));
+        }
+        assert_eq!(
+            m.execute(&[Operation::Expect(owner_query::Expect::Installed)]),
+            Err(Error::Foreign),
+            "{path}"
+        );
+        assert!(calls(&m).is_empty(), "{path}");
+    }
+    // Neither operation exists off Linux.
+    let macos = Layout::for_test(Platform::Macos);
+    for op in [Operation::StopLookup, Operation::VerifyRelease] {
+        assert_eq!(allowed(&macos, &op), Err(Error::Layout));
     }
 }
 #[test]

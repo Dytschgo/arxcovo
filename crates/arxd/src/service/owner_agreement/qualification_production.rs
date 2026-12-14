@@ -1,5 +1,5 @@
-//! ADR 0101 D2-2 production NSS completeness qualification. Dormant at
-//! `d2-1`. This is about NSS completeness only. It does not bind the unit,
+//! ADR 0101 D2-2 production NSS completeness qualification. Live at
+//! `d2-2`. This is about NSS completeness only. It does not bind the unit,
 //! binary or identity policy; the pins, manager and custody do.
 //!
 //! The candidate (static musl, files only) requires its answers to equal

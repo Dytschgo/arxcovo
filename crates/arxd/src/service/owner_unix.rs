@@ -19,7 +19,10 @@ pub fn read_config() -> Result<Option<Vec<u8>>, Error> {
 #[cfg(any(unix, test))]
 use super::{
     layout::{Layout, Platform, Policy},
-    owner_plan::{ConstantGate, DROPIN, DROPIN_PATH, Gate, Operation, PLIST, UNIT},
+    owner_plan::{
+        ConstantGate, DROPIN, DROPIN_PATH, Gate, LOOKUP_SYSUSERS, LOOKUP_SYSUSERS_PATH,
+        LOOKUP_UNIT, LOOKUP_UNIT_PATH, Operation, PLIST, UNIT,
+    },
 };
 #[cfg(any(unix, test))]
 use std::path::Path;
@@ -132,6 +135,8 @@ fn artifact(l: &Layout, path: &Path, bytes: &[u8]) -> bool {
         Platform::Linux => {
             (path == l.artifact() && bytes == UNIT)
                 || (path == Path::new(DROPIN_PATH) && bytes == DROPIN)
+                || (path == Path::new(LOOKUP_UNIT_PATH) && bytes == LOOKUP_UNIT)
+                || (path == Path::new(LOOKUP_SYSUSERS_PATH) && bytes == LOOKUP_SYSUSERS)
         }
         Platform::Macos => path == l.artifact() && bytes == PLIST,
         Platform::Windows => false,
@@ -140,6 +145,9 @@ fn artifact(l: &Layout, path: &Path, bytes: &[u8]) -> bool {
 #[cfg(any(unix, test))]
 fn command(platform: Platform, program: &str, args: &[&str], when: Gate) -> bool {
     match platform {
+        Platform::Linux if program == "/usr/bin/systemd-sysusers" => {
+            args == [LOOKUP_SYSUSERS_PATH] && when == Gate::Always
+        }
         Platform::Linux => {
             program == "/usr/bin/systemctl"
                 && (((args == ["daemon-reload"]
@@ -181,7 +189,10 @@ fn allowed(l: &Layout, op: &Operation) -> Result<(), Error> {
                     || (l.platform() == Platform::Linux && path == Path::new(DROPIN_PATH)))
         }
         Operation::Expect(_) | Operation::StartPreflight | Operation::ProvisionState => true,
-        Operation::PostStopSettled | Operation::RetirePostStop => l.platform() == Platform::Linux,
+        Operation::PostStopSettled
+        | Operation::RetirePostStop
+        | Operation::VerifyRelease
+        | Operation::StopLookup => l.platform() == Platform::Linux,
         Operation::RemoveConstant { path, expected } => artifact(l, path, expected),
         Operation::AtomicConfig {
             path,
@@ -648,10 +659,16 @@ mod imp {
                     PLIST
                 },
             )?;
-            if self.layout.platform() == Platform::Linux
-                && self.fs.artifact(Path::new(DROPIN_PATH), DROPIN)? == Artifact::Foreign
-            {
-                return Err(Error::Foreign);
+            if self.layout.platform() == Platform::Linux {
+                for (path, bytes) in [
+                    (DROPIN_PATH, DROPIN),
+                    (LOOKUP_UNIT_PATH, LOOKUP_UNIT),
+                    (LOOKUP_SYSUSERS_PATH, LOOKUP_SYSUSERS),
+                ] {
+                    if self.fs.artifact(Path::new(path), bytes)? == Artifact::Foreign {
+                        return Err(Error::Foreign);
+                    }
+                }
             }
             if primary == Artifact::Foreign {
                 return Err(Error::Foreign);
@@ -1002,6 +1019,21 @@ mod imp {
                 Operation::PostStopSettled => self.post_stop_settled(),
                 #[cfg(any(target_os = "linux", test))]
                 Operation::RetirePostStop => self.retire_post_stop(),
+                Operation::VerifyRelease => self.runner.verify_release(),
+                Operation::StopLookup => {
+                    match self.fs.artifact(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT)? {
+                        Artifact::Absent => {
+                            self.skipped += 1;
+                            Ok(())
+                        }
+                        Artifact::Identical => self.runner.command(
+                            &self.fs,
+                            "/usr/bin/systemctl",
+                            &["stop", "arx-lookup.service"],
+                        ),
+                        Artifact::Foreign => Err(Error::Foreign),
+                    }
+                }
                 Operation::Verify {
                     path,
                     policy,
@@ -1024,7 +1056,7 @@ mod imp {
                             return Ok(());
                         }
                     }
-                    if path == Path::new(DROPIN_PATH) {
+                    if path == Path::new(DROPIN_PATH) || path == Path::new(LOOKUP_SYSUSERS_PATH) {
                         self.fs
                             .directory(path.parent().ok_or(Error::Layout)?, 0o755)?;
                     }
@@ -1072,6 +1104,8 @@ mod imp {
             generation: [u8; 32],
             /// Every directory flush through [`Runner::flush`] fails.
             flush_fails: bool,
+            /// What [`Runner::verify_release`] reports.
+            release: Result<(), Error>,
         },
     }
     /// A manager observation that only knows the unit state: a settled
@@ -1144,6 +1178,23 @@ mod imp {
                 return Err(Error::Permissions);
             }
             dir.sync_all().map_err(|_| Error::Permissions)
+        }
+        /// The installed release against this binary's compiled pins
+        /// ([`Operation::VerifyRelease`]); off Linux it always refuses.
+        fn verify_release(&mut self) -> Result<(), Error> {
+            match self {
+                #[cfg(test)]
+                Self::Script { release, calls, .. } => {
+                    calls.push(vec!["verify-release".into()]);
+                    *release
+                }
+                #[cfg(target_os = "linux")]
+                Self::Native => crate::service::release_manifest::verify_running_arxd()
+                    .map(|_| ())
+                    .map_err(|_| Error::Layout),
+                #[cfg(not(target_os = "linux"))]
+                Self::Native => Err(Error::Layout),
+            }
         }
         fn command(&mut self, fs: &Fs, program: &str, args: &[&str]) -> Result<(), Error> {
             #[cfg(test)]

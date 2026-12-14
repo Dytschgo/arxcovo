@@ -1,10 +1,12 @@
 //! `arx-lookup`: the ADR 0101 account lookup service.
 //!
 //! PID 1 starts it from `arx-lookup.service` as the static `arx-lookup`
-//! identity. It checks its own credentials first. At `d2-1` no release
-//! generation enrolls it, so it then refuses before binding its endpoint or
-//! signalling readiness. Once enrolled it serves until stopped: a refused
-//! connection never ends it, and `SIGTERM` keeps its default action.
+//! identity. Before anything else it seals itself against exec (ADR 0101
+//! decision 1A), then checks its own credentials, verifies the root-owned
+//! release against its own image and enrolls; every refusal comes before it
+//! binds its endpoint or signals readiness. Once enrolled it serves until
+//! stopped: a refused connection never ends it, and `SIGTERM` keeps its
+//! default action.
 //! Diagnostics are fixed labels without IDs, paths or account values.
 #![forbid(unsafe_code)]
 
@@ -15,6 +17,13 @@ fn run() -> u8 {
     use arxd::service::account_lookup;
     if cfg!(target_feature = "crt-static") {
         return refuse(arx_lookup::Refusal::Libc);
+    }
+    // Sealed before the credential reads, any bind or READY=1: nothing after
+    // this point can exec.
+    if let Err(refusal) = account_lookup::seal() {
+        let stopped = account_lookup::Stopped::Refused(refusal);
+        eprintln!("arx-lookup: stopped service={}", stopped.label());
+        return linux::status_of(stopped);
     }
     let uid = match linux::credentials() {
         Ok(uid) => uid,
@@ -289,7 +298,7 @@ mod linux {
         }
 
         #[test]
-        fn stop_statuses_are_distinct_and_keep_the_d2_1_refusal() {
+        fn stop_statuses_are_distinct_and_keep_the_not_enrolled_status() {
             let all = [
                 Stopped::Refused(LookupRefusal::NotEnrolled),
                 Stopped::Refused(LookupRefusal::Unavailable),
@@ -313,7 +322,9 @@ mod linux {
         }
 
         #[test]
-        fn d2_1_service_stops_unenrolled_without_signalling_readiness() {
+        // The test runner is never sealed, so the service body refuses at its
+        // seal check, before any readiness or health probe.
+        fn an_unsealed_service_stops_without_signalling_readiness() {
             struct Spy(usize);
             impl Host for Spy {
                 fn ready(&mut self) -> bool {
@@ -326,10 +337,12 @@ mod linux {
                 }
             }
             let mut spy = Spy(0);
-            assert_eq!(
+            // Unsealed (`Unavailable`); a runner already under a filter
+            // still has no installed release (`NotEnrolled`).
+            assert!(matches!(
                 arxd::service::account_lookup::run(&mut spy),
-                Stopped::Refused(LookupRefusal::NotEnrolled)
-            );
+                Stopped::Refused(LookupRefusal::Unavailable | LookupRefusal::NotEnrolled)
+            ));
             assert_eq!(spy.0, 0);
         }
     }

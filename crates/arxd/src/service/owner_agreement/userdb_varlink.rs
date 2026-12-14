@@ -1,5 +1,5 @@
 //! ADR 0101 D2-2 per-call userdb completeness (owner 2026-12-14, Option 2A).
-//! Dormant at `d2-1`.
+//! Live at `d2-2`.
 //!
 //! When `/etc/nsswitch.conf` names `systemd` for an account database, glibc
 //! skips an unavailable userdb and answers from `files` alone. The lookup

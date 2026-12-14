@@ -1,4 +1,4 @@
-//! ADR 0101 D2-2 production enrollment. Dormant at `d2-1`: nothing calls it.
+//! ADR 0101 D2-2 production enrollment. Live at `d2-2`, for both roles.
 //!
 //! Both `arxd` and `arx-lookup` compute the same [`Epoch`], the only pin on
 //! the wire, and the same two local launch pins from protected, root-owned
@@ -29,7 +29,7 @@ pub(super) const LOOKUP_BINARY: &str = "/usr/local/libexec/arxcovo/arx-lookup";
 /// The root-owned release manifest (D2-2 release pins).
 pub(super) const MANIFEST: &str = "/usr/local/libexec/arxcovo/release.sha256";
 /// The lookup identity policy, installed with the lookup unit.
-pub(super) const SYSUSERS: &str = "/etc/sysusers.d/arx-lookup.conf";
+pub(super) const SYSUSERS: &str = crate::service::owner_plan::LOOKUP_SYSUSERS_PATH;
 /// The host dispatch policy. Both roles hash it into the policy pin.
 pub(super) const NSSWITCH: &str = "/etc/nsswitch.conf";
 /// The installed account locks. Read by root `arxd` only.

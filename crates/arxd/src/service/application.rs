@@ -218,6 +218,14 @@ impl Hooks for Native {
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
         native::require_service_identity().map_err(category)?;
         let layout = Layout::system().map_err(category)?;
+        // ADR 0101 D2-2: `arxd.service` verifies its own release (both
+        // compiled digests and the root-owned `release.sha256`) and then
+        // loads the configuration through the live `arx-lookup` agreement,
+        // before READY=1 and before any runtime surface opens.
+        #[cfg(target_os = "linux")]
+        let config =
+            native::read_service_config(&layout, linux_service_resolver()?).map_err(category)?;
+        #[cfg(not(target_os = "linux"))]
         let config = native::read_config(&layout).map_err(category)?;
         #[cfg(target_os = "linux")]
         if self.entry_rights != config.rights() {
@@ -232,7 +240,9 @@ impl Hooks for Native {
         loaded: &ServiceConfig,
     ) -> Option<Result<Option<ValidatedLinuxTestVmEnrollment>, ExitCode>> {
         Some((|| {
-            let (config, enrollment) = native::read_installed_config(layout).map_err(category)?;
+            let (config, enrollment) =
+                native::read_installed_config(layout, linux_service_resolver()?)
+                    .map_err(category)?;
             let serialize =
                 |c: &ServiceConfig| c.serialized(c.granted_batch_right()).map_err(category);
             if serialize(&config)? != serialize(loaded)? {
@@ -310,11 +320,27 @@ impl Hooks for Native {
         ))
     }
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable {
-        match config.execution_preflight(layout, &native::NativeResolver) {
+        // `arxd.service` on Linux agrees every owner lookup live (ADR 0101 D2-2).
+        #[cfg(target_os = "linux")]
+        let Some(resolver) = super::owner_agreement::installed_service_resolver() else {
+            return ExecutionUnavailable::PreflightFailed;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let resolver = &native::NativeResolver;
+        match config.execution_preflight(layout, resolver) {
             Ok(()) => ExecutionUnavailable::MechanismUnavailable,
             Err(reason) => reason,
         }
     }
+}
+/// The one `arxd.service` owner resolver of this process. The first call
+/// verifies the running `arxd` against its compiled pins and the installed
+/// release; a refused or unpinned release refuses startup (`Layout`, which
+/// the unit does not restart).
+#[cfg(target_os = "linux")]
+fn linux_service_resolver() -> Result<&'static super::owner_agreement::ServiceResolver, ExitCode> {
+    super::owner_agreement::service_resolver(super::release_manifest::verify_running_arxd)
+        .map_err(|_| ExitCode::Layout)
 }
 fn store_category(error: &anyhow::Error) -> ExitCode {
     match error.downcast_ref::<Error>() {

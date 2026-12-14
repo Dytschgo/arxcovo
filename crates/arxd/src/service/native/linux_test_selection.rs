@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    Error, Layout, NativeResolver, Observed, Policy, ServiceConfig, bounded_read, check_protection,
+    Error, Layout, Observed, Policy, Resolver, ServiceConfig, bounded_read, check_protection,
     checked, components, os,
 };
 use crate::{
@@ -22,8 +22,11 @@ use std::{
 const INVENTORY: &CStr = c"arxd.json";
 const SELECTION: &CStr = c"linux-test-vm.json";
 
+/// `resolver` is the service's own (ADR 0101 D2-2): this re-parse runs in
+/// `arxd.service`, so its owner lookup is agreed live like every other.
 pub(in crate::service) fn read_installed_config(
     layout: &Layout,
+    resolver: &impl Resolver,
 ) -> Result<(ServiceConfig, Option<ValidatedLinuxTestVmEnrollment>), Error> {
     if layout.platform() != Platform::Linux
         || layout.config().file_name() != Some("arxd.json".as_ref())
@@ -36,13 +39,13 @@ pub(in crate::service) fn read_installed_config(
         &parent.file,
         |file| protect(file, Policy::PrivateFile),
         || verify_parent(path, &parent),
-        |inventory, selection| parse_pair(layout, &NativeResolver, inventory, selection),
+        |inventory, selection| parse_pair(layout, resolver, inventory, selection),
     )
 }
 
 fn parse_pair(
     layout: &Layout,
-    resolver: &impl super::Resolver,
+    resolver: &impl Resolver,
     inventory: &[u8],
     selection: Option<&[u8]>,
 ) -> Result<(ServiceConfig, Option<ValidatedLinuxTestVmEnrollment>), Error> {
@@ -285,16 +288,18 @@ pub(in crate::service) struct PrivateStage(stage::Stage);
 /// Reads the locked private stage set for this manager invocation and host boot; `None` when
 /// no private file exists. The one-use preparation is spent durably in the private release DB
 /// by insert-unique before any qualifier birth; `consumed` reads that DB, so a spent
-/// preparation never stages again. Mere presence here starts no work.
+/// preparation never stages again. Mere presence here starts no work. `resolver` is the
+/// service's own live-agreement resolver (ADR 0101 D2-2).
 pub(in crate::service) fn read_private_stage(
     layout: &Layout,
+    resolver: &impl Resolver,
     invocation: [u8; 16],
     boot: [u8; 16],
     consumed: &dyn Fn(&[u8; 32]) -> bool,
 ) -> Result<Option<PrivateStage>, Error> {
     let expected = stage::Expected {
         layout,
-        resolver: &NativeResolver,
+        resolver,
         invocation,
         boot,
         consumed,

@@ -83,7 +83,7 @@ pub(crate) fn stop_post(start: u64) -> StopPost {
             "/usr/local/libexec/arxcovo/arxd".into(),
             "service".into(),
             "stop-cleanup".into(),
-            "--unit-abi=d2-1".into(),
+            "--unit-abi=d2-2".into(),
         ],
         ignore: false,
         start_realtime: 1_700_000_000_000_000,

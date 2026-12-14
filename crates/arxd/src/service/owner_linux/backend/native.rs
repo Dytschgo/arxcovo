@@ -7,7 +7,10 @@ use crate::exec::hierarchy::linux::{Dir, LinuxFs};
 use crate::{
     exec::{self, Runner},
     owner_exec::workspace::Workspace,
-    service::native::{self, NativeResolver, Observed},
+    service::{
+        native::{self, Observed},
+        owner_agreement::{ServiceResolver, installed_service_resolver},
+    },
 };
 use std::time::Instant;
 
@@ -24,6 +27,9 @@ impl Clock for Monotonic {
 pub(in crate::service) struct Native {
     fs: LinuxFs,
     clock: Monotonic,
+    /// `arxd.service`'s own live-agreement resolver (ADR 0101 D2-2), for the
+    /// start preflight and every admit's revalidation.
+    resolver: &'static ServiceResolver,
 }
 
 pub(in crate::service) fn start(
@@ -31,10 +37,13 @@ pub(in crate::service) fn start(
     shutdown: &Cancellation,
 ) -> Result<Backend<Native>, Unavailable> {
     let layout = Layout::system().map_err(|_| PREFLIGHT)?;
+    // Only a service process whose release verified holds a resolver.
+    let resolver = installed_service_resolver().ok_or(PREFLIGHT)?;
     start_with(
         Native {
             fs: LinuxFs::system(),
             clock: Monotonic(Instant::now()),
+            resolver,
         },
         layout,
         config,
@@ -44,7 +53,7 @@ pub(in crate::service) fn start(
 
 impl Host for Native {
     type Fs = LinuxFs;
-    type Resolver = NativeResolver;
+    type Resolver = ServiceResolver;
     type Clock = Monotonic;
     type Layout = Vec<Observed>;
     type Workspace = Workspace;
@@ -53,8 +62,8 @@ impl Host for Native {
     fn fs(&self) -> &LinuxFs {
         &self.fs
     }
-    fn resolver(&self) -> &NativeResolver {
-        &NativeResolver
+    fn resolver(&self) -> &ServiceResolver {
+        self.resolver
     }
     fn clock(&self) -> &Monotonic {
         &self.clock

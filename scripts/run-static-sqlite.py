@@ -451,7 +451,7 @@ def check_entry(label, candidate, work, env):
 
 
 def check_unit_routes(unit):
-    unit_arg = "--unit-abi=d2-1"
+    unit_arg = "--unit-abi=d2-2"
     binary = "/usr/local/libexec/arxcovo/arxd"
     lines = unit.splitlines()
     for key, verb in (("ExecStart", "run"), ("ExecStopPost", "stop-cleanup")):

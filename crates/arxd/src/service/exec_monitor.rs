@@ -15,7 +15,8 @@
 //! (zero data pages, read only, never dereferenced). The mapping keeps the
 //! buffer attached for as long as that holder owns the monitor.
 //!
-//! Dormant at `d2-1`: nothing in the service arms or checks a monitor yet.
+//! Dormant through D2-2: nothing in the service arms or checks a monitor
+//! yet; the M1 launch controller does (PR C).
 
 use std::{
     fmt,

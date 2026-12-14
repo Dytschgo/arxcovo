@@ -17,16 +17,17 @@ enum Release {
 
 impl Release {
     fn argv(self) -> Vec<OsString> {
-        // f57df46b's exact ExecStart, the installed artifact, and the modeled
-        // next ABI. Neither future mask nor tag is a production option.
+        // f57df46b's exact ExecStart, the D2-1 release's exact ExecStart,
+        // and the installed D2-2 artifact. Neither older tag is a production
+        // option of this binary.
         let command = match self {
             Self::Legacy => "/usr/local/libexec/arxcovo/arxd service run",
-            Self::D21 => std::str::from_utf8(UNIT)
+            Self::D21 => "/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-1",
+            Self::D22 => std::str::from_utf8(UNIT)
                 .unwrap()
                 .lines()
                 .find_map(|line| line.strip_prefix("ExecStart="))
                 .unwrap(),
-            Self::D22 => "/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-2",
         };
         let mut parts = command.split(' ');
         assert_eq!(parts.next(), Some("/usr/local/libexec/arxcovo/arxd"));
@@ -35,17 +36,15 @@ impl Release {
 
     fn bound(self) -> u64 {
         match self {
-            Self::Legacy => 0xc1,
-            Self::D21 => {
+            // Both earlier releases shipped the three-capability drop-in.
+            Self::Legacy | Self::D21 => 0xc1,
+            Self::D22 => {
                 assert!(
-                    std::str::from_utf8(DROPIN)
-                        .unwrap()
-                        .lines()
-                        .any(|s| s == "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN")
+                    std::str::from_utf8(DROPIN).unwrap().lines().any(|s| s
+                        == "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP")
                 );
-                0xc1
+                0x1c1
             }
-            Self::D22 => 0x1c1,
         }
     }
 }
@@ -139,7 +138,7 @@ impl<const BOUND: u64> Entry for Probe<BOUND> {
 
     fn status(&self, _: Pid) -> Result<String> {
         Ok(CLOSED_STATUS.replace(
-            "CapBnd:\t00000000000000c1",
+            "CapBnd:\t00000000000001c1",
             &format!("CapBnd:\t{BOUND:016x}"),
         ))
     }
@@ -204,14 +203,9 @@ impl Installation {
         };
         let result = match self.binary {
             Release::Legacy => legacy(&args, &seen),
-            Release::D21 => {
-                assert!(START.replace(Some(probe)).is_none());
-                let code = owner_cli::service_entry(&args);
-                assert_eq!(START.take().is_some(), self.loaded != Release::D21);
-                code
-            }
-            Release::D22 => owner_cli::route_service(&args, Some("--unit-abi=d2-2"), || {
-                crate::service::unix::run_installed(Probe::<LAUNCH_BOUND> {
+            // The modeled D2-1 binary: its own tag and its 0xc1 bound.
+            Release::D21 => owner_cli::route_service(&args, Some("--unit-abi=d2-1"), || {
+                crate::service::unix::run_installed(Probe::<ORDINARY_MASK> {
                     main: gettid(),
                     inventory: probe.inventory,
                     live,
@@ -219,6 +213,13 @@ impl Installation {
                     seen: seen.clone(),
                 })
             }),
+            // This binary, through its production service entry.
+            Release::D22 => {
+                assert!(START.replace(Some(probe)).is_none());
+                let code = owner_cli::service_entry(&args);
+                assert_eq!(START.take().is_some(), self.loaded != Release::D22);
+                code
+            }
         };
         assert_eq!(
             result, expected as i32,
@@ -290,10 +291,11 @@ fn matching_tag_still_checks_live_bound_inventory_and_final_census() {
             binary: release,
             loaded: release,
         };
+        // Each generation refuses the other's bound.
         let wrong = if release == Release::D21 {
-            LAUNCH_BOUND
-        } else {
             SERVICE_MASK
+        } else {
+            ORDINARY_MASK
         };
         for inventory in [Rights::Standard, Rights::Admin] {
             install.start(wrong, inventory, false, ExitCode::Layout);

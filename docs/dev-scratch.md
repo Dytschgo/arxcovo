@@ -77,11 +77,11 @@ retry name have plain text fixtures and calibrated inotify watches. Inotify
 detects opens of those files. The linked instructions establish the absence of
 a pathname lookup before the stub returns.
 
-The packaged `service run --unit-abi=d2-1` path reaches ordinary Activity SQLite
+The packaged `service run --unit-abi=d2-2` path reaches ordinary Activity SQLite
 initialization after the installed bootstrap and can subsequently open bound
 stores. The exact argv test, Activity migration and three cluster suites exercise
 these contracts in the matching static library image. The fixed
-`service stop-cleanup --unit-abi=d2-1` path dispatches to ordinary endpoint
+`service stop-cleanup --unit-abi=d2-2` path dispatches to ordinary endpoint
 cleanup and exits before application or store setup. The existing packaged
 cleanup fixture checks success and profile refusal. The verifier checks both
 unit commands and the linked daemon dispatcher. The static provider evidence

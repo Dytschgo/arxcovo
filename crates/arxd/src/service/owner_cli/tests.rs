@@ -11,7 +11,7 @@ fn argv(a: &[&str]) -> Vec<OsString> {
 #[test]
 fn installed_argv_is_platform_exact_before_runtime() {
     use crate::service::ExitCode;
-    let tagged = argv(&["service", "run", "--unit-abi=d2-1"]);
+    let tagged = argv(&["service", "run", "--unit-abi=d2-2"]);
     let bare = argv(&["service", "run"]);
     let (valid, mixed) = if cfg!(target_os = "linux") {
         (tagged, bare)
@@ -19,7 +19,7 @@ fn installed_argv_is_platform_exact_before_runtime() {
         (bare, tagged)
     };
     assert_eq!(route_service(&valid, UNIT_ABI, || ExitCode::Clean), 0);
-    for args in [mixed, argv(&["service", "run", "--unit-abi=d2-2"])] {
+    for args in [mixed, argv(&["service", "run", "--unit-abi=d2-1"])] {
         assert_eq!(
             route_service(&args, UNIT_ABI, || panic!("runtime entered")),
             2
@@ -39,7 +39,7 @@ fn entry_validator_pins_match_the_service_dispatcher() {
     let unit = include_str!("../../../../../packaging/linux/arxd.service");
     let path = std::str::from_utf8(arx_entry::pins::ARXD_PATH).unwrap();
     for verb in ["run", "stop-cleanup"] {
-        let line = format!("{path} service {verb} --unit-abi=d2-1");
+        let line = format!("{path} service {verb} --unit-abi=d2-2");
         assert_eq!(
             unit.lines().filter(|l| l.ends_with(&line)).count(),
             1,
@@ -52,7 +52,7 @@ fn entry_validator_pins_match_the_service_dispatcher() {
 /// the entry refusal status before any runtime starts.
 #[test]
 fn b1_actor_has_no_route_without_the_static_entry() {
-    for args in [argv(&["b1-actor", "--unit-abi=d2-1"]), argv(&["b1-actor"])] {
+    for args in [argv(&["b1-actor", "--unit-abi=d2-2"]), argv(&["b1-actor"])] {
         assert_eq!(crate::service::b1_actor_entry(&args), 3);
     }
 }

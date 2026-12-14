@@ -38,7 +38,7 @@ pub(super) mod guest_manager;
 pub(super) mod native_transport;
 #[path = "exchange_production.rs"]
 pub(super) mod production;
-// Dormant D2-2 production adapters over the native transport (ADR 0101).
+// D2-2 production adapters over the native transport (ADR 0101), live at `d2-2`.
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

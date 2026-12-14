@@ -1,10 +1,11 @@
 //! ADR 0101 Decision 4 release pins: the compiled `arxcovo-b1` and
 //! `arx-lookup` digests and the root-owned `release.sha256` manifest.
 //!
-//! Dormant at `d2-1` / `0xc1`: no install, startup or lookup path calls the
-//! verifier yet. The atomic B2 switch wires [`verify_release`] and
-//! [`verify_running_arxd`] into the install and start plans, and
-//! [`verify_for_lookup`] into `arx-lookup`.
+//! Live at `d2-2` / `0x1c1`: [`verify_running_arxd`] gates the Linux install
+//! and start plans (`owner_plan::Operation::VerifyRelease`) and the
+//! `arxd.service` owner resolver before READY, and [`verify_for_lookup`]
+//! gates `arx-lookup` before it enrolls. A build without both compiled
+//! digests refuses every one of them.
 //!
 //! Trust root: in the stage-2 `arxd`, the compiled constants pin
 //! `arxcovo-b1` and `arx-lookup` independently of the manifest. The `arxd`

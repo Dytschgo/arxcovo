@@ -2,14 +2,14 @@
 //!
 //! The protocol, comparison, custody brackets and peer checks are the
 //! audited `Runtime` exchange. This module adds the fixed production
-//! endpoint, a sanitized refusal class for callers and logs, the dormant
-//! static-`arxd` client entry, the long-running service loop and the dormant
-//! service activation.
+//! endpoint, a sanitized refusal class for callers and logs, the static-`arxd`
+//! client entry, the long-running service loop and the service activation.
 //!
-//! Nothing here is reachable at `d2-1`. The service refuses before it binds
-//! because no release generation enrolls it, and no owner call site calls
-//! [`Runtime::agree`]. The atomic D2-2 switch supplies the enrolled pins,
-//! manager, custody and qualification adapters and then calls `service::activate`.
+//! D2-2: the installed release enrolls the service. [`run`] verifies the
+//! root-owned release against the sealed process's own image, enrolls the
+//! production pins, manager, custody and qualification adapters and then
+//! calls `service::activate`. `arxd.service` reaches [`Runtime::agree`]
+//! through its `AgreedResolver` for every Linux owner check.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -106,8 +106,8 @@ impl From<Stop> for LookupRefusal {
 
 impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_, K, M, C, T> {
     /// The static `arxd` side of one owner check. Only an exact agreement
-    /// returns; it grants no credential or workload authority. Dormant until
-    /// the D2-2 switch routes each Linux owner call site through it.
+    /// returns; it grants no credential or workload authority. At `d2-2`
+    /// every `arxd.service` Linux owner lookup routes through it.
     pub(in super::super) fn agree<Q: Qualification>(
         &mut self,
         site: Site<'_>,
@@ -200,25 +200,70 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
     }
 }
 
-/// The `arx-lookup` service body after its own entry checks pass. At `d2-1`
-/// no release generation enrolls the service, so it refuses before binding
-/// [`ENDPOINT`], reading any account or manager state, or signalling
-/// readiness. The D2-2 switch replaces `enrolled` with the production
-/// enrollment and hands it to [`service::activate`].
-#[must_use]
-pub fn run(host: &mut impl Host) -> Stopped {
-    let _ = host;
-    match enrolled() {
-        Ok(never) => match never {},
-        Err(refusal) => Stopped::Refused(refusal),
+/// Seal the `arx-lookup` process against exec (owner 2026-12-14, Option 1A)
+/// and confirm the seal from its own procfs status. The binary calls this
+/// first, before its credential checks; [`run`] refuses an unsealed process.
+///
+/// # Errors
+///
+/// [`LookupRefusal::Unavailable`] when the filter cannot be installed or its
+/// NNP and filter-mode seccomp evidence is missing, and on every target
+/// without the native transport.
+pub fn seal() -> Result<(), LookupRefusal> {
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    {
+        super::agreed_resolver::seal().map_err(|_| LookupRefusal::Unavailable)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )))]
+    {
+        Err(LookupRefusal::Unavailable)
     }
 }
 
-fn enrolled() -> Result<std::convert::Infallible, LookupRefusal> {
-    Err(LookupRefusal::NotEnrolled)
+/// The `arx-lookup` service body after [`seal`] and its own entry checks
+/// pass (D2-2). It confirms the seal, verifies the root-owned release against
+/// its own image, enrolls the production pins and hands them to
+/// [`service::activate`]. An unsealed process, an unverified release or a
+/// refused enrollment stops before binding [`ENDPOINT`] or signalling
+/// readiness.
+#[must_use]
+pub fn run(host: &mut impl Host) -> Stopped {
+    enrolled(host)
 }
 
-/// The dormant production activation over the native kernel transport.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+fn enrolled(host: &mut impl Host) -> Stopped {
+    super::agreed_resolver::serve_installed(host)
+}
+
+// Without the native transport no release can enroll the service.
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+)))]
+fn enrolled(host: &mut impl Host) -> Stopped {
+    let _ = host;
+    Stopped::Refused(LookupRefusal::NotEnrolled)
+}
+
+/// The production activation over the native kernel transport.
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

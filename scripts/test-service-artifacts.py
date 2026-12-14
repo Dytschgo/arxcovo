@@ -17,18 +17,26 @@ LOOKUP = ROOT / "packaging/linux/arx-lookup.service"
 SYSUSERS = ROOT / "packaging/linux/arx-lookup.sysusers.conf"
 LOOKUP_LIB = ROOT / "crates/arx-lookup/src/lib.rs"
 EXCHANGE = ROOT / "crates/arxd/src/service/owner_agreement/exchange_production.rs"
-# ADR 0101 lookup identity option 1 and the ROADMAP hardening set. The whole
-# [Service] section is pinned so any added, dropped or changed key fails.
+# ADR 0101 lookup identity option 1, the ROADMAP hardening set and the D2-2
+# readiness and seal (decision 1A). The whole [Service] section is pinned so
+# any added, dropped or changed key fails.
 LOOKUP_SERVICE = {
-    "Type": "exec", "User": "arx-lookup", "Group": "arx-lookup",
+    "Type": "notify", "NotifyAccess": "main", "User": "arx-lookup", "Group": "arx-lookup",
     "ExecStart": "/usr/local/libexec/arxcovo/arx-lookup", "Restart": "no",
     "TimeoutStopSec": "5s", "RuntimeDirectory": "arxcovo-lookup",
     "RuntimeDirectoryMode": "0755", "UMask": "0000", "StandardInput": "null",
-    "NoNewPrivileges": "yes", "CapabilityBoundingSet": "", "AmbientCapabilities": "",
+    "NoNewPrivileges": "yes", "MemoryDenyWriteExecute": "yes",
+    "CapabilityBoundingSet": "", "AmbientCapabilities": "",
     "RestrictNamespaces": "yes", "RestrictSUIDSGID": "yes", "ProtectSystem": "strict",
     "ProtectHome": "read-only", "PrivateTmp": "yes", "RemoveIPC": "yes", "LimitCORE": "0",
 }
 LOOKUP_ACCOUNT = 'u! arx-lookup - "Arxcovo account lookup" / /usr/sbin/nologin'
+# D2-2: arxd.service pulls the lookup in and orders after its readiness, but
+# does not require it: a missing lookup fails arxd's own live agreement.
+ARXD_UNIT = {
+    "Description": "Arxcovo host service", "Wants": "arx-lookup.service",
+    "After": "arx-lookup.service", "StartLimitIntervalSec": "300", "StartLimitBurst": "5",
+}
 
 
 # Rust char literal such as '"', '\\', '\n' or '\u{7f}'; lifetimes never match.
@@ -173,7 +181,7 @@ def check_contract(owner_query, layout, plist, unit):
     arms = unix_layout_binaries(layout)
     exec_start = unit["Service"]["ExecStart"].split(" ")
     require(arms["Platform::Linux"] == (exec_start[0], "UNIT_PATH"))
-    require(exec_start[1:] == ["service", "run", "--unit-abi=d2-1"])
+    require(exec_start[1:] == ["service", "run", "--unit-abi=d2-2"])
     require(arms["_"] == (plist["ProgramArguments"][0], "PLIST_PATH"))
 
 
@@ -184,8 +192,19 @@ def read_unit(path=LINUX):
     return parser
 
 
+def check_arxd_order(unit):
+    """Raise AssertionError unless arxd.service wants and follows the lookup only."""
+    require(dict(unit["Unit"]) == ARXD_UNIT)
+    service = unit["Service"]
+    require(service["Type"] == "notify" and service["NotifyAccess"] == "main")
+    # M1's cpu/cpuset delegation belongs to PR C, not the D2-2 switch.
+    require(service["Delegate"] == "memory pids")
+    require(service["DelegateSubgroup"] == "supervisor")
+    require("FileDescriptorStoreMax" not in service)
+
+
 def check_lookup(unit, sysusers, lookup_lib, exchange):
-    """Raise AssertionError unless the dormant lookup packaging is exact."""
+    """Raise AssertionError unless the D2-2 lookup packaging is exact."""
     require(unit.sections() == ["Unit", "Service"])
     require(dict(unit["Unit"]) == {"Description": "Arxcovo account lookup service",
                                    "After": "dbus.service"})
@@ -260,13 +279,14 @@ class Artifacts(unittest.TestCase):
         parser = configparser.ConfigParser(interpolation=None, strict=True)
         parser.optionxform = str
         parser.read_string(LINUX.read_text(encoding="utf-8"))
-        self.assertEqual(parser["Service"]["ExecStart"], "/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-1")
+        self.assertEqual(parser["Service"]["ExecStart"], "/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-2")
         self.assertEqual(parser["Service"]["RestartPreventExitStatus"], "2 3 4 5 7 10")
         dropin = configparser.ConfigParser(interpolation=None, strict=True)
         dropin.optionxform = str
         dropin.read_string((LINUX.parent / "50-arxcovo-standard-rights.conf").read_text(encoding="utf-8"))
         self.assertEqual(dict(dropin["Service"]), {
-            "NoNewPrivileges": "yes", "CapabilityBoundingSet": "CAP_SETUID CAP_SETGID CAP_CHOWN",
+            "NoNewPrivileges": "yes",
+            "CapabilityBoundingSet": "CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP",
             "ProtectSystem": "full", "ProtectHome": "yes", "PrivateTmp": "yes"})
 
     def test_systemd_preserves_listener_ancestry_on_stop(self):
@@ -275,7 +295,7 @@ class Artifacts(unittest.TestCase):
         self.assertEqual(service["RuntimeDirectoryPreserve"], "yes")
         self.assertEqual(service["RuntimeDirectoryMode"], "0755")
         self.assertEqual(service["ExecStopPost"],
-                         "/usr/local/libexec/arxcovo/arxd service stop-cleanup --unit-abi=d2-1")
+                         "/usr/local/libexec/arxcovo/arxd service stop-cleanup --unit-abi=d2-2")
         self.assertEqual({k for k in service if k.startswith("Exec")}, {"ExecStart", "ExecStopPost"})
         self.assertEqual(service["UMask"], "0077")
 
@@ -283,7 +303,7 @@ class Artifacts(unittest.TestCase):
         return (read_unit(LOOKUP), SYSUSERS.read_text(encoding="utf-8"),
                 LOOKUP_LIB.read_text(encoding="utf-8"), EXCHANGE.read_text(encoding="utf-8"))
 
-    def test_lookup_unit_is_hardened_static_and_dormant(self):
+    def test_lookup_unit_is_hardened_static_and_sealed(self):
         check_lookup(*self.lookup_inputs())
         service = read_unit(LOOKUP)["Service"]
         for key, value in [("ProtectSystem", "strict"), ("ProtectHome", "read-only"),
@@ -295,8 +315,25 @@ class Artifacts(unittest.TestCase):
             self.assertEqual(service[key], value, key)
         self.assertNotIn("DynamicUser", service)
         self.assertNotIn("Install", read_unit(LOOKUP))
-        # d2-1 stays unchanged: arxd neither starts nor orders on the lookup unit.
-        self.assertNotIn("arx-lookup", LINUX.read_text(encoding="utf-8"))
+        self.assertEqual((service["Type"], service["NotifyAccess"]), ("notify", "main"))
+        self.assertEqual(service["MemoryDenyWriteExecute"], "yes")
+
+    def test_arxd_wants_and_orders_after_the_lookup_without_requiring_it(self):
+        check_arxd_order(read_unit())
+        for section, key, value in [
+            ("Unit", "Wants", None), ("Unit", "After", None), ("Unit", "Requires", "arx-lookup.service"),
+            ("Unit", "BindsTo", "arx-lookup.service"), ("Unit", "After", "dbus.service"),
+            ("Unit", "Wants", "arx-lookup.service dbus.service"),
+            ("Service", "Delegate", "cpu cpuset memory pids"), ("Service", "FileDescriptorStoreMax", "8"),
+            ("Service", "NotifyAccess", "all"),
+        ]:
+            edited = read_unit()
+            if value is None:
+                edited.remove_option(section, key)
+            else:
+                edited[section][key] = value
+            with self.assertRaises(AssertionError, msg=(section, key, value)):
+                check_arxd_order(edited)
 
     def test_lookup_contract_rejects_drift(self):
         unit, sysusers, lookup_lib, exchange = self.lookup_inputs()
@@ -326,6 +363,10 @@ class Artifacts(unittest.TestCase):
             changed("Service", "ExecStartPre", "/bin/true"), changed("Service", "Restart", "always"),
             changed("Service", "RuntimeDirectory", "arxcovo"),
             changed("Service", "PrivateUsers", "yes"), changed("Install", "WantedBy", "multi-user.target"),
+            changed("Service", "Type", "exec"), changed("Service", "Type", "simple"),
+            changed("Service", "NotifyAccess", "all"), changed("Service", "NotifyAccess", None),
+            changed("Service", "MemoryDenyWriteExecute", None),
+            changed("Service", "MemoryDenyWriteExecute", "no"),
         ]
         for index, edited in enumerate(units):
             with self.assertRaises(AssertionError, msg=index):

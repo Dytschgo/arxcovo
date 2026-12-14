@@ -1,4 +1,4 @@
-//! ADR 0101 D2-2 production manager observation. Dormant at `d2-1`.
+//! ADR 0101 D2-2 production manager observation. Live at `d2-2`.
 //!
 //! Each role observes the other's unit over the system bus: `arx-lookup`
 //! observes `arxd.service` (the root candidate) and `arxd` observes
@@ -32,21 +32,20 @@ const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
 const TEXT_BYTES: usize = 64 << 10;
 
-/// The pinned D2-2 `arx-lookup.service`. B2 installs exactly these bytes as
-/// `packaging/linux/arx-lookup.service` in the same switch that enrolls the
-/// lookup. Against the dormant d2-1 file, `Type=notify` and
-/// `MemoryDenyWriteExecute=yes` are the only directive changes; a test keeps
-/// the two files aligned until then.
+/// The pinned D2-2 `arx-lookup.service`, written out independently of the
+/// packaged file. The installer ships `packaging/linux/arx-lookup.service`
+/// ([`owner_plan::LOOKUP_UNIT`]); a test requires the two byte for byte.
 pub(super) const LOOKUP_UNIT: &[u8] = concat!(
-    "# ADR 0101 account lookup service (D2-2). The binary refuses before\n",
-    "# binding until a release generation enrolls it, and seals itself against\n",
-    "# exec first. Static identity only (lookup identity option 1).\n",
+    "# ADR 0101 account lookup service (D2-2). The binary seals itself against\n",
+    "# exec, verifies the release and enrolls before it binds or signals\n",
+    "# readiness. Static identity only (lookup identity option 1).\n",
     "[Unit]\n",
     "Description=Arxcovo account lookup service\n",
     "After=dbus.service\n",
     "\n",
     "[Service]\n",
     "Type=notify\n",
+    "NotifyAccess=main\n",
     "User=arx-lookup\n",
     "Group=arx-lookup\n",
     "ExecStart=/usr/local/libexec/arxcovo/arx-lookup\n",
@@ -71,19 +70,15 @@ pub(super) const LOOKUP_UNIT: &[u8] = concat!(
     "LimitCORE=0\n",
 )
 .as_bytes();
-/// The dormant d2-1 packaged unit, for the alignment test only.
-#[cfg(test)]
-pub(super) const PACKAGED_LOOKUP_UNIT: &[u8] =
-    include_bytes!("../../../../../packaging/linux/arx-lookup.service");
-pub(super) const LOOKUP_SYSUSERS: &[u8] =
-    include_bytes!("../../../../../packaging/linux/arx-lookup.sysusers.conf");
-const LOOKUP_FRAGMENT: &str = "/etc/systemd/system/arx-lookup.service";
+/// The installed sysusers policy, shipped with the lookup unit.
+pub(super) const LOOKUP_SYSUSERS: &[u8] = owner_plan::LOOKUP_SYSUSERS;
+const LOOKUP_FRAGMENT: &str = owner_plan::LOOKUP_UNIT_PATH;
 const LOOKUP_EXEC: &[&str] = &["/usr/local/libexec/arxcovo/arx-lookup"];
 const ARXD_EXEC: &[&str] = &[
     "/usr/local/libexec/arxcovo/arxd",
     "service",
     "run",
-    "--unit-abi=d2-1",
+    "--unit-abi=d2-2",
 ];
 const ARXD_DROP_INS: &[(&str, &[u8])] = &[(owner_query::DROPIN_PATH, owner_plan::DROPIN)];
 /// The static `arx-lookup` login and group name.

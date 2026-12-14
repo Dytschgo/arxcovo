@@ -94,6 +94,7 @@ fn script(m: &mut Manager, generation: [u8; 32], queries: Vec<Unit>, commands: u
         calls: vec![],
         generation,
         flush_fails: false,
+        release: Ok(()),
     };
 }
 /// Make every later state-root flush of the scripted owner fail or pass.
@@ -571,31 +572,68 @@ fn scripted_rollback_before_the_first_start_of_the_next_generation() {
                 "{label}"
             );
             assert_eq!(receipt(&m), None, "{label}");
-            // 4–5. The incoming generation installs; install never starts.
+            // 4–5. The incoming generation verifies its release first, then
+            // installs the lookup account and unit with its own; install
+            // never starts.
             let absent = settled_unit(Query::Absent);
             let ops = plan(&m, Action::Install);
             script(
                 &mut m,
                 incoming,
                 vec![absent, absent, stopped(true, None)],
-                2,
+                3,
             );
             m.execute(&ops).unwrap();
+            let verbs: Vec<_> = calls(&m).into_iter().map(|v| v[0].clone()).collect();
             assert_eq!(
-                m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
-                Artifact::Identical,
+                verbs,
+                [
+                    "query",
+                    "verify-release",
+                    LOOKUP_SYSUSERS_PATH,
+                    "query",
+                    "daemon-reload",
+                    "disable",
+                    "query"
+                ],
                 "{label}"
             );
+            for (path, bytes) in [
+                (m.layout.artifact(), UNIT),
+                (Path::new(DROPIN_PATH), DROPIN),
+                (Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT),
+                (Path::new(LOOKUP_SYSUSERS_PATH), LOOKUP_SYSUSERS),
+            ] {
+                assert_eq!(
+                    m.fs.artifact(path, bytes).unwrap(),
+                    Artifact::Identical,
+                    "{label}"
+                );
+            }
             // Rollback before the incoming generation's first start: it is
-            // now the outgoing binary and uninstalls a never-activated unit.
+            // now the outgoing binary, stops its lookup and uninstalls a
+            // never-activated unit with every file it installed.
             let ops = plan(&m, Action::Uninstall);
-            script(&mut m, incoming, vec![stopped(true, None); 5], 3);
+            script(&mut m, incoming, vec![stopped(true, None); 5], 4);
             m.execute(&ops).unwrap();
-            assert_eq!(
-                m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
-                Artifact::Absent,
+            assert!(
+                calls(&m)
+                    .iter()
+                    .any(|v| v == &["stop", "arx-lookup.service"]),
                 "{label}"
             );
+            for (path, bytes) in [
+                (m.layout.artifact(), UNIT),
+                (Path::new(DROPIN_PATH), DROPIN),
+                (Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT),
+                (Path::new(LOOKUP_SYSUSERS_PATH), LOOKUP_SYSUSERS),
+            ] {
+                assert_eq!(
+                    m.fs.artifact(path, bytes).unwrap(),
+                    Artifact::Absent,
+                    "{label}"
+                );
+            }
             assert_eq!(receipt(&m), None, "{label}");
             assert!(calls(&m).iter().any(|v| v[0] == "daemon-reload"), "{label}");
         }

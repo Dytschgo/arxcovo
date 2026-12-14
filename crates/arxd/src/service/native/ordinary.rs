@@ -20,6 +20,7 @@ use rustix::{
     fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags},
     io::Errno,
     process::{Gid, Pid, Uid, getppid},
+    thread::CapabilitySets,
 };
 use std::{fs::File, os::fd::AsRawFd};
 use tokio::net::UnixListener;
@@ -129,6 +130,8 @@ trait StopManager {
     fn image(&self, layout: &Layout) -> Result<Observed>;
     fn inventory(&self, layout: &Layout) -> Result<Rights>;
     fn profile(&self) -> Result<bootstrap::LiveProfile>;
+    /// This thread's own capability write, for the post-stop P8 drop.
+    fn set(&self, expected: CapabilitySets) -> Result<()>;
     fn endpoint(&self, layout: &Layout) -> Result<(Observed, String)>;
     /// The held state root, this host boot and this binary's generation.
     fn receipts(&self, layout: &Layout) -> Result<(Observed, [u8; 16], [u8; 32])>;
@@ -160,6 +163,10 @@ impl StopManager for System {
 
     fn profile(&self) -> Result<bootstrap::LiveProfile> {
         bootstrap::read_profile()
+    }
+
+    fn set(&self, expected: CapabilitySets) -> Result<()> {
+        bootstrap::set_own_capabilities(expected)
     }
 
     fn endpoint(&self, layout: &Layout) -> Result<(Observed, String)> {
@@ -211,7 +218,11 @@ fn manager_cleanup(manager: &impl StopManager) -> Result<ExitCode> {
         (running.st_dev, running.st_ino) == (fixed.st_dev, fixed.st_ino),
         "installed manager image"
     );
-    let profile = bootstrap::check_stop(manager.inventory(&layout)?, manager.profile()?);
+    let profile = bootstrap::check_stop(
+        manager.inventory(&layout)?,
+        || manager.profile(),
+        |expected| manager.set(expected),
+    );
     if profile != ExitCode::Clean {
         return Ok(profile);
     }
@@ -240,6 +251,8 @@ pub(in crate::service) struct StopFixture {
     pub(in crate::service) invocation: String,
     pub(in crate::service) inventory: Vec<u8>,
     pub(in crate::service) profile: bootstrap::LiveProfile,
+    /// The last capability write of the post-stop, read back as the profile.
+    pub(in crate::service) written: std::cell::Cell<Option<CapabilitySets>>,
     /// The private state root holding the post-stop receipt.
     pub(in crate::service) state: File,
     pub(in crate::service) boot: [u8; 16],
@@ -281,7 +294,16 @@ impl StopManager for StopFixture {
     }
 
     fn profile(&self) -> Result<bootstrap::LiveProfile> {
-        Ok(self.profile)
+        let mut profile = self.profile;
+        if let Some(sets) = self.written.get() {
+            profile = bootstrap::LiveProfile::with_sets(profile, sets);
+        }
+        Ok(profile)
+    }
+
+    fn set(&self, expected: CapabilitySets) -> Result<()> {
+        self.written.set(Some(expected));
+        Ok(())
     }
 
     fn endpoint(&self, _: &Layout) -> Result<(Observed, String)> {

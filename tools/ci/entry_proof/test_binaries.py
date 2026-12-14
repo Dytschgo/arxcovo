@@ -121,7 +121,7 @@ class Build(unittest.TestCase):
 
     def test_guest_paths_match_the_unit(self):
         unit = rootfs.units()[rootfs.UNIT].decode("ascii")
-        self.assertIn(f"/{rootfs.ARXD} service run --unit-abi=d2-1", unit)
+        self.assertIn(f"/{rootfs.ARXD} service run --unit-abi=d2-2", unit)
         self.assertEqual(rootfs.ARXD, "usr/local/libexec/arxcovo/arxd")
         self.assertEqual(rootfs.B1, "usr/local/libexec/arxcovo/arxcovo-b1")
 

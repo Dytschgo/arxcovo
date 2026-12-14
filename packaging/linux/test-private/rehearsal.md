@@ -100,8 +100,8 @@ Record this result as **actor route not composed**, not as a pass.
 4. Verify the following after restart.
 
    - The actor unit is absent.
-   - The D2-1 unit uses `service run --unit-abi=d2-1` and ordinary READY
-     returns with TEST closed.
+   - The D2-2 unit uses `service run --unit-abi=d2-2`, and READY returns only
+     after the live `arx-lookup` agreement, with TEST closed.
    - The manager preserves `/run/arxcovo/installed` if present, and any
      disputed private socket retains its device and inode.
    - The public files are unchanged.

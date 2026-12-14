@@ -7,8 +7,8 @@ It records every lifecycle case from outside the service. The host then decides
 each case from those records. Python 3 stdlib only; no installed host paths.
 
 **Scope.** Installed Linux host paths, LH-07 and LH-08 remain **unverified on
-real hardware**. This harness activates no live privilege. D2-1 stays at
-`0xc1` and TEST stays closed. A PR runs only the offline tests and the
+real hardware**. This harness activates no live privilege. The D2-2 unit is
+bounded at `0x1c1` and TEST stays closed. A PR runs only the offline tests and the
 read-only dispatch check, never QEMU.
 
 ## Reused frozen pins

@@ -40,7 +40,7 @@ else:
 
 SCHEMA = "arx-entry-proof/1"
 ARXD = "/usr/local/libexec/arxcovo/arxd"
-TAG = "--unit-abi=d2-1"
+TAG = "--unit-abi=d2-2"
 POST_ARGV = [ARXD, "service", "stop-cleanup", TAG]
 UNIT_OBJECT = "/org/freedesktop/systemd1/unit/arxd_2eservice"
 BASELINE = ["LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"]

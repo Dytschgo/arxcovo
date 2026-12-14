@@ -18,7 +18,8 @@ use sha2::{Digest, Sha256};
 
 use super::{
     super::{
-        INVENTORY, NativeResolver,
+        super::NativeResolver,
+        INVENTORY,
         tests::{ConfigFixture, fixture_protection, write},
         verify_child,
     },
