@@ -339,6 +339,11 @@ impl PeerStream {
         self.until = until;
     }
 
+    /// The current absolute deadline, to restore after a nested bound.
+    pub(crate) fn until(&self) -> Option<Instant> {
+        self.until
+    }
+
     pub(crate) fn get_ref(&self) -> &UnixStream {
         &self.stream
     }

@@ -119,6 +119,13 @@ impl SealedCell {
         self.word().store(word, Ordering::Release);
     }
 
+    /// Commits one whole word and orders it before every later lock or syscall of this
+    /// thread (C4: a revocation's `Closing` precedes its exclusive drain).
+    pub(crate) fn publish(&self, word: u64) {
+        self.word().store(word, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
     /// The current word, as this writer sees it.
     pub(crate) fn load(&self) -> u64 {
         self.word().load(Ordering::Acquire)
@@ -223,6 +230,17 @@ pub(crate) fn check_received(
         flags & OFlags::ACCMODE == OFlags::RDONLY,
         "cell access mode"
     );
+    read_word(fd, kind)
+}
+
+/// The header and word of a cell by one exact 16-byte `pread`: a short read or another
+/// kind refuses. A concurrent store can tear the copied word, so its encoding must detect
+/// tears; this proves no publication order by itself (C4 orders through the cell's lock).
+///
+/// # Errors
+///
+/// A failed or short read, or another kind's header.
+pub(crate) fn read_word(fd: BorrowedFd<'_>, kind: CellKind) -> Result<u64> {
     let mut page = [0_u8; 16];
     ensure!(
         rustix::io::pread(fd, &mut page, 0)? == page.len(),

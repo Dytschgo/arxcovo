@@ -7,7 +7,10 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     io::Read,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -28,7 +31,7 @@ use super::{
 use crate::{
     service::{
         Shutdown,
-        linux_test_installed::peer::{OperationContext, Purpose},
+        linux_test_installed::peer::{OperationContext, Purpose, ScopeGuard},
     },
     vm::{
         linux_cgroup_controls::{ControlFence, HeldCgroup},
@@ -74,12 +77,12 @@ impl FenceParts {
 /// One operation's request: cancellation, cutoff, release mode and the
 /// start fence that guards each Go `sendmsg` and `cont` poll (A1).
 ///
-/// `context` is the ADR 0101 A operation context entered when the request
-/// was scoped: its original registration, generation, attempt and issuer
-/// view. A scoped context is checked at every gate (cancellation,
-/// revocation, its shared cutoff) and must be a well-formed guest operation
-/// bound to an issuer view; an enrollment-only context never authorizes
-/// guest use. C4 enters it for every guest operation.
+/// `context` is the operation's one non-renewable ADR 0101 A context: its
+/// original registration, generation, request, attempt and issuer view. A
+/// scoped context is checked at every gate (cancellation, revocation, its
+/// shared cutoff) and must be a well-formed guest operation bound to an
+/// issuer view; an enrollment-only context never authorizes guest use. C4
+/// enters it around every issuer call and local effect of the operation.
 #[derive(Clone)]
 pub(in crate::vm) struct RequestScope {
     pub(in crate::vm) cancel: Shutdown,
@@ -103,6 +106,17 @@ pub(in crate::vm) struct Shared {
     entries: Mutex<BTreeMap<AttemptKey, Arc<Mutex<GuestEntry>>>>,
     writer: Mutex<()>,
     request: Mutex<Option<RequestScope>>,
+    /// Bumped (under `request`) at every installation: a section's final check reads it
+    /// lock-free to know the request slot still holds the operation pinned before it.
+    epoch: AtomicU64,
+}
+
+#[cfg(test)]
+impl Shared {
+    /// The request slot itself, for tests that contend it.
+    pub(super) fn request_slot(&self) -> &Mutex<Option<RequestScope>> {
+        &self.request
+    }
 }
 
 /// The installed writer permit: excludes competing leaf writes and closure
@@ -191,11 +205,52 @@ impl NativeLinuxFence {
     pub(in crate::vm) fn scope_request(&self, request: Option<RequestScope>) {
         if let Ok(mut slot) = self.shared.request.lock() {
             *slot = request;
+            self.shared.epoch.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// **Before** a shared section (it locks the request slot): the slot still holds the
+    /// operation `context` (or, unregistered, none), and the slot's epoch read with it.
+    pub(super) fn pin_operation(&self, context: Option<&OperationContext>) -> Option<u64> {
+        let slot = self.shared.request.lock().ok()?;
+        let current = slot.as_ref().and_then(|request| request.context.as_ref());
+        let same = match (current, context) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
+        };
+        same.then(|| self.shared.epoch.load(Ordering::SeqCst))
+    }
+
+    /// The final check **inside** a shared section, nonblocking only (no mutex, no
+    /// `RwLock`): no request was installed since `epoch`, the worker's own cancellation
+    /// (its distinct signal) and deadline sampled now, and the operation's lock-free check.
+    pub(super) fn still_open(&self, epoch: u64, request: &RequestScope) -> bool {
+        let now = Instant::now();
+        self.shared.epoch.load(Ordering::SeqCst) == epoch
+            && !request.cancel.cancelled_now()
+            && now < request.deadline
+            && request
+                .context
+                .as_ref()
+                .is_none_or(|context| context.check(now).is_ok())
     }
 
     pub(super) fn request(&self) -> Option<RequestScope> {
         self.shared.request.lock().ok()?.clone()
+    }
+
+    /// The current request's operation context, if any.
+    pub(in crate::vm) fn operation(&self) -> Option<OperationContext> {
+        self.request().and_then(|request| request.context)
+    }
+
+    /// Enters the current operation's context on this thread for synchronous issuer
+    /// calls, so nested exchanges inherit its binding and earliest cutoff.
+    pub(super) fn entered(&self) -> Result<Option<ScopeGuard>> {
+        self.operation()
+            .map(|op| op.enter().map_err(|_| Refusal::Binding))
+            .transpose()
     }
 
     /// Fails closed once any clock sample failed or regressed.
@@ -263,6 +318,7 @@ impl NativeLinuxFence {
     }
 
     pub(super) fn authority(&self) -> Result<LedgerAuthority> {
+        let _op = self.entered()?;
         Ok(LedgerAuthority {
             scope: self.parts.issuer.scope()?,
             storage_writer: self.parts.producers.writer()?,
@@ -275,6 +331,9 @@ impl NativeLinuxFence {
         e: &mut GuestEntry,
         tr: AttemptTransition,
     ) -> Result<AttemptRecord> {
+        // The operation stays entered through the journal call so its nested exchange
+        // keeps the operation's earliest cutoff (ADR 0101 A.5).
+        let _op = self.entered()?;
         let auth = self.authority()?;
         let (op, rev) = e.record.ok_or(Refusal::Ledger)?;
         let target = (self.parts.installation, op, rev);
@@ -291,6 +350,7 @@ impl NativeLinuxFence {
     }
 
     pub(super) fn reread(&self, e: &mut GuestEntry) -> Result<AttemptRecord> {
+        let _op = self.entered()?;
         let auth = self.authority()?;
         let rec = self.parts.journal.read_attempt(&e.query, &auth)?;
         let rec = rec.ok_or(Refusal::Ledger)?;
@@ -307,7 +367,10 @@ impl NativeLinuxFence {
         if binding.owner != query.owner || binding.subject != query.subject {
             return Err(Refusal::Binding);
         }
-        let ends = self.parts.issuer.derive_endpoints(&binding)?;
+        let ends = {
+            let _op = self.entered()?;
+            self.parts.issuer.derive_endpoints(&binding)?
+        };
         let candidate: CgroupRootCandidate = self.parts.producers.cgroup_root(&binding)?;
         let fence = GuestWriterFence(Arc::clone(&self.shared));
         let (controls, leaf, path) = verify_root(candidate, &binding, fence)?;
@@ -374,6 +437,7 @@ impl LinuxFence for NativeLinuxFence {
         {
             return Err(Refusal::Binding);
         }
+        let _op = self.entered()?;
         let found = self
             .parts
             .journal
@@ -443,6 +507,7 @@ impl LinuxFence for NativeLinuxFence {
         {
             return Err(Refusal::Binding.into());
         }
+        let _op = self.entered()?;
         let rec = self.parts.journal.reserve(&req, &self.authority()?)?;
         e.record = Some((rec.operation_id(), rec.revision));
         Ok(())

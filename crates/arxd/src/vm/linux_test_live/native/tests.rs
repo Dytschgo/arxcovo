@@ -94,6 +94,11 @@ fn boot(b: u8) -> BootIdentity {
     }
 }
 
+/// A stop operation's cutoff well ahead.
+fn cut() -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(5)
+}
+
 fn runtime() -> Runtime {
     Builder::new_current_thread().enable_all().build().unwrap()
 }
@@ -136,8 +141,15 @@ fn start_fence_unbound_refuses_go_and_cont() {
     // Unbound: the operation's request carries no start fence, so the Exec
     // effect guard refuses the Go `sendmsg` (see the gates tests).
     let b = boot(0x10);
-    let scope = NativeGuestCustody::scope(&request, ReleaseRouteKind::Force, fences.take_start(b));
+    let key = fixture().key;
+    let scope = NativeGuestCustody::scope(
+        &request,
+        ReleaseRouteKind::Force,
+        fences.take_start(b),
+        (b, key),
+    );
     assert!(scope.start.is_none());
+    assert!(scope.context.is_none(), "no registered link, no context");
     // No live slot exists before a confirmed handoff: every monitor write
     // (including `cont`) is refused with no bytes transferred.
     let (near, mut far) = duplex(64);
@@ -171,7 +183,7 @@ fn start_fence_is_one_shot_and_never_binds_over_a_live_boot() {
     );
     assert!(fences.take_start(b).is_some());
     assert!(fences.take_start(b).is_none());
-    fences.open(b).unwrap();
+    fences.open(b, None).unwrap();
     assert_eq!(fences.bind_start(b, fence), Err(Refusal::Binding));
 }
 
@@ -180,16 +192,25 @@ fn stop_fence_binds_once_and_only_after_the_handoff() {
     let fences = StopFenceRegistry::default();
     let b = boot(0x30);
     let fence: Arc<dyn WriteFence> = Arc::new(Counting::default());
-    assert_eq!(fences.bind(b, Arc::clone(&fence)), Err(Refusal::Binding));
-    fences.open(b).unwrap();
-    assert_eq!(fences.open(b), Err(Refusal::Binding));
+    assert_eq!(
+        fences.bind(b, Arc::clone(&fence), cut()),
+        Err(Refusal::Binding)
+    );
+    fences.open(b, None).unwrap();
+    assert_eq!(fences.open(b, None), Err(Refusal::Binding));
     // Still negotiating under the fence's own guard.
-    assert_eq!(fences.bind(b, Arc::clone(&fence)), Err(Refusal::Binding));
+    assert_eq!(
+        fences.bind(b, Arc::clone(&fence), cut()),
+        Err(Refusal::Binding)
+    );
     fences.refuse_writes(b);
-    fences.bind(b, Arc::clone(&fence)).unwrap();
-    assert_eq!(fences.bind(b, Arc::clone(&fence)), Err(Refusal::Binding));
+    fences.bind(b, Arc::clone(&fence), cut()).unwrap();
+    assert_eq!(
+        fences.bind(b, Arc::clone(&fence), cut()),
+        Err(Refusal::Binding)
+    );
     fences.close(b);
-    assert_eq!(fences.bind(b, fence), Err(Refusal::Binding));
+    assert_eq!(fences.bind(b, fence, cut()), Err(Refusal::Binding));
 }
 
 #[test]
@@ -201,7 +222,7 @@ fn fenced_stream_refuses_by_default_and_guards_each_poll_when_bound() {
     let mut stream = FencedStream::new(near, b, fences.clone());
     let fence = Arc::new(Counting::default());
     rt.block_on(async {
-        fences.open(b).unwrap();
+        fences.open(b, None).unwrap();
         stream.write_all(b"negotiate").await.unwrap();
         fences.refuse_writes(b);
         let refused = stream.write_all(b"x").await.unwrap_err();
@@ -212,7 +233,7 @@ fn fenced_stream_refuses_by_default_and_guards_each_poll_when_bound() {
         let mut got = [0; 5];
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"event");
-        fences.bind(b, fence.clone()).unwrap();
+        fences.bind(b, fence.clone(), cut()).unwrap();
         stream.write_all(b"quit").await.unwrap();
         assert!(fence.acquired.load(Ordering::SeqCst) >= 1);
         fence.refuse.store(true, Ordering::SeqCst);
@@ -261,4 +282,147 @@ fn live_backend_over_the_dormant_custody_refuses_every_effect_and_charges_nothin
     // Never dispatched: the late boot's fence is still bound, unused.
     assert!(fences.take_start(late).is_some());
     assert_eq!(attempts(&store), 0);
+}
+
+/// A monitor writer whose first write and first flush poll return `Pending`; it counts
+/// every poll that reaches it.
+#[derive(Default)]
+struct Stall {
+    writes: AtomicU32,
+    flushes: AtomicU32,
+}
+
+struct StallWriter(Arc<Stall>);
+
+impl tokio::io::AsyncWrite for StallWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        b: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.0.writes.fetch_add(1, Ordering::SeqCst) {
+            0 => std::task::Poll::Pending,
+            _ => std::task::Poll::Ready(Ok(b.len())),
+        }
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.0.flushes.fetch_add(1, Ordering::SeqCst) {
+            0 => std::task::Poll::Pending,
+            _ => std::task::Poll::Ready(Ok(())),
+        }
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// ADR 0101 A.6 (D2-2 C4): a graceful-stop write or flush poll left `Pending` takes the
+/// stop operation's section again on its repoll. Withdrawn in between (census loss or a
+/// supervisor revocation), the repoll refuses before the inner stream sees it; untouched,
+/// it completes. The public effect fence is still taken first on every poll.
+#[test]
+fn a_pending_stop_write_or_flush_is_refused_once_withdrawn_before_its_repoll() {
+    use crate::service::linux_test_installed::peer::{
+        registered::install_test_link, use_time::tests::TestLink,
+    };
+    use std::{pin::Pin, task::Poll};
+    use tokio::io::AsyncWrite;
+
+    for (salt, flush, withdraw) in [
+        (0x50_u8, false, Some(false)),
+        (0x52, true, Some(true)),
+        (0x54, false, None),
+        (0x56, true, None),
+    ] {
+        let link = TestLink::new();
+        let _installed = install_test_link(link.clone());
+        let b = boot(salt);
+        let fences = StopFenceRegistry::default();
+        fences
+            .open(b, Some(link.operation([salt; 16], cut())))
+            .unwrap();
+        fences.refuse_writes(b);
+        let public = Arc::new(Counting::default());
+        fences.bind(b, public.clone(), cut()).unwrap();
+        let stall = Arc::new(Stall::default());
+        let mut stream = FencedStream::new(StallWriter(Arc::clone(&stall)), b, fences.clone());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut poll = |stream: &mut FencedStream<StallWriter>| -> Poll<io::Result<()>> {
+            if flush {
+                Pin::new(stream).poll_flush(&mut cx)
+            } else {
+                Pin::new(stream)
+                    .poll_write(&mut cx, b"system_powerdown")
+                    .map_ok(drop)
+            }
+        };
+        let reached = |s: &Stall| {
+            if flush {
+                s.flushes.load(Ordering::SeqCst)
+            } else {
+                s.writes.load(Ordering::SeqCst)
+            }
+        };
+        assert!(poll(&mut stream).is_pending(), "{salt:#x}");
+        assert_eq!(reached(&stall), 1, "{salt:#x}");
+        match withdraw {
+            Some(true) => assert_eq!(
+                link.revoke(),
+                crate::service::linux_test_installed::peer::generation::Revoked::Acknowledged
+            ),
+            Some(false) => link.census_passes(0),
+            None => {}
+        }
+        let repoll = poll(&mut stream);
+        if withdraw.is_some() {
+            let Poll::Ready(Err(refused)) = repoll else {
+                panic!("{salt:#x}: the repoll was not refused");
+            };
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{salt:#x}");
+            assert_eq!(
+                reached(&stall),
+                1,
+                "{salt:#x}: the repoll reached the stream"
+            );
+        } else {
+            assert!(matches!(repoll, Poll::Ready(Ok(()))), "{salt:#x}");
+            assert_eq!(reached(&stall), 2, "{salt:#x}");
+        }
+        // The public fence was taken first on both polls.
+        assert_eq!(public.acquired.load(Ordering::SeqCst), 2, "{salt:#x}");
+    }
+}
+
+/// Without a registered link the stop poll needs no operation, but with one a stop bound
+/// before any start operation was recorded carries none, and every poll refuses.
+#[test]
+fn a_registered_stop_without_its_start_operation_writes_nothing() {
+    use crate::service::linux_test_installed::peer::{
+        registered::install_test_link, use_time::tests::TestLink,
+    };
+    let rt = runtime();
+    let link = TestLink::new();
+    let _installed = install_test_link(link.clone());
+    let b = boot(0x58);
+    let fences = StopFenceRegistry::default();
+    fences.open(b, None).unwrap();
+    fences.refuse_writes(b);
+    let public = Arc::new(Counting::default());
+    fences.bind(b, public.clone(), cut()).unwrap();
+    let (near, mut far) = duplex(64);
+    let mut stream = FencedStream::new(near, b, fences.clone());
+    rt.block_on(async {
+        let refused = stream.write_all(b"system_powerdown").await.unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        drop(stream);
+        let mut seen = Vec::new();
+        far.read_to_end(&mut seen).await.unwrap();
+        assert!(seen.is_empty());
+    });
 }

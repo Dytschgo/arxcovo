@@ -23,6 +23,20 @@ const EPOCH: u64 = 7;
 const PROMPT: Duration = Duration::from_secs(2);
 const HELD: Duration = Duration::from_secs(10);
 
+#[test]
+fn a_pause_after_sampling_cannot_extend_the_journal_deadline() {
+    let clock = PairedClock::open(Box::new(KernelClock)).unwrap();
+    let sample = clock.sample().unwrap();
+    let now = sample.release().monotonic_ms;
+    let anchor = sample.vm().monotonic;
+    assert_eq!(
+        journal_cutoff(sample, now + 5_001).unwrap(),
+        anchor + Duration::from_secs(5)
+    );
+    thread::sleep(Duration::from_millis(20));
+    assert!(journal_cutoff(sample, now + 10).is_err());
+}
+
 fn binding(challenge: u8) -> Binding {
     Binding {
         challenge: [challenge; 16],

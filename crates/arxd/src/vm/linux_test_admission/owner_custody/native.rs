@@ -146,18 +146,29 @@ impl InstalledIssuer {
         if !attempt_key.valid() || AttemptKey::from_subject(binding.subject) != attempt_key {
             return Err(Refusal::Child);
         }
+        // ADR 0101 A.2: bind the operation before scope and every wait. The frozen producer's
+        // proof stays provisional until the same guard holds after it is complete.
+        let issuer = std::ptr::from_ref(self).addr();
+        let op = crate::service::linux_test_installed::peer::use_time::ChildUse::begin(
+            issuer,
+            attempt_key.spawn_attempt_id(),
+        )
+        .map_err(|_| Refusal::Child)?;
         let scope = self.scope()?;
         scope.check(binding)?;
-        let guard = self.registry.lock().map_err(|_| Refusal::Child)?;
+        let guard = op.lock(&self.registry).map_err(|_| Refusal::Child)?;
         let entry = guard.children.get(&attempt_key).ok_or(Refusal::Child)?;
-        OwnerChildProof::observe(
+        let proof = OwnerChildProof::observe(
             binding,
             &RegisteredChildWitness {
                 scope,
                 entry,
                 source: self.child_source.as_ref(),
             },
-        )
+        )?;
+        drop(guard);
+        op.complete(issuer).map_err(|_| Refusal::Child)?;
+        Ok(proof)
     }
 
     pub(in crate::vm) fn connect_registered_endpoints(

@@ -35,6 +35,7 @@ use super::{
 };
 use crate::{
     mcp::vm::linux_test_run::{BootIdentity, OfflineTestVm},
+    service::linux_test_installed::peer::OperationContext,
     vm::{
         VmPolicy,
         linux_bootstrap::channel::SendGo,
@@ -188,6 +189,16 @@ pub(super) struct Held {
     pub(super) child: Option<(Id, Rights)>,
     pub(super) paused: Option<PausedProof>,
     pub(super) argv: Vec<String>,
+    /// The operation the child and endpoint samples were taken under (ADR 0101 A.5).
+    pub(super) operation: Option<OperationContext>,
+}
+
+/// The held samples' operation is still valid: uncancelled, unrevoked, before its cutoff.
+fn operation_valid(operation: Option<&OperationContext>) -> Result<()> {
+    operation.map_or(Ok(()), |op| {
+        op.check(std::time::Instant::now())
+            .map_err(|_| Refusal::Cancelled)
+    })
 }
 
 /// Assembles one stage snapshot: a freshly re-derived binding that must
@@ -200,6 +211,7 @@ pub(super) fn snapshot(
     held: Held,
     clock: impl Fn() -> Result<ClockReading>,
 ) -> Result<Snapshot> {
+    operation_valid(held.operation.as_ref())?;
     let binding = producers.binding(query)?;
     if binding != *bound {
         return Err(Refusal::Binding);
@@ -242,6 +254,7 @@ pub(super) fn snapshot(
         custody: held.custody,
         publication_disabled: true,
     };
+    operation_valid(held.operation.as_ref())?;
     Ok(Snapshot {
         idle: Some(producers.idle(&binding)?),
         storage: producers.storage(&binding)?,
@@ -274,6 +287,8 @@ pub(super) struct GuestEntry {
     pub(super) receipt: Option<ChildClosureReceipt>,
     pub(super) closed: Option<ClosedAttemptEvidence>,
     pub(super) paused: Option<PausedProof>,
+    /// The operation whose shared section published `paused` (ADR 0101 A.6).
+    pub(super) paused_operation: Option<OperationContext>,
     pub(super) watchdog: Option<Arc<dyn GuestWatchdog>>,
     pub(super) ack: Option<GuestAck>,
     pub(super) monitor: Option<MonitorSlot>,
@@ -303,6 +318,7 @@ impl GuestEntry {
             receipt: None,
             closed: None,
             paused: None,
+            paused_operation: None,
             watchdog: None,
             ack: None,
             monitor: None,
@@ -417,7 +433,10 @@ impl GuestLeaf {
 }
 
 impl NativeLinuxFence {
+    /// One context spans the child and endpoint samples and stays with the `Held`.
     pub(super) fn held(&self, e: &GuestEntry, stage: Check) -> Result<Held> {
+        let operation = self.operation();
+        let _op = self.entered()?;
         let issuer = &self.parts.issuer;
         let key = e.key();
         let (custody, child) = if stage == Check::Reserve {
@@ -443,12 +462,14 @@ impl NativeLinuxFence {
             .plan
             .arguments(&e.binding.peak, &e.binding.assets)?;
         let (endpoints, paused) = (e.endpoints, e.paused);
+        operation_valid(operation.as_ref())?;
         Ok(Held {
             endpoints,
             custody,
             child,
             paused,
             argv,
+            operation,
         })
     }
 }
