@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    registration::{Channel, Received},
+    issuer_ready::kernel::{KernelChannel, Window},
+    registration::Received,
     role4::{self, Actor},
 };
 use crate::service::{
@@ -21,7 +22,8 @@ use crate::service::{
             generation::{GenerationReader, link_revocation},
             lock_until,
             registered::{
-                LinkAuthority, LinkFacts, MANAGER_BUDGET, manager_cutoff, publish_link, socket_live,
+                LinkAuthority, LinkFacts, MANAGER_BUDGET, PhaseTwo, manager_cutoff, publish_link,
+                socket_live,
             },
             unit_cgroup,
             wire::peer_credentials,
@@ -31,7 +33,7 @@ use crate::service::{
 };
 use arxcovo_b1::{
     net::{self, RecvError},
-    protocol::{self, Activation, BODY_REFUSED, Confirmed, Credentials, Kind, Nonce},
+    protocol::{self, Activation, BODY_REFUSED, Confirmed, Credentials, Digest, Kind, Nonce},
     transition::dropped_profile,
 };
 use rustix::{
@@ -42,7 +44,10 @@ use rustix::{
 };
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -59,17 +64,6 @@ fn proc_text(path: &str) -> Option<String> {
     (magic == PROC_SUPER_MAGIC && text.len() as u64 <= TEXT_MAX).then_some(text)
 }
 
-/// The retained registration channel as the registration census sees it, without
-/// consuming anything: `None` for a failed probe.
-fn registration_channel(socket: BorrowedFd<'_>) -> Option<Channel> {
-    match net::channel_state(socket) {
-        Ok(net::Channel::Quiet) => Some(Channel::Quiet),
-        Ok(net::Channel::Unsolicited) => Some(Channel::Unsolicited),
-        Ok(net::Channel::HungUp) => Some(Channel::HungUp),
-        Err(_) => None,
-    }
-}
-
 /// One latched live census of the served link (ADR 0101 (c), D2-2 C3): the shared
 /// post-handoff predicate ([`role4::served_census`]) over the retained registration
 /// channel, then `kernel`. Any refusal (an unsolicited byte included) trips `latch` for
@@ -77,9 +71,10 @@ fn registration_channel(socket: BorrowedFd<'_>) -> Option<Channel> {
 fn latched_census(
     latch: &Latch,
     socket: BorrowedFd<'_>,
+    window: &Window,
     kernel: impl FnOnce() -> bool,
 ) -> anyhow::Result<()> {
-    if role4::served_census(latch.tripped(), || registration_channel(socket), kernel) {
+    if role4::served_census(latch.tripped(), || window.channel(socket).ok(), kernel) {
         Ok(())
     } else {
         latch.trip();
@@ -262,7 +257,7 @@ impl Actor for Live {
     }
 
     fn census(&mut self, received: &[OwnedFd], fields: &Confirmed) -> bool {
-        registration_channel(self.socket.as_fd()) == Some(Channel::Quiet)
+        matches!(net::channel_state(&self.socket), Ok(net::Channel::Quiet))
             && self.parent_pidfd.as_ref().is_some_and(net::pidfd_live)
             && self
                 .monitor
@@ -317,6 +312,7 @@ impl Actor for Live {
 pub(crate) struct LiveLink {
     facts: LinkFacts,
     socket: OwnedFd,
+    window: Arc<Window>,
     /// The registered supervisor's original pidfd and its pidfs identity.
     parent: OwnedFd,
     parent_id: (u64, u64),
@@ -335,6 +331,10 @@ pub(crate) struct LiveLink {
     unit: Mutex<ArxdUnitQuery>,
     expected: ExpectedUnit,
     latch: Latch,
+    /// Record 8's confirmation over both Phase 1 stages, bound again by record 10.
+    confirmation: Digest,
+    /// The Phase 2 channel was handed off (one reader per phase, D2-2 C5).
+    phase_two: AtomicBool,
 }
 
 /// Walks `/sys/fs/cgroup` to `path` one component at a time, `O_PATH | O_NOFOLLOW`.
@@ -398,6 +398,7 @@ impl LiveLink {
         let role4::Served {
             received,
             activation: a,
+            confirmation,
             confirmed,
             ..
         } = link;
@@ -456,6 +457,7 @@ impl LiveLink {
         let link = Self {
             facts,
             socket,
+            window: Arc::default(),
             parent,
             parent_id,
             own: pidfd_open(getpid(), PidfdFlags::empty())?,
@@ -474,6 +476,8 @@ impl LiveLink {
             unit: Mutex::new(unit),
             expected,
             latch: Latch::default(),
+            confirmation,
+            phase_two: AtomicBool::new(false),
         };
         link.revalidate(Instant::now() + MANAGER_BUDGET)?;
         Ok(link)
@@ -544,7 +548,9 @@ impl LinkAuthority for LiveLink {
     }
 
     fn census(&self) -> anyhow::Result<()> {
-        latched_census(&self.latch, self.socket.as_fd(), || self.kernel_census())
+        latched_census(&self.latch, self.socket.as_fd(), &self.window, || {
+            self.kernel_census()
+        })
     }
 
     fn revalidate(&self, until: Instant) -> anyhow::Result<()> {
@@ -591,6 +597,32 @@ impl LinkAuthority for LiveLink {
         self.latch.trip();
         self.generation.retire();
     }
+
+    /// Phase 2's own description of the registration socket with the supervisor's original
+    /// pidfd, record 8's confirmation and the generation, once.
+    fn issuer_ready_channel(&self) -> anyhow::Result<PhaseTwo> {
+        anyhow::ensure!(
+            !self.phase_two.swap(true, Ordering::SeqCst),
+            "issuer-ready channel already taken"
+        );
+        let handoff = (|| -> anyhow::Result<PhaseTwo> {
+            self.census()?;
+            let channel = KernelChannel::new(
+                self.socket.try_clone()?,
+                self.parent.try_clone()?,
+                Some(Arc::clone(&self.window)),
+            )?;
+            Ok(PhaseTwo {
+                channel: Box::new(channel),
+                transcript: self.confirmation,
+                generation: self.facts.generation,
+            })
+        })();
+        if handoff.is_err() {
+            self.latch.trip();
+        }
+        handoff
+    }
 }
 
 /// Role 4's body over the adopted fd 3. Returns the exit status: 0 after registration and
@@ -609,7 +641,7 @@ pub(crate) fn run(socket: OwnedFd) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::launch::registration::Received;
+    use crate::service::launch::registration::{Channel, Received};
 
     const CHILD_ENV: &str = "ARX_ROLE4_PERF_DENIAL_CHILD";
     const MARKER: &str = "role4-perf-denial: refused before any record";
@@ -727,6 +759,7 @@ mod tests {
             .unwrap()
         };
         let (actor, supervisor) = pair();
+        let window = Window::default();
         let latch = Latch::default();
         let kernel = std::cell::Cell::new(0);
         let count = || {
@@ -734,7 +767,7 @@ mod tests {
             true
         };
         // The handoff census: a quiet channel and a live kernel.
-        latched_census(&latch, actor.as_fd(), count).unwrap();
+        latched_census(&latch, actor.as_fd(), &window, count).unwrap();
         assert_eq!(kernel.get(), 1);
         // An unsolicited record after record 9 and the handoff: the socket is still open, so
         // a hangup-only probe passes it.
@@ -744,32 +777,68 @@ mod tests {
             "a hangup-only probe misses the record"
         );
         assert_eq!(
-            registration_channel(actor.as_fd()),
+            window.channel(actor.as_fd()).ok(),
             Some(Channel::Unsolicited)
         );
-        assert!(latched_census(&latch, actor.as_fd(), count).is_err());
+        assert!(latched_census(&latch, actor.as_fd(), &window, count).is_err());
         assert!(latch.tripped(), "the refusal latches");
         assert_eq!(kernel.get(), 1, "refused before the kernel checks");
         // Drained, the channel is quiet again; the latched link still refuses unprobed.
         let mut record = [0; 4];
         recv(&actor, &mut record, RecvFlags::DONTWAIT).unwrap();
-        assert_eq!(registration_channel(actor.as_fd()), Some(Channel::Quiet));
-        assert!(latched_census(&latch, actor.as_fd(), count).is_err());
+        assert_eq!(window.channel(actor.as_fd()).unwrap(), Channel::Quiet);
+        assert!(latched_census(&latch, actor.as_fd(), &window, count).is_err());
         assert_eq!(kernel.get(), 1);
 
         // A record that arrives while the kernel checks run refuses that same census.
         let (actor, supervisor) = pair();
         let latch = Latch::default();
         let during = || send(&supervisor, &[10; 4], SendFlags::empty()).is_ok();
-        assert!(latched_census(&latch, actor.as_fd(), during).is_err());
+        assert!(latched_census(&latch, actor.as_fd(), &window, during).is_err());
         assert!(latch.tripped());
 
         // A hangup refuses and latches.
         let (actor, supervisor) = pair();
         let latch = Latch::default();
         drop(supervisor);
-        assert_eq!(registration_channel(actor.as_fd()), Some(Channel::HungUp));
-        assert!(latched_census(&latch, actor.as_fd(), || true).is_err());
+        assert_eq!(window.channel(actor.as_fd()).unwrap(), Channel::HungUp);
+        assert!(latched_census(&latch, actor.as_fd(), &window, || true).is_err());
+        assert!(latch.tripped());
+    }
+
+    #[test]
+    fn actor_census_accepts_only_the_awaited_challenge() {
+        use crate::service::launch::issuer_ready::{Channel as _, kernel::census_pair};
+
+        let (actor, _reader, supervisor, window) = census_pair();
+        let latch = Latch::default();
+        net::send(&supervisor, b"early", &[]).unwrap();
+        assert!(latched_census(&latch, actor.as_fd(), &window, || true).is_err());
+        assert!(latch.tripped());
+
+        let (actor, mut reader, supervisor, window) = census_pair();
+        let latch = Latch::default();
+        let census = || latched_census(&latch, actor.as_fd(), &window, || true);
+        reader.quiet().unwrap();
+        // The supervisor can queue record 10 before the actor finishes reading Enrolled.
+        net::send(&supervisor, b"ten", &[]).unwrap();
+        reader.expect_challenge();
+        census().unwrap();
+        assert!(!latch.tripped());
+        let cutoff = reader.now_ms().unwrap() + 5_000;
+        assert_eq!(reader.receive(cutoff).unwrap().bytes, b"ten");
+        census().unwrap();
+        reader.send(b"eleven").unwrap();
+        net::send(&supervisor, b"duplicate", &[]).unwrap();
+        assert!(census().is_err(), "the reply must not reopen the window");
+        assert!(latch.tripped());
+
+        let (actor, mut reader, supervisor, window) = census_pair();
+        let latch = Latch::default();
+        reader.expect_challenge();
+        net::send(&supervisor, b"ten", &[]).unwrap();
+        drop(supervisor);
+        assert!(latched_census(&latch, actor.as_fd(), &window, || true).is_err());
         assert!(latch.tripped());
     }
 

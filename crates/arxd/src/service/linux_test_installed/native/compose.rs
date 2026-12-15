@@ -4,7 +4,7 @@
 
 use super::{
     super::{
-        authority::{ActorRoute, DeploymentNow, ProvisionalSession, RouteConfig, with_cleanup},
+        authority::{ActorRoute, DeploymentNow, RouteConfig, with_cleanup},
         clock::{KernelClock, PairedClock},
         grants::{self, GrantKind, GrantRegistry},
         peer::registered::PairAuthority,
@@ -178,15 +178,16 @@ impl StagedRoute {
             let d = self.deployment.current(None)?;
             Ok((d.writer_epoch, d.policy_generation, d.workload_policy))
         };
-        // Provisional P2 publication over the registered pair, then the `issuer-ready`
-        // join, which C3 always refuses (C5 owns it): nothing below runs in C3. The
+        // Provisional P2 publication over the registered pair, Phase 2 (`issuer-ready`,
+        // records 10–11) over its retained registration channel, then the join, which needs
+        // PR D's B2 service witness and always refuses in C5: nothing below runs in C5. The
         // refusal carries every cleanup outcome (responder, pair, listener).
-        let joined = route.accept_registered(
-            pair,
-            &deployment,
-            opening_stop,
-            ProvisionalSession::join_issuer_ready,
-        );
+        let joined = std::thread::scope(|scope| {
+            route.accept_registered(scope, pair, &deployment, opening_stop, |mut provisional| {
+                let ready = route.issuer_ready(&mut provisional, &deployment, opening_stop)?;
+                provisional.join_readiness(ready)
+            })
+        });
         let session = match joined {
             Ok(session) => Arc::new(session),
             Err(error) => {
@@ -251,12 +252,12 @@ fn registered_pair(launch: &LaunchPins) -> Result<Box<dyn PairAuthority>> {
 
 /// The native route refuses a closed stock activation before looking up the staged route
 /// configuration, the registered pair, or listener and installation lock names.
-fn bind_actor_route(
+fn bind_actor_route<'c>(
     base: &Path,
     state: &Path,
     clock: &Arc<PairedClock>,
-    config: impl FnOnce() -> Result<(RouteConfig, Box<dyn PairAuthority>)>,
-) -> Result<(ActorRoute, [u8; 16], Box<dyn PairAuthority>)> {
+    config: impl FnOnce() -> Result<(RouteConfig, Box<dyn PairAuthority + 'c>)>,
+) -> Result<(ActorRoute, [u8; 16], Box<dyn PairAuthority + 'c>)> {
     require_actor_launch()?;
     let (config, mut pair) = config()?;
     let boot = config.boot;

@@ -44,6 +44,11 @@ impl Lane {
     pub(crate) fn shutdown(&self) {
         self.stream.shutdown();
     }
+
+    /// The lane's stream, for a provisional liveness probe.
+    pub(crate) fn stream(&self) -> &PeerStream {
+        &self.stream
+    }
 }
 
 fn lock(lane: &Mutex<Lane>) -> MutexGuard<'_, Lane> {
@@ -73,7 +78,7 @@ pub(crate) struct ActorSession {
     epoch: u64,
     invocation: [u8; 16],
     actor_pid: u32,
-    pub(super) authority: Option<AuthorityLane>,
+    pub(super) authority: Option<AuthorityLane<'static>>,
 }
 
 impl ActorSession {

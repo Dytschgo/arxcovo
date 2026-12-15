@@ -538,6 +538,8 @@ impl Actor for ChildTask {
         // The live kernel hands every original handle to its lane authority.
         assert_eq!((link.monitor, &link.received[..]), (40, &[61, 60][..]));
         assert_eq!(link.confirmed.launch_id, link.activation.launch_id);
+        // Record 8's confirmation is handed on: `issuer-ready` record 10 binds it (D2-2 C5).
+        assert_ne!(link.confirmation, [0; 32]);
         if let Some(handed_off) = self.handed_off.take() {
             // The lane authority's census at handoff, then its next live census after the
             // supervisor's post-handoff write: refused and latched there, never left for

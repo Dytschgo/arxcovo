@@ -113,6 +113,7 @@ impl<A: Actor> RegisteredLink<A> {
             monitor,
             received,
             activation,
+            confirmation,
             confirmed,
             ..
         } = self;
@@ -120,6 +121,7 @@ impl<A: Actor> RegisteredLink<A> {
             monitor,
             received,
             activation,
+            confirmation,
             confirmed,
         });
         actor.release();
@@ -136,21 +138,22 @@ impl<A: Actor> RegisteredLink<A> {
 
 /// What a live-censused [`RegisteredLink`] hands its actor's lane authority: this actor's
 /// original monitor, record 8's supervisor monitor and generation object, and the
-/// authenticated activation and confirmed fields.
+/// authenticated activation, record 8's confirmation (bound again by `issuer-ready`
+/// record 10, D2-2 C5) and confirmed fields.
 pub(crate) struct Served<F> {
     pub(crate) monitor: F,
     pub(crate) received: Vec<F>,
     pub(crate) activation: Activation,
+    pub(crate) confirmation: Digest,
     pub(crate) confirmed: Confirmed,
 }
 
 /// One live census of a served link after handoff (ADR 0101 (c), D2-2 C3): the predicate
-/// every borrow of the actor's lane authority runs. C3 admits no registration traffic
-/// after record 9, so the retained registration channel must still be [`Channel::Quiet`],
-/// the registration census's own predicate and not merely open: an unsolicited byte
+/// every borrow of the actor's lane authority runs. The live probe counts an awaited
+/// record 10 as [`Channel::Quiet`] during its Phase 2 window. An unsolicited byte
 /// refuses exactly like a hangup or a failed probe (`None`). A latched link refuses
 /// without probing; `kernel` (the remaining live checks) runs only over a quiet channel,
-/// and the channel is probed again after it, so traffic that arrives during the kernel
+/// and the channel is probed again after it, so unsolicited traffic during the kernel
 /// checks refuses this census. The caller latches every refusal, so a later census
 /// refuses even once the byte is gone.
 pub(crate) fn served_census(

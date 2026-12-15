@@ -293,6 +293,38 @@ pub(crate) fn open_issuer(request: &UnixStream, authority: &UnixStream) -> Resul
         .map_err(|r| anyhow::anyhow!("actor issuer refused: {r:?}"))
 }
 
+impl OpenIssuer {
+    /// The actor's `issuer-ready` comparison (D2-2 C5), inside VM visibility: a fresh scope
+    /// attestation (the anchored enrollment record against the live grant and both live
+    /// processes) must name exactly record 10's enrollment, issuer and P1 writer epochs and
+    /// both role IDs and births. Only the verdict leaves; the scope is never exported. Runs
+    /// under the caller's enrollment-only operation context.
+    ///
+    /// # Errors
+    ///
+    /// The issuer refused or any identity differs.
+    pub(crate) fn confirm_ready(
+        &self,
+        bound: &crate::service::launch::issuer_ready::Bound,
+    ) -> Result<()> {
+        let scope = self
+            .0
+            .scope()
+            .map_err(|r| anyhow::anyhow!("issuer scope refused: {r:?}"))?
+            .identity();
+        let s = &bound.session;
+        ensure!(
+            scope.enrollment == s.enrollment
+                && scope.issuer_epoch == s.issuer_epoch
+                && scope.writer_epoch == s.writer_epoch
+                && (scope.service.id, scope.service.process) == (s.service.id, s.service.birth)
+                && (scope.actor.id, scope.actor.process) == (s.actor.id, s.actor.birth),
+            "issuer scope differs from record 10"
+        );
+        Ok(())
+    }
+}
+
 /// Actor-side dispatcher: one per authenticated session.
 pub(crate) struct ActorDispatcher {
     channel: ActorChannel,

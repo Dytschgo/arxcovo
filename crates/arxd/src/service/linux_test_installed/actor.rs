@@ -274,12 +274,15 @@ pub(crate) mod native {
     };
     use crate::service::linux_test_installed::filesystem::OwnerRuntime;
     use crate::{
+        service::launch::issuer_ready::{
+            ActorPhase, ActorSide, ActorView, Bound, Channel, Credentials, RoleId, birth_id,
+        },
         service::linux_test_installed::{
             authority::decode_enrolled,
             clock::{KernelClock, PairedClock},
             peer::{
                 EXCHANGE_LIMIT, OperationContext, join_issuer_ready,
-                registered::{LinkAuthority, LinkFacts, connect_authority, connect_lane},
+                registered::{LinkAuthority, LinkFacts, PhaseTwo, connect_authority, connect_lane},
                 wire::{self, PeerStream},
             },
             protocol::{Frame, Role, Scope, Session, Verb, read_frame, write_frame},
@@ -287,7 +290,8 @@ pub(crate) mod native {
         vm::{
             BOOTSTRAP_HANDOFF_MAX, bootstrap_handoff_name,
             linux_installed::{
-                ActorChannel, ActorDispatcher, ActorEnv, BootstrapStager, ControlLane, open_issuer,
+                ActorChannel, ActorDispatcher, ActorEnv, BootstrapStager, ControlLane, OpenIssuer,
+                open_issuer,
             },
         },
     };
@@ -329,8 +333,9 @@ pub(crate) mod native {
     }
 
     /// The retained actor body. Role 4 enters it only after B1 registration confirmed the
-    /// fresh launch ID and published `link` (D2-2 PR C2/C3). The provisional session always
-    /// ends refused at `issuer-ready` until C5.
+    /// fresh launch ID and published `link` (D2-2 PR C2/C3). After its `issuer-ready`
+    /// acknowledgement (C5) the provisional session always ends refused at the join until
+    /// PR D.
     pub(crate) fn serve_registered(link: &Arc<dyn LinkAuthority>) -> i32 {
         let Ok(_owner) = own_status().and_then(|s| check_actor_status(&s)) else {
             return EXIT_REFUSED;
@@ -370,12 +375,14 @@ pub(crate) mod native {
     /// One enrolled lane, already authenticated as the registered supervisor before any
     /// byte: the preamble must name the registered installation and boot, then `Hello` is
     /// bound to the registered launch ID (never the manager invocation) and `Enrolled` read,
-    /// whose deadline may not extend beyond `Hello`'s. `None` only when the service closes
-    /// cleanly before `Enrolled` (no effect).
+    /// whose deadline may not extend beyond `Hello`'s. `before_hello` runs after the
+    /// preamble and immediately before `Hello` is written; its refusal writes nothing. `None`
+    /// only when the service closes cleanly before `Enrolled` (no effect).
     fn handshake(
         stream: &mut PeerStream,
         facts: &LinkFacts,
         clock: &PairedClock,
+        before_hello: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Enrollment>> {
         stream.set_until(Some(Instant::now() + IO_DEADLINE));
         let mut pre = [0; PREAMBLE];
@@ -390,6 +397,7 @@ pub(crate) mod native {
             .checked_add(5_000)
             .ok_or_else(|| anyhow::anyhow!("hello deadline overflow"))?;
         let hello = session.next(Verb::Hello, Scope::default(), deadline, Vec::new())?;
+        before_hello()?;
         write_frame(stream, &hello)?;
         let Some(enrolled) = answer(stream)? else {
             return Ok(None);
@@ -407,12 +415,58 @@ pub(crate) mod native {
         Ok(Some((pre, session, enrolled.body)))
     }
 
+    /// The actor's services to Phase 2: its registration channel, the link and, once open,
+    /// the issuer.
+    struct ReadyBridge<'a> {
+        link: &'a dyn LinkAuthority,
+        channel: Box<dyn Channel + Send>,
+        issuer: Option<OpenIssuer>,
+    }
+
+    impl ActorSide for ReadyBridge<'_> {
+        fn channel(&mut self) -> Result<&mut dyn Channel> {
+            Ok(&mut *self.channel)
+        }
+
+        fn revalidate(&mut self) -> Result<()> {
+            self.link.revalidate(Instant::now() + IO_DEADLINE)
+        }
+
+        /// The anchored enrollment record and live issuer scope, compared inside VM
+        /// visibility under an enrollment-only context that ends at record 10's cutoff.
+        fn confirm_issuer(&mut self, bound: &Bound) -> Result<()> {
+            let issuer = self.issuer.as_ref().context("issuer not open")?;
+            let left = bound
+                .cutoff_ms
+                .checked_sub(self.channel.now_ms()?)
+                .filter(|ms| *ms > 0)
+                .context("issuer-ready cutoff")?;
+            let facts = self.link.facts();
+            let context = OperationContext::enrollment_only(
+                facts.launch_id,
+                facts.generation,
+                Instant::now() + Duration::from_millis(left),
+                self.link.revocation(),
+            );
+            let _scope = context
+                .enter()
+                .map_err(|fault| anyhow::anyhow!("issuer scope: {fault:?}"))?;
+            issuer.confirm_ready(bound)
+        }
+
+        fn retire(&mut self) -> Result<()> {
+            self.link.invalidate();
+            Ok(())
+        }
+    }
+
     /// Authenticates and enrolls the request lane, connects the dedicated authority channel
     /// and the control lane (every socket armed before `connect` and fully validated at
     /// connect, the manager included, before any byte, with its original peer pidfd
     /// retained; the control lane must be enrolled into the same session), opens the issuer
-    /// under a bounded enrollment-only context, and then refuses at `issuer-ready`: neither
-    /// dispatch, guest custody, the qualifier host nor the control reader starts in C3.
+    /// under a bounded enrollment-only context, answers `issuer-ready` (records 10–11, C5)
+    /// and then refuses at the join: neither dispatch, guest custody, the qualifier host nor
+    /// the control reader starts before PR D.
     pub(super) fn serve_on(
         link: &dyn LinkAuthority,
         owner_runtime: &Path,
@@ -421,7 +475,9 @@ pub(crate) mod native {
         let facts = link.facts();
         let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
         let mut stream = connect_lane(link, connect()?, Instant::now() + IO_DEADLINE)?;
-        let Some((pre, session, enrolled)) = handshake(&mut stream, &facts, &clock)? else {
+        let Some((pre, session, enrolled)) =
+            handshake(&mut stream, &facts, &clock, &mut || Ok(()))?
+        else {
             return Ok(());
         };
         let (epoch, installation, principal) = decode_enrolled(&enrolled)?;
@@ -431,13 +487,45 @@ pub(crate) mod native {
         );
         let (authority, authority_peer) =
             connect_authority(link, connect()?, Instant::now() + IO_DEADLINE)?;
+        let PhaseTwo {
+            channel,
+            transcript,
+            generation,
+        } = link.issuer_ready_channel()?;
+        ensure!(generation == facts.generation, "registration generation");
+        let mut ready = ReadyBridge {
+            link,
+            channel,
+            issuer: None,
+        };
+        // Before the control lane the supervisor cannot send record 10 yet.
+        let mut phase = ActorPhase::new();
+        phase.before_control(&mut ready)?;
         let mut control = connect_lane(link, connect()?, Instant::now() + IO_DEADLINE)?;
-        let (lane_pre, lane, lane_enrolled) =
-            handshake(&mut control, &facts, &clock)?.context("control lane was not enrolled")?;
+        // A record 10 queued while the control preamble was withheld is still early: the
+        // registration channel must be quiet again immediately before the control `Hello`.
+        let (lane_pre, lane, lane_enrolled) = handshake(&mut control, &facts, &clock, &mut || {
+            phase.before_hello(&mut ready)
+        })?
+        .context("control lane was not enrolled")?;
         ensure!(
             lane_pre[16..] == pre[16..] && lane_enrolled == enrolled,
             "control lane enrolled a different session"
         );
+        let view = ActorView {
+            transcript,
+            service: RoleId {
+                id: facts.invocation,
+                birth: birth_id(facts.supervisor.pid, facts.supervisor_start),
+            },
+            actor: RoleId {
+                id: facts.launch_id,
+                birth: birth_id(facts.child_pid, facts.child_start),
+            },
+            generation,
+            enrolled_epoch: epoch,
+        };
+        phase.enrolled(&mut ready, view)?;
         link.revalidate(Instant::now() + IO_DEADLINE)?;
         link.check_pidfd(authority_peer.as_fd())?;
         let issuer = {
@@ -454,7 +542,15 @@ pub(crate) mod native {
         };
         link.revalidate(Instant::now() + IO_DEADLINE)?;
         link.check_pidfd(authority_peer.as_fd())?;
+        ready.issuer = Some(issuer);
+        let supervisor = Credentials {
+            pid: facts.supervisor.pid,
+            uid: facts.supervisor.uid,
+            gid: facts.supervisor.gid,
+        };
+        phase.answer(&mut ready, supervisor)?;
         join_issuer_ready()?;
+        let issuer = ready.issuer.take().context("issuer not open")?;
         let owner = (
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),

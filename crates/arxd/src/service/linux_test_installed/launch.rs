@@ -23,6 +23,7 @@ use crate::{
             eligibility::{
                 self, Binding, EligibilitySink, EligibilitySource, Slot, encode, may_hold_setpcap,
             },
+            issuer_ready::kernel::{KernelChannel, Window, channel_intact},
             reap::{self, Exit, Reaper},
             registration::{
                 self, CellIdentity, Channel, Point, Received, RegisteredPair, Side, Source,
@@ -34,8 +35,8 @@ use crate::{
             Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
             generation::{self, GenerationWriter},
             registered::{
-                MANAGER_BUDGET, PairAuthority, PairFacts, manager_confirm, manager_cutoff,
-                socket_live,
+                MANAGER_BUDGET, PairAuthority, PairFacts, PhaseTwo, manager_confirm,
+                manager_cutoff, socket_live,
             },
             supervisor_pins, supervisor_task, unit_cgroup,
             wire::peer_credentials,
@@ -512,6 +513,8 @@ enum Custody {
 pub(crate) struct Registration<'c> {
     custody: &'c mut ListenerCustody,
     connection: OwnedFd,
+    /// Closed throughout Phase 1, then shared with the pair's watch and Phase 2 reader.
+    window: Arc<Window>,
     /// The held `launch.sock` listener, until registration completes.
     listener: Option<OwnedFd>,
     source: Arc<Snapshot>,
@@ -616,6 +619,7 @@ impl<'c> Registration<'c> {
         Ok(Self {
             custody,
             connection: accepted.connection,
+            window: Arc::default(),
             listener,
             source: accepted.source,
             peer: accepted.peer,
@@ -713,6 +717,19 @@ fn image_digest(fd: &OwnedFd) -> Result<Digest> {
     Ok(protocol::sha256(&read_all(&file, protocol::IMAGE_MAX)?))
 }
 
+fn registration_channel(
+    listener: Option<&OwnedFd>,
+    connection: BorrowedFd<'_>,
+    window: &Window,
+) -> Result<Channel> {
+    if let Some(listener) = listener
+        && net::pending_connection(listener)?
+    {
+        return Ok(Channel::Duplicate);
+    }
+    Ok(window.channel(connection)?)
+}
+
 impl Side for Registration<'_> {
     type Fd = OwnedFd;
 
@@ -725,16 +742,11 @@ impl Side for Registration<'_> {
     }
 
     fn channel(&mut self) -> Result<Channel> {
-        if let Some(listener) = &self.listener
-            && net::pending_connection(listener)?
-        {
-            return Ok(Channel::Duplicate);
-        }
-        Ok(match net::channel_state(&self.connection)? {
-            net::Channel::Quiet => Channel::Quiet,
-            net::Channel::Unsolicited => Channel::Unsolicited,
-            net::Channel::HungUp => Channel::HungUp,
-        })
+        registration_channel(
+            self.listener.as_ref(),
+            self.connection.as_fd(),
+            &self.window,
+        )
     }
 
     /// Closes the held `launch.sock` listener, then retires its name under the custodian's
@@ -1040,6 +1052,8 @@ pub(crate) struct LivePair<'c> {
     /// The idle loss watch: stopped and joined on retirement, its outcome carried through
     /// cleanup; on loss it revokes the generation and fences the whole activation.
     watch: Option<(Latch, std::thread::JoinHandle<Option<generation::Revoked>>)>,
+    /// The Phase 2 channel was handed off (one reader per phase).
+    phase_two: bool,
 }
 
 impl<'c> LivePair<'c> {
@@ -1107,6 +1121,7 @@ impl<'c> LivePair<'c> {
                     expected,
                     pins,
                     watch: None,
+                    phase_two: false,
                 };
                 match live.revalidate(until).and_then(|()| live.watch(until)) {
                     Ok(()) => Ok(live),
@@ -1159,14 +1174,16 @@ impl<'c> LivePair<'c> {
     }
 
     /// Arms the idle loss watch (ADR 0101 A.4): with no request in flight, the loss of any
-    /// required source (the birth task's pidfd, the registration channel, the actor's or
-    /// the supervisor's exec monitor, or the manager's answer for the unit) revokes the
-    /// generation. A drain timeout fences the whole activation: `cgroup.kill` of the held
+    /// required source (the birth task's pidfd, the registration channel's hangup or any
+    /// unsolicited record on it, which is anything but the one awaited record 11 (D2-2 C5),
+    /// the actor's or the supervisor's exec monitor, or the manager's answer for the unit)
+    /// revokes the generation. A drain timeout fences the whole activation: `cgroup.kill` of the held
     /// actor subtree through an independent copy of the tree, then a bounded wait for it to
     /// drain. The thread's outcome is joined at retirement.
     fn watch(&mut self, until: Instant) -> Result<()> {
         let (expected, own) = (self.expected.clone(), self.own.try_clone()?);
         let side = self.pair()?.side()?;
+        let window = Arc::clone(&side.window);
         let writer = Arc::clone(side.generation.as_ref().context("generation")?);
         let tree = match &side.leaf {
             Custody::Delegated(leaf) => leaf.tree().try_clone_with(OwnedFd::try_clone)?,
@@ -1194,7 +1211,7 @@ impl<'c> LivePair<'c> {
         let live = |m: &ExecMonitor| matches!(m.poll_state(), MonitorState::Live);
         let sources = generation::IdleSources {
             actor: Box::new(move || net::pidfd_live(&actor)),
-            channel: Box::new(move || socket_live(channel.as_fd())),
+            channel: Box::new(move || channel_intact(channel.as_fd(), &window)),
             actor_monitor: Box::new(move || live(&actor_monitor)),
             supervisor_monitor: Box::new(move || live(&supervisor_monitor)),
             manager: Box::new(move || {
@@ -1336,6 +1353,39 @@ impl PairAuthority for LivePair<'_> {
         self.manager(until)
     }
 
+    /// Hands Phase 2 its own description of the retained registration socket with the birth
+    /// child's original `SO_PEERPIDFD`, record 8's confirmation and the generation, once.
+    fn issuer_ready_channel(&mut self) -> Result<PhaseTwo> {
+        ensure!(!self.phase_two, "issuer-ready channel already taken");
+        self.phase_two = true;
+        let birth = self.birth;
+        let handoff = (|| -> Result<PhaseTwo> {
+            let evidence = *self.pair()?.evidence()?;
+            let side = self.pair()?.side()?;
+            let peer = side.peer.try_clone()?;
+            ensure!(
+                net::pidfd_identity(&peer)? == birth,
+                "registration peer task"
+            );
+            let channel = KernelChannel::new(
+                side.connection.try_clone()?,
+                peer,
+                Some(Arc::clone(&side.window)),
+            )?;
+            Ok(PhaseTwo {
+                channel: Box::new(channel),
+                transcript: evidence.confirmation,
+                generation: evidence.confirmed.generation,
+            })
+        })();
+        if handoff.is_err()
+            && let Ok(pair) = self.pair()
+        {
+            pair.invalidate();
+        }
+        handoff
+    }
+
     /// Stops the loss watch, then revokes the generation and reaps (`Registration::refuse`).
     fn retire(&mut self) -> Result<()> {
         // The watch's outcome is carried through cleanup: a panicked watch is an error,
@@ -1368,4 +1418,37 @@ impl Drop for LivePair<'_> {
             eprintln!("arxd: registered pair cleanup incomplete: {error:#}");
         }
     }
+}
+
+#[test]
+fn registration_census_accepts_only_the_awaited_reply() {
+    use crate::service::launch::issuer_ready::{Channel as _, kernel::census_pair};
+
+    let (connection, _reader, actor, window) = census_pair();
+    net::send(&actor, b"early", &[]).unwrap();
+    assert_eq!(
+        registration_channel(None, connection.as_fd(), &window).unwrap(),
+        Channel::Unsolicited
+    );
+
+    let (connection, mut reader, actor, window) = census_pair();
+    let census = || registration_channel(None, connection.as_fd(), &window).unwrap();
+    reader.send(b"ten").unwrap();
+    net::send(&actor, b"eleven", &[]).unwrap();
+    assert_eq!(census(), Channel::Quiet);
+    assert!(channel_intact(connection.as_fd(), &window));
+    net::send(&actor, b"duplicate", &[]).unwrap();
+    let cutoff = reader.now_ms().unwrap() + 5_000;
+    assert_eq!(reader.receive(cutoff).unwrap().bytes, b"eleven");
+    assert_eq!(census(), Channel::Unsolicited);
+    assert!(!channel_intact(connection.as_fd(), &window));
+
+    let (connection, mut reader, actor, window) = census_pair();
+    reader.send(b"ten").unwrap();
+    net::send(&actor, b"eleven", &[]).unwrap();
+    drop(actor);
+    assert_eq!(
+        registration_channel(None, connection.as_fd(), &window).unwrap(),
+        Channel::HungUp
+    );
 }

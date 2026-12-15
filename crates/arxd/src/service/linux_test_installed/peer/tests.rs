@@ -623,7 +623,7 @@ fn an_operation_must_carry_its_issuer_view_and_enrollment_none() {
 }
 
 #[test]
-fn issuer_ready_never_joins_in_c3() {
+fn issuer_ready_never_joins_before_pr_d() {
     let refused = join_issuer_ready().unwrap_err().to_string();
-    assert!(refused.contains("C5"), "{refused}");
+    assert_eq!(refused, crate::service::launch::issuer_ready::JOIN_CLOSED);
 }
