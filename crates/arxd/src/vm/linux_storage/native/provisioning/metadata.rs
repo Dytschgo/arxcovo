@@ -1,4 +1,4 @@
-//! Logical metadata admission on one protected allocator observation.
+//! Logical metadata admission on one qualified allocator observation.
 
 use super::{MetadataPermit, NativeRefusal, UNKNOWN};
 use crate::{
@@ -14,21 +14,19 @@ const GLOBAL_RESERVE: u64 = 1 << 49;
 const PROFILES: u64 = 0x7f8;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Topology {
-    profile: u64,
-    total: u64,
-    unfunded: u64,
-    reserve_target: u64,
+pub(in crate::vm::linux_storage::native) struct Topology {
+    pub(in crate::vm::linux_storage::native) profile: u64,
+    pub(in crate::vm::linux_storage::native) total: u64,
+    pub(in crate::vm::linux_storage::native) used: u64,
+    pub(in crate::vm::linux_storage::native) unfunded: u64,
+    pub(in crate::vm::linux_storage::native) reserve_target: u64,
 }
 
-/// A qualified producer must capture under the allocator locks or hold
-/// quiescence across all affected writers, including background work, until
-/// this check finishes. Stock sysfs provides separate, potentially torn
-/// attributes. There is no registered stock producer.
+/// Supplies a qualified allocator observation. The stock producer uses
+/// bracketed exclusive-operation checks and books uncertainty as margin.
 pub(in crate::vm::linux_storage) trait MetadataObserver {
-    /// Acquire the protected, filesystem/profile-specific exclusion. The
-    /// issuer serializes all tools that can start a balance or conversion
-    /// and refuses an already active or paused conversion.
+    /// Acquire the filesystem/profile-specific permit and refuse unless the
+    /// producer verifies an idle exclusive-operation state.
     fn exclude_balance(
         &self,
         outer: BorrowedFd<'_>,
@@ -45,6 +43,8 @@ pub(in crate::vm::linux_storage) trait MetadataFence:
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::vm::linux_storage) enum Maintenance {
+    /// The stock producer observed idle across both ends of a fresh bracket.
+    /// Privileged maintenance and kernel background allocation can still race it.
     Excluded,
     Unqualified,
 }
@@ -66,7 +66,9 @@ pub(in crate::vm::linux_storage) struct MetadataObservation {
     pub(in crate::vm::linux_storage) maintenance: Maintenance,
 }
 
-pub(super) fn topology(spaces: &[BtrfsSpaceInfo]) -> Option<Topology> {
+pub(in crate::vm::linux_storage::native) fn topology(
+    spaces: &[BtrfsSpaceInfo],
+) -> Option<Topology> {
     let mut metadata = None;
     let mut reserve = None;
     for space in spaces {
@@ -86,16 +88,20 @@ pub(super) fn topology(spaces: &[BtrfsSpaceInfo]) -> Option<Topology> {
             return None;
         }
         if kind == METADATA
-            && (space.total_bytes == 0 || metadata.replace((profile, space.total_bytes)).is_some())
+            && (space.total_bytes == 0
+                || metadata
+                    .replace((profile, space.total_bytes, space.used_bytes))
+                    .is_some())
         {
             return None;
         }
     }
-    let (profile, total) = metadata?;
+    let (profile, total, used) = metadata?;
     let (reserve_target, unfunded) = reserve?;
     Some(Topology {
         profile,
         total,
+        used,
         unfunded,
         reserve_target,
     })
@@ -172,6 +178,7 @@ mod tests {
         let mut topology = Topology {
             profile: 32,
             total: 1000,
+            used: 400,
             unfunded: 0,
             reserve_target: 100,
         };
@@ -241,6 +248,7 @@ mod tests {
             Some(Topology {
                 profile: 32,
                 total: 1000,
+                used: 400,
                 unfunded: 1,
                 reserve_target: 100,
             })

@@ -123,9 +123,9 @@ pub(in crate::vm::linux_storage) struct StorageFactory<'a> {
 }
 
 impl<'a> StorageFactory<'a> {
-    /// Refuse without a qualified allocator. An idle-looking sysfs sample or
-    /// an advisory lock cannot exclude independent kernel allocation, so the
-    /// absence of the external producer must hold LH-03 closed.
+    /// Refuse without a qualified allocator. The stock allocator uses a fresh
+    /// bracket and conservative margin for independent kernel allocation.
+    /// It observes idle maintenance at both ends without locking out balance.
     pub(in crate::vm::linux_storage) fn open(
         profile: &StorageProfile,
         roles: PinnedRoles<'a>,
@@ -163,10 +163,9 @@ impl<'a> StorageFactory<'a> {
         })
     }
 
-    /// Take one balance exclusion and one coherent allocator snapshot, then
-    /// require the metadata floor after every obligated and reserved byte.
-    /// The permit is dropped here; each effect takes its own exclusion
-    /// through the authority and holds it until the effect commits.
+    /// Take a qualified allocator observation, then require the metadata floor
+    /// after every obligated and reserved byte. Each effect takes a separate
+    /// permit through the authority and rechecks it through commit.
     pub(in crate::vm::linux_storage) fn qualify_allocator(&self) -> Result<u64, Closed> {
         let enrollment = self.profile.enrollment;
         let fence = self
@@ -263,6 +262,12 @@ pub(in crate::vm::linux_storage) struct QuotaEndpoint<'a> {
     channel: QuotaDatagram,
 }
 
+impl std::os::fd::AsFd for QuotaEndpoint<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.channel.as_fd()
+    }
+}
+
 impl<'a> QuotaEndpoint<'a> {
     pub(in crate::vm::linux_storage) fn open(
         pin: &LeasePin,
@@ -289,6 +294,13 @@ pub(in crate::vm::linux_storage) fn require_view(
     view: BorrowedFd<'_>,
     enrollment: &EnrollmentPin,
 ) -> Result<(), Denied> {
+    require_view_of(view, enrollment.workspace)
+}
+
+pub(in crate::vm::linux_storage) fn require_view_of(
+    view: BorrowedFd<'_>,
+    workspace: DirectoryIdentity,
+) -> Result<(), Denied> {
     let flags = unix_ffi::status_flags(view).map_err(|_| UNCONFIRMED)?;
     if flags & (libc::O_ACCMODE | libc::O_PATH) != libc::O_RDONLY
         || !filesystem_counters(view)
@@ -298,7 +310,7 @@ pub(in crate::vm::linux_storage) fn require_view(
         return Err(UNCONFIRMED);
     }
     let identity = directory_identity(view).map_err(|_| UNCONFIRMED)?;
-    if !separate_view(identity, enrollment.workspace)
+    if !separate_view(identity, workspace)
         || storage::filesystem_type(view).map_err(|_| UNCONFIRMED)? != libc::EXT4_SUPER_MAGIC
     {
         return Err(UNCONFIRMED);
@@ -460,7 +472,7 @@ pub(crate) use custody::{
     BackingPins, DirectoryPins, HostStorageProducers, InstalledStorageCustody, OuterPins,
     ProbePins, StageCustodyPins, TrimPins,
 };
-pub(crate) use custody::{manager_entry, writer_entry};
+pub(crate) use custody::{manager_entry, observer_entry, writer_entry};
 use roles::HeldRoles;
 pub(crate) use roles::ProfilePins;
 #[cfg(test)]

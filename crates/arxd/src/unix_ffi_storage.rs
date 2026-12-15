@@ -27,6 +27,19 @@ pub(crate) fn filesystem_type(fd: BorrowedFd<'_>) -> io::Result<libc::c_long> {
     Ok(i64::from_ne_bytes(magic.to_ne_bytes()))
 }
 
+#[cfg(feature = "full")]
+#[path = "unix_ffi_storage/sysfs.rs"]
+mod sysfs;
+#[cfg(all(test, feature = "full"))]
+pub(crate) use sysfs::confined_open;
+#[cfg(feature = "full")]
+pub(crate) use sysfs::{sysfs_attribute, sysfs_directory, sysfs_root};
+
+#[cfg(feature = "full")]
+pub(crate) fn btrfs_exclusive_operation(fsid: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
+    sysfs_attribute::<64>(fsid, c"exclusive_operation")
+}
+
 pub(crate) fn link_proc_descriptor(
     proc_fds: BorrowedFd<'_>,
     source: &CStr,
@@ -352,68 +365,215 @@ pub(crate) fn btrfs_spaces(fd: BorrowedFd<'_>) -> io::Result<Option<Vec<BtrfsSpa
     Ok((count < SPACE_SLOTS).then(|| args.spaces[..count].to_vec()))
 }
 
-/// Linux x86-64 struct `if_dqblk`. Values are bytes and inode counts.
-#[derive(Default)]
-#[repr(C)]
-struct DiskQuota {
-    block_hard_limit: u64,
-    block_soft_limit: u64,
-    current_space: u64,
-    inode_hard_limit: u64,
-    inode_soft_limit: u64,
-    current_inodes: u64,
-    block_time: u64,
-    inode_time: u64,
-    valid: u32,
-    padding: u32,
-}
+#[cfg(feature = "full")]
+pub(crate) use quota::{GroupQuotaLimits, quota_state, read_group_quota, read_group_quota_limits};
 
-const _: () = {
-    use std::mem::{align_of, offset_of, size_of};
-    assert!(size_of::<DiskQuota>() == 72 && align_of::<DiskQuota>() == 8);
-    assert!(offset_of!(DiskQuota, current_space) == 16);
-    assert!(offset_of!(DiskQuota, current_inodes) == 40);
-    assert!(offset_of!(DiskQuota, valid) == 64);
-};
-
-/// The confined observer uses its held filesystem descriptor and enrolled GID.
-#[allow(
-    dead_code,
-    reason = "the confined installed quota observer is pending qualification"
-)]
-pub(crate) fn read_group_quota(fd: BorrowedFd<'_>, gid: u32) -> io::Result<(u64, u64)> {
-    const GET_GROUP_QUOTA: u32 = (0x80_0007 << 8) | 1;
-    const SPACE_AND_INODES: u32 = (1 << 1) | (1 << 3);
-    let mut quota = DiskQuota::default();
-    // SAFETY: the syscall borrows fd and writes the fixed if_dqblk buffer.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_quotactl_fd,
-            fd.as_raw_fd(),
-            GET_GROUP_QUOTA,
-            gid,
-            &raw mut quota,
-        )
+#[cfg(feature = "full")]
+mod quota {
+    use std::{
+        io,
+        os::fd::{AsRawFd, BorrowedFd},
     };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if quota.valid & SPACE_AND_INODES != SPACE_AND_INODES {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
-    }
-    Ok((quota.current_inodes, quota.current_space))
-}
 
+    /// Linux x86-64 struct `if_dqblk`. Limits use 1 KiB blocks, usage uses bytes.
+    #[derive(Default)]
+    #[repr(C)]
+    struct DiskQuota {
+        block_hard_limit: u64,
+        block_soft_limit: u64,
+        current_space: u64,
+        inode_hard_limit: u64,
+        inode_soft_limit: u64,
+        current_inodes: u64,
+        block_time: u64,
+        inode_time: u64,
+        valid: u32,
+        padding: u32,
+    }
+
+    const _: () = {
+        use std::mem::{align_of, offset_of, size_of};
+        assert!(size_of::<DiskQuota>() == 72 && align_of::<DiskQuota>() == 8);
+        assert!(offset_of!(DiskQuota, current_space) == 16);
+        assert!(offset_of!(DiskQuota, current_inodes) == 40);
+        assert!(offset_of!(DiskQuota, valid) == 64);
+    };
+
+    /// The confined observer uses its held filesystem descriptor and enrolled GID.
+    pub(crate) fn read_group_quota(fd: BorrowedFd<'_>, gid: u32) -> io::Result<(u64, u64)> {
+        const SPACE_AND_INODES: u32 = (1 << 1) | (1 << 3);
+        let quota = require_quota_fields(group_quota(fd, gid)?, SPACE_AND_INODES)?;
+        Ok((quota.current_inodes, quota.current_space))
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct QuotaInfo {
+        block_grace: u64,
+        inode_grace: u64,
+        flags: u32,
+        valid: u32,
+    }
+
+    /// Linux x86-64 `fs_quota_statv` ABI v1. The payload after the flags is
+    /// opaque here. Reserve the whole writable buffer at its ABI alignment.
+    #[derive(Default)]
+    #[repr(C)]
+    struct QuotaStatV {
+        version: u8,
+        padding: u8,
+        flags: u16,
+        incore: u32,
+        payload: [u64; 19],
+    }
+
+    const _: () = {
+        use std::mem::{offset_of, size_of};
+        assert!(size_of::<QuotaInfo>() == 24);
+        assert!(size_of::<QuotaStatV>() == 160);
+        assert!(offset_of!(QuotaStatV, flags) == 2);
+        assert!(offset_of!(QuotaStatV, payload) == 8);
+    };
+
+    enum QuotaQuery<'a> {
+        Format(&'a mut u32),
+        Info(&'a mut QuotaInfo),
+        Stat(&'a mut QuotaStatV),
+        Group(u32, &'a mut DiskQuota),
+    }
+
+    fn quota_query(fd: BorrowedFd<'_>, query: QuotaQuery<'_>) -> io::Result<()> {
+        const GRPQUOTA: u32 = 1;
+        let (command, id, output) = match query {
+            QuotaQuery::Format(out) => {
+                (0x80_0004, 0, std::ptr::from_mut(out).cast::<libc::c_void>())
+            }
+            QuotaQuery::Info(out) => (0x80_0005, 0, std::ptr::from_mut(out).cast()),
+            QuotaQuery::Group(id, out) => (0x80_0007, id, std::ptr::from_mut(out).cast()),
+            QuotaQuery::Stat(out) => (0x5808, 0, std::ptr::from_mut(out).cast()),
+        };
+        // SAFETY: each read-only command is paired with its full writable Linux
+        // x86-64 UAPI buffer. The descriptor and output outlive the syscall.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_quotactl_fd,
+                fd.as_raw_fd(),
+                (command << 8) | GRPQUOTA,
+                id,
+                output,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn quota_state(fd: BorrowedFd<'_>) -> io::Result<bool> {
+        let mut info = QuotaInfo::default();
+        let mut format = 0;
+        let mut stat = QuotaStatV {
+            version: 1,
+            ..QuotaStatV::default()
+        };
+        quota_query(fd, QuotaQuery::Info(&mut info))?;
+        quota_query(fd, QuotaQuery::Format(&mut format))?;
+        quota_query(fd, QuotaQuery::Stat(&mut stat))?;
+        Ok(group_quota_enforced(&info, format, &stat))
+    }
+
+    fn group_quota_enforced(info: &QuotaInfo, format: u32, stat: &QuotaStatV) -> bool {
+        const IIF_ALL: u32 = 7;
+        const GROUP_ACCOUNTING_AND_ENFORCEMENT: u16 = (1 << 2) | (1 << 3);
+        info.valid == IIF_ALL
+            && matches!(format, 1 | 2 | 4)
+            && stat.version == 1
+            && stat.flags & GROUP_ACCOUNTING_AND_ENFORCEMENT == GROUP_ACCOUNTING_AND_ENFORCEMENT
+    }
+
+    fn group_quota(fd: BorrowedFd<'_>, gid: u32) -> io::Result<DiskQuota> {
+        let mut quota = DiskQuota::default();
+        quota_query(fd, QuotaQuery::Group(gid, &mut quota))?;
+        Ok(quota)
+    }
+
+    fn require_quota_fields(quota: DiskQuota, fields: u32) -> io::Result<DiskQuota> {
+        (quota.valid & fields == fields)
+            .then_some(quota)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    pub(crate) struct GroupQuotaLimits {
+        pub(crate) block_hard: u64,
+        pub(crate) block_soft: u64,
+        pub(crate) inode_hard: u64,
+        pub(crate) inode_soft: u64,
+    }
+
+    pub(crate) fn read_group_quota_limits(
+        fd: BorrowedFd<'_>,
+        gid: u32,
+    ) -> io::Result<GroupQuotaLimits> {
+        limits_from_quota(group_quota(fd, gid)?)
+    }
+
+    fn limits_from_quota(quota: DiskQuota) -> io::Result<GroupQuotaLimits> {
+        const QIF_BLIMITS_AND_ILIMITS: u32 = (1 << 0) | (1 << 2);
+        let quota = require_quota_fields(quota, QIF_BLIMITS_AND_ILIMITS)?;
+        Ok(GroupQuotaLimits {
+            block_hard: quota.block_hard_limit,
+            block_soft: quota.block_soft_limit,
+            inode_hard: quota.inode_hard_limit,
+            inode_soft: quota.inode_soft_limit,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #![forbid(unsafe_code)]
+        use super::*;
+        #[test]
+        fn group_quota_needs_both_accounting_and_enforcement_for_a_known_format() {
+            const GROUP_FLAGS: u16 = 0b1100;
+            let info = QuotaInfo {
+                valid: 7,
+                ..QuotaInfo::default()
+            };
+            let stat = |version, flags| QuotaStatV {
+                version,
+                flags,
+                ..QuotaStatV::default()
+            };
+            assert!(group_quota_enforced(&info, 4, &stat(1, GROUP_FLAGS)));
+            for flags in [0, 0b0100, 0b1000, 0b0011, 0b0011_0000] {
+                assert!(!group_quota_enforced(&info, 4, &stat(1, flags)));
+            }
+            assert!(!group_quota_enforced(&info, 0, &stat(1, GROUP_FLAGS)));
+            assert!(!group_quota_enforced(&info, 4, &stat(0, GROUP_FLAGS)));
+            assert!(!group_quota_enforced(
+                &QuotaInfo::default(),
+                4,
+                &stat(1, GROUP_FLAGS)
+            ));
+        }
+
+        #[test]
+        fn group_limit_query_requires_both_validity_bits() {
+            let quota = |valid| DiskQuota {
+                valid,
+                ..DiskQuota::default()
+            };
+            assert!(limits_from_quota(quota(0b0101)).is_ok());
+            for valid in [0, 1, 1 << 2, (1 << 1) | (1 << 3)] {
+                assert_eq!(
+                    limits_from_quota(quota(valid)).err().unwrap().kind(),
+                    io::ErrorKind::InvalidData,
+                );
+            }
+        }
+    }
+}
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ioctl_requests_keep_the_linux_direction_bits() {
-        let bytes = request(0xC020_660B).to_le_bytes();
-        assert_eq!(&bytes[..4], &0xC020_660B_u32.to_le_bytes());
-        assert_eq!(std::mem::size_of::<Fiemap>(), 32 + 56 * EXTENTS);
-        assert_eq!(std::mem::size_of::<BtrfsSpaceArgs>(), 16 + 24 * SPACE_SLOTS);
-        assert_eq!(std::mem::size_of::<LoopStatus>(), 232);
-    }
-}
+#[path = "unix_ffi_storage/tests.rs"]
+mod tests;

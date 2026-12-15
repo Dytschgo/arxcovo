@@ -1,0 +1,617 @@
+//! Join the system manager's configured units, loaded timers and pending jobs.
+#![forbid(unsafe_code)]
+
+use super::{
+    super::TRIM_UNITS, NativeRefusal, TRIM_UNIT_PROPERTIES, UNIT_LIMIT, UNKNOWN, fields,
+    inactive_trim_unit, unit_name,
+};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+
+const PROPERTIES: &str = concat!(
+    "Id,Names,LoadState,NeedDaemonReload,DropInPaths,Unit,Triggers,TriggeredBy,",
+    "Wants,Requires,BindsTo,Upholds,OnSuccess,OnFailure,RemainAfterExit,StopWhenUnneeded,",
+    "Conflicts,ConflictedBy,RequiredBy,RequisiteOf,BoundBy,ConsistsOf,PropagatesStopTo,",
+    "ExecStart,ExecCondition,ExecStartPre,ExecStartPost,ExecReload,ExecReloadPost,",
+    "ExecStop,ExecStopPost",
+);
+const ACTIVATION_COMMANDS: &[&str] = &[
+    "ExecStart",
+    "ExecCondition",
+    "ExecStartPre",
+    "ExecStartPost",
+    "ExecReload",
+    "ExecReloadPost",
+    "ExecStopPost",
+];
+const STOP_COMMANDS: &[&str] = &["ExecStop", "ExecStopPost"];
+const ACTIVATION_DEPENDENCIES: &[&str] = &["Triggers", "Wants", "Requires", "BindsTo", "Upholds"];
+const COMPLETION_DEPENDENCIES: &[&str] = &["OnSuccess", "OnFailure"];
+const CONFLICT_DEPENDENCIES: &[&str] = &["Conflicts", "ConflictedBy"];
+const STOP_DEPENDENCIES: &[&str] = &[
+    "RequiredBy",
+    "RequisiteOf",
+    "BoundBy",
+    "ConsistsOf",
+    "PropagatesStopTo",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Job {
+    Start,
+    Stop,
+}
+
+type InventoryRows = BTreeMap<String, String>;
+type Jobs = BTreeMap<u32, (String, String, String)>;
+
+#[derive(PartialEq, Eq)]
+pub(in crate::vm::linux_storage::native::stock::trim) struct Snapshot {
+    enabled: InventoryRows,
+    active_timers: InventoryRows,
+    jobs: Jobs,
+    templates: InventoryRows,
+    units: InventoryRows,
+}
+
+pub(super) fn observe(
+    query: &impl Fn(&[&str]) -> Result<String, NativeRefusal>,
+    show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
+    no_timer_commands: &impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
+    workspace: &[u8],
+) -> Result<Snapshot, NativeRefusal> {
+    let workspace = std::str::from_utf8(workspace).map_err(|_| UNKNOWN)?;
+    if !workspace.starts_with('/') || workspace.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(UNKNOWN);
+    }
+    let enabled = enabled_units(&query(&[
+        "list-unit-files",
+        "--state=enabled,enabled-runtime",
+        "--no-legend",
+    ])?)?;
+    let active_timers = loaded_timers(&query(&[
+        "list-units",
+        "--all",
+        "--type=timer",
+        "--state=active,activating",
+        "--no-legend",
+    ])?)?;
+    let jobs = pending_jobs(&query(&["list-jobs", "--no-legend"])?)?;
+
+    let (configured, templates) = expand_templates(&enabled, query)?;
+    let mut units = BTreeMap::new();
+    let mut timers: BTreeSet<_> = configured
+        .iter()
+        .filter(|unit| unit_name(unit, ".timer"))
+        .chain(active_timers.keys())
+        .cloned()
+        .collect();
+    for (unit, _, _) in jobs.values() {
+        if unit_name(unit, ".timer") {
+            timers.insert(unit.clone());
+        } else if unit_name(unit, ".service") {
+            let service = read_unit(&mut units, show, unit, workspace)?;
+            for name in service.required("TriggeredBy")?.split_ascii_whitespace() {
+                if unit_name(name, ".timer") {
+                    // The service job can outlive the timer's active state.
+                    timers.insert(name.to_owned());
+                } else if !valid_unit(name) {
+                    return Err(UNKNOWN);
+                }
+            }
+        }
+    }
+    inspect_activations(&mut units, show, no_timer_commands, timers, workspace)?;
+    for unit in &configured {
+        read_unit(&mut units, show, unit, workspace)?;
+    }
+
+    Ok(Snapshot {
+        enabled,
+        active_timers,
+        jobs,
+        templates,
+        units,
+    })
+}
+
+fn inspect_activations(
+    units: &mut InventoryRows,
+    show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
+    no_timer_commands: &impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
+    timers: BTreeSet<String>,
+    workspace: &str,
+) -> Result<(), NativeRefusal> {
+    let mut pending: BTreeSet<_> = timers.into_iter().map(|name| (Job::Start, name)).collect();
+    let mut inspected = BTreeSet::new();
+    while let Some((job, name)) = pending.pop_first() {
+        inspected.insert((job, name.clone()));
+        let unit = if job == Job::Stop && TRIM_UNITS.contains(&name.as_str()) {
+            let Some(unit) = read_stock_stop(units, show, &name)? else {
+                continue;
+            };
+            unit
+        } else {
+            read_unit(units, show, &name, workspace)?
+        };
+        let timer = (job == Job::Start && unit_name(&name, ".timer"))
+            .then(|| timer_target(&unit))
+            .transpose()?;
+        // Starting one side of a conflict stops the other. Stopping that unit
+        // can propagate the stop or activate its completion units.
+        let (start, stop) = match job {
+            Job::Start => (ACTIVATION_DEPENDENCIES, CONFLICT_DEPENDENCIES),
+            Job::Stop => (&[][..], STOP_DEPENDENCIES),
+        };
+        for (effect, properties) in [
+            (Job::Start, COMPLETION_DEPENDENCIES),
+            (Job::Start, start),
+            (Job::Stop, stop),
+        ] {
+            for &property in properties {
+                let value = match (&timer, property) {
+                    (Some((target, _)), "Triggers") => target,
+                    _ => unit.required(property)?,
+                };
+                for dependency in value.split_ascii_whitespace() {
+                    let next = (effect, dependency.to_owned());
+                    if !inspected.contains(&next) {
+                        pending.insert(next);
+                        if pending.len() + inspected.len() > UNIT_LIMIT {
+                            return Err(UNKNOWN);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((target, trigger)) = timer {
+            let service = read_unit(units, show, &target, workspace)?;
+            if !service
+                .required("Names")?
+                .split_ascii_whitespace()
+                .any(|alias| alias == trigger)
+            {
+                return Err(UNKNOWN);
+            }
+        } else if unit_name(&name, ".service") {
+            require_commandless(&unit, job, no_timer_commands)?;
+        } else if !(unit_name(&name, ".target")
+            || (job == Job::Start && unit_name(&name, ".slice"))
+            || (job == Job::Stop && unit_name(&name, ".timer")))
+        {
+            // Other unit types can perform work outside the service command arrays.
+            return Err(UNKNOWN);
+        }
+    }
+    Ok(())
+}
+
+fn timer_target(timer: &Unit<'_>) -> Result<(String, String), NativeRefusal> {
+    // PID 1 normally materializes the implicit trigger. If Unit is
+    // empty, require the default service and still verify Triggers and Names.
+    let target_name = match timer.required("Unit")? {
+        "" => format!(
+            "{}.service",
+            timer
+                .required("Id")?
+                .strip_suffix(".timer")
+                .ok_or(UNKNOWN)?
+        ),
+        name => name.to_owned(),
+    };
+    let trigger_name = timer.required("Triggers")?.to_owned();
+    if !unit_name(&target_name, ".service") || !unit_name(&trigger_name, ".service") {
+        return Err(UNKNOWN);
+    }
+    Ok((target_name, trigger_name))
+}
+
+fn require_commandless(
+    service: &Unit<'_>,
+    job: Job,
+    no_timer_commands: &impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
+) -> Result<(), NativeRefusal> {
+    let commands = match job {
+        Job::Start => {
+            if service.required("RemainAfterExit")? != "yes"
+                || service.required("StopWhenUnneeded")? != "no"
+            {
+                return Err(UNKNOWN);
+            }
+            ACTIVATION_COMMANDS
+        }
+        Job::Stop => STOP_COMMANDS,
+    };
+    if service
+        .properties
+        .iter()
+        .any(|(name, value)| commands.contains(name) && !value.is_empty())
+    {
+        return Err(UNKNOWN);
+    }
+    no_timer_commands(service.required("Id")?, commands)
+}
+
+fn read_stock_stop<'a>(
+    units: &'a mut InventoryRows,
+    show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
+    name: &str,
+) -> Result<Option<Unit<'a>>, NativeRefusal> {
+    if units.len() >= UNIT_LIMIT {
+        return Err(UNKNOWN);
+    }
+    // An inactive stock unit cannot run its start commands. A stop job can
+    // still propagate to other units, so inspect the loaded stop metadata.
+    let properties = format!(
+        "{TRIM_UNIT_PROPERTIES},NeedDaemonReload,{},{},{}",
+        COMPLETION_DEPENDENCIES.join(","),
+        STOP_DEPENDENCIES.join(","),
+        STOP_COMMANDS.join(","),
+    );
+    let Entry::Vacant(entry) = units.entry(name.to_owned()) else {
+        return Err(UNKNOWN);
+    };
+    let raw = entry.insert(show(&properties, name)?);
+    let properties = fields(raw)?;
+    let state = TRIM_UNIT_PROPERTIES
+        .split(',')
+        .map(|key| properties.get(key).map(|value| (key, *value)))
+        .collect::<Option<BTreeMap<_, _>>>()
+        .ok_or(UNKNOWN)?;
+    if state.get("Id") != Some(&name) || !inactive_trim_unit(&state) {
+        return Err(UNKNOWN);
+    }
+    if state.get("LoadState") != Some(&"loaded") {
+        return Ok(None);
+    }
+    if properties.get("NeedDaemonReload") != Some(&"no")
+        || STOP_COMMANDS
+            .iter()
+            .any(|key| properties.get(key).is_some_and(|value| !value.is_empty()))
+    {
+        return Err(UNKNOWN);
+    }
+    Ok(Some(Unit {
+        properties: properties.into_iter().collect(),
+    }))
+}
+
+fn read_unit<'a>(
+    units: &'a mut InventoryRows,
+    show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
+    unit: &str,
+    workspace: &str,
+) -> Result<Unit<'a>, NativeRefusal> {
+    if !valid_unit(unit) || explicit_trim(unit) {
+        return Err(UNKNOWN);
+    }
+    let at_limit = units.len() >= UNIT_LIMIT;
+    let raw = match units.entry(unit.to_owned()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(_) if at_limit => return Err(UNKNOWN),
+        Entry::Vacant(entry) => entry.insert(show(PROPERTIES, unit)?),
+    };
+    Unit::check(raw, unit, workspace)
+}
+
+struct Unit<'a> {
+    properties: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Unit<'a> {
+    fn check(raw: &'a str, requested: &str, workspace: &str) -> Result<Self, NativeRefusal> {
+        let mut properties = Vec::new();
+        for line in raw.lines() {
+            let (key, value) = line.split_once('=').ok_or(UNKNOWN)?;
+            if !PROPERTIES.split(',').any(|name| name == key) {
+                return Err(UNKNOWN);
+            }
+            if ACTIVATION_COMMANDS.contains(&key) || STOP_COMMANDS.contains(&key) {
+                // The manager resolves executable paths and applies drop-ins
+                // before reporting these effective command arrays.
+                check_commands(value, workspace)?;
+            } else if CONFLICT_DEPENDENCIES.contains(&key) {
+                if value
+                    .split_ascii_whitespace()
+                    .any(|name| explicit_trim(name) && !TRIM_UNITS.contains(&name))
+                {
+                    return Err(UNKNOWN);
+                }
+            } else if key != "DropInPaths" && explicit_trim(value) {
+                return Err(UNKNOWN);
+            }
+            properties.push((key, value));
+        }
+        let unit = Self { properties };
+        let names: BTreeSet<_> = unit.required("Names")?.split_ascii_whitespace().collect();
+        let id = unit.required("Id")?;
+        let suffix = requested.rsplit_once('.').ok_or(UNKNOWN)?.1;
+        if !names.contains(requested)
+            || !names.contains(id)
+            || names.iter().any(|name| !same_unit_type(name, suffix))
+            || unit.required("LoadState")? != "loaded"
+            || unit.required("NeedDaemonReload")? != "no"
+        {
+            return Err(UNKNOWN);
+        }
+        // Require the effective unit metadata, even for a unit without exec
+        // commands. Command arrays in textual show output can be absent.
+        unit.required("DropInPaths")?;
+        unit.required("TriggeredBy")?;
+        for name in ACTIVATION_DEPENDENCIES
+            .iter()
+            .chain(COMPLETION_DEPENDENCIES)
+            .chain(CONFLICT_DEPENDENCIES)
+            .chain(STOP_DEPENDENCIES)
+        {
+            unit.required(name)?;
+        }
+        Ok(unit)
+    }
+
+    fn required(&self, key: &str) -> Result<&'a str, NativeRefusal> {
+        let mut values = self
+            .properties
+            .iter()
+            .filter_map(|(field, value)| (*field == key).then_some(*value));
+        let value = values.next().ok_or(UNKNOWN)?;
+        values.next().is_none().then_some(value).ok_or(UNKNOWN)
+    }
+}
+
+fn explicit_trim(value: &str) -> bool {
+    value.contains("fstrim") || value.contains("blkdiscard")
+}
+
+fn check_commands(value: &str, workspace: &str) -> Result<(), NativeRefusal> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if !value.ends_with(" }") {
+        return Err(UNKNOWN);
+    }
+    for entry in value
+        .strip_prefix("{ path=")
+        .ok_or(UNKNOWN)?
+        .split("{ path=")
+    {
+        let entry = entry.trim_ascii_end();
+        let command = entry
+            .strip_suffix(';')
+            .map_or(entry, str::trim_ascii_end)
+            .strip_suffix(" }")
+            .ok_or(UNKNOWN)?;
+        let (path, argv) = command.split_once(" ; argv[]=").ok_or(UNKNOWN)?;
+        if path.is_empty()
+            || explicit_trim(command)
+            || (command.contains(workspace) && trim_command(path, argv))
+        {
+            return Err(UNKNOWN);
+        }
+    }
+    Ok(())
+}
+
+fn trim_command(path: &str, argv: &str) -> bool {
+    let name = path.rsplit('/').next();
+    if matches!(name, Some("trim" | "discard")) {
+        return true;
+    }
+    let words = argv
+        .split(|c: char| c.is_ascii_whitespace() || ";'\"|&".contains(c))
+        .filter(|word| !word.is_empty());
+    if matches!(path, "/usr/bin/mount" | "/bin/mount") {
+        return mount_discards(words.skip(1), true);
+    }
+    words.clone().any(|word| {
+        word.split('=')
+            .any(|part| matches!(part, "trim" | "discard" | "--trim" | "--discard" | "FITRIM"))
+    }) || mount_discards(words, false)
+}
+
+fn mount_discards<'a>(mut words: impl Iterator<Item = &'a str>, mount: bool) -> bool {
+    while let Some(word) = words.next() {
+        let options = match word {
+            "--" if mount => break,
+            "--options" => words.next(),
+            "--types" | "--test-opts" | "--uuid" | "--label" | "--fstab" | "--namespace"
+            | "--source" | "--target" | "--target-prefix" | "--options-mode"
+            | "--options-source" | "--map-users" | "--map-groups"
+                if mount =>
+            {
+                words.next();
+                None
+            }
+            _ if word.starts_with("--") => word.strip_prefix("--options="),
+            _ => {
+                // In a short cluster the first argument-taking flag owns the
+                // remainder, or the next word for flags with a required argument.
+                word.strip_prefix('-').and_then(|cluster| {
+                    let index = cluster.find(['o', 'L', 'O', 'T', 'U', 'N', 't', 'm'])?;
+                    let (flag, attached) = cluster.split_at(index + 1);
+                    if flag.ends_with('o') {
+                        if attached.is_empty() {
+                            words.next()
+                        } else {
+                            Some(attached)
+                        }
+                    } else {
+                        if mount && attached.is_empty() && !flag.ends_with('m') {
+                            words.next();
+                        }
+                        None
+                    }
+                })
+            }
+        };
+        if options.is_some_and(|list| {
+            list.split(',')
+                .any(|option| option.split('=').next() == Some("discard"))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_unit_type(unit: &str, suffix: &str) -> bool {
+    valid_unit(unit) && unit.rsplit_once('.').is_some_and(|(_, ty)| ty == suffix)
+}
+
+fn valid_unit(unit: &str) -> bool {
+    const SUFFIXES: [&str; 11] = [
+        ".service",
+        ".timer",
+        ".target",
+        ".mount",
+        ".automount",
+        ".path",
+        ".socket",
+        ".slice",
+        ".scope",
+        ".swap",
+        ".device",
+    ];
+    SUFFIXES.into_iter().any(|suffix| unit_name(unit, suffix))
+}
+
+fn enabled_units(output: &str) -> Result<InventoryRows, NativeRefusal> {
+    let mut units = BTreeMap::new();
+    for line in nonempty_lines(output) {
+        let mut columns = line.split_ascii_whitespace();
+        let unit = columns.next().ok_or(UNKNOWN)?;
+        let state = columns.next().ok_or(UNKNOWN)?;
+        if !(valid_unit(unit) || template_parts(unit).is_some())
+            || !matches!(state, "enabled" | "enabled-runtime")
+            || columns.nth(1).is_some()
+            || units.len() >= UNIT_LIMIT
+            || units.insert(unit.to_owned(), state.to_owned()).is_some()
+        {
+            return Err(UNKNOWN);
+        }
+    }
+    Ok(units)
+}
+
+fn template_parts(unit: &str) -> Option<(&str, &str)> {
+    let (prefix, suffix) = unit.split_once("@.")?;
+    valid_unit(&format!("{prefix}@instance.{suffix}")).then_some((prefix, suffix))
+}
+
+fn expand_templates(
+    enabled: &InventoryRows,
+    query: &impl Fn(&[&str]) -> Result<String, NativeRefusal>,
+) -> Result<(BTreeSet<String>, InventoryRows), NativeRefusal> {
+    let mut configured = BTreeSet::new();
+    let mut templates = BTreeMap::new();
+    for name in enabled.keys() {
+        let Some((prefix, suffix)) = template_parts(name) else {
+            configured.insert(name.clone());
+            continue;
+        };
+        let raw = query(&["cat", "--", name])?;
+        let Some(instance) = default_instance(&raw)? else {
+            return Err(UNKNOWN);
+        };
+        let default = format!("{prefix}@{instance}.{suffix}");
+        if !valid_unit(&default) {
+            return Err(UNKNOWN);
+        }
+        configured.insert(default);
+        let pattern = format!("{prefix}@*.{suffix}");
+        let loaded = query(&["list-units", "--all", "--no-legend", "--", &pattern])?;
+        let prefix = format!("{prefix}@");
+        for row in nonempty_lines(&loaded) {
+            let name = row.split_ascii_whitespace().next().ok_or(UNKNOWN)?;
+            if !name.starts_with(&prefix) || !same_unit_type(name, suffix) {
+                return Err(UNKNOWN);
+            }
+            configured.insert(name.to_owned());
+        }
+        templates.insert(name.clone(), raw);
+    }
+    if configured.len() > UNIT_LIMIT {
+        return Err(UNKNOWN);
+    }
+    Ok((configured, templates))
+}
+
+fn default_instance(raw: &str) -> Result<Option<&str>, NativeRefusal> {
+    let mut install = false;
+    let mut default = None;
+    for line in raw.lines().map(str::trim_ascii) {
+        if line.starts_with(['#', ';']) {
+            continue;
+        }
+        if line.starts_with('[') {
+            install = line == "[Install]";
+        } else if install
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim_ascii() == "DefaultInstance"
+        {
+            let value = value.trim_ascii();
+            if value.contains(['@', '\\', '/', '"', '\'']) {
+                return Err(UNKNOWN);
+            }
+            default = (!value.is_empty()).then_some(value);
+        }
+    }
+    Ok(default)
+}
+
+fn loaded_timers(output: &str) -> Result<InventoryRows, NativeRefusal> {
+    let mut timers = BTreeMap::new();
+    for line in nonempty_lines(output) {
+        let mut columns = line.split_ascii_whitespace();
+        let unit = columns.next().ok_or(UNKNOWN)?;
+        let load = columns.next().ok_or(UNKNOWN)?;
+        let active = columns.next().ok_or(UNKNOWN)?;
+        let sub = columns.next().ok_or(UNKNOWN)?;
+        if !unit_name(unit, ".timer")
+            || load != "loaded"
+            || !matches!(active, "active" | "activating")
+            || timers.len() >= UNIT_LIMIT
+            || timers
+                .insert(unit.to_owned(), format!("{active} {sub}"))
+                .is_some()
+        {
+            return Err(UNKNOWN);
+        }
+    }
+    Ok(timers)
+}
+
+fn pending_jobs(output: &str) -> Result<Jobs, NativeRefusal> {
+    let mut jobs = BTreeMap::new();
+    for line in nonempty_lines(output) {
+        let mut columns = line.split_ascii_whitespace();
+        let id: u32 = columns
+            .next()
+            .ok_or(UNKNOWN)?
+            .parse()
+            .map_err(|_| UNKNOWN)?;
+        let unit = columns.next().ok_or(UNKNOWN)?;
+        let kind = columns.next().ok_or(UNKNOWN)?;
+        let state = columns.next().ok_or(UNKNOWN)?;
+        if id == 0
+            || !valid_unit(unit)
+            || explicit_trim(unit)
+            || !matches!(state, "waiting" | "running")
+            || columns.next().is_some()
+            || jobs.len() >= UNIT_LIMIT
+            || jobs
+                .insert(id, (unit.to_owned(), kind.to_owned(), state.to_owned()))
+                .is_some()
+        {
+            return Err(UNKNOWN);
+        }
+    }
+    Ok(jobs)
+}
+
+fn nonempty_lines(output: &str) -> impl Iterator<Item = &str> {
+    output.lines().filter(|line| !line.trim_ascii().is_empty())
+}
+
+#[cfg(test)]
+mod tests;

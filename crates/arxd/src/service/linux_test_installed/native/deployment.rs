@@ -36,12 +36,8 @@ pub(super) fn qualify_storage(
     (profile, pins): (&ProfilePins, StageCustodyPins),
     (anchor, runtime): (&str, Option<&str>),
 ) -> Result<InstalledStorageCustody, Closed> {
-    InstalledStorageCustody::qualify(
-        profile,
-        (anchor, runtime),
-        pins,
-        HostStorageProducers::stock(),
-    )
+    let activation = HostStorageProducers::stock(profile, &pins, runtime.is_some());
+    InstalledStorageCustody::qualify(profile, (anchor, runtime), pins, activation)
 }
 
 /// The F-3e profile values for `stage`, bound to this service invocation and host boot.

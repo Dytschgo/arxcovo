@@ -1,6 +1,6 @@
 //! Protected trim exclusion for the enrolled writable workspace mount.
 
-use super::{DirectoryIdentity, NativeRefusal, UNKNOWN};
+use super::{DirectoryIdentity, NativeRefusal, UNKNOWN, mounts::QuotaMount};
 use crate::vm::Id;
 use std::os::fd::BorrowedFd;
 
@@ -8,6 +8,7 @@ use std::os::fd::BorrowedFd;
 /// cover the loaded timer/job, explicit FITRIM authority, and remount policy.
 pub(in crate::vm::linux_storage) trait TrimPolicy {
     fn observe(&self, workspace: BorrowedFd<'_>) -> Result<TrimEvidence, NativeRefusal>;
+    fn quota_mount(&self, workspace: BorrowedFd<'_>) -> Result<QuotaMount<'_>, NativeRefusal>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +56,7 @@ mod tests {
             inode: 2,
         };
         let row = b"91 1 7:21 / /test rw,nodev,nosuid,noexec - ext4 /dev/loop21 rw";
-        assert!(ext4_mount(row, 91, identity.device).is_ok());
+        assert!(ext4_mount(row, 91, identity.device, None).is_ok());
         let enrolled = TrimEvidence {
             workspace: identity,
             revision: [4; 16],
@@ -86,6 +87,6 @@ mod tests {
             assert!(require_exclusion(Some(invalid), identity, [4; 16]).is_err());
         }
         let discard = b"91 1 7:21 / /test rw,nodev,nosuid,noexec - ext4 /dev/loop21 rw,discard";
-        assert!(ext4_mount(discard, 91, identity.device).is_err());
+        assert!(ext4_mount(discard, 91, identity.device, None).is_err());
     }
 }

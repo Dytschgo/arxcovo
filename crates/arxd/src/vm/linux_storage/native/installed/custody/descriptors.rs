@@ -346,7 +346,7 @@ impl ObservedRoles {
     }
 }
 
-fn directory(pin: &DirectoryPins) -> DirectoryIdentity {
+pub(super) fn directory(pin: &DirectoryPins) -> DirectoryIdentity {
     let (mount, device, inode) = pin.identity;
     DirectoryIdentity {
         mount,

@@ -45,6 +45,7 @@ full = [
     "rustix/mm",
     "rustix/param",
     "rustix/termios",
+    "rustix/system",
     "serde_json/raw_value",
 ]
 

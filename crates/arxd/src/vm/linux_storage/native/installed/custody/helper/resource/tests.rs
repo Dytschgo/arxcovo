@@ -215,6 +215,7 @@ fn vm_bundle_serializes_one_scope_and_refuses_a_probe_manifest() {
         },
         volume_socket: (1, 2),
         quota_socket: (1, 3),
+        metadata_margin_bytes: 256 << 20,
         quota_key_sha256: [14; 32],
     };
     let mut manifest = serde_json::to_value(local).unwrap();

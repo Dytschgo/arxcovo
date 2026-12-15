@@ -31,7 +31,7 @@ use std::{
 
 mod loop_volume;
 pub(in crate::vm::linux_storage) mod metadata;
-mod mounts;
+pub(super) mod mounts;
 pub(in crate::vm::linux_storage) mod trim;
 
 use super::effects::owner_authority::contract::{INNER_CEILING, admission_reserves};
@@ -79,16 +79,22 @@ impl EnrollmentEvidence for PinnedEnrollment<'_> {
         let outer = self.filesystem.fd(Directory::Outer);
         let workspace = self.filesystem.fd(Directory::Workspace);
         let boot = boot_id()?;
-        let mounts = kernel_bytes(
-            File::open("/proc/thread-self/mountinfo").map_err(|_| UNKNOWN)?,
-            libc::PROC_SUPER_MAGIC,
-            1024 * 1024,
+        let mounts = mountinfo()?;
+        let quota_mount = self
+            .trim_policy
+            .map(|policy| policy.quota_mount(workspace))
+            .transpose()?;
+        let work_mount = ext4_mount(
+            &mounts,
+            legacy_mount(workspace)?,
+            bound.workspace.device,
+            quota_mount,
         )?;
-        let work_mount = ext4_mount(&mounts, legacy_mount(workspace)?, bound.workspace.device)?;
         let golden_mount = ext4_mount(
             &mounts,
             legacy_mount(self.golden.fd)?,
             self.golden.identity.device,
+            None,
         )?;
         let paths = self.enrollment.paths;
         verify_outer(
@@ -378,6 +384,14 @@ pub(super) fn kernel_text(
 
 fn kernel_file(file: File, filesystem: libc::c_long, limit: u64) -> Result<String, NativeRefusal> {
     String::from_utf8(kernel_bytes(file, filesystem, limit)?).map_err(|_| UNKNOWN)
+}
+
+pub(super) fn mountinfo() -> Result<Vec<u8>, NativeRefusal> {
+    kernel_bytes(
+        File::open("/proc/thread-self/mountinfo").map_err(|_| UNKNOWN)?,
+        libc::PROC_SUPER_MAGIC,
+        1024 * 1024,
+    )
 }
 
 fn kernel_bytes(

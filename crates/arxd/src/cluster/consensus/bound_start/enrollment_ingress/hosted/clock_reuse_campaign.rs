@@ -1254,7 +1254,7 @@ fn a13_operator_constructor_has_one_definition_and_one_campaign_caller() {
             }
             count += 1;
             assert!(
-                count <= 1024 && metadata.len() <= 1_048_576,
+                count <= 2048 && metadata.len() <= 1_048_576,
                 "source inventory bounds"
             );
             let relative = entry
