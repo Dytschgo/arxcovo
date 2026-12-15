@@ -1,4 +1,5 @@
 """Pure fault-driven launcher tests: no Docker, sudo, network or fixture provisioning."""
+import hashlib
 import importlib.util
 import io
 import os
@@ -1139,20 +1140,23 @@ class DiscoveryIntegrationTests(unittest.TestCase):
                 self.assertFalse(any(c[0] in ('docker', 'readelf') for c in self.last_calls))
                 self.assertEqual(list(context.iterdir()), [])
 
-    def test_candidate_just_over_128_mib_passes_size_check(self):
+    def test_candidate_over_256_mib_passes_size_check(self):
+        # PR #992 hosted job 152237046812: the arxd --lib debug test binary.
+        observed = 269_116_488
+        self.assertGreater(observed, 256 * run.MIB)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             path = root / 'arxd-sparse'
             with path.open('wb') as handle:
-                handle.truncate(128 * run.MIB + 1)
+                handle.truncate(observed)
             recorded = []
             with run.BuildInput(path, root, 'candidate-0', lambda event, **facts: recorded.append((event, facts))) as obj:
-                self.assertEqual(obj.metadata[1], 128 * run.MIB + 1)
+                self.assertEqual(obj.metadata[1], observed)
             self.assertEqual(recorded[0][0], 'input-object')
-            self.assertEqual(recorded[0][1]['size'], 128 * run.MIB + 1)
+            self.assertEqual(recorded[0][1]['size'], observed)
             self.assertEqual(len(obj.sha), 64)
 
-    def test_candidate_just_over_256_mib_refuses_size_bound(self):
+    def test_candidate_just_over_512_mib_refuses_size_bound(self):
         records = []
         token = run.DIAGNOSTIC.set(lambda event, **facts: records.append(dict(event=event, **facts)))
         try:
@@ -1160,15 +1164,40 @@ class DiscoveryIntegrationTests(unittest.TestCase):
                 root = Path(tmp).resolve()
                 path = root / 'arxd-sparse'
                 with path.open('wb') as handle:
-                    handle.truncate(256 * run.MIB + 1)
+                    handle.truncate(512 * run.MIB + 1)
                 with self.assertRaisesRegex(run.Refusal, 'CandidateBounds'):
                     with run.BuildInput(path, root, 'candidate-1', lambda *args, **kwargs: None):
                         pass
                 self.assertEqual(records[-1]['code'], 'CandidateBounds')
-                self.assertEqual(records[-1]['predicate'], 'size_256_mib')
+                self.assertEqual(records[-1]['predicate'], 'size_512_mib')
                 self.assertEqual(records[-1]['subject'], 'candidate-1')
         finally:
             run.DIAGNOSTIC.reset(token)
+
+    def test_staged_context_accepts_513_mib_and_refuses_one_byte_more(self):
+        for extra, refused in ((0, False), (1, True)):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                _, _, context, blobs = self.setup_tree(root)
+
+                def pad(argv):
+                    # After the Containerfile is staged, grow the context to the cap.
+                    if argv[:2] == ['git', 'show'] and argv[2].endswith(':' + run.PINNED_SOURCES[-1]):
+                        used = sum(p.stat().st_size for p in context.iterdir())
+                        with (context / 'pad').open('wb') as handle:
+                            handle.truncate(513 * run.MIB - used + extra)
+
+                if refused:
+                    with self.assertRaisesRegex(run.Refusal, 'ContextCapacity'):
+                        self.exercise(root, context, blobs, hook=pad)
+                    self.assertEqual(self.last_records[-1]['code'], 'ContextCapacity')
+                    self.assertIn('513 * MIB', self.last_records[-1]['predicate'])
+                    self.assertFalse(any(c[0] == 'readelf' for c in self.last_calls))
+                else:
+                    records = self.exercise(root, context, blobs, hook=pad)
+                    self.assertEqual(records[-1]['event'], 'inputs')
+                    self.assertTrue(any(c[0] == 'readelf' for c in self.last_calls))
+                self.assertEqual(sum(p.stat().st_size for p in context.iterdir()), 513 * run.MIB + extra)
 
     def test_staging_copy_drift_and_staged_alias_refuse(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1620,6 +1649,75 @@ class ScratchUsageTests(unittest.TestCase):
             self.assertNotIn('private-sentinel', output.getvalue())
             if first:
                 self.assertIn('ScratchMeasurement', h.secondary)
+
+
+class AmendmentA5Tests(unittest.TestCase):
+    REPO = Path(__file__).resolve().parents[3]
+    A4_PINS = '65e3a466c1a118beba6243b37c90743a187858a91c6b16d246154aa1cb5e7d36'
+
+    def test_pins_match_brief_and_adr_quotes_every_digest(self):
+        brief = (self.REPO / 'docs/briefs/m3-custody-hosted-pins.md').read_bytes()
+        self.assertNotIn(b'\r\n', brief)
+        self.assertEqual(hashlib.sha256(brief).hexdigest(), run.PINS)
+        note = (self.REPO / 'docs/adr/0037-acceptance-custody.md').read_text(encoding='utf-8')
+        for digest in (run.PINS, run.ADOPTED_PINS, self.A4_PINS):
+            self.assertIn(digest, note)
+        self.assertEqual(len({run.PINS, run.ADOPTED_PINS, self.A4_PINS}), 3)
+
+    def qualify_with_image_size(self, size):
+        """Drive qualify() up to run_nodes with fake commands; the real ADR is read."""
+        records, calls, reached = [], [], []
+        h = run.Harness()
+        h.record = lambda event, **facts: records.append(dict(event=event, **facts))
+
+        def command(argv, phase, *args, **kwargs):
+            calls.append(argv)
+            if argv[:2] == ['git', 'rev-parse']:
+                return b'a' * 40 + b'\n'
+            if argv[:2] == ['docker', 'build']:
+                (h.root / 'image.id').write_text(IMAGE)
+                return b''
+            if argv[:3] == ['docker', 'image', 'inspect']:
+                return json.dumps([dict(Id=IMAGE, Architecture='amd64', Os='linux', Size=size)]).encode()
+            return b''
+
+        h.command = command
+        token = run.DIAGNOSTIC.set(h.record)
+        cwd = os.getcwd()
+        error = None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.chdir(self.REPO)
+                with patch.object(run.sys, 'argv', ['run.py']), patch.object(run.sys, 'platform', 'linux'), \
+                        patch.object(run.platform, 'machine', return_value='x86_64'), \
+                        patch.dict(run.os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted', 'RUNNER_TEMP': tmp}), \
+                        patch.object(run, 'safe'), \
+                        patch.object(run.shutil, 'disk_usage', return_value=SimpleNamespace(free=1024 * run.MIB)), \
+                        patch.object(h, 'qualify_tools'), patch.object(h, 'record_scratch'), \
+                        patch.object(h, 'discover_and_stage'), \
+                        patch.object(h, 'run_nodes', side_effect=lambda: reached.append(True)):
+                    try:
+                        h.qualify()
+                    except run.Refusal as refusal:
+                        error = refusal
+        finally:
+            os.chdir(cwd)
+            run.DIAGNOSTIC.reset(token)
+        return records, calls, reached, error
+
+    def test_image_size_accepts_1280_mib_and_refuses_one_byte_more(self):
+        records, calls, reached, error = self.qualify_with_image_size(1280 * run.MIB)
+        self.assertIsNone(error)
+        self.assertEqual(reached, [True])
+        self.assertEqual(records[-1], dict(event='image', identity=IMAGE, bytes=1280 * run.MIB))
+        self.assertTrue(any(c[:3] == ['docker', 'image', 'inspect'] for c in calls))
+
+        records, _, reached, error = self.qualify_with_image_size(1280 * run.MIB + 1)
+        self.assertEqual(str(error), 'ImageIdentity')
+        self.assertEqual(reached, [])
+        self.assertEqual(records[-1]['code'], 'ImageIdentity')
+        self.assertIn("(image['Size'] <= 1280 * MIB)", records[-1]['predicate'])
+        self.assertFalse(any(r['event'] == 'image' for r in records))
 
 
 if __name__ == '__main__':
