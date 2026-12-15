@@ -254,18 +254,20 @@ fn an_enrollment_only_or_foreign_generation_context_never_authorizes_a_child() {
 
 #[test]
 fn validity_lost_between_bind_and_return_rejects_the_completed_proof() {
-    let link = TestLink::new();
-    let _registered = install_test_link(link.clone());
-    let op = link.operation(ATTEMPT, soon());
-    let _entered = op.enter().unwrap();
-    // Census fails after the bind, as if lost during the child observation.
-    link.census_passes(1);
-    let guard = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
-    assert!(guard.complete(ISSUER).is_err());
-    assert!(
-        op.check(Instant::now()).is_err(),
-        "the operation is retired"
-    );
+    {
+        let link = TestLink::new();
+        let _registered = install_test_link(link.clone());
+        let op = link.operation(ATTEMPT, soon());
+        let _entered = op.enter().unwrap();
+        // Census fails after the bind, as if lost during the child observation.
+        link.census_passes(1);
+        let guard = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
+        assert!(guard.complete(ISSUER).is_err());
+        assert!(
+            op.check(Instant::now()).is_err(),
+            "the operation is retired"
+        );
+    }
 
     // A revocation between bind and return also rejects it.
     let link = TestLink::new();
@@ -275,6 +277,10 @@ fn validity_lost_between_bind_and_return_rejects_the_completed_proof() {
     let guard = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
     assert_eq!(link.revoke(), Revoked::Acknowledged);
     assert!(guard.complete(ISSUER).is_err());
+    assert!(
+        op.check(Instant::now()).is_err(),
+        "the operation is retired"
+    );
 }
 
 #[test]
@@ -423,6 +429,8 @@ fn an_effect_section_is_single_last_and_closed_by_revocation() {
 fn sockets() -> ((UnixStream, UnixStream), UnixStream, UnixStream) {
     let request = UnixStream::pair().unwrap();
     let (authority, service) = UnixStream::pair().unwrap();
+    // The actor arms its authority socket before any traffic (before `connect` live).
+    wire::arm_credentials(&authority).unwrap();
     (request, authority, service)
 }
 

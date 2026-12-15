@@ -584,14 +584,16 @@ fn two_attempts_never_cross_authorize_a_revision_their_frames_share() {
     let fx = Fx::new(0x7c);
     // Attempt B runs and settles first (one active charge per installation); its query stays
     // remembered, so B's served request reads B's real record.
-    let other = fx.next(0x7d);
+    let other = fx.req.clone();
     let (stop, child, birth) = run_to_stop(&fx, &other);
     let closed = record(close(&fx, &other, &stop, (child, birth), 0));
     let dirty = WireTransition::SettleRuntime(disposition_code(Disposition::Dirty));
     let settled = record(fx.step(&closed, dirty, Vec::new()));
     assert_ne!(settled.operation_id(), [0; 16]);
-    // Attempt A is reserved; its own transition names A's revision as its frame revision.
-    let a = record(fx.reserve(vec![fx.leaf()]));
+    // Attempt A is seeded after B settles (the singleton allocation row holds one origin at a
+    // time) and reserved; its own transition names A's revision as its frame revision.
+    let req_a = fx.next(0x7d);
+    let a = record(fx.reserve_for(&req_a, vec![fx.leaf()]));
     assert_ne!(
         a.operation_id(),
         settled.operation_id(),
