@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import stat
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -843,3 +844,21 @@ class LauncherTests(unittest.TestCase):
                            side_effect=RUN.subprocess.TimeoutExpired("sudo", 1))):
             with self.assertRaises(RUN.subprocess.TimeoutExpired):
                 RUN.launch_privileged(stage, 20, 30)
+
+    def test_checked_file_admits_debug_binaries_up_to_512_mib(self):
+        # ADR 0037 A5: the unoptimized arxd library test binary is 269,116,488 bytes.
+        self.assertEqual(RUN.ARTIFACT_BYTES, 512 * 1024**2)
+
+        def checked(size, mode=stat.S_IFREG | 0o755):
+            entry = SimpleNamespace(lstat=lambda: SimpleNamespace(st_mode=mode, st_nlink=1, st_size=size))
+            with patch.object(RUN, "Path", return_value=entry):
+                return RUN.checked_file("/target/debug/deps/arxd-0123456789abcdef")
+
+        for size in (1, 256 * 1024**2 + 1, 269_116_488, 512 * 1024**2):
+            with self.subTest(admitted=size):
+                self.assertEqual(checked(size).lstat().st_size, size)
+        for size in (0, 512 * 1024**2 + 1):
+            with self.subTest(refused=size), self.assertRaisesRegex(ValueError, "^artifact size$"):
+                checked(size)
+        with self.assertRaisesRegex(ValueError, "^artifact type$"):
+            checked(256 * 1024**2 + 1, stat.S_IFREG | 0o644)
