@@ -136,8 +136,15 @@ fn start_fence_unbound_refuses_go_and_cont() {
     // Unbound: the operation's request carries no start fence, so the Exec
     // effect guard refuses the Go `sendmsg` (see the gates tests).
     let b = boot(0x10);
-    let scope = NativeGuestCustody::scope(&request, ReleaseRouteKind::Force, fences.take_start(b));
+    let key = fixture().key;
+    let scope = NativeGuestCustody::scope(
+        &request,
+        ReleaseRouteKind::Force,
+        fences.take_start(b),
+        (b, key),
+    );
     assert!(scope.start.is_none());
+    assert!(scope.context.is_none(), "no registered link, no context");
     // No live slot exists before a confirmed handoff: every monitor write
     // (including `cont`) is refused with no bytes transferred.
     let (near, mut far) = duplex(64);
@@ -171,7 +178,7 @@ fn start_fence_is_one_shot_and_never_binds_over_a_live_boot() {
     );
     assert!(fences.take_start(b).is_some());
     assert!(fences.take_start(b).is_none());
-    fences.open(b).unwrap();
+    fences.open(b, None).unwrap();
     assert_eq!(fences.bind_start(b, fence), Err(Refusal::Binding));
 }
 
@@ -181,8 +188,8 @@ fn stop_fence_binds_once_and_only_after_the_handoff() {
     let b = boot(0x30);
     let fence: Arc<dyn WriteFence> = Arc::new(Counting::default());
     assert_eq!(fences.bind(b, Arc::clone(&fence)), Err(Refusal::Binding));
-    fences.open(b).unwrap();
-    assert_eq!(fences.open(b), Err(Refusal::Binding));
+    fences.open(b, None).unwrap();
+    assert_eq!(fences.open(b, None), Err(Refusal::Binding));
     // Still negotiating under the fence's own guard.
     assert_eq!(fences.bind(b, Arc::clone(&fence)), Err(Refusal::Binding));
     fences.refuse_writes(b);
@@ -201,7 +208,7 @@ fn fenced_stream_refuses_by_default_and_guards_each_poll_when_bound() {
     let mut stream = FencedStream::new(near, b, fences.clone());
     let fence = Arc::new(Counting::default());
     rt.block_on(async {
-        fences.open(b).unwrap();
+        fences.open(b, None).unwrap();
         stream.write_all(b"negotiate").await.unwrap();
         fences.refuse_writes(b);
         let refused = stream.write_all(b"x").await.unwrap_err();

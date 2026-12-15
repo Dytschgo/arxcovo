@@ -36,7 +36,7 @@ use std::{
     cell::RefCell,
     marker::PhantomData,
     sync::{
-        Arc, Mutex, MutexGuard, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -48,7 +48,21 @@ use std::{
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
+pub(crate) mod generation;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
 pub(crate) mod registered;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) mod use_time;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -165,10 +179,6 @@ pub(crate) enum Purpose {
     /// Issuer-open's bounded reverse witness before any guest request: grant reads only.
     EnrollmentOnly,
     /// One guest operation attempt: grants and its own child binding.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "C4/C5 enter guest operation contexts")
-    )]
     Operation,
 }
 
@@ -203,6 +213,17 @@ struct ContextInner {
     cutoff: Mutex<Instant>,
     revocation: Arc<dyn Revocation>,
     cancelled: Latch,
+    /// The one issuer (its address while borrowed) this operation's child uses bind to.
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        )),
+        allow(dead_code, reason = "only the Linux child row binds an issuer")
+    )]
+    issuer: OnceLock<usize>,
 }
 
 /// One operation's scoped context. Clones share the binding, the earliest cutoff,
@@ -238,6 +259,7 @@ impl OperationContext {
             cutoff: Mutex::new(cutoff),
             revocation,
             cancelled: Latch::default(),
+            issuer: OnceLock::new(),
         }))
     }
 
@@ -289,12 +311,26 @@ impl OperationContext {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "C4/C5 cancel guest operation contexts")
-    )]
     pub(crate) fn cancel(&self) {
         self.0.cancelled.trip();
+    }
+
+    /// Binds this operation's child uses to one issuer: the first binding holds, any other
+    /// issuer refuses. The address only distinguishes issuers; it authenticates nothing.
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        )),
+        allow(dead_code, reason = "only the Linux child row binds an issuer")
+    )]
+    pub(crate) fn bind_issuer(&self, issuer: usize) -> Result<(), ScopeFault> {
+        let bound = *self.0.issuer.get_or_init(|| issuer);
+        (bound == issuer)
+            .then_some(())
+            .ok_or(ScopeFault::Mismatched)
     }
 
     /// Cancellation, revocation and the earliest cutoff, in that order. A malformed binding

@@ -1,6 +1,12 @@
 //! Exec and Resume gates for the guest fence. Separate write-ahead intents,
 //! a spent marker cached before each consuming send, and guards held only
 //! across the single possible `sendmsg` or QMP write/flush poll.
+//!
+//! ADR 0101 A.5–A.6 (D2-2 C4): every remote re-observation (scope, attempt
+//! row, leaf, endpoints) finishes first; the operation's shared generation
+//! section is taken **last** and held through exactly one local effect: the
+//! GO `sendmsg`, one QMP write/flush poll (through the fenced monitor stream)
+//! or the publication of paused state. **Unverified on real hardware.**
 #![forbid(unsafe_code)]
 
 use std::{cell::Cell, io};
@@ -18,11 +24,14 @@ use super::{
     AttemptPhase, AttemptTransition, GuestChild, NativeLinuxFence, RequestScope,
     fence::{GuestEntry, Placement},
 };
-use crate::vm::{
-    linux_bootstrap::channel::{GuardedSend, Wait},
-    linux_test_live::PrivateStream,
-    qemu_distribution::EnrolledLinuxDistribution,
-    qmp::{ChannelError, Qmp, test_vm_start::ContinueError},
+use crate::{
+    service::linux_test_installed::peer::{OperationContext, use_time::effect_section},
+    vm::{
+        linux_bootstrap::channel::{GuardedSend, Wait},
+        linux_test_live::PrivateStream,
+        qemu_distribution::EnrolledLinuxDistribution,
+        qmp::{ChannelError, Qmp, test_vm_start::ContinueError},
+    },
 };
 
 #[cfg(test)]
@@ -60,6 +69,15 @@ fn refused(reason: Refusal) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, format!("{reason:?}"))
 }
 
+/// Both name the same operation (or neither carries one, as in unregistered tests).
+fn same_operation(a: Option<&OperationContext>, b: Option<&OperationContext>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl NativeLinuxFence {
     /// Points this handle at an existing attempt (a sidecar for the bridge).
     pub(in crate::vm) fn select(&mut self, key: super::super::owner_custody::AttemptKey) {
@@ -82,6 +100,7 @@ impl NativeLinuxFence {
     /// the retirement stays in the registry for closure.
     pub(in crate::vm) fn lease(&self) -> Result<EndpointLeases> {
         self.open_request()?;
+        let _op = self.entered()?;
         let entry = self.entry()?;
         let mut e = entry.lock().map_err(|_| Refusal::Network)?;
         let (issuer, key) = (&self.parts.issuer, e.key());
@@ -151,13 +170,25 @@ impl NativeLinuxFence {
             Ok::<_, ChannelError>(qmp)
         });
         slot.qmp = Some(observed.map_err(|_| Refusal::Paused)?);
-        self.parts.issuer.child(&e.binding, e.key())?;
+        {
+            let _op = self.entered()?;
+            self.parts.issuer.child(&e.binding, e.key())?;
+        }
+        // Local publication of paused state under a shared section that revalidates the
+        // same operation; a pause conveys no permission beyond it.
+        let operation = request.context.as_ref();
+        let section = effect_section(operation).map_err(|_| Refusal::Paused)?;
+        if !same_operation(self.operation().as_ref(), operation) {
+            return Err(Refusal::Paused);
+        }
         e.paused = Some(PausedProof {
             process: identity,
             peer: e.endpoints.monitor,
             kvm_present_enabled: true,
             non_running_prelaunch: true,
         });
+        e.paused_operation = request.context.clone();
+        drop(section);
         Ok(())
     }
 
@@ -216,7 +247,11 @@ impl NativeLinuxFence {
     }
 
     /// Final predicate at the effect: writer permit, one clock sample, the
-    /// borrowed `ReleaseGate` check, the request cutoff and the leaf rebind.
+    /// borrowed `ReleaseGate` check, the request cutoff, the attempt row, the
+    /// leaf rebind and the endpoints, all **before** the shared section. The
+    /// GO `sendmsg` takes the section here, last; a connected QMP poll takes
+    /// it in the fenced monitor stream, after this guard returns. No RPC,
+    /// journal I/O or wait happens while it is held.
     fn effect_guard(
         &self,
         e: &GuestEntry,
@@ -242,12 +277,26 @@ impl NativeLinuxFence {
             .ok_or(Refusal::Ledger)?;
         e.leaf.rebind()?;
         if connected {
+            let _op = self.entered()?;
             self.parts
                 .issuer
                 .endpoints(&e.binding, Stage::Connected, e.key())?;
         }
+        let section = if connected {
+            None
+        } else {
+            let operation = request.context.as_ref();
+            let section = effect_section(operation).map_err(|_| Refusal::Cancelled)?;
+            if !same_operation(self.operation().as_ref(), operation) {
+                return Err(Refusal::Cancelled);
+            }
+            Some(section)
+        };
+        if request.cancel.is_cancelled() || std::time::Instant::now() >= request.deadline {
+            return Err(Refusal::Cancelled);
+        }
         stored.set(Some(now));
-        Ok((started, held))
+        Ok((Box::new((started, section)), held))
     }
 
     /// `Err(None)` means a possible delivery; `Err(Some(_))` a refusal.
@@ -295,6 +344,10 @@ impl NativeLinuxFence {
         }
         if !self.intent_durable(e, Gate::Resume) {
             return Err(Some(Refusal::Ledger));
+        }
+        // The pause was published under this same operation; a later one never resumes it.
+        if !same_operation(e.paused_operation.as_ref(), request.context.as_ref()) {
+            return Err(Some(Refusal::Paused));
         }
         let mut slot = e.monitor.take().ok_or(Some(Refusal::Paused))?;
         e.spent.1 = true;

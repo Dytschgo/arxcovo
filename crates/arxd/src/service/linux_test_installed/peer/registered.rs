@@ -242,8 +242,25 @@ pub(crate) trait LinkAuthority: Send + Sync {
     /// Fresh manager validity, then [`Self::census`], all before the absolute `until`:
     /// contention for the manager connection counts against the same cutoff.
     fn revalidate(&self, until: Instant) -> Result<()>;
-    /// The generation's revocation state (C3: the link's own latch).
+    /// The generation's revocation state: the link's latch and, from C4, the shared
+    /// generation object's published state.
     fn revocation(&self) -> Arc<dyn Revocation>;
+    /// The actor's read-only description of the shared generation object (C4). Without it
+    /// every use-time section refuses.
+    fn generation(&self) -> Option<super::generation::GenerationReader> {
+        None
+    }
+    /// The issuer view the registration's authority channel pinned from its first verified
+    /// grant; every guest operation context (C4) is bound to it. `None` until pinned.
+    fn issuer_view(&self) -> Option<IssuerView> {
+        None
+    }
+    /// Pins `view` as the registration's issuer view: the first pin holds and any other view
+    /// is `false`. A link that keeps no registration-wide view accepts.
+    fn pin_issuer_view(&self, view: IssuerView) -> bool {
+        let _ = view;
+        true
+    }
     /// Permanently invalidates the generation.
     fn invalidate(&self);
 }
@@ -641,7 +658,14 @@ impl<'s> ArmedExchange<'_, 's> {
             return Err(Refused);
         }
         let pinned = self.channel.view.get_or_init(|| view);
-        (*pinned == view).then_some(()).ok_or(Refused)
+        if *pinned != view {
+            return Err(Refused);
+        }
+        // The registration keeps the same view for every guest operation it creates.
+        match &self.channel.link {
+            Some(link) if !link.pin_issuer_view(view) => Err(Refused),
+            _ => Ok(()),
+        }
     }
 }
 

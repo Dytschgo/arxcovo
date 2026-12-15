@@ -31,7 +31,8 @@ use crate::{
         },
         launch_uapi::{CellKind, SealedCell},
         linux_test_installed::peer::{
-            PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
+            Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
+            generation::{self, GenerationWriter},
             registered::{PairAuthority, PairFacts, manager_confirm, manager_cutoff, socket_live},
             supervisor_pins, supervisor_task, unit_cgroup,
             wire::peer_credentials,
@@ -70,6 +71,10 @@ use std::{
 /// The one registration window, from the claim's reply to the authenticated record 9.
 const REGISTRATION_WINDOW: Duration = Duration::from_secs(10);
 const DRAIN_WINDOW: Duration = Duration::from_secs(5);
+/// The bounded drain of a generation revocation (ADR 0101 A.4).
+const REVOKE_DRAIN: Duration = Duration::from_secs(2);
+/// The idle loss watch's probe interval.
+const WATCH_TICK: Duration = Duration::from_millis(100);
 const NAMESPACES: [&str; 4] = ["pid", "user", "cgroup", "mnt"];
 
 /// The main TID's exec monitor, armed before the first ordinary clone of an eligible
@@ -513,7 +518,7 @@ pub(crate) struct Registration<'c> {
     b1_image: (u64, u64),
     held_arxd: Option<OwnedFd>,
     actor_monitor: Option<ExecMonitor>,
-    generation: Option<(SealedCell, OwnedFd, u64)>,
+    generation: Option<Arc<GenerationWriter>>,
 }
 
 /// Everything an accept proves, built before any handle is moved into a [`Registration`].
@@ -872,12 +877,15 @@ impl Side for Registration<'_> {
     }
 
     fn generation(&mut self) -> Result<(OwnedFd, u64, CellIdentity)> {
-        let generation = u64::from_le_bytes(random::<8>()?);
-        let cell = SealedCell::create(CellKind::Generation, generation)?;
-        let lock = cell.open_read_only()?;
-        let reader = cell.open_read_only()?;
-        let identity = cell.identity()?;
-        self.generation = Some((cell, lock, generation));
+        let generation = loop {
+            let candidate = u64::from_le_bytes(random::<8>()?);
+            if generation::carried(candidate) {
+                break candidate;
+            }
+        };
+        let (writer, reader) = GenerationWriter::create(generation)?;
+        let identity = writer.identity()?;
+        self.generation = Some(Arc::new(writer));
         Ok((reader, generation, identity))
     }
 
@@ -916,8 +924,10 @@ impl Side for Registration<'_> {
         }
         self.exclusive()?;
         ensure!(self.monitors_live(), "exec monitor invalidated");
-        let (cell, _, generation) = self.generation.as_ref().context("generation")?;
-        ensure!(cell.load() == *generation, "generation changed");
+        ensure!(
+            self.generation.as_ref().context("generation")?.live(),
+            "generation not live"
+        );
         ensure!(
             net::is_unix_seqpacket(&self.connection),
             "registration channel"
@@ -925,6 +935,8 @@ impl Side for Registration<'_> {
         Ok(())
     }
 
+    /// Revokes the generation first (latch `Closing`, bounded drain, `Retired`), fencing by
+    /// the kill and reap of the held subtree when the drain times out; then always reaps.
     fn refuse(&mut self) -> Result<()> {
         // Close the listening description before its name is retired.
         self.listener = None;
@@ -935,13 +947,24 @@ impl Side for Registration<'_> {
             Custody::Refused(tree) => Some(tree.as_ref()),
             Custody::Gone => None,
         };
-        let reaped = match tree {
-            Some(tree) => reap_held(tree, Owed::Born(&mut self.child)),
-            None => Err(anyhow::anyhow!("actor leaf custody lost before the reap")),
+        let writer = self.generation.take();
+        let child = &mut self.child;
+        let mut reaped: Option<Result<()>> = None;
+        let mut fence = || {
+            if reaped.is_none() {
+                reaped = Some(match tree {
+                    Some(tree) => reap_held(tree, Owed::Born(child)),
+                    None => Err(anyhow::anyhow!("actor leaf custody lost before the reap")),
+                });
+            }
         };
-        self.generation = None;
+        if let Some(writer) = &writer {
+            let _ = writer.revoke(REVOKE_DRAIN, &mut fence);
+        }
+        fence();
         self.actor_monitor = None;
         self.held_arxd = None;
+        let reaped = reaped.unwrap_or_else(|| Err(anyhow::anyhow!("held subtree not reaped")));
         reap::join([reaped, retire_listeners(&mut *self.custody)])
     }
 }
@@ -1017,6 +1040,8 @@ pub(crate) struct LivePair<'c> {
     expected: ExpectedUnit,
     /// The main task's supplementary groups and inherited filter count at adoption.
     pins: (String, u64),
+    /// The idle loss watch: stops on retirement; revokes the generation on loss.
+    watch: Option<Latch>,
 }
 
 impl<'c> LivePair<'c> {
@@ -1083,8 +1108,9 @@ impl<'c> LivePair<'c> {
                     unit,
                     expected,
                     pins,
+                    watch: None,
                 };
-                match live.revalidate(until) {
+                match live.revalidate(until).and_then(|()| live.watch()) {
                     Ok(()) => Ok(live),
                     Err(error) => Err(with_cleanup(error, live.retire())),
                 }
@@ -1132,6 +1158,48 @@ impl<'c> LivePair<'c> {
             pair.invalidate();
         }
         checked
+    }
+
+    /// Arms the idle loss watch (ADR 0101 A.4): with no request in flight, the birth task's
+    /// exit, the registration channel's hangup or the actor's exec monitor revokes the
+    /// generation; a drain timeout fences by killing the birth task.
+    fn watch(&mut self) -> Result<()> {
+        let side = self.pair()?.side()?;
+        let writer = Arc::clone(side.generation.as_ref().context("generation")?);
+        let pidfd = side.child.pidfd().try_clone_to_owned()?;
+        let kill = side.child.pidfd().try_clone_to_owned()?;
+        let channel = side.connection.try_clone()?;
+        let monitor = ExecMonitor::from_received_fd(
+            side.actor_monitor
+                .as_ref()
+                .context("actor monitor")?
+                .try_clone_fd()?,
+        )
+        .map_err(|e| anyhow::anyhow!("actor monitor: {e:?}"))?;
+        let intact = move || {
+            net::pidfd_live(&pidfd)
+                && socket_live(channel.as_fd())
+                && matches!(monitor.poll_state(), MonitorState::Live)
+        };
+        let fence = move || {
+            let _ = rustix::process::pidfd_send_signal(&kill, rustix::process::Signal::KILL);
+        };
+        let stop = Latch::default();
+        generation::watch_loss(
+            writer,
+            intact,
+            fence,
+            (WATCH_TICK, REVOKE_DRAIN),
+            stop.clone(),
+        )?;
+        self.watch = Some(stop);
+        Ok(())
+    }
+
+    fn pair(
+        &mut self,
+    ) -> Result<&mut crate::service::launch::registration::RegisteredPair<Registration<'c>>> {
+        self.pair.as_mut().context("registered pair retired")
     }
 
     /// The census, then the manager for both original handles (the birth pidfd and the
@@ -1232,7 +1300,11 @@ impl PairAuthority for LivePair<'_> {
         self.manager(until)
     }
 
+    /// Stops the loss watch, then revokes the generation and reaps (`Registration::refuse`).
     fn retire(&mut self) -> Result<()> {
+        if let Some(stop) = self.watch.take() {
+            stop.trip();
+        }
         match self.pair.take() {
             Some(pair) => pair.cleanup(),
             None => Ok(()),

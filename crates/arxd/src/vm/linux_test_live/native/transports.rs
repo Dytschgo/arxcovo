@@ -2,6 +2,12 @@
 //! every QMP write, flush or shutdown passes through the boot's slot; the
 //! default refuses all writes. A one-shot start fence guards the Exec Go
 //! `sendmsg` and each `cont` poll (A1). Reads are never fenced.
+//!
+//! Before `Started` (negotiation: prelaunch handshake, KVM observation,
+//! `Status` and `cont`) each write/flush/shutdown poll takes the start
+//! operation's shared generation section (ADR 0101 A.6) for that one poll,
+//! after every guard the caller took first. Every refusal here happens before
+//! any byte reaches the stream and says so ([`unwritten`]).
 #![forbid(unsafe_code)]
 
 use std::{
@@ -16,7 +22,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
-    vm::linux_test_admission::{Refusal, Result},
+    service::linux_test_installed::peer::{OperationContext, use_time::effect_section},
+    vm::{
+        linux_test_admission::{Refusal, Result},
+        qmp::test_vm_start::unwritten,
+    },
 };
 
 pub(in crate::vm) trait WriteFence: Send + Sync + 'static {
@@ -27,8 +37,8 @@ pub(in crate::vm) trait WriteFence: Send + Sync + 'static {
 }
 
 enum Slot {
-    /// Pre-`cont` negotiation under the fence's own effect guard.
-    Negotiation,
+    /// Pre-`cont` negotiation under the start operation's per-poll section.
+    Negotiation(Option<OperationContext>),
     /// The post-`Started` default: nothing bound, every write refused.
     RefuseWrites,
     Bound(Arc<dyn WriteFence>),
@@ -75,12 +85,16 @@ impl StopFenceRegistry {
         self.0.lock().ok()?.start.remove(&boot)
     }
 
-    pub(super) fn open(&self, boot: BootIdentity) -> Result<()> {
+    pub(in crate::vm) fn open(
+        &self,
+        boot: BootIdentity,
+        operation: Option<OperationContext>,
+    ) -> Result<()> {
         let mut slots = self.0.lock().map_err(|_| Refusal::Binding)?;
         if slots.live.contains_key(&boot) {
             return Err(Refusal::Binding);
         }
-        slots.live.insert(boot, Slot::Negotiation);
+        slots.live.insert(boot, Slot::Negotiation(operation));
         Ok(())
     }
 
@@ -98,28 +112,32 @@ impl StopFenceRegistry {
     }
 
     fn acquire(&self, boot: BootIdentity) -> io::Result<Option<Box<dyn Send>>> {
-        let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "write fenced");
         let fence = {
-            let slots = self.0.lock().map_err(|_| refused())?;
+            let slots = self.0.lock().map_err(|_| unwritten())?;
             match slots.live.get(&boot) {
-                Some(Slot::Negotiation) => return Ok(None),
+                Some(Slot::Negotiation(operation)) => {
+                    let operation = operation.clone();
+                    drop(slots);
+                    let section = effect_section(operation.as_ref()).map_err(|_| unwritten())?;
+                    return Ok(Some(Box::new(section)));
+                }
                 Some(Slot::Bound(fence)) => Arc::clone(fence),
-                Some(Slot::RefuseWrites) | None => return Err(refused()),
+                Some(Slot::RefuseWrites) | None => return Err(unwritten()),
             }
         };
-        fence.acquire().map(Some)
+        fence.acquire().map(Some).map_err(|_| unwritten())
     }
 }
 
 /// The monitor stream as handed to `Qmp`; every write poll reads its slot.
-pub(super) struct FencedStream<S> {
+pub(in crate::vm) struct FencedStream<S> {
     inner: S,
     boot: BootIdentity,
     slots: StopFenceRegistry,
 }
 
 impl<S> FencedStream<S> {
-    pub(super) fn new(inner: S, boot: BootIdentity, slots: StopFenceRegistry) -> Self {
+    pub(in crate::vm) fn new(inner: S, boot: BootIdentity, slots: StopFenceRegistry) -> Self {
         Self { inner, boot, slots }
     }
 }

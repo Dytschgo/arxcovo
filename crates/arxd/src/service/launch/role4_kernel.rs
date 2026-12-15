@@ -16,8 +16,10 @@ use crate::service::{
     linux_test_installed::{
         actor::native::serve_registered,
         peer::{
-            Latch, PeerSeen, ROSTER_MAX, Revocation, Sender, actor_task, bracketed_roster,
-            check_supervisor_peer, filter_evidence, lock_until,
+            IssuerView, Latch, PeerSeen, ROSTER_MAX, Revocation, Sender, actor_task,
+            bracketed_roster, check_supervisor_peer, filter_evidence,
+            generation::{GenerationReader, link_revocation},
+            lock_until,
             registered::{
                 LinkAuthority, LinkFacts, MANAGER_BUDGET, manager_cutoff, publish_link, socket_live,
             },
@@ -40,7 +42,7 @@ use rustix::{
 };
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -321,7 +323,9 @@ pub(crate) struct LiveLink {
     own: OwnedFd,
     monitor: ExecMonitor,
     supervisor_monitor: ExecMonitor,
-    generation: (OwnedFd, (u64, u64, u64)),
+    generation: GenerationReader,
+    /// The issuer view the authority channel pinned from its first verified grant.
+    view: OnceLock<IssuerView>,
     /// The no-follow `O_PATH` pin of this actor's own `actor/process` leaf.
     leaf_pin: OwnedFd,
     leaf: (u64, u64, u64),
@@ -457,7 +461,12 @@ impl LiveLink {
             own: pidfd_open(getpid(), PidfdFlags::empty())?,
             monitor,
             supervisor_monitor,
-            generation: (object, confirmed.generation_object),
+            generation: GenerationReader::adopt(
+                object,
+                confirmed.generation_object,
+                confirmed.generation,
+            )?,
+            view: OnceLock::new(),
             leaf_pin,
             leaf: a.leaf,
             control_group,
@@ -494,12 +503,7 @@ impl LiveLink {
             && leaf_identity(&self.leaf_pin) == Some(self.leaf)
             && live(&self.monitor)
             && live(&self.supervisor_monitor)
-            && launch_uapi::check_received(
-                self.generation.0.as_fd(),
-                CellKind::Generation,
-                self.generation.1,
-            )
-            .is_ok_and(|generation| generation == self.facts.generation)
+            && self.generation.live()
             && net::is_unix_seqpacket(&self.socket)
             && net::pidfd_live(&self.parent)
     }
@@ -568,11 +572,24 @@ impl LinkAuthority for LiveLink {
     }
 
     fn revocation(&self) -> Arc<dyn Revocation> {
-        Arc::new(self.latch.clone())
+        link_revocation(self.latch.clone(), self.generation.clone())
+    }
+
+    fn generation(&self) -> Option<GenerationReader> {
+        Some(self.generation.clone())
+    }
+
+    fn issuer_view(&self) -> Option<IssuerView> {
+        self.view.get().copied()
+    }
+
+    fn pin_issuer_view(&self, view: IssuerView) -> bool {
+        *self.view.get_or_init(|| view) == view
     }
 
     fn invalidate(&self) {
         self.latch.trip();
+        self.generation.retire();
     }
 }
 

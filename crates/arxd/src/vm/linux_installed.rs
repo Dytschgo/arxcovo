@@ -101,7 +101,15 @@ pub(crate) trait ActorRpc: Send + Sync {
 /// are the descriptors that arrived with the request; the server decides whether that exact
 /// call may carry them and refuses otherwise.
 pub(crate) trait JournalServer: Send + Sync {
-    fn serve(&self, scope: &Scope, body: &[u8], fds: Vec<OwnedFd>) -> Vec<u8>;
+    /// `scope` is the nested frame's scope, already bound to the outer request, and `cutoff`
+    /// its deadline, never later than the outer request's (ADR 0101 A.5).
+    fn serve(
+        &self,
+        scope: &Scope,
+        cutoff: std::time::Instant,
+        body: &[u8],
+        fds: Vec<OwnedFd>,
+    ) -> Vec<u8>;
 }
 
 /// Actor-side guest link state per boot: the receiver of the backend's monitored guest stream.
@@ -135,6 +143,9 @@ pub(crate) struct ActorChannel {
     io: Arc<Mutex<Io>>,
     watch: Arc<OwnedFd>,
     serving: Arc<AtomicBool>,
+    /// The served request's own scope and deadline: the local registered session state every
+    /// nested journal request is bound to (ADR 0101 A.5).
+    served: Arc<Mutex<Option<(Scope, u64)>>>,
     clock: Arc<PairedClock>,
 }
 
@@ -149,6 +160,7 @@ impl ActorChannel {
             io: Arc::new(Mutex::new(Io { stream, session })),
             watch,
             serving: Arc::default(),
+            served: Arc::default(),
             clock,
         })
     }
@@ -181,6 +193,8 @@ impl ActorChannel {
             };
             let now = self.now()?;
             io.session.accept(&frame, now)?;
+            *self.served.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((frame.scope, frame.deadline_mono_ms));
             self.serving.store(true, Ordering::SeqCst);
             return Ok(Some(frame));
         }
@@ -189,6 +203,7 @@ impl ActorChannel {
     pub(crate) fn reply(&self, request: &Frame, verb: Verb, body: Vec<u8>) -> Result<()> {
         let mut io = self.io();
         self.serving.store(false, Ordering::SeqCst);
+        *self.served.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let reply = io
             .session
             .next(verb, request.scope, request.deadline_mono_ms, body)?;
@@ -196,9 +211,14 @@ impl ActorChannel {
     }
 
     /// One nested `Journal` request while a service request is served; `fds` ride on it.
+    ///
+    /// The frame repeats the served request's own scope (never a fabricated one); a
+    /// transition carries its target revision as the expected revision. Its deadline is the
+    /// earlier of `NESTED` and the served request's deadline, the stream's own bound is
+    /// restored afterwards, and the reply must echo that scope and deadline in time.
     pub(crate) fn journal(
         &self,
-        scope: Scope,
+        revision: Option<u64>,
         body: Vec<u8>,
         fds: &[BorrowedFd<'_>],
     ) -> Result<Vec<u8>> {
@@ -206,21 +226,36 @@ impl ActorChannel {
             self.serving.load(Ordering::SeqCst),
             "journal outside a served request"
         );
+        let (served, outer) = (*self.served.lock().unwrap_or_else(PoisonError::into_inner))
+            .ok_or_else(|| anyhow::anyhow!("journal outside a served request"))?;
+        let scope = Scope {
+            expected_revision: revision.unwrap_or(served.expected_revision),
+            ..served
+        };
         let mut io = self.io();
         let now = self.now()?;
+        ensure!(now < outer, "served request expired");
         let deadline = now
             .checked_add(u64::try_from(NESTED.as_millis())?)
-            .ok_or_else(|| anyhow::anyhow!("journal deadline overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("journal deadline overflow"))?
+            .min(outer);
         let request = io.session.next(Verb::Journal, scope, deadline, body)?;
+        let previous = io.stream.until();
+        let bound = std::time::Instant::now() + Duration::from_millis(deadline - now);
         io.stream
-            .set_until(Some(std::time::Instant::now() + NESTED));
+            .set_until(Some(previous.map_or(bound, |p| p.min(bound))));
         let reply =
             lane::send_frame(&io.stream, &request, fds).and_then(|()| recv_frame(&mut io.stream));
-        io.stream.set_until(None);
+        io.stream.set_until(previous);
         let (reply, carried) = reply?;
-        io.session.accept(&reply, self.now()?)?;
+        let now = self.now()?;
+        ensure!(now < deadline, "journal reply after its cutoff");
+        io.session.accept(&reply, now)?;
         ensure!(
-            reply.verb == Verb::JournalReply && carried.is_empty(),
+            reply.verb == Verb::JournalReply
+                && carried.is_empty()
+                && reply.scope == scope
+                && reply.deadline_mono_ms == deadline,
             "unexpected journal reply"
         );
         Ok(reply.body)

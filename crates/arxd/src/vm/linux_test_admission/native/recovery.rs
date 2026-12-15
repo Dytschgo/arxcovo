@@ -151,10 +151,11 @@ impl NativeLinuxFence {
             if e.leaf.foreign().is_some() {
                 return Err(DENY);
             }
-            let (scope, epoch) = (
-                self.parts.issuer.scope()?,
-                self.parts.producers.writer()?.epoch,
-            );
+            let scope = {
+                let _op = self.entered()?;
+                self.parts.issuer.scope()?
+            };
+            let epoch = self.parts.producers.writer()?.epoch;
             LeafEmptyEvidence::observe(e.leaf.dir(), e.leaf.identity(), &scope, epoch, state)
         };
         if observed.is_err() {

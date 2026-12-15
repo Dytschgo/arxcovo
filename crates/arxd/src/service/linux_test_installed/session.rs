@@ -130,18 +130,35 @@ impl ActorSession {
         // One fresh absolute deadline, installed before the write and kept through the
         // reply; never one left over from an earlier call.
         stream.set_until(Some(Instant::now() + timeout));
-        write_frame(
-            stream,
-            &session.next(verb, scope, self.deadline(timeout)?, body)?,
-        )?;
+        let deadline = self.deadline(timeout)?;
+        write_frame(stream, &session.next(verb, scope, deadline, body)?)?;
         loop {
             let (frame, fds) = recv_frame(stream)?;
-            session.accept(&frame, self.now()?)?;
+            let now = self.now()?;
+            session.accept(&frame, now)?;
             if frame.verb != Verb::Journal {
                 ensure!(fds.is_empty(), "actor reply carried descriptors");
                 return Ok(frame);
             }
-            let answer = journal.map_or_else(Vec::new, |j| j.serve(&frame.scope, &frame.body, fds));
+            // ADR 0101 A.5: a nested journal request repeats this request's scope (its own
+            // expected revision aside) and never outlives this request's deadline.
+            let bound = Scope {
+                expected_revision: scope.expected_revision,
+                ..frame.scope
+            } == scope;
+            ensure!(
+                bound && frame.deadline_mono_ms <= deadline,
+                "nested journal outside its request"
+            );
+            let cutoff =
+                Instant::now() + Duration::from_millis(frame.deadline_mono_ms.saturating_sub(now));
+            let answer = journal.map_or_else(Vec::new, |j| {
+                j.serve(&frame.scope, cutoff, &frame.body, fds)
+            });
+            ensure!(
+                self.now()? < frame.deadline_mono_ms,
+                "journal answer after its cutoff"
+            );
             let reply = session.next(
                 Verb::JournalReply,
                 frame.scope,

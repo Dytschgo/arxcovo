@@ -309,6 +309,17 @@ impl Rig {
         start: Option<Arc<dyn WriteFence>>,
         ms: u64,
     ) {
+        self.scope_op(route, start, ms, None);
+    }
+
+    /// As [`Self::scope_ms`], carrying one operation context (ADR 0101 A.3).
+    pub(in crate::vm) fn scope_op(
+        &self,
+        route: ReleaseRouteKind,
+        start: Option<Arc<dyn WriteFence>>,
+        ms: u64,
+        operation: Option<crate::service::linux_test_installed::peer::OperationContext>,
+    ) {
         let deadline = Instant::now() + Duration::from_millis(ms);
         let cancel = Shutdown::default();
         let scope = RequestScope {
@@ -316,7 +327,7 @@ impl Rig {
             deadline,
             route,
             start,
-            context: None,
+            context: operation,
         };
         self.fence.scope_request(Some(scope));
     }

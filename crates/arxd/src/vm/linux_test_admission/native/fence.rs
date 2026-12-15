@@ -28,7 +28,7 @@ use super::{
 use crate::{
     service::{
         Shutdown,
-        linux_test_installed::peer::{OperationContext, Purpose},
+        linux_test_installed::peer::{OperationContext, Purpose, ScopeGuard},
     },
     vm::{
         linux_cgroup_controls::{ControlFence, HeldCgroup},
@@ -74,12 +74,12 @@ impl FenceParts {
 /// One operation's request: cancellation, cutoff, release mode and the
 /// start fence that guards each Go `sendmsg` and `cont` poll (A1).
 ///
-/// `context` is the ADR 0101 A operation context entered when the request
-/// was scoped: its original registration, generation, attempt and issuer
-/// view. A scoped context is checked at every gate (cancellation,
-/// revocation, its shared cutoff) and must be a well-formed guest operation
-/// bound to an issuer view; an enrollment-only context never authorizes
-/// guest use. C4 enters it for every guest operation.
+/// `context` is the operation's one non-renewable ADR 0101 A context: its
+/// original registration, generation, request, attempt and issuer view. A
+/// scoped context is checked at every gate (cancellation, revocation, its
+/// shared cutoff) and must be a well-formed guest operation bound to an
+/// issuer view; an enrollment-only context never authorizes guest use. C4
+/// enters it around every issuer call and local effect of the operation.
 #[derive(Clone)]
 pub(in crate::vm) struct RequestScope {
     pub(in crate::vm) cancel: Shutdown,
@@ -198,6 +198,19 @@ impl NativeLinuxFence {
         self.shared.request.lock().ok()?.clone()
     }
 
+    /// The current request's operation context, if any.
+    pub(in crate::vm) fn operation(&self) -> Option<OperationContext> {
+        self.request().and_then(|request| request.context)
+    }
+
+    /// Enters the current operation's context on this thread for synchronous issuer
+    /// calls, so nested exchanges inherit its binding and earliest cutoff.
+    pub(super) fn entered(&self) -> Result<Option<ScopeGuard>> {
+        self.operation()
+            .map(|op| op.enter().map_err(|_| Refusal::Binding))
+            .transpose()
+    }
+
     /// Fails closed once any clock sample failed or regressed.
     pub(super) fn sample(&self) -> Result<ClockReading> {
         let (last, failed) = self.clock.get();
@@ -263,6 +276,7 @@ impl NativeLinuxFence {
     }
 
     pub(super) fn authority(&self) -> Result<LedgerAuthority> {
+        let _op = self.entered()?;
         Ok(LedgerAuthority {
             scope: self.parts.issuer.scope()?,
             storage_writer: self.parts.producers.writer()?,
@@ -307,7 +321,10 @@ impl NativeLinuxFence {
         if binding.owner != query.owner || binding.subject != query.subject {
             return Err(Refusal::Binding);
         }
-        let ends = self.parts.issuer.derive_endpoints(&binding)?;
+        let ends = {
+            let _op = self.entered()?;
+            self.parts.issuer.derive_endpoints(&binding)?
+        };
         let candidate: CgroupRootCandidate = self.parts.producers.cgroup_root(&binding)?;
         let fence = GuestWriterFence(Arc::clone(&self.shared));
         let (controls, leaf, path) = verify_root(candidate, &binding, fence)?;

@@ -77,18 +77,19 @@ impl ActorJournalProxy {
         }
     }
 
+    /// One nested call bound to the served request (ADR 0101 A.5): the channel supplies that
+    /// request's own scope and caps the deadline by it; a transition names its revision.
     fn send(&self, call: &JournalCall, fds: &[BorrowedFd<'_>]) -> AdmitResult<JournalReply> {
         let body = serde_json::to_vec(call).map_err(|_| Refusal::GateClosed)?;
-        let scope = Scope {
-            transaction: self.invocation,
-            operation: self.invocation,
-            attempt: 1,
-            writer_generation: 1,
-            expected_revision: 1,
+        let revision = match call {
+            JournalCall::Transition { target, .. } => {
+                Some(u64::try_from(target.2).map_err(|_| Refusal::Ledger)?)
+            }
+            _ => None,
         };
         let reply = self
             .channel
-            .journal(scope, body, fds)
+            .journal(revision, body, fds)
             .map_err(|_| Refusal::GateClosed)?;
         serde_json::from_slice(&reply).map_err(|_| Refusal::GateClosed)
     }
@@ -273,6 +274,37 @@ impl GuestJournal for ActorJournalProxy {
 pub(crate) struct ServiceLedger {
     journal: Arc<dyn GuestJournal>,
     auth: Box<LedgerAuthority>,
+    live: Arc<dyn LiveAuthorization>,
+}
+
+/// The service's live authorization of its pair's generation (ADR 0101 A.5): one journal
+/// effect runs only while the generation is live, serialized with its revocation.
+pub(crate) trait LiveAuthorization: Send + Sync {
+    /// Runs `apply` once if live before `until`; `false` if it did not run.
+    fn authorize(&self, until: Instant, apply: &mut dyn FnMut()) -> bool;
+}
+
+impl LiveAuthorization
+    for crate::service::linux_test_installed::peer::generation::GenerationWriter
+{
+    fn authorize(&self, until: Instant, apply: &mut dyn FnMut()) -> bool {
+        Self::authorize(self, until, apply).is_ok()
+    }
+}
+
+/// Test ledgers' generation: always live.
+#[cfg(test)]
+struct AlwaysLive;
+
+#[cfg(test)]
+impl LiveAuthorization for AlwaysLive {
+    fn authorize(&self, until: Instant, apply: &mut dyn FnMut()) -> bool {
+        let live = Instant::now() < until;
+        if live {
+            apply();
+        }
+        live
+    }
 }
 
 impl ServiceLedger {
@@ -280,7 +312,21 @@ impl ServiceLedger {
     /// and authority; until it lands only tests compose a ledger.
     #[cfg(test)]
     pub(in crate::vm) fn new(journal: Arc<dyn GuestJournal>, auth: Box<LedgerAuthority>) -> Self {
-        Self { journal, auth }
+        Self::authorized(journal, auth, Arc::new(AlwaysLive))
+    }
+
+    /// A ledger whose every journal effect is serialized with `live`.
+    #[cfg(test)]
+    pub(in crate::vm) fn authorized(
+        journal: Arc<dyn GuestJournal>,
+        auth: Box<LedgerAuthority>,
+        live: Arc<dyn LiveAuthorization>,
+    ) -> Self {
+        Self {
+            journal,
+            auth,
+            live,
+        }
     }
 }
 
@@ -499,12 +545,42 @@ impl GuestJournalServer {
     }
 }
 
-impl JournalServer for GuestJournalServer {
-    fn serve(&self, _: &Scope, body: &[u8], fds: Vec<OwnedFd>) -> Vec<u8> {
-        let received = Instant::now();
-        let reply = serde_json::from_slice(body).map_or(JournalReply::Refused, |call| {
-            self.apply(received, call, fds)
+impl GuestJournalServer {
+    /// A transition must name exactly the expected revision its frame carries; every call
+    /// runs only before the cutoff and under the generation's live authorization.
+    fn apply_bound(
+        &self,
+        received: Instant,
+        (scope, cutoff): (&Scope, Instant),
+        call: JournalCall,
+        fds: Vec<OwnedFd>,
+    ) -> JournalReply {
+        if let JournalCall::Transition { target, .. } = &call
+            && u64::try_from(target.2).ok() != Some(scope.expected_revision)
+        {
+            return JournalReply::Refused;
+        }
+        let mut once = Some((call, fds));
+        let mut reply = None;
+        let authorized = self.ledger.live.authorize(cutoff, &mut || {
+            if let Some((call, fds)) = once.take() {
+                reply = Some(self.apply(received, call, fds));
+            }
         });
+        match reply {
+            Some(reply) if authorized && Instant::now() < cutoff => reply,
+            _ => JournalReply::Refused,
+        }
+    }
+}
+
+impl JournalServer for GuestJournalServer {
+    fn serve(&self, scope: &Scope, cutoff: Instant, body: &[u8], fds: Vec<OwnedFd>) -> Vec<u8> {
+        let received = Instant::now();
+        let reply = match serde_json::from_slice(body) {
+            Ok(call) if received < cutoff => self.apply_bound(received, (scope, cutoff), call, fds),
+            _ => JournalReply::Refused,
+        };
         serde_json::to_vec(&reply).unwrap_or_default()
     }
 }
@@ -526,7 +602,7 @@ impl LedgerView for GuestJournalServer {
 struct RefusedJournal;
 
 impl JournalServer for RefusedJournal {
-    fn serve(&self, _: &Scope, _: &[u8], _: Vec<OwnedFd>) -> Vec<u8> {
+    fn serve(&self, _: &Scope, _: Instant, _: &[u8], _: Vec<OwnedFd>) -> Vec<u8> {
         serde_json::to_vec(&JournalReply::Refused).unwrap_or_default()
     }
 }

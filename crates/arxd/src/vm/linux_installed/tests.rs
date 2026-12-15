@@ -52,7 +52,7 @@ fn nested_journal_outside_a_served_request_refuses_without_io() {
         clock,
     )
     .unwrap();
-    assert!(channel.journal(Scope::default(), Vec::new(), &[]).is_err());
+    assert!(channel.journal(None, Vec::new(), &[]).is_err());
     service.set_nonblocking(true).unwrap();
     let mut byte = [0; 1];
     let err = service.read(&mut byte).unwrap_err();

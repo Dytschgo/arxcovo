@@ -388,11 +388,14 @@ impl NativeLinuxFence {
             e.placement = Placement::Unregistered(child);
             return Err(Refusal::Child);
         };
-        let token: ChildToken = match self
-            .parts
-            .issuer
-            .register_spawned_child(binding, child, policy)
-        {
+        let registered = match self.entered() {
+            Ok(_op) => self
+                .parts
+                .issuer
+                .register_spawned_child(binding, child, policy),
+            Err(reason) => Err((reason, child)),
+        };
+        let token: ChildToken = match registered {
             Ok(token) => token,
             Err((reason, child)) => {
                 e.placement = Placement::Unregistered(child);
