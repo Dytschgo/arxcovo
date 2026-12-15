@@ -377,3 +377,25 @@ fn a_record_for_other_service_ids_is_refused() {
         "the file is not owned by the recorded service IDs"
     );
 }
+
+#[test]
+fn exact_acl_rejects_a_masked_extra_entry_and_wrong_qualifier() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let (root, pin, bytes) = published(tmp.path(), &record(me(), me()));
+    let mut extra = record_acl(me().0).to_vec();
+    // A named group with write permission. The read-only mask suppresses it.
+    extra.splice(28..28, [8, 0, 2, 0, 42, 0, 0, 0]);
+    for acl in [extra, record_acl(me().0 + 1).to_vec()] {
+        fs::fsetxattr(&pin, ACCESS, &acl, XattrFlags::empty()).unwrap();
+        assert_eq!(fs::fstat(&pin).unwrap().st_mode & 0o7777, 0o440);
+        assert!(!reopened(&root, &pin, &bytes, me()));
+    }
+    fs::fsetxattr(&pin, ACCESS, &record_acl(me().0), XattrFlags::empty()).unwrap();
+    assert!(reopened(&root, &pin, &bytes, me()));
+}
+
+#[path = "tests/accepted.rs"]
+mod accepted;

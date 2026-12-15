@@ -7,7 +7,8 @@
 use super::*;
 use crate::service::{
     launch::issuer_ready::{
-        IssuerReadyProof, MAX_LEN, birth_id, decode_challenge, encode_ready, kernel::KernelChannel,
+        IssuerReadyProof, MAX_LEN, PUBLICATION_CLOSED, birth_id, decode_challenge, encode_ready,
+        kernel::KernelChannel,
     },
     linux_test_installed::{
         clock::KernelClock,
@@ -76,7 +77,7 @@ struct Fixture {
     on_revalidate: Option<OnRevalidate>,
 }
 
-struct FixturePair<'c>(&'c Fixture);
+struct FixturePair<'c>(std::borrow::Cow<'c, Fixture>);
 
 impl PairAuthority for FixturePair<'_> {
     fn facts(&self) -> PairFacts {
@@ -261,7 +262,7 @@ fn accept(
     thread::scope(|scope| {
         route.accept_registered(
             scope,
-            Box::new(FixturePair(fixture)),
+            Box::new(FixturePair(std::borrow::Cow::Borrowed(fixture))),
             deployment,
             &Arc::default(),
             |_| Ok(()),
@@ -431,7 +432,7 @@ fn provisional_with(
     let refused = thread::scope(|scope| {
         route.accept_registered(
             scope,
-            Box::new(FixturePair(fixture)),
+            Box::new(FixturePair(std::borrow::Cow::Borrowed(fixture))),
             &|| Ok(LIVE),
             stop,
             |mut session| {
@@ -799,7 +800,7 @@ fn cancelled_open_retires_its_listener_without_enrolling() {
     let result = thread::scope(|scope| {
         route.accept_registered(
             scope,
-            Box::new(FixturePair(&fixture)),
+            Box::new(FixturePair(std::borrow::Cow::Borrowed(&fixture))),
             &|| Ok(LIVE),
             &Arc::new(AtomicBool::new(true)),
             |_| Ok(()),
@@ -904,19 +905,27 @@ fn open_provisional_then<'c>(
     fixture: &'c Fixture,
     after: AfterGrant,
 ) -> Open<'c> {
+    open_pair(
+        scope,
+        base,
+        FixturePair(std::borrow::Cow::Borrowed(fixture)),
+        after,
+    )
+}
+
+fn open_pair<'c>(
+    scope: impl ResponderScope<'c>,
+    base: &Path,
+    pair: FixturePair<'c>,
+    after: AfterGrant,
+) -> Open<'c> {
     let route = route(base);
     let path = socket(base);
     let (tx, rx) = mpsc::channel();
     let (go, wait) = mpsc::channel();
     let lanes = thread::spawn(move || actor_then(&path, grant_request(1), &wait, &tx, after));
     let session = route
-        .accept_registered(
-            scope,
-            Box::new(FixturePair(fixture)),
-            &|| Ok(LIVE),
-            &Arc::default(),
-            Ok,
-        )
+        .accept_registered(scope, Box::new(pair), &|| Ok(LIVE), &Arc::default(), Ok)
         .unwrap();
     go.send(()).unwrap();
     // The grant-only responder served the actor's issuer-open read before record 10.
@@ -1426,10 +1435,7 @@ fn a_lane_or_the_responder_lost_before_the_proof_refuses_it() {
             let far = actor.join().unwrap();
             let error = format!("{error:#}");
             assert!(error.contains(loss.refusal()), "{loss:?}: {error}");
-            assert!(
-                !error.contains(crate::service::launch::issuer_ready::PUBLICATION_CLOSED),
-                "{loss:?}: {error}"
-            );
+            assert!(!error.contains(PUBLICATION_CLOSED), "{loss:?}: {error}");
             assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
             assert!(open.session.ready.is_none(), "{loss:?}: no bound session");
             assert_eq!(open.close().after, 0, "{loss:?}: nothing after the refusal");
@@ -1440,7 +1446,7 @@ fn a_lane_or_the_responder_lost_before_the_proof_refuses_it() {
 
 /// Fix 1/3 #1: a proof does not outlive its provisional session. Losing any one lane or the
 /// grant responder after the proof was minted, with the pair and the registration socket
-/// still live, is an invalid proof at the join (never `crate::service::launch::issuer_ready::PUBLICATION_CLOSED`) and retires.
+/// still live, is an invalid proof at the join (never `PUBLICATION_CLOSED`) and retires.
 #[test]
 fn a_lane_or_the_responder_lost_after_the_proof_fails_the_join() {
     if getuid().is_root() {
@@ -1471,10 +1477,7 @@ fn a_lane_or_the_responder_lost_after_the_proof_fails_the_join() {
                     .unwrap()
             );
             assert!(refused.contains(loss.refusal()), "{loss:?}: {refused}");
-            assert!(
-                !refused.contains(crate::service::launch::issuer_ready::PUBLICATION_CLOSED),
-                "{loss:?}: {refused}"
-            );
+            assert!(!refused.contains(PUBLICATION_CLOSED), "{loss:?}: {refused}");
             assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
             drop(open.route);
             assert_eq!(open.lanes.join().unwrap().after, 0, "{loss:?}");
@@ -1484,7 +1487,7 @@ fn a_lane_or_the_responder_lost_after_the_proof_fails_the_join() {
 }
 
 /// Fix 1/3 #3: the join's manager wait is bounded by the proof's cutoff, and what changes
-/// during it is an invalid proof, never `crate::service::launch::issuer_ready::PUBLICATION_CLOSED`: the cutoff passing while the manager
+/// during it is an invalid proof, never `PUBLICATION_CLOSED`: the cutoff passing while the manager
 /// is slow, or a duplicate record 11 queued meanwhile.
 #[test]
 fn what_changes_during_the_join_revalidation_is_an_invalid_proof() {
@@ -1551,10 +1554,7 @@ fn what_changes_during_the_join_revalidation_is_an_invalid_proof() {
                 "record after 11"
             };
             assert!(refused.contains(expected), "{expire}: {refused}");
-            assert!(
-                !refused.contains(crate::service::launch::issuer_ready::PUBLICATION_CLOSED),
-                "{expire}: {refused}"
-            );
+            assert!(!refused.contains(PUBLICATION_CLOSED), "{expire}: {refused}");
             assert!(fixture.retired.load(Ordering::SeqCst));
             drop(open.route);
             assert_eq!(open.lanes.join().unwrap().after, 0);
@@ -1732,4 +1732,37 @@ fn a_substituted_record_refuses_the_join() {
         assert!(refused.contains("enrollment"), "{refused}");
         assert!(fixture.retired.load(Ordering::SeqCst));
     });
+}
+
+/// A real actor route with three lanes, a retained registration and an owned pair.
+pub(in crate::service::linux_test_installed) fn join_for_publication<T>(
+    base: &Path,
+    retired: Arc<AtomicBool>,
+    retire_fails: bool,
+    witness: impl FnOnce(&ActorSession) -> Result<Witnessed<T>>,
+) -> Result<(ActorRoute, Joined<'static, T>, OwnedFd)> {
+    let fixture = Fixture {
+        retired,
+        retire_fails,
+        ..Fixture::default()
+    };
+    let far = registration_pair(&fixture);
+    let mut open = open_pair(
+        OwnedResponder,
+        base,
+        FixturePair(std::borrow::Cow::Owned(fixture)),
+        Box::new(|_| {}),
+    );
+    let actor = thread::spawn(move || {
+        let ten = receive_ten(&far);
+        net::send(&far, &ready_for(&ten), &[]).unwrap();
+        far
+    });
+    let stop = AtomicBool::new(false);
+    let proof = open.issuer_ready(&|| Ok(LIVE), &stop)?;
+    let far = actor.join().unwrap();
+    let joined = open
+        .route
+        .join(open.session, proof, &|| Ok(LIVE), &stop, witness)?;
+    Ok((open.route, joined, far))
 }

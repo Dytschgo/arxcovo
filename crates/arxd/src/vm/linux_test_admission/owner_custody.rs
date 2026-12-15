@@ -278,9 +278,6 @@ impl EndpointProof {
 }
 
 #[cfg(test)]
-mod census;
-
-#[cfg(test)]
 pub(in crate::vm) mod fixtures;
 
 #[cfg(all(

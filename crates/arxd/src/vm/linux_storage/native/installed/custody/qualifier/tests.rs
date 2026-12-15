@@ -70,6 +70,7 @@ impl Fx {
             requests,
         });
         let custody = Arc::new(InstalledStorageCustody {
+            grant_requests: std::sync::atomic::AtomicUsize::default(),
             pending: Mutex::new(None),
             bound,
             descriptors: std::sync::Weak::new(),
@@ -91,6 +92,7 @@ impl Fx {
 
 fn unbound() -> InstalledStorageCustody {
     InstalledStorageCustody {
+        grant_requests: std::sync::atomic::AtomicUsize::default(),
         pending: Mutex::new(None),
         bound: OnceLock::new(),
         descriptors: std::sync::Weak::new(),
@@ -240,4 +242,25 @@ fn writer_grants_follow_turnover_without_a_rebuild() {
     assert_eq!(cell.current(), Ok(grant(2, 2)));
     fx.writer.turn_over(None).unwrap();
     assert!(cell.current().is_err());
+}
+
+impl InstalledStorageCustody {
+    pub(in crate::vm) fn ledger_fixture(store: Arc<VmStore>, epoch: Option<u8>) -> Self {
+        let custody = unbound();
+        if let Some(seed) = epoch {
+            let writer = PublishedWriter::bootstrapped(binding(seed, 1), live()).unwrap();
+            let (requests, _) = mpsc::sync_channel(1);
+            assert!(
+                custody
+                    .bound
+                    .set(Bound {
+                        writer,
+                        store,
+                        requests
+                    })
+                    .is_ok()
+            );
+        }
+        custody
+    }
 }

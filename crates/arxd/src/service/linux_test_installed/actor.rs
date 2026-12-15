@@ -424,8 +424,7 @@ pub(crate) mod native {
 
     /// The retained actor body. Role 4 enters it only after B1 registration confirmed the
     /// fresh launch ID and published `link` (D2-2 PR C2/C3). After its `issuer-ready`
-    /// acknowledgement (C5) the provisional session always ends refused at the join until
-    /// PR D.
+    /// acknowledgement the actor still refuses while TEST publication is closed.
     pub(crate) fn serve_registered(link: &Arc<dyn LinkAuthority>) -> i32 {
         let Ok(_owner) = own_status().and_then(|s| check_actor_status(&s)) else {
             return EXIT_REFUSED;
@@ -555,8 +554,8 @@ pub(crate) mod native {
     /// connect, the manager included, before any byte, with its original peer pidfd
     /// retained; the control lane must be enrolled into the same session), opens the issuer
     /// under a bounded enrollment-only context, answers `issuer-ready` (records 10–11, C5)
-    /// and then refuses at the join: neither dispatch, guest custody, the qualifier host nor
-    /// the control reader starts before PR D.
+    /// and refuses while TEST publication is closed, before starting dispatch, guest
+    /// custody, the qualifier host or the control reader.
     pub(super) fn serve_on(
         link: &dyn LinkAuthority,
         owner_runtime: &Path,

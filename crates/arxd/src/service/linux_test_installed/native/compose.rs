@@ -10,7 +10,8 @@
 use super::{
     super::{
         authority::{
-            ActorRoute, DeploymentNow, Joined, OwnedResponder, RouteConfig, Witnessed, with_cleanup,
+            ActorRoute, DeploymentNow, Joined, OwnedResponder, RouteConfig, Witnessed, both,
+            with_cleanup,
         },
         clock::{KernelClock, PairedClock},
         grants::{self, GrantKind, GrantRegistry},
@@ -19,7 +20,7 @@ use super::{
         runtime::InstalledTestEffects,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
-    ActorSession, InstalledClock, NativeInstalledEffects, QualifierCustody, QualifierInputs,
+    ActorSession, InstalledClock, LiveWitnesses, NativeInstalledEffects, QualifierCustody,
     SessionParts, VmController,
     actor_slot::ActorSlot,
     deployment::{StagedDeployment, profile_pins, qualify_storage},
@@ -43,7 +44,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     path::Path,
     sync::{
-        Arc, PoisonError,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -176,7 +177,7 @@ impl StagedRoute {
         effects: &NativeInstalledEffects,
         controller: &VmController<InstalledClock>,
         opening_stop: &Arc<AtomicBool>,
-    ) -> Result<ActorRoute> {
+    ) -> Result<()> {
         let state = effects
             .qualifier_dir
             .parent()
@@ -194,7 +195,7 @@ impl StagedRoute {
         let live = match pair.live_authorization() {
             Ok(live) => live,
             Err(error) => {
-                let cleanup = pair.retire().and(route.retire());
+                let cleanup = both(pair.retire(), route.retire());
                 return Err(with_cleanup(error, cleanup));
             }
         };
@@ -220,78 +221,15 @@ impl StagedRoute {
                 })
             },
         );
-        let published = joined.and_then(|Joined { session, witness }| {
-            publish(publication_gate, (session, witness), |session, p3| {
-                self.steps(effects, session, p3)
-            })
-        });
-        match published {
-            Ok(()) => Ok(route),
-            Err(error) => {
-                let listener = route
-                    .retire()
-                    .context("listener cleanup incomplete after actor refusal");
-                Err(with_cleanup(error, listener))
-            }
-        }
-    }
-
-    /// The publication steps of one joined session, in order, each with its undo. The
-    /// route journal and the session parts are bound last.
-    fn steps<'a>(
-        &'a self,
-        effects: &'a NativeInstalledEffects,
-        session: Arc<ActorSession<'static>>,
-        p3: P3,
-    ) -> Result<Vec<Step<'a>>> {
-        ensure!(
-            effects.session.get().is_none() && !self.slot.is_bound(),
-            "actor route already bound"
-        );
-        let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
-        let stop = Arc::new(AtomicBool::new(false));
-        let P3 { journal, qualifier } = p3;
-        let parts: SessionParts = (Arc::clone(&session), Arc::clone(&grants), Arc::clone(&stop));
-        let (heartbeat, halt) = ((Arc::clone(&grants), Arc::clone(&stop)), Arc::clone(&stop));
-        let (slotted, closing) = (Arc::clone(&session), Arc::clone(&session));
-        Ok(vec![
-            Step::new(
-                move || {
-                    *effects
-                        .qualifier
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(qualifier);
-                    Ok(())
-                },
-                move || {
-                    effects
-                        .qualifier
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take();
-                },
-            ),
-            Step::new(
-                move || session.spawn_heartbeat(heartbeat.0, heartbeat.1),
-                move || {
-                    halt.store(true, Ordering::SeqCst);
-                    grants.close();
-                },
-            ),
-            // A slot that held a refused session keeps only that closed session: it can
-            // never be rebound and every call through it refuses.
-            Step::new(move || self.slot.bind(slotted), move || closing.close()),
-            Step::new(move || effects.live.bind_route_journal(journal), || {}),
-            Step::new(
-                move || {
-                    effects
-                        .session
-                        .set(parts)
-                        .map_err(|_| anyhow!("actor route already bound"))
-                },
-                || {},
-            ),
-        ])
+        let joined = joined.map_err(|error| with_cleanup(error, route.retire()))?;
+        publish(
+            effects,
+            &self.slot,
+            route,
+            joined,
+            publication_gate,
+            heartbeat,
+        )
     }
 
     fn route_config(&self, effects: &NativeInstalledEffects) -> Result<RouteConfig> {
@@ -300,7 +238,14 @@ impl StagedRoute {
             d.writer_epoch != [0; 16],
             "storage writer must bind before the actor route"
         );
-        ensure!(effects.session.get().is_none(), "actor route already bound");
+        ensure!(
+            effects
+                .session
+                .lock()
+                .map_err(|_| anyhow!("actor session lock"))?
+                .is_none(),
+            "actor route already bound"
+        );
         let enrollment = &effects.enrollment;
         let (installation, _) = self.deployment.stage().host();
         let boot = witness::host_boot_id()?;
@@ -321,8 +266,9 @@ impl StagedRoute {
 }
 
 /// P3 of one joined session: the attested ledger's journal server and the custody
-/// qualifier (its inputs bound). Nothing in it is published yet.
+/// qualifier and the refreshed admission sample. Nothing in it is published yet.
 struct P3 {
+    admission: LiveWitnesses,
     journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
     qualifier: Arc<dyn QualifierCustody>,
 }
@@ -352,9 +298,7 @@ impl P3Inputs<'_> {
         let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
         let journal = guest_journal_server(session.invocation(), self.boot, Some(ledger), leaves);
         let qualifier = self.custody.qualifier(&self.effects.qualifier_dir)?;
-        let _bound = QualifierInputs::from_custody(Arc::clone(&qualifier));
-        self.effects.acquire(Phase::Admission, None)?;
-        Ok(P3 { journal, qualifier })
+        P3::refresh(self.effects, journal, qualifier)
     }
 }
 
@@ -364,61 +308,103 @@ fn publication_gate() -> Result<()> {
     Err(anyhow!(PUBLICATION_CLOSED))
 }
 
-/// One reversible publication step: its undo runs only if its own `apply` succeeded.
-struct Step<'a> {
-    apply: Box<dyn FnOnce() -> Result<()> + 'a>,
-    undo: Box<dyn FnOnce() + 'a>,
-}
-
-impl<'a> Step<'a> {
-    fn new(apply: impl FnOnce() -> Result<()> + 'a, undo: impl FnOnce() + 'a) -> Self {
-        Self {
-            apply: Box::new(apply),
-            undo: Box::new(undo),
-        }
+impl P3 {
+    fn refresh(
+        effects: &NativeInstalledEffects,
+        journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
+        qualifier: Arc<dyn QualifierCustody>,
+    ) -> Result<Self> {
+        let admission = effects.acquire(Phase::Admission, None)?;
+        ensure!(
+            admission.writer_identity != [0; 32],
+            "P3 writer identity missing"
+        );
+        Ok(Self {
+            admission,
+            journal,
+            qualifier,
+        })
     }
 }
 
-/// A joined session a refused publication closes (which retires its registered pair).
-trait Closing {
-    fn close(&self);
-}
-
-impl Closing for ActorSession<'_> {
-    fn close(&self) {
-        Self::close(self);
-    }
-}
-
-/// Publishes one joined session atomically: the gate first, then each step in order. Any
-/// refusal undoes every completed step in reverse and closes the session.
-fn publish<'a, S: Closing, T>(
+/// Keep the listener local until the gate, all locks and heartbeat startup succeed.
+/// Every refusal retires both the joined pair and the listener, reporting both outcomes.
+fn publish(
+    effects: &NativeInstalledEffects,
+    slot: &ActorSlot,
+    route: ActorRoute,
+    joined: Joined<'static, P3>,
     gate: impl FnOnce() -> Result<()>,
-    (session, witness): (S, T),
-    steps: impl FnOnce(Arc<S>, T) -> Result<Vec<Step<'a>>>,
+    start: impl FnOnce(&SessionParts) -> Result<()>,
 ) -> Result<()> {
-    let session = Arc::new(session);
-    let applied = gate()
-        .and_then(|()| steps(Arc::clone(&session), witness))
-        .and_then(apply_all);
-    if applied.is_err() {
-        session.close();
-    }
-    applied
+    let session = Arc::new(joined.session);
+    let mut route = Some(route);
+    let result = gate().and_then(|()| {
+        let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
+        let parts = (
+            Arc::clone(&session),
+            grants,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let result = commit(effects, slot, &mut route, &parts, joined.witness, start);
+        if result.is_err() {
+            parts.2.store(true, Ordering::SeqCst);
+            parts.1.close();
+        }
+        result
+    });
+    result.map_err(|error| {
+        let closed = session.close_checked();
+        let retired = route.as_mut().map_or(Ok(()), ActorRoute::retire);
+        with_cleanup(error, both(closed, retired))
+    })
 }
 
-fn apply_all(steps: Vec<Step<'_>>) -> Result<()> {
-    let mut done: Vec<Box<dyn FnOnce() + '_>> = Vec::with_capacity(steps.len());
-    for Step { apply, undo } in steps {
-        if let Err(error) = apply() {
-            for undo in done.into_iter().rev() {
-                undo();
-            }
-            return Err(error);
-        }
-        done.push(undo);
-    }
-    Ok(())
+fn heartbeat((actor, grants, stop): &SessionParts) -> Result<()> {
+    actor.spawn_heartbeat(Arc::clone(grants), Arc::clone(stop))
+}
+
+/// The journal is the sole irreversible, fallible write. The slot and every other
+/// reader stay locked through that write. On refusal no value (including P0) changed.
+fn commit(
+    effects: &NativeInstalledEffects,
+    slot: &ActorSlot,
+    route: &mut Option<ActorRoute>,
+    parts: &SessionParts,
+    p3: P3,
+    start: impl FnOnce(&SessionParts) -> Result<()>,
+) -> Result<()> {
+    let mut listener = effects
+        .listener
+        .lock()
+        .map_err(|_| anyhow!("actor listener lock"))?;
+    ensure!(
+        listener.is_none() && route.is_some(),
+        "actor listener already bound"
+    );
+    let mut session = effects
+        .session
+        .lock()
+        .map_err(|_| anyhow!("actor session lock"))?;
+    ensure!(session.is_none(), "actor route already bound");
+    let mut qualifier = effects
+        .qualifier
+        .lock()
+        .map_err(|_| anyhow!("qualifier lock"))?;
+    ensure!(qualifier.is_none(), "qualifier already bound");
+    let mut cached = effects
+        .last_good
+        .lock()
+        .map_err(|_| anyhow!("admission cache lock"))?;
+    slot.bind_after(parts.0.clone(), || {
+        start(parts)?;
+        effects.live.bind_route_journal(p3.journal)?;
+        *session = Some(parts.clone());
+        *qualifier = Some(p3.qualifier);
+        *cached = p3.admission;
+        *listener = route.take();
+        Ok(())
+    })
 }
 
 /// The registered M1 pair the route accepts. Stage v3 carries only the typed relative leaf,
@@ -498,109 +484,7 @@ mod tests {
         wrong.launch_closure[0] ^= 1;
         assert!(registered_pair(&wrong).is_err());
     }
-
-    #[derive(Default)]
-    struct Trace(std::sync::Mutex<Vec<&'static str>>);
-
-    impl Trace {
-        fn log(&self, entry: &'static str) {
-            self.0.lock().unwrap().push(entry);
-        }
-    }
-
-    impl Closing for Trace {
-        fn close(&self) {
-            self.log("close");
-        }
-    }
-
-    /// Publication steps over `log`; step `fail` (1-based) refuses.
-    fn steps(log: &Trace, fail: Option<usize>) -> Vec<Step<'_>> {
-        let names = [
-            ("qualifier", "unqualifier"),
-            ("heartbeat", "halt"),
-            ("slot", "slot closed"),
-            ("journal", "-"),
-        ];
-        names
-            .into_iter()
-            .enumerate()
-            .map(|(at, (apply, undo))| {
-                Step::new(
-                    move || {
-                        log.log(apply);
-                        ensure!(fail != Some(at + 1), "{apply} refused");
-                        Ok(())
-                    },
-                    move || log.log(undo),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn test_publication_stays_closed_and_publishes_nothing() {
-        let log = Trace::default();
-        let mut built = false;
-        let error = publish(publication_gate, (Trace::default(), ()), |_, ()| {
-            built = true;
-            Ok(steps(&log, None))
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), PUBLICATION_CLOSED);
-        assert!(
-            !built,
-            "no publication step is built behind the closed gate"
-        );
-        assert!(log.0.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_refused_step_rolls_back_every_earlier_step_in_reverse_and_closes() {
-        for fail in 1..=4 {
-            let log = Trace::default();
-            let error = publish(
-                || Ok(()),
-                (Trace::default(), ()),
-                |_, ()| Ok(steps(&log, Some(fail))),
-            )
-            .unwrap_err();
-            assert!(error.to_string().ends_with("refused"), "{error}");
-            let applied = ["qualifier", "heartbeat", "slot", "journal"];
-            let undone = ["unqualifier", "halt", "slot closed"];
-            let mut expected: Vec<_> = applied[..fail].to_vec();
-            expected.extend(undone[..fail - 1].iter().rev());
-            assert_eq!(*log.0.lock().unwrap(), expected, "step {fail}");
-        }
-    }
-
-    #[test]
-    fn a_refused_publication_closes_the_joined_session() {
-        struct Shared(Arc<Trace>);
-        impl Closing for Shared {
-            fn close(&self) {
-                self.0.close();
-            }
-        }
-        let seen = Arc::new(Trace::default());
-        let log = Trace::default();
-        publish(
-            || Ok(()),
-            (Shared(Arc::clone(&seen)), ()),
-            |_, ()| Ok(steps(&log, Some(2))),
-        )
-        .unwrap_err();
-        assert_eq!(*seen.0.lock().unwrap(), ["close"]);
-        let ok = Arc::new(Trace::default());
-        publish(
-            || Ok(()),
-            (Shared(Arc::clone(&ok)), ()),
-            |_, ()| Ok(steps(&log, None)),
-        )
-        .unwrap();
-        assert!(
-            ok.0.lock().unwrap().is_empty(),
-            "a published session stays open"
-        );
-    }
 }
+
+#[cfg(test)]
+mod publication;

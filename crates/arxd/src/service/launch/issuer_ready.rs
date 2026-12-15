@@ -331,6 +331,11 @@ impl IssuerReadyProof {
         &self.bound
     }
 
+    /// Spends the one-shot proof.
+    fn into_bound(self) -> Bound {
+        self.bound
+    }
+
     /// Checks, without spending it, that this proof is `session`'s own and unexpired at
     /// `now_ms`.
     ///
@@ -355,8 +360,7 @@ impl IssuerReadyProof {
 /// A crossed session or generation, or an expired proof. The proof is spent either way.
 pub(crate) fn spend(ready: IssuerReadyProof, session: &Session, now_ms: u64) -> Result<Bound> {
     ready.check(session, now_ms)?;
-    let IssuerReadyProof { bound } = ready;
-    Ok(bound)
+    Ok(ready.into_bound())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

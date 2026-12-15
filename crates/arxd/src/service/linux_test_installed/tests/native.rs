@@ -60,7 +60,7 @@ pub(crate) fn binding() -> CatalogBinding {
     CatalogBinding::read_back(&Rows, &scope, "ubuntu-web").unwrap()
 }
 
-fn first() -> LiveWitnesses {
+pub(super) fn first() -> LiveWitnesses {
     let h16 = "00000000000000000000000000000007".parse().unwrap();
     let h32 = "0000000000000000000000000000000000000000000000000000000000000007"
         .parse()
@@ -91,7 +91,7 @@ fn first() -> LiveWitnesses {
 }
 
 /// Staged workload and golden pins with unwired deployment custody.
-struct Pinned;
+pub(super) struct Pinned;
 
 impl DeploymentFacts for Pinned {
     fn current(&self, _: Option<&rusqlite::Connection>) -> Result<witness::DeploymentRecord> {

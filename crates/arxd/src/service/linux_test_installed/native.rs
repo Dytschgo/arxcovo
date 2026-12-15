@@ -73,7 +73,7 @@ pub(crate) struct NativeInstalledEffects {
     enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
     clock: Arc<PairedClock>,
     rpc: Arc<dyn ActorRpc>,
-    session: OnceLock<SessionParts>,
+    session: Mutex<Option<SessionParts>>,
     listener: Mutex<Option<ActorRoute>>,
     route: Option<StagedRoute>,
     golden: GoldenPins,
@@ -118,7 +118,7 @@ impl NativeInstalledEffects {
             enrollment,
             clock,
             rpc,
-            session: OnceLock::new(),
+            session: Mutex::new(None),
             listener: Mutex::new(None),
             route: None,
             golden,
@@ -245,7 +245,11 @@ impl InstalledTestEffects for NativeInstalledEffects {
     }
 
     fn grant_registry(&self) -> Option<Arc<GrantRegistry>> {
-        self.session.get().map(|(_, grants, _)| grants.clone())
+        self.session
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|(_, grants, _)| grants.clone())
     }
 
     /// Reads the sealed golden back from the private VM ledger against the staged pins, through
@@ -297,12 +301,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
         stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         if let Some(route) = &self.route {
-            // The join publishes the session parts only after both proofs and P3.
-            let listener = route.accept(self, controller, stop)?;
-            *self
-                .listener
-                .lock()
-                .map_err(|_| anyhow::anyhow!("actor listener lock"))? = Some(listener);
+            route.accept(self, controller, stop)?;
         }
         Ok(())
     }
@@ -313,9 +312,14 @@ impl InstalledTestEffects for NativeInstalledEffects {
             .lock()
             .map_err(|_| anyhow::anyhow!("actor listener lock"))?;
         if let Some(listener) = listener.as_mut() {
-            if let Some((session, grants, stop)) = self.session.get() {
+            if let Some((session, grants, stop)) = self
+                .session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
                 stop.store(true, Ordering::SeqCst);
-                let _ = session.revoke(grants);
+                let _ = session.revoke(&grants);
                 session.close();
             }
             listener.retire()?;

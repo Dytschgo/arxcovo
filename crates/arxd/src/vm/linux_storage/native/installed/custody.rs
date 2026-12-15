@@ -97,6 +97,8 @@ impl HostStorageProducers {
 }
 
 pub(crate) struct InstalledStorageCustody {
+    #[cfg(test)]
+    pub(in crate::vm) grant_requests: std::sync::atomic::AtomicUsize,
     pending: Mutex<Option<(Held, OwnedFd)>>,
     bound: OnceLock<Bound>,
     descriptors: Weak<ObservedRoles>,
@@ -142,6 +144,8 @@ impl InstalledStorageCustody {
             .map_err(|_| Closed::Roles)?
             .endpoint;
         Ok(Self {
+            #[cfg(test)]
+            grant_requests: std::sync::atomic::AtomicUsize::default(),
             descriptors: Arc::downgrade(&held.descriptors),
             pending: Mutex::new(Some((held, roles.writer_manager))),
             bound: OnceLock::new(),
@@ -232,6 +236,9 @@ impl InstalledStorageCustody {
     /// P3 only (ADR 0100 Step 3c-2): the cell that always holds the current writer
     /// session's grant. Refuses before P1.
     pub(in crate::vm) fn writer_grants(&self) -> Result<Arc<WriterGrantCell>> {
+        #[cfg(test)]
+        self.grant_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let bound = self.bound.get().ok_or(UNCONFIRMED)?;
         ensure!(bound.writer.bootstrap_identity().is_some(), UNCONFIRMED);
         Ok(Arc::new(WriterGrantCell::new(bound.writer.clone())))

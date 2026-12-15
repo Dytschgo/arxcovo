@@ -7,29 +7,43 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 #[derive(Default)]
-pub(super) struct ActorSlot(OnceLock<Arc<dyn ActorRpc>>);
+pub(super) struct ActorSlot(Mutex<Option<Arc<dyn ActorRpc>>>);
 
 impl ActorSlot {
-    pub(super) fn bind(&self, actor: Arc<dyn ActorRpc>) -> Result<()> {
-        self.0
-            .set(actor)
-            .map_err(|_| anyhow!("actor route already bound"))
+    /// Hold the slot closed through the final journal commit. A refused commit leaves
+    /// it empty, and a bound actor can never be replaced, even after it fails.
+    pub(super) fn bind_after(
+        &self,
+        actor: Arc<dyn ActorRpc>,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut held = self.0.lock().map_err(|_| anyhow!("actor slot lock"))?;
+        anyhow::ensure!(held.is_none(), "actor route already bound");
+        commit()?;
+        *held = Some(actor);
+        Ok(())
     }
 
-    /// Whether an actor was ever bound (a refused join leaves its closed session here).
+    #[cfg(test)]
+    fn bind(&self, actor: Arc<dyn ActorRpc>) -> Result<()> {
+        self.bind_after(actor, || Ok(()))
+    }
+
+    #[cfg(test)]
     pub(super) fn is_bound(&self) -> bool {
-        self.0.get().is_some()
+        self.0.lock().unwrap().is_some()
     }
 
-    fn actor(&self) -> Result<&dyn ActorRpc> {
+    fn actor(&self) -> Result<Arc<dyn ActorRpc>> {
         self.0
-            .get()
-            .map(Arc::as_ref)
+            .lock()
+            .map_err(|_| anyhow!("actor slot lock"))?
+            .clone()
             .ok_or_else(|| anyhow!("GateClosed"))
     }
 }
@@ -57,7 +71,7 @@ impl ActorRpc for ActorSlot {
     }
 
     fn alive(&self) -> bool {
-        self.0.get().is_some_and(|actor| actor.alive())
+        self.actor().is_ok_and(|actor| actor.alive())
     }
 }
 

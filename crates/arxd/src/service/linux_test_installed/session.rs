@@ -391,6 +391,12 @@ impl<'c> ActorSession<'c> {
     /// Ends the session: every later call refuses, the responder and both lanes shut down
     /// and the adopted pair is retired.
     pub(super) fn close(&self) {
+        if let Err(error) = self.close_checked() {
+            eprintln!("arxd: joined actor cleanup incomplete: {error:#}");
+        }
+    }
+
+    pub(super) fn close_checked(&self) -> Result<()> {
         self.failed.store(true, Ordering::SeqCst);
         if let Some(authority) = &self.authority {
             authority.shutdown();
@@ -398,9 +404,7 @@ impl<'c> ActorSession<'c> {
         for lane in [&self.request_lane, &self.control_lane] {
             lock(lane).stream.shutdown();
         }
-        if self.retire_pair().is_err() {
-            eprintln!("arxd: joined actor cleanup incomplete");
-        }
+        self.retire_pair()
     }
 
     /// `Revoke(epoch)` over the control lane and accounting of the actor's ACK; no ACK leaves

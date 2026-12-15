@@ -22,7 +22,10 @@ use super::{FileIdentity, Invocation, Owner, Refusal, Result, ScopeIdentity, Sco
 use crate::service::linux_test_installed::{
     ActorSession,
     actor::{ENROLLMENT_FILE, ENROLLMENT_LEN, EnrollmentRecord, RecordInvocation, birth_id},
-    peer::{AUTH_PAYLOAD, registered::PairFacts},
+    peer::{
+        AUTH_PAYLOAD,
+        registered::{PairFacts, socket_live},
+    },
     record_acl,
 };
 use arxcovo_b1::{net, protocol};
@@ -55,13 +58,19 @@ fn ino(ino: u64) -> [u8; 16] {
 /// The B2 witness over one joined, not yet published, actor session.
 pub(super) struct ServiceScopeProbe<'a, 'c> {
     session: &'a ActorSession<'c>,
+    #[cfg(test)]
+    second: fn(Live) -> Live,
 }
 
 impl<'a, 'c> ServiceScopeProbe<'a, 'c> {
     /// Refuses a session no join assembled (it has no published P2 facts).
     pub(super) fn new(session: &'a ActorSession<'c>) -> Result<Self> {
         session.registered().map_err(bind)?;
-        Ok(Self { session })
+        Ok(Self {
+            session,
+            #[cfg(test)]
+            second: std::convert::identity,
+        })
     }
 }
 
@@ -95,7 +104,10 @@ impl ScopeWitness for ServiceScopeProbe<'_, '_> {
             before,
             s.grant().map_err(bind)?,
         )?;
-        require(Live::sample(s)? == before && Own::sample()? == own)?;
+        let after = Live::sample(s)?;
+        #[cfg(test)]
+        let after = (self.second)(after);
+        require(after == before && Own::sample()? == own)?;
         Ok(scope)
     }
 }
@@ -112,10 +124,14 @@ struct Live {
 impl Live {
     fn sample(session: &ActorSession) -> Result<Self> {
         let pidfd = session.pidfd();
-        require(net::pidfd_live(pidfd))?;
+        let socket = session.peer_fd().map_err(bind)?;
+        require(socket_live(socket) && net::pidfd_live(pidfd))?;
+        let pidfd_id = net::pidfd_identity(pidfd).map_err(bind)?;
+        let peer = net::peer_pidfd(socket).map_err(bind)?;
+        require(net::pidfd_identity(&peer).map_err(bind)? == pidfd_id)?;
         Ok(Self {
-            peer: peer_credentials(session.peer_fd().map_err(bind)?)?,
-            pidfd: net::pidfd_identity(pidfd).map_err(bind)?,
+            peer: peer_credentials(socket)?,
+            pidfd: pidfd_id,
         })
     }
 }
@@ -326,6 +342,8 @@ fn reopen_record(
     .map_err(bind)?
     .into();
     let st = fs::fstat(&file).map_err(bind)?;
+    #[cfg(not(test))]
+    require((st.st_uid, st.st_gid) == (0, 0))?;
     let named = fs::statat(root, ENROLLMENT_FILE, AtFlags::SYMLINK_NOFOLLOW).map_err(bind)?;
     let pinned = fs::fstat(pin).map_err(bind)?;
     let record = EnrollmentRecord::decode(published).map_err(bind)?;

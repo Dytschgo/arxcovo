@@ -120,7 +120,7 @@ pub(crate) fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow:
 }
 
 /// Both cleanup outcomes, the first failure carrying the second.
-fn both(first: Result<()>, second: Result<()>) -> Result<()> {
+pub(super) fn both(first: Result<()>, second: Result<()>) -> Result<()> {
     match (first, second) {
         (Ok(()), second) => second,
         (Err(first), second) => Err(with_cleanup(first, second)),
@@ -335,7 +335,7 @@ impl ActorRoute {
     }
 
     /// Authenticates the registered pair's lanes, publishes the provisional P2 session and
-    /// hands it to `then` (C5: Phase 2 and the always-refused join). The session's grant
+    /// hands it to `then` for Phase 2 and the dual-proof join. The session's grant
     /// responder shares the opening's original `stop` state itself (no copy, relay or
     /// propagation delay), so a stop is visible to its next check at once. Any refusal
     /// retires the pair (its subtree is killed and drained); a refusal before the record
@@ -740,3 +740,6 @@ pub(crate) use phase_two::{Joined, Witnessed};
 #[cfg(test)]
 #[path = "tests/authority.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::join_for_publication;
