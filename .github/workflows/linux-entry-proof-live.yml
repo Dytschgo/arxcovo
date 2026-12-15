@@ -43,6 +43,45 @@ jobs:
           ARX_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: /usr/bin/python3 -I -B -S tools/ci/entry_proof/dispatch.py
 
+  sizing:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == 'Dytschgo/arxcovo' &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false && github.event.repository.fork == false &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 11
+    strategy:
+      fail-fast: false
+      matrix:
+        cold: [1, 2]
+    env:
+      ARX_VISIBILITY: ${{ github.event.repository.visibility }}
+      ARX_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+      ARX_FORK: ${{ toJSON(github.event.repository.fork) }}
+      ARX_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      ARX_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+    steps:
+      - name: Start the 600 second cold budget before checkout
+        shell: bash
+        run: |
+          /usr/bin/python3 -I -B -S - <<'PY'
+          import os, time
+          with open(os.environ["GITHUB_ENV"], "a", encoding="ascii") as out:
+              print(f"ARX_HOSTED_START_NS={time.monotonic_ns()}", file=out)
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Measure cold build through sealed readback without booting
+        run: /usr/bin/python3 -I -B -S tools/ci/entry_proof/size.py
+
   live:
     if: >-
       github.event_name == 'workflow_dispatch' &&

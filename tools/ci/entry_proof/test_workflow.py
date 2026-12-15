@@ -12,7 +12,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = (ROOT / ".github/workflows/linux-entry-proof-live.yml").read_text("utf-8")
 HEADER, JOBS = WORKFLOW.split("\njobs:\n")
-PR, LIVE = JOBS.split("\n  live:\n")
+PR_JOBS, LIVE = JOBS.split("\n  live:\n")
+PR, SIZING = PR_JOBS.split("\n  sizing:\n")
 CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
 
 
@@ -26,8 +27,8 @@ class Workflow(unittest.TestCase):
                       "      - .github/workflows/linux-entry-proof-live.yml\n"
                       "      - tools/ci/entry_proof/**\n", HEADER)
         self.assertTrue(HEADER.endswith("permissions:\n  contents: read\n  actions: read\n"))
-        self.assertEqual(re.findall(r"^  ([\w-]+):$", JOBS, re.M), ["contract", "live"])
-        for job in (PR, LIVE):
+        self.assertEqual(re.findall(r"^  ([\w-]+):$", JOBS, re.M), ["contract", "sizing", "live"])
+        for job in (PR, SIZING, LIVE):
             for guard in ("github.repository == 'Dytschgo/arxcovo'",
                           "github.event.repository.visibility == 'public'",
                           "github.event.repository.private == false", "github.event.repository.fork == false"):
@@ -55,6 +56,15 @@ class Workflow(unittest.TestCase):
         for job in (PR, LIVE):
             self.assertEqual(job.count("github.token"), 1)
             self.assertIn("\n        env:\n          GH_TOKEN: ${{ github.token }}", job.rsplit("      - name:", 1)[1])
+
+    def test_two_cold_measurements_cannot_launch(self):
+        self.assertEqual(SIZING.split("    runs-on:")[0], PR.split("  contract:\n")[1].split("    runs-on:")[0])
+        self.assertIn("cold: [1, 2]", SIZING)
+        self.assertNotIn("github.token", SIZING)
+        self.assertNotIn("live.py", SIZING)
+        self.assertLess(SIZING.index("time.monotonic_ns()"), SIZING.index("actions/checkout"))
+        self.assertEqual(re.findall(r" +run: (.+)", SIZING),
+                         ["|", "/usr/bin/python3 -I -B -S tools/ci/entry_proof/size.py"])
 
     def test_owner_only_first_attempt_and_single_clock(self):
         for guard in ("github.event_name == 'workflow_dispatch'", "github.actor == 'Dytschgo'",

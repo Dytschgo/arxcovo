@@ -1,10 +1,15 @@
-"""The Proof 3 guest root: pinned `systemd 259.5`, the unmodified unit, arxd.
+"""The Proof 3 guest root: pinned `systemd 259.5`, the shipping units, arxd.
 
 The package set, account overlay, ext4 formatter settings, kernel and
 initramfs are the frozen proof 2 pins (`tools/ci/paired_nss`). This module adds
-only the Proof 3 entries below. `packaging/linux/arxd.service` and its
-standard-rights drop-in are copied byte for byte. Nothing enables or starts
-`arxd.service`: only the driver starts it, through PID 1's private bus.
+only the Proof 3 entries below. `packaging/linux/arxd.service`, its
+standard-rights drop-in, `arx-lookup.service` and the lookup's sysusers file
+are copied byte for byte from their reviewed pins. There is no lookup
+drop-in and no other `arxd` drop-in: the lookup's enrollment check refuses
+any extra one. Nothing enables or starts either unit: only the driver starts
+units, through PID 1's private bus. The accounts, including the static
+locked `arx-lookup` 982 and the observer's `arx-observer` 981, are the frozen
+overlay; the owner config binds the overlay's `fixture` account.
 
 The driver unit orders itself `Before=arxd.service`. In `systemd 259.5` a
 file dependency adds a `References=`/`ReferencedBy=` edge
@@ -15,12 +20,22 @@ unloads the inactive `arxd.service` between activations, across
 `ResetFailedUnit`, `StopUnit` or `Reload`, so the clean-stop record the
 driver reads back is the one that activation left, not a freshly loaded
 blank unit. Ordering pulls nothing in and starts nothing, and the driver is
-`Type=exec`, so it has no pending job that `arxd.service` could wait on.
+`Type=exec`, so it has no pending job that `arxd.service` could wait on. The
+driver unit alone requires and orders after `dbus.service` and
+`systemd-userdbd.service`, so both are active before the first lookup.
+
+Image fit (ADR 0101 D2-3, 256 MiB root): `mke2fs -d` must populate the whole
+tree into the fixed 268,435,456-byte image, the staged executables stay
+within a 200 MiB aggregate bound, and after sealing `fit()` reads the ext4
+superblock back through stock `debugfs -R stats` (magic `0xEF53`, block
+count times block size exactly 256 MiB, free blocks and inodes within their
+totals) while `verify_tree` reads every file back by SHA-256.
 """
 
 import hashlib
 import io
 import json
+import re
 from pathlib import Path, PurePosixPath
 import stat
 import tarfile
@@ -32,31 +47,51 @@ else:
     import pinned
 
 ROOT = Path(__file__).resolve().parents[3]
-UNIT_SOURCE = ROOT / "packaging/linux/arxd.service"
-DROPIN_SOURCE = ROOT / "packaging/linux/50-arxcovo-standard-rights.conf"
-# The reviewed unit bytes this proof exercises. A unit revision needs a new
-# audit (ADR 0101, "Activation floor"), so a changed unit refuses staging.
-UNIT_PIN = (641, "cf0e303d37310226d09ea7ca466f14777edba2c45775c5245af615766ef74419")
-DROPIN_PIN = (146, "b431fc7b17fb6bd221c5745596dd2e5ccf550e39fdb14fcf83afbfc4824c642b")
+PACKAGING = ROOT / "packaging/linux"
+# The reviewed bytes this proof exercises. A revision needs a new audit
+# (ADR 0101, "Activation floor"), so a changed file refuses staging.
+PINS = {
+    "etc/systemd/system/arxd.service":
+        ("arxd.service", 641, "cf0e303d37310226d09ea7ca466f14777edba2c45775c5245af615766ef74419"),
+    "etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf":
+        ("50-arxcovo-standard-rights.conf", 146,
+         "b431fc7b17fb6bd221c5745596dd2e5ccf550e39fdb14fcf83afbfc4824c642b"),
+    "etc/systemd/system/arx-lookup.service":
+        ("arx-lookup.service", 882, "88e969be17b04e4a2c07ec18b010789efecde88eb42172e60af893a7b2341912"),
+    "etc/sysusers.d/arx-lookup.conf":
+        ("arx-lookup.sysusers.conf", 196, "b67388043a1b13fde3dae43aefd070922edfd688fe4930cebb54d8f11e077847"),
+}
 
 _SYSTEM = "etc/systemd/system/"
 UNIT = _SYSTEM + "arxd.service"
 DROPIN = _SYSTEM + "arxd.service.d/50-arxcovo-standard-rights.conf"
+LOOKUP_UNIT = _SYSTEM + "arx-lookup.service"
+SYSUSERS = "etc/sysusers.d/arx-lookup.conf"
 ARXD = "usr/local/libexec/arxcovo/arxd"
 B1 = "usr/local/libexec/arxcovo/arxcovo-b1"
+LOOKUP = "usr/local/libexec/arxcovo/arx-lookup"
+MANIFEST = "usr/local/libexec/arxcovo/release.sha256"
 DRIVER = "usr/libexec/arxcovo-proof/entry-driver"
+OBSERVER = "usr/libexec/arxcovo-proof/nss-observer"
 CONFIG = "etc/arxcovo/arxd.json"
-BINARIES = (ARXD, B1, DRIVER)
+# Manifest order (`scripts/build-linux-release.py` ORDER).
+RELEASE = (("arxcovo-b1", B1), ("arx-lookup", LOOKUP), ("arxd", ARXD))
+BINARIES = (ARXD, B1, LOOKUP, DRIVER, OBSERVER)
 IMAGE_SIZE = 256 * 1024**2
 MAX_BINARY = 128 * 1024**2
+# Fail-closed aggregate of every staged executable, with its own label.
+MAX_EXECUTABLES = 200 * 1024**2
+MANIFEST_MAX = 512
 
 # Ordinary standard-rights inventory that `arxd service run` reads before
-# READY=1. The client is the overlay's fixed local user 1061 (/bin/sh). The
-# build account is never observed at startup (`parse_inventory`).
+# READY=1, bound to the overlay's Linux owner `fixture` (uid 1061, primary
+# gid 1072). Exactly one of `owner` and `build_account` may appear
+# (`service/config.rs`); this profile has no build account. The client is
+# the same local user (/bin/sh).
 SERVICE_CONFIG = json.dumps({
     "schema": "arxd-service/1",
     "client": {"identity": "1061"},
-    "build_account": {"name": "builder", "identity": "1062", "gid": 1062},
+    "owner": {"identity": "1061", "linux_account": {"login": "fixture", "primary_gid": 1072}},
     "rights": "standard",
     "workspace": "/work",
     "environment": {"PATH": "/usr/bin"},
@@ -75,14 +110,16 @@ DRIVER_SOCKET = (
 DRIVER_SERVICE = (
     b"[Unit]\n"
     b"Description=Arxcovo Proof 3 entry driver\n"
-    b"Requires=arx-entry-proof.socket\n"
-    b"After=arx-entry-proof.socket\n"
+    b"Requires=arx-entry-proof.socket dbus.socket dbus.service systemd-userdbd.socket systemd-userdbd.service\n"
+    b"After=arx-entry-proof.socket dbus.socket dbus.service systemd-userdbd.socket systemd-userdbd.service\n"
     b"Before=arxd.service\n"
     b"StartLimitIntervalSec=infinity\n"
     b"StartLimitBurst=1\n"
     b"SuccessAction=poweroff-force\n"
     b"FailureAction=poweroff-force\n"
     b"[Service]\n"
+    # PID 1 must own the empty parent before the first inotify watch.
+    b"RuntimeDirectory=arxcovo\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
     b"Type=exec\n"
     b"StandardInput=socket\n"
     b"StandardOutput=null\n"
@@ -100,7 +137,7 @@ DEFAULT_TARGET = (
 
 # usr/sbin keeps the split layout, so PID 1's default_PATH() is the pinned
 # /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin (ADR 0101, PATH row).
-_DIRECTORIES = {"usr/sbin", "etc/arxcovo", "etc/systemd/system/arxd.service.d"}
+_DIRECTORIES = {"usr/sbin", "etc/arxcovo", "etc/sysusers.d", "etc/systemd/system/arxd.service.d"}
 _PRIVATE_DIRECTORIES = {"etc/arxcovo": 0o700}
 
 
@@ -109,38 +146,57 @@ def _require(ok):
         raise ValueError("entry proof root refused")
 
 
-def _pinned_file(path, pin):
+def _pinned_file(path, length, digest):
     _require(path.is_file() and not path.is_symlink())
     data = path.read_bytes()
-    _require((len(data), hashlib.sha256(data).hexdigest()) == pin)
+    _require((len(data), hashlib.sha256(data).hexdigest()) == (length, digest))
     return data
 
 
 def units():
-    """The verbatim service unit and drop-in, plus the driver's own units."""
+    """The verbatim shipping units, drop-in and sysusers file, plus the driver's."""
+    pinned_units = {name: _pinned_file(PACKAGING / source, length, digest)
+                    for name, (source, length, digest) in PINS.items()}
     return {
-        UNIT: _pinned_file(UNIT_SOURCE, UNIT_PIN),
-        DROPIN: _pinned_file(DROPIN_SOURCE, DROPIN_PIN),
+        **pinned_units,
         _SYSTEM + "arx-entry-proof.socket": DRIVER_SOCKET,
         _SYSTEM + "arx-entry-proof.service": DRIVER_SERVICE,
         _SYSTEM + "default.target": DEFAULT_TARGET,
     }
 
 
+def check_manifest(manifest, binaries):
+    """`release.sha256` names exactly the three staged release images, in order."""
+    _require(type(manifest) is bytes and 0 < len(manifest) <= MANIFEST_MAX)
+    lines = manifest.decode("ascii").split("\n")
+    _require(lines[-1] == "" and len(lines) == len(RELEASE) + 1)
+    for line, (name, path) in zip(lines, RELEASE):
+        _require(line == f"{hashlib.sha256(binaries[path]).hexdigest()}  {name}")
+
+
 def entries(binaries):
-    """Root-relative Proof 3 entries for the verified static binaries."""
-    _require(type(binaries) is dict and binaries.keys() == set(BINARIES))
-    for name, data in binaries.items():
+    """Root-relative Proof 3 entries for the verified binaries and manifest."""
+    _require(type(binaries) is dict and binaries.keys() == {*BINARIES, MANIFEST})
+    total = 0
+    for name in BINARIES:
+        data = binaries[name]
         _require(type(data) is bytes and 0 < len(data) <= MAX_BINARY and data.startswith(b"\x7fELF\x02\x01"))
+        total += len(data)
+    if total > MAX_EXECUTABLES:
+        raise ValueError("entry proof executables over bound")
+    check_manifest(binaries[MANIFEST], binaries)
+    _require(len({binaries[name] for name in BINARIES}) == len(BINARIES))
     return {**units(), CONFIG: SERVICE_CONFIG, **binaries}
 
 
 def file_mode(name):
     if name in BINARIES:
         return 0o555
+    if name == MANIFEST:
+        return 0o644
     if name == CONFIG:
         return 0o600
-    if name.startswith(_SYSTEM):
+    if name.startswith(_SYSTEM) or name == SYSUSERS:
         return 0o444
     return pinned.base_stage._mode(name)
 
@@ -172,7 +228,7 @@ def root_tar(stream, packages, extra, deadline):
         directories.discard("etc")  # Already present in the overlay.
         _require(reserved.isdisjoint(files) and reserved.isdisjoint(directories)
                  and directories.isdisjoint(files))
-        for name in sorted(directories | files.keys()):
+        for name in [*sorted(directories | (files.keys() - {MANIFEST})), MANIFEST]:
             pinned.qemu_runtime._left(deadline)
             member = tarfile.TarInfo(name)
             member.uid = member.gid = member.mtime = 0
@@ -266,3 +322,28 @@ def verify_tree(read, expected):
         if digest is not None:
             data = read("cat /" + name)
             _require(len(data) == size and hashlib.sha256(data).hexdigest() == digest)
+
+
+_STATS = {"blocks": "Block count", "block_size": "Block size", "free_blocks": "Free blocks",
+          "inodes": "Inode count", "free_inodes": "Free inodes"}
+
+
+def fit(read):
+    """The sealed root's own ext4 superblock, read back through debugfs.
+
+    Requires the ext4 magic, exactly `IMAGE_SIZE` bytes of blocks and free
+    counts within their totals. Returns the numbers the sizing log prints.
+    """
+    text = read("stats").decode("ascii")
+    _require(re.search(r"^Filesystem magic number:\s+0xEF53$", text, re.MULTILINE))
+    values = {}
+    for key, label in _STATS.items():
+        found = re.findall(rf"^{label}:\s+([0-9]{{1,12}})$", text, re.MULTILINE)
+        _require(len(found) == 1)
+        values[key] = int(found[0])
+    _require(values["block_size"] in (1024, 2048, 4096)
+             and values["blocks"] * values["block_size"] == IMAGE_SIZE
+             and 0 < values["free_blocks"] < values["blocks"]
+             and 0 < values["free_inodes"] < values["inodes"])
+    values["used_bytes"] = (values["blocks"] - values["free_blocks"]) * values["block_size"]
+    return values

@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pinned  # noqa: E402
@@ -15,13 +16,14 @@ boots = pinned.boots
 
 
 def inputs():
-    blobs = [boots.Blob(fd, 4096, bytes([fd]) * 32) for fd in (11, 12, 13, 14)]
+    blobs = [boots.Blob(fd, 4096, bytes([fd]) * 32) for fd in (11, 12, 13, 14, 15)]
     return protocol.Inputs(*blobs, Path("/run/rt"), lambda root, deadline: None)
 
 
 class Argv(unittest.TestCase):
     def setUp(self):
-        self.argv, self.fds = protocol.command(inputs(), 9)
+        self.inputs = inputs()
+        self.argv, self.fds = protocol.command(self.inputs, self.inputs.control, 9)
         self.text = [str(a) for a in self.argv]
 
     def value(self, flag):
@@ -158,15 +160,41 @@ class Exchange(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
+    def test_one_deadline_two_checked_launches_only_vdb_changes(self):
+        pair = inputs()
+        start = time.monotonic_ns()
+        end = start + protocol.BUDGET_NS
+        events = []
+        def boot(staged, accounts, deadline, transport):
+            self.assertIs(staged, pair)
+            self.assertEqual((end, end-boots.REAP_NS), (deadline, transport.stop))
+            events.append(("boot", accounts.fd))
+            return accounts.sha256, b"{}"
+        def verify(blob, deadline, disk):
+            self.assertEqual(deadline, end-boots.REAP_NS)
+            events.append((disk, blob.fd))
+        token = protocol._active.set((pair, start, end))
+        try:
+            with patch.object(boots, "_host"), patch.object(boots, "_runtime"), \
+                    patch.object(boots, "_verify", side_effect=verify), patch.object(protocol, "_boot", boot):
+                results = protocol.run(pair, started_ns=start, deadline_ns=end)
+                self.assertEqual(list(results), ["A", "B"])
+        finally:
+            protocol._active.reset(token)
+        checks = [(False, 11), (False, 12), (True, 13), (True, 14), (True, 15)]
+        self.assertEqual(events, checks + [("boot", 14)] + checks + [("boot", 15)])
+        a, b = (protocol.command(pair, accounts, 8)[0] for accounts in (pair.control, pair.changed))
+        self.assertEqual([(x, y) for x, y in zip(a, b) if x != y], [("fd=14,set=2", "fd=15,set=2")])
+
     def test_unstaged_inputs_refuse_before_any_launch(self):
         start = time.monotonic_ns()
         with self.assertRaises(protocol.ProofError) as caught:
             protocol.run(inputs(), started_ns=start, deadline_ns=start + protocol.BUDGET_NS + 1)
-        self.assertTrue(caught.exception.label.startswith("boot budget"))
+        self.assertTrue(caught.exception.label.startswith("boot A budget"))
         if sys.platform != "linux":
             with self.assertRaises(protocol.ProofError) as caught:
                 protocol.run(inputs(), started_ns=start, deadline_ns=start + 60_000_000_000)
-            self.assertTrue(caught.exception.label.startswith("boot platform"))
+            self.assertTrue(caught.exception.label.startswith("boot A platform"))
 
     def test_console_diagnostics_are_fixed_names(self):
         transport = boots._Transport(time.monotonic_ns() + 1_000_000_000)

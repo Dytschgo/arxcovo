@@ -1,8 +1,13 @@
 """Decide every Proof 3 case from the guest's outside observations.
 
-The guest driver reports PID 1's unit and command records, runtime and state
-directory effects and `ptrace` syscall traces. This module checks the exact
-fixed schema, then each case's verdict. Every accept needs independent
+The guest driver reports PID 1's unit, job and command records, runtime and
+state directory effects, the activation receipt, an inotify publication
+watch, `ptrace` syscall traces, the item 3 thread inspection and, in boot B,
+the lookup's exchange syscalls. Two boots (ADR 0101 D2-3 item 6, Option P2-A)
+differ only in the account image: boot A (agreement, primary gid 1072) runs
+the whole lifecycle and boot B (disagreement, 1073) one activation. This
+module checks the exact fixed schema of each, then every verdict; nothing
+passes unless both boots pass. Every accept needs independent
 evidence that post-entry code ran. Every refusal needs exit status 3 AND
 independent evidence that nothing after the entry ran. Exit status 3 alone
 never passes (ADR 0101, "Refusal status"): `ExitCode::Config` is also 3.
@@ -30,6 +35,7 @@ therefore covered only by the offline vector tests in `crates/arx-entry`
   `resources`), which needs a different binary or unit.
 """
 
+import hashlib
 import json
 import re
 
@@ -38,7 +44,7 @@ if __package__:
 else:
     from protocol import ProofError
 
-SCHEMA = "arx-entry-proof/1"
+SCHEMA = "arx-entry-proof/2"
 ARXD = "/usr/local/libexec/arxcovo/arxd"
 TAG = "--unit-abi=d2-2"
 POST_ARGV = [ARXD, "service", "stop-cleanup", TAG]
@@ -70,6 +76,36 @@ BODY_FORBIDDEN = frozenset({
     82, 83, 84, 86, 87, 88, 90, 92, 93, 94,  # rename, mkdir, rmdir, link, unlink, symlink, chmod, chown...
     258, 260, 263, 264, 265, 266, 268, 316,  # the *at forms of the same
 })
+
+# The activation receipt (`service/post_stop_receipt.rs`): the one state file
+# an activation may change, verified by content instead of fingerprinted.
+RECEIPT_MAX = 256
+# Item 3 (ADR 0101 D2-3): the serving main process's seccomp filter
+# (`service/supervisor_seccomp.rs`), its bounding set, and the held subset
+# CAP_CHOWN | CAP_SETGID | CAP_SETUID once CAP_SETPCAP is dropped.
+FILTER_LEN = 26
+FILTER_SHA256 = "ffd637ed5acc84ff3b3e3214b7a58cffeb11711092fe929b1d470b2de32ab756"
+CAP_BOUND = 0x1C1
+CAP_HELD = 0xC1
+CAP_SYS_ADMIN = 1 << 21
+CAP_SYS_PTRACE = 1 << 19
+ENOENT = -2
+# The two account views: the bound owner `fixture` (uid 1061) with primary
+# gid 1072 (boot A, agreement) or 1073 (boot B, disagreement), supplementary
+# `extra` 1074, an empty `sudo` 27 and no `wheel`
+# (`paired_nss/account_images.py`). The observer is `arx-observer` 981.
+PHASE_GID = {"A": 1072, "B": 1073}
+OWNER_UID = 1061
+EXTRA_GID = 1074
+SUDO_GID = 27
+OBSERVER_ID = 981
+LOOKUP_OBJECT = "/org/freedesktop/systemd1/unit/arx_2dlookup_2eservice"
+# account_codec.rs, exact fixture request and changed reply. The latter
+# includes both passwd records, reverse and primary keys, "alternate",
+# two group IDs, a present sudo group and an explicitly absent wheel.
+REQUEST_BYTES = 107 + len("fixture")
+REPLY_BYTES = REQUEST_BYTES + 2 * (12 + len("fixture") + len("/bin/sh")) + 8 + 15 + 23 + 12
+CHECK_BUDGET_US = 10_000_000
 
 LIFECYCLE = ("cold_start", "failed_start", "clean_stop", "crash_restart", "daemon_reload")
 # The six ADR 0101 lifecycle cases and the activation that shows each.
@@ -138,9 +174,10 @@ POST_KEYS = ("path", "argv", "pid", "start", "exit", "code", "status")
 SNAPSHOT_KEYS = ("active", "sub", "result", "main_pid", "control_pid", "exec_main_pid",
                  "exec_main_code", "exec_main_status", "exec_main_start", "exec_main_exit",
                  "inactive_exit", "active_enter", "invocation", "restart_mode", "n_restarts", "stop_post")
-ACTIVATION_KEYS = ("start_job", "complete", "reload_before", "reload_mid", "seen_running",
-                   "endpoint_live", "endpoint_at_crash", "pre", "running", "crash", "restart",
-                   "final", "endpoint_after", "activation_dirs_after", "state_changed")
+ACTIVATION_KEYS = ("start_job", "job", "complete", "reload_before", "reload_mid", "seen_running",
+                   "endpoint_live", "endpoint_at_crash", "pre", "running", "serving", "restarted_serving", "crash", "crash_receipt", "restart",
+                   "final", "endpoint_after", "activation_dirs_after", "published", "watch",
+                   "runtime_entries", "receipt_before", "receipt", "committing", "state_changed")
 TRACE_KEYS = ("exit", "signal", "count", "syscalls", "last", "exit_group_arg")
 
 
@@ -168,11 +205,20 @@ def _snapshot(s, label):
 def _activation(a, label):
     _keys(a, ACTIVATION_KEYS, label)
     for key in ("start_job", "complete", "reload_before", "seen_running", "endpoint_live",
-                "endpoint_after", "state_changed"):
+                "endpoint_after", "published", "watch", "committing", "state_changed"):
         _flag(a[key], label)
     for key in ("reload_mid", "endpoint_at_crash"):
         _need(a[key] is None or type(a[key]) is bool, label)
     _u64(a["activation_dirs_after"], label)
+    if a["job"] is not None:
+        _text(a["job"], label, 32)
+    if a["runtime_entries"] is not None:
+        _u64(a["runtime_entries"], label)
+    for key in ("receipt_before", "receipt", "crash_receipt"):
+        _receipt(a[key], label)
+    for key in ("serving", "restarted_serving"):
+        if a[key] is not None:
+            _serving(a[key], label)
     for key in ("pre", "final"):
         _snapshot(a[key], label)
     for key in ("running", "crash", "restart"):
@@ -190,6 +236,123 @@ def _trace(t, label):
           and t["syscalls"] == sorted(set(t["syscalls"])), label)
 
 
+def _i64(value, label):
+    _need(type(value) is int and -(1 << 63) <= value < 1 << 63, label)
+
+
+def _ints(value, label, limit=256):
+    _need(type(value) is list and len(value) <= limit, label)
+    for item in value:
+        _u64(item, label)
+
+
+def _receipt(value, label):
+    _need(value is None or (type(value) is str and len(value) <= RECEIPT_MAX
+                            and re.fullmatch(r"[ -~\n]*", value) is not None), label)
+
+
+THREAD_KEYS = ("tid", "seccomp", "filters", "nnp", "cap_inh", "cap_prm", "cap_eff", "cap_bnd",
+               "cap_amb", "filter_len", "filter", "next")
+
+
+def _serving(s, label):
+    _keys(s, ("attempts", "census", "census_after", "threads"), label)
+    _u64(s["attempts"], label)
+    _ints(s["census"], label)
+    _ints(s["census_after"], label)
+    _need(type(s["threads"]) is list and len(s["threads"]) <= 256, label)
+    for t in s["threads"]:
+        _keys(t, THREAD_KEYS, label)
+        for key in ("tid", "cap_inh", "cap_prm", "cap_eff", "cap_bnd", "cap_amb"):
+            _u64(t[key], label)
+        for key in ("seccomp", "filters", "nnp", "filter_len", "next"):
+            _i64(t[key], label)
+        _need(type(t["filter"]) is str and len(t["filter"]) <= 64 * 16
+              and re.fullmatch(r"(?:[0-9a-f]{16})*", t["filter"]) is not None, label)
+
+
+TRACER_KEYS = ("seccomp", "nnp", "cap_eff", "securebits", "ptrace_scope", "seccomp_filter",
+               "checkpoint_restore")
+
+
+def _tracer(t, label):
+    _keys(t, TRACER_KEYS, label)
+    for key in ("seccomp", "nnp", "securebits"):
+        _i64(t[key], label)
+    _u64(t["cap_eff"], label)
+    _need(t["ptrace_scope"] is None or (type(t["ptrace_scope"]) is int and 0 <= t["ptrace_scope"] < 16), label)
+    _flag(t["seccomp_filter"], label)
+    _flag(t["checkpoint_restore"], label)
+
+
+LOOKUP_KEYS = ("active", "sub", "result", "main_pid", "exec_main_start", "active_enter",
+               "inactive_exit", "invocation", "n_restarts", "restart")
+
+
+def _lookup(s, label):
+    _keys(s, LOOKUP_KEYS, label)
+    for key in ("active", "sub", "result", "restart"):
+        _text(s[key], label, 32)
+    for key in ("main_pid", "exec_main_start", "active_enter", "inactive_exit", "n_restarts"):
+        _u64(s[key], label)
+    _need(type(s["invocation"]) is str and re.fullmatch(r"(?:[0-9a-f]{32})?", s["invocation"]), label)
+
+
+CONNECTION_KEYS = ("fd", "accepted", "recv", "recv_calls", "sent", "send_calls", "sent_at",
+                   "shutdown_at", "closed_at", "request_eof", "client_tid", "client_fd",
+                   "received", "received_at", "eof_at", "rechecks", "client_closed_at")
+EXCHANGE_KEYS = ("candidate", "census", "attempts", "threads_seen", "stops", "unknown", "lost", "overflow",
+                 "detached", "connections")
+
+
+def _exchange(x, label):
+    _keys(x, EXCHANGE_KEYS, label)
+    _ints(x["census"], label)
+    for key in ("candidate", "attempts", "threads_seen", "stops", "unknown"):
+        _u64(x[key], label)
+    for key in ("lost", "overflow", "detached"):
+        _flag(x[key], label)
+    _need(type(x["connections"]) is list and len(x["connections"]) <= 16, label)
+    for c in x["connections"]:
+        _keys(c, CONNECTION_KEYS, label)
+        for key in CONNECTION_KEYS:
+            _u64(c[key], label)
+
+
+def _membership(value, label):
+    _need(value is None or (type(value) is dict and set(value) == {"gid", "members", "member"}), label)
+    if value is not None:
+        _u64(value["gid"], label)
+        _u64(value["members"], label)
+        _flag(value["member"], label)
+
+
+def _nss(text, label):
+    """The observer's own JSON line, decoded with the same strict rules."""
+    _need(type(text) is str and len(text) <= 16 * 1024, label)
+    view = _decode(text, label)
+    _keys(view, ("forward", "reverse", "primary_group", "groups", "sudo", "wheel", "credentials"), label)
+    _keys(view["forward"], ("uid", "gid"), label)
+    for key in ("uid", "gid"):
+        _u64(view["forward"][key], label)
+    reverse = view["reverse"]
+    _need(reverse is None or (type(reverse) is dict and set(reverse) == {"uid", "gid", "same_login"}), label)
+    if reverse is not None:
+        _u64(reverse["uid"], label)
+        _u64(reverse["gid"], label)
+        _flag(reverse["same_login"], label)
+    for key in ("primary_group", "sudo", "wheel"):
+        _membership(view[key], label)
+    _ints(view["groups"], label)
+    c = view["credentials"]
+    _keys(c, ("uid", "gid", "groups", "nnp", "cap_eff"), label)
+    for key in ("uid", "gid", "groups"):
+        _ints(c[key], label, 64)
+    _u64(c["nnp"], label)
+    _need(type(c["cap_eff"]) is str and re.fullmatch(r"[0-9a-f]{16}", c["cap_eff"]) is not None, label)
+    return view
+
+
 def _no_duplicates(pairs):
     keys = [key for key, _ in pairs]
     if len(keys) != len(set(keys)):
@@ -201,24 +364,61 @@ def _constant(_):
     raise ProofError("summary constant")
 
 
-def parse(raw, nonce):
-    """Decode the summary: ASCII JSON, no duplicate keys, exact fixed schema."""
+def _decode(text, label):
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_constant)
+    except ProofError:
+        raise
+    except (ValueError, RecursionError):
+        raise ProofError(f"{label} json") from None
+
+
+SUMMARY_KEYS = {
+    "A": ("schema", "nonce", "phase", "boot_id", "tracer", "nss", "manager", "lookup", "lifecycle",
+          "environment", "direct"),
+    "B": ("schema", "nonce", "phase", "boot_id", "tracer", "nss", "manager", "lookup", "activation",
+          "exchange"),
+}
+MANAGER_KEYS = ("baseline_environment", "unit_object", "secure_bits", "no_new_privileges",
+                "capability_bounding_set", "ambient_capabilities")
+
+
+def parse(raw, nonce, phase):
+    """Decode one boot's summary: ASCII JSON, no duplicate keys, exact schema.
+
+    `phase` is the boot the host attached ("A" control, "B" changed); the
+    guest's own observed phase must match it.
+    """
+    _need(phase in SUMMARY_KEYS, "summary phase")
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
         raise ProofError("summary encoding") from None
-    try:
-        summary = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_constant)
-    except ProofError:
-        raise
-    except ValueError:
-        raise ProofError("summary json") from None
-    _keys(summary, ("schema", "nonce", "manager", "lifecycle", "environment", "direct"), "summary keys")
+    summary = _decode(text, "summary")
+    # The driver chose its boot from its own NSS observation; it must be the
+    # image the host attached.
+    _need(type(summary) is dict and summary.get("phase") == phase, "summary phase")
+    _keys(summary, SUMMARY_KEYS[phase], f"summary {phase} keys")
     _need(summary["schema"] == SCHEMA, "summary schema")
     _need(summary["nonce"] == nonce.hex(), "summary nonce")
-    _keys(summary["manager"], ("baseline_environment", "unit_object"), "summary manager")
-    _texts(summary["manager"]["baseline_environment"], "summary manager")
-    _text(summary["manager"]["unit_object"], "summary manager")
+    _need(type(summary["boot_id"]) is str and re.fullmatch(r"[0-9a-f]{32}", summary["boot_id"]) is not None,
+          "summary boot-id")
+    _tracer(summary["tracer"], "summary tracer")
+    summary["nss"] = _nss(summary["nss"], "summary nss")
+    manager = summary["manager"]
+    _keys(manager, MANAGER_KEYS, "summary manager")
+    _texts(manager["baseline_environment"], "summary manager")
+    _text(manager["unit_object"], "summary manager")
+    for key in MANAGER_KEYS[2:]:
+        _i64(manager[key], "summary manager")
+    _keys(summary["lookup"], ("first", "last"), "summary lookup")
+    for key in ("first", "last"):
+        _lookup(summary["lookup"][key], "summary lookup")
+    if phase == "B":
+        _activation(summary["activation"], "summary activation")
+        if summary["exchange"] is not None:
+            _exchange(summary["exchange"], "summary exchange")
+        return summary
     _keys(summary["lifecycle"], LIFECYCLE, "summary lifecycle")
     for name in LIFECYCLE:
         _activation(summary["lifecycle"][name], f"summary lifecycle {name}")
@@ -306,7 +506,7 @@ def _fresh_start(case, r, pre):
 def _no_ready(case, a, pre, f):
     """No READY in this activation: none polled and none recorded by PID 1."""
     return (not a["seen_running"] and a["running"] is None and a["crash"] is None and a["restart"] is None
-            and not a["endpoint_live"] and f["active_enter"] == pre["active_enter"]
+            and a["endpoint_at_crash"] is None and not a["endpoint_live"] and f["active_enter"] == pre["active_enter"]
             and f["active_enter"] < f["inactive_exit"])
 
 
@@ -327,12 +527,16 @@ def _clean_final(case, a, r):
     # Post-entry effects of both roles: the ordinary endpoint was published
     # while running, the store was written, and Role 2's cleanup retired the
     # endpoint and the activation directory.
-    case.need(a["endpoint_live"] and a["state_changed"], "post-entry-effects")
-    case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0, "role2-cleanup")
+    case.need(a["endpoint_live"] and a["published"] and a["state_changed"], "post-entry-effects")
+    case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0
+              and a["runtime_entries"] == 0, "role2-cleanup")
+    case.need(a["job"] == "done", "start-job")
 
 
 def _settled(case, a):
     case.need(a["start_job"] and a["complete"], "settled")
+    # The publication watch held through cleanup, and no commit guard is left.
+    case.need(a["watch"] and not a["committing"], "watch")
     # The unit sets no RestartMode=: every record PID 1 reports is `normal`.
     case.need(all(a[key] is None or a[key]["restart_mode"] == "normal" for key in SNAPSHOTS), "restart-mode")
 
@@ -342,7 +546,9 @@ def _cold_start(a):
     _settled(case, a)
     pre = a["pre"]
     # First activation since boot: PID 1 has never left inactive for the unit.
-    case.need(pre["invocation"] == "" and pre["inactive_exit"] == 0 and pre["active_enter"] == 0
+    case.need(pre["active"] == "inactive" and pre["sub"] == "dead" and pre["result"] == "success"
+              and pre["main_pid"] == pre["control_pid"] == pre["exec_main_exit"] == 0
+              and pre["invocation"] == "" and pre["inactive_exit"] == 0 and pre["active_enter"] == 0
               and pre["n_restarts"] == 0 and pre["exec_main_pid"] == 0 and pre["exec_main_start"] == 0,
               "first-activation")
     case.need(a["seen_running"], "role1-ready")
@@ -357,7 +563,7 @@ def _failed_start(a):
     pre, f = a["pre"], a["final"]
     case.need(_no_ready(case, a, pre, f), "pre-ready")
     case.need(f["active"] == "failed" and f["sub"] == "failed" and f["result"] == "exit-code", "final-state")
-    case.need(f["invocation"] != pre["invocation"] and len(f["invocation"]) == 32, "invocation")
+    case.need(f["invocation"] not in (pre["invocation"], "0"*32) and len(f["invocation"]) == 32, "invocation")
     case.need(f["inactive_exit"] > pre["exec_main_exit"], "activation-floor")
     case.need(f["exec_main_start"] > pre["exec_main_exit"] and f["exec_main_pid"] != pre["exec_main_pid"],
               "fresh-main")
@@ -366,7 +572,9 @@ def _failed_start(a):
     case.need(f["main_pid"] == 0 and f["control_pid"] == 0, "final-state")
     _fresh(case, f, _post(case, f, LAYOUT))
     case.need(f["n_restarts"] == pre["n_restarts"] == 0, "restart-prevented")
-    case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0, "no-endpoint")
+    case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0 and not a["published"]
+              and a["runtime_entries"] == 0, "no-endpoint")
+    case.need(a["job"] == "failed", "start-job")
 
 
 def _clean_stop(a):
@@ -439,7 +647,7 @@ def _environment(name, row, injected):
     case.need(a is not None, "activation")
     _settled(case, a)
     pre, f = a["pre"], a["final"]
-    case.need(f["invocation"] != pre["invocation"] and len(f["invocation"]) == 32, "invocation")
+    case.need(f["invocation"] not in (pre["invocation"], "0"*32) and len(f["invocation"]) == 32, "invocation")
     case.need(f["active"] == "failed" and f["sub"] == "failed" and f["result"] == "exit-code"
               and f["main_pid"] == 0 and f["control_pid"] == 0, "final-state")
     case.need(f["exec_main_code"] == CLD_EXITED and f["exec_main_status"] == 3, "role1-exit")
@@ -452,9 +660,10 @@ def _environment(name, row, injected):
     # Zero post-entry effect: no READY, endpoint, activation directory or
     # store write, and no restart (status 3 is in RestartPreventExitStatus).
     case.need(_no_ready(case, a, pre, f), "role1-effects")
-    case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0 and not a["state_changed"],
-              "post-entry-effects")
+    case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0 and not a["state_changed"]
+              and not a["published"] and a["runtime_entries"] == 0, "post-entry-effects")
     case.need(f["n_restarts"] == pre["n_restarts"] == 0, "restart-prevented")
+    case.need(a["job"] == "failed", "start-job")
 
 
 def _filtered(name, row, injected):
@@ -544,27 +753,222 @@ def _distinct_invocations(chain):
     _need(len(seen) == expected, "activations invocation-distinct")
 
 
-def evaluate(summary):
-    """Return fixed verdict labels, or raise ProofError naming the failed check."""
-    manager = summary["manager"]
-    _need(manager["unit_object"] == UNIT_OBJECT, "manager unit-object")
-    _need(manager["baseline_environment"] == BASELINE, "manager baseline-environment")
-    life = summary["lifecycle"]
+def done_receipt(boot_id, invocation, arxd_sha256):
+    """The canonical `done` receipt (`post_stop_receipt.rs`, `Receipt::encode`)."""
+    _need(all(int(v, 16) != 0 for v in (boot_id, invocation, arxd_sha256)), "zero receipt id")
+    return f"v1\nphase=done\nboot_id={boot_id}\ninvocation={invocation}\ngeneration={arxd_sha256}\n"
+
+
+SERVING = frozenset({"cold_start", "clean_stop", "crash_restart", "daemon_reload"})
+
+
+def _receipts(chain, boot_id, arxd_sha256):
+    """Each activation's receipt, in the driver's order.
+
+    A serving activation leaves a fresh `done` naming this boot, its own final
+    invocation and the running `arxd`. `failed_start` runs with the state
+    directory withheld and sees none. Every refusal leaves the receipt it
+    found. Each activation finds the receipt the previous one left.
+    """
+    last = None
+    for label, name, a in chain:
+        if name != "crash_restart":
+            _need(a["crash_receipt"] is None, f"{label} crash-receipt")
+        if name == "crash_restart":
+            _need(a["crash_receipt"] == done_receipt(boot_id, a["crash"]["invocation"], arxd_sha256),
+                  f"{label} crash-receipt")
+        if name == "failed_start":
+            _need(a["receipt_before"] is None and a["receipt"] is None, f"{label} receipt")
+            continue
+        _need(a["receipt_before"] == last, f"{label} receipt-continuity")
+        if name in SERVING:
+            _need(a["receipt"] == done_receipt(boot_id, a["final"]["invocation"], arxd_sha256),
+                  f"{label} receipt")
+        else:
+            _need(a["receipt"] == a["receipt_before"], f"{label} receipt")
+        last = a["receipt"]
+
+
+def _item3(serving, main_pid):
+    """Every thread of the serving main process, inspected while stopped."""
+    case = _Case("item3 serving")
+    case.need(serving is not None, "inspected")
+    census = serving["census"]
+    case.need(1 <= serving["attempts"] <= 3 and main_pid in census and min(census) > 1
+              and census == sorted(set(census))
+              and serving["census_after"] == census
+              and [t["tid"] for t in serving["threads"]] == census, "stable-census")
+    for t in serving["threads"]:
+        case.need(t["seccomp"] == 2 and t["filters"] == 1 and t["nnp"] == 1, "filter-mode")
+        case.need(t["filter_len"] == FILTER_LEN and len(t["filter"]) == FILTER_LEN * 16
+                  and hashlib.sha256(bytes.fromhex(t["filter"])).hexdigest() == FILTER_SHA256,
+                  "filter-content")
+        case.need(t["next"] == ENOENT, "single-filter")
+        case.need(t["cap_bnd"] == CAP_BOUND and t["cap_inh"] == 0 and t["cap_amb"] == 0, "bound")
+        case.need(t["cap_eff"] & ~t["cap_prm"] == 0 and t["cap_prm"] & ~CAP_HELD == 0, "held")
+
+
+def _manager_rights(manager):
+    """PID 1's own record of the unit's rights (audited zero securebits)."""
+    _need(manager["secure_bits"] == 0, "manager securebits")
+    _need(manager["no_new_privileges"] == 1, "manager no-new-privileges")
+    _need(manager["capability_bounding_set"] == CAP_BOUND, "manager bounding-set")
+    _need(manager["ambient_capabilities"] == 0, "manager ambient")
+
+
+def _tracer_ok(t, phase):
+    """An unfiltered CAP_SYS_ADMIN tracer on a kernel with both features."""
+    label = f"boot {phase} tracer"
+    _need(t["nnp"] == 0 and t["seccomp"] == 0 and t["cap_eff"] & CAP_SYS_ADMIN and t["cap_eff"] & CAP_SYS_PTRACE,
+          f"{label} unfiltered")
+    _need(t["securebits"] == 0, f"{label} securebits")
+    _need(t["ptrace_scope"] is None or t["ptrace_scope"] < 3, f"{label} ptrace-scope")
+    _need(t["seccomp_filter"] is True, f"{label} CONFIG_SECCOMP_FILTER")
+    _need(t["checkpoint_restore"] is True, f"{label} CONFIG_CHECKPOINT_RESTORE")
+
+
+def _nss_view(view, phase):
+    """The unprivileged default NSS view of the bound owner in this boot."""
+    gid = PHASE_GID[phase]
+    label = f"boot {phase} nss"
+    _need(view["forward"] == {"uid": OWNER_UID, "gid": gid}, f"{label} forward")
+    _need(view["reverse"] == {"uid": OWNER_UID, "gid": gid, "same_login": True}, f"{label} reverse")
+    _need(view["primary_group"] == {"gid": gid, "members": 0, "member": False}, f"{label} primary-group")
+    _need(view["groups"] == sorted({gid, EXTRA_GID}), f"{label} groups")
+    _need(view["sudo"] == {"gid": SUDO_GID, "members": 0, "member": False} and view["wheel"] is None,
+          f"{label} admin-groups")
+    c = view["credentials"]
+    _need(c["uid"] == [OBSERVER_ID] * 4 and c["gid"] == [OBSERVER_ID] * 4 and c["groups"] == []
+          and c["nnp"] == 1 and c["cap_eff"] == "0" * 16, f"{label} unprivileged")
+
+
+def _lookup_health(lookup, daemon_start, phase):
+    """One lookup main process, READY before the daemon started, never replaced."""
+    label = f"boot {phase} lookup"
+    first, last = lookup["first"], lookup["last"]
+    for s in (first, last):
+        _need(s["active"] == "active" and s["sub"] == "running" and s["result"] == "success",
+              f"{label} ready")
+        _need(s["n_restarts"] == 0 and s["restart"] == "no", f"{label} restart")
+    _need(first["main_pid"] > 1 and first["invocation"] != "0"*32
+          and re.fullmatch(r"[0-9a-f]{32}", first["invocation"]) is not None
+          and 0 < first["inactive_exit"] < first["active_enter"]
+          and 0 < first["exec_main_start"] < first["active_enter"],
+          f"{label} record")
+    _need(all(last[key] == first[key] for key in
+              ("main_pid", "exec_main_start", "active_enter", "inactive_exit", "invocation")),
+          f"{label} replaced")
+    _need(first["active_enter"] <= daemon_start, f"{label} before-daemon")
+
+
+def _exchange_ok(x, f, lookup_pid):
+    """Require both halves of exactly one enrolled, completed seqpacket exchange.
+
+    A send alone cannot distinguish a transport failure. The lookup accepts
+    and reads the request and EOF, then sends one full reply and half-closes.
+    The current daemon must receive that record and EOF on the same fd.
+    Syscall exit stops on opposite threads can be reaped in either order.
+    """
+    case = _Case("boot B exchange")
+    case.need(x is not None, "witnessed")
+    case.need(x["detached"] and not x["lost"] and not x["overflow"] and x["unknown"] == 0
+              and x["stops"] >= 12, "witness")
+    case.need(x["census"] == sorted(set(x["census"])) and lookup_pid in x["census"]
+              and min(x["census"]) > 1 and 1 <= x["attempts"] <= 3
+              and x["threads_seen"] > len(x["census"]), "census")
+    case.need(x["candidate"] == f["exec_main_pid"] and x["candidate"] not in x["census"], "candidate")
+    start, end = f["exec_main_start"], f["exec_main_exit"]
+    case.need(0 < start < end and end - start < CHECK_BUDGET_US, "not-timeout")
+    case.need(len(x["connections"]) == 1, "one-connection")
+    c, = x["connections"]
+    case.need(max(f["inactive_exit"], start) <= c["accepted"] <= c["request_eof"] < end,
+              "this-activation")
+    case.need(c["fd"] >= 3 and c["recv_calls"] == 1 and c["recv"] == REQUEST_BYTES, "request")
+    case.need(c["send_calls"] == 1 and c["sent"] == REPLY_BYTES
+              and c["request_eof"] <= c["sent_at"] <= c["shutdown_at"] <= end, "reply")
+    case.need(c["client_tid"] > 1 and c["client_tid"] not in x["census"] and c["client_fd"] >= 3
+              and c["received"] == c["sent"]
+              and c["request_eof"] <= c["received_at"] <= c["eof_at"] <= end
+              and c["sent_at"] <= c["eof_at"] and c["closed_at"] == 0
+              and c["rechecks"] >= 2 and c["eof_at"] <= c["client_closed_at"] <= end, "completed")
+
+
+def _boot_b(b, arxd_sha256):
+    """Disagreement: a fresh daemon passed entry, exited 3 before READY, cleanly."""
+    case = _Case("boot B disagreement")
+    a = b["activation"]
+    _settled(case, a)
+    pre, f = a["pre"], a["final"]
+    case.need(pre["active"] == "inactive" and pre["sub"] == "dead" and pre["result"] == "success"
+              and pre["main_pid"] == pre["control_pid"] == pre["exec_main_exit"] == 0
+              and pre["invocation"] == "" and pre["inactive_exit"] == 0 and pre["active_enter"] == 0
+              and pre["n_restarts"] == 0 and pre["exec_main_pid"] == 0 and pre["exec_main_start"] == 0,
+              "first-activation")
+    case.need(f["invocation"] not in (pre["invocation"], "0"*32) and len(f["invocation"]) == 32, "invocation")
+    case.need(f["active"] == "failed" and f["sub"] == "failed" and f["result"] == "exit-code"
+              and f["main_pid"] == 0 and f["control_pid"] == 0, "final-state")
+    case.need(f["exec_main_code"] == CLD_EXITED and f["exec_main_status"] == 3, "role1-exit")
+    case.need(0 < f["inactive_exit"] and f["exec_main_pid"] > 1, "fresh-main")
+    # Role 2 ran the activation-bound cleanup and exited 0.
+    _fresh(case, f, _post(case, f, 0))
+    case.need(_no_ready(case, a, pre, f), "pre-ready")
+    case.need(a["job"] == "failed", "start-job")
+    case.need(f["n_restarts"] == 0, "restart-prevented")
+    case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0 and not a["published"]
+              and a["runtime_entries"] == 0, "no-endpoint")
+    case.need(not a["state_changed"], "store-unchanged")
+    case.need(a["serving"] is None and a["restarted_serving"] is None, "not-inspected")
+    # The entry passed: Role 1 opened this activation's receipt before its
+    # config check, and Role 2's completed cleanup committed `done` for it.
+    case.need(a["receipt_before"] is None and a["crash_receipt"] is None
+              and a["receipt"] == done_receipt(b["boot_id"], f["invocation"], arxd_sha256), "receipt")
+    _exchange_ok(b["exchange"], f, b["lookup"]["first"]["main_pid"])
+
+
+def evaluate(a, b, arxd_sha256):
+    """Both boots or nothing. Return fixed verdict labels, else raise ProofError."""
+    _need(type(arxd_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", arxd_sha256) is not None, "arxd digest")
+    _need(a["phase"] == "A" and b["phase"] == "B", "boot phases")
+    _need(a["nonce"] != b["nonce"] and a["boot_id"] != b["boot_id"], "boot distinct")
+    for summary in (a, b):
+        phase = summary["phase"]
+        manager = summary["manager"]
+        _need(manager["unit_object"] == UNIT_OBJECT, f"boot {phase} manager unit-object")
+        _need(manager["baseline_environment"] == BASELINE, f"boot {phase} manager baseline-environment")
+        _tracer_ok(summary["tracer"], phase)
+        _nss_view(summary["nss"], phase)
+        _manager_rights(manager)
+    life = a["lifecycle"]
     _cold_start(life["cold_start"])
     _failed_start(life["failed_start"])
     _clean_stop(life["clean_stop"])
     _crash_restart(life["crash_restart"])
     _daemon_reload(life["daemon_reload"])
     for name, injected in ENVIRONMENT.items():
-        (_filtered if name in FILTERED else _environment)(name, summary["environment"][name], injected)
-    chain = _chain(summary)
+        (_filtered if name in FILTERED else _environment)(name, a["environment"][name], injected)
+    chain = _chain(a)
     _continuity(chain)
     _distinct_invocations(chain)
+    for label, name, activation in chain:
+        if name in SERVING:
+            _item3(activation["serving"], activation["running"]["main_pid"])
+        else:
+            _need(activation["serving"] is None, f"{label} inspected")
+        if name == "crash_restart":
+            _item3(activation["restarted_serving"], activation["restart"]["main_pid"])
+        else:
+            _need(activation["restarted_serving"] is None, f"{label} restart-inspected")
+    _receipts(chain, a["boot_id"], arxd_sha256)
+    _lookup_health(a["lookup"], min(life["cold_start"]["running"][k] for k in ("inactive_exit", "exec_main_start")), "A")
     for name, expected in DIRECT.items():
-        _direct(name, summary["direct"][name], expected)
+        _direct(name, a["direct"][name], expected)
+    _boot_b(b, arxd_sha256)
+    _lookup_health(b["lookup"], min(b["activation"]["final"][k] for k in ("inactive_exit", "exec_main_start")), "B")
     return {
         "lifecycle": {case: "pass" for case in CASES},
         "environment": {name: "filtered" if name in FILTERED else "refused" for name in ENVIRONMENT},
         "direct": {name: DIRECT[name] for name in DIRECT},
         "locale_baseline": "accepted",
+        "item3": "serving-threads-filtered-and-bounded",
+        "accounts": {"A": "agreed-ready", "B": "disagreed-exit3-after-exchange"},
     }

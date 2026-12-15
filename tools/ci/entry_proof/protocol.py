@@ -1,4 +1,9 @@
-"""Host side of the Proof 3 guest boot. One disposable x86-64 TCG guest.
+"""Host side of the two Proof 3 guest boots. Disposable x86-64 TCG guests.
+
+Boot A attaches the control account image (agreement) and boot B the changed
+one (disagreement). Both boots use the same sealed kernel, initrd and root
+under the one hosted deadline; only the `vdb` account disk differs. Before
+each boot the runtime and all five seals are verified again.
 
 Guest contract (one raw virtio port `org.arxcovo.entry_proof`, never a console):
   guest -> READY
@@ -62,7 +67,8 @@ class Inputs:
     kernel: "boots.Blob"
     initrd: "boots.Blob"
     root: "boots.Blob"
-    accounts: "boots.Blob"
+    control: "boots.Blob"
+    changed: "boots.Blob"
     runtime: Path
     verify_runtime: Callable[[Path, int], None]
 
@@ -71,7 +77,11 @@ class Inputs:
 _active = ContextVar("entry_proof_inputs", default=None)
 
 
-def command(inputs, channel):
+# (phase, attached account image) in boot order.
+BOOTS = (("A", "control"), ("B", "changed"))
+
+
+def command(inputs, accounts, channel):
     root = inputs.runtime
     argv = [
         root / "ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path", root / "lib",
@@ -90,13 +100,14 @@ def command(inputs, channel):
         "-device", f"virtserialport,chardev=proof,name={PORT},nr=1",
     ]
     # The frozen initramfs mounts vda as / and vdb at /etc/userdb.
-    for index, disk in enumerate((inputs.root, inputs.accounts), 1):
+    _require(accounts in (inputs.control, inputs.changed), "accounts")
+    for index, disk in enumerate((inputs.root, accounts), 1):
         argv.extend([
             "-add-fd", f"fd={disk.fd},set={index}",
             "-drive", f"if=none,id=d{index},file=/dev/fdset/{index},format=raw,readonly=on",
             "-device", f"virtio-blk-pci,drive=d{index},addr=0x{index + 4}",
         ])
-    return argv, (inputs.kernel.fd, inputs.initrd.fd, inputs.root.fd, inputs.accounts.fd, channel)
+    return argv, (inputs.kernel.fd, inputs.initrd.fd, inputs.root.fd, accounts.fd, channel)
 
 
 def exchange(stream, transport):
@@ -114,11 +125,11 @@ def exchange(stream, transport):
     return nonce, raw
 
 
-def _boot(inputs, deadline, transport):
+def _boot(inputs, accounts, deadline, transport):
     root = inputs.runtime
     host, guest = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with host, guest:
-        argv, fds = command(inputs, guest.fileno())
+        argv, fds = command(inputs, accounts, guest.fileno())
         host.setblocking(False)
         boots._left(transport.stop)
         proc = subprocess.Popen(
@@ -161,9 +172,29 @@ _STEPS = ("launch", "READY", "challenge-send", "challenge-echo", "summary-size",
           "done", "ACK", "EOF", "clean-exit")
 
 
+def _check(inputs, stop):
+    """Runtime and all five seals, verified again before each boot."""
+    boots._runtime(inputs.runtime)
+    try:
+        verified = inputs.verify_runtime(inputs.runtime, stop)
+    except TimeoutError:
+        raise
+    except Exception:
+        raise ProofError("runtime") from None
+    _require(verified is None, "runtime")
+    blobs = (inputs.kernel, inputs.initrd, inputs.root, inputs.control, inputs.changed)
+    for i, blob in enumerate(blobs):
+        boots._verify(blob, stop, disk=i >= 2)
+
+
 def run(inputs: Inputs, *, started_ns: int, deadline_ns: int):
-    """Return (nonce, raw summary) after a clean guest exit, else raise ProofError."""
+    """Return {phase: (nonce, raw summary)} after two clean guest exits.
+
+    Both boots must complete under the one deadline; anything else raises
+    ProofError naming the boot. No boot is evaluated here.
+    """
     transport = None
+    phase = "A"
     try:
         _require(type(started_ns) is int and type(deadline_ns) is int
                  and 0 < started_ns <= time.monotonic_ns()
@@ -174,21 +205,16 @@ def run(inputs: Inputs, *, started_ns: int, deadline_ns: int):
         active = _active.get()
         _require(active is not None and active[0] is inputs
                  and active[1:] == (started_ns, deadline_ns), "unstaged inputs")
-        blobs = (inputs.kernel, inputs.initrd, inputs.root, inputs.accounts)
+        blobs = (inputs.kernel, inputs.initrd, inputs.root, inputs.control, inputs.changed)
         _require(len({b.fd for b in blobs}) == len(blobs)
                  and len({b.sha256 for b in blobs}) == len(blobs), "duplicate input")
-        boots._runtime(inputs.runtime)
-        try:
-            verified = inputs.verify_runtime(inputs.runtime, stop)
-        except TimeoutError:
-            raise
-        except Exception:
-            raise ProofError("runtime") from None
-        _require(verified is None, "runtime")
-        for i, blob in enumerate(blobs):
-            boots._verify(blob, stop, disk=i >= 2)
-        transport = boots._Transport(stop)
-        return _boot(inputs, deadline_ns, transport)
+        results = {}
+        for phase, name in BOOTS:
+            _check(inputs, stop)
+            transport = boots._Transport(stop)
+            results[phase] = _boot(inputs, getattr(inputs, name), deadline_ns, transport)
+            transport = None
+        return results
     except (TimeoutError, subprocess.TimeoutExpired):
         reason = "deadline"
     except ProofError as error:
@@ -198,7 +224,7 @@ def run(inputs: Inputs, *, started_ns: int, deadline_ns: int):
         reason = error.args[0] if error.args and type(error.args[0]) is str else "boot"
     except Exception:
         reason = "unavailable"
-    raise ProofError(f"boot {reason}{_console(transport)}")
+    raise ProofError(f"boot {phase} {reason}{_console(transport)}")
 
 
 if __name__ == "__main__":

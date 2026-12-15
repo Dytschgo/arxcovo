@@ -1,53 +1,83 @@
-# Proof 3 entry lifecycle harness
+# Proof 3 entry lifecycle and shipping account agreement
 
-ADR 0101 Proof 3, PR 3. One disposable x86-64 TCG guest on the pinned
-`systemd=259.5-0ubuntu3` root starts the **unmodified**
-`packaging/linux/arxd.service` and its standard-rights drop-in through PID 1.
-It records every lifecycle case from outside the service. The host then decides
-each case from those records. Python 3 stdlib only; no installed host paths.
+ADR 0101 D2-3, Option P2-A uses two disposable x86-64 TCG boots of the
+same sealed kernel, initrd and systemd 259.5 root. Only the userdb disk
+changes. PID 1 starts the unmodified packaged services. The host decides
+both verdicts from observations outside those services. No host service
+is installed or elevated. TEST stays closed. The installed Linux paths,
+LH-07 and LH-08 remain **unverified on real hardware**.
 
-**Scope.** Installed Linux host paths, LH-07 and LH-08 remain **unverified on
-real hardware**. This harness activates no live privilege. The D2-2 unit is
-bounded at `0x1c1` and TEST stays closed. A PR runs only the offline tests and the
-read-only dispatch check, never QEMU.
+## Build and staging
 
-## Reused frozen pins
+`pinned.py` imports the Proof 2 toolchain, kernel, package, QEMU and account
+pins by reference. `binaries.py` builds both triples in one private target.
+After locked fetch and metadata, stage 1 builds musl `arxcovo-b1` and GNU
+`arx-lookup` offline without release variables. Only stage 2 receives both
+held hashes and the release flag to build musl `arxd`. Each build follows
+a preflight without the musl compiler override. GNU metadata disables
+workspace defaults so the daemon's full feature cannot leak into lookup's
+dependency graph. Both the lookup graph and its Cargo messages must exclude
+`rusqlite` and `libsqlite3-sys`. The musl daemon retains the full bound-SQLite
+provenance audit.
 
-`pinned.py` imports `tools/ci/paired_nss` by reference and never modifies it:
+Check all four role gates on private copies of the static PIEs. Check the
+GNU loader and direct dependencies, then verify transitive libraries and
+late NSS modules on sealed readback. The same compiler builds a guest
+driver, a GNU NSS observer and a host probe linked to the stage 1 B1
+library. Rehash the three distinct audited images and emit `release.sha256`
+last, owned by root with mode 0644, in B1, lookup, daemon order. The probe
+computes the Rust v3 launch closure from sealed readback digests. Its
+result must equal the independent Python encoder over held B1 and daemon
+bytes.
 
-- `base_stage.lock` (the systemd 259.5 package set), `_format` and the account overlay;
-- `kernel_stage` (the signed kernel and the frozen initramfs);
-- `qemu_runtime.lock`;
-- `boots.BUDGET_NS` (780 s), `REAP_NS`, `ACCEL = "tcg,thread=single"`, `_Transport`, `_host` and `_verify`;
-- `stage._seal`, `_stock` and `_admit_host`, `role_build` (toolchain and static musl recipe) and `live_dispatch`.
+`rootfs.py` pins both service units, only the daemon standard-rights
+drop-in, and the lookup sysusers file by size and digest. The account
+overlay locks lookup at 982. The daemon owner is `fixture` (1061, primary
+group 1072). Check the full tree and 256 MiB ext4 superblock by readback.
+Check both account trees separately. The driver requires D-Bus and userdb.
+Its ordering reference keeps the daemon unit loaded across activations.
+The packaged daemon pulls in lookup through `Wants=` and `After=`. PID 1
+creates the preserved runtime parent before the driver arms its watch.
 
-## Flow (`live.py`)
+## Account differential
 
-1. **Admission.** The budget clock starts before the pinned checkout. Then:
-   - the host must be non-root, with zero capabilities and no loader overrides;
-   - `dispatch.context()` requires repo `Dytschgo/arxcovo`, public and not a fork, actor and triggering actor `Dytschgo`, `refs/heads/main`, `run_attempt == 1`, and `expected_sha == GITHUB_SHA == GITHUB_WORKFLOW_SHA`;
-   - `dispatch.confirm()` requires this run to be the only dispatch of `linux-entry-proof-live.yml` for that SHA, and main to still point at it.
-2. **Build and audit** (`binaries.py`).
-   - One locked, offline release `x86_64-unknown-linux-musl` build produces `arxd` and `arxcovo-b1`. It uses the pinned static SQLite/musl recipe, and the bound-SQLite inventory check runs on its messages.
-   - Each executable is read once into a private copy. Cargo normally hard-links `release/<bin>` from `release/deps/<crate>-<hash>`, so two links pass only when the other is that one private regular file in the same target's `deps/`, named exactly `<crate>-` plus 16 lowercase hex digits; a third link, a symlink, a writable or foreign file, or any alias outside `deps/` refuses. The path, its links and the open file are checked again after the read, so a link added, removed or replaced while the bytes were read refuses and returns nothing.
-   - `readelf` confirms a static PIE.
-   - Before sealing, `tools/ci/entry_verify/verify_entry.py` runs with GNU objdump on those exact bytes:
-     - `arxd` with `arx_gated_service_run=arx_role_gate_service_run:1`, `arx_gated_stop_cleanup=arx_role_gate_stop_cleanup:2` and `arx_gated_b1_actor=arx_role_gate_b1_actor:4`;
-     - `arxcovo-b1` with `arx_b1_role3_entry=arx_role_gate_b1_main:3`.
-   - The same `rustc` compiles the std-only driver `driver/entry_driver.rs`.
-3. **Root** (`rootfs.py`). Each image is sealed as a read-only memfd, then read back through stock `debugfs`. The root holds:
-   - the frozen package set and the account overlay;
-   - `etc/systemd/system/arxd.service` and `arxd.service.d/50-arxcovo-standard-rights.conf`, byte for byte, pinned by size and SHA-256 (a unit revision refuses staging);
-   - `/usr/local/libexec/arxcovo/{arxd,arxcovo-b1}` (mode 0555);
-   - an ordinary standard-rights `/etc/arxcovo/arxd.json` (0600 in a 0700 directory);
-   - the split `/usr/sbin`, so that `default_PATH()` gives the pinned `PATH`.
+`protocol.py` reverifies all five seals and the staged runtime before each
+boot. The networkless guest echoes a fresh challenge, reports a bounded
+summary and waits for ACK. The host requires EOF and clean QEMU exit.
+`evidence.py` rejects duplicate fields, wrong types and unknown keys.
 
-   Nothing enables `arxd.service`. `default.target` requires only the driver's socket and service. The driver unit orders itself `Before=arxd.service`: that file dependency is PID 1's reference to the unit, so `systemd 259.5` never garbage-collects the inactive `arxd.service` (and its last record) between activations or across `Reload`. Ordering pulls nothing in and starts nothing.
-4. **Boot** (`protocol.py`). The argv is the frozen proof 2 one: `-accel tcg,thread=single`, `-nic none`, no `-net` and no `-enable-kvm`, with `virtio-serial-pci` placed before `virtserialport` named `org.arxcovo.entry_proof`. The guest sees `/dev/vport0p1`. `arx-entry-proof.socket` (`ListenSpecial=`) hands that port to the driver service as fd 0. Both success and failure power the guest off.
-5. **Exchange.** The guest sends `ARXENTRY1 READY`. The host sends 32 random bytes. The guest echoes them, then sends a u32be length, the summary JSON and `ARXENTRY1 DONE`. The host replies `ACK`. The host then requires a clean EOF and QEMU exit status 0.
-6. **Evidence** (`evidence.py`). The summary must be ASCII JSON with no duplicate keys and the exact schema, and must echo the nonce. Every failure label is a fixed host string; no guest byte reaches it.
+In each boot a separate process with UID and GID 981, no supplementary
+groups, no effective capabilities and no new privileges performs default
+NSS calls. Forward and reverse lookups must succeed. The primary group
+changes from 1072 to 1073. Other membership and privilege checks must agree.
+PID 1 must report lookup READY before daemon startup and the same healthy
+lookup invocation, PID and timestamps at the end, with no restart.
 
-## Cases and outside evidence
+Boot A runs the lifecycle below. At every READY, including the automatic
+restart, the driver stops all daemon threads and confirms a stable census.
+The unfiltered tracer needs CAP_SYS_ADMIN and CAP_SYS_PTRACE. The matching
+kernel config must enable SECCOMP_FILTER and CHECKPOINT_RESTORE. Read the
+filter length first, then require exactly one pinned 26-instruction program,
+NNP, bounding set 0x1c1, effective ⊆ permitted ⊆ 0xc1, and empty inheritable
+and ambient sets on each serving thread. Check PID 1's zero securebits and
+rights in both boots. The production securebits refusal tests remain required.
+
+Boot B starts the daemon once. Require a failed start job, a fresh main
+exiting 3 without READY, unchanged active-enter timestamp, no restart,
+and clean Role 2 exit 0. Verify the canonical done receipt against boot,
+invocation and daemon digest, and reject a commit guard. In both boots
+verify receipts separately from the application files. Only the empty
+manager-owned runtime parent may remain. An inotify watch covers transient
+publication from before StartUnit through cleanup.
+
+A receipt alone cannot establish account disagreement. The guest traces
+one lookup accept, the full request and EOF, the reply and write shutdown,
+and the candidate daemon's matching read, EOF, session rechecks and close
+within the check budget. A missed observation, timeout or incomplete
+exchange fails the proof. No account payload is traced. Proof 2 alone
+establishes binding transfer and comparison-point labels.
+
+## Boot A cases and outside evidence
 
 The driver talks to PID 1's private bus (`/run/systemd/private`). Before each activation it calls `ResetFailedUnit`. For every snapshot it reads:
 
@@ -86,30 +116,31 @@ A refusal must issue only the entry's raw syscalls (`crates/arx-entry/src/linux_
 
 Cases an unmodified `systemd 259.5` cannot produce are covered only by the `crates/arx-entry` offline vectors. The list is in the `evidence.py` docstring.
 
-## Budget
+## Budgets and freeze checklist
 
-Everything shares the 780 s `BUDGET_NS`, and the job timeout is 15 minutes. These are estimates, not measurements, because no live run has happened yet:
+Two same-repository PR sizing jobs start cold, each with 600 seconds from
+before checkout through sealed readback. They run an unprivileged negative
+control for filter inspection across exec and thread creation. They receive
+no dispatch credential, stage no QEMU, issue no launchable inputs and
+consume no live run. The live owner-only dispatch retains one 780 second
+budget including checkout, preparation and both boots. Timing and image
+fit require hosted measurements.
 
-| Step | Estimate |
-| --- | --- |
-| Toolchain and header staging | about 1 min |
-| One release build of both binaries and the driver | about 5–7 min (the dominant risk) |
-| Package download, root and account images, sealing and readback | about 1 min |
-| QEMU staging | under 30 s |
-| One TCG boot | about 2–3 min |
+Before freeze, compare the logged build-input fingerprints across both
+cold jobs and the frozen checkout. A changed input needs fresh sizing.
+Measure Proof 2 separately on `test/linux-paired-account-boots`. Stop for
+bound and image review above 256 MiB per role. Keep re-pinning separate.
 
-The boot runs five lifecycle activations, nine environment activations (each refused before READY; `MAINPID` is filtered by PID 1 and starts nothing) and twenty traced exec vectors. Staging builds only the control account image the frozen initramfs mounts. Any step that crosses the shared cutoff fails closed with `deadline`.
+Qualification requires exact-SHA Proof 1 evidence even when path filters
+skip it, both live passes, privileged B1 PASS with zero skips and both
+independent final reviews. Verify hosted execution of thread and re-exec
+inheritance, both manager profiles, capability bounds, nonzero securebits
+refusals, stale ABI, crossed generations, interruption and missing receipts
+in both upgrade and rollback directions. Also require wrong-peer, replay,
+expiry, timeout and membership-only drift negatives. No Sentinel rehearsal.
 
 ## Offline tests
 
-Run `python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v`. They run on Linux, macOS and Windows, in `ci.yml` and in the workflow's PR `contract` job. They cover:
-
-- the workflow admission contract;
-- the dispatch guard and failure-label sanitization;
-- QEMU argv;
-- protocol framing and its negatives (tampered nonce, truncated data, oversized summary, missing DONE, trailing data);
-- the evidence schema and every verdict, including missing observer evidence and an unexpected exit code;
-- the `verify_entry` gate wiring for both binaries;
-- the Cargo hard-link admission of the release executables, and the single control account image;
-- the verbatim unit, root modes and debugfs readback;
-- the agreement between the driver source and the host constants.
+Run `python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v`
+and `node --test scripts/ci-workflow.test.mjs`. Synthetic transcripts exercise
+the host verdicts. These tests provide no live qualification credit.
