@@ -28,12 +28,15 @@
 //! An idle responder observes a stop within one slice and re-reads it before taking a
 //! request it was woken for.
 //!
-//! The C3 session never joins `issuer-ready`: [`ProvisionalSession::join_issuer_ready`]
-//! always refuses and retires the pair, so neither side reaches dispatch, the actor slot,
-//! guest or control workers, the grants registry, the heartbeat or the journal. Every
-//! cleanup outcome (the responder's join and result, the pair's retirement) is returned
-//! with the refusal, never dropped. Every kernel, manager and ACL path is **unverified on
-//! real hardware**.
+//! Phase 2 (`issuer-ready`, records 10–11, D2-2 C5) then runs over the pair's retained
+//! registration channel ([`ActorRoute::issuer_ready`]) while the responder serves the
+//! actor's bounded issuer-open grant reads, and mints an `IssuerReadyProof` bound to this
+//! provisional session and generation. The join ([`ProvisionalSession::join_readiness`])
+//! needs PR D's B2 service witness and always refuses and retires the pair in C5, so
+//! neither side reaches dispatch, the actor slot, guest or control workers, the grants
+//! registry, the heartbeat or the journal. Every cleanup outcome (the responder's join and
+//! result, the pair's retirement) is returned with the refusal, never dropped. Every
+//! kernel, manager and ACL path is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -42,14 +45,15 @@ use super::{
     filesystem::{ListenerCustody, PublishedEnrollment},
     peer::{
         AUTH_PAYLOAD, AUTH_REQUEST, EXCHANGE_LIMIT, Latch, VERB_GRANT, auth_reply, grant_request,
-        join_issuer_ready, lock_until,
+        lock_until,
         registered::{PairAuthority, PairFacts, accept_lane},
         shortened,
         wire::PeerStream,
     },
     protocol::{Frame, Role, Scope, Session, Verb, read_frame, write_frame},
-    session::{ActorSession, Lane},
+    session::Lane,
 };
+use crate::service::launch::issuer_ready::{Channel, SupervisorPhase};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -332,7 +336,7 @@ impl ActorRoute {
     }
 
     /// Authenticates the registered pair's lanes, publishes the provisional P2 session and
-    /// hands it to `then` (C3: the always-refused `issuer-ready` join). The session's grant
+    /// hands it to `then` (C5: Phase 2 and the always-refused join). The session's grant
     /// responder shares the opening's original `stop` state itself (no copy, relay or
     /// propagation delay), so a stop is visible to its next check at once. Any refusal
     /// retires the pair (its subtree is killed and drained); a refusal before the record
@@ -403,19 +407,29 @@ impl ActorRoute {
             stop: Arc::clone(stop),
             latch: Latch::default(),
         };
+        // The grant-only responder is armed before the control `Enrolled`, so the actor's
+        // bounded issuer-open grant reads never wait on Phase 2 or P3.
         let responder = AuthorityLane::start(authority, grant_payload(&record), until, source)?;
         if let Err(error) = write_frame(&mut control, &again) {
             return Err(with_cleanup(error, responder.close()));
         }
         responder.open();
+        let mut phase = SupervisorPhase::new();
+        phase.enrolled()?;
         stream.set_until(None);
         control.set_until(None);
         Ok(ProvisionalSession {
             request: Lane::new(stream, session),
             control: Lane::new(control, lane),
             authority: Some(responder),
-            _enrollment: enrollment,
+            enrollment,
             pair: Some(Arc::clone(pair)),
+            record,
+            epoch,
+            until,
+            phase: Some(phase),
+            registration: None,
+            ready: None,
         })
     }
 }
@@ -429,38 +443,38 @@ impl Drop for ActorRoute {
 }
 
 /// The provisional P2 session of one registered pair: enrolled lanes, the published
-/// record and the gated grant responder. It never becomes a joined session in C3.
+/// record, the gated grant responder and its one-shot Phase 2. It never becomes a joined
+/// session in C5.
 pub(crate) struct ProvisionalSession {
     request: Lane,
     control: Lane,
     authority: Option<AuthorityLane>,
-    _enrollment: PublishedEnrollment,
+    enrollment: PublishedEnrollment,
     pair: Option<SharedPair>,
+    /// The published record's fields.
+    record: EnrollmentRecord,
+    /// The control-lane `Enrolled` session epoch.
+    epoch: u64,
+    /// The enclosing open (provisional window) cutoff.
+    until: Instant,
+    /// Taken by the one Phase 2 run.
+    phase: Option<SupervisorPhase>,
+    /// The retained registration channel, watched until retirement.
+    registration: Option<Box<dyn Channel + Send>>,
+    /// The session a verified record 11 bound.
+    ready: Option<crate::service::launch::issuer_ready::Session>,
 }
 
 impl ProvisionalSession {
-    /// The `issuer-ready` join. C5 owns records 10–11 and PR D owns `attest_accepted`, so
-    /// in C3 this always refuses and retires the session: the lanes and responder close and
-    /// the pair is retired (its subtree killed, drained and reaped). The responder's result
-    /// and the pair's retirement are returned with the refusal.
-    ///
-    /// # Errors
-    ///
-    /// Always.
-    pub(crate) fn join_issuer_ready(mut self) -> Result<ActorSession> {
-        let refused = match join_issuer_ready() {
-            Err(error) => error,
-            Ok(()) => anyhow!("issuer-ready join is closed until D2-2 C5"),
-        };
-        Err(with_cleanup(refused, self.retire()))
-    }
-
-    /// Closes the responder (joining it), both lanes and then retires the pair; every
+    /// Closes the responder (joining it), both lanes, releases the registration channel and
+    /// then retires the pair (its subtree killed, drained and reaped). Idempotent; every
     /// outcome is returned.
     fn retire(&mut self) -> Result<()> {
         let responder = self.authority.take().map_or(Ok(()), AuthorityLane::close);
         self.request.shutdown();
         self.control.shutdown();
+        self.registration = None;
+        self.ready = None;
         let pair = self.pair.take().map_or(Ok(()), |pair| retire_pair(&pair));
         both(responder, pair)
     }
@@ -682,6 +696,7 @@ pub(crate) fn decode_enrolled(body: &[u8]) -> Result<(u64, [u8; 16], String)> {
     Ok((epoch, installation, principal))
 }
 
+mod phase_two;
 #[cfg(test)]
 #[path = "tests/authority.rs"]
 mod tests;

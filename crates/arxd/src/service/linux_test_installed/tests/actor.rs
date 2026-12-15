@@ -193,14 +193,18 @@ fn cgroup_lines_parse_strictly() {
 mod native_tests {
     use super::super::native::{entry, serve_on};
     use super::*;
-    use crate::service::linux_test_installed::{
-        peer::{
-            Latch, Revocation, Sender,
-            registered::{LinkAuthority, LinkFacts},
-            wire::peer_credentials,
+    use crate::service::{
+        launch::issuer_ready::{CHALLENGE_LEN, kernel::KernelChannel},
+        linux_test_installed::{
+            peer::{
+                Latch, Revocation, Sender,
+                registered::{LinkAuthority, LinkFacts, PhaseTwo},
+                wire::peer_credentials,
+            },
+            protocol::{Verb, read_frame},
         },
-        protocol::{Verb, read_frame},
     };
+    use std::sync::Mutex;
     use std::{
         io::{Read as _, Write as _},
         os::{
@@ -228,6 +232,10 @@ mod native_tests {
     struct FixtureLink {
         refuse: bool,
         latch: Latch,
+        /// Queue a record on the registration channel before the actor's control `Hello`.
+        early: bool,
+        /// The supervisor's far ends of handed-off registration channels, kept open.
+        far: Mutex<Vec<OwnedFd>>,
     }
 
     impl LinkAuthority for FixtureLink {
@@ -283,6 +291,30 @@ mod native_tests {
 
         fn invalidate(&self) {
             self.latch.trip();
+        }
+
+        fn issuer_ready_channel(&self) -> anyhow::Result<PhaseTwo> {
+            use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt};
+            let (near, far) = socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )?;
+            sockopt::set_socket_passcred(&near, true)?;
+            if self.early {
+                arxcovo_b1::net::send(&far, &[0; CHALLENGE_LEN], &[])?;
+            }
+            self.far.lock().unwrap().push(far);
+            let me = rustix::process::pidfd_open(
+                rustix::process::getpid(),
+                rustix::process::PidfdFlags::empty(),
+            )?;
+            Ok(PhaseTwo {
+                channel: Box::new(KernelChannel::new(near, me, None)?),
+                transcript: [0x7a; 32],
+                generation: self.facts().generation,
+            })
         }
     }
 
@@ -504,5 +536,46 @@ mod native_tests {
                 "no issuer was opened"
             );
         }
+    }
+
+    /// C5: before its control `Hello` the actor's registration channel must be quiet (the
+    /// supervisor cannot send record 10 yet). An early record refuses and retires the link
+    /// before the control lane is even connected.
+    #[test]
+    fn an_early_record_10_before_the_control_hello_refuses() {
+        let mut body = 9u64.to_le_bytes().to_vec();
+        body.extend_from_slice(&[2; 16]);
+        body.extend_from_slice(b"owner");
+        let (actor_end, mut service_end) = armed_pair();
+        let (authority, _authority_far) = armed_pair();
+        let (control, mut control_far) = armed_pair();
+        let mut lanes = vec![control, authority, actor_end];
+        let worker = std::thread::spawn(move || {
+            let link = FixtureLink {
+                early: true,
+                ..FixtureLink::default()
+            };
+            let result = serve_on(&link, Path::new("/unused-runtime"), move || {
+                lanes.pop().ok_or_else(|| anyhow::anyhow!("no lane"))
+            });
+            (result, link.latch.tripped())
+        });
+        enroll(&mut service_end, preamble(1, 2, 3), &body);
+        let (result, retired) = worker.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("before control Enrolled"),
+            "{error:#}"
+        );
+        assert!(retired, "the link is invalidated");
+        let mut rest = Vec::new();
+        control_far
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            control_far.read_to_end(&mut rest).unwrap(),
+            0,
+            "no control Hello"
+        );
     }
 }

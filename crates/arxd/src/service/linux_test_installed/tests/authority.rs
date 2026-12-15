@@ -1,16 +1,27 @@
 //! Service–actor authority over a fixture registered pair: lanes authenticated before any
 //! byte, the launch ID binding, provisional P2 publication and its re-checks, the gated
-//! grant-only responder, the always-refused `issuer-ready` join, and strict parsing.
+//! grant-only responder, Phase 2 (`issuer-ready`, records 10–11) over a real
+//! `SOCK_SEQPACKET` registration socketpair, the always-refused join, and strict parsing.
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::service::linux_test_installed::{
-    clock::KernelClock,
-    grants::RevokeAck,
-    peer::{AUTH_REPLY, Sender},
-    protocol::Scope,
+use crate::service::{
+    launch::issuer_ready::{
+        IssuerReadyProof, JOIN_CLOSED, MAX_LEN, birth_id, decode_challenge, encode_ready,
+        kernel::KernelChannel,
+    },
+    linux_test_installed::{
+        clock::KernelClock,
+        grants::RevokeAck,
+        peer::{AUTH_REPLY, Sender, registered::PhaseTwo},
+        protocol::Scope,
+    },
 };
-use rustix::process::{PidfdFlags, getgid, getpid, getuid, pidfd_open};
+use arxcovo_b1::net;
+use rustix::{
+    net::{AddressFamily, RecvFlags, SocketFlags, SocketType, socketpair, sockopt},
+    process::{PidfdFlags, getgid, getpid, getuid, pidfd_open},
+};
 use std::{
     os::fd::{BorrowedFd, OwnedFd},
     sync::{
@@ -26,6 +37,8 @@ const INVOCATION: [u8; 16] = [0x49; 16];
 const FORGED: [u8; 16] = [0xa5; 16];
 const WRITER: [u8; 16] = [10; 16];
 const LIVE: DeploymentNow = (WRITER, 1, [11; 32]);
+const TRANSCRIPT: [u8; 32] = [0x7a; 32];
+const GENERATION: u64 = 3;
 
 fn owner() -> (u32, u32) {
     (getuid().as_raw(), getgid().as_raw())
@@ -54,6 +67,8 @@ struct Fixture {
     /// Sets the opening's stop state inside the `n`-th manager check, synchronously, while
     /// that pair check is still running: no propagation sleep.
     stop_at: Option<(usize, Arc<AtomicBool>)>,
+    /// The near end of the registration socketpair, handed to Phase 2 once.
+    registration: Arc<Mutex<Option<OwnedFd>>>,
 }
 
 struct FixturePair(Fixture);
@@ -113,6 +128,22 @@ impl PairAuthority for FixturePair {
         self.0.retired.store(true, Ordering::SeqCst);
         ensure!(!self.0.retire_fails, "fixture retire failure");
         Ok(())
+    }
+
+    fn issuer_ready_channel(&mut self) -> Result<PhaseTwo> {
+        let near = self
+            .0
+            .registration
+            .lock()
+            .unwrap()
+            .take()
+            .context("no registration channel for issuer-ready")?;
+        let me = pidfd_open(getpid(), PidfdFlags::empty())?;
+        Ok(PhaseTwo {
+            channel: Box::new(KernelChannel::new(near, me, None)?),
+            transcript: TRANSCRIPT,
+            generation: GENERATION,
+        })
     }
 }
 
@@ -340,7 +371,8 @@ fn grant_request(verb: u8) -> [u8; 33] {
     request
 }
 
-/// Runs one full provisional session and its refused join.
+/// Runs one full provisional session whose pair has no registration channel: Phase 2
+/// refuses and retires it.
 fn provisional(base: &Path, auth_request: [u8; 33]) -> (Seen, Vec<u8>, Fixture) {
     let fixture = Fixture::default();
     let (seen, record, refused) =
@@ -350,7 +382,8 @@ fn provisional(base: &Path, auth_request: [u8; 33]) -> (Seen, Vec<u8>, Fixture) 
 }
 
 /// Runs one full provisional session over `fixture` inside `accept_registered`: `during`
-/// runs after publication and before the actor's grant read, then the join is refused.
+/// runs after publication and before the actor's grant read, then Phase 2 is refused (the
+/// fixture pair has no registration channel) and retires the session.
 /// Returns what the actor saw, the record and the refusal with its cleanup chain.
 fn provisional_with(
     base: &Path,
@@ -369,7 +402,7 @@ fn provisional_with(
             Box::new(FixturePair(fixture.clone())),
             &|| Ok(LIVE),
             stop,
-            |session| {
+            |mut session| {
                 assert_eq!(
                     fixture.lanes.load(Ordering::SeqCst),
                     3,
@@ -378,16 +411,18 @@ fn provisional_with(
                 during();
                 go.send(()).unwrap();
                 rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                session.join_issuer_ready()
+                route
+                    .issuer_ready(&mut session, &|| Ok(LIVE), stop)
+                    .map(drop)
             },
         )
         .err()
         .unwrap();
     let refused = format!("{refused:#}");
-    assert!(refused.contains("C5"), "{refused}");
+    assert!(refused.contains("no registration channel"), "{refused}");
     assert!(
         fixture.retired.load(Ordering::SeqCst),
-        "join retires the pair"
+        "a refused issuer-ready retires the pair"
     );
     let record = std::fs::read(record(base)).unwrap();
     drop(route);
@@ -423,7 +458,7 @@ fn a_registered_actor_is_published_provisionally_and_never_joined() {
     assert_eq!(&payload[120..], &[11; 32], "workload policy");
     assert_eq!(
         seen.after, 0,
-        "no grant, heartbeat or request after the refused join"
+        "no grant, heartbeat or request after the refused issuer-ready"
     );
 }
 
@@ -779,4 +814,350 @@ fn revoke_ack_decode_is_strict() {
     let mut unknown = body;
     *unknown.last_mut().unwrap() = 3;
     assert!(RevokeAck::decode(&unknown).is_none(), "unknown report");
+}
+
+/// Gives `fixture` a registration socketpair; returns the actor's far end.
+fn registration_pair(fixture: &Fixture) -> OwnedFd {
+    let (near, far) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    for end in [&near, &far] {
+        sockopt::set_socket_passcred(end, true).unwrap();
+    }
+    sockopt::set_socket_timeout(&far, sockopt::Timeout::Recv, Some(Duration::from_secs(10)))
+        .unwrap();
+    *fixture.registration.lock().unwrap() = Some(near);
+    far
+}
+
+/// The actor's far end: receives record 10 and returns it.
+fn receive_ten(far: &OwnedFd) -> Vec<u8> {
+    net::receive(far, MAX_LEN, 0, RecvFlags::empty())
+        .unwrap()
+        .bytes
+}
+
+fn ready_for(ten: &[u8]) -> Vec<u8> {
+    encode_ready(&decode_challenge(ten).unwrap(), ten)
+}
+
+/// One full provisional session (its grant read already served) over a fixture pair with
+/// a registration channel.
+struct Open {
+    route: ActorRoute,
+    session: ProvisionalSession,
+    lanes: thread::JoinHandle<Seen>,
+}
+
+fn open_provisional(base: &Path, fixture: &Fixture) -> Open {
+    let route = route(base);
+    let path = socket(base);
+    let (tx, rx) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let lanes = thread::spawn(move || full_actor(&path, grant_request(1), &wait, &tx));
+    let session = accept(&route, fixture, &|| Ok(LIVE)).unwrap();
+    go.send(()).unwrap();
+    // The grant-only responder served the actor's issuer-open read before record 10.
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    Open {
+        route,
+        session,
+        lanes,
+    }
+}
+
+impl Open {
+    fn issuer_ready(
+        &mut self,
+        deployment: &dyn Fn() -> Result<DeploymentNow>,
+        stop: &AtomicBool,
+    ) -> Result<IssuerReadyProof> {
+        self.route.issuer_ready(&mut self.session, deployment, stop)
+    }
+
+    /// Ends the session and returns what its lanes saw afterwards.
+    fn close(self) -> Seen {
+        drop(self.session);
+        drop(self.route);
+        self.lanes.join().unwrap()
+    }
+}
+
+#[test]
+fn issuer_ready_binds_this_provisional_session_and_the_join_stays_closed() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    let far = registration_pair(&fixture);
+    let mut open = open_provisional(tmp.path(), &fixture);
+    let (published, epoch_bound) = (open.session.record, open.session.epoch);
+    let actor = thread::spawn(move || {
+        let ten = receive_ten(&far);
+        net::send(&far, &ready_for(&ten), &[]).unwrap();
+        (ten, far)
+    });
+    let started = crate::service::launch::issuer_ready::kernel::monotonic_ms().unwrap();
+    let proof = open
+        .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+        .unwrap();
+    let (ten, far) = actor.join().unwrap();
+    let b = *proof.bound();
+    assert_eq!(
+        decode_challenge(&ten).unwrap(),
+        b,
+        "record 10 binds the proof"
+    );
+    assert_ne!(b.challenge, [0; 32]);
+    let s = b.session;
+    assert_eq!((s.transcript, s.generation), (TRANSCRIPT, GENERATION));
+    assert_eq!(s.service.id, INVOCATION, "the manager invocation");
+    assert_eq!(s.actor.id, LAUNCH, "the registered launch ID");
+    assert_eq!(s.service.birth, birth_id(me().pid + 1, 9));
+    assert_eq!(s.actor.birth, birth_id(me().pid, 77));
+    assert_eq!(
+        (s.enrollment, s.issuer_epoch, s.writer_epoch),
+        (published.enrollment, published.issuer_epoch, WRITER)
+    );
+    assert_eq!(s.enrolled_epoch, epoch_bound);
+    assert!(b.cutoff_ms > started && b.cutoff_ms <= started + 5_000 + 1_000);
+    assert!(
+        !fixture.retired.load(Ordering::SeqCst),
+        "a proof retires nothing"
+    );
+
+    let refused = open.session.join_readiness(proof).err().unwrap();
+    assert_eq!(refused.to_string(), JOIN_CLOSED);
+    assert!(
+        fixture.retired.load(Ordering::SeqCst),
+        "the closed join retires"
+    );
+    drop(open.route);
+    let seen = open.lanes.join().unwrap();
+    assert_eq!(decode_enrolled(&seen.body).unwrap().0, epoch_bound);
+    assert_eq!(
+        seen.after, 0,
+        "no request, grant or heartbeat after the join"
+    );
+    assert!(
+        matches!(
+            net::receive(&far, MAX_LEN, 0, RecvFlags::empty()),
+            Err(net::RecvError::Eof)
+        ),
+        "no second record 10, then the channel closes"
+    );
+}
+
+#[test]
+fn an_unsolicited_registration_record_before_10_retires() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    let far = registration_pair(&fixture);
+    net::send(&far, b"early record", &[]).unwrap();
+    let mut open = open_provisional(tmp.path(), &fixture);
+    let error = open
+        .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(error.to_string().contains("unsolicited"), "{error:#}");
+    assert!(fixture.retired.load(Ordering::SeqCst));
+    assert_eq!(open.close().after, 0);
+    assert!(
+        matches!(
+            net::receive(&far, MAX_LEN, 0, RecvFlags::empty()),
+            Err(net::RecvError::Eof)
+        ),
+        "no record 10"
+    );
+}
+
+/// Runs Phase 2 against a far end that answers record 10 with `reply`; returns the
+/// refusal and whether the pair was retired.
+fn refused_with(
+    reply: impl FnOnce(&OwnedFd, &[u8]) + Send + 'static,
+    deployment: &dyn Fn() -> Result<DeploymentNow>,
+    stop: &Arc<AtomicBool>,
+) -> (String, bool) {
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    let far = registration_pair(&fixture);
+    let mut open = open_provisional(tmp.path(), &fixture);
+    let actor = thread::spawn(move || {
+        let ten = receive_ten(&far);
+        reply(&far, &ten);
+        far
+    });
+    let error = open.issuer_ready(deployment, stop).unwrap_err();
+    let far = actor.join().unwrap();
+    let retired = fixture.retired.load(Ordering::SeqCst);
+    assert_eq!(open.close().after, 0, "nothing after the refusal");
+    drop(far);
+    (format!("{error:#}"), retired)
+}
+
+#[test]
+fn a_duplicate_record_11_or_one_with_rights_retires() {
+    if getuid().is_root() {
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (error, retired) = refused_with(
+        |far, ten| {
+            let eleven = ready_for(ten);
+            net::send(far, &eleven, &[]).unwrap();
+            net::send(far, &eleven, &[]).unwrap();
+        },
+        &|| Ok(LIVE),
+        &stop,
+    );
+    assert!(error.contains("record after 11"), "{error}");
+    assert!(retired);
+    let (error, retired) = refused_with(
+        |far, ten| {
+            let file = std::fs::File::open("/proc/self/exe").unwrap();
+            net::send(far, &ready_for(ten), &[file.as_fd()]).unwrap();
+        },
+        &|| Ok(LIVE),
+        &stop,
+    );
+    assert!(error.contains("issuer-ready record"), "SCM_RIGHTS: {error}");
+    assert!(retired);
+    let (error, retired) = refused_with(
+        |far, ten| {
+            let mut eleven = ready_for(ten);
+            eleven[20] ^= 1;
+            net::send(far, &eleven, &[]).unwrap();
+        },
+        &|| Ok(LIVE),
+        &stop,
+    );
+    assert!(error.contains("record 11 binding"), "{error}");
+    assert!(retired);
+}
+
+#[test]
+fn cancellation_or_a_p1_change_during_phase_two_retires() {
+    if getuid().is_root() {
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::clone(&stop);
+    let (error, retired) = refused_with(
+        move |far, ten| {
+            cancel.store(true, Ordering::SeqCst);
+            net::send(far, &ready_for(ten), &[]).unwrap();
+        },
+        &|| Ok(LIVE),
+        &stop,
+    );
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(retired);
+
+    let changed = Arc::new(AtomicBool::new(false));
+    let change = Arc::clone(&changed);
+    let deployment = move || -> Result<DeploymentNow> {
+        Ok(if changed.load(Ordering::SeqCst) {
+            ([0xfe; 16], 1, [11; 32])
+        } else {
+            LIVE
+        })
+    };
+    let (error, retired) = refused_with(
+        move |far, ten| {
+            change.store(true, Ordering::SeqCst);
+            net::send(far, &ready_for(ten), &[]).unwrap();
+        },
+        &deployment,
+        &Arc::new(AtomicBool::new(false)),
+    );
+    assert!(error.contains("writer epoch"), "{error}");
+    assert!(retired);
+}
+
+#[test]
+fn a_paused_actor_retires_at_the_bounded_cutoff() {
+    if getuid().is_root() {
+        return;
+    }
+    let started = Instant::now();
+    let (error, retired) = refused_with(|_, _| {}, &|| Ok(LIVE), &Arc::default());
+    assert!(error.contains("issuer-ready"), "{error}");
+    assert!(retired);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "Phase 2 waited past its cutoff"
+    );
+}
+
+/// Phase 2 to a proof over a far end that answers once; returns the far end.
+fn proven(fixture: &Fixture, base: &Path) -> (Open, IssuerReadyProof, OwnedFd) {
+    let far = registration_pair(fixture);
+    let mut open = open_provisional(base, fixture);
+    let actor = thread::spawn(move || {
+        let ten = receive_ten(&far);
+        net::send(&far, &ready_for(&ten), &[]).unwrap();
+        far
+    });
+    let proof = open
+        .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+        .unwrap();
+    (open, proof, actor.join().unwrap())
+}
+
+#[test]
+fn issuer_ready_is_one_shot() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    let (mut open, _proof, far) = proven(&fixture, tmp.path());
+    let again = open
+        .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(again.to_string().contains("one-shot"), "{again:#}");
+    assert!(
+        fixture.retired.load(Ordering::SeqCst),
+        "a second run retires"
+    );
+    assert_eq!(open.close().after, 0);
+    assert!(
+        matches!(
+            net::receive(&far, MAX_LEN, 0, RecvFlags::empty()),
+            Err(net::RecvError::Eof)
+        ),
+        "no second record 10"
+    );
+}
+
+#[test]
+fn stray_data_or_hangup_after_the_ack_fails_the_join_and_retires() {
+    if getuid().is_root() {
+        return;
+    }
+    for stray in [true, false] {
+        let tmp = crate::service::application::tests::private_temp();
+        let fixture = Fixture::default();
+        let (open, proof, far) = proven(&fixture, tmp.path());
+        if stray {
+            net::send(&far, b"stray", &[]).unwrap();
+        } else {
+            drop(far);
+        }
+        let refused = open.session.join_readiness(proof).err().unwrap();
+        assert!(
+            format!("{refused:#}").contains("record after 11"),
+            "{stray}: {refused:#}"
+        );
+        assert!(fixture.retired.load(Ordering::SeqCst));
+        drop(open.route);
+        assert_eq!(open.lanes.join().unwrap().after, 0);
+    }
 }

@@ -165,6 +165,20 @@ pub(crate) trait PairAuthority: Send {
     /// Kills, drains and reaps the actor subtree and invalidates the pair. Idempotent;
     /// a cleanup step that could not be proven is returned, never dropped.
     fn retire(&mut self) -> Result<()>;
+    /// Phase 2 (`issuer-ready`, D2-2 C5): the retained registration channel, taken once (one
+    /// reader per phase), with the registration transcript and generation it binds. Without
+    /// a registered channel Phase 2 refuses.
+    fn issuer_ready_channel(&mut self) -> Result<PhaseTwo> {
+        anyhow::bail!("no registration channel for issuer-ready")
+    }
+}
+
+/// One side's Phase 2 handoff from its registered pair or link (D2-2 C5).
+pub(crate) struct PhaseTwo {
+    pub(crate) channel: Box<dyn crate::service::launch::issuer_ready::Channel + Send>,
+    /// Record 8's confirmation over both Phase 1 stages.
+    pub(crate) transcript: [u8; 32],
+    pub(crate) generation: u64,
 }
 
 /// Accepts one lane of the registered pair: `SO_PASSCRED` already armed (inherited from the
@@ -263,6 +277,11 @@ pub(crate) trait LinkAuthority: Send + Sync {
     }
     /// Permanently invalidates the generation.
     fn invalidate(&self);
+    /// Phase 2 (`issuer-ready`, D2-2 C5): the retained registration channel, taken once,
+    /// with the registration transcript and generation. Without one Phase 2 refuses.
+    fn issuer_ready_channel(&self) -> Result<PhaseTwo> {
+        anyhow::bail!("no registration channel for issuer-ready")
+    }
 }
 
 /// The full connect-time check of one actor socket, armed before `connect`: the live

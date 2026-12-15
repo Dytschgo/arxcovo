@@ -113,6 +113,7 @@ impl<A: Actor> RegisteredLink<A> {
             monitor,
             received,
             activation,
+            confirmation,
             confirmed,
             ..
         } = self;
@@ -120,6 +121,7 @@ impl<A: Actor> RegisteredLink<A> {
             monitor,
             received,
             activation,
+            confirmation,
             confirmed,
         });
         actor.release();
@@ -136,11 +138,13 @@ impl<A: Actor> RegisteredLink<A> {
 
 /// What a live-censused [`RegisteredLink`] hands its actor's lane authority: this actor's
 /// original monitor, record 8's supervisor monitor and generation object, and the
-/// authenticated activation and confirmed fields.
+/// authenticated activation, record 8's confirmation (bound again by `issuer-ready`
+/// record 10, D2-2 C5) and confirmed fields.
 pub(crate) struct Served<F> {
     pub(crate) monitor: F,
     pub(crate) received: Vec<F>,
     pub(crate) activation: Activation,
+    pub(crate) confirmation: Digest,
     pub(crate) confirmed: Confirmed,
 }
 

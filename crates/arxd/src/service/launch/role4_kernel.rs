@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    issuer_ready::kernel::KernelChannel,
     registration::{Channel, Received},
     role4::{self, Actor},
 };
@@ -21,7 +22,7 @@ use crate::service::{
             generation::{GenerationReader, link_revocation},
             lock_until,
             registered::{
-                LinkAuthority, LinkFacts, MANAGER_BUDGET, manager_cutoff, publish_link, socket_live,
+                LinkAuthority, LinkFacts, MANAGER_BUDGET, PhaseTwo, manager_cutoff, publish_link, socket_live,
             },
             unit_cgroup,
             wire::peer_credentials,
@@ -31,7 +32,7 @@ use crate::service::{
 };
 use arxcovo_b1::{
     net::{self, RecvError},
-    protocol::{self, Activation, BODY_REFUSED, Confirmed, Credentials, Kind, Nonce},
+    protocol::{self, Activation, BODY_REFUSED, Confirmed, Credentials, Digest, Kind, Nonce},
     transition::dropped_profile,
 };
 use rustix::{
@@ -42,7 +43,10 @@ use rustix::{
 };
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -335,6 +339,10 @@ pub(crate) struct LiveLink {
     unit: Mutex<ArxdUnitQuery>,
     expected: ExpectedUnit,
     latch: Latch,
+    /// Record 8's confirmation over both Phase 1 stages, bound again by record 10.
+    confirmation: Digest,
+    /// The Phase 2 channel was handed off (one reader per phase, D2-2 C5).
+    phase_two: AtomicBool,
 }
 
 /// Walks `/sys/fs/cgroup` to `path` one component at a time, `O_PATH | O_NOFOLLOW`.
@@ -398,6 +406,7 @@ impl LiveLink {
         let role4::Served {
             received,
             activation: a,
+            confirmation,
             confirmed,
             ..
         } = link;
@@ -474,6 +483,8 @@ impl LiveLink {
             unit: Mutex::new(unit),
             expected,
             latch: Latch::default(),
+            confirmation,
+            phase_two: AtomicBool::new(false),
         };
         link.revalidate(Instant::now() + MANAGER_BUDGET)?;
         Ok(link)
@@ -590,6 +601,29 @@ impl LinkAuthority for LiveLink {
     fn invalidate(&self) {
         self.latch.trip();
         self.generation.retire();
+    }
+
+    /// Phase 2's own description of the registration socket with the supervisor's original
+    /// pidfd, record 8's confirmation and the generation, once.
+    fn issuer_ready_channel(&self) -> anyhow::Result<PhaseTwo> {
+        anyhow::ensure!(
+            !self.phase_two.swap(true, Ordering::SeqCst),
+            "issuer-ready channel already taken"
+        );
+        let handoff = (|| -> anyhow::Result<PhaseTwo> {
+            self.census()?;
+            let channel =
+                KernelChannel::new(self.socket.try_clone()?, self.parent.try_clone()?, None)?;
+            Ok(PhaseTwo {
+                channel: Box::new(channel),
+                transcript: self.confirmation,
+                generation: self.facts.generation,
+            })
+        })();
+        if handoff.is_err() {
+            self.latch.trip();
+        }
+        handoff
     }
 }
 

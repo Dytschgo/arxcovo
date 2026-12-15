@@ -23,6 +23,7 @@ use crate::{
             eligibility::{
                 self, Binding, EligibilitySink, EligibilitySource, Slot, encode, may_hold_setpcap,
             },
+            issuer_ready::kernel::{KernelChannel, channel_intact},
             reap::{self, Exit, Reaper},
             registration::{
                 self, CellIdentity, Channel, Point, Received, RegisteredPair, Side, Source,
@@ -34,7 +35,7 @@ use crate::{
             Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
             generation::{self, GenerationWriter},
             registered::{
-                MANAGER_BUDGET, PairAuthority, PairFacts, manager_confirm, manager_cutoff,
+                MANAGER_BUDGET, PairAuthority, PairFacts, PhaseTwo, manager_confirm, manager_cutoff,
                 socket_live,
             },
             supervisor_pins, supervisor_task, unit_cgroup,
@@ -67,7 +68,7 @@ use std::{
     fs::File,
     io::Read,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -1040,6 +1041,11 @@ pub(crate) struct LivePair<'c> {
     /// The idle loss watch: stopped and joined on retirement, its outcome carried through
     /// cleanup; on loss it revokes the generation and fences the whole activation.
     watch: Option<(Latch, std::thread::JoinHandle<Option<generation::Revoked>>)>,
+    /// Set only while Phase 2 waits for record 11 (D2-2 C5): any other unread record on the
+    /// registration channel, before record 10 or after record 11, is loss.
+    expecting: Arc<AtomicBool>,
+    /// The Phase 2 channel was handed off (one reader per phase).
+    phase_two: bool,
 }
 
 impl<'c> LivePair<'c> {
@@ -1107,6 +1113,8 @@ impl<'c> LivePair<'c> {
                     expected,
                     pins,
                     watch: None,
+                    expecting: Arc::default(),
+                    phase_two: false,
                 };
                 match live.revalidate(until).and_then(|()| live.watch(until)) {
                     Ok(()) => Ok(live),
@@ -1159,13 +1167,15 @@ impl<'c> LivePair<'c> {
     }
 
     /// Arms the idle loss watch (ADR 0101 A.4): with no request in flight, the loss of any
-    /// required source (the birth task's pidfd, the registration channel, the actor's or
-    /// the supervisor's exec monitor, or the manager's answer for the unit) revokes the
-    /// generation. A drain timeout fences the whole activation: `cgroup.kill` of the held
+    /// required source (the birth task's pidfd, the registration channel's hangup or any
+    /// unsolicited record on it, which is anything but the one awaited record 11 (D2-2 C5),
+    /// the actor's or the supervisor's exec monitor, or the manager's answer for the unit)
+    /// revokes the generation. A drain timeout fences the whole activation: `cgroup.kill` of the held
     /// actor subtree through an independent copy of the tree, then a bounded wait for it to
     /// drain. The thread's outcome is joined at retirement.
     fn watch(&mut self, until: Instant) -> Result<()> {
         let (expected, own) = (self.expected.clone(), self.own.try_clone()?);
+        let expecting = Arc::clone(&self.expecting);
         let side = self.pair()?.side()?;
         let writer = Arc::clone(side.generation.as_ref().context("generation")?);
         let tree = match &side.leaf {
@@ -1194,7 +1204,7 @@ impl<'c> LivePair<'c> {
         let live = |m: &ExecMonitor| matches!(m.poll_state(), MonitorState::Live);
         let sources = generation::IdleSources {
             actor: Box::new(move || net::pidfd_live(&actor)),
-            channel: Box::new(move || socket_live(channel.as_fd())),
+            channel: Box::new(move || channel_intact(channel.as_fd(), &expecting)),
             actor_monitor: Box::new(move || live(&actor_monitor)),
             supervisor_monitor: Box::new(move || live(&supervisor_monitor)),
             manager: Box::new(move || {
@@ -1334,6 +1344,36 @@ impl PairAuthority for LivePair<'_> {
 
     fn revalidate(&mut self, until: Instant) -> Result<()> {
         self.manager(until)
+    }
+
+    /// Hands Phase 2 its own description of the retained registration socket with the birth
+    /// child's original `SO_PEERPIDFD`, record 8's confirmation and the generation, once.
+    fn issuer_ready_channel(&mut self) -> Result<PhaseTwo> {
+        ensure!(!self.phase_two, "issuer-ready channel already taken");
+        self.phase_two = true;
+        let expecting = Arc::clone(&self.expecting);
+        let birth = self.birth;
+        let handoff = (|| -> Result<PhaseTwo> {
+            let evidence = *self.pair()?.evidence()?;
+            let side = self.pair()?.side()?;
+            let peer = side.peer.try_clone()?;
+            ensure!(
+                net::pidfd_identity(&peer)? == birth,
+                "registration peer task"
+            );
+            let channel = KernelChannel::new(side.connection.try_clone()?, peer, Some(expecting))?;
+            Ok(PhaseTwo {
+                channel: Box::new(channel),
+                transcript: evidence.confirmation,
+                generation: evidence.confirmed.generation,
+            })
+        })();
+        if handoff.is_err()
+            && let Ok(pair) = self.pair()
+        {
+            pair.invalidate();
+        }
+        handoff
     }
 
     /// Stops the loss watch, then revokes the generation and reaps (`Registration::refuse`).
