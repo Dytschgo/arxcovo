@@ -1299,11 +1299,12 @@ diagnosis (mock D-Bus and systemd, zero root operations):
   including the agreement-exit `0` control. PR #1004 fixes it with a per-observation
   refusal that keeps the stream and serial until a write succeeds, and scopes post-reply
   draining (`account_exchange.rs:994-997`).
-- **`CHECK_BUDGET` 10 s → 30 s** (`agreed_resolver.rs:411`, `evidence.py:108`). A traced
-  exchange needs 12,500–13,600 `ptrace` stops (`PTRACE_SYSCALL` tracing under
-  `accel=tcg,thread=single -smp 1`), which can cross 10 s and trigger
-  `Watchdog::kill_self()`. The budget stays watchdog-enforced and strictly half of
-  `WINDOW = 60 s`. Boot B now reports only `lost-exit`, `lost-signal` or `lost`.
+- **`CHECK_BUDGET` 10 s → 30 s** (`agreed_resolver.rs:411`, `evidence.py:108`). Native
+  Sentinel tracing measured 12,500–13,600 `ptrace` stops per exchange; under
+  `accel=tcg,thread=single -smp 1`, the estimated TCG per-stop slowdown can cross 10 s
+  and trigger `Watchdog::kill_self()`. The budget stays watchdog-enforced and strictly
+  half of `WINDOW = 60 s`. After `not-timeout`, Boot B lookup loss is classified as
+  `lost-exit`, `lost-signal` or `lost` (while other `evidence.py` diagnostics remain).
 - **Option A is superseded and void.** Its Proof 2 carry-forward from `94a58b866` no longer
   applies because PR #1004 changed `crates/`. Both proofs run fresh on the frozen commit.
 

@@ -53,7 +53,7 @@ The coordinator (`gemini-4-neon` high) built **all five** commits of [#1002](htt
 **Dylan's 2026-12-15 Option 1 decision (fixed in [#1004](https://github.com/Dytschgo/arxcovo/pull/1004), `54980d7b7`):**
 
 1. Fix the exit-92 bug: a per-observation refusal for a readable pidfd or pre-write deadline keeps the same stream and serial until a write succeeds; strict property and owner calls still need a complete valid answer once sent.
-2. Scope post-reply draining ([`account_exchange.rs:994-997`](../crates/arxd/src/service/owner_agreement/account_exchange.rs#L994-L997) at `f04717580`): after the reply write and write-side shutdown succeed, the connection joins the deadline-bound drain queue before any refusal propagates.
+2. Scope post-reply draining ([`account_exchange.rs:1022-1033`](../crates/arxd/src/service/owner_agreement/account_exchange.rs#L1022-L1033) at `a4cc2b8ca`, auditing `994-997` at `f04717580`): after a successful reply write and write-side shutdown, only peer or manager refusals join the deadline-bound drain queue without completing the exchange; local custody and clock failures return immediately without draining.
 3. Raise `CHECK_BUDGET` `10 s` → `30 s` ([`agreed_resolver.rs:411`](../crates/arxd/src/service/owner_agreement/agreed_resolver.rs#L411), [`evidence.py:108`](../tools/ci/entry_proof/evidence.py#L108)). It stays watchdog-enforced and strictly half of `WINDOW = 60 s`.
 4. Split the Boot B `evidence.py` label: `not-timeout` is checked before witness loss and the final lookup result reports only `lost-exit`, `lost-signal` or `lost`.
 
@@ -61,7 +61,7 @@ The coordinator (`gemini-4-neon` high) built **all five** commits of [#1002](htt
 
 ### D2-3 qualification: 7 of 7 items PASS on `a4cc2b8ca`
 
-Frozen commit `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`, tree `fc0949af6f5b4e972a61261c1f545248b73871fc`. Each run's `ARX_EXPECTED_SHA` and `GITHUB_SHA` equal this commit. Figures below were read from the job logs and run metadata.
+Frozen commit `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`, tree `fc0949af6f5b4e972a61261c1f545248b73871fc`. All six runs share GitHub `head_sha` equal to this commit (Proof 1 checks out `github.sha`, while live Proof 2 and Proof 3 additionally assert `ARX_EXPECTED_SHA == GITHUB_SHA == GITHUB_WORKFLOW_SHA`). Figures below were read from the job logs and run metadata.
 
 | # | Item | Evidence |
 | --- | --- | --- |
