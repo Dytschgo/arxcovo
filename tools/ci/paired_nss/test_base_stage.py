@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -68,10 +69,10 @@ class Contract(unittest.TestCase):
             self.assertRaises(ValueError, base._pins)
 
     def test_linked_candidate_and_second_executable_fit_with_bounded_space(self):
-        # Measured #921 musl and Sentinel debug=0 GNU libtests. Model lengths only.
-        for measured in (110_300_640, 257_857_280):
+        # Measured #921 musl, Sentinel debug=0 GNU, and post-D2-2 candidate/GNU libtests. Model lengths only.
+        for measured in (110_300_640, 257_857_280, 268_798_648, 272_709_144):
             self.assertEqual(base._role_size(base._role_size(0, measured), measured), 2 * measured)
-        maximum = 256 * 1024**2
+        maximum = 320 * 1024**2
         self.assertEqual(base._role_size(maximum, maximum), 2 * maximum)
         self.assertRaises(ValueError, base._role_size, 0, maximum + 1)
         self.assertRaises(ValueError, base._role_size, maximum, maximum + 1)
@@ -80,6 +81,13 @@ class Contract(unittest.TestCase):
         package_bytes = sum(length for _, _, files in base.PACKAGES.values()
                             for _, length, _ in files.values())
         self.assertGreater(base._IMAGE_SIZE - 2 * maximum - package_bytes, 8 * 1024**2)
+        guest_view = (
+            Path(__file__).resolve().parents[3]
+            / "crates/arxd/src/service/owner_agreement/guest_view.rs"
+        ).read_text(encoding="utf-8")
+        match = re.search(r"(?m)^const ROLE_BYTES: u64 = (\d+) << 20;$", guest_view)
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match.group(1)) * 1024**2, base.MAX_ROLE)
 
     def test_roles_cannot_add_views_shadow_units_or_escape(self):
         for path in ("etc/passwd", "etc/userdb/fixture.user", "run/userdb/a", "usr/lib/userdb/a",

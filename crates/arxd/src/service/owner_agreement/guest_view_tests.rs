@@ -179,3 +179,57 @@ fn require_exact_boot_uuid_and_refuse_expired_enrollment_before_io() {
     assert!(Enrollment::read(0, &gate).is_err());
     assert_eq!(gate.get(), Gate::BootId);
 }
+
+#[test]
+fn role_bytes_accepts_measured_roles_and_digest_refuses_above_limit() {
+    use std::io::{Seek, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(ROLE_BYTES, 320 << 20);
+    for measured in [110_300_640_u64, 257_857_280, 268_766_696, 272_688_864] {
+        assert!(measured <= ROLE_BYTES);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload = b"paired-role-executable";
+    let until = Monotonic.now().unwrap() + 10_000_000_000;
+
+    let path = dir.path().join("role");
+    {
+        let mut f = File::create(&path).unwrap();
+        f.write_all(payload).unwrap();
+        f.set_permissions(std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+    }
+    let mut ro = File::open(&path).unwrap();
+    let expected: Digest = Sha256::digest(payload).into();
+    let payload_len = u64::try_from(payload.len()).unwrap();
+    assert_eq!(
+        digest_file(&mut ro, payload_len, true, until).unwrap(),
+        expected
+    );
+    ro.rewind().unwrap();
+    assert_eq!(
+        digest_file(&mut ro, ROLE_BYTES, true, until).unwrap(),
+        expected
+    );
+    ro.rewind().unwrap();
+    assert!(digest_file(&mut ro, payload_len - 1, true, until).is_err());
+
+    let non_exec = dir.path().join("data");
+    std::fs::write(&non_exec, payload).unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let mut non_exec_file = File::open(&non_exec).unwrap();
+    assert!(digest_file(&mut non_exec_file, ROLE_BYTES, true, until).is_err());
+
+    // Sparse file one byte above ROLE_BYTES must be rejected before hashing.
+    let over = dir.path().join("over-limit");
+    {
+        let f = File::create(&over).unwrap();
+        f.set_len(ROLE_BYTES + 1).unwrap();
+        f.set_permissions(std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+    }
+    let mut over_file = File::open(&over).unwrap();
+    assert!(digest_file(&mut over_file, ROLE_BYTES, true, until).is_err());
+}
