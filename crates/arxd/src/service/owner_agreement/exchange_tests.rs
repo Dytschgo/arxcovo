@@ -137,6 +137,7 @@ pub(super) struct Held {
     pub(super) value: View<'static>,
     n: usize,
     change_at: usize,
+    missing_at: usize,
     // The call deadline every limit and sample must carry.
     pub(super) deadline: Ns,
     // The own view (no original peer) cannot be read.
@@ -178,6 +179,9 @@ impl Custody<Handle> for Held {
             return Err(Missing);
         }
         self.n += 1;
+        if self.n == self.missing_at {
+            return Err(Missing);
+        }
         if self.n == self.change_at {
             self.value.files.group = b"lost\n";
         }
@@ -204,6 +208,7 @@ pub(super) struct Wire {
     swap_at: usize,
     live_reads: usize,
     exit_at: usize,
+    missing_live_at: usize,
     pub(super) limits: Vec<Ns>,
 }
 fn eof() -> Message<Handle> {
@@ -262,6 +267,9 @@ impl Kernel for Wire {
     }
     fn live(&mut self, h: &Handle, _: Ns) -> Observation<Task> {
         self.live_reads += 1;
+        if self.live_reads == self.missing_live_at {
+            return Err(Missing);
+        }
         let mut t = h.task;
         if self.live_reads == self.exit_at {
             t.exited = true
@@ -388,6 +396,7 @@ pub(super) fn lab(role: Role) -> Lab {
         swap_at: 0,
         live_reads: 0,
         exit_at: 0,
+        missing_live_at: 0,
         limits: vec![],
     };
     kernel.reset();
@@ -417,6 +426,7 @@ pub(super) fn lab(role: Role) -> Lab {
             value: VIEW,
             n: 0,
             change_at: 0,
+            missing_at: 0,
             deadline: CALL.deadline_ns,
             unavailable: false,
         },
@@ -753,6 +763,61 @@ fn a_half_closed_reply_drains_even_if_the_last_manager_check_refuses() {
     server.kernel.fail_shutdown = true;
     assert_eq!(run(&mut server), Err(Stop::Missing));
     assert!(server.draining.is_empty() && server.completed.is_empty());
+}
+
+#[test]
+fn only_peer_refusals_drain_a_half_closed_reply_until_the_deadline() {
+    let mut baseline = root_lab(Role::Service);
+    run(&mut baseline).unwrap();
+
+    for fault in 0..6 {
+        let mut server = root_lab(Role::Service);
+        let (expected, drains) = match fault {
+            0 => {
+                server.kernel.exit_at = baseline.kernel.live_reads;
+                (Stop::Peer, true)
+            }
+            1 => {
+                server.kernel.missing_live_at = baseline.kernel.live_reads - 1;
+                (Stop::Missing, true)
+            }
+            2 => {
+                server.manager.restart_at = baseline.manager.n;
+                (Stop::Manager, true)
+            }
+            3 => {
+                server.custody.change_at = baseline.custody.n;
+                (Stop::Custody, false)
+            }
+            4 => {
+                server.custody.missing_at = baseline.custody.n;
+                (Stop::Missing, false)
+            }
+            _ => {
+                server.clock.fault = Some((baseline.clock.n, CALL.deadline_ns));
+                (Stop::Clock, false)
+            }
+        };
+        assert_eq!(run(&mut server), Err(expected));
+        assert!(server.kernel.shut);
+        assert!(server.completed.is_empty());
+        assert!(server.challenges.contains(&CALL.challenge));
+        assert!(server.cookies.contains(&server.kernel.socket.cookie));
+        assert_eq!(server.draining.len(), usize::from(drains));
+        if drains {
+            assert_eq!(server.draining[0].0, CALL.deadline_ns);
+            assert_eq!(server.draining[0].1.socket, server.kernel.socket.cookie);
+            server.clock.base = CALL.deadline_ns - 1;
+            server.kernel.reset();
+            assert_eq!(run(&mut server), Err(Stop::Replay));
+            assert_eq!(server.draining.len(), 1);
+            server.clock.base = CALL.deadline_ns;
+            server.kernel.reset();
+            assert_eq!(run(&mut server), Err(Stop::Codec(codec::Error::Expired)));
+            assert!(server.draining.is_empty());
+            assert!(server.challenges.contains(&CALL.challenge));
+        }
+    }
 }
 
 #[test]

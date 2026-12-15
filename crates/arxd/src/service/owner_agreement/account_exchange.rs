@@ -627,6 +627,13 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
     }
 }
 
+// Missing can mean a departed peer (pidfd or manager) or lost local
+// evidence (clock or custody). Keep the source until the drain decision.
+enum CheckFailure {
+    Peer(Stop),
+    Local(Stop),
+}
+
 struct Session<'r, 'a, K: Kernel, M, C, T> {
     rt: &'r mut Runtime<'a, K, M, C, T>,
     conn: Connected<K::Socket, K::Pidfd>,
@@ -638,23 +645,38 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Session<'_
     fn tick(&mut self) -> Checked<Ns> {
         self.rt.tick(self.until)
     }
-    fn live(&mut self) -> Checked<()> {
+    fn live(&mut self) -> Result<(), CheckFailure> {
         let k = &mut self.rt.kernel;
-        if k.socket(&self.conn.socket, self.until)? != self.socket
+        let missing = |Missing| CheckFailure::Peer(Stop::Missing);
+        if k.socket(&self.conn.socket, self.until).map_err(missing)? != self.socket
             || !k
-                .live(&self.conn.original, self.until)?
+                .live(&self.conn.original, self.until)
+                .map_err(missing)?
                 .matches(self.socket.peer, self.socket.peer_pidfs)
         {
-            return Err(Stop::Peer);
+            return Err(CheckFailure::Peer(Stop::Peer));
         }
-        self.tick()?;
+        self.tick().map_err(CheckFailure::Local)?;
         Ok(())
     }
+    fn observe_manager(&mut self) -> Result<Managed, CheckFailure> {
+        self.rt
+            .manager
+            .observe(&self.conn.original, self.until)
+            .map_err(|Missing| CheckFailure::Peer(Stop::Missing))
+    }
     fn check(&mut self) -> Checked<Ns> {
-        self.tick()?;
+        self.check_bracket().map_err(|failure| match failure {
+            CheckFailure::Peer(stop) | CheckFailure::Local(stop) => stop,
+        })
+    }
+    fn check_bracket(&mut self) -> Result<Ns, CheckFailure> {
+        use CheckFailure::{Local, Peer};
+
+        self.tick().map_err(Local)?;
         self.live()?;
-        let first = self.rt.manager.observe(&self.conn.original, self.until)?;
-        self.tick()?;
+        let first = self.observe_manager()?;
+        self.tick().map_err(Local)?;
         let pins = &self.rt.pins;
         let expected = match self.rt.role {
             Role::Candidate => &pins.service,
@@ -670,24 +692,25 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Session<'_
             || first.main != self.socket.peer
             || self.managed.as_ref().is_some_and(|old| old != &first)
         {
-            return Err(Stop::Manager);
+            return Err(Peer(Stop::Manager));
         }
         if self
             .rt
             .custody
-            .observe(Some(&self.conn.original), self.until)?
+            .observe(Some(&self.conn.original), self.until)
+            .map_err(|Missing| Local(Stop::Missing))?
             != pins.view
         {
-            return Err(Stop::Custody);
+            return Err(Local(Stop::Custody));
         }
-        self.tick()?;
-        if self.rt.manager.observe(&self.conn.original, self.until)? != first {
-            return Err(Stop::Manager);
+        self.tick().map_err(Local)?;
+        if self.observe_manager()? != first {
+            return Err(Peer(Stop::Manager));
         }
-        self.tick()?;
+        self.tick().map_err(Local)?;
         self.live()?;
         self.managed = Some(first);
-        self.tick()
+        self.tick().map_err(Local)
     }
 
     fn send(&mut self, bytes: &[u8], cap: usize) -> Checked<()> {
@@ -997,9 +1020,13 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         )?;
         let reply = codec::encode_reply(request, facts.lookups(), session.check()?)?;
         session.send_and_shutdown(&reply, codec::MAX_REPLY)?;
-        // The client can consume EOF and exit during this final check. Keep
-        // the half-closed endpoint even on refusal, but never rotate an abort.
-        let checked = session.check();
+        // The client can consume EOF and exit during this final check.
+        // Drain a peer refusal without completing it. Local failures close now.
+        let checked = match session.check_bracket() {
+            Ok(_) => Ok(()),
+            Err(CheckFailure::Peer(stop)) => Err(stop),
+            Err(CheckFailure::Local(stop)) => return Err(stop),
+        };
         let (cookie, until) = (session.socket.cookie, session.until);
         session.rt.draining.push((until, session.conn));
         checked?;

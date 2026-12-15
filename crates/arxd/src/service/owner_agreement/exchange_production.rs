@@ -172,7 +172,8 @@ fn fatal(stop: &Stop) -> bool {
 }
 
 impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_, K, M, C, T> {
-    /// Serve exchanges one at a time. Continue after a per-peer refusal.
+    /// Serve exchanges one at a time. Continue after a per-peer refusal,
+    /// draining a half-closed reply if the final peer check refused.
     /// Stop only on a missing horizon, a [`fatal`] refusal, an exhausted
     /// ledger or a failed health check. `SIGTERM` keeps its default action.
     pub(in super::super) fn serve_loop(
