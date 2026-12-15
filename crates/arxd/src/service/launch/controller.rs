@@ -12,7 +12,9 @@
 //! main TID, read both capability words and the bounding and ambient sets back, verify the
 //! thread roster, and only then publish `Closed` and reply. A failed readback never
 //! publishes `Closed`, so every later census refuses. A failed or uncertain spawn keeps any
-//! pidfd it got, kills the held subtree, reaps and proves it drained. `Close` and `Cancel`
+//! pidfd it got, kills the held subtree, reaps and proves it drained. A drain that fails is
+//! never swallowed: the refusal carries it, and a failed drain (including one for a born
+//! child whose reply was lost) also ends the activation as `Layout`. `Close` and `Cancel`
 //! close the slot the same way without spawning; the ordinary thread's return, observed
 //! through a drop guard that does not depend on any port clone, ends the loop.
 //!
@@ -54,7 +56,8 @@ pub(crate) trait SlotKernel {
     fn strip_p8(&mut self) -> Result<()>;
     /// The service roster holds only expected threads with expected credentials.
     fn verify_roster(&mut self) -> Result<()>;
-    /// Kills the held subtree of a refused claim, reaps any child and proves it drained.
+    /// Kills the held subtree of a refused claim, requires a terminal receipt for any child
+    /// and proves the subtree drained ([`super::reap`]).
     fn drain(
         &mut self,
         placement: Self::Placement,
@@ -73,8 +76,9 @@ pub(crate) struct Claimed<P, C> {
 pub(crate) enum Reply<P, C> {
     /// B1 was born and the slot is `Closed`; registration may proceed off the main TID.
     Born(Claimed<P, C>),
-    /// The slot refused; nothing of this request survives.
-    Refused,
+    /// The slot refused. `Ok` when nothing of this request survives; the cleanup error
+    /// when the held subtree could not be proven reaped and drained.
+    Refused(Result<()>),
 }
 
 enum Request<P, C> {
@@ -99,9 +103,12 @@ impl<P: Send, C: Send> LaunchPort<P, C> {
     pub(crate) fn launch(&self, placement: P) -> Reply<P, C> {
         let (reply, answer) = sync_channel(1);
         if self.0.send(Request::Launch(placement, reply)).is_err() {
-            return Reply::Refused;
+            // The loop ended; the placement was never claimed.
+            return Reply::Refused(Ok(()));
         }
-        answer.recv().unwrap_or(Reply::Refused)
+        answer
+            .recv()
+            .unwrap_or_else(|_| Reply::Refused(Err(anyhow::anyhow!("launch slot reply lost"))))
     }
 
     /// Closes the slot; `true` once it is `Closed` with P8 gone and read back.
@@ -160,6 +167,8 @@ pub(crate) fn serve_slot<K: SlotKernel, S: EligibilitySink>(
     slot: &mut Slot<S>,
     queue: &SlotQueue<K::Placement, K::Child>,
 ) -> ExitCode {
+    // Any cleanup that could not be proven ends the activation as `Layout`.
+    let mut failed = false;
     loop {
         let Ok(request) = queue.0.recv() else {
             let _ = close(kernel, slot);
@@ -168,13 +177,16 @@ pub(crate) fn serve_slot<K: SlotKernel, S: EligibilitySink>(
         match request {
             Request::Launch(placement, reply) => {
                 let answer = claim(kernel, slot, placement);
+                failed |= matches!(answer, Reply::Refused(Err(_)));
                 if let Err(
                     TrySendError::Disconnected(Reply::Born(born))
                     | TrySendError::Full(Reply::Born(born)),
                 ) = reply.try_send(answer)
                 {
                     // Nobody is waiting for the child: it never registers.
-                    let _ = kernel.drain(born.placement, Some(born.child), None);
+                    failed |= kernel
+                        .drain(born.placement, Some(born.child), None)
+                        .is_err();
                 }
             }
             Request::Close(reply) => {
@@ -184,7 +196,8 @@ pub(crate) fn serve_slot<K: SlotKernel, S: EligibilitySink>(
                 let _ = close(kernel, slot);
             }
             Request::OrdinaryReturned(code) => {
-                return if slot.state() == State::Closed || close(kernel, slot).is_ok() {
+                return if !failed && (slot.state() == State::Closed || close(kernel, slot).is_ok())
+                {
                     code
                 } else {
                     ExitCode::Layout
@@ -212,7 +225,7 @@ fn claim<K: SlotKernel, S: EligibilitySink>(
     placement: K::Placement,
 ) -> Reply<K::Placement, K::Child> {
     if slot.state() != State::Eligible || slot.begin().is_err() {
-        return Reply::Refused;
+        return Reply::Refused(Ok(()));
     }
     let spawned = match kernel.rewalk(&placement) {
         Ok(()) => kernel.spawn(&placement),
@@ -231,8 +244,7 @@ fn claim<K: SlotKernel, S: EligibilitySink>(
                 Spawned::Unknown(unknown) => (None, Some(unknown)),
                 Spawned::NeverCreated => (None, None),
             };
-            let _ = kernel.drain(placement, child, unknown);
-            Reply::Refused
+            Reply::Refused(kernel.drain(placement, child, unknown))
         }
     }
 }

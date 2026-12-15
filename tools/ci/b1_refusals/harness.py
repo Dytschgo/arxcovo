@@ -1,33 +1,64 @@
-"""Privileged B1 refusal harness (ADR 0101 D2-3 item 5, D2-2 C2).
+"""Privileged B1 transition harness (ADR 0101 D2-3 item 5, D2-2 C2).
 
-Runs the release static `arxcovo-b1` as root under exact and broken starting
-profiles inside a private mount namespace with a fresh tmpfs `/run` and an
-empty tmpfs `/usr/local/libexec/arxcovo`, so nothing on the host is read,
-written or used as a fallback. A harness-owned `SOCK_SEQPACKET` receiver at the
-installed `launch.sock` path observes what each B1 does on the wire.
+Runs the release static `arxcovo-b1` as root against a harness supervisor that
+speaks records 1-4, inside an isolated world: a new PID namespace whose PID 1 is
+a fake systemd manager on `/run/systemd/private`, a new cgroup namespace rooted
+at a scratch cgroup holding `arxd.service/{supervisor,actor/process}`, and a
+private mount namespace with a fresh procfs, a fresh cgroup2 mount and fresh
+tmpfs trees for `/run`, the libexec directory and `/etc/systemd/system`. Every
+mount is a direct syscall (no `mount(8)`, so no `/run/mount/utab`), and each
+fresh tree is proven empty before anything is written to it.
+
+The positive control completes B1's whole transition: B1 attests, receives the
+bound go, drops to the owner and executes the held `arxd`, here a tiny static-PIE
+probe that asserts five zero capability sets, the owner IDs, no supplementary
+groups, NNP and the inherited fd 3, then registers a marker on fd 3 that the
+supervisor authenticates by `SCM_CREDENTIALS` as the B1 task and the owner. The
+refusal cases each break exactly one fact and require exit 7 (or 126 for a held
+exec failure) at the stage the wire and the exited task's credentials prove.
 
 Only a disposable GitHub-hosted Ubuntu runner of this repository's `ci.yml`
-`rust` job may run it; every guard below must hold or the harness refuses
-before touching anything. It sets no sysctl, reads no secret and changes no
-host path outside its own namespace.
+`rust` job may run it; every guard must hold before anything is touched. It sets
+no sysctl, reads no secret, creates no host directory and removes its scratch
+cgroups; every child is killed, reaped and relayed on any timeout or exception.
 """
 
+import array
 import ctypes
 import os
+import secrets
+import select
+import signal
 import socket
 import struct
-import subprocess
 import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import wire  # noqa: E402
 
 LAUNCH_SOCKET = "/run/arxcovo/installed/registration/launch.sock"
 LIBEXEC = "/usr/local/libexec/arxcovo"
-ABI = "--unit-abi=d2-2"
-ARGV = ["arxcovo-b1", ABI]
+ARXD_PATH = LIBEXEC + "/arxd"
+MANIFEST_PATH = LIBEXEC + "/release.sha256"
+SYSTEMD_SYSTEM = "/etc/systemd/system"
+PRIVATE_BUS = "/run/systemd/private"
+INVOCATION_LINK = "/run/systemd/units/invocation:arxd.service"
+SCRATCH = "/run/arxcovo-harness"
+PROBE_MODE = SCRATCH + "/probe-mode"
+SUPERVISOR_IMAGE = SCRATCH + "/arxd-supervisor-image"
+UNIT = "/arxd.service"
+CGROUP = "/sys/fs/cgroup"
+ARGV = ["arxcovo-b1", "--unit-abi=d2-2"]
 BODY_REFUSED = 7
-B1_START = 0x1C1
-HELLO_LEN = 8 + 32
-NS_FLAG = "ARX_B1_REFUSALS_PRIVATE_NS"
-CHILD_TIMEOUT = 20
+EXEC_FAILED = 126
+OWNER = (4242, 4243)
+MARKER = b"arxcovo-b1-probe: zero-set owner registration\n"
+STEP_TIMEOUT = 15
+CASE_TIMEOUT = 45
+TOTAL_TIMEOUT = 600
+FRESH_MOUNTS = (("/run",), ("/usr/local/libexec", "/usr/local"), (SYSTEMD_SYSTEM, "/etc/systemd"))
 
 GUARDS = {
     "CI": "true",
@@ -65,14 +96,30 @@ def guard_problems(environ, euid, mountinfo):
     return problems
 
 
-def private_root(mountinfo):
-    """The `/` entry of a mountinfo text carries no `shared:` or `master:` tag."""
+def mounts(mountinfo):
+    """`(mount point, fstype, propagation tags)` per mountinfo line, in mount order."""
+    out = []
     for line in mountinfo.splitlines():
         fields = line.split()
-        if len(fields) > 6 and fields[4] == "/":
-            tags = fields[6:fields.index("-")] if "-" in fields else fields[6:]
+        if "-" not in fields or len(fields) < 7:
+            continue
+        sep = fields.index("-")
+        out.append((fields[4], fields[sep + 1], tuple(fields[6:sep])))
+    return out
+
+
+def private_root(mountinfo):
+    """The `/` entry of a mountinfo text carries no `shared:` or `master:` tag."""
+    for point, _, tags in mounts(mountinfo):
+        if point == "/":
             return not any(tag.startswith(("shared:", "master:")) for tag in tags)
     return False
+
+
+def fresh_private(mountinfo, point, fstype):
+    """The topmost mount at `point` is a private `fstype` mount."""
+    top = [m for m in mounts(mountinfo) if m[0] == point]
+    return bool(top) and top[-1][1] == fstype and not any(t.startswith(("shared:", "master:")) for t in top[-1][2])
 
 
 def seccomp_mode(status):
@@ -80,156 +127,684 @@ def seccomp_mode(status):
     return values[0] if len(values) == 1 else None
 
 
+def mount_target(candidates, exists):
+    """The first existing candidate: the path itself, else its nearest allowed ancestor.
+    Nothing on the host is created before the fresh mount covers it."""
+    for path in candidates:
+        if exists(path):
+            return path
+    return None
+
+
 # ---------------------------------------------------------------------------
-# Starting profiles, applied in the child between fork and exec.
+# Kernel calls.
 
-PR_SET_NO_NEW_PRIVS = 38
-PR_CAPBSET_DROP = 24
-PR_SET_SECCOMP = 22
-SECCOMP_MODE_FILTER = 2
-CAP_LAST_MAX = 63
+PR_SET_NO_NEW_PRIVS, PR_CAPBSET_DROP, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 38, 24, 22, 2
+CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWPID = 0x00020000, 0x02000000, 0x20000000
+MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 2, 4, 8, 0x4000, 1 << 18
 
 
-class Profile:
-    def __init__(self, bound=B1_START, nnp=True, filtered=True, ids=(0, 0, 0), gids=(0, 0, 0)):
-        self.bound, self.nnp, self.filtered, self.ids, self.gids = bound, nnp, filtered, ids, gids
-
-    def apply(self):
-        libc = ctypes.CDLL(None, use_errno=True)
-        prctl = libc.prctl
-        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
-        last = int(open("/proc/sys/kernel/cap_last_cap").read())
-        for cap in range(min(last, CAP_LAST_MAX) + 1):
-            if not self.bound >> cap & 1 and prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0:
-                os._exit(90)
-        if self.filtered:
-            # One instruction: BPF_RET | BPF_K, SECCOMP_RET_ALLOW.
-            insn = struct.pack("HBBI", 0x06, 0, 0, 0x7FFF0000)
-            buffer = ctypes.create_string_buffer(insn)
-            prog = struct.pack("HxxxxxxP", 1, ctypes.addressof(buffer))
-            fprog = ctypes.create_string_buffer(prog)
-            if prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(fprog), 0, 0) != 0:
-                os._exit(91)
-        if self.nnp and prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            os._exit(92)
-        os.setresgid(*self.gids)
-        os.setresuid(*self.ids)
+def libc():
+    lib = ctypes.CDLL(None, use_errno=True)
+    lib.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    lib.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
+    return lib
 
 
-# Receivers: what the harness's `launch.sock` does with one connection.
-ABSENT, CLOSE_AFTER_HELLO, GARBAGE_AFTER_HELLO = "absent", "close-after-hello", "garbage-after-hello"
+def checked(result, what):
+    if result != 0:
+        raise OSError(ctypes.get_errno(), what)
 
-# (name, profile, receiver, via_relay, expect_hello)
+
+def mount(source, target, fstype, flags, data=None):
+    enc = (lambda s: None if s is None else s.encode())
+    checked(libc().mount(enc(source), enc(target), enc(fstype), flags, enc(data)), f"mount {target}")
+
+
+def install_filter(rules):
+    insns = b"".join(wire.program(rules)) if rules is not None else wire.insn(wire.RET, wire.ALLOW)
+    buffer = ctypes.create_string_buffer(insns, len(insns))
+    fprog = ctypes.create_string_buffer(struct.pack("HxxxxxxP", len(insns) // 8, ctypes.addressof(buffer)))
+    checked(libc().prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(fprog), 0, 0), "seccomp")
+
+
+def restrict_bounding(bound):
+    last = int(open("/proc/sys/kernel/cap_last_cap").read())
+    for cap in range(min(last, 63) + 1):
+        if not bound >> cap & 1:
+            checked(libc().prctl(PR_CAPBSET_DROP, cap, 0, 0, 0), f"drop capability {cap}")
+
+
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def place(path, data, mode):
+    """Writes `data` beside `path` and renames it into place: a new inode every time."""
+    temp = f"{path}.{secrets.token_hex(4)}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, data)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    os.rename(temp, path)
+
+
+# ---------------------------------------------------------------------------
+# Cases.
+
+class Case:
+    """One B1 run. Every field defaults to the positive control; a case breaks one fact.
+
+    reached: "none" (no record 1), "hello" (record 1, no record 3) or "go" (record 4 sent).
+    exited: the task's credentials when it ended, as a predicate over `wire.status_facts`.
+    """
+
+    def __init__(self, name, *, reached, status=BODY_REFUSED, registration="absent", exited=None,
+                 bound=wire.B1_START, nnp=True, filtered=True, b1_uids=None, b1_gids=None, listener=True,
+                 relay=False, garbage=False, owner=OWNER, arxd="probe", replace_after_attest=False,
+                 deny=(), manager="exact", probe="registered"):
+        self.name, self.reached, self.status, self.registration, self.exited = name, reached, status, registration, exited
+        self.bound, self.nnp, self.filtered, self.b1_uids, self.b1_gids = bound, nnp, filtered, b1_uids, b1_gids
+        self.listener, self.relay, self.garbage, self.owner, self.arxd = listener, relay, garbage, owner, arxd
+        self.replace_after_attest, self.deny, self.manager, self.probe = replace_after_attest, deny, manager, probe
+
+
+def ids(uid, gid, groups=(), bound=0, caps=0):
+    """The exited task held exactly these IDs, groups and capability sets."""
+    def check(facts):
+        return (facts.get("Uid") == (uid,) * 4 and facts.get("Gid") == (gid,) * 4 and facts.get("Groups") == tuple(groups)
+                and facts.get("CapBnd") == bound and facts.get("NoNewPrivs") == 1
+                and all(facts.get(k) == caps for k in ("CapEff", "CapPrm")) and facts.get("CapInh") == 0
+                and facts.get("CapAmb") == 0)
+    return check
+
+
+SUPERVISOR_GROUPS = (0, 4)
+ROOT = ids(0, 0, SUPERVISOR_GROUPS, wire.B1_REGISTERING, wire.B1_REGISTERING)
+DROPPED = ids(*OWNER)
+
 CASES = (
-    ("positive control: exact profile reaches the wire", Profile(), CLOSE_AFTER_HELLO, False, True),
-    ("missing CAP_SETPCAP", Profile(bound=B1_START & ~0x100), CLOSE_AFTER_HELLO, False, False),
-    ("extra capability", Profile(bound=B1_START | 0x2), CLOSE_AFTER_HELLO, False, False),
-    ("no NoNewPrivs", Profile(nnp=False), CLOSE_AFTER_HELLO, False, False),
-    ("no inherited filter", Profile(filtered=False), CLOSE_AFTER_HELLO, False, False),
-    ("bad saved UID", Profile(ids=(0, 0, 4242)), CLOSE_AFTER_HELLO, False, False),
-    ("bad GIDs", Profile(gids=(4242, 4242, 4242)), CLOSE_AFTER_HELLO, False, False),
-    ("no registration socket", Profile(), ABSENT, False, False),
-    ("garbage record 2", Profile(), GARBAGE_AFTER_HELLO, False, True),
-    ("receiver is not the parent", Profile(), CLOSE_AFTER_HELLO, True, False),
+    Case("positive control: zero-set owner registration through the held exec", reached="go", status=0,
+         registration="registered", exited=DROPPED),
+    Case("missing CAP_SETPCAP", reached="none", bound=wire.B1_START & ~0x100),
+    Case("extra capability", reached="none", bound=wire.B1_START | 0x2),
+    Case("no NoNewPrivs", reached="none", nnp=False),
+    Case("no inherited filter", reached="none", filtered=False),
+    Case("bad real UID", reached="none", b1_uids=(4242, 0, 0)),
+    Case("bad GIDs", reached="none", b1_gids=(4242, 4242, 4242)),
+    Case("no registration socket", reached="none", listener=False),
+    Case("receiver is not the parent", reached="none", relay=True),
+    Case("failed CAP_CHOWN drop", reached="none", deny=(("capset", {}, 1),)),
+    Case("garbage record 2", reached="hello", garbage=True),
+    Case("root owner in the activation", reached="hello", owner=(0, OWNER[1])),
+    Case("sentinel owner in the activation", reached="hello", owner=(OWNER[0], 0xFFFFFFFF)),
+    Case("manager names B1 as MainPID", reached="hello", manager="main-is-b1"),
+    Case("manager puts B1 in another unit", reached="hello", manager="b1-elsewhere"),
+    Case("wrong arxd image", reached="hello", arxd="wrong"),
+    Case("group-writable arxd", reached="hello", arxd="writable"),
+    Case("dynamic loader ELF arxd", reached="hello", arxd="loader"),
+    Case("arxd replaced after record 3", reached="go", replace_after_attest=True, exited=ROOT),
+    Case("failed setgroups", reached="go", deny=(("setgroups", {}, 1),), exited=ROOT),
+    Case("failed setresgid", reached="go", deny=(("setresgid", {}, 1),),
+         exited=ids(0, 0, (), wire.B1_REGISTERING, wire.B1_REGISTERING)),
+    Case("failed bounding drop", reached="go", deny=(("prctl", {0: PR_CAPBSET_DROP, 1: 6}, 1),),
+         exited=ids(0, OWNER[1], (), wire.B1_REGISTERING, wire.B1_REGISTERING)),
+    Case("supplementary groups survive", reached="go", deny=(("setgroups", {}, 0),),
+         exited=ids(OWNER[0], OWNER[1], SUPERVISOR_GROUPS)),
+    Case("bad final UID 0", reached="go", deny=(("setresuid", {}, 0),), exited=ids(0, OWNER[1])),
+    Case("held execveat fails", reached="go", status=EXEC_FAILED, deny=(("execveat", {}, 13),), exited=DROPPED),
+    Case("final registration absent", reached="go", status=0, probe="silent", exited=DROPPED),
+    Case("final registration from another task", reached="go", status=0, registration="wrong-task", probe="fork",
+         exited=DROPPED),
 )
 
 
-def _receiver(kind):
-    if kind == ABSENT:
+def registration_verdict(messages, b1_pid, owner):
+    """`registered` only for exactly one marker from the B1 task as the owner."""
+    if not messages:
+        return "absent"
+    if len(messages) != 1:
+        return "repeated"
+    data, creds = messages[0]
+    if creds is None or creds[0] != b1_pid:
+        return "wrong-task"
+    if creds[1:] != owner:
+        return "wrong-ids"
+    return "registered" if data == MARKER else "wrong-bytes"
+
+
+# ---------------------------------------------------------------------------
+# The supervisor: one fresh process per case, B1's parent and `launch.sock` owner.
+
+def recv_record(conn, length, nfds):
+    """One record with its credentials and descriptors; None at EOF, timeout or truncation."""
+    space = socket.CMSG_SPACE(struct.calcsize("3i")) + socket.CMSG_SPACE(max(nfds, 1) * 4)
+    try:
+        data, controls, flags, _ = conn.recvmsg(length + 1, space)
+    except (socket.timeout, ConnectionError):
         return None
-    os.makedirs(os.path.dirname(LAUNCH_SOCKET), mode=0o700, exist_ok=True)
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-    server.bind(LAUNCH_SOCKET)
-    server.listen(1)
-    server.settimeout(CHILD_TIMEOUT)
-    return server
+    creds, fds = None, []
+    for level, kind, payload in controls:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS:
+            creds = struct.unpack("3i", payload[:12])
+        elif level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            fds += list(array.array("i", payload[: len(payload) - len(payload) % 4]))
+    if not data or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(data) != length or len(fds) != nfds:
+        for fd in fds:
+            os.close(fd)
+        return None
+    return data, creds, fds
 
 
-def _observe(server, kind, child_pid):
-    """Accepts one connection; returns whether a root record 1 from `child_pid` arrived."""
+def spawn(path, argv, prepare):
+    pid = os.fork()
+    if pid == 0:
+        try:
+            null = os.open("/dev/null", os.O_RDWR)
+            for target in (0, 1, 2):
+                os.dup2(null, target)
+            os.closerange(3, 65536)
+            prepare()
+            os.execve(path, argv, {})
+        finally:
+            os._exit(99)
+    return pid
+
+
+def exited_facts(pid, deadline):
+    """Waits for `pid` without reaping, reads its exit credentials, then reaps it."""
+    while True:
+        info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if info is not None:
+            break
+        if time.monotonic() > deadline:
+            raise Refused(f"pid {pid} did not exit")
+        time.sleep(0.02)
     try:
-        conn, _ = server.accept()
-    except socket.timeout:
-        return False
-    with conn:
-        conn.settimeout(CHILD_TIMEOUT)
-        space = socket.CMSG_SPACE(struct.calcsize("3i"))
-        data, controls, flags, _ = conn.recvmsg(HELLO_LEN + 1, space)
-        creds = [struct.unpack("3i", d) for level, typ, d in controls
-                 if level == socket.SOL_SOCKET and typ == socket.SCM_CREDENTIALS]
-        hello = (len(data) == HELLO_LEN and data[:8] == b"ARXL\x01\x01\x00\x00" and not flags & socket.MSG_TRUNC
-                 and len(creds) == 1 and creds[0][1:] == (0, 0)
-                 and (child_pid is None or creds[0][0] == child_pid))
-        if hello and kind == GARBAGE_AFTER_HELLO:
-            conn.send(b"\x00" * 8)
-        return hello
+        facts = wire.status_facts(read(f"/proc/{pid}/status"))
+    except OSError:
+        facts = {}
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status), facts
 
 
-def run_case(image, case):
-    name, profile, receiver, via_relay, expect_hello = case
-    server = _receiver(receiver)
+def kill_and_reap(pid):
     try:
-        if via_relay:
-            # B1's parent is an intermediate process that forks it and passes its status
-            # through; the receiver is then not B1's parent.
-            relay = ("import os,sys\n"
-                     "pid = os.fork()\n"
-                     "if pid == 0:\n"
-                     "    os.execve(sys.argv[1], sys.argv[2:], {})\n"
-                     "sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n")
-            child = subprocess.Popen([sys.executable, "-I", "-B", "-c", relay, image] + ARGV,
-                                     env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, preexec_fn=profile.apply)
-            observed_pid = None
-        else:
-            child = subprocess.Popen(ARGV, executable=image, env={}, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     preexec_fn=profile.apply)
-            observed_pid = child.pid
-        hello = _observe(server, receiver, observed_pid) if server else False
-        status = child.wait(timeout=CHILD_TIMEOUT)
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+
+
+def own_identity(path):
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
+
+
+def leaf_identity():
+    fd = os.open(f"{CGROUP}{UNIT}/actor/process", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        mnt = [int(line.split()[1]) for line in read(f"/proc/self/fdinfo/{fd}").splitlines() if line.startswith("mnt_id:")]
+        st = os.fstat(fd)
+        return mnt[0], os.major(st.st_dev) << 32 | os.minor(st.st_dev), st.st_ino
     finally:
-        if server:
-            server.close()
+        os.close(fd)
+
+
+def activation(case, world, b1_pid):
+    launch_id = secrets.token_bytes(16)
+    return wire.Activation(
+        launch_id=launch_id, invocation=world["invocation"], boot=world["boot"], installation=world["installation"],
+        release=world["release"], unit_definition=world["unit_definition"], arxd=world["arxd"], b1=world["b1"],
+        closure=wire.launch_closure(world["b1"], world["arxd"]), owner=case.owner, supervisor_pid=os.getpid(),
+        child_pid=b1_pid, clock=wire.CLOCK_MONOTONIC, supervisor_start=wire.start_ticks(read("/proc/self/stat")),
+        deadline_ms=int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000) + 60_000,
+        supervisor_image=own_identity(SUPERVISOR_IMAGE),
+        namespaces=[own_identity(f"/proc/self/ns/{ns}") for ns in ("pid", "user", "cgroup", "mnt")],
+        leaf=leaf_identity())
+
+
+def prepare_b1(case):
+    def prepare():
+        if not case.relay:
+            write(f"{CGROUP}{UNIT}/actor/process/cgroup.procs", "0")
+        if case.b1_gids:
+            os.setresgid(*case.b1_gids)
+        if case.b1_uids:
+            os.setresuid(*case.b1_uids)
+        if case.deny:
+            install_filter(list(case.deny))
+    return prepare
+
+
+RELAY = ("import os,sys\n"
+         "pid = os.fork()\n"
+         "if pid == 0:\n"
+         "    os.execve(sys.argv[1], sys.argv[2:], {})\n"
+         "sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n")
+
+
+def converse(case, world, listener, pid, observed):
+    """Records 1-4 and the final registration, recording how far the wire got."""
+    listener.settimeout(0.05)
+    deadline = time.monotonic() + STEP_TIMEOUT
+    conn = None
+    while conn is None and time.monotonic() < deadline:
+        try:
+            conn, _ = listener.accept()
+        except socket.timeout:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return
+    if conn is None:
+        return
+    with conn:
+        conn.settimeout(STEP_TIMEOUT)
+        hello = recv_record(conn, wire.LENGTHS[1], 0)
+        if hello is None or wire.body(hello[0], 1) is None or hello[1] != (pid, 0, 0):
+            return
+        observed["reached"] = "hello"
+        transcript = wire.Transcript()
+        transcript.absorb(hello[0])
+        a = activation(case, world, pid)
+        challenge = secrets.token_bytes(32)
+        r2 = wire.supervisor_attest(hello[0][8:], challenge, a)
+        if case.garbage:
+            conn.send(b"\0" * 8)
+        else:
+            fds = [os.open(SUPERVISOR_IMAGE, os.O_RDONLY | os.O_CLOEXEC)]
+            fds += [os.open(f"/proc/self/ns/{ns}", os.O_RDONLY | os.O_CLOEXEC) for ns in ("pid", "user", "cgroup", "mnt")]
+            try:
+                conn.sendmsg([r2], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+            finally:
+                for fd in fds:
+                    os.close(fd)
+        transcript.absorb(r2)
+        r3 = recv_record(conn, wire.LENGTHS[3], 6)
+        if r3 is None:
+            return
+        try:
+            attest = wire.b1_attest(r3[0])
+            held = os.fstat(r3[2][5])
+            named = os.stat(ARXD_PATH)
+        finally:
+            for fd in r3[2]:
+                os.close(fd)
+        if (attest is None or r3[1] != (pid, 0, 0) or attest != (challenge, a.launch_id, transcript.digest(), a.arxd)
+                or (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)):
+            raise Refused(f"{case.name}: record 3 does not bind the transcript and the held arxd")
+        transcript.absorb(r3[0])
+        if case.replace_after_attest:
+            place(ARXD_PATH, world["probe"], 0o755)
+        conn.send(wire.go(transcript.digest(), a.launch_id, wire.start_ticks(read(f"/proc/{pid}/stat"))))
+        observed["reached"] = "go"
+        while True:
+            message = recv_record(conn, len(MARKER), 0)
+            if message is None:
+                break
+            observed["messages"].append((message[0], message[1] and tuple(message[1])))
+
+
+def supervise(case, world):
+    """Body of the per-case supervisor process; returns the observation."""
+    write(f"{CGROUP}{UNIT}/supervisor/cgroup.procs", "0")
+    os.setgroups(list(SUPERVISOR_GROUPS))
+    if case.nnp:
+        checked(libc().prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "NNP")
+    if case.filtered:
+        install_filter(None)
+    restrict_bounding(case.bound)
+    listener = None
+    if case.listener:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        listener.bind(LAUNCH_SOCKET)
+        listener.listen(1)
+    observed = {"reached": "none", "messages": []}
+    if case.relay:
+        pid = spawn(sys.executable, [sys.executable, "-I", "-B", "-c", RELAY, world["b1_image"], *ARGV], prepare_b1(case))
+    else:
+        pid = spawn(world["b1_image"], ARGV, prepare_b1(case))
+    reaped = False
+    try:
+        if listener is not None:
+            converse(case, world, listener, pid, observed)
+        observed["status"], observed["facts"] = exited_facts(pid, time.monotonic() + STEP_TIMEOUT)
+        reaped = True
+    finally:
+        if not reaped:
+            kill_and_reap(pid)
+        if listener is not None:
+            listener.close()
             os.unlink(LAUNCH_SOCKET)
-    if status != BODY_REFUSED:
-        raise Refused(f"{name}: exited {status}, want {BODY_REFUSED}")
-    if hello != expect_hello:
-        raise Refused(f"{name}: record 1 {'sent' if hello else 'absent'}, want {'sent' if expect_hello else 'absent'}")
-    return name
+    observed["registration"] = registration_verdict(observed["messages"], pid, OWNER)
+    return observed
 
 
-def enter_private_namespace(argv):
-    """Re-executes the harness in a private mount namespace with fresh trees."""
-    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", NS_FLAG: "1"}
-    script = ("set -eu; mount --make-rprivate /; mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run; "
-              f"mkdir -p {LIBEXEC}; mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs {LIBEXEC}; "
-              'exec "$@"')
-    os.execve("/usr/bin/unshare", ["unshare", "--mount", "--propagation", "private", "--",
-                                   "/bin/sh", "-c", script, "sh", sys.executable, "-I", "-B", *argv], env)
+def judge(case, observed):
+    problems = []
+    if observed["status"] != case.status:
+        problems.append(f"exited {observed['status']}, want {case.status}")
+    if observed["reached"] != case.reached:
+        problems.append(f"wire reached {observed['reached']}, want {case.reached}")
+    if observed["registration"] != case.registration:
+        problems.append(f"final registration {observed['registration']}, want {case.registration}")
+    if case.exited is not None and not case.exited(observed["facts"]):
+        problems.append(f"exit credentials {observed['facts']}")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# PID 1: the fake manager on `/run/systemd/private`.
+
+class Manager:
+    def __init__(self, world):
+        self.world = world
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(PRIVATE_BUS)
+        os.chmod(PRIVATE_BUS, 0o600)
+        self.listener.listen(4)
+        self.listener.setblocking(False)
+
+    def unit_of(self, pid, case, supervisor):
+        try:
+            cgroup = read(f"/proc/{pid}/cgroup")
+        except OSError:
+            return None
+        if pid == supervisor and cgroup == f"0::{UNIT}/supervisor\n":
+            return wire.UNIT_OBJECT, "arxd.service"
+        if cgroup == f"0::{UNIT}/actor/process\n":
+            if case.manager == "b1-elsewhere":
+                return "/org/freedesktop/systemd1/unit/other_2eservice", "other.service"
+            return wire.UNIT_OBJECT, "arxd.service"
+        return None
+
+    def answer(self, kind, serial, fields, body, fds, case, supervisor, actor):
+        member, path, reply = fields.get(3), fields.get(1), None
+        if kind != wire.METHOD_CALL:
+            return None, actor
+        if member == "GetUnitByPIDFD" and fields.get(8) == "h" and fields.get(9) == 1 and len(fds) == 1:
+            pid = [int(l.split()[1]) for l in read(f"/proc/self/fdinfo/{fds[0]}").splitlines() if l.startswith("Pid:")]
+            unit = self.unit_of(pid[0], case, supervisor) if pid else None
+            if pid and pid[0] != supervisor:
+                actor = pid[0]
+            if unit is not None:
+                reply = ("osay", wire.osay(unit[0], unit[1], self.world["invocation"]))
+        elif member == "Get" and path == wire.UNIT_OBJECT and fields.get(8) == "ss":
+            interface, name = wire.call_args("ss", body)
+            main = actor if case.manager == "main-is-b1" and actor else supervisor
+            values = {"MainPID": ("u", main), "InvocationID": ("ay", self.world["invocation"]),
+                      "FragmentPath": ("s", wire.UNIT_PATH), "DropInPaths": ("as", [wire.DROPIN_PATH]),
+                      "NeedDaemonReload": ("b", False), "ControlGroup": ("s", UNIT)}
+            if name in values and interface.startswith("org.freedesktop.systemd1."):
+                reply = ("v", wire.variant(*values[name]))
+        if reply is None:
+            return wire.error(serial + 1000, serial), actor
+        return wire.method_return(serial + 1000, serial, *reply), actor
+
+    def serve(self, conn, case, supervisor, deadline):
+        """One B1 connection: SASL EXTERNAL with fd passing, then calls until EOF."""
+        conn.settimeout(STEP_TIMEOUT)
+        buffer, fds, began, actor = b"", [], False, None
+        try:
+            while time.monotonic() < deadline:
+                data, controls, _, _ = conn.recvmsg(4096, socket.CMSG_SPACE(16 * 4))
+                for level, kind, payload in controls:
+                    if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                        fds += list(array.array("i", payload[: len(payload) - len(payload) % 4]))
+                if not data:
+                    return
+                buffer += data
+                while not began and b"\r\n" in buffer:
+                    line, buffer = buffer.split(b"\r\n", 1)
+                    line = line.lstrip(b"\0")
+                    if line.startswith(b"AUTH EXTERNAL "):
+                        conn.sendall(b"OK " + secrets.token_hex(16).encode() + b"\r\n")
+                    elif line == b"NEGOTIATE_UNIX_FD":
+                        conn.sendall(b"AGREE_UNIX_FD\r\n")
+                    elif line == b"BEGIN":
+                        began = True
+                    else:
+                        conn.sendall(b"ERROR\r\n")
+                while began:
+                    total = wire.message_len(buffer)
+                    if total is None or len(buffer) < total:
+                        break
+                    kind, serial, fields, body = wire.parse(buffer[:total])
+                    buffer = buffer[total:]
+                    used, fds = fds[: fields.get(9, 0)], fds[fields.get(9, 0):]
+                    try:
+                        reply, actor = self.answer(kind, serial, fields, body, used, case, supervisor, actor)
+                    finally:
+                        for fd in used:
+                            os.close(fd)
+                    if reply is not None:
+                        conn.sendall(reply)
+        except (socket.timeout, ConnectionError):
+            return
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+
+def run_case(case, world, manager):
+    """Forks one supervisor, serves the bus until it ends, and relays its verdict."""
+    install_world_case(case, world)
+    verdict_r, verdict_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.close(verdict_r)
+            problems = judge(case, supervise(case, world))
+            os.write(verdict_w, ("; ".join(problems) or "ok").encode())
+            code = 0
+        except BaseException as error:
+            os.write(verdict_w, f"supervisor error: {error!r}".encode())
+        finally:
+            os._exit(code)
+    os.close(verdict_w)
+    deadline = time.monotonic() + CASE_TIMEOUT
+    reaped = False
+    try:
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([manager.listener], [], [], 0.05)
+            if readable:
+                conn, _ = manager.listener.accept()
+                with conn:
+                    manager.serve(conn, case, pid, deadline)
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                os.waitpid(pid, 0)
+                reaped = True
+                break
+        verdict = os.read(verdict_r, 4096).decode() if reaped else "timed out"
+    finally:
+        if not reaped:
+            kill_unit()
+            kill_and_reap(pid)
+        os.close(verdict_r)
+    kill_unit()
+    if verdict != "ok":
+        raise Refused(f"{case.name}: {verdict}")
+    return case.name
+
+
+def kill_unit():
+    """Kills anything left in the unit subtree (`cgroup.kill`) and waits for it to empty."""
+    write(f"{CGROUP}{UNIT}/cgroup.kill", "1")
+    deadline = time.monotonic() + STEP_TIMEOUT
+    while any(read(f"{CGROUP}{UNIT}/{leaf}/cgroup.procs") for leaf in ("supervisor", "actor/process")):
+        if time.monotonic() > deadline:
+            raise Refused("the unit subtree did not empty")
+        while True:
+            try:
+                if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                    break
+            except ChildProcessError:
+                break
+        time.sleep(0.02)
+
+
+# ---------------------------------------------------------------------------
+# The isolated world, built by PID 1 of the new PID namespace.
+
+def build_world(b1_image, probe_image):
+    mount(None, "/", None, MS_REC | MS_PRIVATE)
+    mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
+    mount("cgroup2", CGROUP, "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC)
+    fresh = []
+    for candidates in FRESH_MOUNTS:
+        target = mount_target(candidates, os.path.isdir)
+        if target is None:
+            raise Refused(f"no mount point for {candidates[0]}")
+        mount("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755")
+        fresh.append(target)
+    info = read("/proc/self/mountinfo")
+    if not private_root(info) or not all(fresh_private(info, p, "tmpfs") for p in fresh):
+        raise Refused("the fresh trees are not private tmpfs mounts")
+    if not fresh_private(info, CGROUP, "cgroup2") or not fresh_private(info, "/proc", "proc"):
+        raise Refused("procfs or cgroup2 is not a fresh private mount")
+    # Proven fresh and empty before the first write.
+    if any(os.listdir(p) for p in fresh) or os.path.lexists("/run/arxcovo") or os.path.lexists(LIBEXEC):
+        raise Refused("trees are not fresh")
+    if read("/proc/self/cgroup") != "0::/\n" or not os.path.isdir(f"{CGROUP}{UNIT}/actor/process"):
+        raise Refused("not at the scratch cgroup namespace root")
+
+    for d in (LIBEXEC, SYSTEMD_SYSTEM + "/arxd.service.d", "/run/systemd/units", SCRATCH,
+              os.path.dirname(LAUNCH_SOCKET)):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+    os.chmod(os.path.dirname(LAUNCH_SOCKET), 0o700)
+    world = {"b1_image": b1_image, "probe": open(probe_image, "rb").read(), "loader": open("/usr/bin/true", "rb").read()}
+    world["b1"] = wire.sha256(open(b1_image, "rb").read())
+    world["invocation"] = secrets.token_bytes(16)
+    world["installation"] = secrets.token_bytes(16)
+    world["boot"] = wire.boot_id(read("/proc/sys/kernel/random/boot_id"))
+    unit = b"[Service]\nExecStart=/usr/local/libexec/arxcovo/arxd\n"
+    dropin = b"[Service]\nNoNewPrivileges=yes\n"
+    place(wire.UNIT_PATH, unit, 0o644)
+    place(wire.DROPIN_PATH, dropin, 0o644)
+    world["unit_definition"] = wire.unit_definition(unit, dropin)
+    os.symlink(world["invocation"].hex(), INVOCATION_LINK)
+    return world
+
+
+def install_world_case(case, world):
+    """The release this case runs: the held arxd, the supervisor image and the manifest."""
+    loader = case.arxd == "loader"
+    image = world["loader"] if loader else world["probe"]
+    world["arxd"] = wire.sha256(image)
+    place(SUPERVISOR_IMAGE, image, 0o755)
+    held = {"probe": world["probe"], "wrong": open(world["b1_image"], "rb").read(),
+            "writable": world["probe"], "loader": world["loader"]}[case.arxd]
+    place(ARXD_PATH, held, 0o775 if case.arxd == "writable" else 0o755)
+    manifest = wire.manifest(world["b1"], wire.sha256(b"arx-lookup placeholder"), world["arxd"])
+    place(MANIFEST_PATH, manifest, 0o644)
+    world["release"] = wire.sha256(manifest)
+    place(PROBE_MODE, case.probe.encode(), 0o644)
+
+
+def init_main(b1_image, probe_image):
+    """PID 1 of the new PID namespace."""
+    world = build_world(b1_image, probe_image)
+    manager = Manager(world)
+    for case in CASES:
+        print(f"PASS {run_case(case, world, manager)}", flush=True)
+    print(f"PASS arxcovo-b1 privileged transition: {len(CASES)} cases, 0 skipped", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# The host side: guards, the scratch cgroup, one isolated child, cleanup.
+
+def scratch_cgroup():
+    return f"{CGROUP}/arxcovo-b1-harness-{os.environ['GITHUB_RUN_ID']}-{os.getpid()}"
+
+
+def make_cgroups(root):
+    os.mkdir(root)
+    for leaf in ("arxd.service", "arxd.service/supervisor", "arxd.service/actor", "arxd.service/actor/process"):
+        os.mkdir(f"{root}/{leaf}")
+
+
+def remove_cgroups(root):
+    if not os.path.isdir(root):
+        return
+    write(f"{root}/cgroup.kill", "1")
+    for leaf in ("arxd.service/actor/process", "arxd.service/actor", "arxd.service/supervisor", "arxd.service", ""):
+        path = f"{root}/{leaf}".rstrip("/")
+        for _ in range(250):
+            try:
+                os.rmdir(path)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                time.sleep(0.02)
+
+
+def isolated_child(root, b1_image, probe_image):
+    """Joins the scratch cgroup, unshares mount, cgroup and PID namespaces and forks PID 1."""
+    write(f"{root}/cgroup.procs", "0")
+    checked(libc().unshare(CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWPID), "unshare")
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            init_main(b1_image, probe_image)
+            code = 0
+        except BaseException as error:
+            print(f"FAIL {error}", flush=True)
+        finally:
+            sys.stdout.flush()
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    os._exit(os.waitstatus_to_exitcode(status))
 
 
 def main(argv):
-    if len(argv) != 2:
-        raise SystemExit("usage: harness.py <static arxcovo-b1>")
-    image = os.path.realpath(argv[1])
-    if os.environ.get(NS_FLAG) != "1":
-        problems = guard_problems(dict(os.environ), os.geteuid(), None)
-        if problems:
-            raise SystemExit("REFUSED b1_refusals guards: " + "; ".join(problems))
-        enter_private_namespace([os.path.abspath(__file__), image])
-    if os.geteuid() != 0 or not private_root(open("/proc/self/mountinfo").read()):
-        raise SystemExit("REFUSED b1_refusals: not a private root namespace")
-    if os.listdir(LIBEXEC) or os.listdir("/run"):
-        raise SystemExit("REFUSED b1_refusals: trees are not fresh")
-    # The filter cases need an unfiltered harness: an inherited host filter would make
-    # "no inherited filter" indistinguishable from the control.
-    if seccomp_mode(open("/proc/self/status").read()) != "0":
+    if len(argv) != 3:
+        raise SystemExit("usage: harness.py <static arxcovo-b1> <static probe>")
+    problems = guard_problems(dict(os.environ), os.geteuid(), None)
+    if problems:
+        raise SystemExit("REFUSED b1_refusals guards: " + "; ".join(problems))
+    if seccomp_mode(read("/proc/self/status")) != "0":
         raise SystemExit("REFUSED b1_refusals: the harness itself is filtered")
-    for case in CASES:
-        print(f"PASS {run_case(image, case)}", flush=True)
-    print(f"PASS arxcovo-b1 privileged refusals: {len(CASES)} cases, 0 skipped")
+    b1_image, probe_image = (os.path.realpath(p) for p in argv[1:])
+    if not os.path.isfile("/usr/bin/true"):
+        raise SystemExit("REFUSED b1_refusals: no dynamic loader ELF fixture")
+    root = scratch_cgroup()
+    make_cgroups(root)
+    pid = None
+    try:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                isolated_child(root, b1_image, probe_image)
+            finally:
+                os._exit(1)
+        deadline = time.monotonic() + TOTAL_TIMEOUT
+        while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            if time.monotonic() > deadline:
+                raise SystemExit("REFUSED b1_refusals: the isolated run timed out")
+            time.sleep(0.1)
+        _, status = os.waitpid(pid, 0)
+        pid = None
+        if os.waitstatus_to_exitcode(status) != 0:
+            raise SystemExit("REFUSED b1_refusals: a case failed")
+    finally:
+        if pid is not None:
+            write(f"{root}/cgroup.kill", "1")
+            kill_and_reap(pid)
+        remove_cgroups(root)
 
 
 if __name__ == "__main__":

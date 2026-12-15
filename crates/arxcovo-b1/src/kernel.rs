@@ -11,16 +11,22 @@
 //! `<unit>/supervisor`, the unit root holds none, this process sits in `<unit>/actor/process`
 //! (the bound leaf identity), and the parent's start ticks and credential profile (root,
 //! NNP, inherited filter, bound `0x1c1`) match, all bracketed by the parent's live
-//! `SO_PEERPIDFD`. The manager's own `MainPID`/`GetUnitByPIDFD` answers need a bus client
-//! this static image does not carry; they stay with the supervisor's and C3's checks.
+//! `SO_PEERPIDFD`.
+//!
+//! Then the live manager itself ([`crate::manager`]): over PID 1's root-only private bus,
+//! `GetUnitByPIDFD` with that socket-derived parent pidfd and with this task's own pidfd,
+//! the unit's `MainPID`, invocation, fragment, drop-ins, reload flag and cgroup, still
+//! before any owner transition. Role 4 re-checks only what it can hold: the inherited
+//! socket's own peer pidfd, its own image, namespaces and placement, and never reopens or
+//! re-reads the parent through `/proc` across the UID transition.
 //! **Unverified on real hardware.**
 
 use crate::{
-    elf,
+    elf, manager,
     net::{self, peer_pidfd, pidfd_live},
     protocol::{
-        self, ARXD_PATH, CLOCK_MONOTONIC, Credentials, DROPIN_PATH, Digest, IMAGE_MAX, Kind,
-        LAUNCH_SOCKET, LIBEXEC_COMPONENTS, MANIFEST_MAX, Nonce, SupervisorAttest, UNIT_MAX,
+        self, ARXD_PATH, Activation, CLOCK_MONOTONIC, Credentials, DROPIN_PATH, Digest, IMAGE_MAX,
+        Kind, LAUNCH_SOCKET, LIBEXEC_COMPONENTS, MANIFEST_MAX, Nonce, SupervisorAttest, UNIT_MAX,
         UNIT_PATH,
     },
     transition::{self, Kernel, Peer, Received},
@@ -29,7 +35,7 @@ use rustix::{
     fs::{self, AtFlags, CWD, FileType, Mode, OFlags, StatxFlags},
     io::{Errno, FdFlags},
     net::{AddressFamily, RecvFlags, SocketAddrUnix, SocketFlags, SocketType, sockopt},
-    process::{getpid, getppid},
+    process::{PidfdFlags, getpid, getppid, pidfd_open},
     thread::{CapabilitySet, CapabilitySets},
 };
 use std::{
@@ -200,19 +206,20 @@ impl Live {
     }
 }
 
-/// The placement evidence a child of the supervisor observes for itself: the parent is the
-/// only process of `<unit>/supervisor`, the unit root is empty, this process sits in the
-/// bound `<unit>/actor/process` leaf, and the parent's start ticks and credential profile
-/// match. B1 and Role 4 are the same task, so both run this.
-fn placement(a: &protocol::Activation) -> Option<()> {
-    let parent = a.supervisor_pid;
-    let theirs = kernel_text(&format!("/proc/{parent}/cgroup"), PROC_SUPER_MAGIC)?;
-    let unit = protocol::supervisor_unit(protocol::unified_cgroup(&theirs)?)?.to_owned();
+/// This task's own unit cgroup: it sits in `<unit>/actor/process`.
+fn own_unit() -> Option<String> {
     let own = kernel_text("/proc/self/cgroup", PROC_SUPER_MAGIC)?;
-    (protocol::unified_cgroup(&own)? == format!("{unit}/actor/process")).then_some(())?;
+    manager::actor_unit(protocol::unified_cgroup(&own)?).map(str::to_owned)
+}
+
+/// The unit-side placement a task in the actor leaf observes through its own cgroup and the
+/// cgroup2 tree, never through the parent's `/proc`: the supervisor (`a.supervisor_pid`) is
+/// the only process of `<unit>/supervisor`, the unit root is empty, and this task's leaf is
+/// the bound `<unit>/actor/process`. B1 and Role 4 are the same task, so both run this.
+fn unit_placement(a: &Activation, unit: &str) -> Option<()> {
     let base = format!("/sys/fs/cgroup{unit}");
     (kernel_text(&format!("{base}/supervisor/cgroup.procs"), CGROUP2_MAGIC)?
-        == format!("{parent}\n"))
+        == format!("{}\n", a.supervisor_pid))
     .then_some(())?;
     kernel_text(&format!("{base}/cgroup.procs"), CGROUP2_MAGIC)?
         .is_empty()
@@ -232,7 +239,19 @@ fn placement(a: &protocol::Activation) -> Option<()> {
     .ok()?;
     let dev = (u64::from(st.stx_dev_major) << 32) | u64::from(st.stx_dev_minor);
     (magic(&leaf) == Some(CGROUP2_MAGIC) && (st.stx_mnt_id, dev, st.stx_ino) == a.leaf)
-        .then_some(())?;
+        .then_some(())
+}
+
+/// B1's full placement evidence, as root before any drop: the parent's own cgroup is
+/// `<unit>/supervisor` for the unit this task sits beneath, the unit-side placement, and
+/// the parent's start ticks and credential profile, bracketed by its live pidfd by the
+/// caller.
+fn placement(a: &Activation) -> Option<String> {
+    let parent = a.supervisor_pid;
+    let unit = own_unit()?;
+    let theirs = kernel_text(&format!("/proc/{parent}/cgroup"), PROC_SUPER_MAGIC)?;
+    (protocol::supervisor_unit(protocol::unified_cgroup(&theirs)?)? == unit).then_some(())?;
+    unit_placement(a, &unit)?;
     let stat = kernel_text(&format!("/proc/{parent}/stat"), PROC_SUPER_MAGIC)?;
     (protocol::stat_start_ticks(&stat)? == a.supervisor_start).then_some(())?;
     let status = kernel_text(&format!("/proc/{parent}/status"), PROC_SUPER_MAGIC)?;
@@ -241,12 +260,12 @@ fn placement(a: &protocol::Activation) -> Option<()> {
         && protocol::status_field(&status, "NoNewPrivs:") == Some("1")
         && protocol::status_field(&status, "Seccomp:") == Some("2")
         && protocol::status_mask(&status, "CapBnd:") == Some(protocol::B1_START))
-    .then_some(())
+    .then_some(unit)
 }
 
 /// The release, unit, boot and invocation evidence, with this process's own image hashing to
 /// `own` (B1 before exec, `arxd` after).
-fn release(a: &protocol::Activation, own: &Digest) -> Option<()> {
+fn release(a: &Activation, own: &Digest) -> Option<()> {
     let manifest = root_text(&LIBEXEC_COMPONENTS, "release.sha256", MANIFEST_MAX)?;
     let (b1, _, arxd) = protocol::parse_manifest(&manifest)?;
     (protocol::sha256(&manifest) == a.release && (b1, arxd) == (a.b1, a.arxd)).then_some(())?;
@@ -292,12 +311,15 @@ fn own_namespaces(expected: &[(u64, u64); 4]) -> bool {
 }
 
 /// Role 4's independent check of the supervisor evidence in record 6: the clock domain, an
-/// unexpired deadline, the release and unit revisions, boot and invocation, the placement
-/// and parent profile, its own namespaces, and — because the supervisor and Role 4 run the
-/// same installed `arxd` — its own image's `(dev, ino)` and digest. `parent_pidfd` must stay
-/// live across every observation. **Unverified on real hardware.**
+/// unexpired deadline, the release and unit revisions, boot and invocation, the unit-side
+/// placement, its own namespaces, and — because the supervisor and Role 4 run the same
+/// installed `arxd` — its own image's `(dev, ino)` and digest. The parent is held only by
+/// `parent_pidfd`, the inherited registration socket's own `SO_PEERPIDFD`, which must stay
+/// live across every observation; nothing reopens the numeric parent or re-reads its
+/// `/proc` entries after the UID transition (B1 read those as root, bracketed by the same
+/// socket's pidfd). **Unverified on real hardware.**
 #[must_use]
-pub fn actor_observes(a: &protocol::Activation, parent_pidfd: &OwnedFd, now_ms: u64) -> bool {
+pub fn actor_observes(a: &Activation, parent_pidfd: &OwnedFd, now_ms: u64) -> bool {
     let image = fs::open(
         "/proc/self/exe",
         OFlags::RDONLY | OFlags::CLOEXEC,
@@ -311,8 +333,151 @@ pub fn actor_observes(a: &protocol::Activation, parent_pidfd: &OwnedFd, now_ms: 
         && image.as_ref().and_then(dev_ino) == Some(a.supervisor_image)
         && own_namespaces(&a.namespaces)
         && release(a, &a.arxd).is_some()
-        && placement(a).is_some();
+        && own_unit().is_some_and(|unit| unit_placement(a, &unit).is_some());
     checked && pidfd_live(parent_pidfd)
+}
+
+/// A bounded blocking client of PID 1's private bus.
+struct Bus {
+    socket: OwnedFd,
+    buffer: Vec<u8>,
+    serial: u32,
+}
+
+impl Bus {
+    /// Connects to [`manager::PRIVATE_SOCKET`], requires the peer to be PID 1 as root, and
+    /// authenticates as root with descriptor passing.
+    fn connect() -> Option<Self> {
+        let socket = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .ok()?;
+        for direction in [sockopt::Timeout::Recv, sockopt::Timeout::Send] {
+            sockopt::set_socket_timeout(&socket, direction, Some(RECEIVE_TIMEOUT)).ok()?;
+        }
+        rustix::net::connect(&socket, &SocketAddrUnix::new(manager::PRIVATE_SOCKET).ok()?).ok()?;
+        let peer = sockopt::socket_peercred(&socket).ok()?;
+        (peer.pid.as_raw_nonzero().get() == 1 && peer.uid.as_raw() == 0).then_some(())?;
+        let mut bus = Self {
+            socket,
+            buffer: Vec::new(),
+            serial: 0,
+        };
+        bus.send(&manager::auth_request(0), &[])?;
+        manager::auth_ok(&bus.line()?).then_some(())?;
+        bus.send(manager::NEGOTIATE_UNIX_FD, &[])?;
+        (bus.line()? == manager::AGREE_UNIX_FD).then_some(())?;
+        bus.send(manager::BEGIN, &[])?;
+        Some(bus)
+    }
+
+    fn send(&self, bytes: &[u8], fds: &[std::os::fd::BorrowedFd<'_>]) -> Option<()> {
+        net::send(&self.socket, bytes, fds).ok()
+    }
+
+    fn fill(&mut self) -> Option<()> {
+        let mut chunk = [0_u8; 4096];
+        let (read, _) = rustix::net::recv(&self.socket, &mut chunk[..], RecvFlags::empty()).ok()?;
+        (read > 0 && self.buffer.len() + read <= manager::MESSAGE_MAX).then_some(())?;
+        self.buffer.extend_from_slice(&chunk[..read]);
+        Some(())
+    }
+
+    fn line(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(end) = self.buffer.windows(2).position(|w| w == b"\r\n") {
+                return Some(self.buffer.drain(..end + 2).collect());
+            }
+            self.fill()?;
+        }
+    }
+
+    fn message(&mut self) -> Option<Vec<u8>> {
+        while self.buffer.len() < 16 {
+            self.fill()?;
+        }
+        let total = manager::message_len(&self.buffer)?;
+        while self.buffer.len() < total {
+            self.fill()?;
+        }
+        Some(self.buffer.drain(..total).collect())
+    }
+
+    /// One method call; the body of its return when the signature is `signature`.
+    fn call(
+        &mut self,
+        path: &str,
+        interface: &str,
+        member: &str,
+        args: &[manager::Arg<'_>],
+        fds: &[std::os::fd::BorrowedFd<'_>],
+        signature: &str,
+    ) -> Option<Vec<u8>> {
+        self.serial = self.serial.checked_add(1)?;
+        let serial = self.serial;
+        self.send(&manager::call(serial, path, interface, member, args), fds)?;
+        // Skip at most a few unsolicited signals; anything else for another serial refuses.
+        for _ in 0..16 {
+            match manager::parse(&self.message()?)? {
+                manager::Reply::Return {
+                    serial: answered,
+                    signature: got,
+                    body,
+                } if answered == serial && got == signature => return Some(body),
+                manager::Reply::Other => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn unit_of(&mut self, pidfd: &OwnedFd) -> Option<manager::UnitOf> {
+        let body = self.call(
+            manager::MANAGER_OBJECT,
+            manager::MANAGER,
+            "GetUnitByPIDFD",
+            &[manager::Arg::Fd(0)],
+            &[pidfd.as_fd()],
+            "osay",
+        )?;
+        manager::unit_of(&body)
+    }
+
+    fn property(&mut self, (interface, name): (&str, &str)) -> Option<manager::Value> {
+        let body = self.call(
+            manager::UNIT_OBJECT,
+            manager::PROPERTIES,
+            "Get",
+            &[manager::Arg::Str(interface), manager::Arg::Str(name)],
+            &[],
+            "v",
+        )?;
+        manager::variant(&body)
+    }
+}
+
+/// Everything the live manager answers about the supervisor and this task.
+fn manager_facts(parent_pidfd: &OwnedFd) -> Option<manager::Facts> {
+    let own = pidfd_open(getpid(), PidfdFlags::empty()).ok()?;
+    let mut bus = Bus::connect()?;
+    let supervisor = bus.unit_of(parent_pidfd)?;
+    let actor = bus.unit_of(&own)?;
+    let [a, b, c, d, e, f] = manager::QUERIED;
+    Some(manager::Facts {
+        supervisor,
+        actor,
+        properties: [
+            bus.property(a)?,
+            bus.property(b)?,
+            bus.property(c)?,
+            bus.property(d)?,
+            bus.property(e)?,
+            bus.property(f)?,
+        ],
+    })
 }
 
 impl Kernel for Live {
@@ -453,6 +618,18 @@ impl Kernel for Live {
             && release(a, &a.b1).is_some()
             && placement(a).is_some();
         // The parent stayed the same live task across every observation.
+        checked && pidfd_live(pidfd) && a.supervisor_pid == self.parent
+    }
+
+    fn manager_attests(&mut self, a: &Activation) -> bool {
+        let Some(pidfd) = self.parent_pidfd.as_ref() else {
+            return false;
+        };
+        let own = getpid().as_raw_nonzero().get().cast_unsigned();
+        let checked = pidfd_live(pidfd)
+            && own_unit().is_some_and(|unit| {
+                manager_facts(pidfd).is_some_and(|f| manager::facts_match(&f, a, own, &unit))
+            });
         checked && pidfd_live(pidfd) && a.supervisor_pid == self.parent
     }
 

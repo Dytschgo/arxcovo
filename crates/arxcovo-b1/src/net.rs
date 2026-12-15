@@ -1,6 +1,8 @@
 //! Strict Unix-socket records with credentials and rights, shared by B1, the supervisor
 //! and Role 4 (and usable on stream sockets by C3). Safe `rustix` throughout except the
-//! one missing option, `SO_PEERPIDFD` (pinned rustix 1.1.6 lacks it).
+//! one missing option, `SO_PEERPIDFD` (pinned rustix 1.1.6 lacks it), behind a single
+//! audited raw call that tests also use to enable `SO_PASSPIDFD`. [`channel_state`] and
+//! [`pending_connection`] observe a retained channel and its listener without consuming.
 //!
 //! [`receive`] sizes the control buffer for exactly one `SCM_CREDENTIALS` set and exactly
 //! the expected `SCM_RIGHTS` count, with `MSG_CMSG_CLOEXEC`. Every other control, an extra
@@ -147,6 +149,75 @@ pub fn send(socket: impl AsFd, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> rustix::
     }
 }
 
+/// The one raw `SOL_SOCKET` option this module needs beyond rustix.
+#[derive(Clone, Copy)]
+enum RawOption {
+    /// `getsockopt(SO_PEERPIDFD)`: the kernel installs a new pidfd and answers its number.
+    PeerPidfd,
+    /// `setsockopt(SO_PASSPIDFD, 1)`, only so tests can make the kernel attach a control
+    /// message the shared receiver does not know.
+    #[cfg(test)]
+    PassPidfd,
+}
+
+/// Linux UAPI `SO_PASSPIDFD`.
+#[cfg(test)]
+const SO_PASSPIDFD: libc::c_int = 76;
+
+/// The single audited raw socket-option call: `Some(fd)` for an adopted [`RawOption::PeerPidfd`]
+/// answer, `None` after a successful set.
+fn raw_option(socket: BorrowedFd<'_>, option: RawOption) -> rustix::io::Result<Option<OwnedFd>> {
+    let mut value: libc::c_int = -1;
+    let size = libc::socklen_t::try_from(size_of::<libc::c_int>()).map_err(|_| Errno::INVAL)?;
+    let mut len = size;
+    // SAFETY: SOL_SOCKET/SO_PEERPIDFD writes at most `len` bytes into the live, exclusively
+    // borrowed c_int and updates `len`. On success (status 0) with a nonnegative value the
+    // kernel installed a new pidfd in this descriptor table whose sole ownership transfers to
+    // this call; it is adopted exactly once, here, and never on failure. The test-only
+    // SO_PASSPIDFD set reads exactly `size` bytes of the live `one` and retains nothing.
+    let (status, adopted) = unsafe {
+        match option {
+            RawOption::PeerPidfd => {
+                let status = libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    SO_PEERPIDFD,
+                    (&raw mut value).cast(),
+                    &raw mut len,
+                );
+                let adopted = (status == 0 && value >= 0).then(|| OwnedFd::from_raw_fd(value));
+                (status, adopted)
+            }
+            #[cfg(test)]
+            RawOption::PassPidfd => {
+                let one: libc::c_int = 1;
+                let status = libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    SO_PASSPIDFD,
+                    (&raw const one).cast(),
+                    size,
+                );
+                (status, None)
+            }
+        }
+    };
+    if status != 0 {
+        return Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::INVAL));
+    }
+    match option {
+        RawOption::PeerPidfd => {
+            let fd = adopted.ok_or(Errno::INVAL)?;
+            if len != size {
+                return Err(Errno::INVAL);
+            }
+            Ok(Some(fd))
+        }
+        #[cfg(test)]
+        RawOption::PassPidfd => Ok(None),
+    }
+}
+
 /// The peer's pidfd from `SO_PEERPIDFD`: the task that connected (or listened), pinned by
 /// the kernel at connect time.
 ///
@@ -154,29 +225,7 @@ pub fn send(socket: impl AsFd, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> rustix::
 ///
 /// The `getsockopt` error, or `EINVAL` for a short or negative result.
 pub fn peer_pidfd(socket: impl AsFd) -> rustix::io::Result<OwnedFd> {
-    let mut value: libc::c_int = -1;
-    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>()).map_err(|_| Errno::INVAL)?;
-    // SAFETY: SOL_SOCKET/SO_PEERPIDFD writes at most `len` bytes into the live, exclusively
-    // borrowed c_int and updates `len`. On success (status 0) with a nonnegative value the
-    // kernel installed a new pidfd in this descriptor table whose sole ownership transfers to
-    // this call; it is adopted exactly once, here, and never on failure.
-    let fd = unsafe {
-        let status = libc::getsockopt(
-            socket.as_fd().as_raw_fd(),
-            libc::SOL_SOCKET,
-            SO_PEERPIDFD,
-            (&raw mut value).cast(),
-            &raw mut len,
-        );
-        (status == 0 && value >= 0).then(|| OwnedFd::from_raw_fd(value))
-    };
-    let Some(fd) = fd else {
-        return Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::INVAL));
-    };
-    if usize::try_from(len).ok() != Some(size_of::<libc::c_int>()) {
-        return Err(Errno::INVAL);
-    }
-    Ok(fd)
+    raw_option(socket.as_fd(), RawOption::PeerPidfd)?.ok_or(Errno::INVAL)
 }
 
 /// `(device, inode)` of a pidfd on pidfs: the same kernel task has the same identity in
@@ -210,6 +259,58 @@ pub fn is_unix_seqpacket(socket: impl AsFd) -> bool {
     matches!(sockopt::socket_domain(&socket), Ok(AddressFamily::UNIX))
         && matches!(sockopt::socket_type(&socket), Ok(SocketType::SEQPACKET))
         && matches!(fs::fstat(&socket), Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Socket)
+}
+
+/// What a retained registration channel shows right now, without consuming anything.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Channel {
+    /// Connected, nothing pending.
+    Quiet,
+    /// Readable data no step asked for (an early Phase 2 record, a duplicate record).
+    Unsolicited,
+    /// The peer hung up, closed or errored.
+    HungUp,
+}
+
+/// The live state of a connected stream or `SOCK_SEQPACKET` channel: `poll` without
+/// waiting, then a non-consuming one-byte peek to tell pending data from EOF.
+///
+/// # Errors
+///
+/// The `poll` or `recv` error.
+pub fn channel_state(socket: impl AsFd) -> rustix::io::Result<Channel> {
+    let mut fds = [PollFd::new(
+        &socket,
+        PollFlags::IN | PollFlags::PRI | PollFlags::RDHUP,
+    )];
+    if poll(&mut fds, Some(&Timespec::default()))? == 0 {
+        return Ok(Channel::Quiet);
+    }
+    let events = fds[0].revents();
+    if events.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL | PollFlags::RDHUP) {
+        return Ok(Channel::HungUp);
+    }
+    let mut byte = [0_u8; 1];
+    match rustix::net::recv(
+        &socket,
+        &mut byte[..],
+        RecvFlags::PEEK | RecvFlags::DONTWAIT,
+    ) {
+        Ok((0, 0)) => Ok(Channel::HungUp),
+        Ok(_) => Ok(Channel::Unsolicited),
+        Err(Errno::AGAIN) => Ok(Channel::Quiet),
+        Err(error) => Err(error),
+    }
+}
+
+/// A listening socket holds a pending connection in its backlog.
+///
+/// # Errors
+///
+/// The `poll` error.
+pub fn pending_connection(listener: impl AsFd) -> rustix::io::Result<bool> {
+    let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+    Ok(poll(&mut fds, Some(&Timespec::default()))? > 0 && !fds[0].revents().is_empty())
 }
 
 #[cfg(test)]
@@ -285,6 +386,97 @@ mod tests {
             receive(&b, 4, 0, RecvFlags::DONTWAIT).err(),
             Some(RecvError::Credentials)
         );
+    }
+
+    #[test]
+    fn the_shared_receiver_refuses_an_unknown_kernel_control_on_seqpacket_and_stream() {
+        for kind in [SocketType::SEQPACKET, SocketType::STREAM] {
+            let (a, b) = socketpair(AddressFamily::UNIX, kind, SocketFlags::CLOEXEC, None).unwrap();
+            sockopt::set_socket_passcred(&b, true).unwrap();
+            // Plain records pass on both socket types.
+            send(&a, b"one", &[]).unwrap();
+            let m = receive(&b, 16, 0, RecvFlags::DONTWAIT).unwrap();
+            assert_eq!(m.bytes, b"one");
+            if peer_pidfd(&a).is_err() {
+                // A pre-6.5 kernel has neither SO_PEERPIDFD nor SO_PASSPIDFD; the launch
+                // refuses there.
+                continue;
+            }
+            // SO_PASSPIDFD (Linux 6.5, as SO_PEERPIDFD) makes the kernel attach an
+            // SCM_PIDFD control, a type the receiver does not know, to every record.
+            raw_option(b.as_fd(), RawOption::PassPidfd).unwrap();
+            send(&a, b"two", &[]).unwrap();
+            assert_eq!(
+                receive(&b, 16, 0, RecvFlags::DONTWAIT).err(),
+                Some(RecvError::ControlTruncated),
+                "{kind:?}"
+            );
+            let file = std::fs::File::open("/proc/self/exe").unwrap();
+            send(&a, b"three", &[file.as_fd()]).unwrap();
+            assert_eq!(
+                receive(&b, 16, 1, RecvFlags::DONTWAIT).err(),
+                Some(RecvError::ControlTruncated),
+                "{kind:?} with rights"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retained_channel_reports_unsolicited_data_and_hangup_without_consuming() {
+        for kind in [SocketType::SEQPACKET, SocketType::STREAM] {
+            let (a, b) = socketpair(AddressFamily::UNIX, kind, SocketFlags::CLOEXEC, None).unwrap();
+            sockopt::set_socket_passcred(&b, true).unwrap();
+            assert_eq!(channel_state(&b), Ok(Channel::Quiet));
+            // An unsolicited record (here a record 10 header) is seen and left in place.
+            send(&a, b"ARXL\x01\x0a\0\0", &[]).unwrap();
+            assert_eq!(channel_state(&b), Ok(Channel::Unsolicited));
+            assert_eq!(channel_state(&b), Ok(Channel::Unsolicited));
+            let m = receive(&b, 16, 0, RecvFlags::DONTWAIT).unwrap();
+            assert_eq!(m.bytes[5], 10);
+            assert_eq!(channel_state(&b), Ok(Channel::Quiet));
+            drop(a);
+            assert_eq!(channel_state(&b), Ok(Channel::HungUp), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_second_pending_connection_is_visible_on_the_listener() {
+        use rustix::net::{SocketAddrUnix, bind, connect, listen, socket_with};
+        let name = format!(
+            "arxcovo-b1-net-test-{}",
+            rustix::process::getpid().as_raw_nonzero()
+        );
+        let address = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
+        let listener = socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        bind(&listener, &address).unwrap();
+        listen(&listener, 4).unwrap();
+        assert_eq!(pending_connection(&listener), Ok(false));
+        let first = socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        connect(&first, &address).unwrap();
+        let accepted = rustix::net::accept(&listener).unwrap();
+        assert_eq!(pending_connection(&listener), Ok(false), "the one accepted");
+        let duplicate = socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        connect(&duplicate, &address).unwrap();
+        assert_eq!(pending_connection(&listener), Ok(true), "a duplicate waits");
+        drop((accepted, first, duplicate));
     }
 
     #[test]

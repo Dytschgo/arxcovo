@@ -19,8 +19,12 @@ use crate::{
             },
             closure::ATTESTOR_ARGV,
             controller::{self, LaunchPort, SlotKernel, Spawned},
-            eligibility::{EligibilitySink, EligibilitySource, Slot, encode},
-            registration::{CellIdentity, Point, Received, Side},
+            eligibility::{Binding, EligibilitySink, EligibilitySource, Slot, encode},
+            reap::{self, Exit, Reaper},
+            registration::{
+                CellIdentity, Channel, Point, Received, Side, Source, mint_launch_id,
+                valid_launch_id,
+            },
         },
         launch_uapi::{CellKind, SealedCell},
         release_manifest::Verified,
@@ -29,7 +33,7 @@ use crate::{
     vm::{
         Id,
         linux_cgroup_spawn::{
-            Access, RemapEntry, RemapPlan, SpawnOutcome,
+            Access, RemapEntry, RemapPlan, SpawnOutcome, WaitOutcome,
             native::{CgroupLeaf, Child, PreparedExec, UncertainSpawn, spawn},
         },
     },
@@ -48,7 +52,7 @@ use std::{
     ffi::CString,
     fs::File,
     io::Read,
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -64,6 +68,9 @@ static MAIN_MONITOR: OnceLock<ExecMonitor> = OnceLock::new();
 /// The published port of an eligible activation's slot. `None` in every production
 /// activation.
 static PORT: OnceLock<LaunchPort<Placement, Child>> = OnceLock::new();
+/// The eligible activation's read-only snapshot source, bound to its activation. Every
+/// registration holds this very source.
+static SOURCE: OnceLock<Arc<Snapshot>> = OnceLock::new();
 
 /// The installed slot's port, if this activation is eligible. Production: always `None`.
 pub(crate) fn installed_launch_port() -> Option<&'static LaunchPort<Placement, Child>> {
@@ -75,11 +82,13 @@ pub(crate) fn arm_main_monitor() -> bool {
     ExecMonitor::arm_current_thread().is_ok_and(|monitor| MAIN_MONITOR.set(monitor).is_ok())
 }
 
-/// The sealed eligibility snapshot: sole writer, and the in-process source of censuses.
+/// The sealed eligibility snapshot: sole writer, and the in-process source of censuses,
+/// bound to the activation's invocation, boot and original main start ticks.
 struct Snapshot {
     cell: Arc<SealedCell>,
     main: u32,
     pidfd: OwnedFd,
+    binding: Binding,
 }
 
 impl EligibilitySink for Arc<Snapshot> {
@@ -99,6 +108,24 @@ impl EligibilitySource for Snapshot {
     fn main_live(&self) -> bool {
         net::pidfd_live(&self.pidfd)
     }
+    fn binding(&self) -> Option<Binding> {
+        Some(self.binding)
+    }
+}
+
+/// The manager's `INVOCATION_ID` for this service activation.
+fn invocation() -> Result<Id> {
+    let invocation = std::env::var("INVOCATION_ID").context("INVOCATION_ID")?;
+    protocol::lower_hex::<16>(invocation.as_bytes()).context("INVOCATION_ID")
+}
+
+fn boot_id() -> Result<Id> {
+    protocol::parse_boot_id(proc_text("/proc/sys/kernel/random/boot_id")?.as_bytes())
+        .context("boot ID")
+}
+
+fn own_start_ticks() -> Result<u64> {
+    protocol::stat_start_ticks(&proc_text("/proc/self/stat")?).context("supervisor start")
 }
 
 /// Builds the eligible slot on the single main TID before the first clone: the sealed
@@ -113,11 +140,21 @@ pub(crate) fn launch_slot(main: rustix::process::Pid) -> Result<LaunchSlot> {
         state: crate::service::launch::eligibility::State::Closed,
     })
     .context("initial eligibility")?;
+    // The original main TID is the process's first task, so its start is the process's.
+    ensure!(main == getpid(), "launch slot off the original main TID");
     let snapshot = Arc::new(Snapshot {
         cell: Arc::new(SealedCell::create(CellKind::Eligibility, initial)?),
         main: main.as_raw_nonzero().get().cast_unsigned(),
         pidfd: pidfd_open(main, PidfdFlags::NONBLOCK)?,
+        binding: Binding {
+            invocation: invocation()?,
+            boot: boot_id()?,
+            main_start: own_start_ticks()?,
+        },
     });
+    SOURCE
+        .set(snapshot.clone())
+        .map_err(|_| anyhow::anyhow!("eligibility source already published"))?;
     let mut slot = Slot::open(snapshot, true)?;
     let (port, guard, queue) = controller::channel();
     PORT.set(port)
@@ -139,6 +176,8 @@ pub(crate) struct Placement {
     release: Verified,
     installation: Id,
     owner: (u32, u32),
+    /// The manager invocation the launch ID must differ from.
+    invocation: Id,
 }
 
 impl Placement {
@@ -169,6 +208,7 @@ impl Placement {
             release,
             installation,
             owner,
+            invocation: invocation()?,
         })
     }
 }
@@ -217,17 +257,77 @@ pub(crate) type Born = controller::Claimed<Placement, Child>;
 /// The main TID's slot kernel.
 pub(crate) struct MainSlot;
 
-fn reap(child: &mut Child, tree: &ActorTree<OwnedFd>) -> Result<()> {
-    actor_leaf::kill(&KernelTree, tree).map_err(|r| anyhow::anyhow!("kill: {r:?}"))?;
-    let until = Instant::now() + DRAIN_WINDOW;
-    child.wait(until)?;
-    while Instant::now() < until {
-        if actor_leaf::drained(&KernelTree, tree).map_err(|r| anyhow::anyhow!("{r:?}"))? {
-            return Ok(());
-        }
+/// The live kernel of one [`reap::reap`].
+struct Reaping<'a> {
+    tree: &'a ActorTree<OwnedFd>,
+    /// What a receipt is owed for: the born child, an uncertain spawn's pidfd (`None` when
+    /// it returned none), or nothing for a spawn the kernel never created.
+    owed: Owed<'a>,
+    start: Instant,
+}
+
+enum Owed<'a> {
+    Born(&'a mut Child),
+    Uncertain(Option<BorrowedFd<'a>>),
+    Nothing,
+}
+
+impl Reaper for Reaping<'_> {
+    fn kill(&mut self) -> Result<()> {
+        actor_leaf::kill(&KernelTree, self.tree).map_err(|r| anyhow::anyhow!("kill: {r:?}"))
+    }
+
+    fn wait(&mut self) -> Result<Option<Exit>> {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        Ok(Some(match &mut self.owed {
+            Owed::Born(child) => match child.wait(Instant::now() + Duration::from_millis(50))? {
+                WaitOutcome::Pending => Exit::Pending,
+                WaitOutcome::Exited(_) | WaitOutcome::Killed(_) | WaitOutcome::Dumped(_) => {
+                    Exit::Terminal
+                }
+                WaitOutcome::LostCustody => Exit::Lost,
+                WaitOutcome::NeverCreated | WaitOutcome::Unknown => Exit::Unknown,
+            },
+            Owed::Uncertain(None) => return Ok(None),
+            Owed::Uncertain(Some(pidfd)) => {
+                match waitid(
+                    WaitId::PidFd(*pidfd),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
+                ) {
+                    Ok(None) | Err(rustix::io::Errno::INTR) => Exit::Pending,
+                    Ok(Some(_)) => Exit::Terminal,
+                    Err(rustix::io::Errno::CHILD) => Exit::Lost,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            // The kernel never created a child: no receipt is owed, only the drain.
+            Owed::Nothing => Exit::Terminal,
+        }))
+    }
+
+    fn drained(&mut self) -> Result<bool> {
+        actor_leaf::drained(&KernelTree, self.tree).map_err(|r| anyhow::anyhow!("{r:?}"))
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn pause(&mut self) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    bail!("actor subtree not drained")
+}
+
+fn reap_held(tree: &ActorTree<OwnedFd>, owed: Owed<'_>) -> Result<()> {
+    let window = u64::try_from(DRAIN_WINDOW.as_millis())?;
+    reap::reap(
+        &mut Reaping {
+            tree,
+            owed,
+            start: Instant::now(),
+        },
+        window,
+    )
 }
 
 impl SlotKernel for MainSlot {
@@ -246,10 +346,11 @@ impl SlotKernel for MainSlot {
         let Ok(exec) = attestor_exec(&p.b1) else {
             return Spawned::NeverCreated;
         };
-        let mut attempt: Id = [0; 16];
-        if rustix::rand::getrandom(&mut attempt, rustix::rand::GetRandomFlags::empty()).is_err() {
+        // The one launch ID, minted before the spawn: the child carries it as its attempt
+        // and the activation must repeat it.
+        let Ok(attempt) = mint_launch_id(random::<16>, &p.invocation) else {
             return Spawned::NeverCreated;
-        }
+        };
         match spawn(&p.cgroup, &exec, attempt) {
             SpawnOutcome::Created(child) => Spawned::Born(child),
             SpawnOutcome::NeverCreated { .. } => Spawned::NeverCreated,
@@ -272,17 +373,15 @@ impl SlotKernel for MainSlot {
         unknown: Option<UncertainSpawn>,
     ) -> Result<()> {
         if let Some(mut child) = child {
-            return reap(&mut child, p.leaf.tree());
+            return reap_held(p.leaf.tree(), Owed::Born(&mut child));
         }
-        // An uncertain spawn keeps its optional pidfd until the subtree is killed.
-        actor_leaf::kill(&KernelTree, p.leaf.tree()).map_err(|r| anyhow::anyhow!("kill: {r:?}"))?;
-        drop(unknown);
-        ensure!(
-            actor_leaf::drained(&KernelTree, p.leaf.tree())
-                .map_err(|r| anyhow::anyhow!("{r:?}"))?,
-            "actor subtree not drained"
-        );
-        Ok(())
+        // An uncertain spawn keeps its optional pidfd until the subtree is killed and the
+        // pidfd has yielded a receipt; without a pidfd the outcome stays unresolved.
+        let owed = match &unknown {
+            Some(unknown) => Owed::Uncertain(unknown.pidfd.as_ref().map(AsFd::as_fd)),
+            None => Owed::Nothing,
+        };
+        reap_held(p.leaf.tree(), owed)
     }
 }
 
@@ -368,6 +467,9 @@ enum Custody {
 /// [`RegisteredPair`](crate::service::launch::registration::RegisteredPair)'s side.
 pub(crate) struct Registration {
     connection: OwnedFd,
+    /// The held `launch.sock` listener, until registration completes.
+    listener: Option<OwnedFd>,
+    source: Arc<Snapshot>,
     peer: OwnedFd,
     child: Child,
     custody: Custody,
@@ -386,17 +488,19 @@ impl Registration {
     ///
     /// # Errors
     ///
-    /// No such connection before the deadline, or any peer mismatch; the subtree is killed.
-    fn accept(listener: &OwnedFd, born: Born) -> Result<Self> {
+    /// No such connection before the deadline, or any peer mismatch; the subtree is killed
+    /// and its reap required.
+    fn accept(listener: OwnedFd, born: Born) -> Result<Self> {
         let controller::Claimed {
             placement,
             mut child,
         } = born;
-        let deadline = monotonic_ms()? + u64::try_from(REGISTRATION_WINDOW.as_millis())?;
-        let accepted = (|| -> Result<(OwnedFd, OwnedFd, Activation)> {
+        let accepted = (|| -> Result<(OwnedFd, OwnedFd, Activation, Arc<Snapshot>)> {
+            let source = SOURCE.get().context("eligibility source")?.clone();
+            let deadline = monotonic_ms()? + u64::try_from(REGISTRATION_WINDOW.as_millis())?;
             let until = Instant::now() + REGISTRATION_WINDOW;
             let connection = loop {
-                match rustix::net::accept_with(listener, rustix::net::SocketFlags::CLOEXEC) {
+                match rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC) {
                     Ok(connection) => break connection,
                     Err(rustix::io::Errno::AGAIN) if Instant::now() < until => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -424,11 +528,13 @@ impl Registration {
                 "registration peer task"
             );
             let activation = activation(&placement, &child, deadline)?;
-            Ok((connection, peer, activation))
+            Ok((connection, peer, activation, source))
         })();
         match accepted {
-            Ok((connection, peer, activation)) => Ok(Self {
+            Ok((connection, peer, activation, source)) => Ok(Self {
                 connection,
+                listener: Some(listener),
+                source,
                 peer,
                 child,
                 b1_image: dev_ino(&placement.b1)?,
@@ -440,8 +546,11 @@ impl Registration {
                 generation: None,
             }),
             Err(error) => {
-                let _ = reap(&mut child, placement.leaf.tree());
-                Err(error)
+                drop(listener);
+                match reap_held(placement.leaf.tree(), Owed::Born(&mut child)) {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(error.context(format!("cleanup failed: {cleanup:#}"))),
+                }
             }
         }
     }
@@ -478,10 +587,9 @@ impl Registration {
 }
 
 fn activation(p: &Placement, child: &Child, deadline_ms: u64) -> Result<Activation> {
-    let invocation = std::env::var("INVOCATION_ID").context("INVOCATION_ID")?;
-    let invocation = protocol::lower_hex::<16>(invocation.as_bytes()).context("INVOCATION_ID")?;
-    let boot = protocol::parse_boot_id(proc_text("/proc/sys/kernel/random/boot_id")?.as_bytes())
-        .context("boot ID")?;
+    let invocation = invocation()?;
+    ensure!(invocation == p.invocation, "INVOCATION_ID changed");
+    let boot = boot_id()?;
     let read = |path: &str| -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         File::open(path)?
@@ -504,13 +612,9 @@ fn activation(p: &Placement, child: &Child, deadline_ms: u64) -> Result<Activati
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let mut launch_id;
-    loop {
-        launch_id = random::<16>()?;
-        if launch_id != invocation {
-            break;
-        }
-    }
+    // The launch ID was minted before the spawn and travels with the birth child.
+    let launch_id = child.attempt();
+    ensure!(valid_launch_id(&launch_id, &invocation), "launch ID");
     Ok(Activation {
         launch_id,
         invocation,
@@ -529,8 +633,7 @@ fn activation(p: &Placement, child: &Child, deadline_ms: u64) -> Result<Activati
         supervisor_pid: own,
         child_pid: child.pid().as_raw_nonzero().get().cast_unsigned(),
         clock: CLOCK_MONOTONIC,
-        supervisor_start: protocol::stat_start_ticks(&proc_text("/proc/self/stat")?)
-            .context("supervisor start")?,
+        supervisor_start: own_start_ticks()?,
         deadline_ms,
         supervisor_image: dev_ino(&exe)?,
         namespaces: own_namespaces()?,
@@ -549,6 +652,32 @@ fn image_digest(fd: &OwnedFd) -> Result<Digest> {
 
 impl Side for Registration {
     type Fd = OwnedFd;
+
+    fn birth_launch_id(&self) -> [u8; 16] {
+        self.child.attempt()
+    }
+
+    fn source(&self) -> Source {
+        self.source.clone()
+    }
+
+    fn channel(&mut self) -> Result<Channel> {
+        if let Some(listener) = &self.listener
+            && net::pending_connection(listener)?
+        {
+            return Ok(Channel::Duplicate);
+        }
+        Ok(match net::channel_state(&self.connection)? {
+            net::Channel::Quiet => Channel::Quiet,
+            net::Channel::Unsolicited => Channel::Unsolicited,
+            net::Channel::HungUp => Channel::HungUp,
+        })
+    }
+
+    fn retire_listener(&mut self) -> Result<()> {
+        self.listener = None;
+        Ok(())
+    }
 
     fn receive(&mut self, kind: Kind) -> Result<Received<OwnedFd>> {
         let left = self
@@ -740,7 +869,8 @@ impl Side for Registration {
         Ok(())
     }
 
-    fn refuse(&mut self) {
+    fn refuse(&mut self) -> Result<()> {
+        self.listener = None;
         let custody = std::mem::replace(&mut self.custody, Custody::Gone);
         let tree = match &custody {
             Custody::Prepared(leaf) => Some(leaf.tree()),
@@ -748,10 +878,14 @@ impl Side for Registration {
             Custody::Refused(tree) => Some(tree.as_ref()),
             Custody::Gone => None,
         };
-        if let Some(tree) = tree {
-            let _ = reap(&mut self.child, tree);
-        }
+        let reaped = match tree {
+            Some(tree) => reap_held(tree, Owed::Born(&mut self.child)),
+            None => Err(anyhow::anyhow!("actor leaf custody lost before the reap")),
+        };
         self.generation = None;
+        self.actor_monitor = None;
+        self.held_arxd = None;
+        reaped
     }
 }
 
@@ -772,14 +906,27 @@ pub(super) fn register_launch(
     let port = installed_launch_port().context("the launch slot is closed")?;
     let listener = custody.bind_registration()?;
     let registered = match port.launch(placement) {
-        controller::Reply::Born(born) => Registration::accept(&listener, born)
+        controller::Reply::Born(born) => Registration::accept(listener, born)
             .and_then(crate::service::launch::registration::register),
-        controller::Reply::Refused => Err(anyhow::anyhow!("launch slot refused")),
+        controller::Reply::Refused(Ok(())) => Err(anyhow::anyhow!("launch slot refused")),
+        controller::Reply::Refused(Err(cleanup)) => Err(anyhow::anyhow!(
+            "launch slot refused; cleanup failed: {cleanup:#}"
+        )),
     };
-    drop(listener);
-    if registered.is_err() {
-        let _ = custody.retire_registration();
-        let _ = custody.retire_leaf();
+    match registered {
+        Ok(pair) => Ok(pair),
+        Err(error) => {
+            // Both listeners are retired; neither failure is swallowed.
+            let retired = custody.retire_registration();
+            let leaf = custody.retire_leaf();
+            match (retired, leaf) {
+                (Ok(()), Ok(())) => Err(error),
+                (retired, leaf) => Err(error.context(format!(
+                    "listener retirement failed: {:?} / {:?}",
+                    retired.err(),
+                    leaf.err()
+                ))),
+            }
+        }
     }
-    registered
 }

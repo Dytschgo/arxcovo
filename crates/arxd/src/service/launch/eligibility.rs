@@ -9,8 +9,15 @@
 //! the pinned main task is still live; only then may the pinned main hold `CAP_SETPCAP` in
 //! its permitted set, and only while the slot is `Eligible`.
 //!
+//! The published source is bound to its activation: the manager invocation, the boot and
+//! the pinned main task's start ticks ([`Binding`]). Every bracket requires the same binding
+//! on both reads, and registration (`registration::RegisteredPair`) holds the very same
+//! read-only source, so registration and every eligible observer agree on one
+//! authenticated snapshot of one activation.
+//!
 //! A production activation is never eligible: it publishes nothing, the absent source
-//! reads as `Closed`, and every census applies the strict closed predicate.
+//! reads as `Closed`, and every census applies the strict closed predicate. [`stock`] is
+//! that absent source, named for the storage censuses that must keep it.
 
 #![forbid(unsafe_code)]
 
@@ -74,6 +81,23 @@ pub(crate) trait EligibilitySink {
     fn commit(&self, word: u64) -> Result<()>;
 }
 
+/// The activation a published slot belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Binding {
+    /// The manager's service invocation (`INVOCATION_ID`), 16 nonzero bytes.
+    pub(crate) invocation: [u8; 16],
+    /// The kernel boot ID.
+    pub(crate) boot: [u8; 16],
+    /// The pinned main task's start time in clock ticks.
+    pub(crate) main_start: u64,
+}
+
+impl Binding {
+    fn well_formed(&self) -> bool {
+        self.invocation != [0; 16] && self.boot != [0; 16] && self.main_start != 0
+    }
+}
+
 /// The reader side of a published slot.
 pub(crate) trait EligibilitySource {
     /// The current committed word.
@@ -82,6 +106,18 @@ pub(crate) trait EligibilitySource {
     fn main(&self) -> u32;
     /// The pinned main task is still the same live task.
     fn main_live(&self) -> bool;
+    /// The activation identity and the original main start this slot was created for.
+    fn binding(&self) -> Option<Binding>;
+}
+
+/// The source of every stock census: none. Valid **only** because a stock activation is
+/// proven never eligible (`Entry::launch_eligible` is constant `false`, the production
+/// launch gate refuses and no stock entry publishes a slot); a census against it applies the
+/// strict closed predicate, so no thread may hold `CAP_SETPCAP`. The storage helper's
+/// censuses and its frozen wire keep this; an eligible activation's own observers use its
+/// published source instead.
+pub(crate) const fn stock() -> Option<&'static dyn EligibilitySource> {
+    None
 }
 
 /// The main TID's slot. Only `serve_slot` on the original main TID holds one.
@@ -145,13 +181,26 @@ impl<S: EligibilitySink> Slot<S> {
 pub(crate) struct Cell {
     word: AtomicU64,
     main: u32,
+    binding: Binding,
 }
 
 impl Cell {
     pub(crate) fn new(main: u32) -> Self {
+        Self::bound(
+            main,
+            Binding {
+                invocation: [0x1a; 16],
+                boot: [0xb0; 16],
+                main_start: 77,
+            },
+        )
+    }
+
+    pub(crate) fn bound(main: u32, binding: Binding) -> Self {
         Self {
             word: AtomicU64::new(0),
             main,
+            binding,
         }
     }
 }
@@ -179,15 +228,20 @@ impl EligibilitySource for Cell {
     fn main_live(&self) -> bool {
         true
     }
+    fn binding(&self) -> Option<Binding> {
+        Some(self.binding)
+    }
 }
 
 /// Runs `census` between two reads of `source`, which must decode to the same stable
-/// snapshot while the pinned main stays live. `None` (no published source) is a
-/// never-eligible activation: the census runs against `Closed`.
+/// snapshot of the same well-formed activation binding while the pinned main stays live.
+/// `None` (no published source, [`stock`]) is a never-eligible activation: the census runs
+/// against `Closed`.
 ///
 /// # Errors
 ///
-/// An unreadable, torn, in-transition or changed snapshot, a lost main, or the census's.
+/// An unreadable, torn, in-transition or changed snapshot or binding, a lost main, or the
+/// census's.
 pub(crate) fn bracket<T>(
     source: Option<&dyn EligibilitySource>,
     census: impl FnOnce(State) -> Result<T>,
@@ -195,19 +249,23 @@ pub(crate) fn bracket<T>(
     let Some(source) = source else {
         return census(State::Closed);
     };
-    let read = || -> Result<Snapshot> {
+    let read = || -> Result<(Snapshot, Binding)> {
         let snapshot = source
             .word()
             .and_then(decode)
             .ok_or_else(|| anyhow::anyhow!("eligibility snapshot unreadable"))?;
+        let binding = source
+            .binding()
+            .filter(Binding::well_formed)
+            .ok_or_else(|| anyhow::anyhow!("eligibility snapshot unbound"))?;
         ensure!(
             snapshot.state != State::InTransition && source.main_live(),
             "eligibility in transition or main lost"
         );
-        Ok(snapshot)
+        Ok((snapshot, binding))
     };
     let before = read()?;
-    let result = census(before.state)?;
+    let result = census(before.0.state)?;
     ensure!(read()? == before, "eligibility changed during census");
     Ok(result)
 }
@@ -315,6 +373,13 @@ mod tests {
             fn main_live(&self) -> bool {
                 false
             }
+            fn binding(&self) -> Option<Binding> {
+                Some(Binding {
+                    invocation: [1; 16],
+                    boot: [2; 16],
+                    main_start: 3,
+                })
+            }
         }
 
         let cell = Cell::new(17);
@@ -348,6 +413,87 @@ mod tests {
         cell.word.store(0x1234, Ordering::Release);
         assert!(bracket(Some(&cell), Ok).is_err(), "torn");
         assert!(bracket(Some(&Dead), Ok).is_err(), "main lost");
+    }
+
+    #[test]
+    fn a_census_needs_one_stable_well_formed_activation_binding() {
+        use std::sync::Mutex;
+        struct Rebound {
+            word: u64,
+            bindings: Mutex<Vec<Option<Binding>>>,
+        }
+        impl EligibilitySource for Rebound {
+            fn word(&self) -> Option<u64> {
+                Some(self.word)
+            }
+            fn main(&self) -> u32 {
+                17
+            }
+            fn main_live(&self) -> bool {
+                true
+            }
+            fn binding(&self) -> Option<Binding> {
+                self.bindings.lock().unwrap().remove(0)
+            }
+        }
+        let good = Binding {
+            invocation: [1; 16],
+            boot: [2; 16],
+            main_start: 3,
+        };
+        let word = encode(Snapshot {
+            revision: 2,
+            state: State::Closed,
+        })
+        .unwrap();
+        let source = |bindings: Vec<Option<Binding>>| Rebound {
+            word,
+            bindings: Mutex::new(bindings),
+        };
+        assert_eq!(
+            bracket(Some(&source(vec![Some(good), Some(good)])), Ok).unwrap(),
+            State::Closed
+        );
+        let other = Binding {
+            main_start: 4,
+            ..good
+        };
+        for (name, bindings) in [
+            ("rebound during the census", vec![Some(good), Some(other)]),
+            ("unbound", vec![None, None]),
+            (
+                "zero invocation",
+                vec![Some(Binding {
+                    invocation: [0; 16],
+                    ..good
+                })],
+            ),
+            (
+                "zero boot",
+                vec![Some(Binding {
+                    boot: [0; 16],
+                    ..good
+                })],
+            ),
+            (
+                "zero start",
+                vec![Some(Binding {
+                    main_start: 0,
+                    ..good
+                })],
+            ),
+        ] {
+            assert!(bracket(Some(&source(bindings)), Ok).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_stock_source_is_absent_and_reads_as_the_strict_closed_census() {
+        // `None` is valid only for a proven never-eligible stock activation: the census sees
+        // `Closed`, where no thread, the main included, may hold CAP_SETPCAP.
+        assert!(stock().is_none());
+        assert_eq!(bracket(stock(), Ok).unwrap(), State::Closed);
+        assert!(!may_hold_setpcap(State::Closed, 17, 17));
     }
 
     #[test]

@@ -250,6 +250,13 @@ impl Kernel for Fake {
         assert_eq!((attest.activation, fds.len()), (activation(), 5));
         self.call("verify_supervisor")
     }
+    fn manager_attests(&mut self, a: &Activation) -> bool {
+        assert_eq!(*a, activation());
+        // Still root with only CAP_CHOWN gone: the manager is asked before any drop.
+        assert_eq!(self.creds.uid, Some(0));
+        assert_eq!(self.creds.caps.3, B1_REGISTERING);
+        self.call("manager_attests")
+    }
     fn own_evidence(&mut self) -> Option<[u8; 5]> {
         self.call("own_evidence").then_some([1, 2, 3, 4, 5])
     }
@@ -308,7 +315,7 @@ impl Kernel for Fake {
     }
 }
 
-const ORDER: [&str; 24] = [
+const ORDER: [&str; 25] = [
     "credentials",
     "securebits",
     "nonce",
@@ -319,6 +326,7 @@ const ORDER: [&str; 24] = [
     "send_hello",
     "receive_attest",
     "verify_supervisor",
+    "manager_attests",
     "own_evidence",
     "open_arxd",
     "send_attest",
@@ -354,6 +362,27 @@ fn the_exact_order_drops_chown_before_traffic_and_every_cap_before_exec() {
     assert!(chown < connect, "CAP_CHOWN must go before any socket");
     assert_eq!(Outcome::ExecFailed.status(), 126);
     assert_eq!(Outcome::Refused(Stage::Vector).status(), 7);
+}
+
+#[test]
+fn a_manager_mismatch_refuses_before_the_attestation_and_any_drop() {
+    let mut k = Fake::new();
+    k.fail = Some("manager_attests");
+    assert_eq!(run(&mut k), Outcome::Refused(Stage::Manager));
+    assert_eq!(
+        k.sent,
+        [(Kind::B1Hello, 0)],
+        "no record 3 without the manager"
+    );
+    let at = k
+        .calls
+        .iter()
+        .position(|c| *c == "manager_attests")
+        .unwrap();
+    assert_eq!(k.calls[at - 1], "verify_supervisor");
+    for later in ["own_evidence", "open_arxd", "set_gids", "set_uids", "exec"] {
+        assert!(!k.calls.contains(&later), "{later}");
+    }
 }
 
 #[test]

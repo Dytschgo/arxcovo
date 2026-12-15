@@ -57,12 +57,14 @@ impl LivePeer {
         );
         let base = format!("/proc/{}", record.pid);
         self.check()?;
+        // Stock storage census: `eligibility::stock()` (`None`) is valid only because this
+        // activation is proven never eligible; see `require_task_roster`.
         require_task_roster(
             &base,
             &format!("0::{}\n", record.cgroup),
             owner,
             scope,
-            None,
+            eligibility::stock(),
         )?;
         ensure!(start_ticks(&base)? == record.start_ticks, UNCONFIRMED);
         self.check()
@@ -106,7 +108,8 @@ impl LivePeer {
                 && enrolled.st_mode & 0o6022 == 0,
             UNCONFIRMED
         );
-        require_task_roster(&base, &cgroup, owner, scope_gid, None)?;
+        // Stock storage census, as above: never eligible, so `stock()` (`None`) is exact.
+        require_task_roster(&base, &cgroup, owner, scope_gid, eligibility::stock())?;
         let expected = Binding {
             start_ticks: pins.start_ticks,
             cgroup: &cgroup,
@@ -167,7 +170,8 @@ impl LivePeer {
 /// `eligibility`: `None` is a strict `Closed` census, and with a source every thread is
 /// counted between two equal stable reads while the pinned main lives, where only the pinned
 /// main TID of an `Eligible` slot may show `CAP_SETPCAP` permitted (ADR 0101 S1). The
-/// storage helper passes `None`; its wire and descriptor slots are unchanged.
+/// storage helper passes [`eligibility::stock`] (`None`), which is valid only for a proven
+/// never-eligible stock activation; its wire and descriptor slots are unchanged.
 fn require_task_roster(
     base: &str,
     cgroup: &str,

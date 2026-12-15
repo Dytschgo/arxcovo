@@ -12,6 +12,7 @@ pub(crate) mod actor_leaf;
 pub(crate) mod closure;
 pub(crate) mod controller;
 pub(crate) mod eligibility;
+pub(crate) mod reap;
 pub(crate) mod registration;
 pub(crate) mod role4;
 #[cfg(all(

@@ -1,13 +1,26 @@
-"""Offline checks of the privileged B1 refusal harness: its disposable-runner
-guards, its case table and its namespace predicate. No case runs here."""
+"""Offline checks of the privileged B1 transition harness: its disposable-runner
+guards, its namespace and fresh-tree predicates, its case table, its final
+registration verdict and the byte-exact wire it speaks. No case runs here; the
+same D-Bus vectors are parsed by `arxcovo_b1::manager`'s own tests."""
 
+import hashlib
 import os
+import re
+import struct
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import harness  # noqa: E402
+import wire  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def source(name):
+    with open(os.path.join(HERE, name), encoding="utf-8") as f:
+        return f.read()
 
 RUNNER = {
     "CI": "true",
@@ -64,37 +77,255 @@ class Guards(unittest.TestCase):
         self.assertIsNone(harness.seccomp_mode("Seccomp:\t0\nSeccomp:\t2\n"))
 
 
+class FreshTrees(unittest.TestCase):
+    INFO = ("25 1 8:1 / / rw - ext4 /dev/root rw\n"
+            "30 25 0:5 / /run rw shared:7 - tmpfs tmpfs rw\n"
+            "90 30 0:50 / /run rw,nosuid - tmpfs tmpfs rw\n"
+            "91 25 0:51 / /usr/local rw - tmpfs tmpfs rw\n"
+            "92 25 0:52 / /sys/fs/cgroup rw master:9 - cgroup2 cgroup2 rw\n")
+
+    def test_only_the_topmost_private_mount_of_the_type_counts(self):
+        self.assertTrue(harness.fresh_private(self.INFO, "/run", "tmpfs"), "the new tmpfs covers the shared one")
+        self.assertTrue(harness.fresh_private(self.INFO, "/usr/local", "tmpfs"))
+        self.assertFalse(harness.fresh_private(self.INFO, "/sys/fs/cgroup", "cgroup2"), "slave propagation")
+        self.assertFalse(harness.fresh_private(self.INFO, "/usr/local", "ext4"))
+        self.assertFalse(harness.fresh_private(self.INFO, "/etc/systemd/system", "tmpfs"), "never mounted")
+        self.assertTrue(harness.private_root(self.INFO))
+
+    def test_mount_points_are_never_created_on_the_host(self):
+        existing = {"/usr/local", "/etc/systemd"}
+        self.assertEqual(harness.mount_target(("/usr/local/libexec", "/usr/local"), existing.__contains__), "/usr/local")
+        self.assertEqual(harness.mount_target(("/usr/local/libexec", "/usr/local"), {"/usr/local/libexec"}.__contains__),
+                         "/usr/local/libexec", "a pre-existing (even empty) libexec is covered, not refused")
+        self.assertIsNone(harness.mount_target(("/etc/systemd/system", "/etc/systemd"), set().__contains__))
+        for candidates in harness.FRESH_MOUNTS:
+            self.assertNotIn("/", candidates)
+            self.assertTrue(all(c.count("/") >= 2 or c == "/run" for c in candidates), candidates)
+
+    def test_the_harness_uses_syscalls_not_mount8(self):
+        text = source("harness.py")
+        self.assertNotIn("/usr/bin/unshare", text)
+        self.assertNotIn('"mount"', text)
+        self.assertNotIn("subprocess", text)
+
+
 class Cases(unittest.TestCase):
-    def test_every_case_refuses_and_exactly_one_positive_control_reaches_the_wire(self):
-        names = [case[0] for case in harness.CASES]
+    def test_exactly_one_positive_control_completes_the_transition(self):
+        names = [case.name for case in harness.CASES]
         self.assertEqual(len(names), len(set(names)))
-        control = [case for case in harness.CASES if case[0].startswith("positive control")]
+        control = [case for case in harness.CASES if case.registration == "registered"]
         self.assertEqual(len(control), 1)
-        _, profile, receiver, relay, hello = control[0]
-        self.assertEqual((profile.bound, profile.nnp, profile.filtered), (harness.B1_START, True, True))
-        self.assertEqual((profile.ids, profile.gids), ((0, 0, 0), (0, 0, 0)))
-        self.assertEqual((receiver, relay, hello), (harness.CLOSE_AFTER_HELLO, False, True))
-        self.assertEqual(harness.BODY_REFUSED, 7)
+        c = control[0]
+        self.assertTrue(c.name.startswith("positive control"))
+        self.assertEqual((c.reached, c.status, c.exited), ("go", 0, harness.DROPPED))
+        default = harness.Case("x", reached="go")
+        for knob in KNOBS:
+            self.assertEqual(getattr(c, knob), getattr(default, knob), knob)
 
-    def test_each_broken_profile_differs_from_the_control_in_exactly_one_way(self):
-        base = harness.Profile()
-        fields = ("bound", "nnp", "filtered", "ids", "gids")
-        for name, profile, _, _, hello in harness.CASES:
-            changed = [f for f in fields if getattr(profile, f) != getattr(base, f)]
-            self.assertLessEqual(len(changed), 1, name)
-            if changed:
-                self.assertFalse(hello, f"{name} must refuse before record 1")
+    def test_every_other_case_breaks_exactly_one_fact_and_ends_refused(self):
+        default = harness.Case("x", reached="go")
+        for case in harness.CASES:
+            changed = [k for k in KNOBS if getattr(case, k) != getattr(default, k)]
+            if case.registration == "registered":
+                continue
+            self.assertEqual(len(changed), 1, f"{case.name}: {changed}")
+            self.assertIn(case.status, (harness.BODY_REFUSED, harness.EXEC_FAILED, 0), case.name)
+            if case.status == 0:
+                self.assertEqual(changed, ["probe"], f"{case.name}: only the probe may exit 0")
+                self.assertNotEqual(case.registration, "registered")
+            if case.reached == "go":
+                self.assertIsNotNone(case.exited, f"{case.name}: a post-go refusal proves its stage")
 
-    def test_the_d2_3_refusals_present_are_covered(self):
-        names = " ".join(case[0] for case in harness.CASES)
-        for needle in ("missing CAP_SETPCAP", "extra capability", "bad saved UID", "bad GIDs",
-                       "no registration socket", "garbage record 2", "not the parent",
-                       "no NoNewPrivs", "no inherited filter"):
+    def test_the_required_refusals_are_present(self):
+        names = " ".join(case.name for case in harness.CASES)
+        for needle in ("missing CAP_SETPCAP", "extra capability", "failed CAP_CHOWN drop", "failed bounding drop",
+                       "bad final UID 0", "sentinel owner", "root owner", "supplementary groups",
+                       "wrong arxd", "replaced", "writable arxd", "loader ELF arxd", "execveat fails",
+                       "registration absent", "registration from another task", "MainPID", "another unit",
+                       "no registration socket", "garbage record 2", "not the parent", "no NoNewPrivs",
+                       "no inherited filter", "bad GIDs", "bad real UID"):
             self.assertIn(needle, names)
+        held = [c for c in harness.CASES if c.deny == (("execveat", {}, 13),)]
+        self.assertEqual([(c.status, c.reached) for c in held], [(harness.EXEC_FAILED, "go")])
 
-    def test_the_socket_path_is_the_installed_one(self):
+    def test_exit_credential_predicates_are_exact(self):
+        dropped = {"Uid": (4242,) * 4, "Gid": (4243,) * 4, "Groups": (), "CapBnd": 0, "CapEff": 0, "CapPrm": 0,
+                   "CapInh": 0, "CapAmb": 0, "NoNewPrivs": 1}
+        self.assertTrue(harness.DROPPED(dropped))
+        for key, value in (("Uid", (4242, 4242, 4242, 0)), ("Gid", (0,) * 4), ("Groups", (4,)),
+                           ("CapBnd", 0x100), ("CapEff", 1), ("CapAmb", 1), ("NoNewPrivs", 0)):
+            self.assertFalse(harness.DROPPED(dict(dropped, **{key: value})), key)
+        self.assertFalse(harness.DROPPED({}))
+
+    def test_the_final_registration_must_be_one_marker_from_the_b1_task_as_the_owner(self):
+        good = (harness.MARKER, (77, *harness.OWNER))
+        verdict = harness.registration_verdict
+        self.assertEqual(verdict([good], 77, harness.OWNER), "registered")
+        self.assertEqual(verdict([], 77, harness.OWNER), "absent")
+        self.assertEqual(verdict([good, good], 77, harness.OWNER), "repeated")
+        self.assertEqual(verdict([(harness.MARKER, (78, *harness.OWNER))], 77, harness.OWNER), "wrong-task")
+        self.assertEqual(verdict([(harness.MARKER, None)], 77, harness.OWNER), "wrong-task")
+        self.assertEqual(verdict([(harness.MARKER, (77, 0, 0))], 77, harness.OWNER), "wrong-ids")
+        self.assertEqual(verdict([(b"x" * len(harness.MARKER), (77, *harness.OWNER))], 77, harness.OWNER),
+                         "wrong-bytes")
+
+    def test_the_probe_and_the_harness_agree(self):
+        probe = source("probe.rs")
+        self.assertIn('const MARKER: &[u8] = b"' + harness.MARKER.decode().replace("\n", "\\n") + '";', probe)
+        self.assertIn(f"const OWNER: (u32, u32) = ({harness.OWNER[0]}, {harness.OWNER[1]});", probe)
+        self.assertIn(f'const MODE: &str = "{harness.PROBE_MODE}";', probe)
+        self.assertIn('["arxd", "b1-actor", "--unit-abi=d2-2"]', probe)
+        modes = set(re.findall(r'^\s+"(\w+)" =>', probe, re.M))
+        self.assertEqual(modes, {c.probe for c in harness.CASES})
+
+    def test_paths_are_the_installed_ones(self):
         self.assertEqual(harness.LAUNCH_SOCKET, "/run/arxcovo/installed/registration/launch.sock")
+        self.assertEqual(harness.ARXD_PATH, "/usr/local/libexec/arxcovo/arxd")
         self.assertEqual(harness.ARGV, ["arxcovo-b1", "--unit-abi=d2-2"])
+        self.assertEqual(harness.PRIVATE_BUS, "/run/systemd/private")
+
+
+KNOBS = ("bound", "nnp", "filtered", "b1_uids", "b1_gids", "listener", "relay", "garbage", "owner", "arxd",
+         "replace_after_attest", "deny", "manager", "probe")
+
+
+class Records(unittest.TestCase):
+    def activation(self, **changes):
+        fields = dict(launch_id=b"\1" * 16, invocation=b"\2" * 16, boot=b"\3" * 16, installation=b"\4" * 16,
+                      release=b"\5" * 32, unit_definition=b"\6" * 32, arxd=b"\7" * 32, b1=b"\x08" * 32,
+                      closure=b"\x09" * 32, owner=(1000, 1001), supervisor_pid=50, child_pid=100, clock=1,
+                      supervisor_start=77, deadline_ms=9000, supervisor_image=(3, 33),
+                      namespaces=[(4, 40), (4, 41), (4, 42), (4, 43)], leaf=(5, 6, 60))
+        fields.update(changes)
+        return wire.Activation(**fields)
+
+    def test_records_have_the_protocol_lengths_and_headers(self):
+        self.assertEqual(wire.LENGTHS, {1: 40, 2: 436, 3: 120, 4: 64})
+        r2 = wire.supervisor_attest(b"e" * 32, b"c" * 32, self.activation())
+        self.assertEqual((len(r2), r2[:8]), (436, b"ARXL\x01\x02\x00\x00"))
+        offset = 8 + 64 + 16 * 4 + 32 * 5
+        self.assertEqual(struct.unpack_from("<5I", r2, offset), (1000, 1001, 50, 100, 1))
+        self.assertEqual(r2[-24:], struct.pack("<3Q", 5, 6, 60))
+        go = wire.go(b"t" * 32, b"\1" * 16, 4242)
+        self.assertEqual((len(go), go[:8], go[-8:]), (64, b"ARXL\x01\x04\x00\x00", struct.pack("<Q", 4242)))
+        r3 = wire.header(3) + b"e" * 32 + b"\1" * 16 + b"t" * 32 + b"a" * 32
+        self.assertEqual(wire.b1_attest(r3), (b"e" * 32, b"\1" * 16, b"t" * 32, b"a" * 32))
+        self.assertIsNone(wire.b1_attest(r3[:-1]))
+        self.assertIsNone(wire.b1_attest(wire.header(4) + r3[8:]))
+        with self.assertRaises(struct.error):
+            self.activation(leaf=(5, 6)).encode()
+        with self.assertRaises(ValueError):
+            wire.Activation(launch_id=b"")
+
+    def test_the_transcript_is_length_prefixed_from_the_stage_one_domain(self):
+        t = wire.Transcript()
+        t.absorb(b"one")
+        first = t.digest()
+        t.absorb(b"two")
+        want = hashlib.sha256(b"arxcovo/launch-registration/stage-one/v1\0" + struct.pack("<Q", 3) + b"one"
+                              + struct.pack("<Q", 3) + b"two").digest()
+        self.assertEqual(t.digest(), want)
+        self.assertNotEqual(first, want)
+
+    def test_the_closure_is_the_astra_golden_vector(self):
+        self.assertEqual(wire.launch_closure(bytes(range(32)), bytes(range(32, 64))).hex(),
+                         "5f40233a51788cda09da5cf8acc47d5bf50644dfa32825a7eb915340533373e5")
+
+    def test_release_unit_boot_and_stat_helpers(self):
+        text = wire.manifest(b"\1" * 32, b"\2" * 32, b"\3" * 32)
+        self.assertEqual(text.decode().splitlines(),
+                         [("01" * 32) + "  arxcovo-b1", ("02" * 32) + "  arx-lookup", ("03" * 32) + "  arxd"])
+        h = hashlib.sha256()
+        for part in (b"unit", b"arxd.service", b"U", wire.DROPIN_PATH.encode(), b"D"):
+            h.update(struct.pack("<Q", len(part)) + part)
+        self.assertEqual(wire.unit_definition(b"U", b"D"), h.digest())
+        self.assertEqual(wire.boot_id("0123abcd-0000-1111-2222-333344445555\n").hex(), "0123abcd000011112222333344445555")
+        with self.assertRaises(ValueError):
+            wire.boot_id("0123ABCD-0000-1111-2222-333344445555\n")
+        stat = "42 (a) b) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 8888 20\n"
+        self.assertEqual(wire.start_ticks(stat), 8888)
+
+    def test_status_facts(self):
+        facts = wire.status_facts("Uid:\t1\t2\t3\t4\nGroups:\t\nCapBnd:\t00000000000001c1\nNoNewPrivs:\t1\n")
+        self.assertEqual(facts, {"Uid": (1, 2, 3, 4), "Groups": (), "CapBnd": 0x1C1, "NoNewPrivs": 1})
+
+
+# The same vectors are parsed by `arxcovo_b1::manager`'s
+# `the_harness_manager_wire_is_byte_compatible`.
+CALL_H = ("6c01000104000000030000008000000001016f00190000002f6f72672f667265656465736b746f702f73797374656d6431000000"
+          "0000000002017300200000006f72672e667265656465736b746f702e73797374656d64312e4d616e616765720000000000000000"
+          "030173000e000000476574556e69744279504944464400000801670001680000090175000100000000000000")
+CALL_SS = ("6c01000135000000040000007800000001016f002d0000002f6f72672f667265656465736b746f702f73797374656d64312f756e69"
+           "742f617278645f326573657276696365000000020173001f0000006f72672e667265656465736b746f702e444275732e50726f70"
+           "657274696573000301730003000000476574000000000008016700027373001d0000006f72672e667265656465736b746f702e73"
+           "797374656d64312e556e69740000000c000000496e766f636174696f6e494400")
+RET_OSAY = ("6c0200015c000000e903000012000000050175000100000008016700046f736179000000000000002d0000002f6f72672f66726565"
+            "6465736b746f702f73797374656d64312f756e69742f617278645f3265736572766963650000000c000000617278642e7365727669"
+            "63650000000010000000000102030405060708090a0b0c0d0e0f")
+
+
+class Bus(unittest.TestCase):
+    def test_calls_mirror_the_rust_encoder_and_parse_back(self):
+        data = wire.call(3, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "GetUnitByPIDFD", [("h", 0)])
+        self.assertEqual(data.hex(), CALL_H)
+        self.assertEqual(wire.message_len(data), len(data))
+        kind, serial, fields, body = wire.parse(data)
+        self.assertEqual((kind, serial, fields[3], fields[8], fields[9]), (1, 3, "GetUnitByPIDFD", "h", 1))
+        self.assertEqual(wire.call_args("h", body), [0])
+        get = wire.call(4, wire.UNIT_OBJECT, "org.freedesktop.DBus.Properties", "Get",
+                        [("s", "org.freedesktop.systemd1.Unit"), ("s", "InvocationID")])
+        self.assertEqual(get.hex(), CALL_SS)
+        kind, serial, fields, body = wire.parse(get)
+        self.assertEqual((fields[1], fields[8]), (wire.UNIT_OBJECT, "ss"))
+        self.assertEqual(wire.call_args("ss", body), ["org.freedesktop.systemd1.Unit", "InvocationID"])
+
+    def test_replies_are_the_golden_vectors(self):
+        data = wire.method_return(1001, 1, "osay", wire.osay(wire.UNIT_OBJECT, "arxd.service", bytes(range(16))))
+        self.assertEqual(data.hex(), RET_OSAY)
+        kind, serial, fields, _ = wire.parse(data)
+        self.assertEqual((kind, serial, fields[5], fields[8]), (2, 1001, 1, "osay"))
+        self.assertEqual(wire.variant("u", 77).hex(), "017500004d000000")
+        self.assertEqual(wire.variant("b", False).hex(), "0162000000000000")
+        kind, _, fields, body = wire.parse(wire.error(1005, 5))
+        self.assertEqual((kind, fields[5], body), (3, 5, b""))
+        with self.assertRaises(ValueError):
+            wire.message_len(b"B" + data[1:16])
+
+    def test_the_sasl_reply_shape_is_what_b1_accepts(self):
+        self.assertTrue(re.fullmatch(rb"OK [0-9a-f]{32}\r\n", b"OK " + b"0" * 32 + b"\r\n"))
+
+
+class Seccomp(unittest.TestCase):
+    """A tiny classic-BPF evaluator over the exact programs the harness loads."""
+
+    @staticmethod
+    def run_program(insns, nr, args=(0,) * 6, arch=wire.AUDIT_ARCH_X86_64):
+        data = struct.pack("<iI", nr, arch) + struct.pack("<Q", 0) + b"".join(struct.pack("<Q", a) for a in args)
+        pc, acc = 0, 0
+        while True:
+            code, jt, jf, k = struct.unpack("<HBBI", insns[pc])
+            if code == wire.LD_ABS:
+                (acc,) = struct.unpack_from("<I", data, k)
+                pc += 1
+            elif code == wire.JEQ:
+                pc += 1 + (jt if acc == k else jf)
+            elif code == wire.RET:
+                return k
+            else:
+                raise AssertionError(code)
+
+    def test_rules_match_only_their_syscall_and_arguments(self):
+        p = wire.program([("prctl", {0: 24, 1: 6}, 1), ("setgroups", {}, 0), ("execveat", {}, 13)])
+        run = self.run_program
+        self.assertEqual(run(p, 157, (24, 6, 0, 0, 0, 0)), wire.ERRNO | 1)
+        self.assertEqual(run(p, 157, (24, 0, 0, 0, 0, 0)), wire.ALLOW, "the CAP_CHOWN drop passes")
+        self.assertEqual(run(p, 157, (23, 6, 0, 0, 0, 0)), wire.ALLOW, "PR_CAPBSET_READ passes")
+        self.assertEqual(run(p, 116), wire.ERRNO, "errno 0 fakes success")
+        self.assertEqual(run(p, 322), wire.ERRNO | 13)
+        self.assertEqual(run(p, 59), wire.ALLOW)
+        self.assertEqual(run(p, 117), wire.ALLOW)
+        self.assertEqual(run(p, 116, arch=0x40000003), wire.KILL_PROCESS)
+        self.assertEqual(run(wire.program([]), 1), wire.ALLOW)
 
 
 if __name__ == "__main__":

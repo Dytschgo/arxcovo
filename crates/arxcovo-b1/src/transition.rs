@@ -8,8 +8,10 @@
 //! 3. Connect to the root-only `launch.sock` as fd 3 with `SO_PASSCRED`; the peer is root
 //!    and is this process's parent.
 //! 4. Records 1–4: hello; the supervisor's bound activation, verified independently
-//!    (supervisor placement, release manifest, both images, namespaces) before any owner ID
-//!    or digest is trusted; this attestation with the held `arxd`; the bound go.
+//!    (supervisor placement, release manifest, both images, namespaces) and then against the
+//!    live manager itself (both tasks' `GetUnitByPIDFD`, supervisor-only `MainPID`, the
+//!    effective definition) before any owner ID or digest is trusted; this attestation with
+//!    the held `arxd`; the bound go.
 //! 5. Recheck the held `arxd` against its name, then NNP → no groups → owner GIDs → drop
 //!    every bounding bit, `SETPCAP` included → owner UIDs → clear E/P/I/A, and read back all
 //!    IDs, the empty group list and five zero sets.
@@ -20,8 +22,8 @@
 #![forbid(unsafe_code)]
 
 use crate::protocol::{
-    B1_REGISTERING, B1_START, B1Attest, B1Hello, BODY_REFUSED, Credentials, Digest, EXEC_FAILED,
-    Go, Kind, Nonce, SupervisorAttest, Transcript,
+    Activation, B1_REGISTERING, B1_START, B1Attest, B1Hello, BODY_REFUSED, Credentials, Digest,
+    EXEC_FAILED, Go, Kind, Nonce, SupervisorAttest, Transcript,
 };
 
 /// Where the transition refused.
@@ -36,6 +38,7 @@ pub enum Stage {
     Hello,
     Attestation,
     Supervisor,
+    Manager,
     OwnEvidence,
     Arxd,
     Attest,
@@ -115,6 +118,11 @@ pub trait Kernel {
     /// 2's descriptors, its placement as the unit's sole supervisor process, the invocation
     /// the manager published, the boot, the release manifest and this image's own digest.
     fn verify_supervisor(&mut self, attest: &SupervisorAttest, fds: &[Self::Fd]) -> bool;
+    /// The live manager's own answers before the owner transition: with the supervisor's
+    /// socket-derived pidfd and this task's own pidfd, `GetUnitByPIDFD` names the same
+    /// enrolled `arxd.service` object and invocation, `MainPID` is the supervisor alone, and
+    /// the effective definition is the hashed fragment and drop-in with no pending reload.
+    fn manager_attests(&mut self, activation: &Activation) -> bool;
     /// `[self-exe, pid ns, user ns, cgroup ns, mnt ns]`.
     fn own_evidence(&mut self) -> Option<[Self::Fd; 5]>;
     /// The held installed `arxd`: no-follow component walk, root, single link, no group or
@@ -243,6 +251,7 @@ fn attest_and_drop<K: Kernel>(k: &mut K) -> Result<K::Fd, Outcome> {
         Stage::Supervisor,
     )?;
     drop(received);
+    need(k.manager_attests(&a), Stage::Manager)?;
 
     let evidence = k
         .own_evidence()

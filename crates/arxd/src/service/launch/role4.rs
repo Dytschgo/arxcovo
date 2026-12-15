@@ -9,9 +9,13 @@
 //! release, unit, boot and invocation, the clock domain and an unexpired deadline) and
 //! record 8's confirmation, monitor and read-only generation object against the transcript.
 //!
-//! The result is an opaque [`RegisteredLink`]: it holds the socket, the parent pidfd, both
-//! monitors and the generation object, and does nothing but wait for EOF, then exits 0.
-//! No P2 byte is read or written here; Phase 2 belongs to C5.
+//! The result is an opaque [`RegisteredLink`]. It owns the actor kernel (the socket, the
+//! parent pidfd from the socket's own `SO_PEERPIDFD` and the original monitor) and record 8's
+//! supervisor monitor and read-only generation object. Every borrow is checked: a live
+//! census (quiet channel, live parent, live monitors, unchanged generation object) first, and
+//! a failed census invalidates the link for good. Both explicit cleanup and a refusal
+//! release every handle. The body does nothing but wait for EOF, then exits 0. No P2 byte is
+//! read or written here; Phase 2 belongs to C5.
 #![forbid(unsafe_code)]
 
 use super::registration::Received;
@@ -44,41 +48,80 @@ pub(crate) trait Actor {
     /// Record 8's descriptors: a valid supervisor exec monitor and the sealed read-only
     /// generation object with `fields`' identity, size and generation.
     fn check_confirm(&mut self, fds: &[Self::Fd], fields: &Confirmed) -> bool;
-    /// Blocks until the supervisor closes the channel.
+    /// The live census of a registered link: the channel is open with nothing unsolicited
+    /// pending, the parent pidfd and this actor's monitor are live, and record 8's
+    /// descriptors still pass [`Self::check_confirm`].
+    fn census(&mut self, received: &[Self::Fd], fields: &Confirmed) -> bool;
+    /// Closes the socket and the parent pidfd and drops this actor's monitor.
+    fn release(&mut self);
+    /// Blocks until the supervisor closes the channel; any byte instead is a refusal.
     fn wait_eof(&mut self) -> bool;
 }
 
-/// The Role 4 side of a completed registration: opaque, holding the original handles.
-pub(crate) struct RegisteredLink<F> {
-    monitor: F,
-    received: Vec<F>,
+/// The Role 4 side of a completed registration: opaque, owning the actor kernel and every
+/// original handle. Only [`register`] creates one.
+pub(crate) struct RegisteredLink<A: Actor> {
+    actor: A,
+    monitor: A::Fd,
+    received: Vec<A::Fd>,
     activation: Activation,
     confirmation: Digest,
     confirmed: Confirmed,
+    invalid: bool,
 }
 
-impl<F> RegisteredLink<F> {
-    /// Read-only evidence: the authenticated activation and confirmed fields.
-    pub(crate) fn evidence(&self) -> (&Activation, &Digest, &Confirmed) {
-        (&self.activation, &self.confirmation, &self.confirmed)
+impl<A: Actor> RegisteredLink<A> {
+    fn census(&mut self) -> bool {
+        if !self.invalid && !self.actor.census(&self.received, &self.confirmed) {
+            self.invalid = true;
+        }
+        !self.invalid
     }
 
-    /// The retained handles: this actor's monitor and record 8's two descriptors.
-    pub(crate) fn handles(&self) -> (&F, &[F]) {
-        (&self.monitor, &self.received)
+    /// Read-only evidence after a live census: the authenticated activation and confirmed
+    /// fields. An invalidated or failed link lends nothing.
+    pub(crate) fn evidence(&mut self) -> Option<(&Activation, &Digest, &Confirmed)> {
+        self.census()
+            .then_some((&self.activation, &self.confirmation, &self.confirmed))
+    }
+
+    /// The retained handles after a live census: this actor's monitor and record 8's
+    /// supervisor monitor and read-only generation object.
+    pub(crate) fn handles(&mut self) -> Option<(&A::Fd, &[A::Fd])> {
+        self.census().then_some((&self.monitor, &self.received))
+    }
+
+    /// Permanently invalidates the link; later borrows refuse.
+    pub(crate) fn invalidate(&mut self) {
+        self.invalid = true;
+    }
+
+    /// Waits for the supervisor's EOF after a live census.
+    pub(crate) fn wait_eof(&mut self) -> bool {
+        self.census() && self.actor.wait_eof()
+    }
+
+    /// Explicit cleanup: drops record 8's descriptors and releases the actor's handles.
+    pub(crate) fn cleanup(mut self) {
+        self.invalid = true;
+        self.received.clear();
+        self.actor.release();
     }
 }
 
 /// Role 4's whole body. Returns the process exit status: 0 after a registration and EOF,
-/// [`BODY_REFUSED`] for any refusal.
-pub(crate) fn run<A: Actor>(k: &mut A) -> u8 {
+/// [`BODY_REFUSED`] for any refusal. Every path releases every handle.
+pub(crate) fn run<A: Actor>(k: A) -> u8 {
     match register(k) {
-        Some(link) => {
-            let ended = k.wait_eof();
-            drop(link);
+        Ok(mut link) => {
+            let ended = link.wait_eof();
+            link.cleanup();
             if ended { 0 } else { BODY_REFUSED }
         }
-        None => BODY_REFUSED,
+        Err(mut k) => {
+            k.release();
+            BODY_REFUSED
+        }
     }
 }
 
@@ -90,8 +133,25 @@ fn from_parent<F>(r: &Received<F>, parent: u32, kind: Kind) -> bool {
         && r.bytes.len() == kind.wire_len()
 }
 
-/// Records 5–9.
-pub(crate) fn register<A: Actor>(k: &mut A) -> Option<RegisteredLink<A::Fd>> {
+/// Records 5–9. A refusal hands the actor back so its handles can be released.
+pub(crate) fn register<A: Actor>(mut k: A) -> Result<RegisteredLink<A>, A> {
+    match records(&mut k) {
+        Some((monitor, received, activation, confirmation, confirmed)) => Ok(RegisteredLink {
+            actor: k,
+            monitor,
+            received,
+            activation,
+            confirmation,
+            confirmed,
+            invalid: false,
+        }),
+        None => Err(k),
+    }
+}
+
+type Registered<F> = (F, Vec<F>, Activation, Digest, Confirmed);
+
+fn records<A: Actor>(k: &mut A) -> Option<Registered<A::Fd>> {
     if !k.preconditions() {
         return None;
     }
@@ -154,11 +214,5 @@ pub(crate) fn register<A: Actor>(k: &mut A) -> Option<RegisteredLink<A::Fd>> {
     }
     .encode();
     k.send(&r9, &[]).then_some(())?;
-    Some(RegisteredLink {
-        monitor,
-        received: r8.fds,
-        activation: a,
-        confirmation: bound,
-        confirmed: f,
-    })
+    Some((monitor, r8.fds, a, bound, f))
 }

@@ -20,6 +20,8 @@ struct Faults {
     spawn: Option<u8>,
     strip: bool,
     roster: bool,
+    /// The error a drain returns, if any.
+    drain: Option<&'static str>,
 }
 
 struct Fake {
@@ -77,6 +79,9 @@ impl SlotKernel for Fake {
     ) -> Result<()> {
         self.log
             .push(format!("drain {placement} {child:?} {unknown:?}"));
+        if let Some(error) = self.faults.drain {
+            anyhow::bail!("{error}")
+        }
         Ok(())
     }
 }
@@ -118,7 +123,8 @@ fn run(
 fn launch(port: &LaunchPort<u32, u32>, placement: u32) -> String {
     match port.launch(placement) {
         Reply::Born(born) => format!("born {} at {}", born.child, born.placement),
-        Reply::Refused => "refused".into(),
+        Reply::Refused(Ok(())) => "refused".into(),
+        Reply::Refused(Err(error)) => format!("refused, cleanup failed: {error}"),
     }
 }
 
@@ -265,5 +271,57 @@ fn the_loop_ends_on_ordinary_return_even_while_port_clones_live() {
     assert!(ordinary.join().is_err());
     // Requests after the loop refuse.
     drop(queue);
-    assert!(matches!(kept.launch(9), Reply::Refused));
+    assert!(matches!(kept.launch(9), Reply::Refused(Ok(()))));
+}
+
+#[test]
+fn a_failed_drain_is_carried_by_the_refusal_and_ends_the_activation_as_layout() {
+    let faults = Faults {
+        spawn: Some(1),
+        drain: Some("subtree not drained"),
+        ..Faults::default()
+    };
+    let (log, replies, state, code) = run(faults, true, |port| vec![launch(port, 7)]);
+    assert_eq!(
+        replies,
+        ["refused, cleanup failed: subtree not drained"],
+        "never a clean refusal"
+    );
+    assert!(log.contains(&"drain 7 None Some(\"pidfd kept\")".to_string()));
+    assert_eq!((state.as_str(), code), ("Closed", ExitCode::Layout));
+}
+
+#[test]
+fn a_lost_reply_drains_the_born_child_and_a_failed_drain_is_not_swallowed() {
+    for (drain, want) in [
+        (None, ExitCode::Clean),
+        (Some("subtree not drained"), ExitCode::Layout),
+    ] {
+        let log = Arc::new(Log::default());
+        let cell = Arc::new(Cell::new(1));
+        let mut kernel = Fake {
+            log: log.clone(),
+            cell: cell.clone(),
+            faults: Faults {
+                drain,
+                ..Faults::default()
+            },
+        };
+        let mut slot = Slot::open(SharedSink(cell), true).unwrap();
+        let (port, guard, queue) = channel::<u32, u32>();
+        let ordinary = std::thread::spawn(move || {
+            // A requester that gives up before the reply: its receiver is gone.
+            let (reply, answer) = sync_channel(1);
+            drop(answer);
+            port.0.send(Request::Launch(7, reply)).unwrap();
+            guard.finish(ExitCode::Clean);
+        });
+        let code = serve_slot(&mut kernel, &mut slot, &queue);
+        ordinary.join().unwrap();
+        assert!(
+            log.take().contains(&"drain 7 Some(1007) None".to_string()),
+            "the unclaimed child is drained"
+        );
+        assert_eq!(code, want, "drain failure {drain:?}");
+    }
 }

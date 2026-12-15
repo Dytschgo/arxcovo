@@ -1,7 +1,10 @@
 //! The supervisor's state machine, B1's real transition and Role 4's body, run against each
 //! other over an in-memory nine-record channel. Descriptors are `u32` tokens.
 use super::*;
-use crate::service::launch::role4::{self, Actor};
+use crate::service::launch::{
+    eligibility::{Binding, Cell, EligibilitySink, Snapshot, encode},
+    role4::{self, Actor},
+};
 use arxcovo_b1::{
     protocol::{
         B1_REGISTERING, B1_START, BODY_REFUSED, CLOCK_MONOTONIC, Credentials, Id, SupervisorAttest,
@@ -19,13 +22,15 @@ const OWNER: (u32, u32) = (1000, 1001);
 const START: u64 = 4242;
 const ARXD: Digest = [0xad; 32];
 const B1: Digest = [0xb1; 32];
+/// The launch ID minted before the spawn and carried by the birth child.
+const BIRTH_ID: [u8; 16] = [1; 16];
 
 /// One record in flight: bytes, sender `(pid, uid, gid)` and descriptor tokens.
 type Packet = (Vec<u8>, (u32, u32, u32), Vec<u32>);
 
 fn activation() -> Activation {
     Activation {
-        launch_id: [1; 16],
+        launch_id: BIRTH_ID,
         invocation: [2; 16],
         boot: [3; 16],
         installation: [4; 16],
@@ -58,6 +63,52 @@ enum Fault {
     RootSendsFive,
     EarlyRecordTen,
     PerfDenied,
+    /// A valid record 9, then an unsolicited record 10 before C5.
+    UnsolicitedAfterNine,
+    /// A valid record 9, then the child hangs up.
+    HangupAfterNine,
+    /// A second connection is pending on `launch.sock`.
+    DuplicateConnection,
+    /// The activation's launch ID is not the one minted before the spawn.
+    WrongLaunchId,
+    /// The eligibility source is bound to another original main start.
+    UnboundActivation,
+    /// The eligibility source is not `Closed`.
+    StillEligible,
+    /// A refusal whose cleanup cannot be proven.
+    CleanupFails,
+    /// The supervisor writes to the retained channel after record 9, before C5.
+    SupervisorTrafficAfterNine,
+}
+
+/// The source the supervisor fake is bound to: `Closed`, the activation's invocation, boot,
+/// supervisor PID and start ticks, unless `fault` says otherwise.
+fn source(fault: Fault) -> Source {
+    let cell = Cell::bound(
+        SUPERVISOR,
+        Binding {
+            invocation: [2; 16],
+            boot: [3; 16],
+            main_start: if fault == Fault::UnboundActivation {
+                78
+            } else {
+                77
+            },
+        },
+    );
+    let state = if fault == Fault::StillEligible {
+        eligibility::State::Eligible
+    } else {
+        eligibility::State::Closed
+    };
+    cell.commit(encode(Snapshot { revision: 2, state }).unwrap())
+        .unwrap();
+    Arc::new(cell)
+}
+
+/// Faults whose channel event follows record 9: the fake waits for it deterministically.
+fn after_nine(fault: Fault) -> bool {
+    matches!(fault, Fault::UnsolicitedAfterNine | Fault::HangupAfterNine)
 }
 
 struct Wire {
@@ -96,6 +147,45 @@ impl Supervisor {
 
 impl Side for Supervisor {
     type Fd = u32;
+
+    fn birth_launch_id(&self) -> [u8; 16] {
+        if self.fault == Fault::WrongLaunchId {
+            [9; 16]
+        } else {
+            BIRTH_ID
+        }
+    }
+    fn source(&self) -> Source {
+        source(self.fault)
+    }
+    fn channel(&mut self) -> Result<Channel> {
+        use std::sync::mpsc::RecvTimeoutError;
+        if self.fault == Fault::DuplicateConnection {
+            return Ok(Channel::Duplicate);
+        }
+        let wait = if after_nine(self.fault) { 5 } else { 0 };
+        Ok(
+            match self
+                .wire
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(wait))
+            {
+                Ok(_) => Channel::Unsolicited,
+                Err(RecvTimeoutError::Disconnected) => Channel::HungUp,
+                Err(RecvTimeoutError::Timeout) => Channel::Quiet,
+            },
+        )
+    }
+    fn retire_listener(&mut self) -> Result<()> {
+        self.note("retire listener");
+        if self.fault == Fault::SupervisorTrafficAfterNine {
+            let _ = self
+                .wire
+                .tx
+                .send((vec![10; 4], (SUPERVISOR, 0, 0), Vec::new()));
+        }
+        Ok(())
+    }
 
     fn receive(&mut self, kind: Kind) -> Result<Received<u32>> {
         let (bytes, (pid, uid, gid), fds) = self.wire.receive(kind).context("receive")?;
@@ -164,7 +254,10 @@ impl Side for Supervisor {
     }
     fn delegate(&mut self) -> Result<()> {
         self.note("delegate");
-        ensure!(self.fault != Fault::DelegateFails, "delegate");
+        ensure!(
+            !matches!(self.fault, Fault::DelegateFails | Fault::CleanupFails),
+            "delegate"
+        );
         Ok(())
     }
     fn final_check(&mut self, _: u64) -> Result<()> {
@@ -174,8 +267,10 @@ impl Side for Supervisor {
     fn census(&mut self) -> Result<()> {
         Ok(())
     }
-    fn refuse(&mut self) {
+    fn refuse(&mut self) -> Result<()> {
         self.note("refuse");
+        ensure!(self.fault != Fault::CleanupFails, "subtree not drained");
+        Ok(())
     }
 }
 
@@ -261,6 +356,9 @@ impl Kernel for ChildTask {
     fn verify_supervisor(&mut self, _: &SupervisorAttest, fds: &[u32]) -> bool {
         fds == [21, 22, 23, 24, 25]
     }
+    fn manager_attests(&mut self, a: &Activation) -> bool {
+        *a == activation()
+    }
     fn own_evidence(&mut self) -> Option<[u32; 5]> {
         Some([31, 32, 33, 34, 35])
     }
@@ -328,13 +426,22 @@ impl Actor for ChildTask {
         Kernel::nonce(self)
     }
     fn send(&mut self, record: &[u8], fds: &[&u32]) -> bool {
-        if self.fault == Fault::EarlyRecordTen && record[5] == Kind::Accepted as u8 {
+        let nine = record[5] == Kind::Accepted as u8;
+        let mut ten = record.to_vec();
+        ten[5] = 10;
+        match self.fault {
             // An unsolicited Phase 2 record ahead of record 9, at record 9's length.
-            let mut ten = record.to_vec();
-            ten[5] = 10;
-            return self.put(&ten, &[]) && self.put(record, fds);
+            Fault::EarlyRecordTen if nine => self.put(&ten, &[]) && self.put(record, fds),
+            // A valid record 9, then an early record 10 before C5.
+            Fault::UnsolicitedAfterNine if nine => self.put(record, fds) && self.put(&ten, &[]),
+            Fault::HangupAfterNine if nine => {
+                let sent = self.put(record, fds);
+                // Dropping the only sender is the child's hangup.
+                self.wire.tx = channel().0;
+                sent
+            }
+            _ => self.put(record, fds),
         }
-        self.put(record, fds)
     }
     fn receive(&mut self, kind: Kind) -> Option<Received<u32>> {
         self.take(kind).map(|r| Received {
@@ -354,6 +461,22 @@ impl Actor for ChildTask {
     fn check_confirm(&mut self, fds: &[u32], f: &Confirmed) -> bool {
         fds == [61, 60] && f.generation == 7 && f.generation_object == (9, 90, 4096)
     }
+    fn census(&mut self, received: &[u32], f: &Confirmed) -> bool {
+        // The fake channel probe: any pending byte is unsolicited. The injected supervisor
+        // write is waited for, so the refusal does not depend on scheduling.
+        let wait = if self.fault == Fault::SupervisorTrafficAfterNine {
+            5
+        } else {
+            0
+        };
+        let unsolicited = self
+            .wire
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(wait))
+            .is_ok();
+        !unsolicited && self.check_confirm(received, f)
+    }
+    fn release(&mut self) {}
     fn wait_eof(&mut self) -> bool {
         self.wire.rx.recv().is_err()
     }
@@ -361,6 +484,7 @@ impl Actor for ChildTask {
 
 struct Run {
     registered: Option<Evidence>,
+    error: Option<String>,
     b1: Outcome,
     role4: Option<u8>,
     log: Vec<String>,
@@ -397,14 +521,16 @@ fn run(fault: Fault) -> Run {
             None
         } else if matches!(fault, Fault::PerfDenied | Fault::ForgedConfirm) {
             // The whole body, as the entry gate runs it.
-            Some(role4::run(&mut task))
+            Some(role4::run(task))
         } else {
-            Some(match role4::register(&mut task) {
-                Some(link) => {
-                    let (activation, confirmation, confirmed) = link.evidence();
-                    let (monitor, received) = link.handles();
-                    assert_eq!((*monitor, received), (40, &[61, 60][..]));
-                    assert_ne!(*confirmation, [0; 32]);
+            Some(match role4::register(task) {
+                Ok(mut link) => {
+                    let Some((activation, confirmation, confirmed)) = link.evidence() else {
+                        return (b1, Some(BODY_REFUSED));
+                    };
+                    let (activation, confirmation, confirmed) =
+                        (*activation, *confirmation, *confirmed);
+                    assert_ne!(confirmation, [0; 32]);
                     assert_eq!(
                         (confirmed.launch_id, confirmed.cutoff_ms, confirmed.leaf),
                         (
@@ -413,23 +539,33 @@ fn run(fault: Fault) -> Run {
                             activation.leaf
                         )
                     );
-                    if task.wait_eof() { 0 } else { BODY_REFUSED }
+                    let (monitor, received) = link.handles().expect("retained handles");
+                    assert_eq!((*monitor, received), (40, &[61, 60][..]));
+                    let ended = link.wait_eof();
+                    link.invalidate();
+                    assert!(link.evidence().is_none() && link.handles().is_none());
+                    link.cleanup();
+                    if ended { 0 } else { BODY_REFUSED }
                 }
-                None => BODY_REFUSED,
+                Err(_) => BODY_REFUSED,
             })
         };
         (b1, role4)
     });
-    let registered = register(supervisor).ok().map(|mut pair| {
-        let evidence = *pair.evidence().unwrap();
-        // Dropping the pair (and its wire) is EOF for Role 4.
-        drop(pair);
-        evidence
-    });
+    let (registered, error) = match register(supervisor) {
+        Ok(mut pair) => {
+            let evidence = pair.evidence().ok().copied();
+            // Dropping the pair (and its wire) is EOF for Role 4.
+            drop(pair);
+            (evidence, None)
+        }
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
     let (b1, role4) = child.join().unwrap();
     let log = log.lock().unwrap().clone();
     Run {
         registered,
+        error,
         b1,
         role4,
         log,
@@ -441,6 +577,11 @@ fn b1_role4_and_the_supervisor_complete_all_nine_records() {
     let run = run(Fault::None);
     let evidence = run.registered.expect("registered");
     assert_eq!(evidence.activation, activation());
+    assert_eq!(
+        evidence.activation.launch_id, BIRTH_ID,
+        "the registered launch ID is the one minted before the spawn"
+    );
+    assert_eq!(evidence.confirmed.launch_id, BIRTH_ID);
     assert_eq!(evidence.child_start, START);
     assert_eq!(evidence.confirmed.cutoff_ms, activation().deadline_ms);
     assert_eq!(evidence.confirmed.generation_object, (9, 90, 4096));
@@ -458,10 +599,86 @@ fn b1_role4_and_the_supervisor_complete_all_nine_records() {
             "custody AtSeven",
             "custody AfterNine",
             "delegate",
-            "final"
+            "final",
+            "retire listener"
         ],
         "delegation only after record 9 and every custody point"
     );
+}
+
+#[test]
+fn the_launch_id_is_minted_before_the_spawn_nonzero_and_never_the_invocation() {
+    let invocation = [2; 16];
+    let mut draws = vec![[0; 16], invocation, [7; 16]].into_iter();
+    assert_eq!(
+        mint_launch_id(|| draws.next().context("drawn"), &invocation).unwrap(),
+        [7; 16]
+    );
+    assert!(mint_launch_id(|| Ok(invocation), &invocation).is_err());
+    assert!(mint_launch_id(|| Ok([0; 16]), &invocation).is_err());
+    assert!(mint_launch_id(|| bail!("no randomness"), &invocation).is_err());
+    assert!(valid_launch_id(&BIRTH_ID, &invocation));
+}
+
+#[test]
+fn a_wrong_launch_id_or_an_unbound_activation_refuses_before_record_one() {
+    for fault in [
+        Fault::WrongLaunchId,
+        Fault::UnboundActivation,
+        Fault::StillEligible,
+    ] {
+        let run = run(fault);
+        assert!(run.registered.is_none(), "{fault:?}");
+        assert_eq!(run.log, ["custody Accepted", "refuse"], "{fault:?}");
+        assert_eq!(run.role4, None, "{fault:?}: B1 never execs");
+    }
+}
+
+#[test]
+fn unsolicited_traffic_a_hangup_or_a_duplicate_after_record_nine_refuses_before_delegation() {
+    for fault in [
+        Fault::UnsolicitedAfterNine,
+        Fault::HangupAfterNine,
+        Fault::DuplicateConnection,
+    ] {
+        let run = run(fault);
+        assert!(run.registered.is_none(), "{fault:?}");
+        let error = run.error.unwrap();
+        assert!(error.contains("at record 9"), "{fault:?}: {error}");
+        assert_eq!(
+            run.log,
+            [
+                "custody Accepted",
+                "custody BeforeGo",
+                "custody AtSeven",
+                "custody AfterNine",
+                "refuse"
+            ],
+            "{fault:?}"
+        );
+    }
+}
+
+#[test]
+fn supervisor_traffic_after_record_nine_invalidates_role4s_link() {
+    let run = run(Fault::SupervisorTrafficAfterNine);
+    assert_eq!(
+        run.role4,
+        Some(BODY_REFUSED),
+        "Role 4 lends nothing once its retained channel carries an unsolicited byte"
+    );
+}
+
+#[test]
+fn a_cleanup_failure_is_returned_with_the_refusal() {
+    let run = run(Fault::CleanupFails);
+    assert!(run.registered.is_none());
+    let error = run.error.unwrap();
+    assert!(
+        error.contains("delegate") && error.contains("cleanup failed: subtree not drained"),
+        "{error}"
+    );
+    assert_eq!(run.log.last().map(String::as_str), Some("refuse"));
 }
 
 #[test]
@@ -518,6 +735,7 @@ fn only_register_creates_a_pair_and_an_invalidated_pair_lends_nothing() {
             now: 0,
             log: log.clone(),
         },
+        source: source(Fault::None),
         evidence: Evidence {
             activation: activation(),
             child_start: START,
@@ -535,9 +753,66 @@ fn only_register_creates_a_pair_and_an_invalidated_pair_lends_nothing() {
         invalid: false,
     };
     assert!(pair.evidence().is_ok());
+    assert!(pair.source().is_ok());
     pair.invalidate();
     assert!(pair.evidence().is_err());
     assert!(pair.side().is_err());
-    pair.cleanup();
+    assert!(pair.source().is_err());
+    pair.cleanup().unwrap();
     assert_eq!(log.lock().unwrap().as_slice(), ["refuse"]);
+}
+
+#[test]
+fn a_registered_pair_census_needs_its_bound_source_and_a_quiet_channel() {
+    let pair = |fault, source: Source| {
+        let (s, c) = Wire::pair();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pair = RegisteredPair {
+            side: Supervisor {
+                wire: s,
+                fault,
+                now: 0,
+                log,
+            },
+            source,
+            evidence: Evidence {
+                activation: activation(),
+                child_start: START,
+                stage_one: [0; 32],
+                confirmation: [0; 32],
+                confirmed: Confirmed {
+                    launch_id: BIRTH_ID,
+                    generation: 1,
+                    cutoff_ms: 1,
+                    leaf: (0, 0, 0),
+                    child_start: 1,
+                    generation_object: (0, 0, 0),
+                },
+            },
+            invalid: false,
+        };
+        (pair, c)
+    };
+    let (mut good, _child) = pair(Fault::None, source(Fault::None));
+    assert!(good.evidence().is_ok());
+    let (mut rebound, _child) = pair(Fault::None, source(Fault::UnboundActivation));
+    assert!(rebound.evidence().is_err());
+    assert!(
+        rebound.evidence().is_err(),
+        "a failed census invalidates for good"
+    );
+    let (mut duplicate, _child) = pair(Fault::DuplicateConnection, source(Fault::None));
+    assert!(duplicate.evidence().is_err());
+    let (mut noisy, child) = pair(Fault::None, source(Fault::None));
+    child
+        .tx
+        .send((vec![10], (CHILD, 0, 0), Vec::new()))
+        .unwrap();
+    assert!(
+        noisy.evidence().is_err(),
+        "unsolicited data after registration"
+    );
+    let (mut hung, child) = pair(Fault::None, source(Fault::None));
+    drop(child);
+    assert!(hung.evidence().is_err(), "hangup after registration");
 }

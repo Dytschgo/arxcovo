@@ -7,17 +7,26 @@
 //! 7 and 9. One absolute `CLOCK_MONOTONIC` deadline bounds the whole registration
 //! through the authenticated record 9 and no later.
 //!
+//! The launch ID is minted once, before the spawn ([`mint_launch_id`]), travels with the
+//! birth child and must be the activation's launch ID. The activation must also be the one
+//! the read-only eligibility source is bound to (invocation, boot, original main TID and its
+//! start ticks), read in a stable `Closed` bracket.
+//!
 //! M1 custody stays root-only through record 9: the held leaf is re-verified (prepared,
 //! sole child, threads, distinct supervisor placement) before the go, at record 7 and after
-//! authenticating record 9. Only then is the workload branch delegated, and before the
-//! pair is returned every handle is checked once more. Any failure kills and drains the held
-//! subtree and retires both listeners.
+//! authenticating record 9. The retained channel must then be live and quiet (no hangup, no
+//! unsolicited byte such as an early record 10) with no second pending connection on
+//! `launch.sock`; only then is the workload branch delegated, every handle is checked once
+//! more, the channel is checked again and the listener is retired. Any failure kills and
+//! drains the held subtree, requires the reap and retires both listeners; a cleanup failure
+//! is returned with the refusal, never dropped.
 //!
 //! The result is only an opaque [`RegisteredPair`]. It grants nothing: there is no P2
 //! preamble, route acceptance, record publication or ledger here. Phase 2 (`issuer-ready`,
 //! records 10–11) belongs to C5 and attaches to the retained socket.
 #![forbid(unsafe_code)]
 
+use super::eligibility::{self, EligibilitySource, State};
 use anyhow::{Context, Result, bail, ensure};
 use arxcovo_b1::protocol::{
     Accepted, Activation, ActorAttest, ActorChallenge, ActorHello, B1Attest, B1Hello, Confirm,
@@ -50,10 +59,59 @@ pub(crate) enum Point {
     AfterNine,
 }
 
+/// The retained channel's state, observed without consuming anything.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Channel {
+    /// Open, nothing unread, no second connection pending.
+    Quiet,
+    /// Readable data nobody asked for (an early record 10, any byte).
+    Unsolicited,
+    /// Hangup, error or end of file.
+    HungUp,
+    /// A second connection is pending on the held `launch.sock` listener.
+    Duplicate,
+}
+
+/// The read-only eligibility source a registration is bound to.
+pub(crate) type Source = std::sync::Arc<dyn EligibilitySource + Send + Sync>;
+
+/// Mints the one launch ID before the spawn: 16 random bytes, never zero and never the
+/// manager's invocation. The birth child carries it; the activation must repeat it.
+///
+/// # Errors
+///
+/// No randomness, or eight draws without a valid ID.
+pub(crate) fn mint_launch_id(
+    mut random: impl FnMut() -> Result<[u8; 16]>,
+    invocation: &[u8; 16],
+) -> Result<[u8; 16]> {
+    for _ in 0..8 {
+        let id = random()?;
+        if valid_launch_id(&id, invocation) {
+            return Ok(id);
+        }
+    }
+    bail!("launch ID")
+}
+
+/// A launch ID is nonzero and distinct from the invocation.
+pub(crate) fn valid_launch_id(id: &[u8; 16], invocation: &[u8; 16]) -> bool {
+    *id != [0; 16] && id != invocation
+}
+
 /// Every observation and handle of the supervisor side, owned by its implementation and
 /// retained by the [`RegisteredPair`] it becomes.
 pub(crate) trait Side {
     type Fd;
+
+    /// The launch ID minted before the spawn and carried by the birth child.
+    fn birth_launch_id(&self) -> [u8; 16];
+    /// The activation's read-only eligibility source.
+    fn source(&self) -> Source;
+    /// The retained channel and the held listener, observed without consuming.
+    fn channel(&mut self) -> Result<Channel>;
+    /// Drops the held `launch.sock` listener once registration completed.
+    fn retire_listener(&mut self) -> Result<()>;
 
     fn receive(&mut self, kind: Kind) -> Result<Received<Self::Fd>>;
     fn send(&mut self, record: &[u8], fds: &[&Self::Fd]) -> Result<()>;
@@ -85,8 +143,12 @@ pub(crate) trait Side {
     fn final_check(&mut self, deadline_ms: u64) -> Result<()>;
     /// The live self-census of a registered pair.
     fn census(&mut self) -> Result<()>;
-    /// Kills and drains the held subtree, reaps, and retires both listeners.
-    fn refuse(&mut self);
+    /// Kills the held subtree, requires the reap and the drain, and retires both listeners.
+    ///
+    /// # Errors
+    ///
+    /// Any cleanup step that could not be proven; every step is still attempted.
+    fn refuse(&mut self) -> Result<()>;
 }
 
 /// Authenticated registration evidence. Only [`register`] creates it.
@@ -100,26 +162,48 @@ pub(crate) struct Evidence {
 }
 
 /// The opaque result of a completed registration. It owns every original handle (inside
-/// `S`) and lends its evidence only after a live self-census.
+/// `S`) and the activation's read-only eligibility source, and lends its evidence only after
+/// a live self-census bracketed by that source.
 pub(crate) struct RegisteredPair<S: Side> {
     side: S,
+    source: Source,
     evidence: Evidence,
     invalid: bool,
 }
 
 impl<S: Side> RegisteredPair<S> {
-    /// The evidence, after a live census. An invalidated or failed pair lends nothing.
+    /// The evidence, after a live census of every handle and a quiet channel, bracketed by
+    /// two equal reads of the bound eligibility source. An invalidated or failed pair lends
+    /// nothing.
     ///
     /// # Errors
     ///
     /// The pair was invalidated or its census failed (which invalidates it).
     pub(crate) fn evidence(&mut self) -> Result<&Evidence> {
         ensure!(!self.invalid, "registered pair invalidated");
-        if let Err(error) = self.side.census() {
+        let (side, a) = (&mut self.side, &self.evidence.activation);
+        let source: &dyn EligibilitySource = &*self.source;
+        let census = bound(&*self.source, a).and_then(|()| {
+            eligibility::bracket(Some(source), |_| {
+                side.census()?;
+                quiet(side, "registered pair")
+            })
+        });
+        if let Err(error) = census {
             self.invalid = true;
             return Err(error);
         }
         Ok(&self.evidence)
+    }
+
+    /// The bound read-only eligibility source, under the same census.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::evidence`].
+    pub(crate) fn source(&mut self) -> Result<&Source> {
+        self.evidence()?;
+        Ok(&self.source)
     }
 
     /// The retained side, for C3/C5 to attach to. Same census as [`Self::evidence`].
@@ -137,10 +221,15 @@ impl<S: Side> RegisteredPair<S> {
         self.invalid = true;
     }
 
-    /// Explicit cleanup: kills and drains the held subtree and retires both listeners.
-    pub(crate) fn cleanup(mut self) {
+    /// Explicit cleanup: kills the held subtree, requires the reap and the drain, and
+    /// retires both listeners.
+    ///
+    /// # Errors
+    ///
+    /// Any cleanup step that could not be proven.
+    pub(crate) fn cleanup(mut self) -> Result<()> {
         self.invalid = true;
-        self.side.refuse();
+        self.side.refuse()
     }
 }
 
@@ -148,18 +237,45 @@ impl<S: Side> RegisteredPair<S> {
 ///
 /// # Errors
 ///
-/// The first failed check; the held subtree is already killed and drained.
+/// The first failed check, with any cleanup failure attached; the held subtree has been
+/// killed and its reap attempted.
 pub(crate) fn register<S: Side>(mut side: S) -> Result<RegisteredPair<S>> {
     match transcript(&mut side) {
         Ok(evidence) => Ok(RegisteredPair {
+            source: side.source(),
             side,
             evidence,
             invalid: false,
         }),
-        Err(error) => {
-            side.refuse();
-            Err(error)
-        }
+        Err(error) => match side.refuse() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!("cleanup failed: {cleanup:#}"))),
+        },
+    }
+}
+
+/// The activation is the one `source` is bound to, read in a stable bracket: the manager
+/// invocation, the boot, the original main TID (the supervisor PID) and its start ticks.
+fn bound(source: &(dyn EligibilitySource + Send + Sync), a: &Activation) -> Result<()> {
+    let read: &dyn EligibilitySource = source;
+    eligibility::bracket(Some(read), |state| {
+        let binding = source.binding().context("eligibility binding")?;
+        ensure!(
+            state == State::Closed
+                && binding.invocation == a.invocation
+                && binding.boot == a.boot
+                && source.main() == a.supervisor_pid
+                && binding.main_start == a.supervisor_start,
+            "activation not bound to the eligibility snapshot"
+        );
+        Ok(())
+    })
+}
+
+fn quiet<S: Side>(side: &mut S, at: &str) -> Result<()> {
+    match side.channel()? {
+        Channel::Quiet => Ok(()),
+        other => bail!("registration channel {other:?} at {at}"),
     }
 }
 
@@ -184,7 +300,13 @@ fn before<S: Side>(side: &mut S, a: &Activation) -> Result<()> {
 fn transcript<S: Side>(side: &mut S) -> Result<Evidence> {
     side.verify_custody(Point::Accepted)?;
     let a = side.activation()?;
-    ensure!(a.well_formed(), "activation facts");
+    ensure!(
+        a.well_formed()
+            && valid_launch_id(&a.launch_id, &a.invocation)
+            && a.launch_id == side.birth_launch_id(),
+        "activation facts or launch ID"
+    );
+    bound(&*side.source(), &a)?;
     let one = stage_one(side, &a)?;
     stage_two(side, &a, &one)
 }
@@ -325,8 +447,12 @@ fn stage_two<S: Side>(side: &mut S, a: &Activation, one: &StageOne) -> Result<Ev
     // A completion at or after the cutoff is late, however valid.
     before(side, &a)?;
     side.verify_custody(Point::AfterNine)?;
+    // Nothing may follow record 9 before C5: no byte, no hangup, no second connection.
+    quiet(side, "record 9")?;
     side.delegate()?;
     side.final_check(a.deadline_ms)?;
+    quiet(side, "return")?;
+    side.retire_listener()?;
     Ok(Evidence {
         activation: a,
         child_start,

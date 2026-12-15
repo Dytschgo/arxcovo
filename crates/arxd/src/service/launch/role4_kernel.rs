@@ -1,5 +1,6 @@
 //! Role 4's live Linux kernel (D2-2 C2). The entry gate adopts fd 3 and hands it here.
-//! **Unverified on real hardware.**
+//! The parent is pinned by the inherited socket's own `SO_PEERPIDFD`, never by reopening the
+//! numeric parent PID. **Unverified on real hardware.**
 #![forbid(unsafe_code)]
 
 use super::{
@@ -20,7 +21,7 @@ use rustix::{
     fs::{self, Mode, OFlags},
     io::FdFlags,
     net::{RecvFlags, sockopt},
-    process::{PidfdFlags, getgid, getpid, getppid, getuid, pidfd_open},
+    process::{getgid, getpid, getppid, getuid},
 };
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
@@ -43,7 +44,18 @@ pub(crate) struct Live {
     parent: u32,
     parent_pidfd: Option<OwnedFd>,
     monitor: Option<ExecMonitor>,
-    denied: bool,
+}
+
+/// Arms this thread's exec monitor: the original kept by the caller, a duplicate for
+/// record 7. Any failure, a perf denial (`EPERM`/`EACCES`) included, is `None`.
+fn arm() -> Option<(ExecMonitor, OwnedFd)> {
+    match ExecMonitor::arm_current_thread() {
+        Ok(monitor) => {
+            let fd = monitor.try_clone_fd().ok()?;
+            Some((monitor, fd))
+        }
+        Err(ExecMonitorError::Denied(_) | _) => None,
+    }
 }
 
 impl Live {
@@ -76,7 +88,9 @@ impl Actor for Live {
         let Some(parent) = getppid() else {
             return false;
         };
-        let Ok(pidfd) = pidfd_open(parent, PidfdFlags::empty()) else {
+        // The socket's own peer pidfd: the task that listened on `launch.sock`, pinned by
+        // the kernel at connect time, never a reopened numeric PID.
+        let Ok(pidfd) = net::peer_pidfd(&self.socket) else {
             return false;
         };
         let Ok(peer) = sockopt::socket_peercred(&self.socket) else {
@@ -101,17 +115,9 @@ impl Actor for Live {
     }
 
     fn arm_monitor(&mut self) -> Option<OwnedFd> {
-        match ExecMonitor::arm_current_thread() {
-            Ok(monitor) => {
-                let fd = monitor.try_clone_fd().ok();
-                self.monitor = Some(monitor);
-                fd
-            }
-            Err(ExecMonitorError::Denied(_) | _) => {
-                self.denied = true;
-                None
-            }
-        }
+        let (monitor, fd) = arm()?;
+        self.monitor = Some(monitor);
+        Some(fd)
     }
 
     fn pid(&mut self) -> u32 {
@@ -206,6 +212,22 @@ impl Actor for Live {
             .is_ok_and(|generation| generation == f.generation)
     }
 
+    fn census(&mut self, received: &[OwnedFd], fields: &Confirmed) -> bool {
+        matches!(net::channel_state(&self.socket), Ok(net::Channel::Quiet))
+            && self.parent_pidfd.as_ref().is_some_and(net::pidfd_live)
+            && self
+                .monitor
+                .as_ref()
+                .is_some_and(|m| matches!(m.poll_state(), MonitorState::Live))
+            && self.check_confirm(received, fields)
+    }
+
+    fn release(&mut self) {
+        self.parent_pidfd = None;
+        self.monitor = None;
+        let _ = rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both);
+    }
+
     fn wait_eof(&mut self) -> bool {
         // Registration is over: no receive deadline, and nothing but EOF is acceptable.
         if sockopt::set_socket_timeout(&self.socket, sockopt::Timeout::Recv, None).is_err() {
@@ -221,13 +243,135 @@ impl Actor for Live {
 /// Role 4's body over the adopted fd 3. Returns the exit status: 0 after registration and
 /// EOF, [`BODY_REFUSED`] for every refusal, including a perf denial.
 pub(crate) fn run(socket: OwnedFd) -> u8 {
-    let mut live = Live {
+    let status = role4::run(Live {
         socket,
         parent: 0,
         parent_pidfd: None,
         monitor: None,
-        denied: false,
-    };
-    let status = role4::run(&mut live);
-    if live.denied { BODY_REFUSED } else { status }
+    });
+    debug_assert!(status == 0 || status == BODY_REFUSED);
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::launch::registration::Received;
+
+    const CHILD_ENV: &str = "ARX_ROLE4_PERF_DENIAL_CHILD";
+    const MARKER: &str = "role4-perf-denial: refused before any record";
+
+    /// Role 4's body with the live arming and a probe channel that records any I/O.
+    struct Probe {
+        io: usize,
+        released: bool,
+    }
+
+    impl Actor for Probe {
+        type Fd = OwnedFd;
+        fn preconditions(&mut self) -> bool {
+            true
+        }
+        fn arm_monitor(&mut self) -> Option<OwnedFd> {
+            arm().map(|(_, fd)| fd)
+        }
+        fn pid(&mut self) -> u32 {
+            1
+        }
+        fn parent(&mut self) -> u32 {
+            0
+        }
+        fn owner(&mut self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn start_ticks(&mut self) -> Option<u64> {
+            None
+        }
+        fn now_ms(&mut self) -> Option<u64> {
+            None
+        }
+        fn nonce(&mut self) -> Option<Nonce> {
+            Some([7; 32])
+        }
+        fn send(&mut self, _: &[u8], _: &[&OwnedFd]) -> bool {
+            self.io += 1;
+            true
+        }
+        fn receive(&mut self, _: Kind) -> Option<Received<OwnedFd>> {
+            self.io += 1;
+            None
+        }
+        fn observes(&mut self, _: &Activation, _: u64) -> bool {
+            false
+        }
+        fn own_evidence(&mut self) -> Option<Vec<OwnedFd>> {
+            None
+        }
+        fn check_confirm(&mut self, _: &[OwnedFd], _: &Confirmed) -> bool {
+            false
+        }
+        fn census(&mut self, _: &[OwnedFd], _: &Confirmed) -> bool {
+            false
+        }
+        fn release(&mut self) {
+            self.released = true;
+        }
+        fn wait_eof(&mut self) -> bool {
+            false
+        }
+    }
+
+    /// The re-executed child: a seccomp policy denies `perf_event_open` with `EACCES`, the
+    /// live arming reports `Denied`, and Role 4's body refuses with exit 7 before it sends
+    /// record 5 or receives anything. The parent test always runs it; it is never skipped.
+    #[test]
+    fn perf_denial_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        crate::service::supervisor_seccomp::install_perf_denial_for_test().unwrap();
+        assert_eq!(
+            ExecMonitor::arm_current_thread().err(),
+            Some(ExecMonitorError::Denied(13))
+        );
+        assert!(arm().is_none());
+        let refused = role4::register(Probe {
+            io: 0,
+            released: false,
+        })
+        .err()
+        .expect("a perf denial refuses registration");
+        assert_eq!(refused.io, 0, "no record was sent or received");
+        assert!(
+            !refused.released,
+            "the refusal hands the actor back to release"
+        );
+        let status = role4::run(Probe {
+            io: 0,
+            released: false,
+        });
+        assert_eq!(status, BODY_REFUSED);
+        println!("{MARKER}");
+    }
+
+    #[test]
+    fn a_perf_denial_refuses_role4_with_exit_seven_before_any_record() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "service::launch::role4_kernel::tests::perf_denial_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(MARKER),
+            "child {:?}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

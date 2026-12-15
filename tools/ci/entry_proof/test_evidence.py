@@ -212,6 +212,14 @@ class Verdicts(unittest.TestCase):
             s["direct"]["role3_exact"]["syscalls"] = [0, 39, 231]
         self.check(mutate, "direct role3_exact post-entry-startup")
 
+        # Both documented startup markers are required: omitting either one alone refuses.
+        for name in ("role3_exact", "role4_exact"):
+            for marker in sorted(evidence.STARTUP_SYSCALLS):
+                def omitted(s, name=name, marker=marker):
+                    t = s["direct"][name]
+                    t["syscalls"] = [n for n in t["syscalls"] if n != marker]
+                self.check(omitted, f"direct {name} post-entry-startup")
+
         for name in ("role3_exact", "role4_exact"):
             for status in (0, 3, 101, 126):
                 def wrong(s, status=status, name=name):

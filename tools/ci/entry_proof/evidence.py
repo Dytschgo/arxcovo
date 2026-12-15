@@ -479,15 +479,18 @@ def _direct(name, t, expected):
         case.need(t["exit"] == 3, "refusal-status")
         case.need(calls <= ENTRY_SYSCALLS | {EXIT_GROUP} and t["count"] <= 4096, "post-entry-effects")
         return
-    case.need(calls & STARTUP_SYSCALLS, "post-entry-startup")
     if expected == BODY_REFUSED:
         # The entry accepted the exact vector and the standalone body refused:
-        # exactly 7 through exit_group(7), never 0, 3 or a panic, and a set the
-        # driver did not saturate shows none of the body's effects.
+        # both documented musl startup markers ran after the entry (either one
+        # alone could be the entry's own call), then exactly 7 through
+        # exit_group(7), never 0, 3 or a panic, and a set the driver did not
+        # saturate shows none of the body's effects.
+        case.need(STARTUP_SYSCALLS <= calls, "post-entry-startup")
         case.need(len(t["syscalls"]) < SYSCALL_SET_MAX, "saturated-syscalls")
         case.need(t["exit"] == BODY_REFUSED_STATUS, "body-refused-status")
         case.need(not calls & BODY_FORBIDDEN, "body-effects")
         return
+    case.need(calls & STARTUP_SYSCALLS, "post-entry-startup")
     if expected == ACCEPT:
         case.need(t["exit"] == 0, "accept-status")
     else:
