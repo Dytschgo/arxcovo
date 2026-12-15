@@ -9,8 +9,7 @@ sharing `tools/ci/linux-static-sqlite.py`), in one private target directory:
 - locked fetch for both triples, then `cargo metadata` once per triple;
 - stage 1 without `ARXCOVO_RELEASE`, `ARXCOVO_B1_SHA256` or
   `ARXCOVO_LOOKUP_SHA256`: static musl `arxcovo-b1`, then system-glibc
-  `arx-lookup`, whose Cargo provenance `check-bound-sqlite.py` audits against
-  the GNU metadata (the B1-only stream has no SQLite build event);
+  `arx-lookup`, whose GNU graph and build stream must both exclude SQLite;
 - both stage 1 images are held and hashed; stage 2 alone receives both held
   digests and `ARXCOVO_RELEASE=1` and builds static musl `arxd`, audited
   against the musl metadata;
@@ -149,8 +148,10 @@ def fetch_command(cargo):
 
 def metadata_command(cargo, triple):
     _require(triple in (MUSL, GNU))
+    # Workspace metadata otherwise unifies arxd's own default full feature
+    # into lookup's default-features=false edge. Lookup has no defaults.
     return [cargo, "metadata", "--locked", "--offline", "--format-version", "1",
-            "--filter-platform", triple]
+            "--filter-platform", triple, *(["--no-default-features"] if triple == GNU else [])]
 
 
 def build_command(cargo, package, triple, binary):
@@ -203,6 +204,39 @@ def _workspace_package(metadata, name):
 
 def _finished(messages):
     _require(messages and messages[-1] == {"reason": "build-finished", "success": True})
+
+
+def lookup_provenance(metadata, messages):
+    """Admit only lookup's GNU normal/build closure and messages from it."""
+    _finished(messages)
+    lookup = _workspace_package(metadata, "arx-lookup")
+    _require("default" not in lookup["features"])
+    packages = {p["id"]: p["name"] for p in metadata["packages"]}
+    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    _require(len(packages) == len(metadata["packages"])
+             and len(nodes) == len(metadata["resolve"]["nodes"]))
+    pending, closure = [lookup["id"]], set()
+    while pending:
+        key = pending.pop()
+        if key in closure:
+            continue
+        _require(key in nodes and key in packages
+                 and packages[key] not in {"libsqlite3-sys", "rusqlite"})
+        closure.add(key)
+        for dep in nodes[key]["deps"]:
+            kinds = {edge["kind"] for edge in dep["dep_kinds"]}
+            _require(kinds and kinds <= {None, "build", "dev"})
+            if kinds != {"dev"}:
+                pending.append(dep["pkg"])
+    # Metadata may include other workspace members' feature selections.
+    # Every actual Cargo event must independently belong to this clean set.
+    artifacts = set()
+    for message in messages[:-1]:
+        _require(message["reason"] in {"compiler-artifact", "compiler-message", "build-script-executed"}
+                 and message.get("package_id") in closure)
+        if message["reason"] == "compiler-artifact":
+            artifacts.add(message["package_id"])
+    _require({lookup["id"], _workspace_package(metadata, "arxd")["id"]} <= artifacts)
 
 
 def artifact(metadata, messages, release_dir, package_name, binary):
@@ -428,9 +462,9 @@ def build(job, deadline_ns, *, sizing=False):
         b1_path, b1_messages, _ = cargo_build("stage1-b1", "arxcovo-b1", MUSL, "arxcovo-b1", first)
         rlib = library(metadata[MUSL], b1_messages, target_dir / MUSL / "release/deps")
         announce("stage1-lookup")
-        lookup_path, _, lookup_messages = cargo_build("stage1-lookup", "arx-lookup", GNU, "arx-lookup", first)
+        lookup_path, lookup_messages, _ = cargo_build("stage1-lookup", "arx-lookup", GNU, "arx-lookup", first)
         announce("lookup-provenance")
-        provenance(GNU, lookup_messages, first)
+        lookup_provenance(metadata[GNU], lookup_messages)
         announce("probe")
         # Linked now, against exactly the stage 1 library graph, before stage
         # 2 could rebuild any shared dependency in the same target directory.
@@ -460,9 +494,15 @@ def build(job, deadline_ns, *, sizing=False):
             control = work / "filter-control"
             stock.run([rustc, "--edition", "2021", "--target", GNU, "--test",
                        DRIVER_SOURCE, "-o", control], first, work, deadline_ns)
-            result = stock.run([control, "--exact", "filter_test::unprivileged_reader_cannot_claim_a_dump"],
+            cases = ("sys::tests::partial_attach_drains_stops_before_retry",
+                     "sys::tests::unexpected_stop_does_not_strand_later_threads",
+                     "witness::tests::early_clone_stop_uses_thread_group",
+                     "witness::tests::bus_frames_cannot_claim_the_exchange",
+                     "witness::tests::reply_requires_observed_send",
+                     "filter_test::unprivileged_reader_cannot_claim_a_dump")
+            result = stock.run([control, "--test-threads=1", "--exact", *cases],
                                first, work, deadline_ns, capture=True)
-            _require("test result: ok. 1 passed; 0 failed; 0 ignored;" in result)
+            _require(f"test result: ok. {len(cases)} passed; 0 failed; 0 ignored;" in result)
             print("PASS unprivileged filter read refused on filtered child", flush=True)
         announce("observer")
         observer = work / "nss-observer"

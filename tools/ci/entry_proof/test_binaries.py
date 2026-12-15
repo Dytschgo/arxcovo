@@ -66,6 +66,37 @@ class Gates(unittest.TestCase):
 
 
 class Build(unittest.TestCase):
+    def lookup_metadata(self):
+        return dict(workspace_members=list(binaries.ORDER), packages=[
+            dict(name=n, id=n, source=None, features={}, manifest_path=str(ROOT/"crates"/n/"Cargo.toml"))
+            for n in binaries.ORDER
+        ] + [dict(name=n, id=n) for n in ("rusqlite", "libsqlite3-sys")], resolve=dict(nodes=[
+            dict(id="arx-lookup", deps=[dict(pkg="arxd", dep_kinds=[dict(kind=None)])]),
+            dict(id="arxd", deps=[]),
+            dict(id="rusqlite", deps=[dict(pkg="libsqlite3-sys", dep_kinds=[dict(kind="build")])]),
+            dict(id="libsqlite3-sys", deps=[]),
+        ]))
+
+    def test_lookup_excludes_sqlite_in_both_graph_and_stream(self):
+        metadata = self.lookup_metadata()
+        rows = [dict(reason="compiler-artifact", package_id=n) for n in ("arxd", "arx-lookup")]
+        rows.append(dict(reason="build-finished", success=True))
+        binaries.lookup_provenance(metadata, rows)
+        for package in ("libsqlite3-sys", "rusqlite", "unresolved"):
+            for reason in ("compiler-artifact", "build-script-executed", "compiler-message"):
+                with self.subTest(package=package, reason=reason), self.assertRaises(ValueError):
+                    binaries.lookup_provenance(metadata, [dict(reason=reason, package_id=package), *rows])
+            for kind in (None, "build"):
+                graph = self.lookup_metadata()
+                graph["resolve"]["nodes"][1]["deps"].append(dict(pkg=package, dep_kinds=[dict(kind=kind)]))
+                with self.subTest(package=package, kind=kind), self.assertRaises(ValueError):
+                    binaries.lookup_provenance(graph, rows)
+        with self.assertRaises(ValueError):
+            binaries.lookup_provenance(metadata, rows[1:])
+        metadata["packages"][1]["features"] = {"default": ["arxd/full"]}
+        with self.assertRaises(ValueError):
+            binaries.lookup_provenance(metadata, rows)
+
     def test_locked_both_targets_then_three_offline_builds(self):
         self.assertEqual(binaries.fetch_command("cargo"), ["cargo", "fetch", "--locked", "--target",
                          binaries.MUSL, "--target", binaries.GNU])
@@ -133,7 +164,7 @@ class Build(unittest.TestCase):
     def test_build_orchestration_and_post_audit_rehash(self):
         role, stock = binaries.pinned.role_build, binaries.pinned.role_build.stock
         with ExitStack() as stack:
-            job = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            job = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
             def patch(obj, key, **kw):
                 return stack.enter_context(mock.patch.object(obj, key, **kw))
             for key in ("_host", "_private"):
@@ -156,9 +187,9 @@ class Build(unittest.TestCase):
                 target = Path(env["CARGO_TARGET_DIR"])
                 if argv[1] == "metadata":
                     self.assertNotIn(binaries.release.MUSL_CC, env)
-                    return json.dumps(dict(workspace_members=list(binaries.ORDER), packages=[
-                        dict(name=n, id=n, source=None, manifest_path=str(ROOT/"crates"/n/"Cargo.toml"))
-                        for n in binaries.ORDER]))
+                    triple = argv[argv.index("--filter-platform")+1]
+                    self.assertEqual("--no-default-features" in argv, triple == binaries.GNU)
+                    return json.dumps(self.lookup_metadata())
                 triple, name = argv[argv.index("--target")+1], argv[argv.index("--bin")+1]
                 builds.append((name, triple, env))
                 exe = target/triple/"release"/name
@@ -166,6 +197,8 @@ class Build(unittest.TestCase):
                              filenames=[str(exe)], target=dict(name=name, kind=["bin"]),
                              profile=dict(test=False, opt_level="3"))
                 rows = [event]
+                if name == "arx-lookup":
+                    rows.append(dict(reason="compiler-artifact", package_id="arxd", target=dict(kind=["lib"])))
                 if name == "arxcovo-b1":
                     library = exe.parent/"deps"/("libarxcovo_b1-" + "a"*16 + ".rlib")
                     library.parent.mkdir(parents=True)
@@ -178,7 +211,9 @@ class Build(unittest.TestCase):
                 self.assertNotIn(binaries.release.MUSL_CC, env)
                 if "--exact" in argv:
                     self.assertEqual(argv[-1], "filter_test::unprivileged_reader_cannot_claim_a_dump")
-                    return "test result: ok. 1 passed; 0 failed; 0 ignored;"
+                    self.assertIn("sys::tests::partial_attach_drains_stops_before_retry", argv)
+                    self.assertIn("witness::tests::bus_frames_cannot_claim_the_exchange", argv)
+                    return "test result: ok. 6 passed; 0 failed; 0 ignored;"
                 if "--metadata" in argv:
                     checks.append((argv[-3].name, argv[-1].name))
                 if "--role-gate" in argv:
@@ -201,8 +236,7 @@ class Build(unittest.TestCase):
                 self.assertFalse(set(binaries.release.RELEASE_VARS) & env.keys())
             self.assertEqual([builds[2][2][k] for k in binaries.release.RELEASE_VARS],
                              ["1", result.digests["arxcovo-b1"], result.digests["arx-lookup"]])
-            self.assertEqual(checks, [(f"metadata-{binaries.GNU}.json", "stage1-lookup.jsonl"),
-                                      (f"metadata-{binaries.MUSL}.json", "stage2-arxd.jsonl")])
+            self.assertEqual(checks, [(f"metadata-{binaries.MUSL}.json", "stage2-arxd.jsonl")])
             self.assertEqual(gates, [("arxd.image", 3), ("arxcovo-b1.image", 1)])
             self.assertEqual([call.args[1] for call in elf.call_args_list].count(binaries.GNU), 2)
             self.assertEqual(list(result.files)[-1], rootfs.MANIFEST)

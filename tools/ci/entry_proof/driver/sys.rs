@@ -41,6 +41,9 @@ pub(crate) const SYS_RT_SIGPROCMASK: usize = 14;
 const SYS_WAIT4: usize = 61;
 const SYS_KILL: usize = 62;
 const SYS_PTRACE: usize = 101;
+pub(crate) const SYS_SETUID: usize = 105;
+pub(crate) const SYS_SETGID: usize = 106;
+pub(crate) const SYS_SETGROUPS: usize = 116;
 pub(crate) const SYS_PRCTL: usize = 157;
 const SYS_CLOCK_GETTIME: usize = 228;
 pub(crate) const SYS_INOTIFY_ADD_WATCH: usize = 254;
@@ -68,6 +71,7 @@ const WALL: usize = 0x4000_0000;
 pub(crate) const SIGTRAP: i32 = 5;
 const SIGKILL: usize = 9;
 const ECHILD: isize = -10;
+const ESRCH: isize = -3;
 /// The most filter instructions a length-first read accepts.
 const FILTER_MAX: usize = 26;
 /// The most threads a census accepts.
@@ -82,7 +86,7 @@ pub(crate) fn wait4(pid: i32) -> io::Result<i32> {
             return Ok(status);
         }
         if r != -4 {
-            return fail("wait4");
+            return Err(io::Error::from_raw_os_error(-r as i32));
         }
     }
 }
@@ -318,41 +322,155 @@ fn detach_all(tids: &[i32]) -> io::Result<()> {
 /// stopped. Returns (threads, attempts). A thread that started or ended
 /// during the attach retries the whole census, at most three times.
 pub(crate) fn seize_stopped(pid: u64, options: usize) -> io::Result<(Vec<i32>, u32)> {
+    seize_with(pid, options, tids, ptrace, wait4)
+}
+
+fn seize_with(
+    pid: u64,
+    options: usize,
+    mut census: impl FnMut(u64) -> io::Result<Vec<i32>>,
+    mut trace: impl FnMut(usize, i32, usize, usize) -> isize,
+    mut wait: impl FnMut(i32) -> io::Result<i32>,
+) -> io::Result<(Vec<i32>, u32)> {
     for attempt in 1..=3 {
-        let before = tids(pid)?;
+        let before = census(pid)?;
         if pid <= 1 || !before.contains(&(pid as i32)) {
             return fail("main thread");
         }
         let mut seized = Vec::new();
-        let mut ok = !before.is_empty();
+        let mut ok = true;
         for &tid in &before {
-            if ptrace(PTRACE_SEIZE, tid, 0, options) < 0 {
+            // Arm TRACECLONE only after a stable stop. Otherwise a clone
+            // event can leave an inherited tracee outside our cleanup list.
+            if trace(PTRACE_SEIZE, tid, 0, 0) < 0 {
                 ok = false;
                 break;
             }
             seized.push(tid);
-            if ptrace(PTRACE_INTERRUPT, tid, 0, 0) < 0 {
+            if trace(PTRACE_INTERRUPT, tid, 0, 0) < 0 {
                 ok = false;
+                // Retry the interrupt for cleanup. A dying task may already
+                // be gone, in which case wait returns exit status or ECHILD.
+                trace(PTRACE_INTERRUPT, tid, 0, 0);
                 break;
             }
         }
-        if ok {
-            for &tid in &seized {
-                let status = wait4(tid)?;
-                // A confirmed stop: stopped, and the ptrace event is the
-                // interrupt's group-stop-style PTRACE_EVENT_STOP.
-                if status != (PTRACE_EVENT_STOP << 16 | SIGTRAP << 8 | 0x7f) {
+        let mut stopped = Vec::new();
+        let mut cleanup_ok = true;
+        for tid in seized {
+            match wait(tid) {
+                Ok(status) if !exited(status) => {
+                    let event = status >> 16;
+                    let signal = (status >> 8) & 0xff;
+                    ok &= event == PTRACE_EVENT_STOP && signal == SIGTRAP;
+                    stopped.push((tid, if event == 0 { signal as usize } else { 0 }));
+                }
+                Ok(_) => ok = false,
+                Err(error) => {
                     ok = false;
-                    break;
+                    cleanup_ok &= error.raw_os_error() == Some(-ECHILD as i32);
                 }
             }
         }
-        if ok && tids(pid)? == before {
+        if ok
+            && census(pid).is_ok_and(|after| after == before)
+            && (options == 0
+                || before
+                    .iter()
+                    .all(|&tid| trace(PTRACE_SETOPTIONS, tid, 0, options) == 0))
+        {
             return Ok((before, attempt));
         }
-        detach_all(&seized)?;
+        for (tid, signal) in stopped {
+            // A waited task can still die from SIGKILL before detach.
+            cleanup_ok &= matches!(trace(PTRACE_DETACH, tid, 0, signal), 0 | ESRCH);
+        }
+        if !cleanup_ok {
+            return fail("seize cleanup");
+        }
     }
     fail("unstable thread census")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const STOP: i32 = PTRACE_EVENT_STOP << 16 | SIGTRAP << 8 | 0x7f;
+
+    #[test]
+    fn partial_attach_drains_stops_before_retry() {
+        for failure in [PTRACE_SEIZE, PTRACE_INTERRUPT] {
+            let mut failed = false;
+            let mut detached = Vec::new();
+            let waited = RefCell::new(Vec::new());
+            let result = seize_with(
+                10,
+                PTRACE_O_TRACECLONE,
+                |_| Ok(vec![10, 11, 12]),
+                |request, tid, _, data| {
+                    if request == PTRACE_SEIZE {
+                        assert_eq!(data, 0);
+                    }
+                    if request == failure && tid == 12 && !failed {
+                        failed = true;
+                        return ESRCH;
+                    }
+                    if request == PTRACE_DETACH {
+                        assert_eq!(
+                            waited.borrow().len(),
+                            if failure == PTRACE_SEIZE { 2 } else { 3 }
+                        );
+                        detached.push((tid, data));
+                        if tid == 10 {
+                            return ESRCH;
+                        }
+                    }
+                    if request == PTRACE_SETOPTIONS {
+                        assert_eq!(data, PTRACE_O_TRACECLONE);
+                        assert_eq!(detached, [(10, 0), (11, 15)]);
+                    }
+                    0
+                },
+                |tid| {
+                    let mut seen = waited.borrow_mut();
+                    let first = !seen.contains(&tid);
+                    seen.push(tid);
+                    match (tid, first) {
+                        (11, true) => Ok(15 << 8 | 0x7f),
+                        (12, true) if failure == PTRACE_INTERRUPT => {
+                            Err(io::Error::from_raw_os_error(-ECHILD as i32))
+                        }
+                        _ => Ok(STOP),
+                    }
+                },
+            );
+            assert_eq!(result.unwrap(), (vec![10, 11, 12], 2));
+            assert_eq!(detached, [(10, 0), (11, 15)]);
+        }
+    }
+
+    #[test]
+    fn unexpected_stop_does_not_strand_later_threads() {
+        let mut detached = Vec::new();
+        let mut statuses = [10 << 8 | 0x7f, 0, STOP, STOP, STOP, STOP].into_iter();
+        let result = seize_with(
+            10,
+            0,
+            |_| Ok(vec![10, 11, 12]),
+            |request, tid, _, data| {
+                if request == PTRACE_DETACH {
+                    detached.push((tid, data));
+                }
+                0
+            },
+            |_| Ok(statuses.next().unwrap()),
+        );
+        assert_eq!(result.unwrap().1, 2);
+        assert_eq!(detached, [(10, 10), (12, 0)]);
+        assert!(statuses.next().is_none());
+    }
 }
 
 /// Item 3 evidence for every thread of the serving `arxd` main process.

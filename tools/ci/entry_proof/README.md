@@ -14,8 +14,11 @@ pins by reference. `binaries.py` builds both triples in one private target.
 After locked fetch and metadata, stage 1 builds musl `arxcovo-b1` and GNU
 `arx-lookup` offline without release variables. Only stage 2 receives both
 held hashes and the release flag to build musl `arxd`. Each build follows
-a preflight without the musl compiler override. The GNU lookup and musl
-daemon have separate provenance and bound-SQLite audits.
+a preflight without the musl compiler override. GNU metadata disables
+workspace defaults so the daemon's full feature cannot leak into lookup's
+dependency graph. Both the lookup graph and its Cargo messages must exclude
+`rusqlite` and `libsqlite3-sys`. The musl daemon retains the full bound-SQLite
+provenance audit.
 
 Check all four role gates on private copies of the static PIEs. Check the
 GNU loader and direct dependencies, then verify transitive libraries and

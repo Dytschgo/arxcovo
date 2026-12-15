@@ -57,7 +57,8 @@ def failure(error):
     """A fixed label. Never exception text from tools, paths or the guest."""
     if isinstance(error, (TimeoutError, ValueError)) and error.args and type(error.args[0]) is str \
             and error.args[0] in {f"entry build {kind} phase={phase}"
-                                  for kind in ("deadline", "refused") for phase in binaries.PHASES}:
+                                  for kind in ("deadline", "refused") for phase in binaries.PHASES} | {
+                                      "entry proof executables over bound"}:
         return error.args[0]
     if isinstance(error, TimeoutError):
         return "deadline"

@@ -44,7 +44,7 @@ const ARXD: &str = "/usr/local/libexec/arxcovo/arxd";
 const B1: &str = "/usr/local/libexec/arxcovo/arxcovo-b1";
 const OBSERVER: &str = "/usr/libexec/arxcovo-proof/nss-observer";
 /// The overlay's fixed unprivileged `arx-observer` account.
-const OBSERVER_ID: u32 = 981;
+const OBSERVER_ID: usize = 981;
 const TAG: &str = "--unit-abi=d2-2";
 const UNIT: &str = "arxd.service";
 const UNIT_OBJECT: &str = "/org/freedesktop/systemd1/unit/arxd_2eservice";
@@ -1263,16 +1263,24 @@ fn observe_nss() -> io::Result<(String, u64)> {
     command
         .env_clear()
         .current_dir("/")
-        .uid(OBSERVER_ID)
-        .gid(OBSERVER_ID)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // SAFETY: the closure makes one raw prctl syscall and allocates nothing.
+    // CommandExt runs pre_exec after its uid/gid changes. Drop all three
+    // here so setgroups still has privilege, before dropping GID then UID.
+    // SAFETY: only raw syscalls with integer arguments, no allocation.
     unsafe {
         command.pre_exec(|| {
-            if syscall4(sys::SYS_PRCTL, sys::PR_SET_NO_NEW_PRIVS, 1, 0, 0) != 0 {
-                return Err(io::Error::other("no_new_privs"));
+            for (nr, a, b) in [
+                (sys::SYS_SETGROUPS, 0, 0),
+                (sys::SYS_SETGID, OBSERVER_ID, 0),
+                (sys::SYS_SETUID, OBSERVER_ID, 0),
+                (sys::SYS_PRCTL, sys::PR_SET_NO_NEW_PRIVS, 1),
+            ] {
+                let ret = syscall4(nr, a, b, 0, 0);
+                if ret < 0 {
+                    return Err(io::Error::from_raw_os_error(-ret as i32));
+                }
             }
             Ok(())
         });

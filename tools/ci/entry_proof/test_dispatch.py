@@ -11,6 +11,7 @@ import dispatch  # noqa: E402
 import live  # noqa: E402
 import pinned  # noqa: E402
 import protocol  # noqa: E402
+import size  # noqa: E402
 
 SHA = "1f" * 20
 ENV = {
@@ -113,6 +114,9 @@ class Labels(unittest.TestCase):
         self.assertEqual(live.failure(TimeoutError("entry build deadline phase=stage2-arxd")),
                          "entry build deadline phase=stage2-arxd")
         self.assertEqual(live.failure(TimeoutError()), "deadline")
+        for label in (live.failure, size.failure):
+            self.assertEqual(label(ValueError("entry proof executables over bound")),
+                             "entry proof executables over bound")
         self.assertEqual(live.failure(pinned.live_dispatch.ReadError("history", 22, "403")),
                          "history curl=22 http=403")
 

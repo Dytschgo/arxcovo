@@ -20,7 +20,8 @@ use crate::sys::{
     PTRACE_DETACH, PTRACE_EVENT_CLONE, PTRACE_GET_SYSCALL_INFO, PTRACE_GETEVENTMSG,
     PTRACE_INTERRUPT, PTRACE_O_TRACECLONE, PTRACE_SYSCALL, SIGTRAP, SYS_CLOSE,
     SYS_INOTIFY_ADD_WATCH, SYS_INOTIFY_INIT1, SYS_POLL, SYS_READ, SYS_RT_SIGPROCMASK,
-    SYS_SIGNALFD4, exited, monotonic_us, ptrace, seize_stopped, syscall4, wait_any,
+    SYS_SIGNALFD4, decimal, exited, monotonic_us, ptrace, seize_stopped, status_fields, syscall4,
+    wait_any,
 };
 use crate::{Bus, RUNTIME, fail, jobj};
 
@@ -166,6 +167,7 @@ struct Connection {
     client_closed_at: u64,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Witness {
     pid: i32,
     candidate: u64,
@@ -268,6 +270,27 @@ impl Witness {
         Ok(())
     }
 
+    // A clone's first stop can arrive before its parent's CLONE event.
+    // Never infer "lookup" from absence in clients.
+    fn register_stop(
+        &mut self,
+        tid: i32,
+        group: impl FnOnce() -> io::Result<i64>,
+    ) -> io::Result<()> {
+        if self.threads.contains_key(&tid) {
+            return Ok(());
+        }
+        let tgid = group()?;
+        if self.candidate > 1 && tgid == self.candidate as i64 {
+            self.clients.insert(tid);
+        } else if tgid != i64::from(self.pid) {
+            return fail("unexpected tracee");
+        }
+        self.threads.insert(tid, None);
+        self.seen += 1;
+        Ok(())
+    }
+
     /// Handle one stop and resume (or, when `detaching`, detach) the thread.
     fn event(&mut self, tid: i32, status: i32, detaching: bool) -> io::Result<bool> {
         if exited(status) {
@@ -278,10 +301,10 @@ impl Witness {
             }
             return Ok(true);
         }
-        if !self.threads.contains_key(&tid) {
-            self.threads.insert(tid, None);
-            self.seen += 1;
-        }
+        self.register_stop(tid, || {
+            let fields = status_fields(&format!("/proc/{tid}/status"))?;
+            decimal(&fields, "Tgid")
+        })?;
         let (stop, event) = ((status >> 8) & 0xff, status >> 16);
         let mut inject = 0;
         if stop == SIGTRAP | 0x80 {
@@ -376,17 +399,30 @@ impl Witness {
         ret: i64,
     ) -> io::Result<()> {
         let c = &mut self.connections[0];
-        // Native transport uses one recvmsg for the entire seqpacket and
-        // one for EOF. Ignore unrelated manager traffic on other sockets.
+        // Session::packet opens with check(), which samples SO_COOKIE even
+        // if the request's SHUT_WR predated attach. The manager bus shares
+        // receive flags and can return 224 bytes, but never samples SO_COOKIE.
         if c.client_tid == 0 {
-            if nr == 47 && flags == RECEIVE_FLAGS && ret == CHANGED_REPLY_BYTES {
+            if nr == 55 && option == 1 && flags == 57 && ret == 0 {
                 c.client_tid = tid;
                 c.client_fd = fd;
-                c.received = ret as u64;
-                c.received_at = monotonic_us()?;
             }
         } else if fd == c.client_fd && c.eof_at == 0 {
-            if nr == 47 && flags == RECEIVE_FLAGS && tid == c.client_tid && ret == 0 {
+            if nr == 47
+                && flags == RECEIVE_FLAGS
+                && tid == c.client_tid
+                && c.sent_at > 0
+                && c.received_at == 0
+                && ret == CHANGED_REPLY_BYTES
+            {
+                c.received = ret as u64;
+                c.received_at = monotonic_us()?;
+            } else if nr == 47
+                && flags == RECEIVE_FLAGS
+                && tid == c.client_tid
+                && c.received_at > 0
+                && ret == 0
+            {
                 c.eof_at = monotonic_us()?;
             } else if nr == 3 || nr == 47 && ret >= 0 {
                 self.unknown += 1;
@@ -526,6 +562,73 @@ impl Witness {
             ("detached", detached.to_string()),
             ("connections", format!("[{}]", connections.join(","))),
         ]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_clone_stop_uses_thread_group() {
+        let mut witness = Witness {
+            pid: 10,
+            candidate: 20,
+            ..Witness::default()
+        };
+        // No parent CLONE event yet. The initial stop must classify the
+        // child before even its first syscall can be dispatched.
+        witness.register_stop(21, || Ok(20)).unwrap();
+        assert!(witness.threads.contains_key(&21));
+        assert!(witness.clients.contains(&21));
+        witness
+            .register_stop(21, || panic!("already classified"))
+            .unwrap();
+        witness.register_stop(11, || Ok(10)).unwrap();
+        assert!(!witness.clients.contains(&11));
+        assert!(witness.register_stop(31, || Ok(30)).is_err());
+        assert_eq!(witness.seen, 2);
+    }
+
+    #[test]
+    fn bus_frames_cannot_claim_the_exchange() {
+        let mut witness = Witness {
+            connections: vec![Connection::default()],
+            ..Witness::default()
+        };
+        let bus = [47, 7, 0, RECEIVE_FLAGS];
+        let reply = [47, 9, 0, RECEIVE_FLAGS];
+        for sent in [0, 1] {
+            witness.connections[0].sent_at = sent;
+            witness.client_exit(21, bus, 224).unwrap();
+            witness.client_exit(21, bus, 48).unwrap();
+            assert_eq!(witness.connections[0].client_tid, 0);
+            assert_eq!(witness.connections[0].client_fd, 0);
+        }
+        witness.client_exit(21, [55, 9, 1, 57], 0).unwrap();
+        witness.client_exit(21, bus, 224).unwrap();
+        witness.client_exit(21, bus, 0).unwrap();
+        assert_eq!(witness.connections[0].received, 0);
+        witness.client_exit(21, reply, 224).unwrap();
+        witness.client_exit(21, reply, 0).unwrap();
+        let c = &witness.connections[0];
+        assert_eq!((c.client_tid, c.client_fd, c.received), (21, 9, 224));
+        assert!(c.received_at > 0 && c.eof_at >= c.received_at);
+        assert_eq!(witness.unknown, 0);
+    }
+
+    #[test]
+    fn reply_requires_observed_send() {
+        let mut witness = Witness {
+            connections: vec![Connection::default()],
+            ..Witness::default()
+        };
+        witness.client_exit(21, [55, 9, 1, 57], 0).unwrap();
+        witness
+            .client_exit(21, [47, 9, 0, RECEIVE_FLAGS], 224)
+            .unwrap();
+        assert_eq!(witness.connections[0].received, 0);
+        assert_eq!(witness.unknown, 1);
     }
 }
 
