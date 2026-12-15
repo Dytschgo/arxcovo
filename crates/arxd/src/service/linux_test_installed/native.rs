@@ -495,12 +495,12 @@ impl InstalledTestEffects for NativeInstalledEffects {
         self.deployment.verify_preimage()
     }
 
-    fn open_restart_media(&self, _: &CommittedClone) -> Result<(fs::File, fs::File)> {
+    fn open_restart_media(&self, committed: &CommittedClone) -> Result<(fs::File, fs::File)> {
         let route = self
             .route
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("storage custody unavailable"))?;
-        route.deployment.custody().open_restart_media()
+        route.deployment.custody().open_restart_media(committed)
     }
 
     fn matches_candidate_paths(&self, test_root: &str, golden_path: &str) -> bool {

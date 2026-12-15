@@ -55,6 +55,7 @@ use std::{
 pub(super) mod create;
 pub(super) mod qualification;
 mod requests;
+mod restart;
 #[cfg(test)]
 use super::recovery::EffectJournal;
 #[cfg(test)]

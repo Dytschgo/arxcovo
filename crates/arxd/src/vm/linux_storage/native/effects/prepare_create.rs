@@ -95,6 +95,59 @@ impl Preparation<'_, '_> {
         Ok(())
     }
 
+    pub(in crate::vm::linux_storage) fn restart_media(
+        &self,
+        members: &[(Checkpoint, Id)],
+        seed: crate::vm::paths::ArtifactPin,
+    ) -> Result<[File; 2]> {
+        use crate::vm::{ArtifactEvidence, paths::FileIdentity};
+        let [_, slot, seed_member, vars, disk] = members else {
+            return Err(UNCONFIRMED.into());
+        };
+        let (Checkpoint::Slot(parent), Checkpoint::Leaf(PreparationLeaf::Seed, id)) =
+            (slot.0, seed_member.0)
+        else {
+            return Err(UNCONFIRMED.into());
+        };
+        let phase = PreparationPhase::Complete;
+        let directory = self.slot(members, phase)?;
+        self.writer.verify_prepared_artifact(
+            self.allocation,
+            self.scope,
+            PreparationLeaf::Seed,
+            ArtifactEvidence {
+                identity: FileIdentity {
+                    volume: id.volume,
+                    file: id.file,
+                },
+                directory: parent.file,
+                pin: seed,
+            },
+        )?;
+        let open = |role, member: (Checkpoint, Id)| -> Result<File> {
+            let name = prepared_leaf_name(role);
+            let pin = pin_leaf(&directory, name)?;
+            let stat = fs::fstat(&pin)?;
+            ensure!(
+                self.writer
+                    .has_owner(stat.st_uid, stat.st_gid, self.scope.gid, false)
+                    && member.0 == Checkpoint::Leaf(role, identity(&pin)?),
+                UNCONFIRMED
+            );
+            let file = reopen(&pin, &self.writer.proc_fds)?;
+            self.writer
+                .require_prepared_file(&file, self.scope, member, phase)?;
+            super::require_named(directory.as_fd(), name, &file)?;
+            Ok(file)
+        };
+        let files = [
+            open(PreparationLeaf::Disk, *disk)?,
+            open(PreparationLeaf::Vars, *vars)?,
+        ];
+        self.finish(members)?;
+        Ok(files)
+    }
+
     fn require_absent(&self, parent: &File) -> Result<()> {
         let result = fs::statat(
             parent,
@@ -148,6 +201,38 @@ impl Preparation<'_, '_> {
         check_names(&file, leaves.len())?;
         Ok(file)
     }
+}
+
+/// Pin before requesting write access so a substituted special file is never
+/// opened for I/O. Only the numeric FD under the writer's held proc directory
+/// is followed, never a link in the workspace.
+fn pin_leaf(parent: &File, name: &std::ffi::CStr) -> Result<File> {
+    use rustix::fs::ResolveFlags;
+    let pin = fs::openat2(
+        parent,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+    )?;
+    let stat = fs::fstat(&pin)?;
+    ensure!(
+        fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::RegularFile
+            && stat.st_nlink == 1
+            && stat.st_mode & 0o7777 == 0o600,
+        UNCONFIRMED
+    );
+    Ok(File::from(pin))
+}
+
+fn reopen(pin: &File, proc_fds: &impl AsFd) -> Result<File> {
+    use std::os::fd::AsRawFd;
+    Ok(File::from(fs::openat(
+        proc_fds,
+        pin.as_raw_fd().to_string(),
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?))
 }
 
 fn role_index(role: PreparationLeaf) -> usize {

@@ -1,6 +1,8 @@
 //! Compose the actual supervisor and helper packet loops over Linux seqpacket.
 #![forbid(unsafe_code)]
 
+mod restart;
+
 use super::{
     WriterLink,
     effect_wire::{Activation, Context, Record, Reply, Sequence, Work},
@@ -69,6 +71,29 @@ pub(in super::super) fn pair_for(
 }
 
 impl Writer {
+    pub(in super::super) fn serve_restart(
+        self,
+        by: Instant,
+        mut open: impl FnMut(Work) -> Result<[File; 2]>,
+    ) -> Result<()> {
+        wire::respond(&self.socket, &self.client, &self.qualification, by, || {
+            Ok(())
+        })?;
+        worker::serve_transfers(
+            &self.socket,
+            &self.client,
+            &Context {
+                qualification: &self.qualification,
+                activation: self.active,
+            },
+            by,
+            |record, fds, _| {
+                assert!(fds.is_empty());
+                Ok((Reply::Media, Some(open(record.body)?)))
+            },
+        )
+    }
+
     pub(in super::super) fn with_activation(mut self, active: Activation) -> Self {
         self.active = active;
         self

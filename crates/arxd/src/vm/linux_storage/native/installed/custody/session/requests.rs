@@ -14,12 +14,14 @@ use super::{
 use crate::{
     mcp::vm::linux_test_run::OfflineTestVm,
     service::linux_test_installed::runtime::{CloneGrant, CloneGrantEdge},
-    store::vm::{VmStore, installed_linux::PreparedCloneCustody},
+    store::vm::{
+        VmStore, installed_linux::PreparedCloneCustody, linux_committed::proof::CommittedClone,
+    },
     vm::{Id, InstalledCreatePlan, linux_storage::native::installed::UNCONFIRMED},
 };
 use anyhow::{Result, ensure};
 use std::{
-    convert::Infallible,
+    fs::File,
     sync::{
         Arc,
         mpsc::{Receiver, RecvTimeoutError, SyncSender},
@@ -47,7 +49,11 @@ pub(in super::super) enum Request {
         CloneGrantSource,
         tokio::sync::oneshot::Sender<Result<PreparedCloneCustody>>,
     ),
-    Restart(SyncSender<Result<Infallible>>),
+    Restart(
+        Box<CommittedClone>,
+        WriterBinding,
+        SyncSender<Result<(File, File)>>,
+    ),
     Settle(OfflineTestVm, SyncSender<Result<(bool, bool)>>),
 }
 
@@ -70,9 +76,18 @@ impl Custody<'_> {
         queue: &Receiver<Call>,
         by: Instant,
     ) -> Result<()> {
-        let mut session = self.bootstrap(journal, by)?;
+        let session = self.bootstrap(journal, by)?;
         self.published.publish_bootstrap(session.binding)?;
         ready.try_send(Ok(())).map_err(|_| UNCONFIRMED)?;
+        self.serve_requests(session, journal, queue)
+    }
+
+    pub(super) fn serve_requests(
+        &mut self,
+        mut session: Session,
+        journal: Option<&dyn RecoveryJournal>,
+        queue: &Receiver<Call>,
+    ) -> Result<()> {
         let mut admission = std::sync::Weak::new();
         loop {
             match queue.recv_timeout(Duration::from_millis(100)) {
@@ -134,9 +149,11 @@ impl Custody<'_> {
                         let _ = done.try_send(result);
                         retired?;
                     }
-                    Request::Restart(done) => {
-                        // Step 3d owns authenticated restart-media FD transfer and drainage.
-                        let _ = done.try_send(Err(UNCONFIRMED.into()));
+                    Request::Restart(committed, binding, done) => {
+                        let result = self.restart(&session, binding, &committed, call.by);
+                        let retired = self.retire_failed_writer();
+                        let _ = done.try_send(result);
+                        retired?;
                     }
                 },
                 Err(RecvTimeoutError::Timeout) => {}

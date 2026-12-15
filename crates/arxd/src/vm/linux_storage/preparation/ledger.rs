@@ -216,6 +216,32 @@ impl RecordedPreparation {
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
+pub(in crate::vm::linux_storage) fn restart_members(
+    db: &Connection,
+    scope: ClaimScope,
+) -> Result<[(Checkpoint, Id); 5]> {
+    let record = RecordedPreparation::load(db, scope)?;
+    ensure!(
+        record.progress == DisposalProgress::NotStarted
+            && record
+                .root
+                .is_some_and(|root| root.incarnation == scope.anchor),
+        REFUSED
+    );
+    record
+        .checkpoints()
+        .map(|(checkpoint, member)| (checkpoint, member.incarnation))
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| REFUSED.into())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
 impl release_claim::ClaimedPreparation {
     pub(in crate::vm::linux_storage) fn readback(
         &self,

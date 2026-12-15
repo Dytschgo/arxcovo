@@ -10,6 +10,8 @@ use crate::vm::{
 
 #[path = "scenarios/interrupted_p1.rs"]
 mod interrupted_p1;
+#[path = "scenarios/restart_media.rs"]
+mod restart_media;
 
 #[test]
 fn checkpointed_unlink_refuses_substitution_and_replays_after_a_lost_reply() {

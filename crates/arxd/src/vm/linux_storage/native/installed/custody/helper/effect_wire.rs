@@ -27,6 +27,7 @@ use std::{
 };
 
 const HEADER: usize = 208;
+pub(super) const RESTART: u8 = 13;
 const TAG: &[u8; 8] = b"ARXWFX01";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -136,6 +137,9 @@ pub(in crate::vm::linux_storage) enum Effect {
         sha256: [u8; 32],
     },
     FinishPrepared,
+    RestartMedia {
+        seed: crate::vm::paths::ArtifactPin,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -179,6 +183,7 @@ impl Effect {
             Self::CreatePreparedSlot => 10,
             Self::CreatePreparedLeaf { .. } => 11,
             Self::FinishPrepared => 12,
+            Self::RestartMedia { .. } => RESTART,
         }
     }
 
@@ -212,6 +217,12 @@ impl Effect {
             UNCONFIRMED
         );
         match self {
+            Self::RestartMedia { seed } => {
+                ensure!(
+                    (1..=64 * 1024 * 1024).contains(&seed.size) && seed.sha256 != [0; 32],
+                    UNCONFIRMED
+                );
+            }
             Self::PublishFlat { object } | Self::RemoveFlat { object } => {
                 ensure!(*object != [0; 16], UNCONFIRMED);
             }
@@ -319,6 +330,7 @@ impl Work {
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::vm::linux_storage) enum Reply {
     Refused,
+    Media,
     Complete,
     Staged {
         object: Id,
@@ -479,11 +491,22 @@ impl Context<'_> {
         sequence: u64,
         by: Instant,
     ) -> Result<(Record<T>, Vec<OwnedFd>)> {
+        self.receive_bounded(socket, peer, reply, sequence, by, usize::from(!reply))
+    }
+
+    pub(super) fn receive_bounded<T: DeserializeOwned>(
+        self,
+        socket: &impl AsFd,
+        peer: &LivePeer,
+        reply: bool,
+        sequence: u64,
+        by: Instant,
+        limit: usize,
+    ) -> Result<(Record<T>, Vec<OwnedFd>)> {
         wire::wait(socket, PollFlags::IN, by)?;
         peer.check()?;
         let mut bytes = [0; HEADER + wire::MAX_BODY];
-        let (length, fds) =
-            wire::packet(socket, peer.credentials, &mut bytes, usize::from(!reply))?;
+        let (length, fds) = wire::packet(socket, peer.credentials, &mut bytes, limit)?;
         let record = self.decode(&bytes[..length], reply, sequence)?;
         peer.check()?;
         ensure!(Instant::now() < by, UNCONFIRMED);
