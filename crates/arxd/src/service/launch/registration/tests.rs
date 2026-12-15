@@ -83,7 +83,12 @@ enum Fault {
     SupervisorTrafficAfterNine,
     /// `launch.sock`'s name cannot be retired after record 9 (failed unlink or sync).
     RetireFails,
+    /// An otherwise valid owner record 5 whose sender is another task: only the PID differs.
+    WrongTaskFive,
 }
+
+/// Another task than the birth child, with the owner's IDs.
+const OTHER_TASK: u32 = CHILD + 1;
 
 /// The source the supervisor fake is bound to: `Closed`, the activation's invocation, boot,
 /// supervisor PID and start ticks, unless `fault` says otherwise.
@@ -215,6 +220,8 @@ impl Side for Supervisor {
         })
     }
     fn send(&mut self, record: &[u8], fds: &[&u32]) -> Result<()> {
+        // Every record the supervisor puts on the wire, by kind; `run` splits these out.
+        self.note(&format!("{SENT}{}", record[5]));
         let mut bytes = record.to_vec();
         if self.fault == Fault::ForgedConfirm && bytes[5] == Kind::Confirm as u8 {
             bytes[8] ^= 1;
@@ -299,15 +306,17 @@ struct ChildTask {
 }
 
 impl ChildTask {
-    fn sender(&self) -> (u32, u32, u32) {
+    fn sender(&self, record: &[u8]) -> (u32, u32, u32) {
         if self.fault == Fault::RootSendsFive || !self.execed {
             (CHILD, 0, 0)
+        } else if self.fault == Fault::WrongTaskFive && record[5] == Kind::ActorHello as u8 {
+            (OTHER_TASK, OWNER.0, OWNER.1)
         } else {
             (CHILD, OWNER.0, OWNER.1)
         }
     }
     fn put(&mut self, record: &[u8], fds: &[&u32]) -> bool {
-        let creds = self.sender();
+        let creds = self.sender(record);
         self.wire
             .tx
             .send((record.to_vec(), creds, fds.iter().map(|f| **f).collect()))
@@ -496,12 +505,17 @@ impl Actor for ChildTask {
     }
 }
 
+/// The log prefix of a record the supervisor sent.
+const SENT: &str = "sent ";
+
 struct Run {
     registered: Option<Evidence>,
     error: Option<String>,
     b1: Outcome,
     role4: Option<u8>,
     log: Vec<String>,
+    /// The kinds of every record the supervisor sent, in order.
+    sent: Vec<u8>,
 }
 
 fn run(fault: Fault) -> Run {
@@ -576,13 +590,23 @@ fn run(fault: Fault) -> Run {
         Err(error) => (None, Some(format!("{error:#}"))),
     };
     let (b1, role4) = child.join().unwrap();
-    let log = log.lock().unwrap().clone();
+    let (sent, log): (Vec<String>, Vec<String>) = log
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition(|e| e.starts_with(SENT));
+    let sent = sent
+        .iter()
+        .map(|e| e[SENT.len()..].parse().unwrap())
+        .collect();
     Run {
         registered,
         error,
         b1,
         role4,
         log,
+        sent,
     }
 }
 
@@ -605,6 +629,11 @@ fn b1_role4_and_the_supervisor_complete_all_nine_records() {
         "the fake exec returns into Role 4"
     );
     assert_eq!(run.role4, Some(0));
+    assert_eq!(
+        run.sent,
+        [2, 4, 6, 8],
+        "the supervisor sends records 2, 4, 6 and 8"
+    );
     assert_eq!(
         run.log,
         [
@@ -783,6 +812,32 @@ fn every_late_forged_or_unexpected_registration_refuses_and_drains() {
             );
         }
     }
+}
+
+#[test]
+fn an_owner_record_five_from_another_task_refuses_before_record_six() {
+    // Record 5 is otherwise valid: the owner's IDs, its length and no descriptors, sent by
+    // the real Role 4 body after B1's real transition. Only the sender PID is not the
+    // birth child's, so only the PID comparison can refuse it.
+    let run = run(Fault::WrongTaskFive);
+    assert!(run.registered.is_none());
+    let error = run.error.unwrap();
+    assert!(
+        error.contains("record ActorHello sender, rights or length"),
+        "{error}"
+    );
+    assert_eq!(
+        run.sent,
+        [2, 4],
+        "no record 6 (or later) after a record 5 from another task"
+    );
+    assert_eq!(
+        run.log,
+        ["custody Accepted", "custody BeforeGo", "refuse"],
+        "the refusal cleans up and never delegates"
+    );
+    assert_eq!(run.b1, Outcome::ExecFailed, "B1 completed stage one");
+    assert_eq!(run.role4, Some(BODY_REFUSED), "Role 4 never gets record 6");
 }
 
 #[test]

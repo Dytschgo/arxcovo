@@ -150,6 +150,12 @@ fn image_digest(fd: &OwnedFd) -> Option<Digest> {
     Some(protocol::sha256(&bytes))
 }
 
+/// The held image is a static PIE whose whole content hashes to `expected`. The shape check
+/// refuses a loader-dependent image even when the pin is that image's own digest.
+fn held_image_matches(held: &OwnedFd, expected: &Digest) -> bool {
+    image_digest(held) == Some(*expected)
+}
+
 fn dev_ino(fd: impl AsFd) -> Option<(u64, u64)> {
     fs::fstat(fd).ok().map(|st| (st.st_dev, st.st_ino))
 }
@@ -648,7 +654,7 @@ impl Kernel for Live {
     fn open_arxd(&mut self, expected: &Digest) -> Option<OwnedFd> {
         let (_, name) = split(ARXD_PATH)?;
         let held = walk(&LIBEXEC_COMPONENTS, name, OFlags::RDONLY)?;
-        (protected_file(&held) && image_digest(&held) == Some(*expected)).then_some(held)
+        (protected_file(&held) && held_image_matches(&held, expected)).then_some(held)
     }
 
     fn arxd_still_named(&mut self, held: &OwnedFd) -> bool {
@@ -755,4 +761,51 @@ pub fn run_role3() -> u8 {
         parent: 0,
     };
     transition::run(&mut live).status()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::tests::image;
+
+    /// `PT_INTERP`: the image names a dynamic loader.
+    const PT_INTERP: u32 = 3;
+    /// `DT_NEEDED`: the image needs a shared library.
+    const DT_NEEDED: u64 = 1;
+
+    /// A real, unnamed held descriptor at offset zero, as `open_arxd` holds a fresh open.
+    fn held(bytes: &[u8]) -> OwnedFd {
+        let fd = fs::memfd_create("arx-held-image", fs::MemfdFlags::CLOEXEC).unwrap();
+        assert_eq!(rustix::io::write(&fd, bytes).unwrap(), bytes.len());
+        fs::seek(&fd, fs::SeekFrom::Start(0)).unwrap();
+        fd
+    }
+
+    #[test]
+    fn a_held_loader_image_is_refused_under_its_own_digest_and_a_static_pie_is_held() {
+        // The valid static-PIE control passes the same held-image validation.
+        let control = image(&[], &[0x6fff_fffb, 7]);
+        assert_eq!(elf::static_pie(&control), Ok(()));
+        let pin = protocol::sha256(&control);
+        assert!(held_image_matches(&held(&control), &pin));
+        assert_eq!(image_digest(&held(&control)), Some(pin));
+        // A different pin still refuses the control: the digest comparison is live too.
+        assert!(!held_image_matches(&held(&control), &[0; 32]));
+
+        // Loader-dependent images, each pinned by its own digest: the digest would match,
+        // so only the static-PIE shape check refuses them.
+        for (dynamic, shape) in [
+            (image(&[(PT_INTERP, 4)], &[]), elf::Shape::Interpreter),
+            (image(&[], &[7, DT_NEEDED]), elf::Shape::Needed),
+        ] {
+            assert_eq!(elf::static_pie(&dynamic), Err(shape));
+            let own = protocol::sha256(&dynamic);
+            assert_ne!(own, pin);
+            assert!(
+                !held_image_matches(&held(&dynamic), &own),
+                "{shape:?} held under its own digest"
+            );
+            assert_eq!(image_digest(&held(&dynamic)), None, "{shape:?}");
+        }
+    }
 }
