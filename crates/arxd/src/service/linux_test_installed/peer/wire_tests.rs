@@ -71,6 +71,42 @@ fn every_span_of_the_original_sender_is_accepted_even_fragmented() {
     assert_eq!(reader.read(&mut more).unwrap(), 0, "EOF");
 }
 
+/// Linux attaches synthetic `SCM_CREDENTIALS` (pid 0) to the 0-byte read of a closed armed
+/// stream; a clean close by drop or by `shutdown(Write)` must still be plain EOF (never
+/// "control without data"), on the credential-only and the rights-permitting path, with and
+/// without a deadline, and stay EOF on every later read.
+#[test]
+fn a_clean_peer_close_of_an_armed_lane_is_eof() {
+    for shutdown_only in [false, true] {
+        for deadline in [false, true] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut reader = adopted(b, me());
+            reader.set_until(deadline.then(|| Instant::now() + Duration::from_secs(5)));
+            let writer = PeerStream::local(a).unwrap();
+            writer.send_with(b"x", &[]).unwrap();
+            let kept = if shutdown_only {
+                writer
+                    .get_ref()
+                    .shutdown(std::net::Shutdown::Write)
+                    .unwrap();
+                Some(writer)
+            } else {
+                drop(writer);
+                None
+            };
+            let mut byte = [0; 1];
+            assert_eq!(reader.read(&mut byte).unwrap(), 1);
+            assert_eq!(&byte, b"x");
+            for _ in 0..2 {
+                assert_eq!(reader.read(&mut byte).unwrap(), 0, "credential-only EOF");
+                let (n, fds) = reader.recv_head(&mut byte).unwrap();
+                assert_eq!((n, fds.len()), (0, 0), "rights-permitting EOF");
+            }
+            drop(kept);
+        }
+    }
+}
+
 #[test]
 fn a_span_from_another_process_refuses() {
     let (a, b) = UnixStream::pair().unwrap();

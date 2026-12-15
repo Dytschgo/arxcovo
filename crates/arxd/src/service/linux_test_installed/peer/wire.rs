@@ -126,7 +126,8 @@ pub(crate) fn connect_armed(path: &Path) -> io::Result<UnixStream> {
 }
 
 /// Receives one span of at most `buf.len()` bytes and at most `rights` descriptors, which
-/// must carry exactly one credential set equal to `sender`. `Ok((0, []))` is EOF.
+/// must carry exactly one credential set equal to `sender`. `Ok((0, []))` is EOF: a clean
+/// peer close, whose synthetic kernel credentials are never decoded.
 ///
 /// # Errors
 ///
@@ -147,8 +148,9 @@ pub(crate) fn recv_span(
     } else {
         rustix::cmsg_space!(ScmCredentials(1), ScmRights(MAX_FDS))
     };
-    let mut control = vec![MaybeUninit::<u8>::uninit(); space];
-    let mut control = RecvAncillaryBuffer::new(&mut control);
+    let mut storage =
+        [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmCredentials(1), ScmRights(MAX_FDS))];
+    let mut control = RecvAncillaryBuffer::new(&mut storage[..space]);
     let mut flags = RecvFlags::CMSG_CLOEXEC;
     if nonblocking {
         flags |= RecvFlags::DONTWAIT;
@@ -160,6 +162,27 @@ pub(crate) fn recv_span(
             Err(error) => return Err(error.into()),
         }
     };
+    if received.bytes == 0 {
+        // Peer EOF. With `SO_PASSCRED` armed, Linux attaches a synthetic `SCM_CREDENTIALS`
+        // (pid 0, and uid/gid 0 or the overflow IDs) to the 0-byte read of a closed
+        // `SOCK_STREAM` (`unix_stream_read_generic` emits its zeroed `scm` after the loop).
+        // That control is never decoded: rustix 1.1.6 reads it into `UCred`, whose `Pid` is a
+        // `NonZeroI32`, in both `drain()` and `Drop` (`clear()`), so pid 0 there is undefined
+        // behaviour. Forgetting the buffer skips that `Drop`; `storage` is a stack array the
+        // buffer only borrows, so nothing is leaked. No descriptor can be skipped unowned
+        // either: a stream `sendmsg` attaches `SCM_RIGHTS` only to an skb carrying at least
+        // one byte, and a read that dequeues such an skb returns at least that byte, so a
+        // 0-byte read carries no rights. Any truncation flag still refuses, fail closed.
+        std::mem::forget(control);
+        return if received
+            .flags
+            .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
+        {
+            Err(refused("span control truncated at EOF"))
+        } else {
+            Ok((0, Vec::new()))
+        };
+    }
     let (mut credentials, mut fds, mut vectors, mut unknown) = (Vec::new(), Vec::new(), 0, false);
     for message in control.drain() {
         match message {
@@ -177,13 +200,6 @@ pub(crate) fn recv_span(
             .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
     {
         return Err(refused("span control truncated or unknown"));
-    }
-    if received.bytes == 0 {
-        return if credentials.is_empty() && fds.is_empty() {
-            Ok((0, Vec::new()))
-        } else {
-            Err(refused("control without data"))
-        };
     }
     let [c] = credentials[..] else {
         return Err(refused("span credentials"));
