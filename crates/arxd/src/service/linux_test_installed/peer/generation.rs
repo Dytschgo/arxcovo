@@ -16,12 +16,16 @@
 //! alone proves no publication order, so the order comes from the cell's `flock` on separate
 //! open file descriptions of the one pinned inode:
 //!
-//! - The supervisor holds its own lock description. To revoke it publishes `Closing` (a
-//!   sequentially consistent store and fence), drains every in-flight local authorization,
-//!   then takes `LOCK_EX` nonblocking in a bounded loop, which drains every prior shared
-//!   section. Only then does it publish `Retired` and acknowledge. It **keeps** the exclusive
-//!   lock, so no later shared section can exist. On timeout it fences the activation and
-//!   reports no success.
+//! - The supervisor holds its own lock description. One transition owner (the revocation
+//!   mutex) runs every revocation end to end: it publishes `Closing` (a sequentially
+//!   consistent store and fence), drains every in-flight local authorization by taking the
+//!   serial lock, then takes `LOCK_EX` nonblocking in a bounded loop, which drains every
+//!   prior shared section. Only with **both** drains confirmed does it publish `Retired` and
+//!   acknowledge. It **keeps** the exclusive lock, so no later shared section can exist. On
+//!   timeout it fences the activation and reports no success; `Retired` is published later
+//!   only once both drains are confirmed ([`GenerationWriter::settle`]). A concurrent
+//!   revoker (the idle watch and retirement) waits for the owner and shares its terminal
+//!   outcome, so publication is strictly monotonic.
 //! - The actor holds an independent `O_RDONLY` description. An effect section first takes the
 //!   in-process owned permit (one holder at a time: `flock` belongs to the open description,
 //!   so two threads would share one lock and one unlock would drop it for both), then
@@ -105,8 +109,18 @@ pub(crate) struct GenerationWriter {
     closing: AtomicBool,
     /// Serializes the supervisor's transitions with every live local authorization.
     serial: Mutex<()>,
-    /// The first finished revocation: 0 none, 1 acknowledged, 2 fenced.
+    /// The one transition owner: held for a whole revocation (closure, publication, both
+    /// drains, retirement). `drained` records that both drains were confirmed.
+    owner: Mutex<Transition>,
+    /// The terminal revocation outcome: 0 none, 1 acknowledged, 2 fenced.
     outcome: AtomicU8,
+}
+
+/// The transition owner's own state.
+#[derive(Default)]
+struct Transition {
+    /// Both drains (serial and exclusive lock) confirmed; `Retired` is published.
+    drained: bool,
 }
 
 impl GenerationWriter {
@@ -128,6 +142,7 @@ impl GenerationWriter {
             generation,
             closing: AtomicBool::new(false),
             serial: Mutex::new(()),
+            owner: Mutex::new(Transition::default()),
             outcome: AtomicU8::new(0),
         };
         Ok((writer, reader))
@@ -190,46 +205,78 @@ impl GenerationWriter {
         }
     }
 
-    /// Latches `Closing` first, drains every local authorization and shared section within
-    /// `drain`, publishes `Retired` and keeps the exclusive lock. On timeout `fence` kills the
-    /// activation; `Retired` is still published once a second bounded drain completes, but
-    /// the result stays [`Revoked::Fenced`]. Idempotent once finished: later calls return
-    /// the first result. Never waits past its bounds.
+    /// The revocation's terminal outcome, run by the one transition owner: latches and
+    /// publishes `Closing`, drains every local authorization (the serial lock) and every
+    /// shared section (`LOCK_EX`) within `drain`, then publishes `Retired`. On timeout `fence`
+    /// kills the activation and the result is [`Revoked::Fenced`]; `Retired` is published
+    /// only if a second bounded window confirms both drains. Idempotent: every later or
+    /// concurrent call waits for the owner and returns the same terminal outcome.
     pub(crate) fn revoke(&self, drain: Duration, fence: &mut dyn FnMut()) -> Revoked {
+        let Some(mut owner) = self.owner() else {
+            fence();
+            return self.finish(Revoked::Fenced);
+        };
         if let Some(outcome) = self.revoked() {
             return outcome;
         }
-        let until = Instant::now() + drain;
-        if !self.closing.swap(true, Ordering::SeqCst) && self.state() == Some(GenerationState::Live)
-        {
+        // Under the owner: closure and `Closing` are one step, never overtaken.
+        self.closing.store(true, Ordering::SeqCst);
+        if self.state() == Some(GenerationState::Live) {
             self.cell
                 .publish(GenerationState::Closing.word(self.generation));
         }
-        let serial = self.serial_until(until);
-        let outcome = if serial.is_some() && self.drain(until) {
-            self.cell
-                .publish(GenerationState::Retired.word(self.generation));
-            Revoked::Acknowledged
-        } else {
-            fence();
-            if self.drain(Instant::now() + drain) {
-                self.cell
-                    .publish(GenerationState::Retired.word(self.generation));
-            }
-            Revoked::Fenced
-        };
-        let code = if outcome == Revoked::Acknowledged {
-            1
-        } else {
-            2
-        };
-        match self
-            .outcome
-            .compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => outcome,
-            Err(_) => self.revoked().unwrap_or(Revoked::Fenced),
+        if self.drain_both(&mut owner, Instant::now() + drain) {
+            return self.finish(Revoked::Acknowledged);
         }
+        fence();
+        self.drain_both(&mut owner, Instant::now() + drain);
+        self.finish(Revoked::Fenced)
+    }
+
+    /// After a fenced revocation (the activation killed and reaped), confirms both drains
+    /// within `drain` and publishes `Retired`. `true` once both drains are confirmed; the
+    /// outcome stays [`Revoked::Fenced`]. Never confirms an unrevoked generation.
+    pub(crate) fn settle(&self, drain: Duration) -> bool {
+        let Some(mut owner) = self.owner() else {
+            return false;
+        };
+        self.revoked().is_some() && self.drain_both(&mut owner, Instant::now() + drain)
+    }
+
+    /// The transition owner. A poisoned owner is never recovered.
+    fn owner(&self) -> Option<MutexGuard<'_, Transition>> {
+        self.owner.lock().ok()
+    }
+
+    /// Under the owner: the serial lock (every local authorization drained) and the
+    /// exclusive lock (every shared section drained) before `until`, then `Retired`.
+    fn drain_both(&self, owner: &mut Transition, until: Instant) -> bool {
+        if owner.drained {
+            return true;
+        }
+        let Some(serial) = self.serial_until(until) else {
+            return false;
+        };
+        if !self.drain(until) {
+            return false;
+        }
+        self.cell
+            .publish(GenerationState::Retired.word(self.generation));
+        owner.drained = true;
+        drop(serial);
+        true
+    }
+
+    /// Records the terminal outcome once; the first one stands.
+    fn finish(&self, outcome: Revoked) -> Revoked {
+        let code = match outcome {
+            Revoked::Acknowledged => 1,
+            Revoked::Fenced => 2,
+        };
+        let _ = self
+            .outcome
+            .compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+        self.revoked().unwrap_or(Revoked::Fenced)
     }
 
     /// `LOCK_EX | LOCK_NB` until `until`. Success keeps the lock for the writer's lifetime.
@@ -256,6 +303,10 @@ struct ReaderInner {
     busy: AtomicBool,
     highest: AtomicU8,
     latch: Latch,
+    /// Test probe: another description of the cell; at each permit release it records
+    /// whether this description's shared lock was already gone.
+    #[cfg(test)]
+    probe: std::sync::OnceLock<(OwnedFd, Mutex<Vec<bool>>)>,
 }
 
 /// The actor's independent read-only description of its registration's cell.
@@ -283,6 +334,8 @@ impl GenerationReader {
             busy: AtomicBool::new(false),
             highest: AtomicU8::new(GenerationState::Live as u8),
             latch: Latch::default(),
+            #[cfg(test)]
+            probe: std::sync::OnceLock::new(),
         })))
     }
 
@@ -384,6 +437,17 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some((probe, seen)) = self.0.probe.get() {
+            // `LOCK_EX` on another description succeeds only once no shared lock remains.
+            let free = flock(probe, FlockOperation::NonBlockingLockExclusive).is_ok();
+            if free {
+                let _ = flock(probe, FlockOperation::Unlock);
+            }
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(free);
+        }
         self.0.busy.store(false, Ordering::Release);
     }
 }
@@ -412,16 +476,46 @@ impl Drop for Section {
     }
 }
 
-/// Supervisor-side loss watch with no request in flight: every `tick` the `intact` probe
-/// runs; on its first `false` (or once `stop` trips) the watch ends, revoking on loss and
-/// fencing on a drain timeout.
+/// One liveness probe: `true` while its source is intact.
+pub(crate) type Probe = Box<dyn FnMut() -> bool + Send>;
+
+/// Every source whose loss must revoke an idle registered pair (ADR 0101 A.4). The fields
+/// are all required, so no watch can be armed with one missing.
+pub(crate) struct IdleSources {
+    /// The birth task's original pidfd.
+    pub(crate) actor: Probe,
+    /// The registration channel.
+    pub(crate) channel: Probe,
+    /// The actor's exec monitor.
+    pub(crate) actor_monitor: Probe,
+    /// The supervisor main task's exec monitor.
+    pub(crate) supervisor_monitor: Probe,
+    /// The manager's answer for the registered unit.
+    pub(crate) manager: Probe,
+}
+
+impl IdleSources {
+    /// Every source still intact; the first loss ends the round.
+    fn intact(&mut self) -> bool {
+        (self.actor)()
+            && (self.channel)()
+            && (self.actor_monitor)()
+            && (self.supervisor_monitor)()
+            && (self.manager)()
+    }
+}
+
+/// Supervisor-side loss watch: every `tick` all [`IdleSources`] are probed; on the first
+/// loss (or once `stop` trips) the watch ends, revoking on loss and fencing the whole
+/// activation on a drain timeout. The thread's result is the revocation it ran, if any;
+/// the same terminal outcome is also the writer's ([`GenerationWriter::revoked`]).
 ///
 /// # Errors
 ///
 /// The watch thread could not be spawned.
 pub(crate) fn watch_loss(
     writer: Arc<GenerationWriter>,
-    mut intact: impl FnMut() -> bool + Send + 'static,
+    mut sources: IdleSources,
     mut fence: impl FnMut() + Send + 'static,
     (tick, drain): (Duration, Duration),
     stop: Latch,
@@ -433,12 +527,46 @@ pub(crate) fn watch_loss(
                 if stop.tripped() || !writer.live() {
                     return None;
                 }
-                if !intact() {
+                if !sources.intact() {
                     return Some(writer.revoke(drain, &mut fence));
                 }
                 std::thread::sleep(tick);
             }
         })
+}
+
+/// Retires a registered pair's generation and its held subtree: revokes (fencing by the
+/// reap on a drain timeout), always reaps exactly once, and after a fenced revocation
+/// confirms both drains. A failed reap or an unconfirmed drain is an error, never a
+/// retirement success.
+///
+/// # Errors
+///
+/// The reap failed, or the drain could not be confirmed after a fence.
+pub(crate) fn retire(
+    writer: Option<&GenerationWriter>,
+    drain: Duration,
+    mut reap: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut reaped: Option<Result<()>> = None;
+    let mut fence = || {
+        if reaped.is_none() {
+            reaped = Some(reap());
+        }
+    };
+    let revoked = writer.map(|writer| writer.revoke(drain, &mut fence));
+    fence();
+    reaped.unwrap_or_else(|| Err(anyhow::anyhow!("held subtree not reaped")))?;
+    match (writer, revoked) {
+        (Some(writer), Some(Revoked::Fenced)) => {
+            ensure!(
+                writer.settle(drain),
+                "generation drain unconfirmed after the fence"
+            );
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

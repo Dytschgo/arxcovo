@@ -205,6 +205,17 @@ impl Shutdown {
     pub fn is_cancelled(&self) -> bool {
         *self.cancel_state()
     }
+    /// Cancellation without taking any lock: one atomic read of the cancellation instant,
+    /// which [`Self::cancel`] (the only path to `true`) sets before it publishes. For checks
+    /// that must never block, such as inside a shared generation section.
+    #[must_use]
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code, reason = "only the Linux admission gates check it")
+    )]
+    pub(crate) fn cancelled_now(&self) -> bool {
+        self.cancelled_at().is_some()
+    }
     /// Keep cancellation stable through a synchronous dispatch decision.
     pub(crate) fn cancel_state(&self) -> watch::Ref<'_, bool> {
         self.0.borrow()

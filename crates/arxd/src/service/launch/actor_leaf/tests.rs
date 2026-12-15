@@ -1452,6 +1452,25 @@ fn verify_refuses_every_ownership_outside_the_delegation_contract() {
 }
 
 #[test]
+fn a_copied_tree_kills_and_observes_the_same_held_subtree() {
+    let (fake, held) = delegated();
+    let copy = held.tree().try_clone_with(|d| Ok::<_, ()>(*d)).unwrap();
+    assert_eq!(copy.nodes(), held.tree().nodes());
+    fake.set_file(ACTOR, "cgroup.events", b"populated 1\nfrozen 0\n");
+    assert_eq!(drained(&fake, &copy), Ok(false));
+    kill(&fake, &copy).unwrap();
+    assert_eq!(drained(&fake, &copy), Ok(true));
+    assert_eq!(drained(&fake, held.tree()), Ok(true));
+    // A failed duplicate yields no copy.
+    let mut left = 2;
+    let partial = held.tree().try_clone_with(|d| {
+        left -= 1;
+        if left < 0 { Err("dup") } else { Ok(*d) }
+    });
+    assert_eq!(partial.err(), Some("dup"));
+}
+
+#[test]
 fn teardown_kills_through_the_held_root_owned_pin_and_reports_populated() {
     let (fake, held) = delegated();
     let tree = held.tree();

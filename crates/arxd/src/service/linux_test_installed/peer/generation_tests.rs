@@ -106,18 +106,36 @@ fn one_shared_section_at_a_time_and_it_moves_across_threads() {
     drop(reader.section().unwrap());
 }
 
+/// Arms the permit-release probe: another description of `writer`'s cell.
+fn probe(writer: &GenerationWriter, reader: &GenerationReader) {
+    let fd = writer.cell.open_read_only().unwrap();
+    assert!(reader.0.probe.set((fd, Mutex::new(Vec::new()))).is_ok());
+}
+
+/// What the probe saw at each permit release: `true` once the shared lock was gone.
+fn released(reader: &GenerationReader) -> Vec<bool> {
+    reader.0.probe.get().unwrap().1.lock().unwrap().clone()
+}
+
 #[test]
 fn unwinding_drops_the_shared_lock_before_the_permit() {
     let (writer, reader) = pair();
+    probe(&writer, &reader);
     let worker = reader.clone();
     let panicked = thread::spawn(move || {
         let _section = worker.section().unwrap();
+        // While the section is held, another description cannot lock exclusively.
+        let held = worker.0.probe.get().unwrap();
+        assert!(flock(&held.0, FlockOperation::NonBlockingLockExclusive).is_err());
         panic!("holder unwinds");
     })
     .join();
     assert!(panicked.is_err());
-    // Both are free: a new section starts, and after it ends the drain is immediate.
+    // At the permit's release (on unwind) the shared lock was already gone.
+    assert_eq!(released(&reader), [true]);
+    // The same order on an ordinary drop.
     drop(reader.section().unwrap());
+    assert_eq!(released(&reader), [true, true]);
     let started = Instant::now();
     let outcome = writer.revoke(Duration::from_secs(2), &mut || panic!("no fence"));
     assert_eq!(outcome, Revoked::Acknowledged);
@@ -272,41 +290,222 @@ fn local_authorizations_are_serialized_with_revocation() {
     assert!(fresh.authorize(Instant::now(), || ()).is_err());
 }
 
+/// No source lost.
+const INTACT: usize = usize::MAX;
+
+/// The five idle sources, source `i` lost once `lost` holds `i`.
+fn sources(lost: &Arc<AtomicUsize>) -> IdleSources {
+    let probe = |i: usize| -> Probe {
+        let lost = Arc::clone(lost);
+        Box::new(move || lost.load(Ordering::SeqCst) != i)
+    };
+    IdleSources {
+        actor: probe(0),
+        channel: probe(1),
+        actor_monitor: probe(2),
+        supervisor_monitor: probe(3),
+        manager: probe(4),
+    }
+}
+
+const TICK: (Duration, Duration) = (Duration::from_millis(5), Duration::from_secs(1));
+
 #[test]
-fn the_idle_loss_watch_revokes_on_loss_and_stops_on_retirement() {
-    let (writer, reader) = pair();
-    let writer = Arc::new(writer);
-    let lost = Arc::new(AtomicBool::new(false));
-    let watch = {
-        let lost = Arc::clone(&lost);
-        watch_loss(
+fn the_idle_watch_revokes_on_the_loss_of_each_required_source() {
+    let names = [
+        "actor pidfd",
+        "channel",
+        "actor monitor",
+        "supervisor monitor",
+        "manager",
+    ];
+    for (i, name) in names.into_iter().enumerate() {
+        let (writer, reader) = pair();
+        let writer = Arc::new(writer);
+        let lost = Arc::new(AtomicUsize::new(INTACT));
+        let watch = watch_loss(
             Arc::clone(&writer),
-            move || !lost.load(Ordering::SeqCst),
+            sources(&lost),
             || panic!("no fence"),
-            (Duration::from_millis(5), Duration::from_secs(1)),
+            TICK,
             Latch::default(),
         )
-        .unwrap()
-    };
-    thread::sleep(Duration::from_millis(20));
-    assert!(reader.live(), "no request in flight and nothing lost");
-    lost.store(true, Ordering::SeqCst);
-    assert_eq!(watch.join().unwrap(), Some(Revoked::Acknowledged));
-    assert!(!reader.live());
+        .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert!(reader.live(), "{name}: nothing lost yet");
+        lost.store(i, Ordering::SeqCst);
+        assert_eq!(watch.join().unwrap(), Some(Revoked::Acknowledged), "{name}");
+        assert_eq!(writer.state(), Some(GenerationState::Retired), "{name}");
+        assert!(!reader.live(), "{name}");
+    }
+}
 
+#[test]
+fn the_idle_watch_stops_on_retirement_and_shares_a_fenced_outcome() {
     let (writer, reader) = pair();
     let stop = Latch::default();
+    let lost = Arc::new(AtomicUsize::new(INTACT));
     let watch = watch_loss(
         Arc::new(writer),
-        || true,
+        sources(&lost),
         || panic!("no fence"),
-        (Duration::from_millis(5), Duration::from_secs(1)),
+        TICK,
         stop.clone(),
     )
     .unwrap();
     stop.trip();
     assert_eq!(watch.join().unwrap(), None);
     assert!(reader.live());
+
+    // A holder outlives the watch's drain: the watch fences once and the outcome is the
+    // writer's terminal one, which retirement then receives without fencing again.
+    let (writer, reader) = pair();
+    let writer = Arc::new(writer);
+    let holder = reader.section().unwrap();
+    let fenced = Arc::new(AtomicUsize::new(0));
+    let watch = {
+        let fenced = Arc::clone(&fenced);
+        watch_loss(
+            Arc::clone(&writer),
+            sources(&Arc::new(AtomicUsize::new(4))),
+            move || {
+                fenced.fetch_add(1, Ordering::SeqCst);
+            },
+            (Duration::from_millis(5), Duration::from_millis(50)),
+            Latch::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(watch.join().unwrap(), Some(Revoked::Fenced));
+    assert_eq!(fenced.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.revoked(), Some(Revoked::Fenced));
+    assert_eq!(writer.state(), Some(GenerationState::Closing));
+    assert_eq!(
+        writer.revoke(Duration::from_secs(1), &mut || panic!("shared outcome")),
+        Revoked::Fenced
+    );
+    drop(holder);
+}
+
+#[test]
+fn simultaneous_revokers_publish_monotonically_and_share_one_outcome() {
+    for _ in 0..20 {
+        let (writer, _reader) = pair();
+        let writer = Arc::new(writer);
+        let go = Arc::new(Barrier::new(5));
+        let done = Arc::new(AtomicBool::new(false));
+        let observer = {
+            let (writer, done) = (Arc::clone(&writer), Arc::clone(&done));
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    seen.push(writer.state());
+                }
+                seen.push(writer.state());
+                seen
+            })
+        };
+        let revokers: Vec<_> = (0..4)
+            .map(|_| {
+                let (writer, go) = (Arc::clone(&writer), Arc::clone(&go));
+                thread::spawn(move || {
+                    go.wait();
+                    writer.revoke(Duration::from_secs(1), &mut || panic!("no fence"))
+                })
+            })
+            .collect();
+        go.wait();
+        for revoker in revokers {
+            assert_eq!(revoker.join().unwrap(), Revoked::Acknowledged);
+        }
+        done.store(true, Ordering::SeqCst);
+        let seen = observer.join().unwrap();
+        assert!(
+            seen.iter().all(Option::is_some),
+            "an unknown word was published"
+        );
+        assert!(
+            seen.windows(2).all(|w| w[0] <= w[1]),
+            "publication went backwards: {seen:?}"
+        );
+        assert_eq!(seen.last(), Some(&Some(GenerationState::Retired)));
+    }
+}
+
+#[test]
+fn an_authorization_held_across_a_drain_timeout_never_lets_retired_publish() {
+    let (writer, reader) = pair();
+    let writer = Arc::new(writer);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(AtomicBool::new(false));
+    let inflight = {
+        let (writer, entered, release) = (
+            Arc::clone(&writer),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        );
+        thread::spawn(move || {
+            writer
+                .authorize(Instant::now() + Duration::from_secs(10), || {
+                    entered.wait();
+                    while !release.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                })
+                .unwrap();
+        })
+    };
+    entered.wait();
+    // No shared section exists, so only the serial drain can hold `Retired` back.
+    let mut fenced = 0;
+    let outcome = writer.revoke(Duration::from_millis(50), &mut || fenced += 1);
+    assert_eq!((outcome, fenced), (Revoked::Fenced, 1));
+    assert_eq!(writer.state(), Some(GenerationState::Closing));
+    assert!(!writer.settle(Duration::from_millis(50)));
+    assert_eq!(writer.state(), Some(GenerationState::Closing));
+    assert!(!reader.live());
+    release.store(true, Ordering::SeqCst);
+    inflight.join().unwrap();
+    assert!(writer.settle(Duration::from_secs(1)));
+    assert_eq!(writer.state(), Some(GenerationState::Retired));
+    assert_eq!(writer.revoked(), Some(Revoked::Fenced));
+}
+
+#[test]
+fn retirement_reaps_once_and_never_reports_an_unconfirmed_drain() {
+    let reaps = std::cell::Cell::new(0);
+    let ok = || {
+        reaps.set(reaps.get() + 1);
+        Ok(())
+    };
+    // Nothing held: revoked, reaped once, retired.
+    let (writer, _reader) = pair();
+    retire(Some(&writer), Duration::from_secs(1), ok).unwrap();
+    assert_eq!(reaps.get(), 1);
+    assert_eq!(writer.state(), Some(GenerationState::Retired));
+    // A failed subtree drain is the result, never a retirement success.
+    let (writer, _reader) = pair();
+    let failed = retire(Some(&writer), Duration::from_secs(1), || {
+        Err(anyhow::anyhow!("subtree still populated"))
+    });
+    assert!(failed.is_err());
+    // A holder the reap does not remove: fenced (the reap runs as the fence, once) and the
+    // drain stays unconfirmed, so retirement fails and `Retired` is never published.
+    reaps.set(0);
+    let (writer, reader) = pair();
+    let holder = reader.section().unwrap();
+    assert!(retire(Some(&writer), Duration::from_millis(50), ok).is_err());
+    assert_eq!(reaps.get(), 1);
+    assert_eq!(writer.state(), Some(GenerationState::Closing));
+    // Once the holder is gone the fenced revocation settles.
+    drop(holder);
+    retire(Some(&writer), Duration::from_secs(1), ok).unwrap();
+    assert_eq!(writer.state(), Some(GenerationState::Retired));
+    assert_eq!(writer.revoked(), Some(Revoked::Fenced));
+    // No generation: only the reap.
+    reaps.set(0);
+    retire(None, Duration::from_secs(1), ok).unwrap();
+    assert_eq!(reaps.get(), 1);
 }
 
 #[test]

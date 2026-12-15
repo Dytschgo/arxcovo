@@ -175,10 +175,14 @@ impl NativeLinuxFence {
             self.parts.issuer.child(&e.binding, e.key())?;
         }
         // Local publication of paused state under a shared section that revalidates the
-        // same operation; a pause conveys no permission beyond it.
+        // same operation; a pause conveys no permission beyond it. The request slot is
+        // pinned before the section; inside it every check is nonblocking, and the worker's
+        // own cancellation (distinct from the operation's latch) is sampled again after the
+        // child observation.
         let operation = request.context.as_ref();
+        let epoch = self.pin_operation(operation).ok_or(Refusal::Paused)?;
         let section = effect_section(operation).map_err(|_| Refusal::Paused)?;
-        if !same_operation(self.operation().as_ref(), operation) {
+        if !self.still_open(epoch, request) {
             return Err(Refusal::Paused);
         }
         e.paused = Some(PausedProof {
@@ -260,6 +264,11 @@ impl NativeLinuxFence {
         stored: &Cell<Option<super::super::ClockReading>>,
         connected: bool,
     ) -> Result<(Box<dyn Send>, super::fence::WriterHeld<'_>)> {
+        // The request slot is pinned before anything is held; the section's final check
+        // compares its epoch without a lock.
+        let epoch = self
+            .pin_operation(request.context.as_ref())
+            .ok_or(Refusal::Cancelled)?;
         // A1: the one-shot start fence first; unbound refuses every effect.
         let start = request.start.as_ref().ok_or(Refusal::GateClosed)?;
         let started = start.acquire().map_err(|_| Refusal::GateClosed)?;
@@ -271,10 +280,13 @@ impl NativeLinuxFence {
         }
         // Actor/issuer/writer generation: the live authority still reads the row.
         let auth = self.authority()?;
-        self.parts
-            .journal
-            .read_attempt(&e.query, &auth)?
-            .ok_or(Refusal::Ledger)?;
+        {
+            let _op = self.entered()?;
+            self.parts
+                .journal
+                .read_attempt(&e.query, &auth)?
+                .ok_or(Refusal::Ledger)?;
+        }
         e.leaf.rebind()?;
         if connected {
             let _op = self.entered()?;
@@ -285,14 +297,12 @@ impl NativeLinuxFence {
         let section = if connected {
             None
         } else {
-            let operation = request.context.as_ref();
-            let section = effect_section(operation).map_err(|_| Refusal::Cancelled)?;
-            if !same_operation(self.operation().as_ref(), operation) {
-                return Err(Refusal::Cancelled);
-            }
+            let section =
+                effect_section(request.context.as_ref()).map_err(|_| Refusal::Cancelled)?;
             Some(section)
         };
-        if request.cancel.is_cancelled() || std::time::Instant::now() >= request.deadline {
+        // Nonblocking only from here: a held section never waits on a lock.
+        if !self.still_open(epoch, request) {
             return Err(Refusal::Cancelled);
         }
         stored.set(Some(now));

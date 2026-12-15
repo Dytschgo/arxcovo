@@ -115,6 +115,36 @@ fn a_shared_cutoff_only_shortens_across_clones() {
 }
 
 #[test]
+fn the_shared_cutoff_is_lock_free_and_keeps_the_minimum_of_racing_shortenings() {
+    let (context, _) = context(Purpose::Operation, later());
+    let base = Instant::now();
+    let limits: Vec<Instant> = (1..=16_u64)
+        .map(|i| base + Duration::from_millis(100 * i))
+        .collect();
+    let earliest = limits[0];
+    std::thread::scope(|scope| {
+        for until in limits.iter().rev() {
+            let clone = context.clone();
+            let until = *until;
+            scope.spawn(move || clone.shorten(until));
+        }
+    });
+    assert_eq!(context.cutoff(), earliest);
+    // A cutoff already in the past (before the context existed) reads as expired.
+    let (past, _) = context_at(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
+    assert!(past.cutoff() <= Instant::now());
+    assert_eq!(past.check(Instant::now()), Err(ScopeFault::Expired));
+    // Shortened to before its own origin, it never reads later than that origin.
+    assert!(context.shorten(base.checked_sub(Duration::from_secs(1)).unwrap()) <= base);
+    assert_eq!(context.check(Instant::now()), Err(ScopeFault::Expired));
+}
+
+/// An operation context whose original cutoff is `cutoff`.
+fn context_at(cutoff: Instant) -> (OperationContext, Latch) {
+    context(Purpose::Operation, cutoff)
+}
+
+#[test]
 fn a_binding_permits_only_its_own_verbs() {
     let (operation, _) = context(Purpose::Operation, later());
     assert!(operation.permits(VERB_GRANT, [0; 16]));

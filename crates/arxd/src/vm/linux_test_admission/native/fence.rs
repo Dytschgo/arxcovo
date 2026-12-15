@@ -7,7 +7,10 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     io::Read,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -103,6 +106,17 @@ pub(in crate::vm) struct Shared {
     entries: Mutex<BTreeMap<AttemptKey, Arc<Mutex<GuestEntry>>>>,
     writer: Mutex<()>,
     request: Mutex<Option<RequestScope>>,
+    /// Bumped (under `request`) at every installation: a section's final check reads it
+    /// lock-free to know the request slot still holds the operation pinned before it.
+    epoch: AtomicU64,
+}
+
+#[cfg(test)]
+impl Shared {
+    /// The request slot itself, for tests that contend it.
+    pub(super) fn request_slot(&self) -> &Mutex<Option<RequestScope>> {
+        &self.request
+    }
 }
 
 /// The installed writer permit: excludes competing leaf writes and closure
@@ -191,7 +205,35 @@ impl NativeLinuxFence {
     pub(in crate::vm) fn scope_request(&self, request: Option<RequestScope>) {
         if let Ok(mut slot) = self.shared.request.lock() {
             *slot = request;
+            self.shared.epoch.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// **Before** a shared section (it locks the request slot): the slot still holds the
+    /// operation `context` (or, unregistered, none), and the slot's epoch read with it.
+    pub(super) fn pin_operation(&self, context: Option<&OperationContext>) -> Option<u64> {
+        let slot = self.shared.request.lock().ok()?;
+        let current = slot.as_ref().and_then(|request| request.context.as_ref());
+        let same = match (current, context) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
+        };
+        same.then(|| self.shared.epoch.load(Ordering::SeqCst))
+    }
+
+    /// The final check **inside** a shared section, nonblocking only (no mutex, no
+    /// `RwLock`): no request was installed since `epoch`, the worker's own cancellation
+    /// (its distinct signal) and deadline sampled now, and the operation's lock-free check.
+    pub(super) fn still_open(&self, epoch: u64, request: &RequestScope) -> bool {
+        let now = Instant::now();
+        self.shared.epoch.load(Ordering::SeqCst) == epoch
+            && !request.cancel.cancelled_now()
+            && now < request.deadline
+            && request
+                .context
+                .as_ref()
+                .is_none_or(|context| context.check(now).is_ok())
     }
 
     pub(super) fn request(&self) -> Option<RequestScope> {
@@ -289,6 +331,9 @@ impl NativeLinuxFence {
         e: &mut GuestEntry,
         tr: AttemptTransition,
     ) -> Result<AttemptRecord> {
+        // The operation stays entered through the journal call so its nested exchange
+        // keeps the operation's earliest cutoff (ADR 0101 A.5).
+        let _op = self.entered()?;
         let auth = self.authority()?;
         let (op, rev) = e.record.ok_or(Refusal::Ledger)?;
         let target = (self.parts.installation, op, rev);
@@ -305,6 +350,7 @@ impl NativeLinuxFence {
     }
 
     pub(super) fn reread(&self, e: &mut GuestEntry) -> Result<AttemptRecord> {
+        let _op = self.entered()?;
         let auth = self.authority()?;
         let rec = self.parts.journal.read_attempt(&e.query, &auth)?;
         let rec = rec.ok_or(Refusal::Ledger)?;
@@ -391,6 +437,7 @@ impl LinuxFence for NativeLinuxFence {
         {
             return Err(Refusal::Binding);
         }
+        let _op = self.entered()?;
         let found = self
             .parts
             .journal
@@ -460,6 +507,7 @@ impl LinuxFence for NativeLinuxFence {
         {
             return Err(Refusal::Binding.into());
         }
+        let _op = self.entered()?;
         let rec = self.parts.journal.reserve(&req, &self.authority()?)?;
         e.record = Some((rec.operation_id(), rec.revision));
         Ok(())

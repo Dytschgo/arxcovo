@@ -113,7 +113,11 @@ fn start_fence_unbound_refuses_go_and_cont() {
     registry.open(b, None).unwrap();
     registry.refuse_writes(b);
     registry
-        .bind(b, fx.fence(&b, OP, EffectKind::Stop))
+        .bind(
+            b,
+            fx.fence(&b, OP, EffectKind::Stop),
+            Instant::now() + Duration::from_secs(5),
+        )
         .unwrap();
     rt.block_on(async {
         let err = stream.write_all(b"system_powerdown").await.unwrap_err();

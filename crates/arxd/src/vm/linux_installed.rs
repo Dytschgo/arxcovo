@@ -40,7 +40,7 @@ use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::linux_test_installed::{
         clock::PairedClock,
-        peer::wire::PeerStream,
+        peer::{OperationContext, wire::PeerStream},
         protocol::{Frame, Scope, Session, Verb, read_frame, write_frame},
     },
     vm::{
@@ -214,8 +214,10 @@ impl ActorChannel {
     ///
     /// The frame repeats the served request's own scope (never a fabricated one); a
     /// transition carries its target revision as the expected revision. Its deadline is the
-    /// earlier of `NESTED` and the served request's deadline, the stream's own bound is
-    /// restored afterwards, and the reply must echo that scope and deadline in time.
+    /// earliest of `NESTED`, the served request's deadline and the cutoff of the operation
+    /// entered on this thread (ADR 0101 A.5: a nested exchange never outlives the operation
+    /// that issued it); the stream's own bound is restored afterwards, and the reply must echo
+    /// that scope and deadline in time.
     pub(crate) fn journal(
         &self,
         revision: Option<u64>,
@@ -232,13 +234,21 @@ impl ActorChannel {
             expected_revision: revision.unwrap_or(served.expected_revision),
             ..served
         };
+        let operation = OperationContext::current();
         let mut io = self.io();
         let now = self.now()?;
         ensure!(now < outer, "served request expired");
+        let mut limit = NESTED;
+        if let Some(op) = &operation {
+            let at = std::time::Instant::now();
+            ensure!(op.check(at).is_ok(), "journal outside its live operation");
+            limit = limit.min(op.cutoff().saturating_duration_since(at));
+        }
         let deadline = now
-            .checked_add(u64::try_from(NESTED.as_millis())?)
+            .checked_add(u64::try_from(limit.as_millis())?)
             .ok_or_else(|| anyhow::anyhow!("journal deadline overflow"))?
             .min(outer);
+        ensure!(now < deadline, "journal cutoff passed");
         let request = io.session.next(Verb::Journal, scope, deadline, body)?;
         let previous = io.stream.until();
         let bound = std::time::Instant::now() + Duration::from_millis(deadline - now);

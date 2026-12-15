@@ -216,6 +216,7 @@ impl NativeLinuxFence {
     /// actor on its own boot, so cross-boot recovery never writes one.
     pub(in crate::vm) fn recover(&mut self, query: &ReplayQuery) -> Result<Disposition> {
         self.sample()?;
+        let _op = self.entered()?;
         let auth = self.authority()?;
         let journal = &self.parts.journal;
         let rec = journal.read_attempt(query, &auth)?.ok_or(Refusal::Ledger)?;

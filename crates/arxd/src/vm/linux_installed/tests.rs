@@ -59,6 +59,68 @@ fn nested_journal_outside_a_served_request_refuses_without_io() {
     assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "nothing was written");
 }
 
+/// ADR 0101 A.5: a nested journal frame never outlives the operation entered on the actor's
+/// thread; an expired operation sends nothing at all.
+#[test]
+fn a_nested_journal_never_outlives_the_operation_entered_on_its_thread() {
+    use crate::service::linux_test_installed::peer::{Latch, OperationContext};
+    let (actor, mut service) = UnixStream::pair().unwrap();
+    let binding = Binding {
+        challenge: [1; 16],
+        installation: [2; 16],
+        boot: [3; 16],
+        invocation: [4; 16],
+    };
+    let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+    let channel = ActorChannel::new(
+        PeerStream::local(actor).unwrap(),
+        Session::new(Role::Actor, binding).unwrap(),
+        Arc::clone(&clock),
+    )
+    .unwrap();
+    let mut session = Session::new(Role::Service, binding).unwrap();
+    let start = clock.sample().unwrap().release().monotonic_ms;
+    let request = session
+        .next(
+            Verb::GuestDispose,
+            Scope::default(),
+            start + 60_000,
+            Vec::new(),
+        )
+        .unwrap();
+    write_frame(&mut service, &request).unwrap();
+    assert!(channel.next_request().unwrap().is_some());
+    let operation =
+        |cutoff| OperationContext::enrollment_only([7; 16], 7, cutoff, Arc::new(Latch::default()));
+    {
+        let expired = operation(std::time::Instant::now());
+        let _entered = expired.enter().unwrap();
+        assert!(channel.journal(None, Vec::new(), &[]).is_err());
+    }
+    service.set_nonblocking(true).unwrap();
+    let mut byte = [0; 1];
+    let err = service.read(&mut byte).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "nothing was written");
+    service.set_nonblocking(false).unwrap();
+    // A live operation ending long before `NESTED` and the served request bounds the frame.
+    let at = clock.sample().unwrap().release().monotonic_ms;
+    let live = operation(std::time::Instant::now() + Duration::from_millis(600));
+    let entered = live.enter().unwrap();
+    assert!(
+        channel.journal(None, b"{}".to_vec(), &[]).is_err(),
+        "no reply"
+    );
+    drop(entered);
+    let nested = read_frame(&mut service).unwrap();
+    assert_eq!(nested.verb, Verb::Journal);
+    assert!(
+        nested.deadline_mono_ms <= at + 601,
+        "{} > {}",
+        nested.deadline_mono_ms,
+        at + 601
+    );
+}
+
 fn effects() -> PublicEffects {
     PublicEffects::new(5, || Ok(1_000)).unwrap()
 }

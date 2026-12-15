@@ -19,7 +19,10 @@ use std::{
         fd::{BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::atomic::{AtomicIsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicIsize, AtomicU64, Ordering},
+    },
     thread,
 };
 
@@ -37,6 +40,10 @@ fn me() -> Sender {
     }
 }
 
+/// A census interleaving: told whether the census runs inside an entered operation context,
+/// `true` once it is done.
+type CensusHook = Box<dyn FnMut(bool) -> bool + Send>;
+
 /// A registered link over a real sealed generation cell: the census can be refused outright
 /// or after a number of passes, and the supervisor side can revoke.
 pub(crate) struct TestLink {
@@ -45,6 +52,13 @@ pub(crate) struct TestLink {
     latch: Latch,
     /// Census passes left before it refuses; negative is unlimited.
     passes: AtomicIsize,
+    /// How long each census takes, in milliseconds.
+    stall: AtomicU64,
+    /// Runs at the start of every census, told whether it runs inside an entered operation
+    /// context, until it returns `true` (a test's interleaving point).
+    hook: Mutex<Option<CensusHook>>,
+    /// Whether each census ran inside an entered operation context.
+    entered: Mutex<Vec<bool>>,
 }
 
 impl TestLink {
@@ -56,7 +70,26 @@ impl TestLink {
             reader,
             latch: Latch::default(),
             passes: AtomicIsize::new(-1),
+            stall: AtomicU64::new(0),
+            hook: Mutex::new(None),
+            entered: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Each census takes `ms` milliseconds from now on.
+    pub(crate) fn census_stall(&self, ms: u64) {
+        self.stall.store(ms, Ordering::SeqCst);
+    }
+
+    /// Runs `hook` at the start of each census, with whether that census runs inside an
+    /// entered operation context, until it returns `true`.
+    pub(crate) fn at_census(&self, hook: impl FnMut(bool) -> bool + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Whether each census so far ran inside an entered operation context, in order.
+    pub(crate) fn census_trace(&self) -> Vec<bool> {
+        self.entered.lock().unwrap().clone()
     }
 
     /// The supervisor revokes the generation (no holder may remain).
@@ -104,6 +137,15 @@ impl LinkAuthority for TestLink {
     }
 
     fn census(&self) -> Result<()> {
+        let entered = OperationContext::current().is_some();
+        self.entered.lock().unwrap().push(entered);
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(mut hook) = hook
+            && !hook(entered)
+        {
+            *self.hook.lock().unwrap() = Some(hook);
+        }
+        thread::sleep(Duration::from_millis(self.stall.load(Ordering::SeqCst)));
         // Positive: one more pass is spent; zero: refused; negative: unlimited.
         let pass = self
             .passes
@@ -273,6 +315,63 @@ fn the_registry_wait_is_bounded_by_the_original_cutoff() {
     let _entered = op.enter().unwrap();
     let guard = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
     assert!(guard.lock(&poisoned).is_err());
+}
+
+#[test]
+fn a_shorter_first_use_bounds_every_later_use_wait_and_lock() {
+    let link = TestLink::new();
+    let _registered = install_test_link(link.clone());
+    let op = link.operation(ATTEMPT, soon());
+    let _entered = op.enter().unwrap();
+    // The first use folds its own 2 s limit into the shared operation.
+    let entry = Instant::now();
+    let first = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
+    let shared = op.cutoff();
+    assert!(shared <= entry + EXCHANGE_LIMIT + Duration::from_millis(50) && shared < soon());
+    first.complete(ISSUER).unwrap();
+    // A later, longer one never extends it.
+    thread::sleep(Duration::from_millis(30));
+    let later = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
+    assert_eq!(op.cutoff(), shared);
+    // A nested exchange then shortens the shared operation; the later use's registry wait
+    // ends there, not at its own entry + 2 s.
+    let nested = Instant::now() + Duration::from_millis(80);
+    op.shorten(nested);
+    let registry = Mutex::new(());
+    let holder = registry.lock().unwrap();
+    let started = Instant::now();
+    assert!(later.lock(&registry).is_err());
+    assert!(Instant::now() >= nested && started.elapsed() < Duration::from_secs(1));
+    drop(holder);
+    // Past the cutoff even an uncontended lock refuses: the acquired lock is checked too.
+    assert!(later.lock(&registry).is_err());
+    assert!(registry.try_lock().is_ok(), "the refused lock was released");
+}
+
+#[test]
+fn expiry_during_the_final_census_refuses_the_completed_use_and_the_section() {
+    let link = TestLink::new();
+    let _registered = install_test_link(link.clone());
+    let op = link.operation(ATTEMPT, Instant::now() + Duration::from_millis(150));
+    let entered = op.enter().unwrap();
+    let guard = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
+    // The final census starts in time but ends after the cutoff.
+    link.census_stall(300);
+    assert!(guard.complete(ISSUER).is_err());
+    drop(entered);
+    link.census_stall(0);
+    let section_op = link.operation(ATTEMPT, Instant::now() + Duration::from_millis(150));
+    link.census_stall(300);
+    assert!(effect_section(Some(&section_op)).is_err());
+    link.census_stall(0);
+    // Untouched, the same steps pass.
+    let fine = link.operation(ATTEMPT, soon());
+    let _entered = fine.enter().unwrap();
+    ChildUse::begin(ISSUER, ATTEMPT)
+        .unwrap()
+        .complete(ISSUER)
+        .unwrap();
+    assert!(effect_section(Some(&fine)).is_ok());
 }
 
 #[test]

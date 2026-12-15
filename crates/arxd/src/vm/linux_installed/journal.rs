@@ -346,6 +346,28 @@ pub(crate) struct GuestJournalServer {
     queries: Mutex<HashMap<BootIdentity, ReplayQuery>>,
 }
 
+/// The served request's own attempt as the service set its scope: `(vm, boot)`. The nested
+/// frame's scope is already bound to that request by the service session, so this is local
+/// service state, never the actor's word.
+#[derive(Clone, Copy)]
+struct Served {
+    vm: Id,
+    boot: Id,
+}
+
+impl Served {
+    fn of(scope: &Scope) -> Self {
+        Self {
+            vm: scope.operation,
+            boot: scope.transaction,
+        }
+    }
+
+    fn names(self, boot: &BootIdentity) -> bool {
+        boot.vm.vm_id == self.vm && boot.boot_id == self.boot
+    }
+}
+
 /// The exact descriptor role a call may carry: one leaf with `Reserve`, one pidfd with
 /// `BirthRecorded`, none with anything else.
 fn roles_match(call: &JournalCall, fds: usize) -> bool {
@@ -405,6 +427,27 @@ impl GuestJournalServer {
         Ok(rec.filter(|r| r.boot == *boot).map(|r| r.phase))
     }
 
+    /// `target` is the service ledger's own record of the served attempt: a remembered query
+    /// for exactly that boot reads a record with that installation and operation. Another
+    /// attempt's record never authorizes, whatever revision it shares.
+    fn serves(&self, served: Served, target: (Id, Id, i64)) -> bool {
+        let candidates: Vec<ReplayQuery> = self
+            .queries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|q| served.names(&q.boot))
+            .cloned()
+            .collect();
+        candidates.iter().any(|q| {
+            matches!(
+                self.ledger.journal.read_attempt(q, &self.ledger.auth),
+                Ok(Some(rec)) if rec.boot == q.boot
+                    && (rec.installation, rec.operation_id()) == (target.0, target.1)
+            )
+        })
+    }
+
     fn phase(&self, boot: &BootIdentity) -> Option<AttemptPhase> {
         let q = self
             .queries
@@ -415,7 +458,11 @@ impl GuestJournalServer {
         self.read_phase(&q, boot).ok().flatten()
     }
 
-    fn transition(&self, received: Instant, tr: WireTransition) -> AdmitResult<AttemptTransition> {
+    fn transition(
+        &self,
+        (received, served): (Instant, Served),
+        tr: WireTransition,
+    ) -> AdmitResult<AttemptTransition> {
         Ok(match tr {
             WireTransition::LeafConfigured => AttemptTransition::LeafConfigured,
             WireTransition::SpawnIntent => AttemptTransition::SpawnIntent,
@@ -433,6 +480,9 @@ impl GuestJournalServer {
             WireTransition::Quarantine(b) => AttemptTransition::Quarantine(b),
             WireTransition::Closed(route, q, report) => {
                 let q = query(*q)?;
+                if !served.names(&q.boot) {
+                    return Err(Refusal::Binding);
+                }
                 self.remember(&q);
                 let rec = self
                     .ledger
@@ -459,9 +509,17 @@ impl GuestJournalServer {
 
     /// Validates, checks the reserved leaf, applies with the service's own authority and only
     /// then registers the leaf.
-    fn reserve(&self, r: wire::WireReserve, leaf: OwnedFd) -> AdmitResult<JournalReply> {
+    fn reserve(
+        &self,
+        served: Served,
+        r: wire::WireReserve,
+        leaf: OwnedFd,
+    ) -> AdmitResult<JournalReply> {
         let (j, a) = (&self.ledger.journal, &*self.ledger.auth);
         let r = reserve(r)?;
+        if !served.names(&r.query.boot) {
+            return Err(Refusal::Binding);
+        }
         self.remember(&r.query);
         if !self.leaves.leaf_matches(&leaf, r.leaf) {
             return Err(Refusal::Hierarchy);
@@ -481,11 +539,14 @@ impl GuestJournalServer {
 
     fn transit(
         &self,
-        received: Instant,
+        (received, served): (Instant, Served),
         (target, reconcile, tr): ((Id, Id, i64), bool, WireTransition),
         pidfd: Option<OwnedFd>,
     ) -> AdmitResult<JournalReply> {
         let (j, a) = (&self.ledger.journal, &*self.ledger.auth);
+        if !self.serves(served, target) {
+            return Err(Refusal::Binding);
+        }
         let key = (target.0, target.1);
         let birth = match &tr {
             WireTransition::BirthRecorded(child) => Some(*child),
@@ -497,7 +558,7 @@ impl GuestJournalServer {
         {
             return Err(Refusal::Child);
         }
-        let tr = self.transition(received, tr)?;
+        let tr = self.transition((received, served), tr)?;
         let rec = if reconcile {
             j.reconcile(target, a, tr)
         } else {
@@ -514,7 +575,12 @@ impl GuestJournalServer {
         Ok(JournalReply::Record(Some(Box::new(rec))))
     }
 
-    fn apply(&self, received: Instant, call: JournalCall, mut fds: Vec<OwnedFd>) -> JournalReply {
+    fn apply(
+        &self,
+        at: (Instant, Served),
+        call: JournalCall,
+        mut fds: Vec<OwnedFd>,
+    ) -> JournalReply {
         if !roles_match(&call, fds.len()) {
             return JournalReply::Refused;
         }
@@ -534,20 +600,23 @@ impl GuestJournalServer {
             JournalCall::Reserve(r) => fds
                 .pop()
                 .ok_or(Refusal::Hierarchy)
-                .and_then(|leaf| self.reserve(*r, leaf)),
+                .and_then(|leaf| self.reserve(at.1, *r, leaf)),
             JournalCall::Transition {
                 target,
                 reconcile,
                 tr,
-            } => self.transit(received, (target, reconcile, tr), fds.pop()),
+            } => self.transit(at, (target, reconcile, tr), fds.pop()),
         };
         outcome.unwrap_or(JournalReply::Refused)
     }
 }
 
 impl GuestJournalServer {
-    /// A transition must name exactly the expected revision its frame carries; every call
-    /// runs only before the cutoff and under the generation's live authorization.
+    /// A transition must name exactly the expected revision its frame carries and the served
+    /// request's own attempt; a reservation must be that attempt's. Every call runs only
+    /// before the cutoff (the earliest of the request's and its operation's, as the frame
+    /// carries it), including while queued behind the generation's live authorization, and
+    /// its reply is refused once that cutoff passed.
     fn apply_bound(
         &self,
         received: Instant,
@@ -564,7 +633,7 @@ impl GuestJournalServer {
         let mut reply = None;
         let authorized = self.ledger.live.authorize(cutoff, &mut || {
             if let Some((call, fds)) = once.take() {
-                reply = Some(self.apply(received, call, fds));
+                reply = Some(self.apply((received, Served::of(scope)), call, fds));
             }
         });
         match reply {

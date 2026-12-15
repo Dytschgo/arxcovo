@@ -25,6 +25,7 @@ use super::{
     EXCHANGE_LIMIT, OperationBinding, OperationContext, Purpose,
     generation::Section,
     registered::{LinkAuthority, Refused, registered_link},
+    shortened,
 };
 use std::{
     sync::{Arc, Mutex, MutexGuard, TryLockError},
@@ -103,13 +104,17 @@ pub(crate) struct ChildUse {
     attempt: [u8; 16],
     context: Option<OperationContext>,
     link: Option<Arc<dyn LinkAuthority>>,
-    cutoff: Instant,
+    /// This use's own limit, `entry + EXCHANGE_LIMIT`, already folded into the operation's
+    /// shared cutoff (only it bounds a context-free test use).
+    own: Instant,
     done: bool,
 }
 
 impl ChildUse {
     /// Binds the entered operation to `issuer` (its address while borrowed) and `attempt`
-    /// (the spawn attempt ID the child verb carries) before any scope read or wait.
+    /// (the spawn attempt ID the child verb carries) before any scope read or wait. The
+    /// operation's **shared** cutoff is shortened to `min(enclosing, entry + 2 s)`, so every
+    /// later exchange, wait and use of the operation keeps the earliest limit.
     ///
     /// # Errors
     ///
@@ -117,30 +122,49 @@ impl ChildUse {
     /// attempt, registration, generation or issuer, an expired, cancelled or revoked
     /// context, or a failed census. The operation is cancelled.
     pub(crate) fn begin(issuer: usize, attempt: [u8; 16]) -> Result<Self, Refused> {
-        let entry = Instant::now();
+        let own = shortened(None, Instant::now(), EXCHANGE_LIMIT);
         let context = OperationContext::current();
-        let cutoff = context
-            .as_ref()
-            .map_or(entry + EXCHANGE_LIMIT, OperationContext::cutoff);
+        if let Some(context) = &context {
+            context.shorten(own);
+        }
         let guard = Self {
             issuer,
             attempt,
             context,
             link: registered_link(),
-            cutoff,
+            own,
             done: false,
         };
         guard.valid(issuer)?;
         Ok(guard)
     }
 
-    fn valid(&self, issuer: usize) -> Result<(), Refused> {
+    /// The earliest limit now: the operation's shared cutoff (which nested exchanges may
+    /// have shortened since) and this use's own.
+    fn cutoff(&self) -> Instant {
+        self.context
+            .as_ref()
+            .map_or(self.own, |context| context.cutoff().min(self.own))
+    }
+
+    /// Before the earliest limit, sampled now, and the context still valid now.
+    fn in_time(&self) -> Result<(), Refused> {
         let now = Instant::now();
-        if issuer != self.issuer || issuer == 0 || now >= self.cutoff {
+        if now >= self.cutoff() {
             return Err(Refused);
         }
+        match &self.context {
+            Some(context) => context.check(now).map_err(refused),
+            None => Ok(()),
+        }
+    }
+
+    fn valid(&self, issuer: usize) -> Result<(), Refused> {
+        if issuer != self.issuer || issuer == 0 {
+            return Err(Refused);
+        }
+        self.in_time()?;
         if let Some(context) = &self.context {
-            context.check(now).map_err(refused)?;
             let binding = context.binding();
             if binding.purpose != Purpose::Operation || binding.attempt != self.attempt {
                 return Err(Refused);
@@ -149,20 +173,23 @@ impl ChildUse {
         }
         match (&self.link, &self.context) {
             (Some(link), Some(context)) => {
-                check_bound(link.as_ref(), context, now)?;
+                check_bound(link.as_ref(), context, Instant::now())?;
                 link.census().map_err(refused)?;
-                generation_live(link.as_ref())
+                generation_live(link.as_ref())?;
             }
-            (Some(_), None) => Err(Refused),
+            (Some(_), None) => return Err(Refused),
             #[cfg(test)]
-            (None, _) => Ok(()),
+            (None, _) => {}
             #[cfg(not(test))]
-            (None, _) => Err(Refused),
+            (None, _) => return Err(Refused),
         }
+        // Time and the context again, sampled after the final census.
+        self.in_time()
     }
 
-    /// Locks `registry` without an unbounded wait: the original cutoff and the operation's
-    /// cancellation and revocation end the wait; a poisoned lock refuses.
+    /// Locks `registry` without an unbounded wait: the operation's earliest cutoff and its
+    /// cancellation and revocation end the wait, and an acquired lock is refused (and
+    /// released) if they ended meanwhile; a poisoned lock refuses.
     ///
     /// # Errors
     ///
@@ -170,17 +197,15 @@ impl ChildUse {
     pub(crate) fn lock<'m, T>(&self, registry: &'m Mutex<T>) -> Result<MutexGuard<'m, T>, Refused> {
         loop {
             match registry.try_lock() {
-                Ok(guard) => return Ok(guard),
+                Ok(guard) => {
+                    self.in_time()?;
+                    return Ok(guard);
+                }
                 Err(TryLockError::Poisoned(_)) => return Err(Refused),
                 Err(TryLockError::WouldBlock) => {
-                    let now = Instant::now();
-                    if now >= self.cutoff {
-                        return Err(Refused);
-                    }
-                    if let Some(context) = &self.context {
-                        context.check(now).map_err(refused)?;
-                    }
-                    std::thread::sleep(SLICE.min(self.cutoff - now));
+                    self.in_time()?;
+                    let left = self.cutoff().saturating_duration_since(Instant::now());
+                    std::thread::sleep(SLICE.min(left));
                 }
             }
         }
@@ -188,7 +213,8 @@ impl ChildUse {
 
     /// After the complete child proof exists: the same issuer, the same context still
     /// entered on this thread, unexpired, uncancelled and unrevoked, and the registration's
-    /// live census and generation. The provisional proof is returned only on success.
+    /// live census and generation, with time sampled again after that census. The
+    /// provisional proof is returned only on success.
     ///
     /// # Errors
     ///

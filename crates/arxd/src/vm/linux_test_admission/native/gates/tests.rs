@@ -15,6 +15,7 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicUsize, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -653,32 +654,137 @@ fn a_registered_go_and_resume_run_through_the_fenced_monitor() {
     l.reap();
 }
 
+/// Where each census of one registered `Resume` intent runs: inside the entered operation
+/// (the child observation's use guard) or not (the fenced QMP polls and the publication
+/// section), from an unwithdrawn baseline run.
+fn resume_census_trace() -> Vec<bool> {
+    let (mut l, link, _installed) = live_op(0x7f, script(0));
+    let before = link.census_trace().len();
+    l.resume_intent().unwrap();
+    let trace = link.census_trace().split_off(before);
+    l.reap();
+    trace
+}
+
 #[test]
 fn withdrawal_at_any_prelaunch_poll_or_publication_leaves_no_pause() {
-    let mut refusals = 0;
-    for passes in 0..10_u8 {
-        let (mut l, link, _installed) = live_op(0x61 + passes, script(0));
-        link.census_passes(isize::from(passes));
+    let trace = resume_census_trace();
+    assert!(trace.contains(&true), "the child observation: {trace:?}");
+    assert_eq!(
+        trace.first(),
+        Some(&false),
+        "the prelaunch polls: {trace:?}"
+    );
+    assert_eq!(trace.last(), Some(&false), "the publication: {trace:?}");
+    // Withdrawn at census `n`: an entered census is the child row (`Child`), every other
+    // one the handshake or the publication (`Paused`); past the last, the pause publishes.
+    for n in 0..=trace.len() {
+        let (mut l, link, _installed) = live_op(0x80 + u8::try_from(n).unwrap(), script(0));
+        link.census_passes(isize::try_from(n).unwrap());
         let paused = l.resume_intent();
         let published = l
             .rig
             .with(|e| (e.paused.is_some(), e.paused_operation.is_some()));
-        match paused {
-            Ok(()) => assert_eq!(published, (true, true), "{passes}"),
-            Err(reason) => {
-                // The handshake or publication refuses as `Paused`, the child row as `Child`.
-                assert!(
-                    matches!(reason, Refusal::Paused | Refusal::Child),
-                    "{passes}"
-                );
-                assert_eq!(published, (false, false), "{passes}");
-                refusals += 1;
-            }
-        }
+        let expected = match trace.get(n) {
+            None => Ok(()),
+            Some(true) => Err(Refusal::Child),
+            Some(false) => Err(Refusal::Paused),
+        };
+        assert_eq!(paused, expected, "census {n} of {trace:?}");
+        let pause = expected.is_ok();
+        assert_eq!(published, (pause, pause), "census {n}");
         assert_eq!(l.conts(), 0);
         l.reap();
     }
-    assert!(refusals > 0);
+}
+
+#[test]
+fn the_worker_cancelled_during_the_child_observation_publishes_no_pause() {
+    let (mut l, link, _installed) = live_op(0x78, script(0));
+    let cancel = l.rig.fence.request().unwrap().cancel;
+    link.at_census(move |entered| {
+        if entered {
+            cancel.cancel();
+        }
+        entered
+    });
+    // The child row itself still answers (the worker's signal is not the operation's latch);
+    // the publication samples the signal again and refuses.
+    assert_eq!(l.resume_intent(), Err(Refusal::Paused));
+    assert!(
+        l.rig
+            .with(|e| e.paused.is_none() && e.paused_operation.is_none())
+    );
+    assert_eq!(l.conts(), 0);
+    l.reap();
+}
+
+/// A start fence whose guard reports its drop, after the guarded `sendmsg`.
+struct Reporting {
+    acquired: AtomicU32,
+    dropped: std::sync::Mutex<mpsc::Sender<()>>,
+}
+
+struct Report(mpsc::Sender<()>);
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl WriteFence for Reporting {
+    fn acquire(&self) -> io::Result<Box<dyn Send>> {
+        self.acquired.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Report(self.dropped.lock().unwrap().clone())))
+    }
+}
+
+#[test]
+fn a_contended_request_slot_never_blocks_the_final_check_inside_the_go_section() {
+    let (mut rig, child, peer) = ready(Rig::new(0x79));
+    let (link, _installed, op) = registered(&rig);
+    let (report, dropped) = mpsc::channel();
+    let start = Arc::new(Reporting {
+        acquired: AtomicU32::new(0),
+        dropped: std::sync::Mutex::new(report),
+    });
+    rig.scope_op(Route::Force, Some(start.clone()), 5_000, Some(op));
+    rig.fence.journal_gate(&child, Gate::Exec).unwrap();
+    // At the GO section's own census (inside the start fence, outside an entered context),
+    // another thread takes the request slot and keeps it until the GO's guard dropped.
+    let shared = Arc::clone(&rig.fence.shared);
+    let (held, outcome) = (Arc::new(std::sync::Barrier::new(2)), mpsc::channel());
+    let mut holder = Some((shared, held, dropped, outcome.0));
+    let fenced = Arc::clone(&start);
+    link.at_census(move |entered| {
+        if entered || fenced.acquired.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let Some((shared, held, dropped, outcome)) = holder.take() else {
+            return true;
+        };
+        let taken = Arc::clone(&held);
+        std::thread::spawn(move || {
+            let slot = shared.request_slot().lock().unwrap();
+            taken.wait();
+            let sent = dropped.recv_timeout(Duration::from_secs(3)).is_ok();
+            drop(slot);
+            outcome.send(sent).unwrap();
+        });
+        held.wait();
+        true
+    });
+    let sent = rig.fence.release_gate(&child, Gate::Exec, permit());
+    assert_eq!(
+        outcome.1.recv_timeout(Duration::from_secs(10)),
+        Ok(true),
+        "the GO was sent and its guard dropped while the request slot was held"
+    );
+    assert!(matches!(sent, Dispatch::Sent(_)));
+    assert_eq!(guest_go_count(peer.as_fd()), 1);
+    assert_eq!(start.acquired.load(Ordering::SeqCst), 1);
+    rig.fx.issuer.signal_registered(rig.key).unwrap();
 }
 
 #[test]
