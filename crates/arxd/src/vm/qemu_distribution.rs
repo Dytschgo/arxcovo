@@ -100,6 +100,21 @@ pub struct EnrolledLinuxDistribution(LinuxDistributionPin);
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 impl EnrolledLinuxDistribution {
+    /// The authenticated service has already matched its enrolled receipt. Only
+    /// the exact supported profile may be returned to its installed actor.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(in crate::vm) fn from_service_profile(
+        profile: &super::linux_installed::ServiceProfile,
+    ) -> Option<Self> {
+        (profile.name() == ARCH_LINUX_X86_64_KVM.distribution)
+            .then_some(Self(ARCH_LINUX_X86_64_KVM))
+    }
+
     /// Match the complete receipt to the size and digest from trusted
     /// enrollment, then check its distribution, package, release, machine
     /// and accelerator fields. Additional receipt fields are covered by

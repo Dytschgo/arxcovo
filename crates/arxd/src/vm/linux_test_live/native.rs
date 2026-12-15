@@ -144,7 +144,10 @@ impl NativeGuestCustody {
         // Every pre-`cont` monitor write/flush poll takes this operation's shared section.
         self.fences.open(boot, side.operation())?;
         let fenced = Box::new(FencedStream::new(monitor, boot, self.fences.clone()));
-        let distribution = self.parts.producers.distribution(&side.binding()?)?;
+        let distribution = {
+            let _entered = side.entered()?;
+            self.parts.producers.distribution(&side.binding()?)?
+        };
         side.attach_monitor(MonitorSlot::new(self.handle.clone(), distribution, fenced))?;
         LinuxTest::<NativeLinuxFence>::resume(session)?;
         let qmp = side.take_running().ok_or(Refusal::Paused)?;

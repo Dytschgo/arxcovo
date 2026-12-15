@@ -26,6 +26,15 @@ use crate::vm::{Clock, Id, VmController, paths::FileIdentity, template::linux_pr
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm) use tests::with_offline_fixture;
 const INC_STATX: u32 = libc::STATX_INO | libc::STATX_BTIME | libc::STATX_MNT_ID_UNIQUE;
 const ROLES: [(Leaf, u32); 3] = [
     (Leaf::Seed, 0o400),
@@ -179,7 +188,7 @@ pub(in crate::vm) const fn installed_producer_unavailable() -> GuestStorageError
 enum StorageBackend<'a, 'w> {
     Native(&'w StorageWriter<'a, NativeWriter<'a>>),
     #[cfg(test)]
-    Test(&'w tests::TestStorageBackend),
+    Test(&'w tests::TestStorageBackend<'a>),
 }
 pub(in crate::vm) struct GuestStorage<'a, 'w> {
     backend: StorageBackend<'a, 'w>,

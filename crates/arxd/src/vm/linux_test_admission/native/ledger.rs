@@ -118,12 +118,27 @@ impl<'a> GuestLedger<'a> {
         q: &ReplayQuery,
         auth: &LedgerAuthority,
     ) -> Result<Option<AttemptRecord>> {
-        q.validate()?;
-        self.store
+        Self::read_records(self.store, auth, Some(q))
+    }
+
+    /// Evidence calls after journal initialization do not need a schema write.
+    /// Even calls without a query verify the current writer binding and epoch.
+    pub(super) fn read_records(
+        store: &VmStore,
+        auth: &LedgerAuthority,
+        query: Option<&ReplayQuery>,
+    ) -> Result<Option<AttemptRecord>> {
+        if let Some(q) = query {
+            q.validate()?;
+        }
+        store
             .read_only(|db| {
                 if let Err(e) = verify_current_authority(db, auth) {
                     return Ok(Err(e));
                 }
+                let Some(q) = query else {
+                    return Ok(Ok(None));
+                };
                 if q.owner != auth.scope.identity().owner {
                     return Ok(Err(Refusal::Binding));
                 }

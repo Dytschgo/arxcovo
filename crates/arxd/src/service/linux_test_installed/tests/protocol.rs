@@ -253,3 +253,49 @@ fn a_reply_never_outlives_its_request_deadline() {
     service.accept(&exact, NOW + 4).unwrap();
     assert!(service.awaiting.is_empty());
 }
+
+#[test]
+fn nested_evidence_requires_unit_headers_and_retires_each_pending_slot() {
+    for (verb, reply, tag) in [
+        (Verb::Produce, Verb::ProduceReply, 26),
+        (Verb::Media, Verb::MediaReply, 28),
+    ] {
+        let (mut service, mut actor) = pair();
+        let valid = Scope {
+            writer_generation: 1,
+            expected_revision: 1,
+            ..scope()
+        };
+        for _ in 0..=MAX_PENDING {
+            let request = actor.next(verb, valid, NOW + 1, vec![1]).unwrap();
+            assert_eq!(request.encode().unwrap()[5], tag);
+            for bad in [
+                Scope {
+                    writer_generation: 2,
+                    ..valid
+                },
+                Scope {
+                    expected_revision: 2,
+                    ..valid
+                },
+            ] {
+                assert!(
+                    service
+                        .accept(
+                            &Frame {
+                                scope: bad,
+                                ..request.clone()
+                            },
+                            NOW
+                        )
+                        .is_err()
+                );
+            }
+            assert!(service.accept(&request, NOW + 1).is_err());
+            service.accept(&request, NOW).unwrap();
+            let response = service.next(reply, valid, NOW + 1, vec![]).unwrap();
+            assert_eq!(response.encode().unwrap()[5], tag + 1);
+            actor.accept(&response, NOW).unwrap();
+        }
+    }
+}

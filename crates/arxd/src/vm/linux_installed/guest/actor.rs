@@ -5,21 +5,18 @@
 
 use super::{GuestCall, GuestReply, READY_FRAME_MAX};
 use crate::{
-    mcp::vm::linux_test_run::{
-        BootIdentity, GracefulStop, OfflineTestVm, ReadinessChallenge, TestVmLiveBackend,
-    },
+    mcp::vm::linux_test_run::{BootIdentity, GracefulStop, ReadinessChallenge, TestVmLiveBackend},
     service::linux_test_installed::protocol::{Frame, Verb},
     vm::{
         Id,
         linux_installed::{
-            ActorChannel, ActorEnv, GuestLinks, effect_kind, journal::ActorJournalProxy,
-            kernel::ActorCgroup, producers::ActorGuestProducers,
+            ActorChannel, ActorEnv, GuestLinks, effect_kind,
+            journal::{ActorJournalProxy, RecordsProxy},
+            kernel::ActorCgroup,
+            producers::ActorGuestProducers,
         },
         linux_test_admission::{
-            Binding, HeldImmutable, Refusal, Result as AdmitResult, VerityRole,
-            native::{
-                FenceParts, GuestMedia, GuestMediaSource, GuestProducers, UnavailableGuestProducers,
-            },
+            native::{FenceParts, GuestProducers, UnavailableGuestProducers},
             owner_custody::InstalledIssuer,
         },
         linux_test_live::{
@@ -32,30 +29,10 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
-    ffi::CString,
-    fs::File,
     sync::{Arc, PoisonError},
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant as TokioInstant};
-
-/// Fails every media request: verity media and the enrolled launcher arrive with F-3e.
-struct NoMedia;
-
-impl GuestMediaSource for NoMedia {
-    fn held_immutable(&self, _: &Binding, _: VerityRole) -> AdmitResult<(HeldImmutable, File)> {
-        Err(Refusal::GateClosed)
-    }
-    fn birth_media(&self, _: &Binding) -> AdmitResult<GuestMedia> {
-        Err(Refusal::GateClosed)
-    }
-    fn launcher(&self, _: &Binding) -> AdmitResult<(File, Vec<CString>)> {
-        Err(Refusal::GateClosed)
-    }
-    fn dispose(&self, _: &OfflineTestVm) -> AdmitResult<bool> {
-        Err(Refusal::GateClosed)
-    }
-}
 
 /// The actor fence for a pushed wire grant: only a grant of exactly `kind` whose boot and
 /// operation are this boot is accepted into `PublicEffects`; anything else is refused before
@@ -87,13 +64,14 @@ pub(in crate::vm::linux_installed) struct ActorGuest {
 impl ActorGuest {
     /// Must run inside the Tokio runtime that drives QMP for this custody.
     /// The actor-local producers (clock, child, cgroup root, watchdog) are real over the held
-    /// hierarchy; the service-record producers are the F-3f seam and refuse until composed.
+    /// hierarchy. Records and held media come from the service over the same nested lane.
     pub(in crate::vm::linux_installed) fn open(
         issuer: Arc<InstalledIssuer>,
         channel: ActorChannel,
         env: &ActorEnv,
         (effects, links, cgroup): (PublicEffects, GuestLinks, Option<Arc<ActorCgroup>>),
     ) -> Result<Self> {
+        let records = Arc::new(RecordsProxy::new(channel.clone(), Arc::clone(&issuer)));
         let journal = Arc::new(ActorJournalProxy::new(
             channel,
             env.invocation,
@@ -103,7 +81,7 @@ impl ActorGuest {
             Some(cgroup) => Arc::new(ActorGuestProducers::new(
                 Arc::clone(&env.clock),
                 cgroup,
-                Arc::new(UnavailableGuestProducers),
+                records.clone(),
             )),
             None => Arc::new(UnavailableGuestProducers),
         };
@@ -114,7 +92,7 @@ impl ActorGuest {
             installation: env.installation,
             principal: env.principal.clone(),
         };
-        let (custody, fences) = NativeGuestCustody::open(parts, Arc::new(NoMedia))
+        let (custody, fences) = NativeGuestCustody::open(parts, records)
             .map_err(|r| anyhow::anyhow!("guest custody refused: {r:?}"))?;
         Ok(Self {
             backend: LiveBackend::new(custody)?,

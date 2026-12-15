@@ -47,7 +47,7 @@ use std::{
 };
 
 /// Most descriptors a lane frame may carry on its first byte (`lane.rs` `MAX_FDS`).
-pub(crate) const MAX_FDS: usize = 2;
+pub(crate) const MAX_FDS: usize = 6;
 
 fn refused(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what)
@@ -381,11 +381,7 @@ impl PeerStream {
             stream: self.stream.try_clone()?,
             sender: self.sender,
             until: self.until,
-            peer: self
-                .peer
-                .as_ref()
-                .map(|peer| peer.try_clone())
-                .transpose()?,
+            peer: self.peer.as_ref().map(OwnedFd::try_clone).transpose()?,
         })
     }
 

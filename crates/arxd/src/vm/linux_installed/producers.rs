@@ -4,12 +4,14 @@
 //! cgroup root is the held delegated hierarchy, and the watchdog kills exactly the attempt leaf.
 //! Facts that come from the service's protected records (subject, query, binding, reservation,
 //! host and idle samples, network receipt, distribution) and from storage custody (writer,
-//! storage sample, media) are supplied by the constructor's `service` producer; F-3f composes
-//! those from the service's guest ledger and F-3e from storage custody. Until then that
-//! producer refuses, so admission refuses before any effect.
+//! storage sample, media) use the nested records proxy. Missing service producers
+//! refuse admission before any effect.
 #![forbid(unsafe_code)]
 
-use super::kernel::{self, ActorCgroup, LeafWatchdog};
+use super::{
+    journal::RecordsProxy,
+    kernel::{self, ActorCgroup, LeafWatchdog},
+};
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::linux_test_installed::clock::PairedClock,
@@ -33,14 +35,14 @@ use std::sync::Arc;
 pub(super) struct ActorGuestProducers {
     clock: Arc<PairedClock>,
     cgroup: Arc<ActorCgroup>,
-    service: Arc<dyn GuestProducers>,
+    service: Arc<RecordsProxy>,
 }
 
 impl ActorGuestProducers {
     pub(super) fn new(
         clock: Arc<PairedClock>,
         cgroup: Arc<ActorCgroup>,
-        service: Arc<dyn GuestProducers>,
+        service: Arc<RecordsProxy>,
     ) -> Self {
         Self {
             clock,
@@ -104,7 +106,7 @@ impl GuestProducers for ActorGuestProducers {
         Ok(Arc::new(LeafWatchdog::new(Arc::clone(&self.cgroup), leaf)))
     }
     fn media(&self) -> Result<Arc<dyn GuestMediaSource>> {
-        self.service.media()
+        Ok(self.service.clone())
     }
     fn cgroup_root(&self, _: &Binding) -> Result<CgroupRootCandidate> {
         self.cgroup.root_candidate().map_err(|_| Refusal::Hierarchy)

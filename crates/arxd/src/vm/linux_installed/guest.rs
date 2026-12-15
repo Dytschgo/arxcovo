@@ -98,7 +98,7 @@ impl StorageSettlement for UnsettledStorage {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-enum GuestCall {
+pub(super) enum GuestCall {
     Start {
         boot: BootIdentity,
         grant: Vec<u8>,
@@ -126,7 +126,7 @@ enum GuestCall {
 }
 
 impl GuestCall {
-    const fn verb(&self) -> Verb {
+    pub(super) const fn verb(&self) -> Verb {
         match self {
             Self::Start { .. } => Verb::GuestStart,
             Self::Ready { .. } => Verb::GuestReady,
