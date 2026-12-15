@@ -115,6 +115,8 @@ struct End {
     creds: Credentials,
     clock: Arc<AtomicU64>,
     peer_dead: Arc<AtomicBool>,
+    /// Advance the fake clock only once the receiver has fixed its deadline.
+    advance_on_receive: Option<u64>,
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -126,6 +128,7 @@ impl End {
             creds,
             clock: Arc::clone(clock),
             peer_dead: Arc::default(),
+            advance_on_receive: None,
             sent: Arc::default(),
         }
     }
@@ -140,6 +143,9 @@ impl End {
 
 impl Channel for End {
     fn receive(&mut self, cutoff_ms: u64) -> Result<Packet> {
+        if let Some(now) = self.advance_on_receive.take() {
+            self.clock.store(now, Ordering::SeqCst);
+        }
         let wait = Instant::now() + Duration::from_secs(10);
         let mut queues = self
             .wire
@@ -829,16 +835,11 @@ fn a_duplicate_record_10_refuses_before_any_ack() {
 fn a_paused_actor_times_out_and_retires() {
     let rig = Rig::new();
     let mut sup = rig.sup();
-    let clock = Arc::clone(&rig.clock);
-    // The actor never answers; the monotonic clock passes the cutoff.
-    let pause = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(50));
-        clock.store(OPEN, Ordering::SeqCst);
-    });
+    // The actor never answers. Advance time only after record 10 was sent.
+    sup.end.advance_on_receive = Some(OPEN);
     let error = enrolled()
         .run(&mut sup, &session(), ACTOR, OPEN)
         .unwrap_err();
-    pause.join().unwrap();
     assert!(error.to_string().contains("cutoff"), "{error}");
     assert_eq!(sup.end.sent().len(), 1);
     assert_eq!(sup.counts.retired(), 1);
@@ -866,13 +867,8 @@ fn a_paused_actor_times_out_and_retires() {
     let rig = Rig::new();
     let mut act = rig.act();
     let mut phase = enrolled_actor(&mut act, view(&session()));
-    let clock = Arc::clone(&rig.clock);
-    let pause = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(50));
-        clock.store(NOW + PHASE_LIMIT_MS, Ordering::SeqCst);
-    });
+    act.end.advance_on_receive = Some(NOW + PHASE_LIMIT_MS);
     let error = phase.answer(&mut act, SUPERVISOR).unwrap_err();
-    pause.join().unwrap();
     assert!(error.to_string().contains("cutoff"), "{error}");
     assert_eq!(act.counts.retired(), 1);
 }

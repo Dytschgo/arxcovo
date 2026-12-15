@@ -35,8 +35,8 @@ use crate::{
             Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
             generation::{self, GenerationWriter},
             registered::{
-                MANAGER_BUDGET, PairAuthority, PairFacts, PhaseTwo, manager_confirm, manager_cutoff,
-                socket_live,
+                MANAGER_BUDGET, PairAuthority, PairFacts, PhaseTwo, manager_confirm,
+                manager_cutoff, socket_live,
             },
             supervisor_pins, supervisor_task, unit_cgroup,
             wire::peer_credentials,

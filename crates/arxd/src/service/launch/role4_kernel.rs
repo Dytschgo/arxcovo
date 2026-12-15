@@ -22,7 +22,8 @@ use crate::service::{
             generation::{GenerationReader, link_revocation},
             lock_until,
             registered::{
-                LinkAuthority, LinkFacts, MANAGER_BUDGET, PhaseTwo, manager_cutoff, publish_link, socket_live,
+                LinkAuthority, LinkFacts, MANAGER_BUDGET, PhaseTwo, manager_cutoff, publish_link,
+                socket_live,
             },
             unit_cgroup,
             wire::peer_credentials,

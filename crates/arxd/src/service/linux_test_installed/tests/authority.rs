@@ -76,9 +76,9 @@ struct Fixture {
     on_revalidate: Option<OnRevalidate>,
 }
 
-struct FixturePair(Fixture);
+struct FixturePair<'c>(&'c Fixture);
 
-impl PairAuthority for FixturePair {
+impl PairAuthority for FixturePair<'_> {
     fn facts(&self) -> PairFacts {
         PairFacts {
             owner: owner(),
@@ -253,13 +253,16 @@ fn accept(
     route: &ActorRoute,
     fixture: &Fixture,
     deployment: &dyn Fn() -> Result<DeploymentNow>,
-) -> Result<ProvisionalSession> {
-    route.accept_registered(
-        Box::new(FixturePair(fixture.clone())),
-        deployment,
-        &Arc::default(),
-        Ok,
-    )
+) -> Result<()> {
+    thread::scope(|scope| {
+        route.accept_registered(
+            scope,
+            Box::new(FixturePair(fixture)),
+            deployment,
+            &Arc::default(),
+            |_| Ok(()),
+        )
+    })
 }
 
 #[test]
@@ -421,9 +424,10 @@ fn provisional_with(
     let (tx, rx) = mpsc::channel();
     let (go, wait) = mpsc::channel();
     let actor = thread::spawn(move || full_actor(&path, auth_request, &wait, &tx));
-    let refused = route
-        .accept_registered(
-            Box::new(FixturePair(fixture.clone())),
+    let refused = thread::scope(|scope| {
+        route.accept_registered(
+            scope,
+            Box::new(FixturePair(fixture)),
             &|| Ok(LIVE),
             stop,
             |mut session| {
@@ -440,8 +444,9 @@ fn provisional_with(
                     .map(drop)
             },
         )
-        .err()
-        .unwrap();
+    })
+    .err()
+    .unwrap();
     let refused = format!("{refused:#}");
     assert!(refused.contains("no registration channel"), "{refused}");
     assert!(
@@ -787,12 +792,15 @@ fn cancelled_open_retires_its_listener_without_enrolling() {
         clock: clock(),
     };
     let fixture = Fixture::default();
-    let result = route.accept_registered(
-        Box::new(FixturePair(fixture.clone())),
-        &|| Ok(LIVE),
-        &Arc::new(AtomicBool::new(true)),
-        Ok,
-    );
+    let result = thread::scope(|scope| {
+        route.accept_registered(
+            scope,
+            Box::new(FixturePair(&fixture)),
+            &|| Ok(LIVE),
+            &Arc::new(AtomicBool::new(true)),
+            |_| Ok(()),
+        )
+    });
     if !getuid().is_root() {
         assert!(result.is_err_and(|error| error.to_string() == "TEST open cancelled"));
     }
@@ -871,24 +879,41 @@ fn ready_for(ten: &[u8]) -> Vec<u8> {
 
 /// One full provisional session (its grant read already served) over a fixture pair with
 /// a registration channel.
-struct Open {
+struct Open<'c> {
     route: ActorRoute,
-    session: ProvisionalSession,
+    session: ProvisionalSession<'c>,
     lanes: thread::JoinHandle<Seen>,
 }
 
-fn open_provisional(base: &Path, fixture: &Fixture) -> Open {
-    open_provisional_then(base, fixture, Box::new(|_| {}))
+fn open_provisional<'c>(
+    scope: &'c thread::Scope<'c, '_>,
+    base: &Path,
+    fixture: &'c Fixture,
+) -> Open<'c> {
+    open_provisional_then(scope, base, fixture, Box::new(|_| {}))
 }
 
 /// As [`open_provisional`], the actor running `after` on its lanes after its grant read.
-fn open_provisional_then(base: &Path, fixture: &Fixture, after: AfterGrant) -> Open {
+fn open_provisional_then<'c>(
+    scope: &'c thread::Scope<'c, '_>,
+    base: &Path,
+    fixture: &'c Fixture,
+    after: AfterGrant,
+) -> Open<'c> {
     let route = route(base);
     let path = socket(base);
     let (tx, rx) = mpsc::channel();
     let (go, wait) = mpsc::channel();
     let lanes = thread::spawn(move || actor_then(&path, grant_request(1), &wait, &tx, after));
-    let session = accept(&route, fixture, &|| Ok(LIVE)).unwrap();
+    let session = route
+        .accept_registered(
+            scope,
+            Box::new(FixturePair(fixture)),
+            &|| Ok(LIVE),
+            &Arc::default(),
+            Ok,
+        )
+        .unwrap();
     go.send(()).unwrap();
     // The grant-only responder served the actor's issuer-open read before record 10.
     rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -899,7 +924,7 @@ fn open_provisional_then(base: &Path, fixture: &Fixture, after: AfterGrant) -> O
     }
 }
 
-impl Open {
+impl Open<'_> {
     fn issuer_ready(
         &mut self,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
@@ -924,62 +949,64 @@ fn issuer_ready_binds_this_provisional_session_and_the_join_stays_closed() {
     let tmp = crate::service::application::tests::private_temp();
     let fixture = Fixture::default();
     let far = registration_pair(&fixture);
-    let mut open = open_provisional(tmp.path(), &fixture);
-    let (published, epoch_bound) = (open.session.record, open.session.epoch);
-    let actor = thread::spawn(move || {
-        let ten = receive_ten(&far);
-        net::send(&far, &ready_for(&ten), &[]).unwrap();
-        (ten, far)
-    });
-    let started = crate::service::launch::issuer_ready::kernel::monotonic_ms().unwrap();
-    let proof = open
-        .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
-        .unwrap();
-    let (ten, far) = actor.join().unwrap();
-    let b = *proof.bound();
-    assert_eq!(
-        decode_challenge(&ten).unwrap(),
-        b,
-        "record 10 binds the proof"
-    );
-    assert_ne!(b.challenge, [0; 32]);
-    let s = b.session;
-    assert_eq!((s.transcript, s.generation), (TRANSCRIPT, GENERATION));
-    assert_eq!(s.service.id, INVOCATION, "the manager invocation");
-    assert_eq!(s.actor.id, LAUNCH, "the registered launch ID");
-    assert_eq!(s.service.birth, birth_id(me().pid + 1, 9));
-    assert_eq!(s.actor.birth, birth_id(me().pid, 77));
-    assert_eq!(
-        (s.enrollment, s.issuer_epoch, s.writer_epoch),
-        (published.enrollment, published.issuer_epoch, WRITER)
-    );
-    assert_eq!(s.enrolled_epoch, epoch_bound);
-    assert!(b.cutoff_ms > started && b.cutoff_ms <= started + 5_000 + 1_000);
-    assert!(
-        !fixture.retired.load(Ordering::SeqCst),
-        "a proof retires nothing"
-    );
+    thread::scope(|scope| {
+        let mut open = open_provisional(scope, tmp.path(), &fixture);
+        let (published, epoch_bound) = (open.session.record, open.session.epoch);
+        let actor = thread::spawn(move || {
+            let ten = receive_ten(&far);
+            net::send(&far, &ready_for(&ten), &[]).unwrap();
+            (ten, far)
+        });
+        let started = crate::service::launch::issuer_ready::kernel::monotonic_ms().unwrap();
+        let proof = open
+            .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+            .unwrap();
+        let (ten, far) = actor.join().unwrap();
+        let b = *proof.bound();
+        assert_eq!(
+            decode_challenge(&ten).unwrap(),
+            b,
+            "record 10 binds the proof"
+        );
+        assert_ne!(b.challenge, [0; 32]);
+        let s = b.session;
+        assert_eq!((s.transcript, s.generation), (TRANSCRIPT, GENERATION));
+        assert_eq!(s.service.id, INVOCATION, "the manager invocation");
+        assert_eq!(s.actor.id, LAUNCH, "the registered launch ID");
+        assert_eq!(s.service.birth, birth_id(me().pid + 1, 9));
+        assert_eq!(s.actor.birth, birth_id(me().pid, 77));
+        assert_eq!(
+            (s.enrollment, s.issuer_epoch, s.writer_epoch),
+            (published.enrollment, published.issuer_epoch, WRITER)
+        );
+        assert_eq!(s.enrolled_epoch, epoch_bound);
+        assert!(b.cutoff_ms > started && b.cutoff_ms <= started + 5_000 + 1_000);
+        assert!(
+            !fixture.retired.load(Ordering::SeqCst),
+            "a proof retires nothing"
+        );
 
-    let refused = open.session.join_readiness(proof).err().unwrap();
-    assert_eq!(refused.to_string(), JOIN_CLOSED);
-    assert!(
-        fixture.retired.load(Ordering::SeqCst),
-        "the closed join retires"
-    );
-    drop(open.route);
-    let seen = open.lanes.join().unwrap();
-    assert_eq!(decode_enrolled(&seen.body).unwrap().0, epoch_bound);
-    assert_eq!(
-        seen.after, 0,
-        "no request, grant or heartbeat after the join"
-    );
-    assert!(
-        matches!(
-            net::receive(&far, MAX_LEN, 0, RecvFlags::empty()),
-            Err(net::RecvError::Eof)
-        ),
-        "no second record 10, then the channel closes"
-    );
+        let refused = open.session.join_readiness(proof).err().unwrap();
+        assert_eq!(refused.to_string(), JOIN_CLOSED);
+        assert!(
+            fixture.retired.load(Ordering::SeqCst),
+            "the closed join retires"
+        );
+        drop(open.route);
+        let seen = open.lanes.join().unwrap();
+        assert_eq!(decode_enrolled(&seen.body).unwrap().0, epoch_bound);
+        assert_eq!(
+            seen.after, 0,
+            "no request, grant or heartbeat after the join"
+        );
+        assert!(
+            matches!(
+                net::receive(&far, MAX_LEN, 0, RecvFlags::empty()),
+                Err(net::RecvError::Eof)
+            ),
+            "no second record 10, then the channel closes"
+        );
+    });
 }
 
 #[test]
@@ -991,20 +1018,28 @@ fn an_unsolicited_registration_record_before_10_retires() {
     let fixture = Fixture::default();
     let far = registration_pair(&fixture);
     net::send(&far, b"early record", &[]).unwrap();
-    let mut open = open_provisional(tmp.path(), &fixture);
-    let error = open
-        .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
-        .unwrap_err();
-    assert!(error.to_string().contains("unsolicited"), "{error:#}");
-    assert!(fixture.retired.load(Ordering::SeqCst));
-    assert_eq!(open.close().after, 0);
-    assert!(
-        matches!(
-            net::receive(&far, MAX_LEN, 0, RecvFlags::empty()),
-            Err(net::RecvError::Eof)
-        ),
-        "no record 10"
-    );
+    thread::scope(|scope| {
+        let mut open = open_provisional(scope, tmp.path(), &fixture);
+        let error = open
+            .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(error.to_string().contains("unsolicited"), "{error:#}");
+        assert!(fixture.retired.load(Ordering::SeqCst));
+        let again = open
+            .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(again.to_string(), "issuer-ready is one-shot");
+        assert_eq!(open.close().after, 0);
+        // The supervisor closed with the early record unread. Linux can report
+        // ECONNRESET instead of EOF. Any packet or a still-open socket fails.
+        assert!(
+            matches!(
+                net::receive(&far, MAX_LEN, 0, RecvFlags::DONTWAIT),
+                Err(net::RecvError::Eof | net::RecvError::Os(rustix::io::Errno::CONNRESET))
+            ),
+            "no record 10"
+        );
+    });
 }
 
 /// Runs Phase 2 against a far end that answers record 10 with `reply`; returns the
@@ -1037,20 +1072,22 @@ fn refused_with(
         ..Fixture::default()
     };
     let far = registration_pair(&fixture);
-    let mut open = open_provisional(tmp.path(), &fixture);
-    let actor = thread::spawn(move || {
-        let ten = receive_ten(&far);
-        armed.store(true, Ordering::SeqCst);
-        reply(&far, &ten);
-        replied.send(()).unwrap();
-        far
-    });
-    let error = open.issuer_ready(deployment, stop).unwrap_err();
-    let far = actor.join().unwrap();
-    let retired = fixture.retired.load(Ordering::SeqCst);
-    assert_eq!(open.close().after, 0, "nothing after the refusal");
-    drop(far);
-    (format!("{error:#}"), retired)
+    thread::scope(|scope| {
+        let mut open = open_provisional(scope, tmp.path(), &fixture);
+        let actor = thread::spawn(move || {
+            let ten = receive_ten(&far);
+            armed.store(true, Ordering::SeqCst);
+            reply(&far, &ten);
+            replied.send(()).unwrap();
+            far
+        });
+        let error = open.issuer_ready(deployment, stop).unwrap_err();
+        let far = actor.join().unwrap();
+        let retired = fixture.retired.load(Ordering::SeqCst);
+        assert_eq!(open.close().after, 0, "nothing after the refusal");
+        drop(far);
+        (format!("{error:#}"), retired)
+    })
 }
 
 #[test]
@@ -1148,20 +1185,25 @@ fn a_paused_actor_retires_at_the_bounded_cutoff() {
 }
 
 /// Phase 2 to a proof over a far end that answers once; returns the far end.
-fn proven(fixture: &Fixture, base: &Path) -> (Open, IssuerReadyProof, OwnedFd) {
-    proven_then(fixture, base, Box::new(|_| {}), None)
+fn proven<'c>(
+    scope: &'c thread::Scope<'c, '_>,
+    fixture: &'c Fixture,
+    base: &Path,
+) -> (Open<'c>, IssuerReadyProof, OwnedFd) {
+    proven_then(scope, fixture, base, Box::new(|_| {}), None)
 }
 
 /// As [`proven`], the actor running `after` on its lanes after its grant read, and the
 /// provisional window (and so the proof's cutoff) shortened to `window`.
-fn proven_then(
-    fixture: &Fixture,
+fn proven_then<'c>(
+    scope: &'c thread::Scope<'c, '_>,
+    fixture: &'c Fixture,
     base: &Path,
     after: AfterGrant,
     window: Option<Duration>,
-) -> (Open, IssuerReadyProof, OwnedFd) {
+) -> (Open<'c>, IssuerReadyProof, OwnedFd) {
     let far = registration_pair(fixture);
-    let mut open = open_provisional_then(base, fixture, after);
+    let mut open = open_provisional_then(scope, base, fixture, after);
     if let Some(window) = window {
         open.session.until = Instant::now() + window;
     }
@@ -1177,29 +1219,53 @@ fn proven_then(
 }
 
 #[test]
+fn missing_registration_still_consumes_the_one_shot() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    thread::scope(|scope| {
+        let mut open = open_provisional(scope, tmp.path(), &fixture);
+        let stop = AtomicBool::new(false);
+        let first = open.issuer_ready(&|| Ok(LIVE), &stop).unwrap_err();
+        assert_eq!(
+            first.to_string(),
+            "no registration channel for issuer-ready"
+        );
+        assert!(fixture.retired.load(Ordering::SeqCst));
+        let again = open.issuer_ready(&|| Ok(LIVE), &stop).unwrap_err();
+        assert_eq!(again.to_string(), "issuer-ready is one-shot");
+        assert_eq!(open.close().after, 0);
+    });
+}
+
+#[test]
 fn issuer_ready_is_one_shot() {
     if getuid().is_root() {
         return;
     }
     let tmp = crate::service::application::tests::private_temp();
     let fixture = Fixture::default();
-    let (mut open, _proof, far) = proven(&fixture, tmp.path());
-    let again = open
-        .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
-        .unwrap_err();
-    assert!(again.to_string().contains("one-shot"), "{again:#}");
-    assert!(
-        fixture.retired.load(Ordering::SeqCst),
-        "a second run retires"
-    );
-    assert_eq!(open.close().after, 0);
-    assert!(
-        matches!(
-            net::receive(&far, MAX_LEN, 0, RecvFlags::empty()),
-            Err(net::RecvError::Eof)
-        ),
-        "no second record 10"
-    );
+    thread::scope(|scope| {
+        let (mut open, _proof, far) = proven(scope, &fixture, tmp.path());
+        let again = open
+            .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(again.to_string(), "issuer-ready is one-shot");
+        assert!(
+            fixture.retired.load(Ordering::SeqCst),
+            "a second run retires"
+        );
+        assert_eq!(open.close().after, 0);
+        assert!(
+            matches!(
+                net::receive(&far, MAX_LEN, 0, RecvFlags::empty()),
+                Err(net::RecvError::Eof)
+            ),
+            "no second record 10"
+        );
+    });
 }
 
 #[test]
@@ -1210,20 +1276,22 @@ fn stray_data_or_hangup_after_the_ack_fails_the_join_and_retires() {
     for stray in [true, false] {
         let tmp = crate::service::application::tests::private_temp();
         let fixture = Fixture::default();
-        let (open, proof, far) = proven(&fixture, tmp.path());
-        if stray {
-            net::send(&far, b"stray", &[]).unwrap();
-        } else {
-            drop(far);
-        }
-        let refused = open.session.join_readiness(proof).err().unwrap();
-        assert!(
-            format!("{refused:#}").contains("record after 11"),
-            "{stray}: {refused:#}"
-        );
-        assert!(fixture.retired.load(Ordering::SeqCst));
-        drop(open.route);
-        assert_eq!(open.lanes.join().unwrap().after, 0);
+        thread::scope(|scope| {
+            let (open, proof, far) = proven(scope, &fixture, tmp.path());
+            if stray {
+                net::send(&far, b"stray", &[]).unwrap();
+            } else {
+                drop(far);
+            }
+            let refused = open.session.join_readiness(proof).err().unwrap();
+            assert!(
+                format!("{refused:#}").contains("record after 11"),
+                "{stray}: {refused:#}"
+            );
+            assert!(fixture.retired.load(Ordering::SeqCst));
+            drop(open.route);
+            assert_eq!(open.lanes.join().unwrap().after, 0);
+        });
     }
 }
 
@@ -1290,25 +1358,28 @@ fn a_lane_or_the_responder_lost_before_the_proof_refuses_it() {
         let far = registration_pair(&fixture);
         let (cue, wait) = mpsc::channel();
         let (lost, gone) = mpsc::channel();
-        let mut open = open_provisional_then(tmp.path(), &fixture, loss.after(wait, lost));
-        let actor = thread::spawn(move || {
-            let ten = receive_ten(&far);
-            cue.send(()).unwrap();
-            gone.recv_timeout(Duration::from_secs(10)).unwrap();
-            net::send(&far, &ready_for(&ten), &[]).unwrap();
-            far
+        thread::scope(|scope| {
+            let mut open =
+                open_provisional_then(scope, tmp.path(), &fixture, loss.after(wait, lost));
+            let actor = thread::spawn(move || {
+                let ten = receive_ten(&far);
+                cue.send(()).unwrap();
+                gone.recv_timeout(Duration::from_secs(10)).unwrap();
+                net::send(&far, &ready_for(&ten), &[]).unwrap();
+                far
+            });
+            let error = open
+                .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+                .unwrap_err();
+            let far = actor.join().unwrap();
+            let error = format!("{error:#}");
+            assert!(error.contains(loss.refusal()), "{loss:?}: {error}");
+            assert!(!error.contains(JOIN_CLOSED), "{loss:?}: {error}");
+            assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
+            assert!(open.session.ready.is_none(), "{loss:?}: no bound session");
+            assert_eq!(open.close().after, 0, "{loss:?}: nothing after the refusal");
+            drop(far);
         });
-        let error = open
-            .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
-            .unwrap_err();
-        let far = actor.join().unwrap();
-        let error = format!("{error:#}");
-        assert!(error.contains(loss.refusal()), "{loss:?}: {error}");
-        assert!(!error.contains(JOIN_CLOSED), "{loss:?}: {error}");
-        assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
-        assert!(open.session.ready.is_none(), "{loss:?}: no bound session");
-        assert_eq!(open.close().after, 0, "{loss:?}: nothing after the refusal");
-        drop(far);
     }
 }
 
@@ -1325,17 +1396,20 @@ fn a_lane_or_the_responder_lost_after_the_proof_fails_the_join() {
         let fixture = Fixture::default();
         let (cue, wait) = mpsc::channel();
         let (lost, gone) = mpsc::channel();
-        let (open, proof, far) = proven_then(&fixture, tmp.path(), loss.after(wait, lost), None);
-        assert!(!fixture.retired.load(Ordering::SeqCst), "{loss:?}: minted");
-        cue.send(()).unwrap();
-        gone.recv_timeout(Duration::from_secs(10)).unwrap();
-        let refused = format!("{:#}", open.session.join_readiness(proof).err().unwrap());
-        assert!(refused.contains(loss.refusal()), "{loss:?}: {refused}");
-        assert!(!refused.contains(JOIN_CLOSED), "{loss:?}: {refused}");
-        assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
-        drop(open.route);
-        assert_eq!(open.lanes.join().unwrap().after, 0, "{loss:?}");
-        drop(far);
+        thread::scope(|scope| {
+            let (open, proof, far) =
+                proven_then(scope, &fixture, tmp.path(), loss.after(wait, lost), None);
+            assert!(!fixture.retired.load(Ordering::SeqCst), "{loss:?}: minted");
+            cue.send(()).unwrap();
+            gone.recv_timeout(Duration::from_secs(10)).unwrap();
+            let refused = format!("{:#}", open.session.join_readiness(proof).err().unwrap());
+            assert!(refused.contains(loss.refusal()), "{loss:?}: {refused}");
+            assert!(!refused.contains(JOIN_CLOSED), "{loss:?}: {refused}");
+            assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
+            drop(open.route);
+            assert_eq!(open.lanes.join().unwrap().after, 0, "{loss:?}");
+            drop(far);
+        });
     }
 }
 
@@ -1375,28 +1449,31 @@ fn what_changes_during_the_join_revalidation_is_an_invalid_proof() {
             ..Fixture::default()
         };
         let window = expire.then_some(Duration::from_millis(1_500));
-        let (open, proof, far) = proven_then(&fixture, tmp.path(), Box::new(|_| {}), window);
-        *stray.lock().unwrap() = Some(far.try_clone().unwrap());
-        let now_ms = crate::service::launch::issuer_ready::kernel::monotonic_ms().unwrap();
-        let cutoff =
-            Instant::now() + Duration::from_millis(proof.bound().cutoff_ms.saturating_sub(now_ms));
-        armed.store(true, Ordering::SeqCst);
-        let refused = format!("{:#}", open.session.join_readiness(proof).err().unwrap());
-        let until = bounded.lock().unwrap().expect("the join revalidated");
-        assert!(
-            until <= cutoff + Duration::from_millis(5),
-            "the manager wait is bounded by the proof's cutoff"
-        );
-        let expected = if expire {
-            "issuer-ready cutoff"
-        } else {
-            "record after 11"
-        };
-        assert!(refused.contains(expected), "{expire}: {refused}");
-        assert!(!refused.contains(JOIN_CLOSED), "{expire}: {refused}");
-        assert!(fixture.retired.load(Ordering::SeqCst));
-        drop(open.route);
-        assert_eq!(open.lanes.join().unwrap().after, 0);
-        drop(far);
+        thread::scope(|scope| {
+            let (open, proof, far) =
+                proven_then(scope, &fixture, tmp.path(), Box::new(|_| {}), window);
+            *stray.lock().unwrap() = Some(far.try_clone().unwrap());
+            let now_ms = crate::service::launch::issuer_ready::kernel::monotonic_ms().unwrap();
+            let cutoff = Instant::now()
+                + Duration::from_millis(proof.bound().cutoff_ms.saturating_sub(now_ms));
+            armed.store(true, Ordering::SeqCst);
+            let refused = format!("{:#}", open.session.join_readiness(proof).err().unwrap());
+            let until = bounded.lock().unwrap().expect("the join revalidated");
+            assert!(
+                until <= cutoff + Duration::from_millis(5),
+                "the manager wait is bounded by the proof's cutoff"
+            );
+            let expected = if expire {
+                "issuer-ready cutoff"
+            } else {
+                "record after 11"
+            };
+            assert!(refused.contains(expected), "{expire}: {refused}");
+            assert!(!refused.contains(JOIN_CLOSED), "{expire}: {refused}");
+            assert!(fixture.retired.load(Ordering::SeqCst));
+            drop(open.route);
+            assert_eq!(open.lanes.join().unwrap().after, 0);
+            drop(far);
+        });
     }
 }

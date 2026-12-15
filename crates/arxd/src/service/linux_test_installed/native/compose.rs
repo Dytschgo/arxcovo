@@ -182,9 +182,11 @@ impl StagedRoute {
         // records 10–11) over its retained registration channel, then the join, which needs
         // PR D's B2 service witness and always refuses in C5: nothing below runs in C5. The
         // refusal carries every cleanup outcome (responder, pair, listener).
-        let joined = route.accept_registered(pair, &deployment, opening_stop, |mut provisional| {
-            let ready = route.issuer_ready(&mut provisional, &deployment, opening_stop)?;
-            provisional.join_readiness(ready)
+        let joined = std::thread::scope(|scope| {
+            route.accept_registered(scope, pair, &deployment, opening_stop, |mut provisional| {
+                let ready = route.issuer_ready(&mut provisional, &deployment, opening_stop)?;
+                provisional.join_readiness(ready)
+            })
         });
         let session = match joined {
             Ok(session) => Arc::new(session),
@@ -250,12 +252,12 @@ fn registered_pair(launch: &LaunchPins) -> Result<Box<dyn PairAuthority>> {
 
 /// The native route refuses a closed stock activation before looking up the staged route
 /// configuration, the registered pair, or listener and installation lock names.
-fn bind_actor_route(
+fn bind_actor_route<'c>(
     base: &Path,
     state: &Path,
     clock: &Arc<PairedClock>,
-    config: impl FnOnce() -> Result<(RouteConfig, Box<dyn PairAuthority>)>,
-) -> Result<(ActorRoute, [u8; 16], Box<dyn PairAuthority>)> {
+    config: impl FnOnce() -> Result<(RouteConfig, Box<dyn PairAuthority + 'c>)>,
+) -> Result<(ActorRoute, [u8; 16], Box<dyn PairAuthority + 'c>)> {
     require_actor_launch()?;
     let (config, mut pair) = config()?;
     let boot = config.boot;

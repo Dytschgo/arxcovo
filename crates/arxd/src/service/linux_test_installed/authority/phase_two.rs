@@ -38,14 +38,14 @@ use std::{
 };
 
 /// The provisional session's services to Phase 2.
-struct Bridge<'a> {
+struct Bridge<'a, 'c> {
     route: &'a ActorRoute,
-    session: &'a mut ProvisionalSession,
+    session: &'a mut ProvisionalSession<'c>,
     deployment: &'a dyn Fn() -> Result<DeploymentNow>,
     stop: &'a AtomicBool,
 }
 
-impl SupervisorSide for Bridge<'_> {
+impl SupervisorSide for Bridge<'_, '_> {
     fn channel(&mut self) -> Result<&mut dyn Channel> {
         self.session.channel()
     }
@@ -94,7 +94,7 @@ impl ActorRoute {
     /// No registration channel, a second run, or any refused check, with any cleanup failure.
     pub(crate) fn issuer_ready(
         &self,
-        session: &mut ProvisionalSession,
+        session: &mut ProvisionalSession<'_>,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
         stop: &AtomicBool,
     ) -> Result<IssuerReadyProof> {
@@ -114,7 +114,6 @@ impl ActorRoute {
             actor,
             open,
         );
-        session.phase = Some(phase);
         if proof.is_ok() {
             session.ready = Some(bound);
         }
@@ -123,7 +122,9 @@ impl ActorRoute {
 }
 
 /// Takes the one-shot phase and the registration channel and assembles the bound session.
-fn prepare(s: &mut ProvisionalSession) -> Result<(SupervisorPhase, Session, Credentials, u64)> {
+fn prepare(s: &mut ProvisionalSession<'_>) -> Result<(SupervisorPhase, Session, Credentials, u64)> {
+    // Consume the latch before any fallible preparation. Neither success nor
+    // retirement restores it, even if the channel was never handed off.
     let phase = s.phase.take().context("issuer-ready is one-shot")?;
     let pair = s.pair.as_ref().context("registered pair retired")?;
     let (facts, handoff) = with_pair(pair, s.until, |pair| {
@@ -159,7 +160,7 @@ fn prepare(s: &mut ProvisionalSession) -> Result<(SupervisorPhase, Session, Cred
     Ok((phase, bound, actor, open))
 }
 
-impl ProvisionalSession {
+impl ProvisionalSession<'_> {
     fn channel(&mut self) -> Result<&mut dyn Channel> {
         let channel = self
             .registration

@@ -78,7 +78,7 @@ pub(crate) struct ActorSession {
     epoch: u64,
     invocation: [u8; 16],
     actor_pid: u32,
-    pub(super) authority: Option<AuthorityLane>,
+    pub(super) authority: Option<AuthorityLane<'static>>,
 }
 
 impl ActorSession {

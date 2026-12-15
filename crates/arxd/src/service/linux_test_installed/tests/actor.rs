@@ -302,6 +302,7 @@ mod native_tests {
                 None,
             )?;
             sockopt::set_socket_passcred(&near, true)?;
+            sockopt::set_socket_passcred(&far, true)?;
             if self.early {
                 arxcovo_b1::net::send(&far, &[0; CHALLENGE_LEN], &[])?;
             }
@@ -634,15 +635,18 @@ mod native_tests {
             0,
             "no control Hello"
         );
+        // The actor refused without consuming the queued challenge. Linux can
+        // reset that socket on close. No packet (even an empty one) may precede it.
         assert!(
             matches!(
                 arxcovo_b1::net::receive(
                     &far,
                     crate::service::launch::issuer_ready::MAX_LEN,
                     0,
-                    rustix::net::RecvFlags::empty()
+                    rustix::net::RecvFlags::DONTWAIT
                 ),
-                Err(arxcovo_b1::net::RecvError::Eof)
+                Err(arxcovo_b1::net::RecvError::Eof
+                    | arxcovo_b1::net::RecvError::Os(rustix::io::Errno::CONNRESET))
             ),
             "no record 11, then the channel closes"
         );
