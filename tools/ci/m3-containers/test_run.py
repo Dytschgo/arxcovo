@@ -2,7 +2,9 @@
 
 from contextlib import contextmanager, nullcontext
 import errno
+import ast
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -130,7 +132,8 @@ class FixtureTests(unittest.TestCase):
             }
 
             @contextmanager
-            def opened(path, *_args, **_kwargs):
+            def opened(path, _owners, limit, **options):
+                limits[path.name] = (limit, options.get("executable", False))
                 data, stamp = files[path.name]
                 yield io.BytesIO(data), SimpleNamespace(st_size=len(data), st_mtime_ns=stamp)
 
@@ -138,7 +141,10 @@ class FixtureTests(unittest.TestCase):
                  patch.object(fixture, "remaining", return_value=10):
                 return fixture.select_anchor_probe(str(target), work, 1001, proofs, identity, 100)
 
+        limits = {}
         self.assertEqual(select([link, finish]), (executable, hashlib.sha256(raw_elf).hexdigest()))
+        # ADR 0037 A5: the unoptimized arxd library test binary is 269,116,488 bytes.
+        self.assertEqual(limits[executable.name], (512*fixture.MIB, True))
         for rows, changes, category in (
             ([link, link, finish], {}, "anchor-build-messages"),
             ([{**link, "target": {"name": "arxd", "kind": ["bin"]}}, finish], {}, "anchor-build-messages"),
@@ -149,6 +155,46 @@ class FixtureTests(unittest.TestCase):
         ):
             with self.subTest(category=category), self.assertRaisesRegex(fixture.Refusal, category):
                 select(rows, **changes)
+
+    def test_binary_artifacts_open_up_to_512_mib(self):
+        self.assertEqual(fixture.BINARY_BYTES, 512*fixture.MIB)
+
+        class Admitted(Exception):
+            pass
+
+        def opened(size, mode=stat.S_IFREG | 0o755):
+            metadata = SimpleNamespace(st_mode=mode, st_uid=0, st_nlink=1, st_size=size)
+            path = SimpleNamespace(lstat=lambda: metadata)
+            # The POSIX-only open flags are absent on Windows unit-test hosts.
+            with patch.object(fixture, "plain_path", return_value=path), \
+                 patch.object(fixture.os, "O_NOFOLLOW", 0, create=True), \
+                 patch.object(fixture.os, "O_NONBLOCK", 0, create=True), \
+                 patch.object(fixture.os, "O_CLOEXEC", 0, create=True), \
+                 patch.object(fixture.os, "open", side_effect=Admitted) as open_:
+                with fixture.open_artifact(path, (0, 1001), fixture.BINARY_BYTES, executable=True):
+                    pass
+            return open_
+
+        for size in (256*fixture.MIB + 1, 269_116_488, 512*fixture.MIB):
+            with self.subTest(admitted=size), self.assertRaises(Admitted):
+                opened(size)
+        for size in (0, 512*fixture.MIB + 1):
+            with self.subTest(refused=size), self.assertRaisesRegex(fixture.Refusal, "^artifact-type-size$"):
+                opened(size)
+
+    def test_rootfs_stages_daemon_and_anchor_under_binary_bound(self):
+        # Staging must not re-impose a lower cap than selection on the same binaries.
+        tree = ast.parse(inspect.getsource(fixture.stage_rootfs))
+        limits = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "stage_copy":
+                destination = ast.unparse(node.args[1])
+                limit = next((ast.unparse(keyword.value) for keyword in node.keywords if keyword.arg == "limit"), None)
+                limits[destination] = limit
+        self.assertEqual(limits["tree / 'fixture/arxd'"], "BINARY_BYTES")
+        self.assertEqual(limits["tree / 'fixture/c16-anchor'"], "BINARY_BYTES")
+        pins = fixture.load_pins()["rootfs"]
+        self.assertEqual((pins["bytes"], pins["data_bytes"]), (1024*fixture.MIB, 256*fixture.MIB))
 
     def test_stream_copy_and_short_or_surplus_input(self):
         end = fixture.time.monotonic() + 1
@@ -246,6 +292,7 @@ class FixtureTests(unittest.TestCase):
 
             @contextmanager
             def fake_open(path, owners, size, *, executable=False):
+                opened[path.as_posix()] = (size, executable)
                 data, mtime = files[path.as_posix()]
                 yield io.BytesIO(data), SimpleNamespace(st_size=len(data), st_mtime_ns=mtime)
 
@@ -254,6 +301,8 @@ class FixtureTests(unittest.TestCase):
                  patch.object(Path, "iterdir", return_value=iter(entries)):
                 return fixture.select_daemon(target_raw, workspace, 1001, proof_root, identity,
                                              fixture.time.monotonic() + 5)
+
+        opened = {}
 
         # Positive: default workspace/target and explicit validated CARGO_TARGET_DIR override.
         for target_raw, effective in (("", workspace / "target"), ("/mnt/custom-target", Path("/mnt/custom-target"))):
@@ -270,6 +319,24 @@ class FixtureTests(unittest.TestCase):
                 path, digest = run_select(target_raw, files)
                 self.assertEqual(path, effective / "debug/arxd")
                 self.assertEqual(digest, good_sha)
+                self.assertEqual(opened[(effective / "debug/arxd").as_posix()], (512*fixture.MIB, True))
+
+        # ADR 0037 A5: receipts admit unoptimized debug daemons up to 512 MiB. An admitted
+        # oversize receipt then fails only the size binding against the small fixture ELF.
+        default_target = workspace / "target"
+        msgs = build_messages(default_target)
+        links = link_messages(default_target)
+        for size, category in ((256*fixture.MIB + 1, "artifact-digest-mismatch"),
+                               (512*fixture.MIB, "artifact-digest-mismatch"),
+                               (512*fixture.MIB + 1, "artifact-receipt")):
+            with self.subTest(receipt_bytes=size), self.assertRaisesRegex(fixture.Refusal, f"^{category}$"):
+                run_select("", {
+                    (proof_root / "build-messages.jsonl").as_posix(): (msgs, 100),
+                    (proof_root / "arxd-build-messages.jsonl").as_posix(): (links, 150),
+                    (proof_root / "arxd-receipt.json").as_posix(): (make_receipt(default_target, msgs, links,
+                                                                                size=size), 200),
+                    (default_target / "debug/arxd").as_posix(): (good_elf, 200),
+                })
 
         # Negative: newer substituted unrelated ELF alongside a plausible receipt must be refused.
         default_target = workspace / "target"

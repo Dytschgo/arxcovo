@@ -17,6 +17,8 @@ import time
 from contextlib import contextmanager
 
 MIB = 1024**2
+# Unoptimized arxd debug and library test binaries exceed 256 MiB (ADR 0037 A5).
+BINARY_BYTES = 512*MIB
 MANIFEST_LIMIT = 64 * 1024
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -518,13 +520,13 @@ def select_daemon(target_raw, workspace, owner, proof_root, identity, end):
             and receipt_data["link_messages_sha256"] == link_sha256, "artifact-receipt-binding")
     require(receipt_data["target_dir"] == target.as_posix()
             and receipt_data["executable"] == path.as_posix(), "artifact-receipt-path")
-    require(type(receipt_data["bytes"]) is int and 0 < receipt_data["bytes"] <= 256*MIB
+    require(type(receipt_data["bytes"]) is int and 0 < receipt_data["bytes"] <= BINARY_BYTES
             and isinstance(receipt_data["sha256"], str)
             and re.fullmatch(r"[a-f0-9]{64}", receipt_data["sha256"]) is not None, "artifact-receipt")
     candidates = [item for item in profile.iterdir()
                   if item.name == "arxd" or (item.name.startswith("arxd-") and not item.name.endswith(".d"))]
     require(candidates == [path], "artifact-candidates")
-    with open_artifact(path, (0, owner), 256*MIB, executable=True) as (binary, value):
+    with open_artifact(path, (0, owner), BINARY_BYTES, executable=True) as (binary, value):
         require(value.st_mtime_ns >= loader_stat.st_mtime_ns, "stale-artifact")
         require(value.st_size == receipt_data["bytes"], "artifact-digest-mismatch")
         inspect_elf(binary, value.st_size)
@@ -567,7 +569,7 @@ def select_anchor_probe(target_raw, workspace, owner, proof_root, identity, end)
             "anchor-build-messages")
     require(type(receipt["bytes"]) is int and re.fullmatch(r"[a-f0-9]{64}", receipt["sha256"]),
             "anchor-digest")
-    with open_artifact(path, owners, 256*MIB, executable=True) as (stream, metadata):
+    with open_artifact(path, owners, BINARY_BYTES, executable=True) as (stream, metadata):
         require(metadata.st_size == receipt["bytes"], "anchor-size")
         inspect_elf(stream, metadata.st_size)
         digest = stream_hash(stream, metadata.st_size, end)
@@ -922,10 +924,10 @@ def stage_rootfs(host, tree, stage, daemon, toolchain, host_uid, end, vetted, *,
         link.symlink_to(target)
     links.update(rust_links)
     hashes["fixture/arxd"] = stage_copy(daemon, tree / "fixture/arxd", end, (0, host_uid),
-                                       elf=True, mode=0o755 if anchor else 0o400, limit=256*MIB)
+                                       elf=True, mode=0o755 if anchor else 0o400, limit=BINARY_BYTES)
     if anchor:
         hashes["fixture/c16-anchor"] = stage_copy(anchor[0], tree / "fixture/c16-anchor", end, (0, host_uid),
-                                                 elf=True, mode=0o755, limit=256*MIB)
+                                                 elf=True, mode=0o755, limit=BINARY_BYTES)
         require(hashes["fixture/c16-anchor"] == anchor[1], "anchor-digest-drift")
         (tree / "fixture/tools").mkdir(mode=0o755)
         wrapper = tree / "fixture/tools/cargo"
