@@ -578,4 +578,73 @@ mod native_tests {
             "no control Hello"
         );
     }
+
+    /// Fix 1/3 #2: the supervisor withholds the control lane's preamble and queues record 10
+    /// after the actor's first quiet check. When the preamble arrives, the check immediately
+    /// before `Hello` refuses: the link is retired, no control `Hello` is written and no
+    /// record 11 is sent.
+    #[test]
+    fn an_early_record_10_queued_while_the_control_preamble_is_withheld_refuses() {
+        let mut body = 9u64.to_le_bytes().to_vec();
+        body.extend_from_slice(&[2; 16]);
+        body.extend_from_slice(b"owner");
+        let (actor_end, mut service_end) = armed_pair();
+        let (authority, _authority_far) = armed_pair();
+        let (control, mut control_far) = armed_pair();
+        let link = Arc::new(FixtureLink::default());
+        let (connected, control_connected) = std::sync::mpsc::channel();
+        let mut lanes = vec![control, authority, actor_end];
+        let worker = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || {
+                serve_on(&*link, Path::new("/unused-runtime"), move || {
+                    let lane = lanes.pop().ok_or_else(|| anyhow::anyhow!("no lane"))?;
+                    if lanes.is_empty() {
+                        // The control lane: the first quiet check has already passed.
+                        connected.send(()).unwrap();
+                    }
+                    Ok(lane)
+                })
+            })
+        };
+        enroll(&mut service_end, preamble(1, 2, 3), &body);
+        control_connected
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let far = link
+            .far
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("registration channel");
+        arxcovo_b1::net::send(&far, &[0; CHALLENGE_LEN], &[]).unwrap();
+        control_far.write_all(&preamble(1, 2, 3)).unwrap();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("before control Hello"),
+            "{error:#}"
+        );
+        assert!(link.latch.tripped(), "the link is retired");
+        let mut rest = Vec::new();
+        control_far
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            control_far.read_to_end(&mut rest).unwrap(),
+            0,
+            "no control Hello"
+        );
+        assert!(
+            matches!(
+                arxcovo_b1::net::receive(
+                    &far,
+                    crate::service::launch::issuer_ready::MAX_LEN,
+                    0,
+                    rustix::net::RecvFlags::empty()
+                ),
+                Err(arxcovo_b1::net::RecvError::Eof)
+            ),
+            "no record 11, then the channel closes"
+        );
+    }
 }

@@ -31,12 +31,13 @@
 //! Phase 2 (`issuer-ready`, records 10–11, D2-2 C5) then runs over the pair's retained
 //! registration channel ([`ActorRoute::issuer_ready`]) while the responder serves the
 //! actor's bounded issuer-open grant reads, and mints an `IssuerReadyProof` bound to this
-//! provisional session and generation. The join ([`ProvisionalSession::join_readiness`])
-//! needs PR D's B2 service witness and always refuses and retires the pair in C5, so
-//! neither side reaches dispatch, the actor slot, guest or control workers, the grants
-//! registry, the heartbeat or the journal. Every cleanup outcome (the responder's join and
-//! result, the pair's retirement) is returned with the refusal, never dropped. Every
-//! kernel, manager and ACL path is **unverified on real hardware**.
+//! provisional session and generation only while the whole provisional session is live (all
+//! three lanes and the responder). The join ([`ProvisionalSession::join_readiness`]) needs PR
+//! D's B2 service witness and always refuses and retires the pair in C5, so neither side
+//! reaches dispatch, the actor slot, guest or control workers, the grants registry, the
+//! heartbeat or the journal. Every cleanup outcome (the responder's join and result, the
+//! pair's retirement) is returned with the refusal, never dropped. Every kernel, manager and
+//! ACL path is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -46,7 +47,7 @@ use super::{
     peer::{
         AUTH_PAYLOAD, AUTH_REQUEST, EXCHANGE_LIMIT, Latch, VERB_GRANT, auth_reply, grant_request,
         lock_until,
-        registered::{PairAuthority, PairFacts, accept_lane},
+        registered::{PairAuthority, PairFacts, accept_lane, socket_live},
         shortened,
         wire::PeerStream,
     },
@@ -649,6 +650,17 @@ impl AuthorityLane {
     /// Opens the gate after the control lane's `Enrolled` was written.
     fn open(&self) {
         self.gate.store(true, Ordering::SeqCst);
+    }
+
+    /// The responder still serves: its failure latch is clear (any end of the worker, clean
+    /// or refused, trips it) and its channel has neither hung up nor failed.
+    fn live(&self) -> bool {
+        !self.latch.tripped() && socket_live(self.endpoint.as_fd())
+    }
+
+    /// The channel's retained original peer pidfd.
+    fn peer(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.endpoint.peer_pidfd()
     }
 
     pub(super) fn shutdown(&self) {

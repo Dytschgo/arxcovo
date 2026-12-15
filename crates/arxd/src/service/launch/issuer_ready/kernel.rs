@@ -6,9 +6,11 @@
 //! truncation, a record past [`MAX_LEN`], EOF and the cutoff all refuse. The sender is then
 //! checked by the state machine against its original credentials, and [`Channel::peer_live`]
 //! checks that the peer's **original** pidfd is live and still the task the socket's
-//! `SO_PEERPIDFD` names. The supervisor's channel also flags the one window in which record
-//! 11 may be waiting, so the pair's idle loss watch treats any other unread byte (before
-//! record 10 or after record 11) as loss.
+//! `SO_PEERPIDFD` names. The supervisor's channel also opens and closes the one [`Window`]
+//! in which record 11 may be waiting, so the pair's idle loss watch treats any other unread
+//! byte (before record 10 or after record 11) as loss. The watch decides against the window's
+//! version read before its poll: a window transition between that read and the poll
+//! outcome is never taken for a stray record (the next tick decides again).
 #![forbid(unsafe_code)]
 
 use super::{Channel, Credentials, MAX_LEN, Packet};
@@ -22,7 +24,7 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -50,17 +52,69 @@ pub(crate) fn unread_free(socket: BorrowedFd<'_>) -> bool {
     matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
 }
 
+/// The one window in which record 11 may be waiting, shared by the supervisor's Phase 2
+/// channel (which opens it as record 10 leaves and closes it once its one read is done) and
+/// the pair's idle loss watch. A version counter: odd while open; every transition
+/// increments it, so a reader can tell that the window moved while it looked.
+#[derive(Debug, Default)]
+pub(crate) struct Window(AtomicU64);
+
+impl Window {
+    fn set(&self, open: bool) {
+        // One Phase 2 writer; `fetch_update` keeps every transition a single increment.
+        let _ = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |version| {
+                (Self::is_open(version) != open).then(|| version.wrapping_add(1))
+            });
+    }
+
+    pub(crate) fn open(&self) {
+        self.set(true);
+    }
+
+    pub(crate) fn close(&self) {
+        self.set(false);
+    }
+
+    fn version(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn is_open(version: u64) -> bool {
+        version & 1 == 1
+    }
+}
+
 /// The registration channel's idle-watch verdict: no hangup or error, and no unread record
 /// unless Phase 2 is waiting for record 11 right now.
-pub(crate) fn channel_intact(socket: BorrowedFd<'_>, expecting: &AtomicBool) -> bool {
-    let hung = {
+pub(crate) fn channel_intact(socket: BorrowedFd<'_>, window: &Window) -> bool {
+    let hangup_free = || {
         let mut fds = [PollFd::from_borrowed_fd(
             socket,
             PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR,
         )];
-        !matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
+        matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
     };
-    !hung && (expecting.load(Ordering::SeqCst) || unread_free(socket))
+    intact(window, hangup_free, || unread_free(socket))
+}
+
+/// The idle-watch decision over its two probes. The window's version is read before either
+/// probe: open, unread data is the awaited record 11; closed, unread data is loss only if the
+/// window still has that same version after the probe. A window that opened (and maybe a
+/// valid record 11 that arrived) while the watch was suspended between the read and the
+/// poll is never classified as stray; loss is still seen on the next tick once the window is
+/// closed and stable.
+fn intact(
+    window: &Window,
+    hangup_free: impl FnOnce() -> bool,
+    unread_free: impl FnOnce() -> bool,
+) -> bool {
+    let before = window.version();
+    if !hangup_free() {
+        return false;
+    }
+    Window::is_open(before) || unread_free() || window.version() != before
 }
 
 /// One side's Phase 2 channel: its own description of the retained registration socket and
@@ -69,8 +123,8 @@ pub(crate) struct KernelChannel {
     socket: OwnedFd,
     peer: OwnedFd,
     peer_id: (u64, u64),
-    /// The supervisor's flag for its idle loss watch; `None` on the actor.
-    expecting: Option<Arc<AtomicBool>>,
+    /// The supervisor's record 11 window for its idle loss watch; `None` on the actor.
+    window: Option<Arc<Window>>,
 }
 
 impl KernelChannel {
@@ -80,11 +134,7 @@ impl KernelChannel {
     /// # Errors
     ///
     /// Not a connected Unix `SOCK_SEQPACKET` socket, or a dead or different peer.
-    pub(crate) fn new(
-        socket: OwnedFd,
-        peer: OwnedFd,
-        expecting: Option<Arc<AtomicBool>>,
-    ) -> Result<Self> {
+    pub(crate) fn new(socket: OwnedFd, peer: OwnedFd, window: Option<Arc<Window>>) -> Result<Self> {
         ensure!(net::is_unix_seqpacket(&socket), "registration channel type");
         ensure!(
             sockopt::socket_passcred(&socket)?,
@@ -95,15 +145,19 @@ impl KernelChannel {
             socket,
             peer,
             peer_id,
-            expecting,
+            window,
         };
         channel.peer_live()?;
         Ok(channel)
     }
 
     fn expect(&self, waiting: bool) {
-        if let Some(flag) = &self.expecting {
-            flag.store(waiting, Ordering::SeqCst);
+        if let Some(window) = &self.window {
+            if waiting {
+                window.open();
+            } else {
+                window.close();
+            }
         }
     }
 }
@@ -186,7 +240,7 @@ mod tests {
         process::{PidfdFlags, getpid, pidfd_open},
     };
 
-    fn pair() -> (KernelChannel, OwnedFd, Arc<AtomicBool>) {
+    fn pair() -> (KernelChannel, OwnedFd, Arc<Window>) {
         let (near, far) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -195,7 +249,7 @@ mod tests {
         )
         .unwrap();
         sockopt::set_socket_passcred(&near, true).unwrap();
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(Window::default());
         let me = pidfd_open(getpid(), PidfdFlags::empty()).unwrap();
         let channel = KernelChannel::new(near, me, Some(Arc::clone(&flag))).unwrap();
         (channel, far, flag)
@@ -214,10 +268,13 @@ mod tests {
         let (mut channel, far, flag) = pair();
         channel.quiet().unwrap();
         channel.send(b"ten").unwrap();
-        assert!(flag.load(Ordering::SeqCst), "record 11 window open");
+        assert!(Window::is_open(flag.version()), "record 11 window open");
         net::send(&far, b"eleven", &[]).unwrap();
         let p = channel.receive(monotonic_ms().unwrap() + 5_000).unwrap();
-        assert!(!flag.load(Ordering::SeqCst), "window closed after the read");
+        assert!(
+            !Window::is_open(flag.version()),
+            "window closed after the read"
+        );
         assert_eq!(
             (p.bytes.as_slice(), p.sender, p.rights),
             (&b"eleven"[..], me(), 0)
@@ -262,10 +319,75 @@ mod tests {
         assert!(channel_intact(socket, &flag), "quiet and idle");
         net::send(&far, b"stray", &[]).unwrap();
         assert!(!channel_intact(socket, &flag), "unsolicited data is loss");
-        flag.store(true, Ordering::SeqCst);
+        flag.open();
         assert!(channel_intact(socket, &flag), "record 11 may be waiting");
         drop(far);
         assert!(!channel_intact(socket, &flag), "hangup is always loss");
+    }
+
+    /// Fix 1/3 #4: the watch reads the window closed and is suspended before its poll;
+    /// meanwhile record 10 opens the window and a valid record 11 arrives. Resumed, the
+    /// watch sees unread data but must not take it for a stray record, and Phase 2 still
+    /// accepts that record 11. Once the window is closed and stable, unread data (a
+    /// duplicate) and a hangup are loss again.
+    #[test]
+    fn a_window_opened_while_the_watch_was_suspended_is_never_stray() {
+        let (mut channel, far, window) = pair();
+        let socket = channel.socket.try_clone().unwrap();
+        // The watch reads the version (closed) first; the poll probe stands for its
+        // resumption after the suspension in which the window opened and record 11 arrived.
+        let verdict = intact(
+            &window,
+            || true,
+            || {
+                assert!(!Window::is_open(window.version()), "read closed first");
+                channel.send(b"ten").unwrap();
+                net::send(&far, b"eleven", &[]).unwrap();
+                assert!(!unread_free(socket.as_fd()), "record 11 is waiting");
+                unread_free(socket.as_fd())
+            },
+        );
+        assert!(
+            verdict,
+            "a valid record 11 after an unseen open is not stray"
+        );
+        assert!(
+            channel_intact(socket.as_fd(), &window),
+            "open: still intact"
+        );
+        let p = channel.receive(monotonic_ms().unwrap() + 5_000).unwrap();
+        assert_eq!(p.bytes, b"eleven", "Phase 2 accepts the record 11");
+        assert!(channel_intact(socket.as_fd(), &window), "closed and quiet");
+
+        // Closed and stable: a duplicate is loss, also when read closed before the poll.
+        net::send(&far, b"eleven", &[]).unwrap();
+        assert!(
+            !channel_intact(socket.as_fd(), &window),
+            "duplicate is loss"
+        );
+        assert!(
+            !intact(&window, || true, || unread_free(socket.as_fd())),
+            "a stable closed window classifies unread data as stray"
+        );
+        drop(far);
+        assert!(!channel_intact(socket.as_fd(), &window), "hangup is loss");
+    }
+
+    #[test]
+    fn the_window_counts_every_transition_once() {
+        let window = Window::default();
+        assert_eq!(window.version(), 0);
+        window.close();
+        assert_eq!(
+            window.version(),
+            0,
+            "closing a closed window is no transition"
+        );
+        window.open();
+        window.open();
+        assert_eq!(window.version(), 1, "opened once");
+        window.close();
+        assert_eq!(window.version(), 2, "closed once");
     }
 
     #[test]

@@ -87,6 +87,25 @@ impl Wire {
         self.hung.store(true, Ordering::SeqCst);
         self.ready.notify_all();
     }
+
+    /// Delivers `records` to `to` and then, if `hang_up`, hangs up, all under one lock: a
+    /// reader woken by the first record already sees every later one and the hangup, so no
+    /// verification can finish between them.
+    fn deliver(&self, to: usize, records: Vec<(Vec<u8>, Credentials, usize)>, hang_up: bool) {
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        for (bytes, sender, rights) in records {
+            queues[to].push_back(Packet {
+                bytes,
+                sender,
+                rights,
+            });
+        }
+        if hang_up {
+            self.hung.store(true, Ordering::SeqCst);
+        }
+        drop(queues);
+        self.ready.notify_all();
+    }
 }
 
 /// One side's end: `me` is its inbox (0 supervisor, 1 actor).
@@ -213,10 +232,16 @@ impl Counts {
     }
 }
 
+/// Runs inside the supervisor's n-th recheck (1-based), before it answers.
+type DuringRecheck = Box<dyn FnMut(usize) + Send>;
+
 struct Sup {
     end: End,
     nonce: Nonce,
     counts: Counts,
+    /// The cutoff every recheck was bounded by.
+    cutoffs: Vec<u64>,
+    during: Option<DuringRecheck>,
 }
 
 impl SupervisorSide for Sup {
@@ -226,7 +251,11 @@ impl SupervisorSide for Sup {
     fn nonce(&mut self) -> Result<Nonce> {
         Ok(self.nonce)
     }
-    fn recheck(&mut self) -> Result<()> {
+    fn recheck(&mut self, cutoff_ms: u64) -> Result<()> {
+        self.cutoffs.push(cutoff_ms);
+        if let Some(during) = &mut self.during {
+            during(self.cutoffs.len());
+        }
         self.counts.recheck()
     }
     fn retire(&mut self) -> Result<()> {
@@ -285,6 +314,8 @@ impl Rig {
             end: End::new(&self.wire, 0, SUPERVISOR, &self.clock),
             nonce: NONCE,
             counts: Counts::default(),
+            cutoffs: Vec::new(),
+            during: None,
         }
     }
 
@@ -307,6 +338,7 @@ fn enrolled() -> SupervisorPhase {
 fn enrolled_actor(act: &mut Act, v: ActorView) -> ActorPhase {
     let mut phase = ActorPhase::new();
     phase.before_control(act).unwrap();
+    phase.before_hello(act).unwrap();
     phase.enrolled(act, v).unwrap();
     phase
 }
@@ -451,6 +483,94 @@ fn an_early_record_10_waiting_before_the_control_hello_refuses() {
     assert!(act.end.sent().is_empty());
 }
 
+/// Fix 1/3 #2: a record 10 queued after the quiet check before the control lane connected,
+/// while the supervisor withheld that lane's preamble, is still early once the preamble
+/// arrives: the check immediately before `Hello` refuses, so the actor never writes `Hello`,
+/// never accepts control `Enrolled` and sends no record 11.
+#[test]
+fn an_early_record_10_queued_while_the_control_preamble_is_withheld_refuses() {
+    let rig = Rig::new();
+    let mut act = rig.act();
+    let mut phase = ActorPhase::new();
+    phase.before_control(&mut act).unwrap();
+    rig.wire.push(1, encode_challenge(&bound()), SUPERVISOR, 0);
+    let error = phase.before_hello(&mut act).unwrap_err();
+    assert!(
+        error.to_string().contains("before control Hello"),
+        "{error}"
+    );
+    assert_eq!(act.counts.retired(), 1);
+    assert!(phase.enrolled(&mut act, view(&session())).is_err());
+    assert!(phase.answer(&mut act, SUPERVISOR).is_err());
+    assert!(act.end.sent().is_empty(), "no record 11");
+}
+
+#[test]
+fn the_check_before_the_control_hello_is_never_skipped() {
+    let rig = Rig::new();
+    let mut act = rig.act();
+    assert!(
+        ActorPhase::new().before_hello(&mut act).is_err(),
+        "out of order"
+    );
+    assert_eq!(act.counts.retired(), 1);
+    let mut act = rig.act();
+    let mut phase = ActorPhase::new();
+    phase.before_control(&mut act).unwrap();
+    assert!(
+        phase.enrolled(&mut act, view(&session())).is_err(),
+        "Enrolled without the check before Hello"
+    );
+    assert_eq!(act.counts.retired(), 1);
+}
+
+/// Fix 1/3 #3: both supervisor rechecks are bounded by the Phase 2 cutoff, and a record or
+/// a hangup that arrives while the last recheck waits (on the manager) refuses: the proof is
+/// minted only with the channel still quiet after that recheck.
+#[test]
+fn a_record_or_hangup_during_the_last_recheck_refuses_the_proof() {
+    for hang_up in [false, true] {
+        let rig = Rig::new();
+        let mut sup = rig.sup();
+        let wire = Arc::clone(&rig.wire);
+        sup.during = Some(Box::new(move |n| {
+            if n == 2 {
+                let stray = if hang_up {
+                    Vec::new()
+                } else {
+                    vec![(good_ready(&encode_challenge(&bound())), ACTOR, 0)]
+                };
+                wire.deliver(0, stray, hang_up);
+            }
+        }));
+        let (proof, _, _) = exchange(&rig, &mut sup, rig.act(), view(&session()));
+        let error = proof.unwrap_err();
+        assert!(
+            error.to_string().contains("record after 11"),
+            "{hang_up}: {error}"
+        );
+        assert_eq!(sup.counts.retired(), 1);
+        let cutoff = (NOW + PHASE_LIMIT_MS).min(OPEN);
+        assert_eq!(sup.cutoffs, vec![cutoff, cutoff], "bounded by the cutoff");
+    }
+}
+
+#[test]
+fn the_cutoff_passing_during_the_last_recheck_refuses_the_proof() {
+    let rig = Rig::new();
+    let mut sup = rig.sup();
+    let clock = Arc::clone(&rig.clock);
+    sup.during = Some(Box::new(move |n| {
+        if n == 2 {
+            clock.store(NOW + PHASE_LIMIT_MS, Ordering::SeqCst);
+        }
+    }));
+    let (proof, _, _) = exchange(&rig, &mut sup, rig.act(), view(&session()));
+    let error = proof.unwrap_err();
+    assert!(error.to_string().contains("issuer-ready cutoff"), "{error}");
+    assert_eq!(sup.counts.retired(), 1);
+}
+
 #[test]
 fn an_unsolicited_actor_record_before_10_refuses_without_sending() {
     let rig = Rig::new();
@@ -501,9 +621,7 @@ fn scripted(
     let script = thread::spawn(move || {
         let mut end = End::new(&wire, 1, ACTOR, &Arc::new(AtomicU64::new(NOW)));
         let ten = end.receive(u64::MAX).unwrap();
-        for (bytes, sender, rights) in reply(&ten.bytes) {
-            wire.push(0, bytes, sender, rights);
-        }
+        wire.deliver(0, reply(&ten.bytes), false);
     });
     let error = enrolled()
         .run(&mut sup, &session(), ACTOR, OPEN)
@@ -808,8 +926,7 @@ fn hangup_or_a_lost_peer_before_or_after_the_ack_retires() {
     let hang = thread::spawn(move || {
         let mut end = End::new(&wire, 1, ACTOR, &Arc::new(AtomicU64::new(NOW)));
         let ten = end.receive(u64::MAX).unwrap();
-        wire.push(0, good_ready(&ten.bytes), ACTOR, 0);
-        wire.hang_up();
+        wire.deliver(0, vec![(good_ready(&ten.bytes), ACTOR, 0)], true);
     });
     let error = enrolled()
         .run(&mut sup, &session(), ACTOR, OPEN)

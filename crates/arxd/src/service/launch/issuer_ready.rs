@@ -19,13 +19,17 @@
 //! the P1 writer epoch and a fresh cutoff capped by the enclosing open cutoff.
 //!
 //! Order: the supervisor arms its grant-only responder, writes the control-lane `Enrolled`
-//! ([`SupervisorPhase::enrolled`]), then sends record 10. The actor, which checked before its
-//! control `Hello` that nothing was waiting ([`ActorPhase::before_control`]), reads control
-//! `Enrolled`, opens its issuer (bounded grant reads only), receives record 10, compares it
-//! with its own registration view and, inside VM visibility, with the anchored enrollment
-//! record and live issuer scope, then sends record 11. The supervisor checks the actual
-//! sender, the echo and digest, that nothing else is waiting, and rechecks the live pair,
-//! record pin and bytes, P1 epoch and deadline before it mints an [`IssuerReadyProof`].
+//! ([`SupervisorPhase::enrolled`]), then sends record 10. The actor, which checked before it
+//! connected its control lane and again immediately before writing that lane's `Hello` that
+//! nothing was waiting ([`ActorPhase::before_control`], [`ActorPhase::before_hello`]), reads
+//! control `Enrolled`, opens its issuer (bounded grant reads only), receives record 10,
+//! compares it with its own registration view and, inside VM visibility, with the anchored
+//! enrollment record and live issuer scope, then sends record 11. The supervisor checks the
+//! actual sender, the echo and digest, that nothing else is waiting, and rechecks the live
+//! provisional session (all three lanes and the grant responder), the pair, record pin and
+//! bytes, P1 epoch and deadline (the manager wait bounded by the Phase 2 cutoff); only then,
+//! with the channel still quiet, the peer still live and the cutoff unexpired, does it mint
+//! an [`IssuerReadyProof`].
 //!
 //! One reader per phase, one shot: any early, duplicate or trailing record, wrong sender,
 //! rights, length, field, timeout, hangup, cancellation or failed recheck retires all
@@ -320,6 +324,11 @@ impl IssuerReadyProof {
     pub(crate) fn bound(&self) -> &Bound {
         &self.bound
     }
+
+    /// Spends the one-shot proof.
+    fn into_bound(self) -> Bound {
+        self.bound
+    }
 }
 
 /// The non-circular join seam: PR D's `attest_accepted` B2 service witness, ledger and
@@ -335,7 +344,7 @@ pub(crate) fn join_readiness(
     now_ms: u64,
 ) -> Result<()> {
     // The one-shot proof is spent here, whatever the outcome.
-    let IssuerReadyProof { bound } = ready;
+    let bound = ready.into_bound();
     ensure!(
         bound.session == *session,
         "issuer-ready proof for another provisional session"
@@ -347,8 +356,10 @@ pub(crate) fn join_readiness(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
     Registered,
-    /// Actor only: checked quiet before its control `Hello`.
+    /// Actor only: checked quiet before connecting its control lane.
     Quiet,
+    /// Actor only: checked quiet again immediately before writing its control `Hello`.
+    Hello,
     Enrolled,
     Done,
     Retired,
@@ -358,9 +369,10 @@ enum State {
 pub(crate) trait SupervisorSide {
     fn channel(&mut self) -> Result<&mut dyn Channel>;
     fn nonce(&mut self) -> Result<Nonce>;
-    /// The live pair (manager and census), the record pin and bytes, the P1 writer epoch
-    /// and policy, and cancellation.
-    fn recheck(&mut self) -> Result<()>;
+    /// The live provisional session (all three lanes and the grant responder), the live pair
+    /// (manager and census, the manager's wait bounded by `cutoff_ms`), the record pin and
+    /// bytes, the P1 writer epoch and policy, and cancellation.
+    fn recheck(&mut self, cutoff_ms: u64) -> Result<()>;
     /// Retires all provisional state: lanes, responder and the pair (kill, drain, reap).
     fn retire(&mut self) -> Result<()>;
 }
@@ -377,11 +389,12 @@ pub(crate) trait ActorSide {
     fn retire(&mut self) -> Result<()>;
 }
 
-/// Combines a refusal with the result of its cleanup.
+/// Combines a refusal with the result of its cleanup: a cleanup failure is attached, never
+/// dropped.
 pub(crate) fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
     match cleanup {
         Ok(()) => error,
-        Err(failed) => anyhow!("{error:#}; provisional cleanup also failed: {failed:#}"),
+        Err(failed) => anyhow!("{error:#}; cleanup failed: {failed:#}"),
     }
 }
 
@@ -464,7 +477,7 @@ fn supervise(
         cutoff_ms,
     };
     let record = encode_challenge(&bound);
-    side.recheck()?;
+    side.recheck(cutoff_ms)?;
     side.channel()?.peer_live()?;
     side.channel()?.send(&record)?;
 
@@ -480,8 +493,13 @@ fn supervise(
     ensure!(channel.now_ms()? < cutoff_ms, "issuer-ready cutoff");
     // One record 11 only: a duplicate or trailing record refuses.
     channel.quiet().context("record after 11")?;
-    side.recheck()?;
-    ensure!(side.channel()?.now_ms()? < cutoff_ms, "issuer-ready cutoff");
+    side.recheck(cutoff_ms)?;
+    // The recheck may wait on the manager: a record or hangup that arrived meanwhile, a
+    // changed peer or the cutoff passing refuses, sampled fresh after it.
+    let channel = side.channel()?;
+    channel.peer_live()?;
+    channel.quiet().context("record after 11")?;
+    ensure!(channel.now_ms()? < cutoff_ms, "issuer-ready cutoff");
     Ok(IssuerReadyProof { bound })
 }
 
@@ -516,13 +534,30 @@ impl ActorPhase {
         self.settle(side, checked.map(|()| State::Quiet))
     }
 
+    /// Immediately before the control lane's `Hello` is written, after its preamble: the
+    /// supervisor sends record 10 only after it read that `Hello`, so a record queued while
+    /// the preamble was withheld is still early and refuses before `Hello` is written.
+    ///
+    /// # Errors
+    ///
+    /// Out of order or a waiting record; either retires `side`.
+    pub(crate) fn before_hello(&mut self, side: &mut dyn ActorSide) -> Result<()> {
+        let checked = (|| {
+            ensure!(self.state == State::Quiet, "issuer-ready out of order");
+            side.channel()?
+                .quiet()
+                .context("record 10 before control Hello")
+        })();
+        self.settle(side, checked.map(|()| State::Hello))
+    }
+
     /// The control lane's `Enrolled` was read and accepted.
     ///
     /// # Errors
     ///
     /// Out of order; retires `side`.
     pub(crate) fn enrolled(&mut self, side: &mut dyn ActorSide, view: ActorView) -> Result<()> {
-        let checked = if self.state == State::Quiet {
+        let checked = if self.state == State::Hello {
             self.view = Some(view);
             Ok(State::Enrolled)
         } else {

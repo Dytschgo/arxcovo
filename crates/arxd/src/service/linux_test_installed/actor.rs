@@ -375,12 +375,14 @@ pub(crate) mod native {
     /// One enrolled lane, already authenticated as the registered supervisor before any
     /// byte: the preamble must name the registered installation and boot, then `Hello` is
     /// bound to the registered launch ID (never the manager invocation) and `Enrolled` read,
-    /// whose deadline may not extend beyond `Hello`'s. `None` only when the service closes
-    /// cleanly before `Enrolled` (no effect).
+    /// whose deadline may not extend beyond `Hello`'s. `before_hello` runs after the
+    /// preamble and immediately before `Hello` is written; its refusal writes nothing. `None`
+    /// only when the service closes cleanly before `Enrolled` (no effect).
     fn handshake(
         stream: &mut PeerStream,
         facts: &LinkFacts,
         clock: &PairedClock,
+        before_hello: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Enrollment>> {
         stream.set_until(Some(Instant::now() + IO_DEADLINE));
         let mut pre = [0; PREAMBLE];
@@ -395,6 +397,7 @@ pub(crate) mod native {
             .checked_add(5_000)
             .ok_or_else(|| anyhow::anyhow!("hello deadline overflow"))?;
         let hello = session.next(Verb::Hello, Scope::default(), deadline, Vec::new())?;
+        before_hello()?;
         write_frame(stream, &hello)?;
         let Some(enrolled) = answer(stream)? else {
             return Ok(None);
@@ -472,7 +475,9 @@ pub(crate) mod native {
         let facts = link.facts();
         let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
         let mut stream = connect_lane(link, connect()?, Instant::now() + IO_DEADLINE)?;
-        let Some((pre, session, enrolled)) = handshake(&mut stream, &facts, &clock)? else {
+        let Some((pre, session, enrolled)) =
+            handshake(&mut stream, &facts, &clock, &mut || Ok(()))?
+        else {
             return Ok(());
         };
         let (epoch, installation, principal) = decode_enrolled(&enrolled)?;
@@ -493,12 +498,16 @@ pub(crate) mod native {
             channel,
             issuer: None,
         };
-        // Before the control `Hello` the supervisor cannot send record 10 yet.
+        // Before the control lane the supervisor cannot send record 10 yet.
         let mut phase = ActorPhase::new();
         phase.before_control(&mut ready)?;
         let mut control = connect_lane(link, connect()?, Instant::now() + IO_DEADLINE)?;
-        let (lane_pre, lane, lane_enrolled) =
-            handshake(&mut control, &facts, &clock)?.context("control lane was not enrolled")?;
+        // A record 10 queued while the control preamble was withheld is still early: the
+        // registration channel must be quiet again immediately before the control `Hello`.
+        let (lane_pre, lane, lane_enrolled) = handshake(&mut control, &facts, &clock, &mut || {
+            phase.before_hello(&mut ready)
+        })?
+        .context("control lane was not enrolled")?;
         ensure!(
             lane_pre[16..] == pre[16..] && lane_enrolled == enrolled,
             "control lane enrolled a different session"

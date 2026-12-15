@@ -23,7 +23,7 @@ use crate::{
             eligibility::{
                 self, Binding, EligibilitySink, EligibilitySource, Slot, encode, may_hold_setpcap,
             },
-            issuer_ready::kernel::{KernelChannel, channel_intact},
+            issuer_ready::kernel::{KernelChannel, Window, channel_intact},
             reap::{self, Exit, Reaper},
             registration::{
                 self, CellIdentity, Channel, Point, Received, RegisteredPair, Side, Source,
@@ -68,7 +68,7 @@ use std::{
     fs::File,
     io::Read,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
-    sync::{Arc, OnceLock, atomic::AtomicBool},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -1041,9 +1041,9 @@ pub(crate) struct LivePair<'c> {
     /// The idle loss watch: stopped and joined on retirement, its outcome carried through
     /// cleanup; on loss it revokes the generation and fences the whole activation.
     watch: Option<(Latch, std::thread::JoinHandle<Option<generation::Revoked>>)>,
-    /// Set only while Phase 2 waits for record 11 (D2-2 C5): any other unread record on the
+    /// Open only while Phase 2 waits for record 11 (D2-2 C5): any other unread record on the
     /// registration channel, before record 10 or after record 11, is loss.
-    expecting: Arc<AtomicBool>,
+    window: Arc<Window>,
     /// The Phase 2 channel was handed off (one reader per phase).
     phase_two: bool,
 }
@@ -1113,7 +1113,7 @@ impl<'c> LivePair<'c> {
                     expected,
                     pins,
                     watch: None,
-                    expecting: Arc::default(),
+                    window: Arc::default(),
                     phase_two: false,
                 };
                 match live.revalidate(until).and_then(|()| live.watch(until)) {
@@ -1175,7 +1175,7 @@ impl<'c> LivePair<'c> {
     /// drain. The thread's outcome is joined at retirement.
     fn watch(&mut self, until: Instant) -> Result<()> {
         let (expected, own) = (self.expected.clone(), self.own.try_clone()?);
-        let expecting = Arc::clone(&self.expecting);
+        let window = Arc::clone(&self.window);
         let side = self.pair()?.side()?;
         let writer = Arc::clone(side.generation.as_ref().context("generation")?);
         let tree = match &side.leaf {
@@ -1204,7 +1204,7 @@ impl<'c> LivePair<'c> {
         let live = |m: &ExecMonitor| matches!(m.poll_state(), MonitorState::Live);
         let sources = generation::IdleSources {
             actor: Box::new(move || net::pidfd_live(&actor)),
-            channel: Box::new(move || channel_intact(channel.as_fd(), &expecting)),
+            channel: Box::new(move || channel_intact(channel.as_fd(), &window)),
             actor_monitor: Box::new(move || live(&actor_monitor)),
             supervisor_monitor: Box::new(move || live(&supervisor_monitor)),
             manager: Box::new(move || {
@@ -1351,7 +1351,7 @@ impl PairAuthority for LivePair<'_> {
     fn issuer_ready_channel(&mut self) -> Result<PhaseTwo> {
         ensure!(!self.phase_two, "issuer-ready channel already taken");
         self.phase_two = true;
-        let expecting = Arc::clone(&self.expecting);
+        let window = Arc::clone(&self.window);
         let birth = self.birth;
         let handoff = (|| -> Result<PhaseTwo> {
             let evidence = *self.pair()?.evidence()?;
@@ -1361,7 +1361,7 @@ impl PairAuthority for LivePair<'_> {
                 net::pidfd_identity(&peer)? == birth,
                 "registration peer task"
             );
-            let channel = KernelChannel::new(side.connection.try_clone()?, peer, Some(expecting))?;
+            let channel = KernelChannel::new(side.connection.try_clone()?, peer, Some(window))?;
             Ok(PhaseTwo {
                 channel: Box::new(channel),
                 transcript: evidence.confirmation,

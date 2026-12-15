@@ -44,6 +44,11 @@ impl Lane {
     pub(crate) fn shutdown(&self) {
         self.stream.shutdown();
     }
+
+    /// The lane's stream, for a provisional liveness probe.
+    pub(crate) fn stream(&self) -> &PeerStream {
+        &self.stream
+    }
 }
 
 fn lock(lane: &Mutex<Lane>) -> MutexGuard<'_, Lane> {

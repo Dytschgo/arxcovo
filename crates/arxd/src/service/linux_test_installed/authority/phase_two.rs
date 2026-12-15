@@ -4,17 +4,24 @@
 //! [`ActorRoute::issuer_ready`] takes the pair's retained registration channel once, binds
 //! record 10 to the published record, the control-lane `Enrolled` epoch, the registration
 //! transcript and generation and the P1 writer epoch under a fresh cutoff capped by the
-//! provisional window, and verifies record 11. Each recheck re-verifies the published
-//! record's pinned inode, ACL and bytes, the live deployment's P1 writer epoch and policy,
-//! cancellation, the window and the pair (manager and census). Any failure retires the whole
-//! provisional session and reports a failed cleanup with the refusal.
+//! provisional window, and verifies record 11. Each recheck requires the whole provisional
+//! session to be live (the request, authority and control lanes with their retained peers,
+//! and the grant responder's failure latch clear) and re-verifies the published record's
+//! pinned inode, ACL and bytes, the live deployment's P1 writer epoch and policy,
+//! cancellation and the pair (manager and census), the manager's wait bounded by the Phase 2
+//! cutoff. Any failure retires the whole provisional session and reports a failed cleanup
+//! with the refusal.
 //!
-//! [`ProvisionalSession::join_readiness`] is the non-circular seam: it consumes the proof,
-//! rechecks the watched channel, the live pair and the cutoff, and then needs PR D's B2
-//! service witness, so in C5 it always refuses and retires.
+//! [`ProvisionalSession::join_readiness`] is the non-circular seam: it consumes the proof and
+//! requires the same live provisional session, the watched channel quiet with the actor's
+//! original pidfd live, and the pair valid under a manager wait bounded by the proof's
+//! cutoff; after that wait the session, peer, quiet channel and a fresh time are sampled
+//! again, so a lane lost, a record arriving or the cutoff passing meanwhile is an invalid
+//! proof. Only then does it need PR D's B2 service witness, so in C5 it always refuses and
+//! retires.
 #![forbid(unsafe_code)]
 
-use super::{ActorRoute, DeploymentNow, ProvisionalSession, with_pair};
+use super::{ActorRoute, DeploymentNow, ProvisionalSession, socket_live, with_pair};
 use crate::service::{
     launch::issuer_ready::{
         self, Channel, Credentials, IssuerReadyProof, JOIN_CLOSED, RoleId, Session,
@@ -22,9 +29,13 @@ use crate::service::{
     },
     linux_test_installed::{peer::registered::PhaseTwo, session::ActorSession},
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use arxcovo_b1::protocol::Nonce;
-use std::{sync::atomic::AtomicBool, time::Instant};
+use std::{
+    os::fd::AsFd,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 /// The provisional session's services to Phase 2.
 struct Bridge<'a> {
@@ -36,12 +47,7 @@ struct Bridge<'a> {
 
 impl SupervisorSide for Bridge<'_> {
     fn channel(&mut self) -> Result<&mut dyn Channel> {
-        let channel = self
-            .session
-            .registration
-            .as_mut()
-            .context("registration channel retired")?;
-        Ok(&mut **channel)
+        self.session.channel()
     }
 
     fn nonce(&mut self) -> Result<Nonce> {
@@ -50,7 +56,9 @@ impl SupervisorSide for Bridge<'_> {
         Ok(nonce)
     }
 
-    fn recheck(&mut self) -> Result<()> {
+    fn recheck(&mut self, cutoff_ms: u64) -> Result<()> {
+        let until = self.session.cutoff(cutoff_ms)?;
+        self.session.live(until)?;
         self.route
             .custody
             .verify_enrollment(&self.session.enrollment)?;
@@ -60,7 +68,8 @@ impl SupervisorSide for Bridge<'_> {
             .as_ref()
             .context("registered pair retired")?;
         self.route
-            .still_valid(pair, self.deployment, self.stop, self.session.until)
+            .still_valid(pair, self.deployment, self.stop, until)?;
+        self.session.live(until)
     }
 
     fn retire(&mut self) -> Result<()> {
@@ -151,10 +160,64 @@ fn prepare(s: &mut ProvisionalSession) -> Result<(SupervisorPhase, Session, Cred
 }
 
 impl ProvisionalSession {
-    /// The join seam for PR D: `ready` must be this session's own proof, the watched
-    /// registration channel quiet with the actor's original pidfd live, the pair valid and
-    /// the cutoff unexpired; then PR D's B2 service witness, ledger and qualifier must join.
-    /// C5 has no witness, so this always refuses and retires the session.
+    fn channel(&mut self) -> Result<&mut dyn Channel> {
+        let channel = self
+            .registration
+            .as_mut()
+            .context("registration channel retired")?;
+        Ok(&mut **channel)
+    }
+
+    /// The absolute instant of the Phase 2 `cutoff_ms`, capped by the provisional window:
+    /// every manager wait of a recheck or the join ends by it.
+    fn cutoff(&mut self, cutoff_ms: u64) -> Result<Instant> {
+        let now = self.channel()?.now_ms()?;
+        let left = cutoff_ms
+            .checked_sub(now)
+            .filter(|ms| *ms > 0)
+            .context("issuer-ready cutoff")?;
+        Ok(self.until.min(Instant::now() + Duration::from_millis(left)))
+    }
+
+    /// The whole provisional session is live: the grant responder still serves (its failure
+    /// latch clear, its channel open), the request and control lanes have neither hung up
+    /// nor failed, and every lane's retained original peer pidfd still names the live birth
+    /// child, checked under the pair before `until`.
+    fn live(&self, until: Instant) -> Result<()> {
+        ensure!(
+            socket_live(self.request.stream().as_fd()),
+            "request lane lost"
+        );
+        ensure!(
+            socket_live(self.control.stream().as_fd()),
+            "control lane lost"
+        );
+        let authority = self
+            .authority
+            .as_ref()
+            .filter(|authority| authority.live())
+            .context("grant responder lost")?;
+        let peers = [
+            self.request.stream().peer_pidfd(),
+            authority.peer(),
+            self.control.stream().peer_pidfd(),
+        ];
+        let pair = self.pair.as_ref().context("registered pair retired")?;
+        with_pair(pair, until, |pair| {
+            for peer in peers {
+                pair.check_pidfd(peer.context("retained lane peer")?)?;
+            }
+            Ok(())
+        })?;
+        ensure!(Instant::now() < until, "issuer-ready cutoff");
+        Ok(())
+    }
+
+    /// The join seam for PR D: `ready` must be this session's own proof, the whole
+    /// provisional session live, the watched registration channel quiet with the actor's
+    /// original pidfd live, the pair valid and the cutoff unexpired, each sampled again after
+    /// the manager's bounded wait; then PR D's B2 service witness, ledger and qualifier must
+    /// join. C5 has no witness, so this always refuses and retires the session.
     ///
     /// # Errors
     ///
@@ -167,21 +230,30 @@ impl ProvisionalSession {
         Err(with_cleanup(refused, self.retire()))
     }
 
+    /// Every check of a valid proof; `Ok` means only the B2 witness is missing.
     fn join_checks(&mut self, ready: IssuerReadyProof) -> Result<()> {
         let bound = self.ready.context("issuer-ready did not complete")?;
-        let channel = self
-            .registration
-            .as_mut()
-            .context("registration channel retired")?;
-        channel.peer_live()?;
-        channel.quiet().context("record after 11")?;
-        let now = channel.now_ms()?;
-        let until = self.until;
+        let until = self.cutoff(ready.bound().cutoff_ms)?;
+        self.watched()?;
+        self.live(until)?;
         with_pair(
             self.pair.as_ref().context("registered pair retired")?,
             until,
             |pair| pair.revalidate(until),
         )?;
+        // The manager wait is over: a lane, peer or record that changed during it, or the
+        // cutoff passing, is an invalid proof, never the closed join.
+        self.live(until)?;
+        let now = self.watched()?;
         issuer_ready::join_readiness(ready, &bound, now)
+    }
+
+    /// The registration channel's peer is still the original live actor and nothing is
+    /// waiting on it; returns a fresh `CLOCK_MONOTONIC` sample taken after both.
+    fn watched(&mut self) -> Result<u64> {
+        let channel = self.channel()?;
+        channel.peer_live()?;
+        channel.quiet().context("record after 11")?;
+        channel.now_ms()
     }
 }

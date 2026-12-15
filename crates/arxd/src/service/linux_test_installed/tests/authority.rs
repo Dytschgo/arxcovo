@@ -52,6 +52,9 @@ fn me() -> Sender {
     }
 }
 
+/// Runs inside a fixture manager check with its count and cutoff, before it answers.
+type OnRevalidate = Arc<dyn Fn(usize, Instant) -> Result<()> + Send + Sync>;
+
 /// A registered pair whose birth child is this test process.
 #[derive(Clone, Default)]
 struct Fixture {
@@ -69,6 +72,8 @@ struct Fixture {
     stop_at: Option<(usize, Arc<AtomicBool>)>,
     /// The near end of the registration socketpair, handed to Phase 2 once.
     registration: Arc<Mutex<Option<OwnedFd>>>,
+    /// Runs inside each manager check with its count and cutoff, before it answers.
+    on_revalidate: Option<OnRevalidate>,
 }
 
 struct FixturePair(Fixture);
@@ -109,12 +114,15 @@ impl PairAuthority for FixturePair {
         Ok(())
     }
 
-    fn revalidate(&mut self, _: Instant) -> Result<()> {
+    fn revalidate(&mut self, until: Instant) -> Result<()> {
         let n = self.0.revalidations.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some((at, stop)) = &self.0.stop_at
             && n == *at
         {
             stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(hook) = &self.0.on_revalidate {
+            hook(n, until)?;
         }
         ensure!(!self.0.retired.load(Ordering::SeqCst), "retired pair");
         ensure!(
@@ -326,6 +334,10 @@ struct Seen {
     hello: Frame,
 }
 
+/// What the actor does to its request, authority and control lanes once its grant read is
+/// answered.
+type AfterGrant = Box<dyn FnOnce([&UnixStream; 3]) + Send>;
+
 /// A full actor: request lane, authority channel, control lane, one `ARXAUTH1` request,
 /// then everything until the service closes the request lane.
 fn full_actor(
@@ -333,6 +345,17 @@ fn full_actor(
     auth_request: [u8; 33],
     go: &mpsc::Receiver<()>,
     got: &mpsc::Sender<()>,
+) -> Seen {
+    actor_then(socket, auth_request, go, got, Box::new(|_| {}))
+}
+
+/// As [`full_actor`], running `after` on its three lanes once the grant read is answered.
+fn actor_then(
+    socket: &Path,
+    auth_request: [u8; 33],
+    go: &mpsc::Receiver<()>,
+    got: &mpsc::Sender<()>,
+    after: AfterGrant,
 ) -> Seen {
     let (mut stream, mut session, greeting) = hello(socket, LAUNCH, None).unwrap();
     let body = enrolled(&mut stream, &mut session).expect("Enrolled");
@@ -354,6 +377,7 @@ fn full_actor(
         .take(u64::try_from(AUTH_REPLY).unwrap())
         .read_to_end(&mut auth);
     got.send(()).unwrap();
+    after([&stream, &authority, &control]);
     let mut rest = Vec::new();
     let _ = stream.read_to_end(&mut rest);
     Seen {
@@ -854,11 +878,16 @@ struct Open {
 }
 
 fn open_provisional(base: &Path, fixture: &Fixture) -> Open {
+    open_provisional_then(base, fixture, Box::new(|_| {}))
+}
+
+/// As [`open_provisional`], the actor running `after` on its lanes after its grant read.
+fn open_provisional_then(base: &Path, fixture: &Fixture, after: AfterGrant) -> Open {
     let route = route(base);
     let path = socket(base);
     let (tx, rx) = mpsc::channel();
     let (go, wait) = mpsc::channel();
-    let lanes = thread::spawn(move || full_actor(&path, grant_request(1), &wait, &tx));
+    let lanes = thread::spawn(move || actor_then(&path, grant_request(1), &wait, &tx, after));
     let session = accept(&route, fixture, &|| Ok(LIVE)).unwrap();
     go.send(()).unwrap();
     // The grant-only responder served the actor's issuer-open read before record 10.
@@ -980,18 +1009,40 @@ fn an_unsolicited_registration_record_before_10_retires() {
 
 /// Runs Phase 2 against a far end that answers record 10 with `reply`; returns the
 /// refusal and whether the pair was retired.
+///
+/// The pair's next manager check after record 10 (the recheck after record 11) waits until
+/// `reply` has returned, so a refusal never depends on how fast a second record or a hangup
+/// follows the first.
 fn refused_with(
     reply: impl FnOnce(&OwnedFd, &[u8]) + Send + 'static,
     deployment: &dyn Fn() -> Result<DeploymentNow>,
     stop: &Arc<AtomicBool>,
 ) -> (String, bool) {
     let tmp = crate::service::application::tests::private_temp();
-    let fixture = Fixture::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let (replied, settled) = mpsc::channel();
+    let settled = Mutex::new(settled);
+    let gate = Arc::clone(&armed);
+    let fixture = Fixture {
+        on_revalidate: Some(Arc::new(move |_, _| {
+            if gate.swap(false, Ordering::SeqCst) {
+                settled
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .context("the reply never settled")?;
+            }
+            Ok(())
+        })),
+        ..Fixture::default()
+    };
     let far = registration_pair(&fixture);
     let mut open = open_provisional(tmp.path(), &fixture);
     let actor = thread::spawn(move || {
         let ten = receive_ten(&far);
+        armed.store(true, Ordering::SeqCst);
         reply(&far, &ten);
+        replied.send(()).unwrap();
         far
     });
     let error = open.issuer_ready(deployment, stop).unwrap_err();
@@ -1098,8 +1149,22 @@ fn a_paused_actor_retires_at_the_bounded_cutoff() {
 
 /// Phase 2 to a proof over a far end that answers once; returns the far end.
 fn proven(fixture: &Fixture, base: &Path) -> (Open, IssuerReadyProof, OwnedFd) {
+    proven_then(fixture, base, Box::new(|_| {}), None)
+}
+
+/// As [`proven`], the actor running `after` on its lanes after its grant read, and the
+/// provisional window (and so the proof's cutoff) shortened to `window`.
+fn proven_then(
+    fixture: &Fixture,
+    base: &Path,
+    after: AfterGrant,
+    window: Option<Duration>,
+) -> (Open, IssuerReadyProof, OwnedFd) {
     let far = registration_pair(fixture);
-    let mut open = open_provisional(base, fixture);
+    let mut open = open_provisional_then(base, fixture, after);
+    if let Some(window) = window {
+        open.session.until = Instant::now() + window;
+    }
     let actor = thread::spawn(move || {
         let ten = receive_ten(&far);
         net::send(&far, &ready_for(&ten), &[]).unwrap();
@@ -1159,5 +1224,179 @@ fn stray_data_or_hangup_after_the_ack_fails_the_join_and_retires() {
         assert!(fixture.retired.load(Ordering::SeqCst));
         drop(open.route);
         assert_eq!(open.lanes.join().unwrap().after, 0);
+    }
+}
+
+/// One part of the provisional session the actor loses while the pair and the registration
+/// socket stay live.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    Request,
+    Authority,
+    Control,
+    /// A refused grant request: the responder's failure latch trips.
+    RefusedGrant,
+}
+
+impl Loss {
+    const ALL: [Self; 4] = [
+        Self::Request,
+        Self::Authority,
+        Self::Control,
+        Self::RefusedGrant,
+    ];
+
+    fn refusal(self) -> &'static str {
+        match self {
+            Self::Request => "request lane lost",
+            Self::Control => "control lane lost",
+            Self::Authority | Self::RefusedGrant => "grant responder lost",
+        }
+    }
+
+    /// After its grant read the actor waits for `cue`, loses this part and then reports
+    /// `lost`, once the supervisor can observe the loss.
+    fn after(self, cue: mpsc::Receiver<()>, lost: mpsc::Sender<()>) -> AfterGrant {
+        Box::new(move |[request, authority, control]| {
+            cue.recv_timeout(Duration::from_secs(10)).unwrap();
+            match self {
+                Self::Request => request.shutdown(std::net::Shutdown::Both).unwrap(),
+                Self::Authority => authority.shutdown(std::net::Shutdown::Both).unwrap(),
+                Self::Control => control.shutdown(std::net::Shutdown::Both).unwrap(),
+                Self::RefusedGrant => {
+                    let mut channel = authority;
+                    channel.write_all(&grant_request(9)).unwrap();
+                    // The responder trips its latch before it shuts the channel down.
+                    let mut rest = Vec::new();
+                    let _ = channel.read_to_end(&mut rest);
+                }
+            }
+            lost.send(()).unwrap();
+        })
+    }
+}
+
+/// Fix 1/3 #1: with the pair and the registration socket live, losing any one lane or the
+/// grant responder while record 11 is in flight refuses the proof (never minted) and
+/// retires the provisional session.
+#[test]
+fn a_lane_or_the_responder_lost_before_the_proof_refuses_it() {
+    if getuid().is_root() {
+        return;
+    }
+    for loss in Loss::ALL {
+        let tmp = crate::service::application::tests::private_temp();
+        let fixture = Fixture::default();
+        let far = registration_pair(&fixture);
+        let (cue, wait) = mpsc::channel();
+        let (lost, gone) = mpsc::channel();
+        let mut open = open_provisional_then(tmp.path(), &fixture, loss.after(wait, lost));
+        let actor = thread::spawn(move || {
+            let ten = receive_ten(&far);
+            cue.send(()).unwrap();
+            gone.recv_timeout(Duration::from_secs(10)).unwrap();
+            net::send(&far, &ready_for(&ten), &[]).unwrap();
+            far
+        });
+        let error = open
+            .issuer_ready(&|| Ok(LIVE), &AtomicBool::new(false))
+            .unwrap_err();
+        let far = actor.join().unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains(loss.refusal()), "{loss:?}: {error}");
+        assert!(!error.contains(JOIN_CLOSED), "{loss:?}: {error}");
+        assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
+        assert!(open.session.ready.is_none(), "{loss:?}: no bound session");
+        assert_eq!(open.close().after, 0, "{loss:?}: nothing after the refusal");
+        drop(far);
+    }
+}
+
+/// Fix 1/3 #1: a proof does not outlive its provisional session. Losing any one lane or the
+/// grant responder after the proof was minted, with the pair and the registration socket
+/// still live, is an invalid proof at the join (never `JOIN_CLOSED`) and retires.
+#[test]
+fn a_lane_or_the_responder_lost_after_the_proof_fails_the_join() {
+    if getuid().is_root() {
+        return;
+    }
+    for loss in Loss::ALL {
+        let tmp = crate::service::application::tests::private_temp();
+        let fixture = Fixture::default();
+        let (cue, wait) = mpsc::channel();
+        let (lost, gone) = mpsc::channel();
+        let (open, proof, far) = proven_then(&fixture, tmp.path(), loss.after(wait, lost), None);
+        assert!(!fixture.retired.load(Ordering::SeqCst), "{loss:?}: minted");
+        cue.send(()).unwrap();
+        gone.recv_timeout(Duration::from_secs(10)).unwrap();
+        let refused = format!("{:#}", open.session.join_readiness(proof).err().unwrap());
+        assert!(refused.contains(loss.refusal()), "{loss:?}: {refused}");
+        assert!(!refused.contains(JOIN_CLOSED), "{loss:?}: {refused}");
+        assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
+        drop(open.route);
+        assert_eq!(open.lanes.join().unwrap().after, 0, "{loss:?}");
+        drop(far);
+    }
+}
+
+/// Fix 1/3 #3: the join's manager wait is bounded by the proof's cutoff, and what changes
+/// during it is an invalid proof, never `JOIN_CLOSED`: the cutoff passing while the manager
+/// is slow, or a duplicate record 11 queued meanwhile.
+#[test]
+fn what_changes_during_the_join_revalidation_is_an_invalid_proof() {
+    if getuid().is_root() {
+        return;
+    }
+    for expire in [true, false] {
+        let tmp = crate::service::application::tests::private_temp();
+        let armed = Arc::new(AtomicBool::new(false));
+        let bounded: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let stray: Arc<Mutex<Option<OwnedFd>>> = Arc::default();
+        let (gate, seen, duplicate) =
+            (Arc::clone(&armed), Arc::clone(&bounded), Arc::clone(&stray));
+        let fixture = Fixture {
+            on_revalidate: Some(Arc::new(move |_, until| {
+                if gate.swap(false, Ordering::SeqCst) {
+                    *seen.lock().unwrap() = Some(until);
+                    if expire {
+                        // A manager that answers only after the cutoff.
+                        thread::sleep(
+                            until.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(20),
+                        );
+                    } else {
+                        let far = duplicate.lock().unwrap();
+                        let far = far.as_ref().context("registration far end")?;
+                        net::send(far, b"duplicate record 11", &[])?;
+                    }
+                }
+                Ok(())
+            })),
+            ..Fixture::default()
+        };
+        let window = expire.then_some(Duration::from_millis(1_500));
+        let (open, proof, far) = proven_then(&fixture, tmp.path(), Box::new(|_| {}), window);
+        *stray.lock().unwrap() = Some(far.try_clone().unwrap());
+        let now_ms = crate::service::launch::issuer_ready::kernel::monotonic_ms().unwrap();
+        let cutoff =
+            Instant::now() + Duration::from_millis(proof.bound().cutoff_ms.saturating_sub(now_ms));
+        armed.store(true, Ordering::SeqCst);
+        let refused = format!("{:#}", open.session.join_readiness(proof).err().unwrap());
+        let until = bounded.lock().unwrap().expect("the join revalidated");
+        assert!(
+            until <= cutoff + Duration::from_millis(5),
+            "the manager wait is bounded by the proof's cutoff"
+        );
+        let expected = if expire {
+            "issuer-ready cutoff"
+        } else {
+            "record after 11"
+        };
+        assert!(refused.contains(expected), "{expire}: {refused}");
+        assert!(!refused.contains(JOIN_CLOSED), "{expire}: {refused}");
+        assert!(fixture.retired.load(Ordering::SeqCst));
+        drop(open.route);
+        assert_eq!(open.lanes.join().unwrap().after, 0);
+        drop(far);
     }
 }
