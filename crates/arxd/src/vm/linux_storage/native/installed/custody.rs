@@ -6,6 +6,7 @@ mod descriptors;
 pub(in crate::vm::linux_storage) mod helper;
 mod journal;
 mod pins;
+mod qualifier;
 pub(in crate::vm::linux_storage) mod recovery;
 mod session;
 mod settlement;
@@ -25,7 +26,7 @@ pub(crate) use pins::{
 
 use self::{
     descriptors::{Held, ObservedRoles},
-    session::{Call, CloneGrantSource, PublishedWriter, Request, serve},
+    session::{Call, CloneGrantSource, PublishedWriter, Request, WriterGrantCell, serve},
 };
 use super::{
     AllocatorIssuer, Closed, EnforcedGroupQuota, ProfilePins, StorageFactory, TrimPolicy,
@@ -40,15 +41,16 @@ use crate::{
     },
     vm::{
         HostObservation, Id, InstalledCreatePlan, Resources,
-        linux_installed::{CatalogBinding, StorageSettlement},
+        linux_installed::{CatalogBinding, QualifierCustody, StorageSettlement},
         linux_storage::clone::enrollment::LiveProvisioning,
     },
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rusqlite::Connection;
 use std::{
     fs::File,
     os::fd::{AsFd, OwnedFd},
+    path::Path,
     sync::{Arc, Mutex, OnceLock, Weak, mpsc},
     time::{Duration, Instant},
 };
@@ -225,6 +227,41 @@ impl InstalledStorageCustody {
             return Err(UNCONFIRMED.into());
         }
         Ok((sample.mount, sample.endpoint, sample.free))
+    }
+
+    /// P3 only (ADR 0100 Step 3c-2): the cell that always holds the current writer
+    /// session's grant. Refuses before P1.
+    pub(in crate::vm) fn writer_grants(&self) -> Result<Arc<WriterGrantCell>> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        ensure!(bound.writer.bootstrap_identity().is_some(), UNCONFIRMED);
+        Ok(Arc::new(WriterGrantCell::new(bound.writer.clone())))
+    }
+
+    /// P3 only (ADR 0100 Step 3c-2): the production qualifier custody over the service's held
+    /// `directory` and this incarnation's P1 writer. Refuses before P1.
+    pub(crate) fn qualifier(
+        self: &Arc<Self>,
+        directory: &Path,
+    ) -> Result<Arc<dyn QualifierCustody>> {
+        let writer = self.writer_identity().ok_or(UNCONFIRMED)?;
+        self.current_writer(writer)?;
+        Ok(Arc::new(qualifier::CustodyQualifier::hold(
+            Arc::downgrade(self),
+            directory,
+            writer,
+        )?))
+    }
+
+    /// The current writer session still passes its store check, under this incarnation's P1
+    /// writer identity `expected`.
+    fn current_writer(&self, expected: [u8; 32]) -> Result<()> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        ensure!(
+            bound.writer.bootstrap_identity() == Some(expected),
+            UNCONFIRMED
+        );
+        let binding = bound.writer.get()?;
+        bound.store.read_only(|db| binding.check(db))
     }
 
     pub(crate) fn settlement(self: &Arc<Self>) -> Arc<dyn StorageSettlement> {

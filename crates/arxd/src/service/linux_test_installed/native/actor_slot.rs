@@ -21,6 +21,11 @@ impl ActorSlot {
             .map_err(|_| anyhow!("actor route already bound"))
     }
 
+    /// Whether an actor was ever bound (a refused join leaves its closed session here).
+    pub(super) fn is_bound(&self) -> bool {
+        self.0.get().is_some()
+    }
+
     fn actor(&self) -> Result<&dyn ActorRpc> {
         self.0
             .get()
@@ -95,7 +100,7 @@ mod tests {
         let slot = ActorSlot::default();
         let timeout = Duration::from_secs(1);
         let scope = Scope::default();
-        assert!(!slot.alive());
+        assert!(!slot.alive() && !slot.is_bound());
         assert_eq!(
             slot.call(Verb::Status, scope, vec![], timeout, None)
                 .unwrap_err()
@@ -122,7 +127,7 @@ mod tests {
                 .1,
             [2]
         );
-        assert!(slot.alive());
+        assert!(slot.alive() && slot.is_bound());
         actor.0.store(false, Ordering::SeqCst);
         assert!(slot.bind(Arc::new(Actor(AtomicBool::new(true)))).is_err());
         assert!(!slot.alive());

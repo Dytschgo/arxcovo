@@ -129,7 +129,7 @@ impl GuestJournal for LocalGuestJournal {
     }
 }
 
-#[cfg(test)]
+/// The service's own store (ADR 0100 Step 3c-2 P3 ledger).
 impl VmStoreHandle for VmStore {
     fn vm_store(&self) -> &VmStore {
         self

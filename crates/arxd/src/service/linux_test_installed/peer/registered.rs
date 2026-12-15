@@ -171,6 +171,18 @@ pub(crate) trait PairAuthority: Send {
     fn issuer_ready_channel(&mut self) -> Result<PhaseTwo> {
         anyhow::bail!("no registration channel for issuer-ready")
     }
+    /// The join (PR D): a duplicate of the birth child's original spawn-time pidfd, never a
+    /// pidfd reopened from its PID. Without a registered birth handle the join refuses.
+    fn actor_pidfd(&mut self) -> Result<OwnedFd> {
+        anyhow::bail!("no original actor pidfd")
+    }
+    /// P3 (PR D): the pair generation's live authorization, which serializes every service
+    /// ledger effect with the generation's revocation. Without it no ledger is built.
+    fn live_authorization(
+        &mut self,
+    ) -> Result<Arc<dyn crate::vm::linux_installed::LiveAuthorization>> {
+        anyhow::bail!("no live generation authorization")
+    }
 }
 
 /// One side's Phase 2 handoff from its registered pair or link (D2-2 C5).

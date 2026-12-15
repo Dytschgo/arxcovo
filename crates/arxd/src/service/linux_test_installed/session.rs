@@ -9,17 +9,21 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    authority::{AuthorityLane, IO_DEADLINE},
+    actor::ENROLLMENT_LEN,
+    authority::{AuthorityLane, IO_DEADLINE, SharedPair, decode_enrolled, retire_pair},
     clock::{PairedClock, PairedSample},
     grants::{GrantRegistry, LEASE_MS, RevokeAck, RevokeOutcome},
-    peer::wire::PeerStream,
+    peer::{AUTH_PAYLOAD, registered::PairFacts, wire::PeerStream},
     protocol::{Frame, Scope, Session, Verb, read_frame, write_frame},
 };
-use crate::vm::linux_installed::{ActorRpc, JournalServer, recv_frame};
+use crate::{
+    service::launch::issuer_ready,
+    vm::linux_installed::{ActorRpc, JournalServer, recv_frame},
+};
 use anyhow::{Context, Result, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -49,6 +53,11 @@ impl Lane {
     pub(crate) fn stream(&self) -> &PeerStream {
         &self.stream
     }
+
+    /// A duplicate of this lane's socket, for `SO_PEERCRED` only.
+    pub(super) fn peer_fd(&self) -> Result<OwnedFd> {
+        Ok(self.stream.as_fd().try_clone_to_owned()?)
+    }
 }
 
 fn lock(lane: &Mutex<Lane>) -> MutexGuard<'_, Lane> {
@@ -68,8 +77,33 @@ fn journal_cutoff(sample: PairedSample, deadline_ms: u64) -> Result<Instant> {
     Ok(cutoff)
 }
 
+/// The published P2 facts of one joined session, which the B2 service witness re-verifies
+/// independently at P3 (ADR 0100 Decision 3, ADR 0101 "P2 retains the published enrollment
+/// pin, bytes and independent registration").
+pub(super) struct Published {
+    /// A duplicate of the request-lane socket, for `SO_PEERCRED` without the lane lock.
+    pub(super) peer: OwnedFd,
+    /// The installed root directory the route holds (`/run/arxcovo/installed`).
+    pub(super) root: OwnedFd,
+    /// The published record's pinned inode.
+    pub(super) pin: OwnedFd,
+    pub(super) record: [u8; ENROLLMENT_LEN],
+    /// The control and request lanes' `Enrolled` body as written.
+    pub(super) enrolled: Vec<u8>,
+    /// The route's stage installation and enrolled principal.
+    pub(super) stage: ([u8; 16], String),
+    /// The independently enrolled owner `(uid, gid)`.
+    pub(super) owner: (u32, u32),
+    /// The registered pair's authenticated registration evidence.
+    pub(super) registered: PairFacts,
+    /// The `ARXAUTH1` grant payload the responder served.
+    pub(super) grant: [u8; AUTH_PAYLOAD],
+    /// The provisional session and generation record 11 bound.
+    pub(super) readiness: issuer_ready::Session,
+}
+
 /// The service end of one enrolled actor session.
-pub(crate) struct ActorSession {
+pub(crate) struct ActorSession<'c> {
     request_lane: Mutex<Lane>,
     control_lane: Mutex<Lane>,
     pidfd: OwnedFd,
@@ -78,19 +112,22 @@ pub(crate) struct ActorSession {
     epoch: u64,
     invocation: [u8; 16],
     actor_pid: u32,
-    pub(super) authority: Option<AuthorityLane<'static>>,
+    pub(super) authority: Option<AuthorityLane<'c>>,
+    pub(super) published: Option<Box<Published>>,
+    /// The registered pair (and its retained registration channel) a join hands over: the
+    /// actor subtree lives exactly as long as this session, and closing or dropping the
+    /// session retires it.
+    pair: Mutex<Option<Adopted<'c>>>,
 }
 
-impl ActorSession {
+type Adopted<'c> = (
+    SharedPair<'c>,
+    Option<Box<dyn issuer_ready::Channel + Send>>,
+);
+
+impl<'c> ActorSession<'c> {
     /// Assembles the session from the request and control lanes of one enrolled process:
     /// `(grant epoch, registered launch ID, actor pid)` and its pidfd.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "D2-2 C5 assembles the joined session after issuer-ready"
-        )
-    )]
     pub(super) fn assemble(
         request: Lane,
         control: Lane,
@@ -108,7 +145,97 @@ impl ActorSession {
             invocation,
             actor_pid,
             authority: None,
+            published: None,
+            pair: Mutex::new(None),
         }
+    }
+
+    /// The join hands the registered pair and its registration channel to this session.
+    pub(super) fn adopt(
+        &self,
+        pair: SharedPair<'c>,
+        registration: Option<Box<dyn issuer_ready::Channel + Send>>,
+    ) {
+        *self.pair.lock().unwrap_or_else(PoisonError::into_inner) = Some((pair, registration));
+    }
+
+    /// Retires the adopted pair, if any (its subtree is killed, drained and reaped), then
+    /// releases its registration channel.
+    pub(super) fn retire_pair(&self) -> Result<()> {
+        let adopted = self
+            .pair
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        adopted.map_or(Ok(()), |(pair, _registration)| retire_pair(&pair))
+    }
+
+    /// Inspection during the unpublished join, before either lane can carry an RPC.
+    pub(super) fn lanes(&self) -> (MutexGuard<'_, Lane>, MutexGuard<'_, Lane>) {
+        (lock(&self.request_lane), lock(&self.control_lane))
+    }
+
+    fn published(&self) -> Result<&Published> {
+        self.published
+            .as_deref()
+            .context("session has no published enrollment")
+    }
+
+    /// The bound provisional session and generation this session joined.
+    pub(super) fn readiness(&self) -> Result<issuer_ready::Session> {
+        Ok(self.published()?.readiness)
+    }
+
+    /// A duplicate of the request-lane socket made at assembly (`SO_PEERCRED` only).
+    pub(crate) fn peer_fd(&self) -> Result<BorrowedFd<'_>> {
+        Ok(self.published()?.peer.as_fd())
+    }
+
+    /// The original accept-time pidfd of the registered birth child.
+    pub(crate) fn pidfd(&self) -> BorrowedFd<'_> {
+        self.pidfd.as_fd()
+    }
+
+    /// The installed root directory the route opened.
+    pub(crate) fn installed_root(&self) -> Result<BorrowedFd<'_>> {
+        Ok(self.published()?.root.as_fd())
+    }
+
+    /// The published record's pinned inode.
+    pub(crate) fn enrollment_pin(&self) -> Result<BorrowedFd<'_>> {
+        Ok(self.published()?.pin.as_fd())
+    }
+
+    /// The exact bytes `publish` wrote.
+    pub(crate) fn enrollment_record(&self) -> Result<&[u8; ENROLLMENT_LEN]> {
+        Ok(&self.published()?.record)
+    }
+
+    /// The installation and principal sent in `Enrolled`.
+    pub(crate) fn enrolled(&self) -> Result<([u8; 16], String)> {
+        let (_, installation, principal) = decode_enrolled(&self.published()?.enrolled)?;
+        Ok((installation, principal))
+    }
+
+    /// The route's stage installation and enrolled principal.
+    pub(crate) fn stage(&self) -> Result<([u8; 16], &str)> {
+        let (installation, principal) = &self.published()?.stage;
+        Ok((*installation, principal.as_str()))
+    }
+
+    /// The independently enrolled owner `(uid, gid)`.
+    pub(crate) fn owner(&self) -> Result<(u32, u32)> {
+        Ok(self.published()?.owner)
+    }
+
+    /// The registered pair's authenticated registration evidence.
+    pub(crate) fn registered(&self) -> Result<PairFacts> {
+        Ok(self.published()?.registered)
+    }
+
+    /// The `ARXAUTH1` grant payload the responder served.
+    pub(crate) fn grant(&self) -> Result<&[u8; AUTH_PAYLOAD]> {
+        Ok(&self.published()?.grant)
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -243,7 +370,10 @@ impl ActorSession {
         self: &Arc<Self>,
         registry: Arc<GrantRegistry>,
         stop: Arc<AtomicBool>,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        'c: 'static,
+    {
         let session = Arc::clone(self);
         std::thread::Builder::new()
             .name("arx-actor-heartbeat".into())
@@ -258,6 +388,8 @@ impl ActorSession {
         Ok(())
     }
 
+    /// Ends the session: every later call refuses, the responder and both lanes shut down
+    /// and the adopted pair is retired.
     pub(super) fn close(&self) {
         self.failed.store(true, Ordering::SeqCst);
         if let Some(authority) = &self.authority {
@@ -265,6 +397,9 @@ impl ActorSession {
         }
         for lane in [&self.request_lane, &self.control_lane] {
             lock(lane).stream.shutdown();
+        }
+        if self.retire_pair().is_err() {
+            eprintln!("arxd: joined actor cleanup incomplete");
         }
     }
 
@@ -290,7 +425,15 @@ impl ActorSession {
     }
 }
 
-impl ActorRpc for ActorSession {
+impl Drop for ActorSession<'_> {
+    fn drop(&mut self) {
+        if self.retire_pair().is_err() {
+            eprintln!("arxd: joined actor cleanup incomplete");
+        }
+    }
+}
+
+impl ActorRpc for ActorSession<'_> {
     fn call(
         &self,
         verb: Verb,

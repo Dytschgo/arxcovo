@@ -117,6 +117,54 @@ impl PublishedWriter {
     pub(super) fn bootstrap_identity(&self) -> Option<[u8; 32]> {
         self.0.bootstrap.get().copied()
     }
+
+    /// A test publication as the custody thread leaves it after P1: `binding` bootstrapped
+    /// and current.
+    #[cfg(test)]
+    pub(super) fn bootstrapped(binding: WriterBinding, health: WriterHealth) -> Result<Self> {
+        let writer = Self::default();
+        writer.publish_bootstrap(binding)?;
+        writer.set(Some((binding, health)))?;
+        Ok(writer)
+    }
+
+    /// The custody thread's turnover (`Some`) or retirement (`None`), for tests.
+    #[cfg(test)]
+    pub(super) fn turn_over(&self, next: Option<(WriterBinding, WriterHealth)>) -> Result<()> {
+        self.set(next)
+    }
+}
+
+/// ADR 0100 Step 3c-2 `WriterGrantCell`: always the current writer session's
+/// `StorageWriterGrant`, read afresh from the custody thread's own publication at each use,
+/// so a writer turnover moves every ledger built on it without a rebuild. Only the custody
+/// thread writes that publication (`PublishedWriter::set` and `withdraw` are private to this
+/// module); the cell has no writer. No writer, or an unhealthy one, refuses.
+pub(in crate::vm) struct WriterGrantCell(PublishedWriter);
+
+impl WriterGrantCell {
+    pub(super) fn new(writer: PublishedWriter) -> Self {
+        Self(writer)
+    }
+}
+
+impl crate::vm::linux_installed::WriterGrants for WriterGrantCell {
+    fn current(
+        &self,
+    ) -> crate::vm::linux_test_admission::Result<
+        crate::vm::linux_test_admission::native::StorageWriterGrant,
+    > {
+        let binding = self
+            .0
+            .get()
+            .map_err(|_| crate::vm::linux_test_admission::Refusal::Binding)?;
+        Ok(
+            crate::vm::linux_test_admission::native::StorageWriterGrant {
+                binding: binding.epoch.binding,
+                epoch: binding.epoch.number,
+            },
+        )
+    }
 }
 
 impl WriterBinding {

@@ -63,6 +63,20 @@ impl InstalledOwnerScope {
         }
     }
 
+    /// The B2 service witness (ADR 0100 Decision 3): the supervisor's own scope over one
+    /// accepted actor session a join assembled, before anything is published.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(in crate::vm) fn attest_accepted(
+        session: &crate::service::linux_test_installed::ActorSession,
+    ) -> Result<Self> {
+        Self::attest(&service::ServiceScopeProbe::new(session)?)
+    }
+
     pub(in crate::vm) fn identity(self) -> ScopeIdentity {
         self.0
     }
@@ -264,6 +278,9 @@ impl EndpointProof {
 }
 
 #[cfg(test)]
+mod census;
+
+#[cfg(test)]
 pub(in crate::vm) mod fixtures;
 
 #[cfg(all(
@@ -273,6 +290,14 @@ pub(in crate::vm) mod fixtures;
     any(target_env = "gnu", target_env = "musl")
 ))]
 mod native;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod service;
 
 #[cfg(all(
     target_os = "linux",

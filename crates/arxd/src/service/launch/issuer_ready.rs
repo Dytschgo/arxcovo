@@ -34,12 +34,14 @@
 //! One reader per phase, one shot: any early, duplicate or trailing record, wrong sender,
 //! rights, length, field, timeout, hangup, cancellation or failed recheck retires all
 //! provisional state, and a failed cleanup is reported with the refusal. The proof grants
-//! nothing by itself: [`join_readiness`] needs PR D's B2 service witness and always refuses
-//! in C5, so neither side reaches dispatch, the actor slot, workers, grants, the heartbeat
-//! or the journal.
+//! nothing by itself: the supervisor's join (PR D) spends it only together with the B2
+//! service witness of the same provisional session and generation
+//! ([`IssuerReadyProof::check`], [`spend`]), and TEST publication stays independently
+//! closed ([`PUBLICATION_CLOSED`]), so neither side reaches dispatch, workers, grants, the
+//! heartbeat or the journal in production.
 #![forbid(unsafe_code)]
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use arxcovo_b1::protocol::{Digest, HEADER, Id, MAGIC, Nonce, VERSION};
 use sha2::{Digest as _, Sha256};
 
@@ -60,9 +62,11 @@ pub(crate) const MAX_LEN: usize = READY_LEN;
 
 const READY_DOMAIN: &[u8] = b"arxcovo issuer-ready v1 record 11";
 
-/// The refusal [`join_readiness`] always returns in C5.
-pub(crate) const JOIN_CLOSED: &str =
-    "issuer-ready join is closed until PR D supplies the B2 service witness";
+/// The refusal of TEST publication after a join: it stays closed, independently of the
+/// production launch gate, until the Step 5 shipping credential-history and deployment
+/// checks exist (ADR 0101 "Launch ownership").
+pub(crate) const PUBLICATION_CLOSED: &str = "TEST publication stays closed until the Step 5 \
+     shipping credential-history and deployment gate";
 
 /// One role: its registration ID (manager invocation or launch ID) and process birth.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -327,32 +331,32 @@ impl IssuerReadyProof {
         &self.bound
     }
 
-    /// Spends the one-shot proof.
-    fn into_bound(self) -> Bound {
-        self.bound
+    /// Checks, without spending it, that this proof is `session`'s own and unexpired at
+    /// `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// A crossed session or generation, or an expired proof.
+    pub(crate) fn check(&self, session: &Session, now_ms: u64) -> Result<()> {
+        ensure!(
+            self.bound.session == *session,
+            "issuer-ready proof for another provisional session"
+        );
+        ensure!(now_ms < self.bound.cutoff_ms, "issuer-ready proof expired");
+        Ok(())
     }
 }
 
-/// The non-circular join seam: PR D's `attest_accepted` B2 service witness, ledger and
-/// qualifier join this proof for the same provisional session and generation. C5 has no
-/// witness, so this checks the proof against `session` and then always refuses.
+/// Spends the one-shot proof at the join (PR D): it must be `session`'s own and unexpired at
+/// `now_ms`; the caller joins it with the B2 service witness of the same session.
 ///
 /// # Errors
 ///
-/// Always: a crossed session, an expired proof, or [`JOIN_CLOSED`].
-pub(crate) fn join_readiness(
-    ready: IssuerReadyProof,
-    session: &Session,
-    now_ms: u64,
-) -> Result<()> {
-    // The one-shot proof is spent here, whatever the outcome.
-    let bound = ready.into_bound();
-    ensure!(
-        bound.session == *session,
-        "issuer-ready proof for another provisional session"
-    );
-    ensure!(now_ms < bound.cutoff_ms, "issuer-ready proof expired");
-    bail!(JOIN_CLOSED)
+/// A crossed session or generation, or an expired proof. The proof is spent either way.
+pub(crate) fn spend(ready: IssuerReadyProof, session: &Session, now_ms: u64) -> Result<Bound> {
+    ready.check(session, now_ms)?;
+    let IssuerReadyProof { bound } = ready;
+    Ok(bound)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

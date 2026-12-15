@@ -1,10 +1,17 @@
-//! Staged TEST composition. P0 qualifies storage, P1 binds its writer, and P2
-//! accepts the authenticated actor. Linux paths are **unverified on real hardware**.
+//! Staged TEST composition. P0 qualifies storage, P1 binds its writer, P2 accepts the
+//! authenticated actor, and the dual-proof join (D2-2 PR D) spends the issuer-ready proof
+//! with P3: the B2 service witness, the attested ledger and journal server, the custody
+//! qualifier and a refreshed admission witness, all before any slot, qualifier, grant
+//! registry, heartbeat, route journal or session publication. Production launch stays
+//! closed by `require_actor_launch()` first, and TEST publication stays independently
+//! closed ([`PUBLICATION_CLOSED`]). Linux paths are **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
     super::{
-        authority::{ActorRoute, DeploymentNow, RouteConfig, with_cleanup},
+        authority::{
+            ActorRoute, DeploymentNow, Joined, OwnedResponder, RouteConfig, Witnessed, with_cleanup,
+        },
         clock::{KernelClock, PairedClock},
         grants::{self, GrantKind, GrantRegistry},
         peer::registered::PairAuthority,
@@ -12,14 +19,15 @@ use super::{
         runtime::InstalledTestEffects,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
-    NativeInstalledEffects, SessionParts,
+    ActorSession, InstalledClock, NativeInstalledEffects, QualifierCustody, QualifierInputs,
+    SessionParts, VmController,
     actor_slot::ActorSlot,
     deployment::{StagedDeployment, profile_pins, qualify_storage},
 };
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::{
-        launch::LaunchPins,
+        launch::{LaunchPins, issuer_ready::PUBLICATION_CLOSED},
         layout::Layout,
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
@@ -27,13 +35,17 @@ use crate::{
         unix::bootstrap::require_actor_launch,
     },
     vm::linux_installed::{
-        ActorBackendProxy, ActorRpc, GrantIssuer, LeafRegistry, guest_journal_server,
+        ActorBackendProxy, ActorRpc, GrantIssuer, JournalServer, LeafRegistry, LedgerView,
+        LiveAuthorization, ServiceLedger, guest_journal_server,
     },
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const RUN_BASE: &str = "/run/arxcovo";
@@ -162,13 +174,14 @@ impl StagedRoute {
     pub(super) fn accept(
         &self,
         effects: &NativeInstalledEffects,
+        controller: &VmController<InstalledClock>,
         opening_stop: &Arc<AtomicBool>,
-    ) -> Result<(SessionParts, ActorRoute)> {
+    ) -> Result<ActorRoute> {
         let state = effects
             .qualifier_dir
             .parent()
             .context("installation state directory")?;
-        let (mut route, boot, pair) =
+        let (mut route, boot, mut pair) =
             bind_actor_route(Path::new(RUN_BASE), state, &effects.clock, || {
                 let d = self.deployment.current(None)?;
                 let pair = registered_pair(&d.launch)?;
@@ -178,38 +191,107 @@ impl StagedRoute {
             let d = self.deployment.current(None)?;
             Ok((d.writer_epoch, d.policy_generation, d.workload_policy))
         };
+        let live = match pair.live_authorization() {
+            Ok(live) => live,
+            Err(error) => {
+                let cleanup = pair.retire().and(route.retire());
+                return Err(with_cleanup(error, cleanup));
+            }
+        };
+        let inputs = P3Inputs {
+            effects,
+            controller,
+            custody: Arc::clone(self.deployment.custody()),
+            live,
+            boot,
+        };
         // Provisional P2 publication over the registered pair, Phase 2 (`issuer-ready`,
-        // records 10–11) over its retained registration channel, then the join, which needs
-        // PR D's B2 service witness and always refuses in C5: nothing below runs in C5. The
-        // refusal carries every cleanup outcome (responder, pair, listener).
-        let joined = std::thread::scope(|scope| {
-            route.accept_registered(scope, pair, &deployment, opening_stop, |mut provisional| {
+        // records 10–11) over its retained registration channel, then the dual-proof join:
+        // the proof is spent only with the B2 witness and P3 of the same session.
+        let joined = route.accept_registered(
+            OwnedResponder,
+            pair,
+            &deployment,
+            opening_stop,
+            |mut provisional| {
                 let ready = route.issuer_ready(&mut provisional, &deployment, opening_stop)?;
-                provisional.join_readiness(ready)
+                route.join(provisional, ready, &deployment, opening_stop, |session| {
+                    Witnessed::of(session, inputs.prove(session)?)
+                })
+            },
+        );
+        let published = joined.and_then(|Joined { session, witness }| {
+            publish(publication_gate, (session, witness), |session, p3| {
+                self.steps(effects, session, p3)
             })
         });
-        let session = match joined {
-            Ok(session) => Arc::new(session),
+        match published {
+            Ok(()) => Ok(route),
             Err(error) => {
                 let listener = route
                     .retire()
                     .context("listener cleanup incomplete after actor refusal");
-                return Err(with_cleanup(error, listener));
+                Err(with_cleanup(error, listener))
             }
-        };
-        self.slot.bind(session.clone())?;
+        }
+    }
+
+    /// The publication steps of one joined session, in order, each with its undo. The
+    /// route journal and the session parts are bound last.
+    fn steps<'a>(
+        &'a self,
+        effects: &'a NativeInstalledEffects,
+        session: Arc<ActorSession<'static>>,
+        p3: P3,
+    ) -> Result<Vec<Step<'a>>> {
+        ensure!(
+            effects.session.get().is_none() && !self.slot.is_bound(),
+            "actor route already bound"
+        );
         let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
         let stop = Arc::new(AtomicBool::new(false));
-        // Step 3c-2 supplies the attested ledger. This server refuses every nested request.
-        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
-        effects.live.bind_route_journal(guest_journal_server(
-            session.invocation(),
-            boot,
-            None,
-            leaves,
-        ))?;
-        session.spawn_heartbeat(Arc::clone(&grants), Arc::clone(&stop))?;
-        Ok(((session, grants, stop), route))
+        let P3 { journal, qualifier } = p3;
+        let parts: SessionParts = (Arc::clone(&session), Arc::clone(&grants), Arc::clone(&stop));
+        let (heartbeat, halt) = ((Arc::clone(&grants), Arc::clone(&stop)), Arc::clone(&stop));
+        let (slotted, closing) = (Arc::clone(&session), Arc::clone(&session));
+        Ok(vec![
+            Step::new(
+                move || {
+                    *effects
+                        .qualifier
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(qualifier);
+                    Ok(())
+                },
+                move || {
+                    effects
+                        .qualifier
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                },
+            ),
+            Step::new(
+                move || session.spawn_heartbeat(heartbeat.0, heartbeat.1),
+                move || {
+                    halt.store(true, Ordering::SeqCst);
+                    grants.close();
+                },
+            ),
+            // A slot that held a refused session keeps only that closed session: it can
+            // never be rebound and every call through it refuses.
+            Step::new(move || self.slot.bind(slotted), move || closing.close()),
+            Step::new(move || effects.live.bind_route_journal(journal), || {}),
+            Step::new(
+                move || {
+                    effects
+                        .session
+                        .set(parts)
+                        .map_err(|_| anyhow!("actor route already bound"))
+                },
+                || {},
+            ),
+        ])
     }
 
     fn route_config(&self, effects: &NativeInstalledEffects) -> Result<RouteConfig> {
@@ -238,14 +320,115 @@ impl StagedRoute {
     }
 }
 
+/// P3 of one joined session: the attested ledger's journal server and the custody
+/// qualifier (its inputs bound). Nothing in it is published yet.
+struct P3 {
+    journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
+    qualifier: Arc<dyn QualifierCustody>,
+}
+
+/// What P3 needs besides the assembled session.
+struct P3Inputs<'a> {
+    effects: &'a NativeInstalledEffects,
+    controller: &'a VmController<InstalledClock>,
+    custody: Arc<crate::vm::linux_storage::native::installed::InstalledStorageCustody>,
+    live: Arc<dyn LiveAuthorization>,
+    boot: [u8; 16],
+}
+
+impl P3Inputs<'_> {
+    /// `attest_accepted` (inside the attested ledger, with the matching nonzero P1 writer
+    /// epoch before any grant or ledger), the journal server over that ledger, the custody
+    /// qualifier and its inputs, then a freshly acquired admission witness must still hold.
+    /// The actor slot is still unbound, so this invokes no actor RPC and runs no
+    /// qualification.
+    fn prove(self, session: &ActorSession) -> Result<P3> {
+        let ledger = ServiceLedger::attested(
+            session,
+            self.controller.share_native_store(),
+            &self.custody,
+            self.live,
+        )?;
+        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
+        let journal = guest_journal_server(session.invocation(), self.boot, Some(ledger), leaves);
+        let qualifier = self.custody.qualifier(&self.effects.qualifier_dir)?;
+        let _bound = QualifierInputs::from_custody(Arc::clone(&qualifier));
+        self.effects.acquire(Phase::Admission, None)?;
+        Ok(P3 { journal, qualifier })
+    }
+}
+
+/// TEST publication stays closed, independently of the production launch gate, until the
+/// Step 5 shipping credential-history and deployment checks exist.
+fn publication_gate() -> Result<()> {
+    Err(anyhow!(PUBLICATION_CLOSED))
+}
+
+/// One reversible publication step: its undo runs only if its own `apply` succeeded.
+struct Step<'a> {
+    apply: Box<dyn FnOnce() -> Result<()> + 'a>,
+    undo: Box<dyn FnOnce() + 'a>,
+}
+
+impl<'a> Step<'a> {
+    fn new(apply: impl FnOnce() -> Result<()> + 'a, undo: impl FnOnce() + 'a) -> Self {
+        Self {
+            apply: Box::new(apply),
+            undo: Box::new(undo),
+        }
+    }
+}
+
+/// A joined session a refused publication closes (which retires its registered pair).
+trait Closing {
+    fn close(&self);
+}
+
+impl Closing for ActorSession<'_> {
+    fn close(&self) {
+        Self::close(self);
+    }
+}
+
+/// Publishes one joined session atomically: the gate first, then each step in order. Any
+/// refusal undoes every completed step in reverse and closes the session.
+fn publish<'a, S: Closing, T>(
+    gate: impl FnOnce() -> Result<()>,
+    (session, witness): (S, T),
+    steps: impl FnOnce(Arc<S>, T) -> Result<Vec<Step<'a>>>,
+) -> Result<()> {
+    let session = Arc::new(session);
+    let applied = gate()
+        .and_then(|()| steps(Arc::clone(&session), witness))
+        .and_then(apply_all);
+    if applied.is_err() {
+        session.close();
+    }
+    applied
+}
+
+fn apply_all(steps: Vec<Step<'_>>) -> Result<()> {
+    let mut done: Vec<Box<dyn FnOnce() + '_>> = Vec::with_capacity(steps.len());
+    for Step { apply, undo } in steps {
+        if let Err(error) = apply() {
+            for undo in done.into_iter().rev() {
+                undo();
+            }
+            return Err(error);
+        }
+        done.push(undo);
+    }
+    Ok(())
+}
+
 /// The registered M1 pair the route accepts. Stage v3 carries only the typed relative leaf,
 /// which is never a cgroup path, prefix or peer identity. Only a completed C2 registration
-/// (held leaf, birth pidfd and launch ID) is a pair, and D2-2 C5 composes it; until then
-/// none qualifies. Production launch is already closed ahead of this.
+/// (held leaf, birth pidfd and launch ID) is a pair; none qualifies until Step 3e replaces
+/// the closed launch gate. Production launch is already closed ahead of this.
 fn registered_pair(launch: &LaunchPins) -> Result<Box<dyn PairAuthority>> {
     ensure!(launch.coherent(), "stage launch tuple is incoherent");
     Err(anyhow!(
-        "no registered M1 pair for {} until D2-2 C5",
+        "no registered M1 pair for {} until Step 3e",
         launch.actor_leaf.as_str()
     ))
 }
@@ -309,10 +492,115 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "no registered M1 pair for actor/process until D2-2 C5"
+            "no registered M1 pair for actor/process until Step 3e"
         );
         let mut wrong = launch;
         wrong.launch_closure[0] ^= 1;
         assert!(registered_pair(&wrong).is_err());
+    }
+
+    #[derive(Default)]
+    struct Trace(std::sync::Mutex<Vec<&'static str>>);
+
+    impl Trace {
+        fn log(&self, entry: &'static str) {
+            self.0.lock().unwrap().push(entry);
+        }
+    }
+
+    impl Closing for Trace {
+        fn close(&self) {
+            self.log("close");
+        }
+    }
+
+    /// Publication steps over `log`; step `fail` (1-based) refuses.
+    fn steps(log: &Trace, fail: Option<usize>) -> Vec<Step<'_>> {
+        let names = [
+            ("qualifier", "unqualifier"),
+            ("heartbeat", "halt"),
+            ("slot", "slot closed"),
+            ("journal", "-"),
+        ];
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(at, (apply, undo))| {
+                Step::new(
+                    move || {
+                        log.log(apply);
+                        ensure!(fail != Some(at + 1), "{apply} refused");
+                        Ok(())
+                    },
+                    move || log.log(undo),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_publication_stays_closed_and_publishes_nothing() {
+        let log = Trace::default();
+        let mut built = false;
+        let error = publish(publication_gate, (Trace::default(), ()), |_, ()| {
+            built = true;
+            Ok(steps(&log, None))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), PUBLICATION_CLOSED);
+        assert!(
+            !built,
+            "no publication step is built behind the closed gate"
+        );
+        assert!(log.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_step_rolls_back_every_earlier_step_in_reverse_and_closes() {
+        for fail in 1..=4 {
+            let log = Trace::default();
+            let error = publish(
+                || Ok(()),
+                (Trace::default(), ()),
+                |_, ()| Ok(steps(&log, Some(fail))),
+            )
+            .unwrap_err();
+            assert!(error.to_string().ends_with("refused"), "{error}");
+            let applied = ["qualifier", "heartbeat", "slot", "journal"];
+            let undone = ["unqualifier", "halt", "slot closed"];
+            let mut expected: Vec<_> = applied[..fail].to_vec();
+            expected.extend(undone[..fail - 1].iter().rev());
+            assert_eq!(*log.0.lock().unwrap(), expected, "step {fail}");
+        }
+    }
+
+    #[test]
+    fn a_refused_publication_closes_the_joined_session() {
+        struct Shared(Arc<Trace>);
+        impl Closing for Shared {
+            fn close(&self) {
+                self.0.close();
+            }
+        }
+        let seen = Arc::new(Trace::default());
+        let log = Trace::default();
+        publish(
+            || Ok(()),
+            (Shared(Arc::clone(&seen)), ()),
+            |_, ()| Ok(steps(&log, Some(2))),
+        )
+        .unwrap_err();
+        assert_eq!(*seen.0.lock().unwrap(), ["close"]);
+        let ok = Arc::new(Trace::default());
+        publish(
+            || Ok(()),
+            (Shared(Arc::clone(&ok)), ()),
+            |_, ()| Ok(steps(&log, None)),
+        )
+        .unwrap();
+        assert!(
+            ok.0.lock().unwrap().is_empty(),
+            "a published session stays open"
+        );
     }
 }

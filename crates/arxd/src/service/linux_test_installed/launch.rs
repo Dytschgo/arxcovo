@@ -1386,6 +1386,28 @@ impl PairAuthority for LivePair<'_> {
         handoff
     }
 
+    /// A duplicate of the birth child's original spawn-time pidfd, checked against the pidfs
+    /// identity recorded at adoption.
+    fn actor_pidfd(&mut self) -> Result<OwnedFd> {
+        let birth = self.birth;
+        let side = self.pair()?.side()?;
+        let pidfd = side.child.pidfd().try_clone_to_owned()?;
+        ensure!(
+            net::pidfd_identity(&pidfd)? == birth && net::pidfd_live(&pidfd),
+            "birth task lost"
+        );
+        Ok(pidfd)
+    }
+
+    /// The pair generation's writer: every service ledger effect runs only while it is live.
+    fn live_authorization(
+        &mut self,
+    ) -> Result<Arc<dyn crate::vm::linux_installed::LiveAuthorization>> {
+        let side = self.pair()?.side()?;
+        let writer = Arc::clone(side.generation.as_ref().context("generation")?);
+        Ok(writer)
+    }
+
     /// Stops the loss watch, then revokes the generation and reaps (`Registration::refuse`).
     fn retire(&mut self) -> Result<()> {
         // The watch's outcome is carried through cleanup: a panicked watch is an error,

@@ -69,7 +69,7 @@ impl Actor {
 }
 
 /// The service session plus the actor ends of its request and control lanes.
-fn session(clock: &Arc<PairedClock>) -> (Arc<ActorSession>, Actor, Actor) {
+fn session(clock: &Arc<PairedClock>) -> (Arc<ActorSession<'static>>, Actor, Actor) {
     let (service_request, actor_request) = UnixStream::pair().unwrap();
     let (service_control, actor_control) = UnixStream::pair().unwrap();
     let lane = |stream, challenge| {

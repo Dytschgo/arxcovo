@@ -60,7 +60,11 @@ use std::{
 const QUALIFY_BUDGET: Duration = Duration::from_mins(2);
 
 /// The enrolled session, its grant registry and the heartbeat's stop flag.
-type SessionParts = (Arc<ActorSession>, Arc<GrantRegistry>, Arc<AtomicBool>);
+type SessionParts = (
+    Arc<ActorSession<'static>>,
+    Arc<GrantRegistry>,
+    Arc<AtomicBool>,
+);
 
 /// The sealed golden the enrollment binds: `(template id, generation, recipe id, digest)`.
 type GoldenPins = (Id, Id, String, [u8; 32]);
@@ -288,16 +292,13 @@ impl InstalledTestEffects for NativeInstalledEffects {
 
     fn bind_route(
         &self,
-        _: &VmController<InstalledClock>,
+        controller: &VmController<InstalledClock>,
         _: &InstalledScope,
         stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         if let Some(route) = &self.route {
-            let (parts, listener) = route.accept(self, stop)?;
-            // Refuse guest work until P3 supplies the ledger and qualifier inputs.
-            self.session
-                .set(parts)
-                .map_err(|_| anyhow::anyhow!("actor route already bound"))?;
+            // The join publishes the session parts only after both proofs and P3.
+            let listener = route.accept(self, controller, stop)?;
             *self
                 .listener
                 .lock()
