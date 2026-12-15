@@ -68,10 +68,10 @@ class Contract(unittest.TestCase):
             self.assertRaises(ValueError, base._pins)
 
     def test_linked_candidate_and_second_executable_fit_with_bounded_space(self):
-        # Measured #921 musl and Sentinel debug=0 GNU libtests. Model lengths only.
-        for measured in (110_300_640, 257_857_280):
+        # Measured #921 musl, Sentinel debug=0 GNU, and post-D2-2 candidate libtests. Model lengths only.
+        for measured in (110_300_640, 257_857_280, 268_766_696):
             self.assertEqual(base._role_size(base._role_size(0, measured), measured), 2 * measured)
-        maximum = 256 * 1024**2
+        maximum = 320 * 1024**2
         self.assertEqual(base._role_size(maximum, maximum), 2 * maximum)
         self.assertRaises(ValueError, base._role_size, 0, maximum + 1)
         self.assertRaises(ValueError, base._role_size, maximum, maximum + 1)

@@ -44,9 +44,10 @@ else:
 # systemd's private RUNPATH. Include late loads for NSS, unwinding, mount,
 # ACL, seccomp and BPF. No package trees, account files, presets or hooks.
 LOCK_SHA256 = "4be302ebf7a783f4f92f2b51a99f78ff30daf9c3a8de83921079da776e3c8cea"
-# The debug=0 GNU libtest measured 257,857,280 bytes on Sentinel.
+# The debug=0 GNU libtest measured 257,857,280 bytes on Sentinel; post-D2-2
+# candidate linked at 268,766,696 bytes (run 49524313583, job 152471774795).
 # Bound both test images independently and reserve space for the pinned OS.
-MAX_ROLE = 256 * 1024**2
+MAX_ROLE = 320 * 1024**2
 MAX_PAIR = 2 * MAX_ROLE
 _IMAGE_SIZE = MAX_PAIR + 64 * 1024**2
 _INERT_SIZE = 128 * 1024**2
