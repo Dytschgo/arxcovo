@@ -3,13 +3,13 @@
 //!
 //! The service owns the release, qualifier and guest journals; the manager-started owner actor
 //! owns the original children, their waits, leaves and QMP/guest streams. Only typed role
-//! messages cross: bounded JSON bodies interpreted per verb, opaque attempt-scoped handle slots
+//! messages cross: bounded bodies interpreted per verb, opaque attempt-scoped handle slots
 //! for qualifier objects, wire grants, and closure **reports** that the service re-seals against
 //! its own observations. No owning proof, original wait, `Instant`, permit, DB handle or
 //! executable name is representable on the wire.
 //!
 //! [`ActorChannel`] is the actor's single reader of the request lane. While one service request
-//! is being served, the actor's journal proxy may send nested `Journal` requests (with the
+//! is being served, its proxies can send nested journal, producer and media requests (with the
 //! descriptor role that exact call needs) on the same stream; outside a served request a nested
 //! request refuses without touching the stream. Grants, `Revoke` and guest-link polls use the
 //! separate control lane ([`ControlLane`]) so they never wait behind a guest operation.
@@ -35,7 +35,7 @@ pub(crate) use journal::{
     LedgerView, LiveAuthorization, ServiceLedger, open_server as guest_journal_server,
 };
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
-pub(crate) use lane::{ControlLane, recv_frame};
+pub(crate) use lane::{ControlLane, recv_frame, send_frame};
 pub(crate) use leaves::LeafRegistry;
 pub(crate) use qualifier::{QualifierCustody, QualifierInputs, qualify_installed};
 
@@ -75,9 +75,19 @@ const REVOKE_WAIT: Duration = Duration::from_secs(2);
 /// Idle poll slice of the actor's request loop (the stream lock is free between slices).
 const IDLE_POLL_MS: i64 = 250;
 
+/// Only the installed lane can supply a profile returned by the authenticated
+/// service. A plain string from another VM caller cannot select a distribution.
+pub(in crate::vm) struct ServiceProfile(String);
+
+impl ServiceProfile {
+    pub(in crate::vm) fn name(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Service-side request channel to the one authenticated actor session.
 pub(crate) trait ActorRpc: Send + Sync {
-    /// One request and its reply. Nested actor `Journal` requests that arrive before the
+    /// One request and its reply. Nested actor requests that arrive before the
     /// reply are answered by `journal`, or refused when it is `None`.
     fn call(
         &self,
@@ -104,6 +114,17 @@ pub(crate) trait ActorRpc: Send + Sync {
 /// are the descriptors that arrived with the request; the server decides whether that exact
 /// call may carry them and refuses otherwise.
 pub(crate) trait JournalServer: Send + Sync {
+    /// Nested evidence requests have no inbound rights. The service's original guest call
+    /// supplies the target, including the entire offline identity for disposal.
+    fn evidence(
+        &self,
+        _outer: &Frame,
+        _request: &Frame,
+        _cutoff: std::time::Instant,
+        _deliver: &mut dyn FnMut(Vec<u8>, Vec<OwnedFd>),
+    ) {
+    }
+
     /// `scope` is the nested frame's scope, already bound to the outer request, and `cutoff`
     /// its deadline, never later than the outer request's (ADR 0101 A.5).
     fn serve(
@@ -227,10 +248,23 @@ impl ActorChannel {
         body: Vec<u8>,
         fds: &[BorrowedFd<'_>],
     ) -> Result<Vec<u8>> {
+        self.nested((Verb::Journal, Verb::JournalReply), revision, body, fds, 0)
+            .map(|r| r.0)
+    }
+
+    fn nested(
+        &self,
+        verbs: (Verb, Verb),
+        revision: Option<u64>,
+        body: Vec<u8>,
+        fds: &[BorrowedFd<'_>],
+        count: usize,
+    ) -> Result<(Vec<u8>, Vec<OwnedFd>)> {
         ensure!(
             self.serving.load(Ordering::SeqCst),
             "journal outside a served request"
         );
+        let mut io = self.io();
         let (served, outer) = (*self.served.lock().unwrap_or_else(PoisonError::into_inner))
             .ok_or_else(|| anyhow::anyhow!("journal outside a served request"))?;
         let scope = Scope {
@@ -238,7 +272,11 @@ impl ActorChannel {
             ..served
         };
         let operation = OperationContext::current();
-        let mut io = self.io();
+        ensure!(
+            verbs.0 == Verb::Journal
+                || (scope.writer_generation == 1 && scope.expected_revision == 1),
+            "invalid producer scope"
+        );
         let now = self.now()?;
         ensure!(now < outer, "served request expired");
         let mut limit = NESTED;
@@ -252,7 +290,7 @@ impl ActorChannel {
             .ok_or_else(|| anyhow::anyhow!("journal deadline overflow"))?
             .min(outer);
         ensure!(now < deadline, "journal cutoff passed");
-        let request = io.session.next(Verb::Journal, scope, deadline, body)?;
+        let request = io.session.next(verbs.0, scope, deadline, body)?;
         let previous = io.stream.until();
         let bound = std::time::Instant::now() + Duration::from_millis(deadline - now);
         io.stream
@@ -265,13 +303,13 @@ impl ActorChannel {
         ensure!(now < deadline, "journal reply after its cutoff");
         io.session.accept(&reply, now)?;
         ensure!(
-            reply.verb == Verb::JournalReply
-                && carried.is_empty()
+            reply.verb == verbs.1
+                && carried.len() == count
                 && reply.scope == scope
                 && reply.deadline_mono_ms == deadline,
             "unexpected journal reply"
         );
-        Ok(reply.body)
+        Ok((reply.body, carried))
     }
 }
 

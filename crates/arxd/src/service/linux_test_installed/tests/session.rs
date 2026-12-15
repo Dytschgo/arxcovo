@@ -315,3 +315,25 @@ impl ActorSession<'static> {
         }
     }
 }
+
+impl ActorSession<'static> {
+    /// Real authenticated request lane, scoped to a seeded guest ledger installation.
+    pub(crate) fn records_fixture(
+        installation: [u8; 16],
+    ) -> (Arc<Self>, crate::vm::linux_installed::ActorChannel) {
+        let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+        let (service, actor, _control) = session(&clock);
+        let binding = Binding {
+            installation,
+            ..binding(1)
+        };
+        lock(&service.request_lane).session = Session::new(Role::Service, binding).unwrap();
+        let channel = crate::vm::linux_installed::ActorChannel::new(
+            PeerStream::local(actor.stream).unwrap(),
+            Session::new(Role::Actor, binding).unwrap(),
+            clock,
+        )
+        .unwrap();
+        (service, channel)
+    }
+}

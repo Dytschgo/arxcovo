@@ -247,7 +247,7 @@ impl NativeLinuxFence {
 
     /// Enters the current operation's context on this thread for synchronous issuer
     /// calls, so nested exchanges inherit its binding and earliest cutoff.
-    pub(super) fn entered(&self) -> Result<Option<ScopeGuard>> {
+    pub(in crate::vm) fn entered(&self) -> Result<Option<ScopeGuard>> {
         self.operation()
             .map(|op| op.enter().map_err(|_| Refusal::Binding))
             .transpose()
@@ -363,14 +363,13 @@ impl NativeLinuxFence {
     pub(in crate::vm) fn prepare(&mut self) -> Result<(Box<Binding>, EndpointBinding)> {
         let query = self.query.clone().ok_or(Refusal::Binding)?;
         self.sample()?;
+        // The records proxy re-attests the missing owner scope on this thread.
+        let _op = self.entered()?;
         let binding = self.parts.producers.binding(&query)?;
         if binding.owner != query.owner || binding.subject != query.subject {
             return Err(Refusal::Binding);
         }
-        let ends = {
-            let _op = self.entered()?;
-            self.parts.issuer.derive_endpoints(&binding)?
-        };
+        let ends = self.parts.issuer.derive_endpoints(&binding)?;
         let candidate: CgroupRootCandidate = self.parts.producers.cgroup_root(&binding)?;
         let fence = GuestWriterFence(Arc::clone(&self.shared));
         let (controls, leaf, path) = verify_root(candidate, &binding, fence)?;
@@ -429,6 +428,7 @@ impl LinuxFence for NativeLinuxFence {
         subject: &BootSubject,
     ) -> Result<Option<Disposition>> {
         self.sample()?;
+        let _op = self.entered()?;
         let query = self.parts.producers.query(owner, subject)?;
         if query.installation != self.parts.installation
             || query.principal != self.parts.principal
@@ -437,7 +437,6 @@ impl LinuxFence for NativeLinuxFence {
         {
             return Err(Refusal::Binding);
         }
-        let _op = self.entered()?;
         let found = self
             .parts
             .journal
@@ -465,6 +464,7 @@ impl LinuxFence for NativeLinuxFence {
         let e = entry.lock().map_err(|_| Refusal::Binding)?;
         let held = self.held(&e, stage)?;
         let producers = Arc::clone(&self.parts.producers);
+        let _op = self.entered()?;
         evidence::snapshot(
             producers.as_ref(),
             &e.query,
@@ -478,6 +478,7 @@ impl LinuxFence for NativeLinuxFence {
     fn held_immutable(&self, role: VerityRole) -> Result<(HeldImmutable, impl Read)> {
         let entry = self.entry()?;
         let e = entry.lock().map_err(|_| Refusal::Assets)?;
+        let _op = self.entered()?;
         let media = self.parts.producers.media()?;
         let (held, file) = media.held_immutable(&e.binding, role)?;
         Ok((held, AtZero::new(file)))
@@ -490,6 +491,7 @@ impl LinuxFence for NativeLinuxFence {
         if *e.binding != *binding || snapshot.binding != *binding {
             return Err(Refusal::Binding);
         }
+        let _op = self.entered()?;
         self.parts.producers.idle(binding)
     }
 
@@ -497,6 +499,7 @@ impl LinuxFence for NativeLinuxFence {
         self.open_request()?;
         let entry = self.entry()?;
         let mut e = entry.lock().map_err(|_| Refusal::Ledger)?;
+        let _op = self.entered()?;
         let req = self.parts.producers.reservation(binding)?;
         if *e.binding != *binding
             || req.query != e.query
@@ -507,13 +510,13 @@ impl LinuxFence for NativeLinuxFence {
         {
             return Err(Refusal::Binding.into());
         }
-        let _op = self.entered()?;
         let rec = self.parts.journal.reserve(&req, &self.authority()?)?;
         e.record = Some((rec.operation_id(), rec.revision));
         Ok(())
     }
 
     fn place_bootstrap(&mut self, binding: &Binding) -> Result<GuestChild> {
+        let _op = self.entered()?;
         self.place(binding)
     }
 

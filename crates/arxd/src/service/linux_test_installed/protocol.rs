@@ -77,6 +77,10 @@ verbs! {
     Journal = 23 => Actor,
     JournalReply = 24 => Service,
     GuestReady = 25 => Service,
+    Produce = 26 => Actor,
+    ProduceReply = 27 => Service,
+    Media = 28 => Actor,
+    MediaReply = 29 => Service,
 }
 
 impl Verb {
@@ -92,6 +96,8 @@ impl Verb {
                 | Self::RevokeAck
                 | Self::Refused
                 | Self::JournalReply
+                | Self::ProduceReply
+                | Self::MediaReply
         )
     }
 }
@@ -284,6 +290,12 @@ impl Session {
             "actor frame stale or reordered"
         );
         ensure!(now_mono_ms < frame.deadline_mono_ms, "actor frame deadline");
+        if matches!(frame.verb, Verb::Produce | Verb::Media) {
+            ensure!(
+                frame.scope.writer_generation == 1 && frame.scope.expected_revision == 1,
+                "invalid producer header"
+            );
+        }
         let reply = frame.verb.is_reply();
         if reply {
             ensure!(

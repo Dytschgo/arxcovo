@@ -68,6 +68,14 @@ impl LocalGuestJournal {
         Ok(Self { handle })
     }
 
+    pub(in crate::vm) fn records(
+        &self,
+        auth: &LedgerAuthority,
+        query: Option<&ReplayQuery>,
+    ) -> Result<Option<AttemptRecord>> {
+        GuestLedger::read_records(self.handle.vm_store(), auth, query)
+    }
+
     /// Service mutations must remain bounded even if storage blocks after dispatch.
     pub(in crate::vm) fn ledger_before(&self, cutoff: Instant) -> Result<GuestLedger<'_>> {
         GuestLedger::open_until(self.handle.vm_store(), Some(cutoff))

@@ -10,7 +10,9 @@
 //! touched, and registered with the service's [`LeafRegistry`] only after the ledger accepts.
 #![forbid(unsafe_code)]
 
+mod records;
 mod wire;
+pub(super) use records::RecordsProxy;
 
 use super::{
     ActorChannel, JournalServer,
@@ -281,6 +283,9 @@ pub(crate) struct ServiceLedger {
     scope: InstalledOwnerScope,
     grants: Arc<dyn WriterGrants>,
     live: Arc<dyn LiveAuthorization>,
+    // Absent until storage supplies both protected records and a release-serialized
+    // effect boundary. The generation authorization alone cannot authorize disposal.
+    sources: records::Sources,
 }
 
 /// The storage custody's writer grant cell: always the current writer session's grant, written
@@ -373,6 +378,7 @@ impl ServiceLedger {
             scope: *scope,
             grants,
             live,
+            sources: records::Sources::default(),
         }
     }
 
@@ -742,6 +748,16 @@ impl GuestJournalServer {
 }
 
 impl JournalServer for GuestJournalServer {
+    fn evidence(
+        &self,
+        outer: &crate::service::linux_test_installed::protocol::Frame,
+        request: &crate::service::linux_test_installed::protocol::Frame,
+        cutoff: Instant,
+        deliver: &mut dyn FnMut(Vec<u8>, Vec<OwnedFd>),
+    ) {
+        self.serve_records(outer, request, cutoff, deliver);
+    }
+
     fn serve(&self, scope: &Scope, cutoff: Instant, body: &[u8], fds: Vec<OwnedFd>) -> Vec<u8> {
         let received = Instant::now();
         let reply = match serde_json::from_slice(body) {

@@ -44,14 +44,14 @@ impl Clock for TestClock {
         }
     }
 }
-pub(super) struct TestStorageBackend(
-    pub(super) &'static VmStore,
+pub(super) struct TestStorageBackend<'a>(
+    pub(super) &'a VmStore,
     pub(super) Cell<WriterEpoch>,
     ArtifactEvidence,
     Cell<u8>,
-    kln::tests::RecipeFixture<'static>,
+    kln::tests::RecipeFixture<'a>,
 );
-impl TestStorageBackend {
+impl TestStorageBackend<'_> {
     pub(super) fn plan_boot(
         &self,
         now: i64,
@@ -414,4 +414,37 @@ fn guest_storage_boot_release_restart_and_interrupted_disposal() {
     let f2 = off(ns_vm, [0xee; 16], RD::Recovered);
     assert_eq!(d2(f2), Err(E::CloneRejected));
     assert_eq!(d2(no_rcpt(ns_vm)), sr(ns_vm));
+}
+
+/// A never-started, expired clone for the nested disposal route. The real
+/// `GuestStorage` validates the claim and commits through this test writer.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm) fn with_offline_fixture(
+    apply: impl FnOnce(&GuestStorage<'_, '_>, GuestDisposalClaim, i64),
+) {
+    let (state, anchor) = (private_temp(), private_temp());
+    let store = VmStore::open(state.path(), NOW).unwrap();
+    let (owned, claim, golden) = seed_clone(&store, anchor.path(), 1);
+    seed_op(&store, owned.vm_id, 35, Action::Expire, 4);
+    let epoch = WriterEpoch {
+        binding: [0x13; 32],
+        number: 1,
+    };
+    let backend = TestStorageBackend(
+        &store,
+        Cell::new(epoch),
+        golden,
+        Cell::new(0),
+        kln::tests::RecipeFixture::new(anchor.path()),
+    );
+    let storage = GuestStorage {
+        backend: StorageBackend::Test(&backend),
+        anchor_root: anchor.path(),
+    };
+    apply(&storage, claim, NOW + 40);
 }

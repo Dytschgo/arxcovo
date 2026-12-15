@@ -31,7 +31,7 @@ use std::{
     sync::{Arc, PoisonError},
 };
 
-/// Most descriptors one frame may carry (one role per verb in practice).
+/// Most descriptors one frame may carry (birth media including a golden).
 pub(crate) const MAX_FDS: usize = wire::MAX_FDS;
 
 /// Writes one length-prefixed frame; `fds` ride on its first byte as one `SCM_RIGHTS` message.

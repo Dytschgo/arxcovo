@@ -227,9 +227,9 @@ fn frames_carry_at_most_their_attached_descriptors_and_never_unseen_ones() {
     lane::send_frame(&a, &frame, &[]).unwrap();
     let (_, fds) = recv_frame(&mut b).unwrap();
     assert!(fds.is_empty());
-    let three = [x.as_fd(), x.as_fd(), x.as_fd()];
+    let excess = [x.as_fd(); lane::MAX_FDS + 1];
     assert!(
-        lane::send_frame(&a, &frame, &three).is_err(),
+        lane::send_frame(&a, &frame, &excess).is_err(),
         "over the descriptor cap"
     );
     drop(a);
@@ -391,5 +391,35 @@ fn producer_custody_permit_is_consulted_per_attempt_and_bad_plans_refuse() {
                 "granted={granted}"
             );
         }
+    }
+}
+
+#[test]
+fn truncated_head_and_invalid_length_close_every_received_right() {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::{io::IoSlice, mem::MaybeUninit};
+    for count in [6, 7] {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut stream = PeerStream::local(b).unwrap();
+        let (x, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(7))];
+        let mut control = SendAncillaryBuffer::new(&mut storage);
+        let fds = [x.as_fd(); 7];
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds[..count])));
+        // Six fit but the length is invalid. Seven force truncation at recv_head.
+        assert_eq!(
+            sendmsg(
+                &a,
+                &[IoSlice::new(&[0; 4])],
+                &mut control,
+                SendFlags::NOSIGNAL
+            )
+            .unwrap(),
+            4
+        );
+        drop(x);
+        assert!(recv_frame(&mut stream).is_err());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 }

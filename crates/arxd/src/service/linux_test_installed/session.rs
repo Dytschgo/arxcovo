@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     service::launch::issuer_ready,
-    vm::linux_installed::{ActorRpc, JournalServer, recv_frame},
+    vm::linux_installed::{ActorRpc, JournalServer, recv_frame, send_frame},
 };
 use anyhow::{Context, Result, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -276,12 +276,13 @@ impl<'c> ActorSession<'c> {
         // reply; never one left over from an earlier call.
         stream.set_until(Some(Instant::now() + timeout));
         let deadline = self.deadline(timeout)?;
-        write_frame(stream, &session.next(verb, scope, deadline, body)?)?;
+        let outer = session.next(verb, scope, deadline, body)?;
+        write_frame(stream, &outer)?;
         loop {
             let (frame, fds) = recv_frame(stream)?;
             let sample = self.clock.sample()?;
             session.accept(&frame, sample.release().monotonic_ms)?;
-            if frame.verb != Verb::Journal {
+            if !matches!(frame.verb, Verb::Journal | Verb::Produce | Verb::Media) {
                 ensure!(fds.is_empty(), "actor reply carried descriptors");
                 return Ok(frame);
             }
@@ -296,20 +297,57 @@ impl<'c> ActorSession<'c> {
                 "nested journal outside its request"
             );
             let cutoff = journal_cutoff(sample, frame.deadline_mono_ms)?;
-            let answer = journal.map_or_else(Vec::new, |j| {
-                j.serve(&frame.scope, cutoff, &frame.body, fds)
-            });
+            if frame.verb == Verb::Journal {
+                let answer = journal.map_or_else(Vec::new, |j| {
+                    j.serve(&frame.scope, cutoff, &frame.body, fds)
+                });
+                ensure!(
+                    self.now()? < frame.deadline_mono_ms,
+                    "journal answer after its cutoff"
+                );
+                let reply = session.next(
+                    Verb::JournalReply,
+                    frame.scope,
+                    frame.deadline_mono_ms,
+                    answer,
+                )?;
+                write_frame(stream, &reply)?;
+                continue;
+            }
             ensure!(
-                self.now()? < frame.deadline_mono_ms,
-                "journal answer after its cutoff"
+                fds.is_empty() && frame.scope == scope,
+                "invalid evidence request"
             );
-            let reply = session.next(
-                Verb::JournalReply,
-                frame.scope,
-                frame.deadline_mono_ms,
-                answer,
-            )?;
-            write_frame(stream, &reply)?;
+            let verb = if frame.verb == Verb::Produce {
+                Verb::ProduceReply
+            } else {
+                Verb::MediaReply
+            };
+            // An empty body with no rights is the sole refusal. Never retry a
+            // partial send, or release authorization before the rights transfer.
+            let mut sent = None;
+            let previous = stream.until();
+            stream.set_until(Some(previous.map_or(cutoff, |p| p.min(cutoff))));
+            let mut deliver = |answer, rights: Vec<OwnedFd>| {
+                sent = Some(
+                    session
+                        .next(verb, frame.scope, frame.deadline_mono_ms, answer)
+                        .and_then(|reply| {
+                            let borrowed: Vec<_> = rights.iter().map(AsFd::as_fd).collect();
+                            send_frame(stream, &reply, &borrowed)
+                        }),
+                );
+            };
+            if let Some(server) = journal {
+                server.evidence(&outer, &frame, cutoff, &mut deliver);
+            }
+            if let Some(result) = sent {
+                result?;
+            } else {
+                let refusal = session.next(verb, frame.scope, frame.deadline_mono_ms, vec![])?;
+                write_frame(stream, &refusal)?;
+            }
+            stream.set_until(previous);
         }
     }
 
