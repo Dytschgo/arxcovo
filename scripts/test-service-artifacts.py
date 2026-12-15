@@ -12,6 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 LINUX = ROOT / "packaging/linux/arxd.service"
 PLIST = ROOT / "packaging/macos/com.arxcovo.arxd.plist"
 OWNER_QUERY = ROOT / "crates/arxd/src/service/owner_query.rs"
+OWNER_ARTIFACTS = ROOT / "crates/arxd/src/service/owner_artifacts.rs"
 LAYOUT = ROOT / "crates/arxd/src/service/layout.rs"
 LOOKUP = ROOT / "packaging/linux/arx-lookup.service"
 SYSUSERS = ROOT / "packaging/linux/arx-lookup.sysusers.conf"
@@ -223,7 +224,9 @@ def check_lookup(unit, sysusers, lookup_lib, exchange):
 
 class Artifacts(unittest.TestCase):
     def inputs(self):
-        return (OWNER_QUERY.read_text(encoding="utf-8"), LAYOUT.read_text(encoding="utf-8"),
+        owner_query = "\n".join(path.read_text(encoding="utf-8")
+                                for path in (OWNER_QUERY, OWNER_ARTIFACTS))
+        return (owner_query, LAYOUT.read_text(encoding="utf-8"),
                 plistlib.loads(PLIST.read_bytes()), read_unit())
 
     def test_artifacts_match_owner_query_constants(self):

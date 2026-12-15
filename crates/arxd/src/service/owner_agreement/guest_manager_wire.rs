@@ -133,9 +133,8 @@ pub(super) fn single_string(mut bytes: &[u8]) -> Observation<&str> {
 
 pub(super) fn bus_id(body: &[u8]) -> Observation<Id> {
     let value = single_string(body)?;
-    let mut id = [0; 16];
-    hex::decode_to_slice(value, &mut id).map_err(|_| Missing)?;
-    require(id != [0; 16] && hex::encode(id) == value)?;
+    let id = crate::service::release_manifest::decode_lower_hex(value.as_bytes()).ok_or(Missing)?;
+    require(id != [0; 16])?;
     Ok(id)
 }
 

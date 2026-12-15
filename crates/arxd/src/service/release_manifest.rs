@@ -210,7 +210,10 @@ impl Manifest {
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(3 * (64 + 2 + 11));
         for binary in Binary::ALL {
-            out.push_str(&hex::encode(self.digest(binary)));
+            use std::fmt::Write as _;
+            for byte in self.digest(binary) {
+                write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+            }
             out.push_str("  ");
             out.push_str(binary.name());
             out.push('\n');
@@ -224,7 +227,14 @@ fn parse_line(line: &[u8], name: &str) -> Option<Digest> {
     if rest.strip_prefix(b"  ")? != name.as_bytes() {
         return None;
     }
-    let mut out = [0_u8; 32];
+    decode_lower_hex(digits)
+}
+
+pub(super) fn decode_lower_hex<const N: usize>(digits: &[u8]) -> Option<[u8; N]> {
+    if digits.len() != 2 * N {
+        return None;
+    }
+    let mut out = [0; N];
     for (slot, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
         *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }

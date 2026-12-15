@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 use super::super::config::AccountKind;
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 use super::super::linux_nss::{self, GroupKey, PasswdKey as PasswdLookup};
 use super::*;
 #[cfg(target_os = "macos")]
@@ -132,6 +134,7 @@ fn open_beneath(
 // The parent is already protected and pinned. Only the final missing directory
 // is created. A racing EEXIST follows the exact same no-repair check.
 #[cfg(any(target_os = "macos", test))]
+#[cfg(feature = "full")]
 fn endpoint_child(
     mut parent: Observed,
     name: &std::ffi::CStr,
@@ -206,21 +209,25 @@ pub(super) fn ensure_endpoint_directory(layout: &Layout) -> Result<Observed, Err
 
 // Linux retains the conservative protected local-files database requirement.
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub fn account(value: &str) -> Result<Account, Error> {
     account_from_passwd(value, false, open_passwd(), &NativeNss)
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub(super) fn linux_owner_account(login: &str) -> Result<Account, Error> {
     account_from_passwd(login, true, open_passwd(), &NativeNss)
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 fn open_passwd() -> Result<Observed, Error> {
     open(Path::new("/etc/passwd"), false, true, true)
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 fn account_from_passwd(
     value: &str,
     owner_binding: bool,
@@ -298,11 +305,13 @@ fn account_from_passwd(
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 fn usable_shell(shell: &[u8]) -> bool {
     !shell.is_empty() && !shell.ends_with(b"nologin") && !shell.ends_with(b"false")
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 fn unique_passwd_uid(passwd: &str, uid: u32) -> bool {
     passwd
         .lines()
@@ -314,6 +323,7 @@ fn unique_passwd_uid(passwd: &str, uid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 fn nss_string(pointer: *const libc::c_char, buffer: &[u8]) -> Option<&[u8]> {
     let offset = pointer.addr().checked_sub(buffer.as_ptr().addr())?;
     std::ffi::CStr::from_bytes_until_nul(buffer.get(offset..)?)
@@ -322,6 +332,7 @@ fn nss_string(pointer: *const libc::c_char, buffer: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 fn nss_login_matches(
     record: &libc::passwd,
     name: &std::ffi::CStr,
@@ -336,6 +347,7 @@ fn nss_login_matches(
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 trait AccountNss {
     fn passwd(
         &self,
@@ -348,9 +360,11 @@ trait AccountNss {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 struct NativeNss;
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 impl AccountNss for NativeNss {
     fn passwd(
         &self,
@@ -407,6 +421,7 @@ pub use super::macos::account;
 mod owner_tests;
 
 #[cfg(test)]
+#[cfg(feature = "full")]
 mod tests {
     use super::*;
 
