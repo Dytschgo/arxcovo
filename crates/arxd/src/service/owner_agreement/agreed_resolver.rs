@@ -29,25 +29,32 @@
 //! Stop cleanup stays lookup-free.
 #![forbid(unsafe_code)]
 
-use super::custody_production::{Bounded, Bracket, Held, ProductionCustody, Watch, Watchdog, hold};
+#[cfg(feature = "full")]
+use super::custody_production::Bounded;
+use super::custody_production::{Bracket, Held, ProductionCustody, Watch, Watchdog, hold};
 use super::enrollment_production::{Disk, Enrolled, Expected, HostDisk, now, require};
 use super::manager_production::{
     CANDIDATE, Identity, LOOKUP_SYSUSERS, ManagerWatch, ProductionManager, SERVICE,
     lookup_identity, sealed, status_facts,
 };
+#[cfg(feature = "full")]
 use super::native_transport::{Monotonic, NativeKernel};
 use super::production::{Host, LookupRefusal, Stopped, service};
 use super::qualification_production::{self as qualification, HostSource, Live};
-use super::{Agreement, Missing, Ns, Observation, Pins, Role, Runtime, Site, View};
+#[cfg(feature = "full")]
+use super::{Agreement, Runtime, Site};
+use super::{Missing, Ns, Observation, Pins, Role, View};
+#[cfg(feature = "full")]
 use crate::service::{
     config::{Account, AccountKind, Resolver},
     layout::Error,
-    native::{
-        NativeResolver,
-        owner_handles::{FixedAccounts, Origin},
-    },
+    native::NativeResolver,
+};
+use crate::service::{
+    native::owner_handles::{FixedAccounts, Origin},
     release_manifest::{ReleaseError, Verified},
 };
+#[cfg(feature = "full")]
 use std::{
     sync::{Arc, OnceLock},
     time::Duration,
@@ -55,12 +62,14 @@ use std::{
 
 /// An owned copy of one call site, for the bounded worker.
 #[derive(Clone)]
+#[cfg(feature = "full")]
 enum OwnedSite {
     Bind(String),
     Revalidate(String, String, u32),
     Preflight(String, String, u32),
 }
 
+#[cfg(feature = "full")]
 impl OwnedSite {
     fn of(site: Site<'_>) -> Self {
         match site {
@@ -83,15 +92,18 @@ impl OwnedSite {
     }
 }
 
+#[cfg(feature = "full")]
 type Check = dyn Fn(Site<'_>, Ns) -> Result<Agreement, LookupRefusal> + Send + Sync;
 
 /// The service process's owner resolver (D2-2).
+#[cfg(feature = "full")]
 pub(in crate::service) struct AgreedResolver {
     check: Arc<Check>,
     bounded: Bounded,
     budget: Duration,
 }
 
+#[cfg(feature = "full")]
 impl AgreedResolver {
     /// Every owner check runs `check` on one bounded worker under an
     /// absolute cutoff of `budget` from its start.
@@ -116,6 +128,7 @@ impl AgreedResolver {
     }
 }
 
+#[cfg(feature = "full")]
 impl Resolver for AgreedResolver {
     fn revision(&self, value: &str) -> Result<Option<String>, Error> {
         NativeResolver.revision(value)
@@ -173,6 +186,7 @@ fn view(held: &Held, measured: super::enrollment_production::Measured) -> View<'
 /// One `arxd` owner check, from a fresh enrollment to the post-exchange
 /// recheck. Fresh pins and a fresh `Runtime` per check, so an ordinary
 /// account change never poisons later checks.
+#[cfg(feature = "full")]
 pub(super) fn candidate_check<O: Origin, D: Disk + Clone>(
     expected: &Expected<'_>,
     origin: &O,
@@ -393,6 +407,7 @@ pub(super) fn confirm_sealed() -> Observation<()> {
 
 /// Each `arxd` owner check, from a fresh enrollment to the post-exchange
 /// recheck, runs under this absolute cutoff from its start.
+#[cfg(feature = "full")]
 pub(super) const CHECK_BUDGET: Duration = Duration::from_secs(10);
 
 /// The `arx-lookup` enrollment, manager connection and bind run under this
@@ -449,6 +464,7 @@ pub(super) fn serve_installed(host: &mut impl Host) -> Stopped {
     )
 }
 
+#[cfg(feature = "full")]
 static SERVICE_RESOLVER: OnceLock<AgreedResolver> = OnceLock::new();
 
 /// `arxd.service`'s one owner resolver. The first call verifies this
@@ -461,6 +477,7 @@ static SERVICE_RESOLVER: OnceLock<AgreedResolver> = OnceLock::new();
 /// # Errors
 ///
 /// The verifier's [`ReleaseError`].
+#[cfg(feature = "full")]
 pub(in crate::service) fn service_resolver(
     verify: impl FnOnce() -> Result<Verified, ReleaseError>,
 ) -> Result<&'static AgreedResolver, ReleaseError> {
@@ -477,6 +494,7 @@ pub(in crate::service) fn service_resolver(
 /// A service resolver whose `arx-lookup` is unavailable: every agreement
 /// attempt refuses and is counted in `checks`.
 #[cfg(test)]
+#[cfg(feature = "full")]
 pub(in crate::service) fn unavailable_for_test(
     checks: Arc<std::sync::atomic::AtomicUsize>,
 ) -> AgreedResolver {
@@ -490,6 +508,7 @@ pub(in crate::service) fn unavailable_for_test(
 }
 
 /// The resolver [`service_resolver`] built in this process, if any.
+#[cfg(feature = "full")]
 pub(in crate::service) fn installed_service_resolver() -> Option<&'static AgreedResolver> {
     SERVICE_RESOLVER.get()
 }
@@ -527,5 +546,6 @@ pub(super) fn serve_sealed(
 }
 
 #[cfg(test)]
+#[cfg(feature = "full")]
 #[path = "agreed_resolver_tests.rs"]
 mod tests;

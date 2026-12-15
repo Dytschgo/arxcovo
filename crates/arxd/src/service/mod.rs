@@ -1,7 +1,10 @@
 //! ADR0009 service lifecycle and fixed protected inventory application.
 //! Dedicated-account execution remains unavailable until its backend is integrated.
+#[cfg(feature = "full")]
 pub(crate) mod application;
+#[cfg(feature = "full")]
 pub mod cluster_install;
+#[cfg(feature = "full")]
 pub mod config;
 /// Role-gated paths of the static image (ADR 0101, Proof 3). Only the static
 /// musl `arxd` has the `_arx_entry` entry that writes the gate.
@@ -11,17 +14,31 @@ pub mod config;
     target_env = "musl",
     not(test)
 ))]
+#[cfg(feature = "full")]
 mod entry_gate;
 /// ADR 0101 M1 launch packaging: closure, typed stage tuple and actor cgroup custody.
 /// Dormant through D2-2 PR C1; the C2 launch controller is its first production caller.
 #[cfg_attr(not(test), allow(dead_code))]
+#[cfg(feature = "full")]
 pub(crate) mod launch;
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux_nss;
 #[cfg(any(target_os = "linux", test))]
+#[cfg(feature = "full")]
 pub(crate) mod linux_test_installed;
+#[cfg(feature = "full")]
 pub(crate) mod linux_test_vm_enrollment;
+mod lookup_site;
+#[cfg(any(
+    feature = "full",
+    all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub mod native;
 /// ADR 0101 account agreement. Live at `d2-2`: `arxd.service` agrees every
 /// Linux owner lookup with `arx-lookup` before READY, and `account_lookup`
@@ -33,29 +50,41 @@ pub mod native;
 mod owner_agreement;
 #[cfg(target_os = "linux")]
 pub use owner_agreement::account_lookup;
+mod owner_artifacts;
+#[cfg(feature = "full")]
 pub mod owner_cli;
+#[cfg(feature = "full")]
 pub mod owner_plan;
+#[cfg(feature = "full")]
 pub mod owner_query;
+#[cfg(feature = "full")]
 pub mod owner_unix;
 /// ADR 0101 activation-bound post-stop completion receipts (live since `d2-1`).
 #[cfg(any(target_os = "linux", test))]
+#[cfg(feature = "full")]
 pub(crate) mod post_stop_receipt;
 /// ADR 0101 Decision 4 compiled release digests and `release.sha256`
 /// verifier. Live at `d2-2`: Linux install and start, `arxd.service` startup
 /// and `arx-lookup` all verify the installed release.
 pub mod release_manifest;
 
+#[cfg(feature = "full")]
 pub mod executor;
+#[cfg(feature = "full")]
 pub mod owner_transactions;
+#[cfg(feature = "full")]
 pub mod preflight;
 
 #[cfg(windows)]
+#[cfg(feature = "full")]
 pub mod owner_windows;
+#[cfg(feature = "full")]
 use std::{
     future::Future,
     sync::{Arc, OnceLock},
     time::Duration,
 };
+#[cfg(feature = "full")]
 use tokio::{sync::watch, time::Instant};
 
 #[cfg(any(
@@ -66,6 +95,7 @@ use tokio::{sync::watch, time::Instant};
         target_pointer_width = "64"
     )
 ))]
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 mod supervisor_seccomp;
 
 /// The production supervisor filter installer, exposed only for the
@@ -82,6 +112,7 @@ mod supervisor_seccomp;
     target_pointer_width = "64"
 ))]
 #[doc(hidden)]
+#[cfg(feature = "full")]
 pub fn install_supervisor_filter_for_hosted_test() -> std::io::Result<[u8; 32]> {
     supervisor_seccomp::install_supervisor_filter()
 }
@@ -117,6 +148,7 @@ pub fn install_lookup_no_exec_seccomp() -> std::io::Result<[u8; 32]> {
         any(target_env = "gnu", target_env = "musl")
     )
 ))]
+#[cfg(feature = "full")]
 mod exec_monitor;
 
 /// The sealed `MADV_DONTFORK` memfd cell behind the launch slot's eligibility snapshot
@@ -128,6 +160,7 @@ mod exec_monitor;
     any(target_env = "gnu", target_env = "musl")
 ))]
 #[cfg_attr(not(test), allow(dead_code))]
+#[cfg(feature = "full")]
 mod launch_uapi;
 
 /// The production exec monitor, exposed only for the single-threaded
@@ -139,6 +172,7 @@ mod launch_uapi;
     any(target_env = "gnu", target_env = "musl")
 ))]
 #[doc(hidden)]
+#[cfg(feature = "full")]
 pub mod exec_monitor_for_hosted_test {
     pub use super::exec_monitor::{
         ExecMonitor, ExecMonitorError, GenerationMonitor, ImmediateCheckFailure,
@@ -146,12 +180,15 @@ pub mod exec_monitor_for_hosted_test {
     };
 }
 #[cfg(unix)]
+#[cfg(feature = "full")]
 pub mod unix;
 #[cfg(windows)]
+#[cfg(feature = "full")]
 pub mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
+#[cfg(feature = "full")]
 pub enum ExitCode {
     Clean = 0,
     Usage = 2,
@@ -162,6 +199,7 @@ pub enum ExitCode {
     Layout = 7,
     NotServiceManager = 10,
 }
+#[cfg(feature = "full")]
 impl ExitCode {
     #[must_use]
     pub fn category(self) -> &'static str {
@@ -178,6 +216,7 @@ impl ExitCode {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "full")]
 pub enum State {
     Starting,
     Running,
@@ -187,12 +226,15 @@ pub enum State {
 
 /// Level-triggered, cloneable cancellation, including subscribers created late.
 #[derive(Clone, Debug)]
+#[cfg(feature = "full")]
 pub struct Shutdown(watch::Sender<bool>, Arc<OnceLock<Instant>>);
+#[cfg(feature = "full")]
 impl Default for Shutdown {
     fn default() -> Self {
         Self(watch::channel(false).0, Arc::default())
     }
 }
+#[cfg(feature = "full")]
 impl Shutdown {
     pub fn cancel(&self) {
         self.1.get_or_init(Instant::now);
@@ -231,6 +273,7 @@ impl Shutdown {
 /// helper alone is insufficient: its DACL check is not a service owner check.
 /// Blocking work must run off the host task so control/checkpoint timers can run.
 #[allow(async_fn_in_trait)]
+#[cfg(feature = "full")]
 pub trait Application {
     async fn load_config(&mut self) -> Result<(), ExitCode>;
     async fn verify_layout(&mut self) -> Result<(), ExitCode>;
@@ -263,6 +306,7 @@ pub trait Application {
     fn release(&mut self) -> Result<(), ExitCode>;
 }
 /// Repeated pending reports are heartbeats; adapters increment checkpoints.
+#[cfg(feature = "full")]
 pub trait Reporter {
     /// # Errors
     ///
@@ -270,7 +314,9 @@ pub trait Reporter {
     fn report(&mut self, state: State, code: ExitCode) -> Result<(), ExitCode>;
 }
 
+#[cfg(feature = "full")]
 pub struct Host;
+#[cfg(feature = "full")]
 impl Host {
     pub async fn run<A: Application, R: Reporter>(
         app: &mut A,
@@ -372,11 +418,13 @@ impl Host {
         result.err().unwrap_or(ExitCode::Clean)
     }
 }
+#[cfg(feature = "full")]
 fn retain(result: &mut Result<(), ExitCode>, next: Result<(), ExitCode>) {
     if result.is_ok() {
         *result = next;
     }
 }
+#[cfg(feature = "full")]
 async fn pending<F: Future<Output = Result<(), ExitCode>>, R: Reporter>(
     future: F,
     request: &Shutdown,
@@ -402,6 +450,7 @@ async fn pending<F: Future<Output = Result<(), ExitCode>>, R: Reporter>(
 /// Enter the OS manager adapter with the concrete fixed-layout application.
 /// No foreground configuration or test hook is selectable from this entry.
 #[must_use]
+#[cfg(feature = "full")]
 pub fn run() -> ExitCode {
     #[cfg(windows)]
     {
@@ -420,6 +469,7 @@ pub fn run() -> ExitCode {
 /// vector, and the role gate admits only that entry's token 4. Every other
 /// build has no Role 4 and returns 3, the entry refusal status.
 #[must_use]
+#[cfg(feature = "full")]
 pub fn b1_actor_entry(args: &[std::ffi::OsString]) -> i32 {
     let _ = args;
     #[cfg(all(
@@ -443,33 +493,45 @@ pub fn b1_actor_entry(args: &[std::ffi::OsString]) -> i32 {
 }
 
 #[cfg(test)]
+#[cfg(feature = "full")]
 mod tests;
 
+#[cfg(feature = "full")]
 pub(crate) mod owner_scm;
 #[cfg(windows)]
+#[cfg(feature = "full")]
 mod owner_scm_windows;
+#[cfg(feature = "full")]
 pub(crate) mod owner_worker;
 
 #[cfg(windows)]
+#[cfg(feature = "full")]
 pub mod owner_install_windows;
 
 #[cfg(any(test, target_os = "linux"))]
 #[path = "executor/linux_owner.rs"]
+#[cfg(feature = "full")]
 pub(crate) mod linux_owner_execution;
 #[cfg(any(test, target_os = "linux"))]
+#[cfg(feature = "full")]
 mod owner_linux;
+#[cfg(feature = "full")]
 mod unix_bridge;
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub(crate) mod cluster_owner;
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub(crate) mod cluster_runtime;
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 mod cluster_build_executor;
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub(crate) mod cluster_build;
 
 /// Private installed Linux TEST entries selected before any runtime starts. Any argv whose
@@ -490,6 +552,7 @@ pub(crate) mod cluster_build;
 ))]
 #[must_use]
 #[doc(hidden)]
+#[cfg(feature = "full")]
 pub fn linux_test_private_entry(args: &[std::ffi::OsString]) -> Option<i32> {
     use crate::vm::linux_storage::native::installed::{manager_entry, writer_entry};
     if let Some(status) = manager_entry(args).or_else(|| writer_entry(args)) {
@@ -507,6 +570,7 @@ pub fn linux_test_private_entry(args: &[std::ffi::OsString]) -> Option<i32> {
 #[cfg(target_os = "linux")]
 #[must_use]
 #[doc(hidden)]
+#[cfg(feature = "full")]
 pub fn cluster_broker_entry(args: &[std::ffi::OsString]) -> Option<i32> {
     cluster_build_executor::entry(args)
 }
@@ -514,11 +578,13 @@ pub fn cluster_broker_entry(args: &[std::ffi::OsString]) -> Option<i32> {
 /// ADR 0086 PR 3: `arxd owner-worker --pipe NAME --nonce HEX`, started only by
 /// the service in the owner's session. It answers hello, ping and shutdown.
 #[must_use]
+#[cfg(feature = "full")]
 pub fn owner_worker_entry(args: &[std::ffi::OsString]) -> i32 {
     owner_worker::worker_main(args)
 }
 
 #[must_use]
+#[cfg(feature = "full")]
 pub fn cluster_entry(args: &[std::ffi::OsString]) -> Option<i32> {
     crate::cluster::consensus::activation::entry(args)
 }

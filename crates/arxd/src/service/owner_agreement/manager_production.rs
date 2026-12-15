@@ -22,6 +22,8 @@ use super::native_transport::Pidfd;
 use super::production_wire::{self as wire, Method, require};
 use super::{Credentials, Digest, Epoch, FileId, Id, Managed, Manager, Missing, Ns, Observation};
 use super::{Role, Task, Unit};
+use crate::service::owner_artifacts;
+#[cfg(test)]
 use crate::service::{owner_plan, owner_query};
 use std::sync::{
     Arc,
@@ -34,7 +36,7 @@ const TEXT_BYTES: usize = 64 << 10;
 
 /// The pinned D2-2 `arx-lookup.service`, written out independently of the
 /// packaged file. The installer ships `packaging/linux/arx-lookup.service`
-/// ([`owner_plan::LOOKUP_UNIT`]); a test requires the two byte for byte.
+/// (`service::owner_plan::LOOKUP_UNIT`); a test requires the two byte for byte.
 pub(super) const LOOKUP_UNIT: &[u8] = concat!(
     "# ADR 0101 account lookup service (D2-2). The binary seals itself against\n",
     "# exec, verifies the release and enrolls before it binds or signals\n",
@@ -71,8 +73,8 @@ pub(super) const LOOKUP_UNIT: &[u8] = concat!(
 )
 .as_bytes();
 /// The installed sysusers policy, shipped with the lookup unit.
-pub(super) const LOOKUP_SYSUSERS: &[u8] = owner_plan::LOOKUP_SYSUSERS;
-const LOOKUP_FRAGMENT: &str = owner_plan::LOOKUP_UNIT_PATH;
+pub(super) const LOOKUP_SYSUSERS: &[u8] = owner_artifacts::LOOKUP_SYSUSERS;
+const LOOKUP_FRAGMENT: &str = owner_artifacts::LOOKUP_UNIT_PATH;
 const LOOKUP_EXEC: &[&str] = &["/usr/local/libexec/arxcovo/arx-lookup"];
 const ARXD_EXEC: &[&str] = &[
     "/usr/local/libexec/arxcovo/arxd",
@@ -80,7 +82,7 @@ const ARXD_EXEC: &[&str] = &[
     "run",
     "--unit-abi=d2-2",
 ];
-const ARXD_DROP_INS: &[(&str, &[u8])] = &[(owner_query::DROPIN_PATH, owner_plan::DROPIN)];
+const ARXD_DROP_INS: &[(&str, &[u8])] = &[(owner_artifacts::DROPIN_PATH, owner_artifacts::DROPIN)];
 /// The static `arx-lookup` login and group name.
 pub(super) const LOOKUP_USER: &str = "arx-lookup";
 
@@ -122,8 +124,8 @@ impl UnitFacts<'_> {
 pub(super) const CANDIDATE: UnitFacts<'static> = UnitFacts {
     id: "arxd.service",
     object: "/org/freedesktop/systemd1/unit/arxd_2eservice",
-    fragment: owner_query::UNIT_PATH,
-    unit: owner_plan::UNIT,
+    fragment: owner_artifacts::UNIT_PATH,
+    unit: owner_artifacts::UNIT,
     drop_ins: ARXD_DROP_INS,
     exec_start: ARXD_EXEC,
     states: CANDIDATE_STATES,

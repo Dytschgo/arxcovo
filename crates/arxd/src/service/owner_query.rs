@@ -2,13 +2,12 @@
 //! The launchd absence tuple is pinned from hosted native evidence; the loaded
 //! profile is synthetic until an installed capture exists (ADR 0014 addendum).
 use super::layout::{Error, Platform};
-pub const DROPIN_PATH: &str = "/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf";
+pub use super::owner_artifacts::{DROPIN_PATH, LOOKUP_UNIT_PATH, UNIT_PATH};
 pub const SYSTEMD_QUERY: &[&str] = &[
     "show",
     "--property=LoadState,ActiveState,Result,InvocationID,FragmentPath,DropInPaths",
     "arxd.service",
 ];
-pub const UNIT_PATH: &str = "/etc/systemd/system/arxd.service";
 /// ADR 0101 D2-2: the `arx-lookup.service` PID 1 loaded, which owner
 /// operations check like `arxd.service`: exact fragment and no drop-in.
 pub const LOOKUP_QUERY: &[&str] = &[
@@ -16,7 +15,6 @@ pub const LOOKUP_QUERY: &[&str] = &[
     "--property=LoadState,ActiveState,Result,InvocationID,FragmentPath,DropInPaths",
     "arx-lookup.service",
 ];
-pub const LOOKUP_UNIT_PATH: &str = "/etc/systemd/system/arx-lookup.service";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.arxcovo.arxd.plist";
 pub const LAUNCHD_TARGET: &str = "system/com.arxcovo.arxd";
 pub const LAUNCHD_QUERY: &[&str] = &["print", LAUNCHD_TARGET];

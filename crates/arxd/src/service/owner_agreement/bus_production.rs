@@ -221,7 +221,10 @@ impl Bus {
             client: String::new(),
             serial: 0,
         };
-        let uid = hex::encode(geteuid().as_raw().to_string());
+        // D-Bus EXTERNAL uses the hex encoding of the decimal UID
+        // bytes. ASCII '0' through '9' encode as "30" through "39".
+        let uid = geteuid().as_raw().to_string();
+        let uid: String = uid.chars().flat_map(|digit| ['3', digit]).collect();
         bus.send(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes(), None, until)?;
         // The SASL server GUID and the ID of the message bus need not match.
         let mut ok = [0; 37];

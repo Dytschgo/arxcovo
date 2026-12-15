@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -60,6 +61,40 @@ class FakeRunner:
     def audits(self):
         return [(command, env) for _, command, env in self.calls
                 if str(release.ENTRY_VERIFIER[-1]) in command]
+
+
+def manifest(crate):
+    return tomllib.loads((REPO / "crates" / crate / "Cargo.toml").read_text(encoding="utf-8"))
+
+
+def build_dependencies(package):
+    """All direct normal and build dependencies, including target tables."""
+    for table in (package, *package.get("target", {}).values()):
+        for section in ("dependencies", "build-dependencies"):
+            for name, spec in table.get(section, {}).items():
+                yield name, spec if isinstance(spec, dict) else {"version": spec}
+
+
+class LookupDependencyTests(unittest.TestCase):
+    def test_release_lookup_disables_arxd_defaults(self):
+        lookup = manifest("arx-lookup")
+        self.assertEqual(lookup.get("features", {}).get("default", []), [])
+        dependencies = list(build_dependencies(lookup))
+        packages = {spec.get("package", name) for name, spec in dependencies}
+        self.assertEqual(packages, {"arxd", "rustix"})
+        for name, spec in dependencies:
+            if name == "arxd":
+                self.assertEqual(spec, {"path": "../arxd", "default-features": False})
+
+    def test_lookup_build_has_only_its_four_arxd_dependencies(self):
+        # Cargo activates optional dependencies through features. The lookup
+        # edge above requests none, so only unconditional entries can build.
+        # Inspect every target table so this works on a fresh offline checkout.
+        daemon = manifest("arxd")
+        self.assertEqual(daemon["features"]["default"], ["full"])
+        required = {spec.get("package", name) for name, spec in build_dependencies(daemon)
+                    if not spec.get("optional", False)}
+        self.assertEqual(required, {"libc", "rustix", "serde_json", "sha2"})
 
 
 class Fixture(unittest.TestCase):
