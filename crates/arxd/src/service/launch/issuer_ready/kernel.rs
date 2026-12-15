@@ -6,14 +6,13 @@
 //! truncation, a record past [`MAX_LEN`], EOF and the cutoff all refuse. The sender is then
 //! checked by the state machine against its original credentials, and [`Channel::peer_live`]
 //! checks that the peer's **original** pidfd is live and still the task the socket's
-//! `SO_PEERPIDFD` names. The supervisor's channel also opens and closes the one [`Window`]
-//! in which record 11 may be waiting, so the pair's idle loss watch treats any other unread
-//! byte (before record 10 or after record 11) as loss. The watch decides against the window's
-//! version read before its poll: a window transition between that read and the poll
-//! outcome is never taken for a stray record (the next tick decides again).
+//! `SO_PEERPIDFD` names. Each side shares its one receive [`Window`] with its live census
+//! and, on the supervisor, the idle loss watch. A probe that overlaps a window transition
+//! defers the unread-data verdict to the next probe. Hangups and errors always refuse.
 #![forbid(unsafe_code)]
 
 use super::{Channel, Credentials, MAX_LEN, Packet};
+use crate::service::launch::registration::Channel as RegistrationChannel;
 use anyhow::{Context, Result, anyhow, ensure};
 use arxcovo_b1::net;
 use rustix::{
@@ -52,10 +51,8 @@ pub(crate) fn unread_free(socket: BorrowedFd<'_>) -> bool {
     matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
 }
 
-/// The one window in which record 11 may be waiting, shared by the supervisor's Phase 2
-/// channel (which opens it as record 10 leaves and closes it once its one read is done) and
-/// the pair's idle loss watch. A version counter: odd while open; every transition
-/// increments it, so a reader can tell that the window moved while it looked.
+/// The actor awaits record 10 after control enrollment. The supervisor awaits record 11
+/// as record 10 leaves. Each window is odd while open and counts every transition.
 #[derive(Debug, Default)]
 pub(crate) struct Window(AtomicU64);
 
@@ -83,6 +80,26 @@ impl Window {
 
     fn is_open(version: u64) -> bool {
         version & 1 == 1
+    }
+
+    /// Probe without consuming the awaited record. Only unread data can be excused.
+    ///
+    /// # Errors
+    ///
+    /// A failed socket probe, even during the receive window.
+    pub(crate) fn channel(
+        &self,
+        socket: BorrowedFd<'_>,
+    ) -> rustix::io::Result<RegistrationChannel> {
+        let before = self.version();
+        Ok(match net::channel_state(socket)? {
+            net::Channel::Quiet => RegistrationChannel::Quiet,
+            net::Channel::HungUp => RegistrationChannel::HungUp,
+            net::Channel::Unsolicited if Self::is_open(before) || self.version() != before => {
+                RegistrationChannel::Quiet
+            }
+            net::Channel::Unsolicited => RegistrationChannel::Unsolicited,
+        })
     }
 }
 
@@ -123,7 +140,7 @@ pub(crate) struct KernelChannel {
     socket: OwnedFd,
     peer: OwnedFd,
     peer_id: (u64, u64),
-    /// The supervisor's record 11 window for its idle loss watch; `None` on the actor.
+    /// Taken on the one receive, so sending the actor's reply cannot reopen it.
     window: Option<Arc<Window>>,
 }
 
@@ -151,18 +168,30 @@ impl KernelChannel {
         Ok(channel)
     }
 
-    fn expect(&self, waiting: bool) {
+    fn open_window(&self) {
         if let Some(window) = &self.window {
-            if waiting {
-                window.open();
-            } else {
-                window.close();
-            }
+            window.open();
+        }
+    }
+
+    fn close_window(&mut self) {
+        if let Some(window) = self.window.take() {
+            window.close();
         }
     }
 }
 
+impl Drop for KernelChannel {
+    fn drop(&mut self) {
+        self.close_window();
+    }
+}
+
 impl Channel for KernelChannel {
+    fn expect_challenge(&mut self) {
+        self.open_window();
+    }
+
     fn receive(&mut self, cutoff_ms: u64) -> Result<Packet> {
         let received = monotonic_ms()
             .and_then(|now| {
@@ -183,7 +212,7 @@ impl Channel for KernelChannel {
                     .map_err(|e| anyhow!("issuer-ready record: {e:?}"))
             });
         // The one Phase 2 reader is done: unread data is loss again from here on.
-        self.expect(false);
+        self.close_window();
         let reset = sockopt::set_socket_timeout(&self.socket, sockopt::Timeout::Recv, None);
         let m = received?;
         reset?;
@@ -200,10 +229,10 @@ impl Channel for KernelChannel {
 
     fn send(&mut self, record: &[u8]) -> Result<()> {
         // Record 11 may arrive as soon as record 10 leaves.
-        self.expect(true);
+        self.open_window();
         let sent = net::send(&self.socket, record, &[]);
         if sent.is_err() {
-            self.expect(false);
+            self.close_window();
         }
         Ok(sent?)
     }
@@ -232,27 +261,53 @@ impl Channel for KernelChannel {
     }
 }
 
+/// A retained census descriptor and its one-shot Phase 2 reader on the same socket.
+#[cfg(test)]
+pub(crate) fn census_pair() -> (OwnedFd, KernelChannel, OwnedFd, Arc<Window>) {
+    use rustix::{
+        net::{AddressFamily, SocketFlags, SocketType, socketpair},
+        process::{PidfdFlags, getpid, pidfd_open},
+    };
+    let (near, far) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    sockopt::set_socket_passcred(&near, true).unwrap();
+    let flag = Arc::new(Window::default());
+    let me = pidfd_open(getpid(), PidfdFlags::empty()).unwrap();
+    let channel =
+        KernelChannel::new(near.try_clone().unwrap(), me, Some(Arc::clone(&flag))).unwrap();
+    (near, channel, far, flag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustix::{
         net::{AddressFamily, SocketFlags, SocketType, socketpair},
-        process::{PidfdFlags, getpid, pidfd_open},
+        process::{PidfdFlags, pidfd_open},
     };
 
     fn pair() -> (KernelChannel, OwnedFd, Arc<Window>) {
-        let (near, far) = socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
-        sockopt::set_socket_passcred(&near, true).unwrap();
-        let flag = Arc::new(Window::default());
-        let me = pidfd_open(getpid(), PidfdFlags::empty()).unwrap();
-        let channel = KernelChannel::new(near, me, Some(Arc::clone(&flag))).unwrap();
+        let (_, channel, far, flag) = census_pair();
         (channel, far, flag)
+    }
+
+    #[test]
+    fn abandoning_or_failing_the_read_closes_the_window() {
+        let (mut channel, _far, flag) = pair();
+        channel.expect_challenge();
+        assert!(Window::is_open(flag.version()));
+        drop(channel);
+        assert!(!Window::is_open(flag.version()));
+
+        let (mut channel, _far, flag) = pair();
+        channel.expect_challenge();
+        assert!(channel.receive(0).is_err());
+        assert!(!Window::is_open(flag.version()));
     }
 
     fn me() -> Credentials {

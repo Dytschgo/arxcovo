@@ -292,6 +292,8 @@ pub(crate) struct Credentials {
 
 /// The retained registration `SOCK_SEQPACKET` channel of one side.
 pub(crate) trait Channel {
+    /// The actor accepted control `Enrolled`. Its live census may now see record 10.
+    fn expect_challenge(&mut self);
     /// One whole record of at most [`MAX_LEN`] bytes before the absolute `cutoff_ms`.
     /// Truncation, unknown or surplus controls, a missing credential set, EOF, hangup and the
     /// cutoff refuse.
@@ -555,11 +557,15 @@ impl ActorPhase {
     ///
     /// # Errors
     ///
-    /// Out of order; retires `side`.
+    /// Out of order or no registration channel. Either retires `side`.
     pub(crate) fn enrolled(&mut self, side: &mut dyn ActorSide, view: ActorView) -> Result<()> {
         let checked = if self.state == State::Hello {
-            self.view = Some(view);
-            Ok(State::Enrolled)
+            side.channel().map(|channel| {
+                self.view = Some(view);
+                // Record 10 may already be queued when the issuer-opening censuses run.
+                channel.expect_challenge();
+                State::Enrolled
+            })
         } else {
             Err(anyhow!("control Enrolled out of order"))
         };

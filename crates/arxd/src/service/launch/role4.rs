@@ -149,12 +149,11 @@ pub(crate) struct Served<F> {
 }
 
 /// One live census of a served link after handoff (ADR 0101 (c), D2-2 C3): the predicate
-/// every borrow of the actor's lane authority runs. C3 admits no registration traffic
-/// after record 9, so the retained registration channel must still be [`Channel::Quiet`],
-/// the registration census's own predicate and not merely open: an unsolicited byte
+/// every borrow of the actor's lane authority runs. The live probe counts an awaited
+/// record 10 as [`Channel::Quiet`] during its Phase 2 window. An unsolicited byte
 /// refuses exactly like a hangup or a failed probe (`None`). A latched link refuses
 /// without probing; `kernel` (the remaining live checks) runs only over a quiet channel,
-/// and the channel is probed again after it, so traffic that arrives during the kernel
+/// and the channel is probed again after it, so unsolicited traffic during the kernel
 /// checks refuses this census. The caller latches every refusal, so a later census
 /// refuses even once the byte is gone.
 pub(crate) fn served_census(

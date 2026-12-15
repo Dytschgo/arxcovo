@@ -115,6 +115,7 @@ struct End {
     creds: Credentials,
     clock: Arc<AtomicU64>,
     peer_dead: Arc<AtomicBool>,
+    expecting_challenge: bool,
     /// Advance the fake clock only once the receiver has fixed its deadline.
     advance_on_receive: Option<u64>,
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -128,6 +129,7 @@ impl End {
             creds,
             clock: Arc::clone(clock),
             peer_dead: Arc::default(),
+            expecting_challenge: false,
             advance_on_receive: None,
             sent: Arc::default(),
         }
@@ -142,6 +144,12 @@ impl End {
 }
 
 impl Channel for End {
+    fn expect_challenge(&mut self) {
+        assert_eq!(self.me, 1, "only the actor awaits record 10");
+        assert!(!self.expecting_challenge, "one receive window");
+        self.expecting_challenge = true;
+    }
+
     fn receive(&mut self, cutoff_ms: u64) -> Result<Packet> {
         if let Some(now) = self.advance_on_receive.take() {
             self.clock.store(now, Ordering::SeqCst);
@@ -474,6 +482,27 @@ fn record_10_before_control_enrolled_refuses_and_retires() {
             .is_err()
     );
     assert_eq!(act.counts.retired(), 1);
+}
+
+#[test]
+fn only_accepted_control_enrollment_opens_the_challenge_window() {
+    let rig = Rig::new();
+    let mut act = rig.act();
+    let mut phase = ActorPhase::new();
+    phase.before_control(&mut act).unwrap();
+    phase.before_hello(&mut act).unwrap();
+    assert!(!act.end.expecting_challenge);
+    rig.wire.push(1, encode_challenge(&bound()), SUPERVISOR, 0);
+    phase.enrolled(&mut act, view(&session())).unwrap();
+    assert!(act.end.expecting_challenge);
+
+    let mut act = rig.act();
+    assert!(
+        ActorPhase::new()
+            .enrolled(&mut act, view(&session()))
+            .is_err()
+    );
+    assert!(!act.end.expecting_challenge);
 }
 
 #[test]
