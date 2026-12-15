@@ -162,7 +162,7 @@ impl StagedRoute {
     pub(super) fn accept(
         &self,
         effects: &NativeInstalledEffects,
-        opening_stop: &AtomicBool,
+        opening_stop: &Arc<AtomicBool>,
     ) -> Result<(SessionParts, ActorRoute)> {
         let state = effects
             .qualifier_dir

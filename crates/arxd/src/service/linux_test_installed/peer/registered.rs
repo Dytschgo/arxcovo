@@ -61,11 +61,39 @@ fn same_task(fresh: &OwnedFd, held: BorrowedFd<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The remaining budget before `until`, capped by [`MANAGER_BUDGET`].
-pub(crate) fn budget(until: Instant) -> Result<Duration> {
-    let left = until.saturating_duration_since(Instant::now());
-    ensure!(!left.is_zero(), "lane deadline");
-    Ok(left.min(MANAGER_BUDGET))
+/// The absolute manager cutoff of an operation ending at `until`: `until`, or
+/// [`MANAGER_BUDGET`] from now if that is earlier. It is an instant, never a duration, so
+/// whatever runs before the manager query spends it rather than restarting it.
+pub(crate) fn manager_cutoff(until: Instant) -> Result<Instant> {
+    let now = Instant::now();
+    ensure!(now < until, "lane deadline");
+    Ok(now
+        .checked_add(MANAGER_BUDGET)
+        .map_or(until, |cap| cap.min(until)))
+}
+
+/// One manager confirmation under the caller's absolute `until` (ADR 0101 (c), D2-2 C3).
+/// The manager cutoff is fixed as an absolute instant before `prepare` (the census that
+/// yields the original handle to confirm) runs, and `query` receives that same instant,
+/// never a duration sampled earlier. A `prepare` that spends the remaining budget refuses
+/// here, before `query` (and so any bus call) starts; `query` bounds every bus wait by the
+/// cutoff itself.
+///
+/// # Errors
+///
+/// An expired `until`, `prepare`'s refusal, a cutoff spent by `prepare`, or `query`'s.
+pub(crate) fn manager_confirm<H, T>(
+    until: Instant,
+    prepare: impl FnOnce() -> Result<H>,
+    query: impl FnOnce(H, Instant) -> Result<T>,
+) -> Result<T> {
+    let cutoff = manager_cutoff(until)?;
+    let handle = prepare()?;
+    ensure!(
+        Instant::now() < cutoff,
+        "manager cutoff spent before the query"
+    );
+    query(handle, cutoff)
 }
 
 /// The socket has neither hung up nor failed (no unread data is not checked here).

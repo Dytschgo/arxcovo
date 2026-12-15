@@ -24,7 +24,7 @@ impl InstalledTestRuntime {
             selection,
             effects,
             runtime_handle,
-            &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
         )
     }
 
@@ -33,7 +33,7 @@ impl InstalledTestRuntime {
         selection: Arc<InstalledLinuxSelection>,
         effects: Arc<dyn InstalledTestEffects>,
         runtime_handle: tokio::runtime::Handle,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
     ) -> Result<Arc<Self>> {
         anyhow::ensure!(
             !stop.load(std::sync::atomic::Ordering::SeqCst),

@@ -15,10 +15,12 @@
 //! census (quiet channel, live parent, live monitors, unchanged generation object) first, and
 //! a failed census invalidates the link for good. Both explicit cleanup and a refusal
 //! release every handle. After a live census the body hands the link to the actor's
-//! provisional P2 lane authority (D2-2 C3), then waits for EOF and exits 0.
+//! provisional P2 lane authority (D2-2 C3), then waits for EOF and exits 0. After that
+//! handoff every live census still requires the quiet channel ([`served_census`]): C3
+//! admits no registration traffic after record 9.
 #![forbid(unsafe_code)]
 
-use super::registration::Received;
+use super::registration::{Channel, Received};
 use arxcovo_b1::protocol::{
     Accepted, Activation, ActorAttest, ActorChallenge, ActorHello, BODY_REFUSED, Confirm,
     Confirmed, Digest, Kind, Nonce, Transcript, confirmation,
@@ -140,6 +142,24 @@ pub(crate) struct Served<F> {
     pub(crate) received: Vec<F>,
     pub(crate) activation: Activation,
     pub(crate) confirmed: Confirmed,
+}
+
+/// One live census of a served link after handoff (ADR 0101 (c), D2-2 C3): the predicate
+/// every borrow of the actor's lane authority runs. C3 admits no registration traffic
+/// after record 9, so the retained registration channel must still be [`Channel::Quiet`],
+/// the registration census's own predicate and not merely open: an unsolicited byte
+/// refuses exactly like a hangup or a failed probe (`None`). A latched link refuses
+/// without probing; `kernel` (the remaining live checks) runs only over a quiet channel,
+/// and the channel is probed again after it, so traffic that arrives during the kernel
+/// checks refuses this census. The caller latches every refusal, so a later census
+/// refuses even once the byte is gone.
+pub(crate) fn served_census(
+    latched: bool,
+    channel: impl Fn() -> Option<Channel>,
+    kernel: impl FnOnce() -> bool,
+) -> bool {
+    let quiet = || channel() == Some(Channel::Quiet);
+    !latched && quiet() && kernel() && quiet()
 }
 
 /// Role 4's whole body. Returns the process exit status: 0 after a registration and EOF,

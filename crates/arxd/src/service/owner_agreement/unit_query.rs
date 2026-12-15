@@ -17,6 +17,10 @@
 //! re-exec), drift or indeterminate answer **latches** the query permanently:
 //! a later call refuses without touching the bus, so a generation never
 //! refreshes itself by reconnecting.
+//!
+//! Every call takes the caller's **absolute** cutoff, never a duration sampled
+//! earlier: an expired cutoff refuses before any bus call, and every bus wait
+//! is bounded by the cutoff itself.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -29,7 +33,7 @@ use super::{
 };
 use crate::service::{owner_plan, owner_query};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use std::{os::fd::BorrowedFd, time::Duration};
+use std::{os::fd::BorrowedFd, time::Instant};
 
 const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
@@ -86,9 +90,15 @@ pub(in crate::service) struct ArxdUnitQuery {
     owner: String,
 }
 
-fn until(budget: Duration) -> Observation<u64> {
-    let nanos = u64::try_from(budget.as_nanos()).map_err(|_| Missing)?;
-    Monotonic.now()?.checked_add(nanos).ok_or(Missing)
+/// The bus deadline of the absolute `cutoff` on the bus's monotonic clock. `Instant` is
+/// the same monotonic clock and is sampled after it, so the deadline never falls later
+/// than `cutoff`. An expired cutoff refuses here, before any bus call.
+fn until(cutoff: Instant) -> Observation<u64> {
+    let now = Monotonic.now()?;
+    let left = cutoff.saturating_duration_since(Instant::now());
+    require(!left.is_zero())?;
+    let nanos = u64::try_from(left.as_nanos()).map_err(|_| Missing)?;
+    now.checked_add(nanos).ok_or(Missing)
 }
 
 fn live(pidfd: BorrowedFd<'_>) -> Observation<()> {
@@ -124,12 +134,13 @@ impl ArxdUnitQuery {
     ///
     /// # Errors
     ///
-    /// The caller class, socket, authentication or owner did not qualify in `budget`.
+    /// The caller class, socket, authentication or owner did not qualify before the
+    /// absolute `cutoff`.
     pub(in crate::service) fn connect(
         role: QueryRole,
-        budget: Duration,
+        cutoff: Instant,
     ) -> Result<Self, UnitRefused> {
-        let until = until(budget)?;
+        let until = until(cutoff)?;
         let caller = match role {
             QueryRole::Supervisor => Caller::Root,
             QueryRole::Actor => Caller::Service,
@@ -151,18 +162,19 @@ impl ArxdUnitQuery {
     /// Confirms that the original `peer` and `own` pidfds both belong to the registered
     /// `arxd.service` invocation, that only the supervisor is `MainPID`, and that the live
     /// unit is the pinned delegated, sandboxed, bounded definition with no pending reload.
+    /// No bus call starts at or after the absolute `cutoff`, and every bus wait ends by it.
     ///
     /// # Errors
     ///
-    /// Any mismatch or bus failure; the query is then permanently latched.
+    /// Any mismatch, bus failure or expired cutoff; the query is then permanently latched.
     pub(in crate::service) fn verify(
         &mut self,
         peer: BorrowedFd<'_>,
         own: BorrowedFd<'_>,
         expected: &ExpectedUnit,
-        budget: Duration,
+        cutoff: Instant,
     ) -> Result<(), UnitRefused> {
-        let result = self.sample(peer, own, expected, budget);
+        let result = self.sample(peer, own, expected, cutoff);
         if result.is_err() {
             // Disconnect: no later call may reach the bus or report validity.
             self.bus = None;
@@ -175,7 +187,7 @@ impl ArxdUnitQuery {
         peer: BorrowedFd<'_>,
         own: BorrowedFd<'_>,
         expected: &ExpectedUnit,
-        budget: Duration,
+        cutoff: Instant,
     ) -> Observation<()> {
         require(
             expected.invocation != [0; 16]
@@ -184,7 +196,9 @@ impl ArxdUnitQuery {
                 && expected.main_pid != expected.actor_pid
                 && expected.control_group.starts_with('/'),
         )?;
-        let until = until(budget)?;
+        // The bus deadline is the caller's absolute cutoff, converted here, immediately
+        // before the first bus use: no earlier sample is carried forward.
+        let until = until(cutoff)?;
         let (peer_handle, own_handle) = (Pidfd::duplicate(peer)?, Pidfd::duplicate(own)?);
         live(peer)?;
         live(own)?;
@@ -323,6 +337,15 @@ fn definition(e: &ExpectedUnit) -> Observation<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::linux_test_installed::peer::registered::manager_confirm;
+    use rustix::{
+        net::{AddressFamily, SocketFlags, SocketType, socketpair},
+        process::{PidfdFlags, getpid, pidfd_open},
+    };
+    use std::{
+        os::fd::{AsFd as _, OwnedFd},
+        time::Duration,
+    };
 
     #[test]
     fn fixed_variants_are_exact() {
@@ -357,9 +380,109 @@ mod tests {
             revision: [4; 32],
         };
         assert_eq!(
-            query.verify(own.as_fd(), own.as_fd(), &expected, Duration::from_secs(1)),
+            query.verify(
+                own.as_fd(),
+                own.as_fd(),
+                &expected,
+                Instant::now() + Duration::from_secs(1)
+            ),
             Err(UnitRefused)
         );
         assert!(query.latched());
+    }
+
+    fn expected() -> ExpectedUnit {
+        ExpectedUnit {
+            invocation: [3; 16],
+            main_pid: 10,
+            actor_pid: 11,
+            control_group: "/system.slice/arxd.service".into(),
+            revision: [4; 32],
+        }
+    }
+
+    /// A query over one end of a connected socket pair; the other end sees every bus byte.
+    fn over_pair() -> (ArxdUnitQuery, OwnedFd) {
+        let (ours, theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        let query = ArxdUnitQuery {
+            bus: Some(Bus::over_test_socket(ours)),
+            bus_id: [1; 16],
+            owner: ":1.1".into(),
+        };
+        (query, theirs)
+    }
+
+    /// Every byte the query wrote before it was dropped (its end closed).
+    fn written(query: ArxdUnitQuery, theirs: &OwnedFd) -> usize {
+        drop(query);
+        let mut total = 0;
+        let mut buf = [0; 512];
+        while let Ok(n @ 1..) = rustix::io::read(theirs, &mut buf) {
+            total += n;
+        }
+        total
+    }
+
+    /// Fix 3/3 R1 #4: a delayed side census that spends the whole remaining manager budget
+    /// refuses before the manager query, and the query itself, handed that spent absolute
+    /// cutoff, refuses before the bus: no bus call starts after expiry. The control proves
+    /// the probe: a live cutoff does reach the bus, and its wait ends by the cutoff.
+    #[test]
+    fn a_spent_manager_cutoff_starts_no_bus_call() {
+        let own = pidfd_open(getpid(), PidfdFlags::empty());
+        let Ok(own) = own else { return };
+        let (mut query, theirs) = over_pair();
+        let until = Instant::now() + Duration::from_millis(50);
+        let queries = std::cell::Cell::new(0);
+        let refused = manager_confirm(
+            until,
+            || {
+                // The delayed side census: it returns only once the budget is spent.
+                while Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(own.as_fd())
+            },
+            |child, cutoff| {
+                queries.set(queries.get() + 1);
+                query
+                    .verify(child, own.as_fd(), &expected(), cutoff)
+                    .map_err(|_| anyhow::anyhow!("manager refused"))
+            },
+        );
+        assert!(refused.is_err());
+        assert_eq!(queries.get(), 0, "the manager query never started");
+        assert!(!query.latched());
+        // The query itself refuses a spent cutoff before any bus call, and latches.
+        assert_eq!(
+            query.verify(own.as_fd(), own.as_fd(), &expected(), until),
+            Err(UnitRefused)
+        );
+        assert!(query.latched());
+        assert_eq!(written(query, &theirs), 0, "no bus byte after expiry");
+
+        // Control: a live cutoff reaches the bus (the silent peer never answers), and the
+        // refused wait ends by that absolute cutoff.
+        let (mut query, theirs) = over_pair();
+        let cutoff = Instant::now() + Duration::from_millis(200);
+        assert_eq!(
+            query.verify(own.as_fd(), own.as_fd(), &expected(), cutoff),
+            Err(UnitRefused)
+        );
+        let late = Instant::now().saturating_duration_since(cutoff);
+        assert!(
+            late < Duration::from_millis(500),
+            "waited {late:?} past the cutoff"
+        );
+        assert!(
+            written(query, &theirs) > 0,
+            "the live query reached the bus"
+        );
     }
 }

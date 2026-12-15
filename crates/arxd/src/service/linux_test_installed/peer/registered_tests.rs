@@ -802,10 +802,49 @@ fn registration_facts_are_coherent_or_refused() {
 }
 
 #[test]
-fn a_manager_budget_never_outlives_the_deadline() {
-    assert!(budget(Instant::now()).is_err());
-    let far = Instant::now() + Duration::from_secs(30);
-    assert_eq!(budget(far).unwrap(), MANAGER_BUDGET);
-    let near = budget(Instant::now() + Duration::from_millis(200)).unwrap();
-    assert!(near <= Duration::from_millis(200));
+fn a_manager_cutoff_never_outlives_the_deadline() {
+    assert!(manager_cutoff(Instant::now()).is_err());
+    let before = Instant::now();
+    let far = before + Duration::from_secs(30);
+    let cutoff = manager_cutoff(far).unwrap();
+    assert!(cutoff > before && cutoff <= Instant::now() + MANAGER_BUDGET);
+    let near = Instant::now() + Duration::from_millis(200);
+    assert_eq!(manager_cutoff(near).unwrap(), near, "the deadline itself");
+}
+
+/// Fix 3/3 R1 #4: the manager cutoff is fixed as an absolute instant before the side
+/// census, so a delayed census that spends the remaining budget refuses before the
+/// query starts (no bus call), and a prompt one hands the query that same instant.
+#[test]
+fn a_side_census_that_spends_the_manager_budget_starts_no_query() {
+    let until = Instant::now() + Duration::from_millis(50);
+    let queries = std::cell::Cell::new(0);
+    let refused = manager_confirm(
+        until,
+        || {
+            // The delayed side census: it returns only after the whole budget is spent.
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        },
+        |(), _| {
+            queries.set(queries.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refused.to_string(), "manager cutoff spent before the query");
+    assert_eq!(queries.get(), 0, "no query, so no bus call, after expiry");
+
+    let entry = Instant::now();
+    let until = entry + Duration::from_secs(30);
+    let handed = manager_confirm(until, || Ok(7), |handle, cutoff| Ok((handle, cutoff))).unwrap();
+    assert_eq!(handed.0, 7);
+    assert!(
+        handed.1 <= until && handed.1 <= Instant::now() + MANAGER_BUDGET,
+        "the query receives the absolute cutoff, fixed before the census"
+    );
+    assert!(handed.1 > entry);
+    assert!(manager_confirm(Instant::now(), || Ok(()), |(), _| Ok(())).is_err());
 }

@@ -51,6 +51,9 @@ struct Fixture {
     withdraw_from: Option<usize>,
     /// Retirement kills but reports a failure.
     retire_fails: bool,
+    /// Sets the opening's stop state inside the `n`-th manager check, synchronously, while
+    /// that pair check is still running: no propagation sleep.
+    stop_at: Option<(usize, Arc<AtomicBool>)>,
 }
 
 struct FixturePair(Fixture);
@@ -93,6 +96,11 @@ impl PairAuthority for FixturePair {
 
     fn revalidate(&mut self, _: Instant) -> Result<()> {
         let n = self.0.revalidations.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((at, stop)) = &self.0.stop_at
+            && n == *at
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
         ensure!(!self.0.retired.load(Ordering::SeqCst), "retired pair");
         ensure!(
             self.0.withdraw_from.is_none_or(|from| n < from),
@@ -210,7 +218,7 @@ fn accept(
     route.accept_registered(
         Box::new(FixturePair(fixture.clone())),
         deployment,
-        &AtomicBool::new(false),
+        &Arc::default(),
         Ok,
     )
 }
@@ -336,7 +344,7 @@ fn grant_request(verb: u8) -> [u8; 33] {
 fn provisional(base: &Path, auth_request: [u8; 33]) -> (Seen, Vec<u8>, Fixture) {
     let fixture = Fixture::default();
     let (seen, record, refused) =
-        provisional_with(base, auth_request, &fixture, &AtomicBool::new(false), || {});
+        provisional_with(base, auth_request, &fixture, &Arc::default(), || {});
     assert!(!refused.contains("cleanup failed"), "{refused}");
     (seen, record, fixture)
 }
@@ -348,7 +356,7 @@ fn provisional_with(
     base: &Path,
     auth_request: [u8; 33],
     fixture: &Fixture,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     during: impl FnOnce(),
 ) -> (Seen, Vec<u8>, String) {
     let route = route(base);
@@ -429,13 +437,8 @@ fn the_responder_serves_only_exact_grant_reads() {
     for request in [grant_request(2), grant_request(9), with_argument] {
         let tmp = crate::service::application::tests::private_temp();
         let fixture = Fixture::default();
-        let (seen, _, refused) = provisional_with(
-            tmp.path(),
-            request,
-            &fixture,
-            &AtomicBool::new(false),
-            || {},
-        );
+        let (seen, _, refused) =
+            provisional_with(tmp.path(), request, &fixture, &Arc::default(), || {});
         assert!(seen.auth.is_empty(), "the channel closes: {:?}", request[0]);
         assert!(
             refused.contains("grant responder") && refused.contains("not an exact grant read"),
@@ -458,7 +461,7 @@ fn a_pair_withdrawn_at_receipt_or_before_queueing_gets_no_grant() {
         tmp.path(),
         grant_request(1),
         &fixture,
-        &AtomicBool::new(false),
+        &Arc::default(),
         || {},
     );
     assert_eq!(seen.auth.len(), AUTH_REPLY, "{refused}");
@@ -474,7 +477,7 @@ fn a_pair_withdrawn_at_receipt_or_before_queueing_gets_no_grant() {
             tmp.path(),
             grant_request(1),
             &fixture,
-            &AtomicBool::new(false),
+            &Arc::default(),
             || {},
         );
         assert!(seen.auth.is_empty(), "no grant {at}");
@@ -485,8 +488,10 @@ fn a_pair_withdrawn_at_receipt_or_before_queueing_gets_no_grant() {
     }
 }
 
-/// Fix 1/3 #1: the opening's stop reaches an idle grant worker, which ends without
-/// serving a later read.
+/// Fix 1/3 #1, Fix 3/3 R1 #1: the opening's stop reaches an idle grant worker, which ends
+/// without serving a later read. The stop is set immediately before the actor's request,
+/// with no propagation sleep: the worker shares the original stop state, and a wait woken
+/// by the request re-reads it, so the end is clean and no pair check runs.
 #[test]
 fn a_stop_while_idle_ends_the_grant_worker() {
     if getuid().is_root() {
@@ -494,18 +499,55 @@ fn a_stop_while_idle_ends_the_grant_worker() {
     }
     let tmp = crate::service::application::tests::private_temp();
     let fixture = Fixture::default();
-    let stop = AtomicBool::new(false);
+    let stop = Arc::new(AtomicBool::new(false));
     let (seen, _, refused) =
         provisional_with(tmp.path(), grant_request(1), &fixture, &stop, || {
             stop.store(true, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(200));
         });
     assert!(seen.auth.is_empty(), "no grant after the stop");
-    assert_eq!(fixture.revalidations.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        fixture.revalidations.load(Ordering::SeqCst),
+        3,
+        "only the three publication checks: the request never reached a grant check"
+    );
     assert!(
         !refused.contains("cleanup failed"),
         "a clean end: {refused}"
     );
+}
+
+/// Fix 3/3 R1 #1: a stop set *during* the grant pair check at receipt, or during the final
+/// pair check before queueing, is seen by that same boundary's stop re-read with no relay
+/// or propagation delay. The fixture sets the original stop state synchronously inside
+/// the manager check, so a copied or relayed flag would still read false and the reply
+/// would be queued; the shared state refuses it.
+#[test]
+fn a_stop_during_a_grant_pair_check_queues_no_reply() {
+    if getuid().is_root() {
+        return;
+    }
+    // Three publication checks, then receipt (4th) and the final pair check (5th).
+    for (at, point) in [(4, "at receipt"), (5, "before queueing")] {
+        let tmp = crate::service::application::tests::private_temp();
+        let stop = Arc::new(AtomicBool::new(false));
+        let fixture = Fixture {
+            stop_at: Some((at, Arc::clone(&stop))),
+            ..Fixture::default()
+        };
+        let (seen, _, refused) =
+            provisional_with(tmp.path(), grant_request(1), &fixture, &stop, || {});
+        assert!(stop.load(Ordering::SeqCst), "the hook ran ({point})");
+        assert!(seen.auth.is_empty(), "no reply queued after a stop {point}");
+        assert_eq!(
+            fixture.revalidations.load(Ordering::SeqCst),
+            at,
+            "no further pair check after the stop ({point})"
+        );
+        assert!(
+            refused.contains(point) && refused.contains("grant responder stopped"),
+            "{point}: {refused}"
+        );
+    }
 }
 
 /// Fix 1/3 #7: a failing pair retirement is returned with the refusal on every path.
@@ -539,7 +581,7 @@ fn a_failing_pair_retirement_is_reported() {
         tmp.path(),
         grant_request(1),
         &fixture,
-        &AtomicBool::new(false),
+        &Arc::default(),
         || {},
     );
     assert!(refused.contains("fixture retire failure"), "{refused}");
@@ -689,7 +731,7 @@ fn cancelled_open_retires_its_listener_without_enrolling() {
     let result = route.accept_registered(
         Box::new(FixturePair(fixture.clone())),
         &|| Ok(LIVE),
-        &AtomicBool::new(true),
+        &Arc::new(AtomicBool::new(true)),
         Ok,
     );
     if !getuid().is_root() {

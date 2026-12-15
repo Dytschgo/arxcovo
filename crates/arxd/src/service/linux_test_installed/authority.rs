@@ -20,11 +20,13 @@
 //! control lane's `Enrolled`. `Hello` must carry the default scope. The grant-only
 //! `ARXAUTH1` responder is armed before that last `Enrolled` and serves only after it was
 //! written. It carries the live session source (the shared registered pair, the opening's
-//! stop signal relayed for the session's life, and its own latch): at **receipt** of each
-//! exact request and again **before queueing** its reply, the opening must not be stopped and
-//! the pair must pass a fresh manager check and census (generation included) with the
-//! lane's retained original peer pidfd, all inside `min(expiry, first byte + 2 s)`. An
-//! idle responder observes a stop within one slice.
+//! **original** stop state, shared and never copied or relayed, and its own latch): at
+//! **receipt** of each exact request and again **before queueing** its reply, the opening
+//! must not be stopped and the pair must pass a fresh manager check and census (generation
+//! included) with the lane's retained original peer pidfd, all inside
+//! `min(expiry, first byte + 2 s)`. A stop is visible to both checks the moment it is set.
+//! An idle responder observes a stop within one slice and re-reads it before taking a
+//! request it was woken for.
 //!
 //! The C3 session never joins `issuer-ready`: [`ProvisionalSession::join_issuer_ready`]
 //! always refuses and retires the pair, so neither side reaches dispatch, the actor slot,
@@ -73,7 +75,7 @@ const ACCEPT_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const PROVISIONAL: Duration = Duration::from_secs(10);
 const PRINCIPAL_MAX: usize = 256;
 const GATE_SLICE: Duration = Duration::from_millis(1);
-/// The longest an idle responder or the stop relay waits between observations.
+/// The longest an idle responder waits between observations of the stop state.
 const IDLE_SLICE: Duration = Duration::from_millis(10);
 /// The bound on taking the shared pair for its own retirement.
 const RETIRE_DEADLINE: Duration = Duration::from_secs(5);
@@ -119,17 +121,6 @@ fn both(first: Result<()>, second: Result<()>) -> Result<()> {
     match (first, second) {
         (Ok(()), second) => second,
         (Err(first), second) => Err(with_cleanup(first, second)),
-    }
-}
-
-/// Relays the opening's stop signal into `relay` until `done`.
-fn relay_stop(stop: &AtomicBool, relay: &AtomicBool, done: &AtomicBool) {
-    while !done.load(Ordering::SeqCst) {
-        if stop.load(Ordering::SeqCst) {
-            relay.store(true, Ordering::SeqCst);
-            return;
-        }
-        std::thread::sleep(IDLE_SLICE);
     }
 }
 
@@ -341,8 +332,9 @@ impl ActorRoute {
     }
 
     /// Authenticates the registered pair's lanes, publishes the provisional P2 session and
-    /// hands it to `then` (C3: the always-refused `issuer-ready` join). The opening's `stop`
-    /// is relayed to the session's grant responder for as long as `then` runs. Any refusal
+    /// hands it to `then` (C3: the always-refused `issuer-ready` join). The session's grant
+    /// responder shares the opening's original `stop` state itself (no copy, relay or
+    /// propagation delay), so a stop is visible to its next check at once. Any refusal
     /// retires the pair (its subtree is killed and drained); a refusal before the record
     /// leaves no record and mints nothing. Cleanup failures are returned with the refusal.
     ///
@@ -353,34 +345,21 @@ impl ActorRoute {
         &self,
         pair: Box<dyn PairAuthority>,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         then: impl FnOnce(ProvisionalSession) -> Result<T>,
     ) -> Result<T> {
         let pair: SharedPair = Arc::new(Mutex::new(pair));
-        let relay = Arc::new(AtomicBool::new(stop.load(Ordering::SeqCst)));
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let watcher = std::thread::Builder::new()
-                .name("arx-open-stop".into())
-                .spawn_scoped(scope, || relay_stop(stop, &relay, &done));
-            let result = match watcher {
-                Err(error) => Err(with_cleanup(error.into(), retire_pair(&pair))),
-                Ok(_) => match self.provisional(&pair, deployment, stop, &relay) {
-                    Ok(session) => then(session),
-                    Err(error) => Err(with_cleanup(error, retire_pair(&pair))),
-                },
-            };
-            done.store(true, Ordering::SeqCst);
-            result
-        })
+        match self.provisional(&pair, deployment, stop) {
+            Ok(session) => then(session),
+            Err(error) => Err(with_cleanup(error, retire_pair(&pair))),
+        }
     }
 
     fn provisional(
         &self,
         pair: &SharedPair,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
-        stop: &AtomicBool,
-        relay: &Arc<AtomicBool>,
+        stop: &Arc<AtomicBool>,
     ) -> Result<ProvisionalSession> {
         let facts = lock_until(pair, Instant::now() + IO_DEADLINE)?.facts();
         ensure!(
@@ -421,7 +400,7 @@ impl ActorRoute {
         self.still_valid(pair, deployment, stop, until)?;
         let source = GrantSource {
             pair: Arc::clone(pair),
-            stop: Arc::clone(relay),
+            stop: Arc::clone(stop),
             latch: Latch::default(),
         };
         let responder = AuthorityLane::start(authority, grant_payload(&record), until, source)?;
@@ -523,7 +502,8 @@ fn pending(stream: &PeerStream) -> bool {
 }
 
 /// The live session source the grant responder carries: the shared registered pair, the
-/// opening's relayed stop signal and the responder's own latch.
+/// opening's original stop state (the caller's own `Arc`, never a copy) and the
+/// responder's own latch.
 pub(super) struct GrantSource {
     pair: SharedPair,
     stop: Arc<AtomicBool>,
@@ -537,7 +517,8 @@ impl GrantSource {
 
     /// One exchange boundary (receipt, then before queueing): not stopped, inside
     /// `cutoff`, and the pair passing a fresh manager check and census with the lane's
-    /// retained original peer pidfd, all before `cutoff`.
+    /// retained original peer pidfd, all before `cutoff`. The stop state is read again
+    /// after the pair check, so a stop set during it refuses this boundary.
     fn check(&self, stream: &PeerStream, cutoff: Instant) -> Result<()> {
         ensure!(!self.stopped(), "grant responder stopped");
         ensure!(Instant::now() < cutoff, "grant exchange cutoff");
@@ -554,8 +535,9 @@ impl GrantSource {
     }
 }
 
-/// Waits for the first byte of the next request while observing the stop signal and
-/// `expiry` at least every [`IDLE_SLICE`]. `false` for a stop or expiry (a clean end).
+/// Waits for the first byte of the next request while observing the stop state and
+/// `expiry` at least every [`IDLE_SLICE`]. `false` for a stop or expiry (a clean end),
+/// including a stop set while the wait was woken by a request.
 fn idle(stream: &PeerStream, expiry: Instant, source: &GrantSource) -> Result<bool> {
     loop {
         let left = expiry.saturating_duration_since(Instant::now());
@@ -566,7 +548,7 @@ fn idle(stream: &PeerStream, expiry: Instant, source: &GrantSource) -> Result<bo
         let mut fds = [PollFd::from_borrowed_fd(stream.as_fd(), PollFlags::IN)];
         match poll(&mut fds, Some(&slice)) {
             Ok(0) | Err(rustix::io::Errno::INTR) => {}
-            Ok(_) => return Ok(true),
+            Ok(_) => return Ok(!source.stopped()),
             Err(error) => return Err(std::io::Error::from(error).into()),
         }
     }

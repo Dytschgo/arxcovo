@@ -290,7 +290,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
         &self,
         _: &VmController<InstalledClock>,
         _: &InstalledScope,
-        stop: &std::sync::atomic::AtomicBool,
+        stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         if let Some(route) = &self.route {
             let (parts, listener) = route.accept(self, stop)?;

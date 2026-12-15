@@ -32,7 +32,7 @@ use crate::{
         launch_uapi::{CellKind, SealedCell},
         linux_test_installed::peer::{
             PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
-            registered::{PairAuthority, PairFacts, budget, socket_live},
+            registered::{PairAuthority, PairFacts, manager_confirm, manager_cutoff, socket_live},
             supervisor_pins, supervisor_task, unit_cgroup,
             wire::peer_credentials,
         },
@@ -1069,7 +1069,7 @@ impl<'c> LivePair<'c> {
                 revision: a.unit_definition,
             };
             let own = pidfd_open(getpid(), PidfdFlags::empty())?;
-            let unit = ArxdUnitQuery::connect(QueryRole::Supervisor, budget(until)?)
+            let unit = ArxdUnitQuery::connect(QueryRole::Supervisor, manager_cutoff(until)?)
                 .map_err(|_| anyhow::anyhow!("manager connection refused"))?;
             Ok((facts, birth, own, unit, expected, pins))
         })();
@@ -1135,19 +1135,36 @@ impl<'c> LivePair<'c> {
     }
 
     /// The census, then the manager for both original handles (the birth pidfd and the
-    /// supervisor's own) under the caller's absolute cutoff, then the census again.
+    /// supervisor's own) under the caller's absolute cutoff, then the census again. The
+    /// manager cutoff is fixed as an absolute instant before the side census that yields
+    /// the birth pidfd and is carried into the query itself ([`manager_confirm`]): a side
+    /// census that spends the budget refuses before any bus call, and no bus call starts
+    /// or waits past the cutoff. Any refusal invalidates the pair.
     fn manager(&mut self, until: Instant) -> Result<()> {
         self.census()?;
-        let budget = budget(until)?;
-        let pair = self.pair.as_mut().context("registered pair retired")?;
-        let child = pair.side()?.child.pidfd();
-        if self
-            .unit
-            .verify(child, self.own.as_fd(), &self.expected, budget)
-            .is_err()
-        {
+        let Self {
+            pair,
+            unit,
+            own,
+            expected,
+            ..
+        } = self;
+        let pair = pair.as_mut().context("registered pair retired")?;
+        let side = &mut *pair;
+        let confirmed = manager_confirm(
+            until,
+            move || {
+                let side = side;
+                Ok(side.side()?.child.pidfd())
+            },
+            |child, cutoff| {
+                unit.verify(child, own.as_fd(), expected, cutoff)
+                    .map_err(|_| anyhow::anyhow!("manager refused the registered unit"))
+            },
+        );
+        if let Err(error) = confirmed {
             pair.invalidate();
-            bail!("manager refused the registered unit");
+            return Err(error);
         }
         self.census()?;
         ensure!(Instant::now() < until, "manager revalidation cutoff");
