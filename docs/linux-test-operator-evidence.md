@@ -9,53 +9,62 @@ as `unknown`. Only a pass satisfies a required check.
 
 ## What still blocks the run
 
-Gate status in this section is as of `main` at `94f1b94a9`.
+Gate status in this section is as of `main` at `5420d70f4`. It is a snapshot, so
+re-check it at the commit under review.
 
-- The packaged D2-1 service can report ordinary readiness with TEST closed.
-  D2-2 and D2-3 remain pending.
-- Proof 1 (static SQLite) passed in
-  [run 48984174571](https://github.com/Dytschgo/arxcovo/actions/runs/48984174571)
-  on `1b81d9e79`. It does not cover privileged entry.
-- [Paired NSS proof 2](adr/0101-limited-root-service-handshake.md#paired-nss-proof)
-  passed live in
-  [run 49157954839](https://github.com/Dytschgo/arxcovo/actions/runs/49157954839)
-  on `d25ada404`, with the static, locked `arx-lookup` identity (982:982)
-  ([#953](https://github.com/Dytschgo/arxcovo/pull/953)). It used synthetic
-  accounts under software emulation and gives no installed or hardware credit.
-  Ordinary Ubuntu and Sentinel logins cannot qualify the guest identity.
-- [Proof 3 (ELF entry)](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)
-  **passed** live in
-  [run 49216041544](https://github.com/Dytschgo/arxcovo/actions/runs/49216041544/job/151406622887)
-  on `94f1b94a9` (`elapsed_ms=437880`). It rests on the ADR amendment
-  ([#956](https://github.com/Dytschgo/arxcovo/pull/956)), the
-  [`verify_entry` verifier](../tools/ci/entry_verify/README.md)
-  ([#957](https://github.com/Dytschgo/arxcovo/pull/957)), the entry validator
-  and static B1 attestor PIE
-  ([#964](https://github.com/Dytschgo/arxcovo/pull/964)), the
-  [lifecycle harness](../tools/ci/entry_proof/README.md)
-  ([#970](https://github.com/Dytschgo/arxcovo/pull/970)) and the sd-bus `BEGIN`
-  fix ([#973](https://github.com/Dytschgo/arxcovo/pull/973)). It ran the pinned
-  `systemd 259.5` guest under software emulation, so installed Linux host paths
-  stay **unverified on real hardware**.
-- Keep the [implementation order](adr/0100-linux-test-v1-composition-and-userspace-producers.md#steps-and-acceptance)
-  of 3c-1 → 3c-2 and 3c-3 in parallel → 3d → 3e → Step 4 → Step 5 whole-path
-  review → Step 6 packaging. Steps 3c-1 and 3c-3 are merged, the latter with a
-  [recorded deferral](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-3473f9958).
-  D2-2 gates Step 3c-2 (B2), which gates 3d, which gates 3e. B2
-  requires separate product and security reviews.
-- The [Step 5 whole-path review checklist](linux-test-step5-checklist.md) is the
-  gate before Step 6, whose package carries LH-07 and LH-08. Step 5 is not ready
-  to open. Its [pre-entry matrix](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-3473f9958)
-  records status at `3473f9958`, so re-check it at the commit under review. Step 5
-  [re-assesses the 3c-1 findings](linux-test-step5-checklist.md#3-mandatory-re-assessment-step-3c-1-fix-8-a1-a2-and-b1)
-  A1, A2 and B1. That B1 is the fix 8 item, not the actor attestor. A Step 5 pass
-  leaves every installed Linux host, KVM, Sentinel, LH-07 and LH-08 path
-  **unverified on real hardware**.
-- Stock storage producers are still absent. In the deferred two-build Arch
-  matrix, expect shipping P0 to refuse with `AllocatorUnavailable` before either
-  listener. Keep hosted results and fixture-backed P1–P3 separate from the
-  required predeployment trace through P3 with real shipping producers under
-  [ADR 0101](adr/0101-limited-root-service-handshake.md#acceptance).
+- **Service state.** The D2-2 `arxd` unit pair, the hardening drop-in and the
+  static `arx-lookup` unit are packaged in `packaging/linux` on `main`, but
+  nothing is installed on Sentinel. The ordinary service can report readiness
+  with TEST closed. `require_actor_launch()` and `PUBLICATION_CLOSED` are still
+  closed, so the production `TEST` launch gate stays closed.
+- **Proofs 1–3 and D2-2/D2-3 qualification.** D2-3 passed all 7 items on one
+  frozen commit, `a4cc2b8ca`
+  ([Batch 71](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15),
+  [#1006](https://github.com/Dytschgo/arxcovo/pull/1006)). Proof 1 (static
+  SQLite) ran in [run 49612256777](https://github.com/Dytschgo/arxcovo/actions/runs/49612256777).
+  [Paired NSS proof 2](adr/0101-limited-root-service-handshake.md#paired-nss-proof)
+  passed in [run 49608060771](https://github.com/Dytschgo/arxcovo/actions/runs/49608060771)
+  with the static, locked `arx-lookup` identity (982:982), and
+  [Proof 3 (ELF entry)](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)
+  passed in [run 49608068776](https://github.com/Dytschgo/arxcovo/actions/runs/49608068776).
+  Both live proofs used synthetic accounts and the pinned `systemd` guest under
+  QEMU TCG (`accel=tcg,thread=single`, `kvm_rw_access=no`) on a hosted runner.
+  They give no installed or hardware credit. Ordinary Ubuntu and Sentinel
+  logins cannot qualify the guest identity.
+- **Steps 3c-2, 3d and 3e are merged.** Step 3c-2 (B2 service witness and
+  readiness join) is [#998](https://github.com/Dytschgo/arxcovo/pull/998), Step
+  3d (`Produce`/`Media` verbs, actor proxies and producer server) is
+  [#1007](https://github.com/Dytschgo/arxcovo/pull/1007), and Step 3e (stock
+  storage producers, confined quota observer and narrow stock `mount` grammar)
+  is [#1008](https://github.com/Dytschgo/arxcovo/pull/1008). ADR 0100 order:
+  3c-1 → 3c-2 and 3c-3 in parallel → 3d → 3e → Step 4 → Step 5 whole-path review →
+  Step 6 packaging. Step 3c-3 merged with a
+  [recorded deferral](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-5420d70f4):
+  the installed-create Tx 1 and Tx 2 production caller has not landed.
+- **Still open before Step 6.** Step 5 is the
+  [whole-path review checklist](linux-test-step5-checklist.md) and is not ready
+  to open. It re-assesses the 3c-1 findings
+  [A1, A2 and B1](linux-test-step5-checklist.md#3-mandatory-re-assessment-step-3c-1-fix-8-a1-a2-and-b1)
+  (B1 is the fix 8 item, not the actor attestor), joins the D2-2 launch and B2
+  readiness in place of `require_actor_launch()`, and settles `PUBLICATION_CLOSED`
+  and the shipping credential history. Step 6 carries the v5 package, the
+  Path A hold (`systemd`, `systemd-libs`, `filesystem`) and `LH-07`/`LH-08`.
+  A Step 5 pass leaves every installed Linux host, KVM, Sentinel, LH-07 and
+  LH-08 path **unverified on real hardware**.
+- **Stock storage producers landed in #1008 and are unexercised on hardware.**
+  `HostStorageProducers::stock()` and `stock_writer()` now return the stock
+  allocator issuer, group-quota observer and trim policy
+  (`provisioning.rs` is the approved blob `d4b1fbe3`). Their tests ran only in
+  hosted `ubuntu-latest` CI: 4,553 passed, 47 skipped. Keep hosted results and
+  fixture-backed P1–P3 separate from the required predeployment trace through P3
+  with real shipping producers under
+  [ADR 0101](adr/0101-limited-root-service-handshake.md#acceptance). Carry two
+  Sentinel items from the #1008 review: confirm the quota observer unit shares
+  the mount namespace where the pinned read-only ext4 view's mount ID is
+  visible (N1), and run the `#[ignore]` real sysfs bind-mount test, recording
+  `exclusive_operation` values and `MIN_EXCLOP_KERNEL`, in the hardware evidence
+  pass (N4). See [the readiness runbook](sentinel-test-vm-readiness.md#effective-limits-data-mount-and-workload-separation).
+- **TEST stays closed.** Nothing above authorizes a change to Sentinel.
 
 ## Preflight metadata is not qualification
 

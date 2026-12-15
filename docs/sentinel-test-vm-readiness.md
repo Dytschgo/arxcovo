@@ -81,8 +81,8 @@ Compare the reviewed installed fragment and drop-in pins with the
 [hardening drop-in](../packaging/linux/50-arxcovo-standard-rights.conf).
 A masked unit, unexpected path, missing drop-in, or changed artifact blocks
 preflight. A later candidate receipt must compare loaded hardening and the
-exact `DelegateControllers` set with the reviewed unit. The current unit
-delegates `memory` and `pids`. Kernel controller availability and enablement,
+exact `DelegateControllers` set with the reviewed unit. The current D2-2 unit
+delegates `cpu cpuset memory pids` with `DelegateSubgroup=supervisor`. Kernel controller availability and enablement,
 the supervisor identity, and the child's effective confinement require their
 own checks. The intended boundary keeps a confined root supervisor and a
 non-root owner child. Check that approved private evidence binds the configured owner and
@@ -95,19 +95,49 @@ unavailable and TEST dispatch closed.
 
 **Service generation.** Match the daemon, unit and hardening drop-in to the
 same reviewed release manifest. Compare the complete start and post-stop
-commands separately. In the current [D2-1 unit](../packaging/linux/arxd.service),
+commands separately. In the current [D2-2 unit](../packaging/linux/arxd.service),
 both use `/usr/local/libexec/arxcovo/arxd`. Their arguments are
-`service run --unit-abi=d2-1` and `service stop-cleanup --unit-abi=d2-1`.
-The legacy and D2-1 units share the same capability bound. A bare start,
-a stale cleanup command or a daemon from a different generation fails the
-comparison even when that bound matches.
+`service run --unit-abi=d2-2` and `service stop-cleanup --unit-abi=d2-2`.
+The unit also carries `Wants=arx-lookup.service` and `After=arx-lookup.service`.
+It sets no `FileDescriptorStoreMax`, so the loaded value must read `0` and the
+inherited descriptor set must be exactly `{0, 1, 2}`, per
+[ADR 0101 Option B](adr/0101-limited-root-service-handshake.md#no-listener-descriptor-store-in-v1-2026-12-14).
+The [hardening drop-in](../packaging/linux/50-arxcovo-standard-rights.conf)
+bounds the supervisor to `CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`
+(`0x1c1`). A D2-1 pair (`--unit-abi=d2-1`, bound `0xc1`), a bare start, a stale
+cleanup command or a daemon from a different generation fails the comparison
+even when the bound matches.
+
+The shipping release is four root-owned files under
+`/usr/local/libexec/arxcovo/`: `arxd`, `arxcovo-b1`, `arx-lookup` and the
+`release.sha256` manifest. The static lookup service runs as the locked
+`arx-lookup` account from the reviewed
+[`arx-lookup.service`](../packaging/linux/arx-lookup.service) and
+[sysusers fragment](../packaging/linux/arx-lookup.sysusers.conf). Compare the
+four release files, both units and the drop-in to the same reviewed release,
+one file at a time, and record a mixed generation as `refuse`.
 
 Record the on-disk match separately from the loaded commands. Use the
 reviewed service receipt for the latter. If an upgrade or rollback left
 cleanup pending, require evidence that cleanup stayed with its original
 generation or the transition was blocked. Leave an unobserved outcome
 unknown. [ADR 0101](adr/0101-limited-root-service-handshake.md) keeps TEST
-closed on D2-1 even when the ordinary service reports ready.
+closed until Steps 5 and 6 pass, even when the ordinary service reports ready.
+The D2-2 packaging and its qualification
+([D2-3, 7 of 7 on `a4cc2b8ca`](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15))
+ran only under QEMU TCG on a hosted runner, so the installed D2-2 service
+stays **unverified on real hardware**.
+
+**Package hold (Path A).** [ADR 0101](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14)
+requires `systemd`, `systemd-libs` and `filesystem` held on Sentinel at the
+audited Arch `systemd` release, because a rebuild or upgrade changes the
+manager `Version` and the generated service environment. The hold is a root
+operation. It needs one expiring Path A one-use secret card that the owner
+authorizes in the Sentinel thread. Do not run it from this checklist. Record
+the loaded manager `Version` and the three package versions as the non-root
+observation (`pacman -Q`, one name at a time). Treat a version that differs
+from the reviewed row, or any pending upgrade of those packages, as `refuse`.
+Record the hold itself as `unknown` until the Path A receipt exists.
 
 Compare SHA-256 only for reviewed non-secret artifacts bounded by the candidate
 manifest, such as the installed binary, unit, drop-in, and pinned media. First
@@ -308,8 +338,8 @@ cat -- "${cgroup_dir:?set the verified cgroup directory}/pids.current"
 
 Record observed unit limits separately from qualified TEST-child limits,
 including affinity, ancestor quotas, memory headroom, process count, and the
-owner's CPU/RAM reserve and activity. The current unit delegates memory and
-PIDs. Missing idle evidence stays unknown. The
+owner's CPU/RAM reserve and activity. The current unit delegates `cpu`,
+`cpuset`, `memory` and `pids`. Missing idle evidence stays unknown. The
 [portable policy defaults](../crates/arxd/src/vm/policy.rs) are reference values.
 Sentinel needs its own reviewed effective limits and reserves.
 
@@ -320,6 +350,42 @@ A mount and free-space sample cannot verify an enforceable cap.
 LH-03 must qualify a bounded filesystem or hard quota tied to the exact TEST
 mount, including writer and mount-identity checks, inode margin and a separate
 outer reserve. Keep the cap and accounting `unknown` until qualified.
+
+**Stock storage producers (Step 3e).** The stock-Arch producers merged in
+[#1008](https://github.com/Dytschgo/arxcovo/pull/1008) (see
+[Batch 72](PROGRESS.md#docs-batch-72--main-5420d70f4-2026-12-15)). They ran only
+in hosted `ubuntu-latest` CI, so every Btrfs, ext4 quota, mount, trim and sysfs
+behavior stays **unverified on real hardware** until the Sentinel evidence
+pass. Record these as separate fields and leave each `unknown` until observed:
+
+- **Outer Btrfs directory.** The private provisioner creates a helper-readable
+  directory: root-owned, the installing owner's primary group, mode `0750`, no
+  access or default ACL, holding only the root-owned workspace (`0600`) and
+  read-only golden (`0400`) images ([owner decisions of 2026-12-10](PROGRESS.md#owner-decisions-recorded-2026-12-10);
+  mode `0711` refuses). The non-root helper reopens it under its own final
+  zero-capability credentials. Compare the observed owner, group, mode and
+  ACL absence with this layout. A `0711` directory or unproved ACL absence is
+  `refuse`.
+- **Quota observer mount namespace (N1).** Mount IDs are per mount namespace.
+  Confirm the confined quota observer unit runs in the mount namespace where the
+  pinned read-only ext4 quota view's mount ID appears in
+  `/proc/thread-self/mountinfo`. If the unit has its own namespace (for example
+  through `PrivateTmp=` or `ProtectSystem=`), the observer refuses. That fails
+  closed, so confirm the layout before relying on the quota view.
+- **Btrfs exclusive operation (N4 and the kernel minimum).** Run the `#[ignore]`
+  test `bind_mounted_idle_leaf_is_unknown_through_the_stock_kernel_status`
+  (needs a pre-enrolled outer Btrfs fixture named by `ARX_R5B_OUTER_DIR` in a
+  disposable mount namespace) in the Sentinel evidence pass. Record the observed
+  `exclusive_operation` values on both sides of the sample and confirm the
+  running kernel meets `MIN_EXCLOP_KERNEL` (5.18.0) so a paused balance is
+  distinguishable from idle. A bind-mounted leaf on another sysfs mount must
+  read `Balance::Unknown`.
+- **Trim exclusion.** Record the `nodiscard` mount option, the timer and job
+  inventory and a stable thread roster, as
+  [ADR 0100](adr/0100-linux-test-v1-composition-and-userspace-producers.md)
+  requires. The stock policy also accepts a loaded-but-disabled `fstrim` unit
+  and re-observes it at both ends of the bracket, so a privileged operator could
+  still start it (nit N2). Record that unit state as observed.
 
 Compare storage, service and runtime custody with the owner's known layout.
 Require separate TEST roots and claims, a read-only golden, and private runtime

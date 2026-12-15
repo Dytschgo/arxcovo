@@ -1,3 +1,65 @@
+## Docs Batch 72 — main `5420d70f4` (2026-12-15)
+
+**ADR 0100 Steps 3d ([#1007](https://github.com/Dytschgo/arxcovo/pull/1007)) and 3e ([#1008](https://github.com/Dytschgo/arxcovo/pull/1008)) are merged on `main`, and this PR completes the Step 4 operator documents and promotes ADR 0099.** The production `TEST` launch gate stays closed: `require_actor_launch()`, `registered_pair()`, `join_issuer_ready()` and `PUBLICATION_CLOSED` are untouched, and Steps 5 and 6 are still ahead. Last merged PR: [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) (`5420d70f43c06435f271e182692e194450567544`, tree `a9c57e7495dcd0f3b844bdee12ebed5d9e5652e4`). `known_issue_weight` stays `72` (no `docs/ROADMAP.md` change).
+
+**Live-run and authorization accounting (unchanged, no run in this batch):**
+
+- **D2-3 frozen-commit 2-run allowance (separate): 2 of 2 used** on `94a58b866`.
+- **Shared auto-continue cap (Dylan 2026-12-13, cap 3): 2 of 3 used, 1 remaining.**
+- **One-off owner grant (Dylan 2026-12-15, Option 1; separate from auto-continue): 2 of 2 used** on `a4cc2b8ca`.
+
+The exact run IDs are in [Batch 71](#docs-batch-71--main-a4cc2b8ca-2026-12-15). Neither #1007 nor #1008 dispatched a QEMU live run.
+
+**Hardware honesty:** installed admission, the installed service paths, real Arch `systemd` and D-Bus, M1 cgroup placement, Btrfs and ext4 quota, `exclusive_operation`, the sysfs bind-mount refusal, `fstrim`/mount trim exclusion, KVM, Sentinel, `LH-07` and `LH-08` remain **unverified on real hardware**. Every new Step 3d and 3e test ran on the hosted `ubuntu-latest` runner only.
+
+Batch 71 ([#1006](https://github.com/Dytschgo/arxcovo/pull/1006), `ecfa3ac9e`) recorded through [#1005](https://github.com/Dytschgo/arxcovo/pull/1005). This batch records the two PRs merged since: `#1007` and `#1008`.
+
+### Merged PRs since Batch 71
+
+Merge order on `main` (SHA, tree and head verified with `git log --first-parent` and `gh pr view`). `agent-review` is the status set on the final head.
+
+| PR | Merge SHA (tree) | Final head | Content | Builder / reviewers | `agent-review` |
+| --- | --- | --- | --- | --- | --- |
+| [#1007](https://github.com/Dytschgo/arxcovo/pull/1007) | `f2799b6105215ecfacb80042c959bcaf4179f79b` (`7760a7fde20277572dc80f280d848be46867cf0d`) | `c710ec42ee3384b360f6e7f99318bbfad4eee8e5` | ADR 0100 Step 3d: `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server and M1 `ActorCgroup::open` placement. | Codex `gpt-6.3-astra` high built (`0067a98dd`) and fixed once (Fix 1 of 3, `4cb0b5bd8`); `c710ec42e` is a merge of `main` into the branch. Claude `claude-opus-5-5` high independent cross-family security/ADR/code [R1 PASS](https://github.com/Dytschgo/arxcovo/pull/1007#issuecomment-7746840700), [R2 delta PASS](https://github.com/Dytschgo/arxcovo/pull/1007#issuecomment-7747878039), [merge-update PASS](https://github.com/Dytschgo/arxcovo/pull/1007#issuecomment-7747951508) | `61683735968` |
+| [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) | `5420d70f43c06435f271e182692e194450567544` (`a9c57e7495dcd0f3b844bdee12ebed5d9e5652e4`) | `1ee4a9cb8a56b11a20a28a2c811d6a955a46a8a2` | ADR 0100 Step 3e: stock-Arch storage producers, the confined group-quota observer and the narrow stock `mount` grammar. | Codex `gpt-6.3-astra` high built (`750dac737`) and fixed once (Fix 1 of 3, `1ee4a9cb8`). Claude `claude-opus-5-5` high independent cross-family security/code [R1 PASS](https://github.com/Dytschgo/arxcovo/pull/1008#issuecomment-7750237169), 0 blockers, 4 non-blocking nits | `61692476474` |
+
+### PR #1007: Step 3d actor producers and media
+
+- **Fix 1 of 3 (`4cb0b5bd8`):** exercised both sides of the new descriptor cap in the peer wire tests ([`peer/wire_tests.rs`](../crates/arxd/src/service/linux_test_installed/peer/wire_tests.rs)), since `MAX_FDS` moved from 2 to 6 ([`peer/wire.rs:50`](../crates/arxd/src/service/linux_test_installed/peer/wire.rs#L50)).
+- **Reviews:** the three comments above were independent cross-family reviews by Claude `claude-opus-5-5` high of a Codex `gpt-6.3-astra` high builder. The merge-update review confirmed the merge-update head `c710ec42e` carries tree `7760a7fde20277572dc80f280d848be46867cf0d`, which is the tree of the merge commit `f2799b610`.
+- **Hosted CI on the final head:** all 15 check runs (`verify` ×3, `ui` ×3, `rust` ×6 including `rust (ubuntu-latest)`, `ratchet`, `ratchet base snapshot`, `authority fence (ubuntu-latest)`) succeeded, plus the `agent-review` status: 16 of 16. [`rust (ubuntu-latest)` job `152859937152`](https://github.com/Dytschgo/arxcovo/actions/runs/49633280037/job/152859937152) (run `49633280037`, head `c710ec42e`) ran **4,507 tests, 4,507 passed, 46 skipped**; the earlier head `4cb0b5bd8` ([job `152843882010`](https://github.com/Dytschgo/arxcovo/actions/runs/49628806370/job/152843882010)) reported the same counts. Post-merge `main` CI run [`49636421853`](https://github.com/Dytschgo/arxcovo/actions/runs/49636421853) on `f2799b610` was green.
+
+### PR #1008: Step 3e stock storage producers
+
+- **Landed** (by file and scope in the PR): `unix_ffi_storage` with `sysfs.rs`; `StockAllocatorIssuer`; `StockGroupQuota` with the confined `GroupQuotaObserver` and the `mounts::ext4_mount` quota view exception; `StockTrimPolicy` with the narrow `/usr/bin/mount` and `/bin/mount` stock-mount grammar (`/usr/local/bin/mount --discard` has its own regression test); and `HostStorageProducers::stock()` and `stock_writer()` wiring.
+- **Frozen file:** [`provisioning.rs`](../crates/arxd/src/vm/linux_storage/native/provisioning.rs) is blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7` at `5420d70f4`, the exact ADR 0101 Step 3e approved blob.
+- **Gates still closed:** `PUBLICATION_CLOSED` and `require_actor_launch()` were not changed.
+- **Fix 1 of 3 (`1ee4a9cb8`):** raised the crate-wide source-inventory file cap `1024` → `2048` in [`clock_reuse_campaign.rs`](../crates/arxd/src/cluster/consensus/bound_start/enrollment_ingress/hosted/clock_reuse_campaign.rs) and [`stage_b_tests.rs:1026`](../crates/arxd/src/exec/stage_b_tests.rs#L1026). `crates/arxd/src/` held 1,016 `.rs` files at `f2799b610` and 1,034 at `5420d70f4` (`git ls-tree`). The size, symlink, reparse and inventory fences are unchanged.
+- **Review R1 PASS** (Claude `claude-opus-5-5` high, `agent-review` status `61692476474`, 0 blockers). The four non-blocking nits are carried into the Sentinel evidence pass:
+  - **N1:** confirm the quota-observer unit shares the mount namespace in which the pinned read-only ext4 quota view's mount ID is visible in `/proc/thread-self/mountinfo`.
+  - **N2:** disabled-but-loaded `fstrim` units.
+  - **N3:** the 5.18.0 kernel minimum ([`MIN_EXCLOP_KERNEL`](../crates/arxd/src/vm/linux_storage/native/stock/allocator.rs#L31)).
+  - **N4:** run the `#[ignore]` real sysfs bind-mount test in the Sentinel hardware evidence pass.
+- **Hosted CI:** all 15 check runs succeeded, plus `agent-review`: 16 of 16 on `1ee4a9cb8`. `ui (macos-latest)` was rerun after a queue cancellation, so the passing run is attempt 2 of [`49645806946`](https://github.com/Dytschgo/arxcovo/actions/runs/49645806946). [`rust (ubuntu-latest)` job `152905240192`](https://github.com/Dytschgo/arxcovo/actions/runs/49645806946/job/152905240192) ran **4,553 tests, 4,553 passed, 47 skipped**: 46 more tests than the 4,507 above. [`ratchet`](https://github.com/Dytschgo/arxcovo/actions/runs/49645806992) read `unsafe_blocks` 800 → 800, `clippy_pedantic_warnings` 7 → 7, `rust_files_over_2000_lines` 0 → 0 and `known_issue_weight` 72 → 72 (zero new `unsafe`, zero oversized files). `authority fence (ubuntu-latest)` passed.
+- **Main after merge:** CI run [`49653361920`](https://github.com/Dytschgo/arxcovo/actions/runs/49653361920) on `5420d70f4` was still queued when this batch was written, so no green is claimed for it here. The advisory `CI policy` run [`49653370475`](https://github.com/Dytschgo/arxcovo/actions/runs/49653370475) (`ci-time-budget`, not required) failed with a GitHub 422, "This SHA and context has reached the maximum number of statuses" (read from its log).
+
+### This PR (Step 4)
+
+- **ADR 0099** moves from `Proposed for independent review` to **Accepted** at Step 4, as ADR 0100 required. No technical decision in it changed. Installed admission, KVM, storage enforcement, Sentinel, `LH-07` and `LH-08` stay **unverified on real hardware** until Step 6.
+- **[Sentinel readiness](sentinel-test-vm-readiness.md)** now describes the D2-2 unit (`--unit-abi=d2-2`, `Delegate=cpu cpuset memory pids`, mask `0x1c1`, `FileDescriptorStoreMax=0`, the lookup unit and the `release.sha256` manifest), the ADR 0101 Path A package hold, the `0750` helper-readable outer Btrfs directory, and nits N1 and N4.
+- **[Operator evidence](linux-test-operator-evidence.md)** and the **[Step 5 checklist](linux-test-step5-checklist.md)** are refreshed to `5420d70f4`. The checklist records dispositions for the [ROADMAP](ROADMAP.md#known-issues--later-release) lines 27, 44 and 46 and the `FDSTORE` Option B change. Section 3 (A1, A2, B1) and the Section 5 sign-off stay `unknown` until Step 5 runs.
+- **Installed-create Tx 1 and Tx 2** did not land in #1007 or #1008. [`journal.rs:127`](../crates/arxd/src/vm/linux_storage/native/installed/custody/journal.rs#L127) still reads "Installed-create Tx 1 adds the production caller" and gates `bind` behind `#[cfg(test)]`. The checklist keeps that row open.
+
+### Remaining path
+
+1. **Step 4 (this PR):** operator documents and ADR 0099 promotion. Review and merge.
+2. **Step 5:** whole-path review ([checklist](linux-test-step5-checklist.md)). It needs the A1, A2 and B1 re-assessment, the D2-2 launch and B2 readiness join in place of `require_actor_launch()` (with `registered_pair()` and `join_issuer_ready()`), the `PUBLICATION_CLOSED` and shipping credential-history gate, the installed-create Tx 1/2 production caller, and a frozen commit with every pre-entry row `Done`.
+3. **Step 6:** the v5 package, the Sentinel Path A hold (`systemd`, `systemd-libs`, `filesystem`) and root install, with the `exclusive_operation` and `MIN_EXCLOP_KERNEL` confirmation.
+4. **`LH-07`/`LH-08`:** first VM boot and restart on Sentinel. Both stay **unverified on real hardware**.
+
+The shared auto-continue cap (2 of 3 used, 1 left) and the Option 1 one-off (2 of 2 used) are unchanged.
+
+
 ## Docs Batch 71 — main `a4cc2b8ca` (2026-12-15)
 
 **D2-3 qualification PASSED all 7 items on one frozen commit `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317` (tree `fc0949af6f5b4e972a61261c1f545248b73871fc`), completing D2-2 code and D2-3 qualification. The production `TEST` launch gate stays closed until Steps 3d, 3e, 4, 5 and 6.** Last merged PR: [#1005](https://github.com/Dytschgo/arxcovo/pull/1005) (`a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`, tree `fc0949af6f5b4e972a61261c1f545248b73871fc`). `known_issue_weight` stays `72` (no `docs/ROADMAP.md` change).
@@ -382,7 +444,7 @@ The first round failed both the Astra high [ADR and sd-bus review](https://githu
 - All 20 `ptrace`-traced direct vectors matched their expected verdicts.
 - `locale_baseline` reads `accepted`.
 
-Proofs [1](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-3473f9958) (static SQLite), 2 (paired NSS) and 3 (ELF entry) now each have a passing run. The Step 5 checklist still records that the proof 1 run does not cover privileged entry. A guest pass under software emulation gives no installed or hardware credit.
+Proofs [1](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-5420d70f4) (static SQLite), 2 (paired NSS) and 3 (ELF entry) now each have a passing run. The Step 5 checklist still records that the proof 1 run does not cover privileged entry. A guest pass under software emulation gives no installed or hardware credit.
 
 ### Other merged changes
 
