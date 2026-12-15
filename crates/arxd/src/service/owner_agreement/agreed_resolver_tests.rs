@@ -13,6 +13,13 @@ use std::{
     time::Instant,
 };
 
+#[test]
+fn owner_check_fits_strictly_inside_the_lookup_window() {
+    assert_eq!(CHECK_BUDGET, Duration::from_secs(30));
+    assert!(CHECK_BUDGET > Duration::ZERO);
+    assert!(CHECK_BUDGET.as_nanos() < u128::from(super::super::production::WINDOW));
+}
+
 fn agreed(uid: u32) -> Agreement {
     Agreement {
         uid,

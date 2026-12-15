@@ -105,7 +105,7 @@ LOOKUP_OBJECT = "/org/freedesktop/systemd1/unit/arx_2dlookup_2eservice"
 # two group IDs, a present sudo group and an explicitly absent wheel.
 REQUEST_BYTES = 107 + len("fixture")
 REPLY_BYTES = REQUEST_BYTES + 2 * (12 + len("fixture") + len("/bin/sh")) + 8 + 15 + 23 + 12
-CHECK_BUDGET_US = 10_000_000
+CHECK_BUDGET_US = 30_000_000
 
 LIFECYCLE = ("cold_start", "failed_start", "clean_stop", "crash_restart", "daemon_reload")
 # The six ADR 0101 lifecycle cases and the activation that shows each.
@@ -861,7 +861,7 @@ def _lookup_health(lookup, daemon_start, phase):
     _need(first["active_enter"] <= daemon_start, f"{label} before-daemon")
 
 
-def _exchange_ok(x, f, lookup_pid):
+def _exchange_ok(x, f, lookup):
     """Require both halves of exactly one enrolled, completed seqpacket exchange.
 
     A send alone cannot distinguish a transport failure. The lookup accepts
@@ -872,16 +872,17 @@ def _exchange_ok(x, f, lookup_pid):
     case = _Case("boot B exchange")
     case.need(x is not None, "witnessed")
     case.need(x["detached"], "detached")
-    case.need(not x["lost"], "lost")
+    start, end = f["exec_main_start"], f["exec_main_exit"]
+    case.need(0 < start < end and end - start < CHECK_BUDGET_US, "not-timeout")
+    labels = {"exit-code": "lost-exit", "signal": "lost-signal"}
+    case.need(not x["lost"], labels.get(lookup["last"]["result"], "lost"))
     case.need(not x["overflow"], "overflow")
     case.need(x["unknown"] == 0, "unknown")
     case.need(x["stops"] >= 12, "stops")
-    case.need(x["census"] == sorted(set(x["census"])) and lookup_pid in x["census"]
+    case.need(x["census"] == sorted(set(x["census"])) and lookup["first"]["main_pid"] in x["census"]
               and min(x["census"]) > 1 and 1 <= x["attempts"] <= 3
               and x["threads_seen"] > len(x["census"]), "census")
     case.need(x["candidate"] == f["exec_main_pid"] and x["candidate"] not in x["census"], "candidate")
-    start, end = f["exec_main_start"], f["exec_main_exit"]
-    case.need(0 < start < end and end - start < CHECK_BUDGET_US, "not-timeout")
     case.need(len(x["connections"]) == 1, "one-connection")
     c, = x["connections"]
     case.need(max(f["inactive_exit"], start) <= c["accepted"] <= c["request_eof"] < end,
@@ -925,7 +926,7 @@ def _boot_b(b, arxd_sha256):
     # config check, and Role 2's completed cleanup committed `done` for it.
     case.need(a["receipt_before"] is None and a["crash_receipt"] is None
               and a["receipt"] == done_receipt(b["boot_id"], f["invocation"], arxd_sha256), "receipt")
-    _exchange_ok(b["exchange"], f, b["lookup"]["first"]["main_pid"])
+    _exchange_ok(b["exchange"], f, b["lookup"])
 
 
 def evaluate(a, b, arxd_sha256):

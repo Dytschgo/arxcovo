@@ -13,7 +13,7 @@
 use super::{
     super::transport_uapi as uapi,
     Clock, FileId, Id, Missing, Ns, Observation, Role,
-    native_transport::{Monotonic, Pidfd, ready},
+    native_transport::{Monotonic, Pidfd, ready, ready_or_refuse},
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -121,26 +121,36 @@ impl Bus {
     }
 
     pub(super) fn owner(&mut self, until: Ns) -> Observation<String> {
-        let reply = self.driver("GetNameOwner", Some(SYSTEMD), "s", until)?;
+        self.owner_if_ready(until)?.ok_or(Missing)
+    }
+
+    pub(super) fn owner_if_ready(&mut self, until: Ns) -> Observation<Option<String>> {
+        let Some(reply) = self.driver("GetNameOwner", Some(SYSTEMD), "s", until)? else {
+            return Ok(None);
+        };
         let owner = wire::single_string(&reply)?;
         require(wire::unique(owner) && owner != self.client)?;
-        Ok(owner.to_owned())
+        Ok(Some(owner.to_owned()))
     }
 
     /// The bus ID and the systemd owner, which must be PID 1 as UID 0.
     pub(super) fn identity(&mut self, until: Ns) -> Observation<(Id, String)> {
-        let id = wire::bus_id(&self.driver("GetId", None, "s", until)?)?;
+        let id = wire::bus_id(&self.driver("GetId", None, "s", until)?.ok_or(Missing)?)?;
         let owner = self.owner(until)?;
-        let pid = self.driver("GetConnectionUnixProcessID", Some(&owner), "u", until)?;
+        let pid = self
+            .driver("GetConnectionUnixProcessID", Some(&owner), "u", until)?
+            .ok_or(Missing)?;
         require(pid == 1u32.to_le_bytes())?;
-        let uid = self.driver("GetConnectionUnixUser", Some(&owner), "u", until)?;
+        let uid = self
+            .driver("GetConnectionUnixUser", Some(&owner), "u", until)?
+            .ok_or(Missing)?;
         require(uid == 0u32.to_le_bytes())?;
         require(self.owner(until)? == owner)?;
         self.quiet(until)?;
         Ok((id, owner))
     }
 
-    fn send(&self, bytes: &[u8], pass: Option<&Pidfd>, until: Ns) -> Observation<()> {
+    fn send(&self, bytes: &[u8], pass: Option<&Pidfd>, until: Ns) -> Observation<Option<()>> {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut controls = SendAncillaryBuffer::new(&mut space);
         let rights;
@@ -148,7 +158,9 @@ impl Bus {
             rights = [original.as_fd()];
             require(controls.push(SendAncillaryMessage::ScmRights(&rights)))?;
         }
-        ready(&self.fd, PollFlags::OUT, pass, false, until)?;
+        if ready_or_refuse(&self.fd, PollFlags::OUT, pass, false, until)?.is_none() {
+            return Ok(None);
+        }
         let n = net::sendmsg(
             &self.fd,
             &[IoSlice::new(bytes)],
@@ -156,7 +168,8 @@ impl Bus {
             SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
         )?;
         // Refuse a short write. In particular never send a second copy of the fd.
-        require(n == bytes.len() && Monotonic.now()? < until)
+        require(n == bytes.len() && Monotonic.now()? < until)?;
+        Ok(Some(()))
     }
 
     fn read(&self, mut out: &mut [u8], until: Ns) -> Observation<()> {
@@ -208,8 +221,13 @@ impl Bus {
 
     /// Nothing unread and no hangup: no signal, error or second reply.
     pub(super) fn quiet(&self, until: Ns) -> Observation<()> {
+        self.quiet_before(until)?.ok_or(Missing)
+    }
+
+    pub(super) fn quiet_before(&self, until: Ns) -> Observation<Option<()>> {
         let mut fds = [PollFd::new(&self.fd, PollFlags::IN | PollFlags::RDHUP)];
-        require(poll(&mut fds, Some(&Timespec::default()))? == 0 && Monotonic.now()? < until)
+        require(poll(&mut fds, Some(&Timespec::default()))? == 0)?;
+        Ok((Monotonic.now()? < until).then_some(()))
     }
 
     /// SASL `EXTERNAL` with the real effective UID, fd passing, `Hello` and
@@ -225,7 +243,8 @@ impl Bus {
         // bytes. ASCII '0' through '9' encode as "30" through "39".
         let uid = geteuid().as_raw().to_string();
         let uid: String = uid.chars().flat_map(|digit| ['3', digit]).collect();
-        bus.send(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes(), None, until)?;
+        bus.send(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes(), None, until)?
+            .ok_or(Missing)?;
         // The SASL server GUID and the ID of the message bus need not match.
         let mut ok = [0; 37];
         bus.read(&mut ok, until)?;
@@ -234,12 +253,13 @@ impl Bus {
                 && ok.ends_with(b"\r\n")
                 && ok[3..35].iter().all(u8::is_ascii_hexdigit),
         )?;
-        bus.send(b"NEGOTIATE_UNIX_FD\r\n", None, until)?;
+        bus.send(b"NEGOTIATE_UNIX_FD\r\n", None, until)?
+            .ok_or(Missing)?;
         let mut agree = *b"AGREE_UNIX_FD\r\n";
         bus.read(&mut agree, until)?;
         require(&agree == b"AGREE_UNIX_FD\r\n")?;
-        bus.send(b"BEGIN\r\n", None, until)?;
-        let hello = bus.driver("Hello", None, "s", until)?;
+        bus.send(b"BEGIN\r\n", None, until)?.ok_or(Missing)?;
+        let hello = bus.driver("Hello", None, "s", until)?.ok_or(Missing)?;
         wire::single_string(&hello)?.clone_into(&mut bus.client);
         bus.frame(Expected::Acquired, until)?;
         Ok(bus)
@@ -251,12 +271,12 @@ impl Bus {
         name: Option<&str>,
         output: &str,
         until: Ns,
-    ) -> Observation<Vec<u8>> {
+    ) -> Observation<Option<Vec<u8>>> {
         let mut body = Vec::new();
         if let Some(name) = name {
             wire::string(&mut body, name);
         }
-        self.call(
+        self.call_if_ready(
             &Method {
                 destination: DRIVER,
                 path: DRIVER_PATH,
@@ -271,6 +291,7 @@ impl Bus {
         )
     }
 
+    #[cfg(any(feature = "full", test))]
     pub(super) fn call(
         &mut self,
         method: &Method<'_>,
@@ -282,8 +303,22 @@ impl Bus {
             .ok_or(Missing)
     }
 
-    /// Like [`Bus::call`], but a well-formed D-Bus error reply to this call
-    /// is `Ok(None)`: a complete answer that refuses only this request.
+    /// A strict method reply is required once written. Only a request
+    /// refused before the first byte leaves the socket returns `None`.
+    pub(super) fn call_if_ready(
+        &mut self,
+        method: &Method<'_>,
+        body: &[u8],
+        pass: Option<&Pidfd>,
+        until: Ns,
+    ) -> Observation<Option<Vec<u8>>> {
+        self.start_call(method, body, pass, until)?
+            .map(|expected| self.frame(expected, until))
+            .transpose()
+    }
+
+    /// A pre-write refusal or a complete, matching D-Bus error reply
+    /// refuses this request alone. Once sent, any framing failure is fatal.
     pub(super) fn call_or_reject(
         &mut self,
         method: &Method<'_>,
@@ -291,19 +326,32 @@ impl Bus {
         pass: Option<&Pidfd>,
         until: Ns,
     ) -> Observation<Option<Vec<u8>>> {
+        let Some(expected) = self.start_call(method, body, pass, until)? else {
+            return Ok(None);
+        };
+        self.frame_or_error(expected, until)
+    }
+
+    fn start_call<'a>(
+        &mut self,
+        method: &Method<'a>,
+        body: &[u8],
+        pass: Option<&Pidfd>,
+        until: Ns,
+    ) -> Observation<Option<Expected<'a>>> {
         require((method.input == "h") == pass.is_some())?;
-        self.serial = self.serial.checked_add(1).ok_or(Missing)?;
-        let bytes = method.encode(self.serial, body);
+        let serial = self.serial.checked_add(1).ok_or(Missing)?;
+        let bytes = method.encode(serial, body);
         require(bytes.len() <= wire::MAX)?;
-        self.send(&bytes, pass, until)?;
-        self.frame_or_error(
-            Expected::Reply {
-                serial: self.serial,
-                sender: method.destination,
-                signature: method.output,
-            },
-            until,
-        )
+        if self.send(&bytes, pass, until)?.is_none() {
+            return Ok(None);
+        }
+        self.serial = serial;
+        Ok(Some(Expected::Reply {
+            serial,
+            sender: method.destination,
+            signature: method.output,
+        }))
     }
 }
 
@@ -407,4 +455,4 @@ fn error_reply(bytes: &[u8], client: &str, serial: u32, sender: &str) -> Observa
 
 #[cfg(test)]
 #[path = "bus_production_tests.rs"]
-mod tests;
+pub(super) mod tests;

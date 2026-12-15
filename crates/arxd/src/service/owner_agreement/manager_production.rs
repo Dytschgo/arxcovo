@@ -470,8 +470,9 @@ fn variant_paths(paths: &[&str]) -> Vec<u8> {
 }
 
 /// The manager calls one observation needs. [`Bus`] is the trusted one.
+/// `None` refuses this sample before writing. `Err` loses the stream.
 pub(super) trait Systemd {
-    fn owner(&mut self, until: Ns) -> Observation<String>;
+    fn owner(&mut self, until: Ns) -> Observation<Option<String>>;
     fn property(
         &mut self,
         owner: &str,
@@ -479,14 +480,14 @@ pub(super) trait Systemd {
         interface: &str,
         name: &str,
         until: Ns,
-    ) -> Observation<Vec<u8>>;
-    fn quiet(&mut self, until: Ns) -> Observation<()>;
+    ) -> Observation<Option<Vec<u8>>>;
+    fn quiet(&mut self, until: Ns) -> Observation<Option<()>>;
 }
 
 /// `GetUnitByPIDFD` for the original handle: the unit's invocation, only if
 /// its object and ID are the expected ones.
 ///
-/// `Ok(None)` is a valid, complete answer about this one peer: a D-Bus
+/// `Ok(None)` is a pre-write peer exit or deadline, a complete D-Bus
 /// error reply (it already exited, is in no unit) or a well-formed reply
 /// naming another unit. The stream stays usable and the next peer may
 /// proceed. `Err` is lost manager evidence.
@@ -526,8 +527,8 @@ impl Invocation<Pidfd> for Bus {
 }
 
 impl Systemd for Bus {
-    fn owner(&mut self, until: Ns) -> Observation<String> {
-        Bus::owner(self, until)
+    fn owner(&mut self, until: Ns) -> Observation<Option<String>> {
+        self.owner_if_ready(until)
     }
 
     fn property(
@@ -537,11 +538,11 @@ impl Systemd for Bus {
         interface: &str,
         name: &str,
         until: Ns,
-    ) -> Observation<Vec<u8>> {
+    ) -> Observation<Option<Vec<u8>>> {
         let mut body = Vec::new();
         wire::string(&mut body, interface);
         wire::string(&mut body, name);
-        self.call(
+        self.call_if_ready(
             &Method {
                 destination: owner,
                 path: object,
@@ -556,8 +557,8 @@ impl Systemd for Bus {
         )
     }
 
-    fn quiet(&mut self, until: Ns) -> Observation<()> {
-        Bus::quiet(self, until)
+    fn quiet(&mut self, until: Ns) -> Observation<Option<()>> {
+        self.quiet_before(until)
     }
 }
 
@@ -685,13 +686,16 @@ impl<'f, S, P, D> ProductionManager<'f, S, P, D> {
 }
 
 impl<S: Systemd, P, D: Disk> ProductionManager<'_, S, P, D> {
-    // Any bus error leaves the stream in an unknown state: drop it.
-    fn bus<T>(&mut self, call: impl FnOnce(&mut S) -> Observation<T>) -> Observation<T> {
+    // Only errors lose the stream. Convert a clean refusal to Missing
+    // outside inspect_err so both invocation samples keep the connection.
+    fn bus<T>(&mut self, call: impl FnOnce(&mut S) -> Observation<Option<T>>) -> Observation<T> {
         let systemd = self.systemd.as_mut().ok_or(Missing)?;
-        call(systemd).inspect_err(|_| {
-            self.systemd = None;
-            self.watch.set(LOST);
-        })
+        call(systemd)
+            .inspect_err(|_| {
+                self.systemd = None;
+                self.watch.set(LOST);
+            })?
+            .ok_or(Missing)
     }
 
     fn get(&mut self, interface: &str, name: &str, until: Ns) -> Observation<Vec<u8>> {
@@ -706,6 +710,7 @@ impl<S: Systemd, P, D: Disk> ProductionManager<'_, S, P, D> {
     fn owner_unchanged(&mut self, until: Ns) -> Observation<()> {
         let owner = self.bus(|s| s.owner(until))?;
         if owner != self.owner {
+            self.systemd = None;
             self.watch.set(REEXEC);
             return Err(Missing);
         }
@@ -842,14 +847,12 @@ impl<S: Systemd, P, D: Disk> ProductionManager<'_, S, P, D> {
         self.owner_unchanged(until)?;
         let (owner, facts) = (self.owner.clone(), self.facts);
         // A per-peer refusal keeps the stream; only lost evidence drops it.
-        let invocation = self
-            .bus(|s| s.invocation(&owner, &facts, original, until))?
-            .ok_or(Missing)?;
+        let invocation = self.bus(|s| s.invocation(&owner, &facts, original, until))?;
         require(invocation != [0; 16])?;
         self.state(main, invocation, until)?;
         let definition = self.definition()?;
         self.task(main)?;
-        require(self.bus(|s| s.invocation(&owner, &facts, original, until))? == Some(invocation))?;
+        require(self.bus(|s| s.invocation(&owner, &facts, original, until))? == invocation)?;
         self.owner_unchanged(until)?;
         require(self.probe.live(original, until)? == task)?;
         self.bus(|s| s.quiet(until))?;

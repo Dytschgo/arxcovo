@@ -20,6 +20,16 @@ fn deadline() -> Ns {
     Monotonic.now().unwrap() + 10_000_000_000
 }
 
+#[test]
+fn a_stream_fault_wins_over_exit_and_deadline_even_when_writable() {
+    for fault in [PollFlags::HUP, PollFlags::ERR, PollFlags::NVAL] {
+        for until in [0, deadline()] {
+            let seen = PollFlags::OUT | fault;
+            assert!(readiness(seen, PollFlags::IN, PollFlags::OUT, false, until).is_err());
+        }
+    }
+}
+
 fn address() -> (String, SocketAddrUnix) {
     let suffix = hex::encode(
         NativeKernel::candidate()
