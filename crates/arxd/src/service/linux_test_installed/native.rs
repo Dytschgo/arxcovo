@@ -328,6 +328,17 @@ impl InstalledTestEffects for NativeInstalledEffects {
         Ok(())
     }
 
+    fn create_session(
+        self: Arc<Self>,
+        request: &crate::vm::InstalledCreateRequest,
+    ) -> Result<Arc<dyn crate::store::vm::installed_linux::CreateSession>> {
+        let route = self
+            .route
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("storage custody unavailable"))?;
+        route.deployment.custody().create_session(request)
+    }
+
     /// Native clone effects require the store-backed storage grant and attested guest ledger.
     fn prepare_clone(
         &self,

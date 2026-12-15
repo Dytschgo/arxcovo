@@ -104,7 +104,7 @@ pub(in crate::vm::linux_storage) enum PreparedStep {
 }
 
 /// Names are derived from allocation IDs and closed role enums in the helper.
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::vm::linux_storage) enum Effect {
     StageFlat,
@@ -233,7 +233,7 @@ impl Effect {
         Ok(())
     }
 
-    pub(super) fn accepts(&self, reply: &Reply) -> bool {
+    pub(in crate::vm::linux_storage) fn accepts(&self, reply: &Reply) -> bool {
         match (self, reply) {
             (Self::StageFlat, Reply::Staged { object }) => *object != [0; 16],
             (Self::InspectFlat, Reply::Flat { object, .. }) => *object != Some([0; 16]),

@@ -4,7 +4,6 @@
 mod readbacks;
 
 use self::readbacks::{disposal_intent, prior_boot, released};
-#[cfg(test)]
 use crate::vm::linux_storage::clone::writer::WriterEpoch;
 use crate::{
     store::vm::VmStore,
@@ -25,7 +24,6 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
-#[cfg(test)]
 use rusqlite::params;
 use rusqlite::{Connection, Row, named_params};
 
@@ -124,8 +122,6 @@ impl SupervisorJournal<'_> {
         tx.read(self.0, |db| current(db, lease))
     }
 
-    // Installed-create Tx 1 adds the production caller.
-    #[cfg(test)]
     pub(super) fn bind(
         &self,
         tx: StorageTx<'_>,

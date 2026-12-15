@@ -43,6 +43,8 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+type CreateReceipt = (Id, Option<i64>);
+
 /// Grouped request inputs for `installed_admit_create`.
 pub(crate) struct InstalledCreateRequest {
     pub(crate) vm_id: Id,
@@ -100,7 +102,6 @@ fn clone_ttl_digest(ttl_seconds: u64) -> [u8; 32] {
         .into()
 }
 
-#[cfg(test)]
 fn nonzero_id() -> Result<Id> {
     loop {
         let id = store::new_id()?;
@@ -426,6 +427,48 @@ impl<C: Clock> VmController<C> {
         self.admission_closed.load(Ordering::SeqCst)
     }
 
+    /// Preflight only. A replay must not queue custody or disturb the current writer.
+    /// Tx 1 repeats every check after unlocked writer selection.
+    pub(crate) fn installed_create_preflight<G>(
+        &self,
+        scope: &InstalledScope,
+        req: &InstalledCreateRequest,
+        hold: impl FnOnce(&Connection) -> Result<G, Refusal>,
+    ) -> Result<Result<Option<CreateReceipt>, Refusal>> {
+        if self.admission_closed.load(Ordering::SeqCst) {
+            return Ok(Err(Refusal::Shutdown));
+        }
+        let seconds = if req.ttl_seconds == 0 {
+            DEFAULT_LEASE_SECONDS
+        } else {
+            req.ttl_seconds
+        };
+        if validate_principal(&scope.principal).is_err() || lease(0, Some(seconds)).is_err() {
+            return Ok(Err(Refusal::Invalid));
+        }
+        self.store.read_only(|db| {
+            let _guard = match hold(db) {
+                Ok(guard) => guard,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let now = utc(self.clock.now())?;
+            match installed_linux::scoped_replay(
+                db,
+                scope,
+                req.request_id,
+                Subject::Template(req.template_id, clone_ttl_digest(seconds)),
+                Action::Clone as i64,
+                now,
+            )? {
+                Ok(Some(prior)) => Ok(Ok(Some((prior.operation.id, prior.lease_end)))),
+                Err(reason) => Ok(Err(reason)),
+                Ok(None) => Ok(self
+                    .check_installed_create_capacity(db, scope, req)?
+                    .map(|()| None)),
+            }
+        })
+    }
+
     /// Admit an installed Linux TEST clone inside the write fence and single VM DB
     /// transaction, holding the caller's release-gate commit guard ACROSS `tx.commit()`.
     /// `storage` borrows the writer epoch and selects a scope only after replay and capacity.
@@ -558,6 +601,7 @@ impl<C: Clock> VmController<C> {
         scope: &InstalledScope,
         plan: &InstalledCreatePlan,
         custody: &PreparedCloneCustody,
+        session: &dyn installed_linux::CreateSession,
         hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<(Status, CommittedClone), Refusal>> {
         self.store
@@ -575,9 +619,15 @@ impl<C: Clock> VmController<C> {
                     };
                     let row = plan_enroll_row(db, plan)?;
                     ensure!(
-                        row.enrollment_id == scope.enrollment_id,
-                        "create outside scope"
+                        row.enrollment_id == scope.enrollment_id
+                            && row.generation == plan.owned_vm.generation
+                            && row.state == OutboxState::Pending
+                            && row.expires_ms == Some(plan.expires_ms)
+                            && row.live_key == plan.operation.id
+                            && now < plan.expires_ms,
+                        "create outside scope or expired"
                     );
+                    session.verify_prepared(db, plan, custody)?;
                     let committed = installed_linux::publish_storage_clone(db, scope, &input, now)?;
                     installed_linux::transition_outbox(db, &row, OutboxState::Dispatched, false)?;
                     Ok(Ok((Status::Succeeded, committed)))
@@ -599,6 +649,34 @@ impl<C: Clock> VmController<C> {
         self.store.transact(|db| {
             let now = utc(self.clock.now())?;
             let row = plan_enroll_row(db, plan)?;
+            // A lost publication reply must never demote a committed clone to recovery.
+            if row.state != OutboxState::Pending {
+                let principal: String = db.query_row(
+                    "SELECT principal FROM installed_linux_vms
+                     WHERE vm_id=?1 AND enrollment_id=?2 AND create_operation=?3",
+                    params![row.vm_id, row.enrollment_id, row.operation_id],
+                    |r| r.get(0),
+                )?;
+                let committed = CommittedClone::read(
+                    db,
+                    &principal,
+                    row.vm_id,
+                    row.generation,
+                    row.operation_id,
+                    now,
+                )?;
+                ensure!(
+                    matches!(row.state, OutboxState::Dispatched | OutboxState::Settled)
+                        && committed.is_some_and(|clone| {
+                            clone.scope == row.claim_scope
+                                && clone.activity == row.activity_id
+                                && clone.slots == plan.slots
+                                && clone.disk == plan.disk
+                        }),
+                    "create no longer pending"
+                );
+                return Ok(Status::Succeeded);
+            }
             let status = if let Some(custody) = unconfirmed_custody {
                 installed_linux::preserve_unconfirmed_preparation(
                     db,
@@ -1237,6 +1315,29 @@ fn map_auth_abort<T>(error: anyhow::Error) -> Result<Result<T, Refusal>> {
     }
 }
 
+fn create_allocation(
+    vm_id: Id,
+    operation: &OperationRef,
+    slots: PairSlots,
+) -> Result<StorageAllocation> {
+    let generation = slots.disk.generation;
+    ensure!(
+        slots.vars.generation == generation
+            && slots.disk.key != slots.vars.key
+            && slots.disk.key != [0; 16]
+            && slots.vars.key != [0; 16],
+        "invalid installed clone slots"
+    );
+    Ok(StorageAllocation {
+        vm: vm_id,
+        operation: operation.id,
+        generation,
+        activity: operation.receipt.activity_id,
+        disk_key: slots.disk.key,
+        vars_key: slots.vars.key,
+    })
+}
+
 fn record_installed_create(
     db: &Connection,
     (scope, storage): (&InstalledScope, &dyn InstalledStorageAdmission),
@@ -1245,7 +1346,11 @@ fn record_installed_create(
     subject: Subject<'_>,
     now: i64,
 ) -> Result<Result<InstalledCreateAdmission, Refusal>> {
-    let vm_id = req.vm_id;
+    let vm_id = if req.vm_id == [0; 16] {
+        nonzero_id()?
+    } else {
+        req.vm_id
+    };
     let request = Request {
         principal: &scope.principal,
         request_id: req.request_id,
@@ -1275,15 +1380,8 @@ fn record_installed_create(
     let operation = binding.record(db, now, Some(vm_id), Some(expires))?;
     target.insert(db, &request, operation.receipt.activity_id, req.resources)?;
     let slots = store::plan_clone(db, vm_id)?;
-    let generation = slots.disk.generation;
-    let allocation = StorageAllocation {
-        vm: vm_id,
-        operation: operation.id,
-        generation,
-        activity: operation.receipt.activity_id,
-        disk_key: slots.disk.key,
-        vars_key: slots.vars.key,
-    };
+    let allocation = create_allocation(vm_id, &operation, slots)?;
+    let generation = allocation.generation;
     let (held, storage_scope) = match storage.reserve(db, allocation)? {
         Ok(reserved) => reserved,
         Err(reason) => return Err(InstalledAuthAbort(reason).into()),

@@ -52,6 +52,7 @@ use std::{
     time::Instant,
 };
 
+pub(super) mod create;
 pub(super) mod qualification;
 mod requests;
 #[cfg(test)]
@@ -70,7 +71,7 @@ pub(super) struct Observation {
     pub(super) endpoint: [u8; 32],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct WriterBinding {
     pub(super) identity: [u8; 32],
     pub(super) epoch: WriterEpoch,
@@ -83,12 +84,25 @@ pub(super) struct PublishedWriter(Arc<WriterPublication>);
 
 #[derive(Default)]
 struct WriterPublication {
+    fenced: std::sync::atomic::AtomicBool,
     current: Mutex<Option<(WriterBinding, WriterHealth)>>,
     bootstrap: OnceLock<[u8; 32]>,
 }
 
 impl PublishedWriter {
+    // A failed create can revoke liveness from its worker. Only the custody
+    // thread publishes or retires the writer itself.
+    fn fence(&self) {
+        self.0
+            .fenced
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub(super) fn get(&self) -> Result<WriterBinding> {
+        ensure!(
+            !self.0.fenced.load(std::sync::atomic::Ordering::Acquire),
+            UNCONFIRMED
+        );
         let state = self.0.current.lock().map_err(|_| UNCONFIRMED)?;
         let (binding, peer) = state.as_ref().ok_or(UNCONFIRMED)?;
         peer.check()?;
@@ -274,6 +288,21 @@ trait SessionManager {
     }
     fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()>;
     fn drain(&self, link: WriterLink, by: Instant) -> Result<()>;
+    fn claim_scope(&self, _: u8, _: Instant) -> Result<Option<ClaimScope>> {
+        Err(UNCONFIRMED.into())
+    }
+    fn bind_clone(&self, _: &WriterLink, _: &Activation, _: Allocation, _: Instant) -> Result<()> {
+        Err(UNCONFIRMED.into())
+    }
+    fn media(
+        &self,
+        _: &WriterLink,
+        _: &Activation,
+        _: Allocation,
+        _: Instant,
+    ) -> Result<helper::media::Inputs> {
+        Err(UNCONFIRMED.into())
+    }
     fn probe_pins(&self) -> Option<(&super::ProbePins, QuotaLimits)> {
         None
     }
@@ -298,6 +327,27 @@ struct ManagerSession<'a> {
 }
 
 impl SessionManager for ManagerSession<'_> {
+    fn claim_scope(&self, index: u8, by: Instant) -> Result<Option<ClaimScope>> {
+        self.port.claim_scope(index, by)
+    }
+    fn bind_clone(
+        &self,
+        link: &WriterLink,
+        active: &Activation,
+        claim: Allocation,
+        by: Instant,
+    ) -> Result<()> {
+        self.port.bind_clone(link, active, claim, by)
+    }
+    fn media(
+        &self,
+        link: &WriterLink,
+        active: &Activation,
+        claim: Allocation,
+        by: Instant,
+    ) -> Result<helper::media::Inputs> {
+        self.port.media(link, active, claim, by)
+    }
     fn invocation(&self) -> Option<Id> {
         Some(self.held.descriptors.roles.profile().enrollment.invocation)
     }
@@ -407,6 +457,7 @@ impl SessionManager for ManagerSession<'_> {
 enum Selection {
     Bootstrap,
     PlannedProbe,
+    Admission,
     Held,
 }
 
@@ -430,6 +481,11 @@ impl Selection {
                 expected.is_none_or(|held| held == target)
                     && target.scope == probe
                     && target.allocation.is_some()
+            }
+            Self::Admission => {
+                expected.is_none()
+                    && target.allocation.is_none()
+                    && create::available(db, target.scope, probe)?
             }
             Self::Held => expected == Some(target),
         };

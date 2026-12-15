@@ -24,7 +24,8 @@ use std::{
 };
 
 pub(super) struct LocalJournal {
-    pin: LeasePin,
+    pin: Cell<LeasePin>,
+    pending: RefCell<Option<Grant>>,
     facts: GrantFacts,
     quota: RefCell<Option<QuotaChannel>>,
     epoch: WriterEpoch,
@@ -45,10 +46,48 @@ pub(super) struct FrameUse<'a>(&'a LocalJournal);
 impl Drop for FrameUse<'_> {
     fn drop(&mut self) {
         self.0.readback.set(None);
+        self.0.pending.take();
     }
 }
 
 impl LocalJournal {
+    /// One authenticated manager bind, outside ordinary effect frames.
+    pub(super) fn begin_bind(
+        &self,
+        active: &Activation,
+        allocation: Allocation,
+        quota: QuotaChannel,
+        by: Instant,
+    ) -> Result<FrameUse<'_>, Denied> {
+        let mut pin = self.pin.get();
+        if self.readback.get().is_some()
+            || self.pending.borrow().is_some()
+            || self.quota.borrow().is_some()
+            || pin.assignment.allocation.is_some()
+            || active.previous_boot.is_some()
+            || active.cleanup.is_some()
+            || active.epoch != self.epoch.number
+            || Instant::now() >= by
+            || (active.lease, active.generation) != (pin.lease, pin.generation)
+        {
+            return Err(UNCONFIRMED);
+        }
+        let old = pin.assignment;
+        pin.assignment = Assignment::new(old.enrollment, Some(allocation), old.scope, old.limits)?;
+        self.pending.replace(Some(Grant {
+            pin,
+            facts: self.facts,
+            quota,
+        }));
+        self.readback.set(Some(Readback {
+            owner: None,
+            unlink: None,
+            prior: None,
+            by,
+        }));
+        Ok(FrameUse(self))
+    }
+
     pub(super) fn begin_activation(
         &self,
         active: Activation,
@@ -59,7 +98,8 @@ impl LocalJournal {
             || self.quota.borrow().is_none()
             || Instant::now() >= by
             || active.epoch != self.epoch.number
-            || (active.lease, active.generation) != (self.pin.lease, self.pin.generation)
+            || (active.lease, active.generation)
+                != (self.pin.get().lease, self.pin.get().generation)
         {
             return Err(UNCONFIRMED);
         }
@@ -79,7 +119,8 @@ impl LocalJournal {
         quota: QuotaChannel,
     ) -> Self {
         Self {
-            pin: *pin,
+            pin: Cell::new(*pin),
+            pending: RefCell::new(None),
             facts,
             quota: RefCell::new(Some(quota)),
             epoch,
@@ -99,8 +140,9 @@ impl LocalJournal {
             || self.last_sequence.get().checked_add(1) != Some(sequence)
             || Instant::now() >= by
             || active.epoch != self.epoch.number
-            || (active.lease, active.generation) != (self.pin.lease, self.pin.generation)
-            || work.assignment().ok() != Some(self.pin.assignment.allocation)
+            || (active.lease, active.generation)
+                != (self.pin.get().lease, self.pin.get().generation)
+            || work.assignment().ok() != Some(self.pin.get().assignment.allocation)
             || self.facts != work.grant
         {
             return Err(UNCONFIRMED);
@@ -121,23 +163,23 @@ impl LocalJournal {
     fn frame(&self, lease: Id) -> Result<Readback, Denied> {
         self.readback
             .get()
-            .filter(|frame| lease == self.pin.lease && Instant::now() < frame.by)
+            .filter(|frame| lease == self.pin.get().lease && Instant::now() < frame.by)
             .ok_or(UNCONFIRMED)
     }
 
     pub(super) fn deadline(&self) -> Result<Instant, Denied> {
-        Ok(self.frame(self.pin.lease)?.by)
+        Ok(self.frame(self.pin.get().lease)?.by)
     }
 }
 
 impl SupervisorJournal for LocalJournal {
     fn grant(&self, expected: &Assignment) -> Result<Grant, Denied> {
-        self.frame(self.pin.lease)?;
-        if &self.pin.assignment != expected {
+        self.frame(self.pin.get().lease)?;
+        if &self.pin.get().assignment != expected {
             return Err(UNCONFIRMED);
         }
         Ok(Grant {
-            pin: self.pin,
+            pin: self.pin.get(),
             facts: self.facts,
             quota: self.quota.borrow_mut().take().ok_or(UNCONFIRMED)?,
         })
@@ -145,19 +187,28 @@ impl SupervisorJournal for LocalJournal {
 
     fn current(&self, lease: Id) -> Result<(LeasePin, GrantFacts), Denied> {
         self.frame(lease)?;
-        Ok((self.pin, self.facts))
+        Ok((self.pin.get(), self.facts))
     }
 
-    fn bind(&self, _: Id, _: WriterEpoch, _: Allocation) -> Result<Grant, Denied> {
-        // A new assignment is provisioned separately by custody.
-        Err(UNCONFIRMED)
+    fn bind(&self, lease: Id, epoch: WriterEpoch, allocation: Allocation) -> Result<Grant, Denied> {
+        self.frame(lease)?;
+        let old = self.pin.get();
+        let next = self.pending.borrow_mut().take().ok_or(UNCONFIRMED)?;
+        if epoch != self.epoch
+            || old.assignment.allocation.is_some()
+            || next.pin.assignment.allocation != Some(allocation)
+        {
+            return Err(UNCONFIRMED);
+        }
+        self.pin.set(next.pin);
+        Ok(next)
     }
 
     fn released(&self, lease: Id) -> Result<Released, Denied> {
         let frame = self.frame(lease)?;
         let owner = frame.owner.ok_or(UNCONFIRMED)?;
         Ok(Released {
-            pin: self.pin,
+            pin: self.pin.get(),
             worker: owner
                 .boot
                 .map_or(WorkerRelease::NeverLaunched, WorkerRelease::Reaped),
@@ -168,7 +219,7 @@ impl SupervisorJournal for LocalJournal {
     fn disposal_intent(&self, lease: Id) -> Result<DisposalIntent, Denied> {
         let frame = self.frame(lease)?;
         Ok(DisposalIntent {
-            pin: self.pin,
+            pin: self.pin.get(),
             owner: frame.owner.ok_or(UNCONFIRMED)?,
             object: frame.unlink.ok_or(UNCONFIRMED)?,
         })
@@ -177,10 +228,10 @@ impl SupervisorJournal for LocalJournal {
     fn prior_boot(&self, lease: Id) -> Result<PriorBoot, Denied> {
         let frame = self.frame(lease)?;
         Ok(PriorBoot {
-            pin: self.pin,
+            pin: self.pin.get(),
             boot: frame.prior.ok_or(UNCONFIRMED)?,
-            journal: self.pin.assignment.enrollment.journal,
-            ext4_uuid: self.pin.assignment.enrollment.ext4_uuid,
+            journal: self.pin.get().assignment.enrollment.journal,
+            ext4_uuid: self.pin.get().assignment.enrollment.ext4_uuid,
         })
     }
 }

@@ -35,11 +35,11 @@ use std::{
 
 #[path = "tests/storage.rs"]
 mod storage;
+mod tx1_tx2;
 
 const T0: i64 = 1_760_000_000_000;
 
-/// Typed fixture custody for the single clone admission (tests only: the dormant native port
-/// has none and F-3b wires `InstalledReservation`). `reserve` counts, borrows the writer epoch
+/// Typed fixture custody for a single clone admission. `reserve` counts, borrows the writer epoch
 /// inside the admission transaction (see [`borrow_writer_epoch`]), then selects the scope.
 pub(crate) struct TypedCustodyStorage<'a> {
     writer: Box<dyn Fn() -> Result<StorageWriterCustody> + Send + Sync + 'a>,
@@ -59,6 +59,21 @@ impl<'a> TypedCustodyStorage<'a> {
             allocate: Box::new(allocate),
             reserves: AtomicU32::new(0),
         }
+    }
+}
+
+impl crate::store::vm::installed_linux::CreateSession for TypedCustodyStorage<'_> {
+    fn verify_prepared(
+        &self,
+        _: &Connection,
+        _: &InstalledCreatePlan,
+        _: &PreparedCloneCustody,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn published(&self) {}
+    fn checkpointed(&self) -> bool {
+        false
     }
 }
 
@@ -344,7 +359,7 @@ impl Setup {
         };
         let cust = prepared_custody(key.wrapping_add(10));
         let (st, _) = c
-            .installed_publish_create_guarded(sc, &plan, &cust, |_| Ok(()))?
+            .installed_publish_create_guarded(sc, &plan, &cust, &storage, |_| Ok(()))?
             .expect("pub");
         assert_eq!(st, Status::Succeeded);
         let InstalledCreateAdmission::Existing(op, lease) = admit()?.expect("replay") else {

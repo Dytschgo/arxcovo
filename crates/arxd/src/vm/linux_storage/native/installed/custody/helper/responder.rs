@@ -216,6 +216,8 @@ struct Active {
     cgroup: OwnedFd,
     provisioning: OwnedFd,
     ticket: Option<Ticket>,
+    admission: Option<crate::vm::linux_storage::native::installed::ProfilePins>,
+    bound: Option<super::pair::Bound>,
     prepared: Option<super::resource::ScopedResources>,
     predecessor: Option<crate::store::vm::linux_test::qualification::WriterPin>,
     challenge: Id,
@@ -244,6 +246,52 @@ impl Broker<'_> {
             let by = Instant::now() + effect_wire::remaining(deadline)?;
             let reply_to = (sequence, deadline);
             match message {
+                Request::ClaimScope { supervisor, index } => {
+                    ensure!(
+                        supervisor == self.supervisor.invocation && index < 16,
+                        UNCONFIRMED
+                    );
+                    let claim = self
+                        .manifest
+                        .scopes
+                        .get(usize::from(index))
+                        .map(|s| s.claim);
+                    respond(socket, reply_to, claim, &[], by)?;
+                }
+                Request::BindClone { ticket, allocation } => {
+                    let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
+                    ensure!(
+                        active.ticket == Some(ticket)
+                            && active.prepared.is_none()
+                            && active.bound.is_none(),
+                        UNCONFIRMED
+                    );
+                    let bound = super::pair::Bound { ticket, allocation };
+                    super::pair::install(
+                        &self.resource,
+                        &active.provisioning,
+                        &active.peer,
+                        &active.admission.take().ok_or(UNCONFIRMED)?,
+                        &bound,
+                        by,
+                    )?;
+                    active.bound = Some(bound);
+                    respond(socket, reply_to, bound, &[], by)?;
+                }
+                Request::CloneMedia { ticket, allocation } => {
+                    let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
+                    let bound = super::pair::Bound { ticket, allocation };
+                    ensure!(active.bound.take() == Some(bound), UNCONFIRMED);
+                    active.peer.check()?;
+                    let (manifest, files) = self.resource.media(&bound, by)?;
+                    respond(
+                        socket,
+                        reply_to,
+                        manifest,
+                        &files.each_ref().map(AsFd::as_fd),
+                        by,
+                    )?;
+                }
                 Request::Activate {
                     challenge,
                     supervisor,
@@ -446,6 +494,8 @@ impl Broker<'_> {
             cgroup,
             provisioning: startup,
             ticket: None,
+            admission: None,
+            bound: None,
             prepared: None,
             predecessor: record.predecessor,
             challenge,
@@ -514,6 +564,12 @@ impl Broker<'_> {
             .resource
             .provision(ticket, active.scope, allocation, by)?;
         let prepared = descriptors.prepared();
+        if allocation.is_none()
+            && ticket.activation.previous_boot.is_none()
+            && ticket.activation.cleanup.is_none()
+        {
+            active.admission = Some(prepared.profile);
+        }
         active.prepared = Some(descriptors);
         Ok(prepared)
     }

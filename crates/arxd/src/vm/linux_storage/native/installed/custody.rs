@@ -282,6 +282,20 @@ impl InstalledStorageCustody {
         })
     }
 
+    pub(crate) fn create_session(
+        &self,
+        request: &crate::vm::InstalledCreateRequest,
+    ) -> Result<Arc<dyn crate::store::vm::installed_linux::CreateSession>> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        let input = session::create::Input {
+            store: bound.store.clone(),
+            disk: request.disk,
+            golden: request.golden,
+        };
+        let session = self.request(|done| Request::Admit(Box::new(input), done))?;
+        Ok(session)
+    }
+
     pub(crate) async fn prepare_clone(
         &self,
         plan: InstalledCreatePlan,

@@ -60,12 +60,11 @@ use crate::{
     store::vm::{
         CustodyHandles,
         installed_linux::{
-            EnrollmentInput, InstalledScope, OutboxRecord, OutboxState, PreparedCloneCustody,
-            RestartMediaProof,
+            CreateSession, EnrollmentInput, InstalledScope, OutboxRecord, OutboxState,
+            PreparedCloneCustody, RestartMediaProof,
         },
         linux_committed::proof::CommittedClone,
         linux_test::BootEpoch,
-        new_id,
     },
     vm::{
         Clock, ClockReading, DiskClaim, FailureReason, HostObservation, Id,
@@ -254,8 +253,24 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn public_preimage(&self) -> Result<Option<super::release_store::PublicPreimage>> {
         Ok(None)
     }
-    /// Typed fixture writer custody and per-clone scope (tests only; the dormant native port
-    /// has neither and F-3b wires the native storage admission).
+    fn create_session(
+        self: Arc<Self>,
+        _request: &InstalledCreateRequest,
+    ) -> Result<Arc<dyn CreateSession>> {
+        #[cfg(test)]
+        {
+            let writer = self.clone();
+            Ok(Arc::new(
+                crate::vm::installed_linux_tests::TypedCustodyStorage::new(
+                    move || writer.storage_writer_custody(),
+                    move |vm| self.allocate_storage_scope(vm),
+                ),
+            ))
+        }
+        #[cfg(not(test))]
+        anyhow::bail!("installed storage custody unavailable")
+    }
+    /// Typed fixture writer custody and per-clone scope. Dormant fixtures refuse both.
     #[cfg(test)]
     fn storage_writer_custody(&self) -> Result<StorageWriterCustody> {
         anyhow::bail!("native Linux TEST storage writer custody unavailable")
@@ -1169,17 +1184,9 @@ impl InstalledTestRuntime {
         let Some(golden) = ctl.installed_sealed_golden(&self.scope)? else {
             return Ok(Err(Refusal::NotFound));
         };
-        #[cfg(test)]
-        let storage = crate::vm::installed_linux_tests::TypedCustodyStorage::new(
-            || self.effects.storage_writer_custody(),
-            |vm| self.effects.allocate_storage_scope(vm),
-        );
-        #[cfg(not(test))]
-        let storage = crate::store::vm::installed_linux::NoStorageAdmission;
-        let vm_id = nonzero_runtime_id()?;
         let (host, resources) = self.effects.host_observation();
         let req = InstalledCreateRequest {
-            vm_id,
+            vm_id: [0; 16], // Assigned inside the fresh admission transaction.
             request_id,
             template_id,
             ttl_seconds,
@@ -1190,7 +1197,13 @@ impl InstalledTestRuntime {
         };
         let gate =
             |db: &Connection| self.hold_live_release_for(binding, admitted_digest, reply, Some(db));
-        let admission = ctl.installed_admit_create(&self.scope, &req, &storage, gate)?;
+        match ctl.installed_create_preflight(&self.scope, &req, gate)? {
+            Ok(Some(receipt)) => return Ok(Ok(receipt)),
+            Err(reason) => return Ok(Err(reason)),
+            Ok(None) => {}
+        }
+        let storage = self.effects.clone().create_session(&req)?;
+        let admission = ctl.installed_admit_create(&self.scope, &req, &*storage, gate)?;
         let plan = match admission {
             Err(reason) => return Ok(Err(reason)),
             Ok(InstalledCreateAdmission::Existing(op, lease_end)) => {
@@ -1199,11 +1212,17 @@ impl InstalledTestRuntime {
             Ok(InstalledCreateAdmission::Fresh(plan)) => plan,
         };
         let receipt = (plan.operation.id, Some(plan.expires_ms));
-        if !self.spawn_clone_worker(binding, admitted_digest, plan.clone(), reply.clone()) {
+        if !self.spawn_clone_worker(
+            binding,
+            admitted_digest,
+            plan.clone(),
+            reply.clone(),
+            storage.clone(),
+        ) {
             let _ = self.controller.installed_fail_create(
                 &plan,
                 None,
-                true,
+                !storage.checkpointed(),
                 Some(FailureReason::CleanupUnconfirmed),
             );
             return Ok(Err(Refusal::Shutdown));
@@ -1218,6 +1237,7 @@ impl InstalledTestRuntime {
         admitted_digest: [u8; 32],
         plan: InstalledCreatePlan,
         reply: Arc<ReplyLifecycle>,
+        storage: Arc<dyn CreateSession>,
     ) -> bool {
         let runtime = self.clone();
         let binding = binding.clone_for_dispatch();
@@ -1236,6 +1256,7 @@ impl InstalledTestRuntime {
                         &runtime.scope,
                         &plan,
                         &custody,
+                        &*storage,
                         |db| {
                             runtime.hold_live_release_for(
                                 &binding,
@@ -1247,6 +1268,7 @@ impl InstalledTestRuntime {
                     );
                     match published {
                         Ok(Ok((Status::Succeeded, committed))) => {
+                            storage.published();
                             #[cfg(test)]
                             runtime.effects.barrier("after_create_publish");
                             runtime.enroll_published(&plan, &committed);
@@ -1258,10 +1280,15 @@ impl InstalledTestRuntime {
                             .controller
                             .installed_fail_create(
                                 &plan,
-                                Some(&custody),
+                                (!storage.checkpointed()).then_some(&custody),
                                 false,
                                 Some(FailureReason::CleanupUnconfirmed),
                             )
+                            .map(|status| {
+                                if status == Status::Succeeded {
+                                    storage.published();
+                                }
+                            })
                             .is_err(),
                     }
                 }
@@ -1270,7 +1297,12 @@ impl InstalledTestRuntime {
                     cause,
                 }) => runtime
                     .controller
-                    .installed_fail_create(&plan, None, cleanup_confirmed, cause)
+                    .installed_fail_create(
+                        &plan,
+                        None,
+                        cleanup_confirmed && !storage.checkpointed(),
+                        cause,
+                    )
                     .is_err(),
             };
             if failed {
@@ -1348,15 +1380,6 @@ impl InstalledTestRuntime {
             .installed_operation(&self.scope, operation_id, |db| {
                 self.hold_live_release_for(binding, admitted_digest, reply, Some(db))
             })
-    }
-}
-
-fn nonzero_runtime_id() -> Result<Id> {
-    loop {
-        let id = new_id()?;
-        if id != [0; 16] {
-            return Ok(id);
-        }
     }
 }
 
