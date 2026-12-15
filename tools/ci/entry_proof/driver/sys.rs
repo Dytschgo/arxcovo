@@ -71,7 +71,7 @@ const WALL: usize = 0x4000_0000;
 pub(crate) const SIGTRAP: i32 = 5;
 const SIGKILL: usize = 9;
 const ECHILD: isize = -10;
-const ESRCH: isize = -3;
+pub(crate) const ESRCH: isize = -3;
 /// The most filter instructions a length-first read accepts.
 const FILTER_MAX: usize = 26;
 /// The most threads a census accepts.

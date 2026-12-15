@@ -301,14 +301,14 @@ def _lookup(s, label):
 CONNECTION_KEYS = ("fd", "accepted", "recv", "recv_calls", "sent", "send_calls", "sent_at",
                    "shutdown_at", "closed_at", "request_eof", "client_tid", "client_fd",
                    "received", "received_at", "eof_at", "rechecks", "client_closed_at")
-EXCHANGE_KEYS = ("candidate", "census", "attempts", "threads_seen", "stops", "unknown", "lost", "overflow",
-                 "detached", "connections")
+EXCHANGE_KEYS = ("candidate", "census", "attempts", "threads_seen", "stops", "unknown",
+                 "client_teardown_esrch", "lost", "overflow", "detached", "connections")
 
 
 def _exchange(x, label):
     _keys(x, EXCHANGE_KEYS, label)
     _ints(x["census"], label)
-    for key in ("candidate", "attempts", "threads_seen", "stops", "unknown"):
+    for key in ("candidate", "attempts", "threads_seen", "stops", "unknown", "client_teardown_esrch"):
         _u64(x[key], label)
     for key in ("lost", "overflow", "detached"):
         _flag(x[key], label)
@@ -871,8 +871,11 @@ def _exchange_ok(x, f, lookup_pid):
     """
     case = _Case("boot B exchange")
     case.need(x is not None, "witnessed")
-    case.need(x["detached"] and not x["lost"] and not x["overflow"] and x["unknown"] == 0
-              and x["stops"] >= 12, "witness")
+    case.need(x["detached"], "detached")
+    case.need(not x["lost"], "lost")
+    case.need(not x["overflow"], "overflow")
+    case.need(x["unknown"] == 0, "unknown")
+    case.need(x["stops"] >= 12, "stops")
     case.need(x["census"] == sorted(set(x["census"])) and lookup_pid in x["census"]
               and min(x["census"]) > 1 and 1 <= x["attempts"] <= 3
               and x["threads_seen"] > len(x["census"]), "census")
