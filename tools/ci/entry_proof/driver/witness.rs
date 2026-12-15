@@ -154,12 +154,14 @@ struct Connection {
     recv_calls: u64,
     sent: u64,
     send_calls: u64,
+    send_entered: bool,
     sent_at: u64,
     shutdown_at: u64,
     closed_at: u64,
     request_eof: u64,
     client_tid: i32,
     client_fd: u64,
+    pending_reply: Option<(i32, u64, u64)>, // tid, fd, receive time before SO_COOKIE
     received: u64,
     received_at: u64,
     eof_at: u64,
@@ -357,9 +359,22 @@ impl Witness {
             self.unknown += 1;
             return Ok(());
         }
+        self.record_syscall(tid, got, &info)
+    }
+
+    fn record_syscall(&mut self, tid: i32, got: isize, info: &[u64; 12]) -> io::Result<()> {
         let slot = self.threads.entry(tid).or_insert(None);
         match info[0] & 0xff {
-            1 if got >= 80 => *slot = Some([info[3], info[4], info[5], info[6]]),
+            1 if got >= 80 => {
+                *slot = Some([info[3], info[4], info[5], info[6]]);
+                // The receive exit can be reaped before the send exit. Only
+                // sendto entry necessarily precedes delivery of the reply.
+                if info[3] == 44 && !self.clients.contains(&tid) {
+                    if let Some(&i) = self.open.get(&info[4]) {
+                        self.connections[i].send_entered = true;
+                    }
+                }
+            }
             2 if got >= 33 => {
                 if let Some(entry) = slot.take() {
                     if self.clients.contains(&tid) {
@@ -399,22 +414,31 @@ impl Witness {
         ret: i64,
     ) -> io::Result<()> {
         let c = &mut self.connections[0];
-        // Session::packet opens with check(), which samples SO_COOKIE even
-        // if the request's SHUT_WR predated attach. The manager bus shares
-        // receive flags and can return 224 bytes, but never samples SO_COOKIE.
+        let reply =
+            nr == 47 && flags == RECEIVE_FLAGS && c.send_entered && ret == CHANGED_REPLY_BYTES;
+        // Attach can miss the opening SO_COOKIE while the daemon is in poll.
+        // Keep a provisional receive until packet's closing check. Manager
+        // bus frames can match the flags and length but never sample SO_COOKIE.
         if c.client_tid == 0 {
             if nr == 55 && option == 1 && flags == 57 && ret == 0 {
                 c.client_tid = tid;
                 c.client_fd = fd;
+                if let Some((reader, socket, at)) = c.pending_reply.take() {
+                    if (reader, socket) == (tid, fd) {
+                        c.received = CHANGED_REPLY_BYTES as u64;
+                        c.received_at = at;
+                    }
+                }
+            } else if (nr == 3 || nr == 47 && ret >= 0)
+                && c.pending_reply.is_some_and(|(_, socket, _)| socket == fd)
+            {
+                // Do not carry evidence across close/reuse or another record.
+                c.pending_reply = None;
+            } else if reply {
+                c.pending_reply = Some((tid, fd, monotonic_us()?));
             }
         } else if fd == c.client_fd && c.eof_at == 0 {
-            if nr == 47
-                && flags == RECEIVE_FLAGS
-                && tid == c.client_tid
-                && c.sent_at > 0
-                && c.received_at == 0
-                && ret == CHANGED_REPLY_BYTES
-            {
+            if reply && tid == c.client_tid && c.received_at == 0 {
                 c.received = ret as u64;
                 c.received_at = monotonic_us()?;
             } else if nr == 47
@@ -590,27 +614,58 @@ mod tests {
         assert_eq!(witness.seen, 2);
     }
 
+    const COOKIE: [u64; 4] = [55, 9, 1, 57];
+    const REPLY: [u64; 4] = [47, 9, 0, RECEIVE_FLAGS];
+
+    fn exchange() -> Witness {
+        Witness {
+            clients: BTreeSet::from([21]),
+            connections: vec![Connection {
+                fd: 5,
+                ..Connection::default()
+            }],
+            open: BTreeMap::from([(5, 0)]),
+            ..Witness::default()
+        }
+    }
+
+    fn enter_send(witness: &mut Witness, tid: i32, fd: u64) {
+        let mut info = [0; 12];
+        info[0] = 1;
+        info[3] = 44;
+        info[4] = fd;
+        witness.record_syscall(tid, 80, &info).unwrap();
+    }
+
+    fn finish_send(witness: &mut Witness) {
+        let mut info = [0; 12];
+        info[0] = 2;
+        info[3] = 224;
+        witness.record_syscall(10, 33, &info).unwrap();
+    }
+
     #[test]
     fn bus_frames_cannot_claim_the_exchange() {
-        let mut witness = Witness {
-            connections: vec![Connection::default()],
-            ..Witness::default()
-        };
+        let mut witness = exchange();
         let bus = [47, 7, 0, RECEIVE_FLAGS];
-        let reply = [47, 9, 0, RECEIVE_FLAGS];
-        for sent in [0, 1] {
-            witness.connections[0].sent_at = sent;
+        for entered in [false, true] {
+            if entered {
+                enter_send(&mut witness, 10, 5);
+            }
             witness.client_exit(21, bus, 224).unwrap();
-            witness.client_exit(21, bus, 48).unwrap();
+            assert_eq!(witness.connections[0].pending_reply.is_some(), entered);
             assert_eq!(witness.connections[0].client_tid, 0);
             assert_eq!(witness.connections[0].client_fd, 0);
         }
-        witness.client_exit(21, [55, 9, 1, 57], 0).unwrap();
+        witness.client_exit(21, COOKIE, 0).unwrap();
+        assert!(witness.connections[0].pending_reply.is_none());
+        witness.client_exit(21, bus, 48).unwrap();
         witness.client_exit(21, bus, 224).unwrap();
         witness.client_exit(21, bus, 0).unwrap();
         assert_eq!(witness.connections[0].received, 0);
-        witness.client_exit(21, reply, 224).unwrap();
-        witness.client_exit(21, reply, 0).unwrap();
+        witness.client_exit(21, REPLY, 224).unwrap();
+        finish_send(&mut witness);
+        witness.client_exit(21, REPLY, 0).unwrap();
         let c = &witness.connections[0];
         assert_eq!((c.client_tid, c.client_fd, c.received), (21, 9, 224));
         assert!(c.received_at > 0 && c.eof_at >= c.received_at);
@@ -619,16 +674,84 @@ mod tests {
 
     #[test]
     fn reply_requires_observed_send() {
-        let mut witness = Witness {
-            connections: vec![Connection::default()],
-            ..Witness::default()
-        };
-        witness.client_exit(21, [55, 9, 1, 57], 0).unwrap();
-        witness
-            .client_exit(21, [47, 9, 0, RECEIVE_FLAGS], 224)
-            .unwrap();
-        assert_eq!(witness.connections[0].received, 0);
-        assert_eq!(witness.unknown, 1);
+        for late in [false, true] {
+            let mut witness = exchange();
+            if !late {
+                witness.client_exit(21, COOKIE, 0).unwrap();
+            }
+            // Neither the client's send nor another lookup fd qualifies.
+            enter_send(&mut witness, 21, 5);
+            enter_send(&mut witness, 10, 6);
+            witness.client_exit(21, REPLY, 224).unwrap();
+            assert!(witness.connections[0].pending_reply.is_none());
+            assert_eq!(witness.connections[0].received, 0);
+            assert_eq!(witness.unknown, if late { 0 } else { 1 });
+            // Before binding, the early frame could have been D-Bus. Only
+            // the subsequent reply can be confirmed by the closing check.
+            if late {
+                enter_send(&mut witness, 10, 5);
+                finish_send(&mut witness);
+                witness.client_exit(21, REPLY, 224).unwrap();
+                assert_eq!(witness.connections[0].received, 0);
+                witness.client_exit(21, COOKIE, 0).unwrap();
+                assert_eq!(witness.connections[0].received, 224);
+                assert_eq!(witness.unknown, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn reply_before_send_exit_survives_either_cookie_order() {
+        for late in [false, true] {
+            let mut witness = exchange();
+            if !late {
+                witness.client_exit(21, COOKIE, 0).unwrap();
+            }
+            enter_send(&mut witness, 10, 5);
+            witness.client_exit(21, REPLY, 224).unwrap();
+            if late {
+                let c = &witness.connections[0];
+                assert_eq!(
+                    (c.client_tid, c.client_fd, c.received, c.received_at),
+                    (0, 0, 0, 0)
+                );
+                let (tid, fd, at) = c.pending_reply.unwrap();
+                assert_eq!((tid, fd), (21, 9));
+                witness.client_exit(21, COOKIE, 0).unwrap();
+                assert_eq!(witness.connections[0].received_at, at);
+            }
+            let c = &witness.connections[0];
+            assert_eq!((c.client_tid, c.client_fd, c.received), (21, 9, 224));
+            assert!(c.received_at > 0);
+            assert_eq!((c.sent_at, c.sent, witness.unknown), (0, 0, 0));
+
+            finish_send(&mut witness);
+            let c = &witness.connections[0];
+            assert_eq!((c.sent, c.send_calls, witness.unknown), (224, 1, 0));
+            assert!(c.sent_at >= c.received_at);
+        }
+    }
+
+    #[test]
+    fn pending_reply_requires_the_same_live_socket_and_thread() {
+        for (tid, call, ret) in [
+            (21, [55, 9, 1, 57], -1),           // failed SO_COOKIE
+            (21, [55, 9, 1, 3], 0),             // another option
+            (22, [55, 9, 1, 57], 0),            // another thread
+            (21, [55, 7, 1, 57], 0),            // another fd
+            (22, [3, 9, 0, 0], 0),              // closed by another thread
+            (21, [47, 9, 0, RECEIVE_FLAGS], 0), // premature EOF
+        ] {
+            let mut witness = exchange();
+            enter_send(&mut witness, 10, 5);
+            witness.client_exit(21, REPLY, 224).unwrap();
+            witness.client_exit(tid, call, ret).unwrap();
+            if call[0] != 55 {
+                witness.client_exit(21, COOKIE, 0).unwrap();
+            }
+            let c = &witness.connections[0];
+            assert_eq!((c.received, c.received_at), (0, 0));
+        }
     }
 }
 
