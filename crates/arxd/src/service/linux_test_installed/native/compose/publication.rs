@@ -106,10 +106,12 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
     let slot = Arc::default();
     let effects = staged(&calls, &slot);
     let refresh = || P3::refresh(&effects, journal(), calls.clone());
+    // Hashing the debug test image can outlast the real five-second issuer-ready
+    // proof. Refresh locally before each opening, then bind inside the timed join.
+    let p3 = refresh().unwrap();
     let tmp = private_temp();
     let retired = Arc::default();
     let refusal = join_for_publication(tmp.path(), Arc::clone(&retired), false, |s| {
-        let p3 = refresh()?;
         let mut other = s.readiness()?;
         other.generation += 1;
         Ok(Witnessed::bound_to(other, p3))
@@ -118,11 +120,12 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
     assert!(retired.load(Ordering::SeqCst));
     assert_eq!(effects.revocation_witnesses().writer_identity, [0; 32]);
 
+    let p3 = refresh().unwrap();
     let tmp = private_temp();
     let retired = Arc::default();
-    let (route, joined, _far) =
+    let (route, joined, finish_actor) =
         join_for_publication(tmp.path(), Arc::clone(&retired), false, |s| {
-            Witnessed::of(s, refresh()?)
+            Witnessed::of(s, p3)
         })
         .unwrap();
     assert_eq!(effects.revocation_witnesses().writer_identity, [0; 32]);
@@ -146,6 +149,7 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
     assert!(!retired.load(Ordering::SeqCst));
     actor.close();
     effects.retire_route().unwrap();
+    finish_actor();
     assert!(retired.load(Ordering::SeqCst) && grants.closing() && stop.load(Ordering::SeqCst));
 }
 
@@ -183,7 +187,7 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
         let slot = Arc::default();
         let effects = staged(&calls, &slot);
         let retired = Arc::default();
-        let (route, joined, _far) =
+        let (route, joined, finish_actor) =
             join_for_publication(tmp.path(), Arc::clone(&retired), true, |s| {
                 Witnessed::of(
                     s,
@@ -228,6 +232,7 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
             },
         )
         .unwrap_err();
+        finish_actor();
         let message = format!("{error:#}");
         assert!(
             message.contains(fault) && message.contains("fixture retire failure"),

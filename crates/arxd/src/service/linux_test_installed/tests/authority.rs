@@ -384,10 +384,17 @@ fn actor_then(
     let _ = (&authority)
         .take(u64::try_from(AUTH_REPLY).unwrap())
         .read_to_end(&mut auth);
+    // The Hello timeout only bounds the handshake. Keep all three lanes alive until
+    // supervisor shutdown, with a separate guard against a stuck fixture.
+    stream
+        .set_read_timeout(Some(Duration::from_mins(1)))
+        .unwrap();
     got.send(()).unwrap();
     after([&stream, &authority, &control]);
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest);
+    if let Err(error) = stream.read_to_end(&mut rest) {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+    }
     Seen {
         body,
         auth,
@@ -1735,12 +1742,13 @@ fn a_substituted_record_refuses_the_join() {
 }
 
 /// A real actor route with three lanes, a retained registration and an owned pair.
+/// Call the returned function after closing the session to reap the fixture actor.
 pub(in crate::service::linux_test_installed) fn join_for_publication<T>(
     base: &Path,
     retired: Arc<AtomicBool>,
     retire_fails: bool,
     witness: impl FnOnce(&ActorSession) -> Result<Witnessed<T>>,
-) -> Result<(ActorRoute, Joined<'static, T>, OwnedFd)> {
+) -> Result<(ActorRoute, Joined<'static, T>, impl FnOnce())> {
     let fixture = Fixture {
         retired,
         retire_fails,
@@ -1761,8 +1769,19 @@ pub(in crate::service::linux_test_installed) fn join_for_publication<T>(
     let stop = AtomicBool::new(false);
     let proof = open.issuer_ready(&|| Ok(LIVE), &stop)?;
     let far = actor.join().unwrap();
-    let joined = open
+    let finish_actor = move || {
+        drop(far);
+        assert_eq!(open.lanes.join().unwrap().after, 0);
+    };
+    match open
         .route
-        .join(open.session, proof, &|| Ok(LIVE), &stop, witness)?;
-    Ok((open.route, joined, far))
+        .join(open.session, proof, &|| Ok(LIVE), &stop, witness)
+    {
+        Ok(joined) => Ok((open.route, joined, finish_actor)),
+        Err(error) => {
+            // A refused join has already shut down the supervisor lanes.
+            finish_actor();
+            Err(error)
+        }
+    }
 }
