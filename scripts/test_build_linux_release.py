@@ -75,16 +75,58 @@ def build_dependencies(package):
                 yield name, spec if isinstance(spec, dict) else {"version": spec}
 
 
+def assert_lookup_disables_arxd_defaults(lookup):
+    """Require `arx-lookup` to depend on `arxd` only on Linux with defaults off."""
+    if lookup.get("features", {}).get("default", []) != []:
+        raise AssertionError("arx-lookup must not enable default features")
+    for section in ("dependencies", "build-dependencies", "build_dependencies"):
+        if lookup.get(section):
+            raise AssertionError(f"unexpected top-level {section} in arx-lookup")
+    targets = lookup.get("target", {})
+    linux_key = 'cfg(target_os = "linux")'
+    if set(targets.keys()) != {linux_key}:
+        raise AssertionError(f"arx-lookup target tables drifted: {sorted(targets)}")
+    linux = targets[linux_key]
+    for section in ("build-dependencies", "build_dependencies"):
+        if linux.get(section):
+            raise AssertionError(f"unexpected Linux {section} in arx-lookup")
+    deps = linux.get("dependencies", {})
+    if set(deps.keys()) != {"arxd", "rustix"}:
+        raise AssertionError(f"arx-lookup Linux dependencies drifted: {sorted(deps)}")
+    for name, raw in deps.items():
+        spec = raw if isinstance(raw, dict) else {"version": raw}
+        pkg = spec.get("package", name)
+        if pkg != name:
+            raise AssertionError(f"renamed dependency {name!r} -> {pkg!r} is forbidden")
+        if pkg == "arxd" and spec != {"path": "../arxd", "default-features": False}:
+            raise AssertionError(f"arx-lookup arxd dependency must disable defaults: {spec!r}")
+
+
 class LookupDependencyTests(unittest.TestCase):
     def test_release_lookup_disables_arxd_defaults(self):
-        lookup = manifest("arx-lookup")
-        self.assertEqual(lookup.get("features", {}).get("default", []), [])
-        dependencies = list(build_dependencies(lookup))
-        packages = {spec.get("package", name) for name, spec in dependencies}
-        self.assertEqual(packages, {"arxd", "rustix"})
-        for name, spec in dependencies:
-            if name == "arxd":
-                self.assertEqual(spec, {"path": "../arxd", "default-features": False})
+        assert_lookup_disables_arxd_defaults(manifest("arx-lookup"))
+
+    def test_renamed_or_non_linux_arxd_dependency_is_rejected(self):
+        base = manifest("arx-lookup")
+        rustix_spec = base["target"]['cfg(target_os = "linux")']["dependencies"]["rustix"]
+        mutants = (
+            {"target": {'cfg(target_os = "linux")': {"dependencies": {
+                "daemon": {"package": "arxd", "path": "../arxd"}, "rustix": rustix_spec}}}},
+            {"target": {'cfg(target_os = "linux")': {"dependencies": {
+                "daemon": {"package": "arxd", "path": "../arxd", "default-features": False},
+                "rustix": rustix_spec}}}},
+            {"target": {'cfg(target_os = "linux")': {"dependencies": {
+                "arxd": {"path": "../arxd"}, "rustix": rustix_spec}}}},
+            {"target": {'cfg(target_os = "linux")': {"dependencies": {
+                "arxd": {"path": "../arxd", "default-features": False, "features": ["full"]},
+                "rustix": rustix_spec}}}},
+            {"target": {'cfg(windows)': {"dependencies": {
+                "arxd": {"path": "../arxd", "default-features": False}, "rustix": rustix_spec}}}},
+        )
+        for idx, mutant in enumerate(mutants):
+            with self.subTest(mutant=idx):
+                with self.assertRaises(AssertionError):
+                    assert_lookup_disables_arxd_defaults(mutant)
 
     def test_lookup_build_has_only_its_four_arxd_dependencies(self):
         # Cargo activates optional dependencies through features. The lookup
