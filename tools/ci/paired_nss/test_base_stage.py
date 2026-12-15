@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -80,6 +81,13 @@ class Contract(unittest.TestCase):
         package_bytes = sum(length for _, _, files in base.PACKAGES.values()
                             for _, length, _ in files.values())
         self.assertGreater(base._IMAGE_SIZE - 2 * maximum - package_bytes, 8 * 1024**2)
+        guest_view = (
+            Path(__file__).resolve().parents[3]
+            / "crates/arxd/src/service/owner_agreement/guest_view.rs"
+        ).read_text(encoding="utf-8")
+        match = re.search(r"(?m)^const ROLE_BYTES: u64 = (\d+) << 20;$", guest_view)
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match.group(1)) * 1024**2, base.MAX_ROLE)
 
     def test_roles_cannot_add_views_shadow_units_or_escape(self):
         for path in ("etc/passwd", "etc/userdb/fixture.user", "run/userdb/a", "usr/lib/userdb/a",

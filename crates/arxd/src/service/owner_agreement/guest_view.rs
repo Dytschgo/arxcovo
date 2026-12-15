@@ -206,6 +206,31 @@ struct Tree {
     mount: Mount,
 }
 
+// Match the per-executable ceiling in tools/ci/paired_nss/base_stage.py.
+const ROLE_BYTES: u64 = 320 << 20;
+
+fn digest_file(file: &mut File, limit: u64, executable: bool, until: Ns) -> Observation<Digest> {
+    before(until)?;
+    let info = fs::fstat(file.as_fd())?;
+    let len = u64::try_from(info.st_size).map_err(|_| Missing)?;
+    require((1..=limit).contains(&len) && (!executable || info.st_mode & 0o111 == 0o111))?;
+    let mut digest = Sha256::new();
+    let mut read = 0;
+    let mut buf = [0; 64 * 1024];
+    loop {
+        before(until)?;
+        let n = file.read(&mut buf).map_err(|_| Missing)?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        require(read <= len)?;
+        digest.update(&buf[..n]);
+    }
+    require(read == len)?;
+    Ok(digest.finalize().into())
+}
+
 impl Tree {
     fn open(&self, path: &str, directory: bool) -> Observation<File> {
         let mut parts = path.split('/').peekable();
@@ -234,24 +259,7 @@ impl Tree {
     fn digest(&self, path: &str, limit: u64, executable: bool, until: Ns) -> Observation<Digest> {
         before(until)?;
         let mut file = self.open(path, false)?;
-        let info = fs::fstat(&file)?;
-        let len = u64::try_from(info.st_size).map_err(|_| Missing)?;
-        require((1..=limit).contains(&len) && (!executable || info.st_mode & 0o111 == 0o111))?;
-        let mut digest = Sha256::new();
-        let mut read = 0;
-        let mut buf = [0; 64 * 1024];
-        loop {
-            before(until)?;
-            let n = file.read(&mut buf).map_err(|_| Missing)?;
-            if n == 0 {
-                break;
-            }
-            read += n as u64;
-            require(read <= len)?;
-            digest.update(&buf[..n]);
-        }
-        require(read == len)?;
-        Ok(digest.finalize().into())
+        digest_file(&mut file, limit, executable, until)
     }
 }
 
@@ -450,8 +458,6 @@ impl Enrollment {
         let candidate = unit(&base, "candidate")?;
         let service = unit(&base, "lookup")?;
         let observer = unit(&base, "observer")?;
-        // Match the per-executable ceiling in paired_nss/base_stage.py.
-        const ROLE_BYTES: u64 = 256 << 20;
         gate.set(Gate::CandidateHash);
         let musl = base.digest("usr/libexec/arxcovo/candidate", ROLE_BYTES, true, until)?;
         gate.set(Gate::GnuHash);
