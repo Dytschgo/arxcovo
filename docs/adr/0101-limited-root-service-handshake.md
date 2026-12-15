@@ -1268,7 +1268,10 @@ D2-3 passes only when all seven items pass on **one frozen commit**:
    the mixed-generation pairs and the interrupted upgrade and rollback tests pass in CI
    ([Acceptance](#acceptance) rows "D2-2 entry proof" and "S1 capability predicates").
 5. The hosted-runnable B1 launcher refusal tests pass (row "B1 launcher and final entry").
-6. The production `arx-lookup` passes the [paired NSS proof](#paired-nss-proof).
+6. On the frozen commit, both parts below must pass (Dylan, 2026-12-15, Option P2-A). For D2-3 this clarifies prerequisite 2 above and extends Proof 3 only as follows.
+
+   - **Proof 2** retains the complete [paired NSS proof](#paired-nss-proof) with unprivileged test-linked roles and `Rotation::Never`, including private binding transfer and independent proof of both comparison refusals. Refresh only independently reviewed, measured executable sizes and hashes. Run wrong-peer, replay, timeout and membership-only negatives separately on this commit.
+   - **Proof 3** also exercises the exact shipping `arx-lookup.service` and enrolled `arxd.service` in two boots with identical sealed kernel, initrd, root and bound owner configuration. Only the userdb image differs. An independent unprivileged observer verifies both successful default NSS views. Lookup reaches READY before daemon start and stays healthy without replacement in each boot. Agreement requires daemon READY. Disagreement requires a fresh daemon invocation that passed entry, exited 3 before READY and never restarted. Require successful activation-bound cleanup, no endpoint publication and no application-store changes. Allow only the expected activation receipt and manager-owned runtime directory. This differential establishes the shipping startup outcome. Proof 2 alone establishes the comparison points.
 7. An independent cross-family security review (Codex `gpt-6.3-astra` high) and an
    independent product/code review pass.
 
@@ -1374,11 +1377,11 @@ production adapter or pin. The `Type=notify` unit and ordering changes belong to
 switch. A ledger filled by aborted records is still exhausted.
 
 **2. D2-3 frozen-commit run budget.** The two planned qualification runs on the frozen
-D2-3 commit (Proof 2 with the production `arx-lookup`, and Proof 3 at `d2-2` / `0x1c1`)
-have a **separate allowance**. They do not count against the shared auto-continue retry
-cap. That cap stays at **1 of 3 used**, leaving 2 retries for failures those runs find,
-under the existing conditions: a cause proven offline, a fix inside this ADR and an
-independent cross-family review.
+D2-3 commit (one Proof 2 run and one Proof 3 run at `d2-2` / `0x1c1`, including both
+shipping boots under one 780 s job deadline) have a **separate allowance**. They do not
+count against the shared auto-continue retry cap. That cap stays at **1 of 3 used**,
+leaving 2 retries for failures those runs find, under the existing conditions: a cause
+proven offline, a fix inside this ADR and an independent cross-family review.
 
 **3. P1/B2 production adapter implementation notes.** Each note was gated on an
 independent Codex `gpt-6.3-astra` security review of P1/B2 covering it item by item.
