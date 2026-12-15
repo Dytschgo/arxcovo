@@ -2,9 +2,10 @@
 //! (F-3 §2 "Cap … FD roles/counts", alignment §4.5).
 //!
 //! A frame may carry at most [`MAX_FDS`] descriptors as one `SCM_RIGHTS` message attached to
-//! the first byte of its length prefix; the receiver reads that prefix with `recvmsg`, so a
-//! descriptor can never ride along unseen, and refuses truncated control data, a second rights
-//! vector or any other ancillary type. Which verb may carry which descriptor role is decided by
+//! the first byte of its length prefix; the receiver reads exactly that one byte with the only
+//! rights-permitting `recvmsg`, and the other three prefix bytes and the body credential-only,
+//! so a descriptor can never ride along unseen or on any later byte, and refuses truncated
+//! control data, a second rights vector or any other ancillary type. Which verb may carry which descriptor role is decided by
 //! the receiving role (the service journal server), never by the sender.
 //!
 //! The control lane is a separate enrolled connection with its own session challenge and
@@ -45,14 +46,15 @@ pub(crate) fn send_frame(stream: &PeerStream, frame: &Frame, fds: &[BorrowedFd<'
 
 /// Reads one length-prefixed frame and the descriptors attached to its first byte. Every
 /// span, the first and each tail read, carries exactly the original peer's credentials
-/// (ADR 0101 (c)); descriptors are permitted only on the first span.
+/// (ADR 0101 (c)); descriptors are permitted only on the first byte, received alone.
 pub(crate) fn recv_frame(stream: &mut PeerStream) -> Result<(Frame, Vec<OwnedFd>)> {
-    let mut len = [0; 4];
-    let (head, fds) = stream.recv_head(&mut len)?;
+    let mut first = [0; 1];
+    let (head, fds) = stream.recv_head(&mut first)?;
     if head == 0 {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
     }
-    stream.read_exact(&mut len[head..])?;
+    let mut len = [first[0], 0, 0, 0];
+    stream.read_exact(&mut len[1..])?;
     let len = usize::try_from(u32::from_be_bytes(len))?;
     ensure!((HEADER..=MAX_FRAME).contains(&len), "actor frame size");
     let mut bytes = vec![0; len];

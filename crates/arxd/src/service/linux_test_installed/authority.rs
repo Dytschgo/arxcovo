@@ -1,13 +1,15 @@
 //! Live service–actor authority (F-3 §2, alignment §4.5; ADR 0101 (c), A and P2, D2-2 C3):
 //! the service end of the authenticated private actor route.
 //!
-//! The service binds `service/actor.sock` (enrolled-UID ACL) and accepts only the lanes of
-//! one registered M1 pair. Every accepted lane is authenticated by the pair **before any
-//! protocol byte**: `SO_PASSCRED` is armed, the peer's `SO_PEERCRED` and original
-//! `SO_PEERPIDFD` are the registered birth child as the owner, the manager confirms both
+//! The service binds `service/actor.sock` (enrolled-UID ACL, `SO_PASSCRED` armed before
+//! `listen`) and accepts only the lanes of one registered M1 pair. Every accepted lane is
+//! authenticated by the pair **before any protocol byte**: `SO_PASSCRED` was inherited from
+//! the listener, the peer's `SO_PEERCRED` and original `SO_PEERPIDFD` are the registered
+//! birth child as the owner (the lane retains that pidfd), the manager confirms both
 //! original handles of the registered `arxd.service` invocation, and the pair's census holds.
 //! No PID is reopened and no cross-UID procfs is read. Every later span on every lane must
-//! carry exactly the original child's credentials.
+//! carry exactly the original child's credentials. The request lane's deadline is capped
+//! at the provisional window as soon as it is accepted.
 //!
 //! The session binding carries the registered **launch ID** (never the manager invocation),
 //! so a `Hello` from anything else fails `Session::accept` and nothing is minted. The
@@ -15,13 +17,21 @@
 //! the live deployment still names the original nonzero P1 writer epoch, the pair is valid,
 //! the open is not cancelled and the provisional window holds, and re-checks the same before
 //! the request lane's `Enrolled` and after the authority and control lanes, before the
-//! control lane's `Enrolled`. The grant-only `ARXAUTH1` responder is armed before that last
-//! `Enrolled` and serves only after it was written.
+//! control lane's `Enrolled`. `Hello` must carry the default scope. The grant-only
+//! `ARXAUTH1` responder is armed before that last `Enrolled` and serves only after it was
+//! written. It carries the live session source (the shared registered pair, the opening's
+//! stop signal relayed for the session's life, and its own latch): at **receipt** of each
+//! exact request and again **before queueing** its reply, the opening must not be stopped and
+//! the pair must pass a fresh manager check and census (generation included) with the
+//! lane's retained original peer pidfd, all inside `min(expiry, first byte + 2 s)`. An
+//! idle responder observes a stop within one slice.
 //!
 //! The C3 session never joins `issuer-ready`: [`ProvisionalSession::join_issuer_ready`]
 //! always refuses and retires the pair, so neither side reaches dispatch, the actor slot,
 //! guest or control workers, the grants registry, the heartbeat or the journal. Every
-//! kernel, manager and ACL path is **unverified on real hardware**.
+//! cleanup outcome (the responder's join and result, the pair's retirement) is returned
+//! with the refusal, never dropped. Every kernel, manager and ACL path is **unverified on
+//! real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -30,12 +40,12 @@ use super::{
     filesystem::{ListenerCustody, PublishedEnrollment},
     peer::{
         AUTH_PAYLOAD, AUTH_REQUEST, EXCHANGE_LIMIT, Latch, VERB_GRANT, auth_reply, grant_request,
-        join_issuer_ready,
-        registered::{PairAuthority, PairFacts, accept_lane, budget},
+        join_issuer_ready, lock_until,
+        registered::{PairAuthority, PairFacts, accept_lane},
         shortened,
         wire::PeerStream,
     },
-    protocol::{Frame, Role, Session, Verb, read_frame, write_frame},
+    protocol::{Frame, Role, Scope, Session, Verb, read_frame, write_frame},
     session::{ActorSession, Lane},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -48,7 +58,7 @@ use std::{
     },
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
@@ -63,6 +73,65 @@ const ACCEPT_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const PROVISIONAL: Duration = Duration::from_secs(10);
 const PRINCIPAL_MAX: usize = 256;
 const GATE_SLICE: Duration = Duration::from_millis(1);
+/// The longest an idle responder or the stop relay waits between observations.
+const IDLE_SLICE: Duration = Duration::from_millis(10);
+/// The bound on taking the shared pair for its own retirement.
+const RETIRE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The registered pair, shared by the provisional session and its grant responder.
+pub(crate) type SharedPair = Arc<Mutex<Box<dyn PairAuthority>>>;
+
+/// Runs `f` on the shared pair, taken before the absolute `until` (a poisoned pair refuses).
+fn with_pair<T>(
+    pair: &SharedPair,
+    until: Instant,
+    f: impl FnOnce(&mut dyn PairAuthority) -> Result<T>,
+) -> Result<T> {
+    let mut held = lock_until(pair, until)?;
+    f(&mut **held)
+}
+
+/// Retires the shared pair. Retirement kills, so a poisoned pair is still retired, and the
+/// poison is reported with the outcome.
+fn retire_pair(pair: &SharedPair) -> Result<()> {
+    match lock_until(pair, Instant::now() + RETIRE_DEADLINE) {
+        Ok(mut held) => held.retire(),
+        Err(error) => {
+            let retired = match pair.lock() {
+                Ok(mut held) => held.retire(),
+                Err(poisoned) => poisoned.into_inner().retire(),
+            };
+            Err(with_cleanup(error.context("registered pair lock"), retired))
+        }
+    }
+}
+
+/// A refusal with its cleanup outcome: a cleanup failure is attached, never dropped.
+pub(crate) fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!("cleanup failed: {cleanup:#}")),
+    }
+}
+
+/// Both cleanup outcomes, the first failure carrying the second.
+fn both(first: Result<()>, second: Result<()>) -> Result<()> {
+    match (first, second) {
+        (Ok(()), second) => second,
+        (Err(first), second) => Err(with_cleanup(first, second)),
+    }
+}
+
+/// Relays the opening's stop signal into `relay` until `done`.
+fn relay_stop(stop: &AtomicBool, relay: &AtomicBool, done: &AtomicBool) {
+    while !done.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) {
+            relay.store(true, Ordering::SeqCst);
+            return;
+        }
+        std::thread::sleep(IDLE_SLICE);
+    }
+}
 
 /// The live deployment facts P2 publication binds: the P1 writer epoch, policy generation
 /// and workload policy, as `deployment.current(None)` reports them now.
@@ -214,7 +283,7 @@ impl ActorRoute {
     /// One lane of the registered pair, authenticated before any byte within `until`.
     fn accept_lane(
         &self,
-        pair: &mut dyn PairAuthority,
+        pair: &SharedPair,
         until: Instant,
         stop: &AtomicBool,
     ) -> Result<PeerStream> {
@@ -222,10 +291,11 @@ impl ActorRoute {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(IO_DEADLINE))?;
         stream.set_write_timeout(Some(IO_DEADLINE))?;
-        accept_lane(pair, stream, until)
+        with_pair(pair, until, |pair| accept_lane(pair, stream, until))
     }
 
-    /// Writes a fresh preamble and accepts exactly the registered launch ID's `Hello`.
+    /// Writes a fresh preamble and accepts exactly the registered launch ID's `Hello`, with
+    /// the default scope.
     fn greet(&self, stream: &mut PeerStream, launch_id: [u8; 16]) -> Result<(Session, Frame)> {
         let mut pre = [0; PREAMBLE];
         pre[..16].copy_from_slice(&random16()?);
@@ -239,6 +309,7 @@ impl ActorRoute {
             hello.verb == Verb::Hello && hello.body.is_empty(),
             "actor did not say Hello"
         );
+        ensure!(hello.scope == Scope::default(), "Hello carries a scope");
         Ok((session, hello))
     }
 
@@ -247,7 +318,7 @@ impl ActorRoute {
     /// policy, and the pair (manager and census) still valid.
     fn still_valid(
         &self,
-        pair: &mut dyn PairAuthority,
+        pair: &SharedPair,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
         stop: &AtomicBool,
         until: Instant,
@@ -263,44 +334,55 @@ impl ActorRoute {
                 ),
             "the P1 writer epoch or deployment changed"
         );
-        pair.revalidate(budget(until)?)?;
+        with_pair(pair, until, |pair| pair.revalidate(until))?;
         ensure!(!stop.load(Ordering::SeqCst), "TEST open cancelled");
         ensure!(Instant::now() < until, "provisional window expired");
         Ok(())
     }
 
-    /// Authenticates the registered pair's lanes and publishes the provisional P2 session.
-    /// Any refusal retires the pair (its subtree is killed and drained). A refusal before
-    /// the record leaves no record and mints nothing.
+    /// Authenticates the registered pair's lanes, publishes the provisional P2 session and
+    /// hands it to `then` (C3: the always-refused `issuer-ready` join). The opening's `stop`
+    /// is relayed to the session's grant responder for as long as `then` runs. Any refusal
+    /// retires the pair (its subtree is killed and drained); a refusal before the record
+    /// leaves no record and mints nothing. Cleanup failures are returned with the refusal.
     ///
     /// # Errors
     ///
-    /// Any failed check, cancellation or deadline.
-    pub(crate) fn accept_registered(
+    /// Any failed check, cancellation or deadline, or `then`'s.
+    pub(crate) fn accept_registered<T>(
         &self,
-        mut pair: Box<dyn PairAuthority>,
+        pair: Box<dyn PairAuthority>,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
         stop: &AtomicBool,
-    ) -> Result<ProvisionalSession> {
-        match self.provisional(&mut *pair, deployment, stop) {
-            Ok(mut session) => {
-                session.pair = Some(pair);
-                Ok(session)
-            }
-            Err(error) => {
-                let _ = pair.retire();
-                Err(error)
-            }
-        }
+        then: impl FnOnce(ProvisionalSession) -> Result<T>,
+    ) -> Result<T> {
+        let pair: SharedPair = Arc::new(Mutex::new(pair));
+        let relay = Arc::new(AtomicBool::new(stop.load(Ordering::SeqCst)));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let watcher = std::thread::Builder::new()
+                .name("arx-open-stop".into())
+                .spawn_scoped(scope, || relay_stop(stop, &relay, &done));
+            let result = match watcher {
+                Err(error) => Err(with_cleanup(error.into(), retire_pair(&pair))),
+                Ok(_) => match self.provisional(&pair, deployment, stop, &relay) {
+                    Ok(session) => then(session),
+                    Err(error) => Err(with_cleanup(error, retire_pair(&pair))),
+                },
+            };
+            done.store(true, Ordering::SeqCst);
+            result
+        })
     }
 
     fn provisional(
         &self,
-        pair: &mut dyn PairAuthority,
+        pair: &SharedPair,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
         stop: &AtomicBool,
+        relay: &Arc<AtomicBool>,
     ) -> Result<ProvisionalSession> {
-        let facts = pair.facts();
+        let facts = lock_until(pair, Instant::now() + IO_DEADLINE)?.facts();
         ensure!(
             facts.coherent()
                 && facts.owner == self.cfg.owner
@@ -311,6 +393,8 @@ impl ActorRoute {
         ensure!(self.cfg.writer_epoch != [0; 16], "missing P1 writer epoch");
         let mut stream = self.accept_lane(pair, Instant::now() + ACCEPT_DEADLINE, stop)?;
         let until = Instant::now() + PROVISIONAL;
+        // The accept deadline ends with the accept: the stream now runs on the window.
+        stream.set_until(Some(until));
         let (mut session, hello) = self.greet(&mut stream, facts.launch_id)?;
         let record = pair_record(&self.cfg, &facts)?;
         let encoded = record.encode()?;
@@ -335,8 +419,15 @@ impl ActorRoute {
         let again = lane.next(Verb::Enrolled, hello.scope, hello.deadline_mono_ms, body)?;
         self.custody.verify_enrollment(&enrollment)?;
         self.still_valid(pair, deployment, stop, until)?;
-        let responder = AuthorityLane::start(authority, grant_payload(&record), until)?;
-        write_frame(&mut control, &again)?;
+        let source = GrantSource {
+            pair: Arc::clone(pair),
+            stop: Arc::clone(relay),
+            latch: Latch::default(),
+        };
+        let responder = AuthorityLane::start(authority, grant_payload(&record), until, source)?;
+        if let Err(error) = write_frame(&mut control, &again) {
+            return Err(with_cleanup(error, responder.close()));
+        }
         responder.open();
         stream.set_until(None);
         control.set_until(None);
@@ -345,7 +436,7 @@ impl ActorRoute {
             control: Lane::new(control, lane),
             authority: Some(responder),
             _enrollment: enrollment,
-            pair: None,
+            pair: Some(Arc::clone(pair)),
         })
     }
 }
@@ -365,13 +456,14 @@ pub(crate) struct ProvisionalSession {
     control: Lane,
     authority: Option<AuthorityLane>,
     _enrollment: PublishedEnrollment,
-    pair: Option<Box<dyn PairAuthority>>,
+    pair: Option<SharedPair>,
 }
 
 impl ProvisionalSession {
     /// The `issuer-ready` join. C5 owns records 10–11 and PR D owns `attest_accepted`, so
     /// in C3 this always refuses and retires the session: the lanes and responder close and
-    /// the pair is retired (its subtree killed, drained and reaped).
+    /// the pair is retired (its subtree killed, drained and reaped). The responder's result
+    /// and the pair's retirement are returned with the refusal.
     ///
     /// # Errors
     ///
@@ -381,25 +473,25 @@ impl ProvisionalSession {
             Err(error) => error,
             Ok(()) => anyhow!("issuer-ready join is closed until D2-2 C5"),
         };
-        self.retire();
-        Err(refused)
+        Err(with_cleanup(refused, self.retire()))
     }
 
-    fn retire(&mut self) {
-        if let Some(authority) = self.authority.take() {
-            authority.shutdown();
-        }
+    /// Closes the responder (joining it), both lanes and then retires the pair; every
+    /// outcome is returned.
+    fn retire(&mut self) -> Result<()> {
+        let responder = self.authority.take().map_or(Ok(()), AuthorityLane::close);
         self.request.shutdown();
         self.control.shutdown();
-        if let Some(mut pair) = self.pair.take() {
-            let _ = pair.retire();
-        }
+        let pair = self.pair.take().map_or(Ok(()), |pair| retire_pair(&pair));
+        both(responder, pair)
     }
 }
 
 impl Drop for ProvisionalSession {
     fn drop(&mut self) {
-        self.retire();
+        if let Err(error) = self.retire() {
+            eprintln!("arxd: provisional actor session cleanup incomplete: {error:#}");
+        }
     }
 }
 
@@ -430,67 +522,125 @@ fn pending(stream: &PeerStream) -> bool {
     !matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
 }
 
-/// Serves exactly one grant read: the first byte within the idle window, the rest of an
-/// exact 33-byte grant request within `min(expiry, first byte + 2 s)`, no trailing byte,
-/// and the reply only while the latch is clear and the cutoff holds.
+/// The live session source the grant responder carries: the shared registered pair, the
+/// opening's relayed stop signal and the responder's own latch.
+pub(super) struct GrantSource {
+    pair: SharedPair,
+    stop: Arc<AtomicBool>,
+    latch: Latch,
+}
+
+impl GrantSource {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst) || self.latch.tripped()
+    }
+
+    /// One exchange boundary (receipt, then before queueing): not stopped, inside
+    /// `cutoff`, and the pair passing a fresh manager check and census with the lane's
+    /// retained original peer pidfd, all before `cutoff`.
+    fn check(&self, stream: &PeerStream, cutoff: Instant) -> Result<()> {
+        ensure!(!self.stopped(), "grant responder stopped");
+        ensure!(Instant::now() < cutoff, "grant exchange cutoff");
+        let peer = stream
+            .peer_pidfd()
+            .context("retained authority lane peer")?;
+        with_pair(&self.pair, cutoff, |pair| {
+            pair.revalidate(cutoff)?;
+            pair.check_pidfd(peer)
+        })?;
+        ensure!(!self.stopped(), "grant responder stopped");
+        ensure!(Instant::now() < cutoff, "grant exchange cutoff");
+        Ok(())
+    }
+}
+
+/// Waits for the first byte of the next request while observing the stop signal and
+/// `expiry` at least every [`IDLE_SLICE`]. `false` for a stop or expiry (a clean end).
+fn idle(stream: &PeerStream, expiry: Instant, source: &GrantSource) -> Result<bool> {
+    loop {
+        let left = expiry.saturating_duration_since(Instant::now());
+        if source.stopped() || left.is_zero() {
+            return Ok(false);
+        }
+        let slice = Timespec::try_from(left.min(IDLE_SLICE))?;
+        let mut fds = [PollFd::from_borrowed_fd(stream.as_fd(), PollFlags::IN)];
+        match poll(&mut fds, Some(&slice)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            Ok(_) => return Ok(true),
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+    }
+}
+
+/// Serves at most one grant read: the first byte within the idle window, the rest of an
+/// exact 33-byte grant request within `min(expiry, first byte + 2 s)`, no trailing byte, the
+/// live source at receipt and again before the reply is queued. `Ok(false)` is a clean end
+/// (stop, expiry or EOF while idle); anything else refuses.
 fn serve_one(
     stream: &mut PeerStream,
     grant: &[u8; AUTH_PAYLOAD],
     expiry: Instant,
-    latch: &Latch,
-) -> bool {
+    source: &GrantSource,
+) -> Result<bool> {
+    if !idle(stream, expiry, source)? {
+        return Ok(false);
+    }
     let mut request = [0; AUTH_REQUEST];
     stream.set_until(Some(expiry));
-    if !matches!(stream.read(&mut request[..1]), Ok(1)) {
-        return false;
+    if stream.read(&mut request[..1])? == 0 {
+        return Ok(false);
     }
     let cutoff = shortened(Some(expiry), Instant::now(), EXCHANGE_LIMIT);
     stream.set_until(Some(cutoff));
-    if stream.read_exact(&mut request[1..]).is_err() || pending(stream) {
-        return false;
-    }
-    let Some(challenge) = grant_request(&request) else {
-        return false;
-    };
-    if latch.tripped() || Instant::now() >= cutoff {
-        return false;
-    }
-    stream
-        .write_all(&auth_reply(VERB_GRANT, challenge, grant))
-        .is_ok()
+    stream.read_exact(&mut request[1..])?;
+    ensure!(!pending(stream), "trailing bytes after the grant request");
+    let challenge = grant_request(&request).context("not an exact grant read")?;
+    source.check(stream, cutoff).context("at receipt")?;
+    let reply = auth_reply(VERB_GRANT, challenge, grant);
+    source.check(stream, cutoff).context("before queueing")?;
+    stream.write_all(&reply)?;
+    Ok(true)
 }
 
 /// Serves `ARXAUTH1` grant reads on the dedicated authority channel. Armed before the
 /// control lane's `Enrolled` and gated on it; bounded by the provisional expiry. Child
 /// bindings (verb 2) stay closed: any other request closes the channel and the actor
-/// refuses. Any failure latches and shuts the channel down.
+/// refuses. Any failure latches and shuts the channel down, and is returned by
+/// [`Self::close`].
 pub(super) struct AuthorityLane {
     endpoint: PeerStream,
     gate: Arc<AtomicBool>,
     latch: Latch,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Result<()>>>,
 }
 
 impl AuthorityLane {
-    fn start(mut stream: PeerStream, grant: [u8; AUTH_PAYLOAD], expiry: Instant) -> Result<Self> {
+    fn start(
+        mut stream: PeerStream,
+        grant: [u8; AUTH_PAYLOAD],
+        expiry: Instant,
+        source: GrantSource,
+    ) -> Result<Self> {
         let endpoint = stream.try_clone()?;
         let gate = Arc::new(AtomicBool::new(false));
-        let latch = Latch::default();
-        let (open, closed) = (Arc::clone(&gate), latch.clone());
+        let latch = source.latch.clone();
+        let open = Arc::clone(&gate);
         let worker = std::thread::Builder::new()
             .name("arx-actor-authority".into())
             .spawn(move || {
-                while !open.load(Ordering::SeqCst) {
-                    if closed.tripped() || Instant::now() >= expiry {
-                        closed.trip();
-                        stream.shutdown();
-                        return;
+                let served = (|| -> Result<()> {
+                    while !open.load(Ordering::SeqCst) {
+                        if source.stopped() || Instant::now() >= expiry {
+                            return Ok(());
+                        }
+                        std::thread::sleep(GATE_SLICE);
                     }
-                    std::thread::sleep(GATE_SLICE);
-                }
-                while !closed.tripped() && serve_one(&mut stream, &grant, expiry, &closed) {}
-                closed.trip();
+                    while serve_one(&mut stream, &grant, expiry, &source)? {}
+                    Ok(())
+                })();
+                source.latch.trip();
                 stream.shutdown();
+                served
             })?;
         Ok(Self {
             endpoint,
@@ -509,13 +659,28 @@ impl AuthorityLane {
         self.latch.trip();
         self.endpoint.shutdown();
     }
+
+    /// Stops and joins the responder and returns its outcome: a refused request, a
+    /// withdrawn pair or a panic is an error.
+    pub(super) fn close(mut self) -> Result<()> {
+        self.shutdown();
+        match self.worker.take().map(JoinHandle::join) {
+            None => Ok(()),
+            Some(Ok(served)) => served.context("grant responder"),
+            Some(Err(_)) => bail!("grant responder panicked"),
+        }
+    }
 }
 
 impl Drop for AuthorityLane {
     fn drop(&mut self) {
         self.shutdown();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("arxd: grant responder refused: {error:#}"),
+                Err(_) => eprintln!("arxd: grant responder panicked"),
+            }
         }
     }
 }

@@ -127,11 +127,13 @@ impl ActorSession {
         ensure!(self.alive(), "actor session lost");
         let mut lane = lock(&self.request_lane);
         let Lane { stream, session } = &mut *lane;
+        // One fresh absolute deadline, installed before the write and kept through the
+        // reply; never one left over from an earlier call.
+        stream.set_until(Some(Instant::now() + timeout));
         write_frame(
             stream,
             &session.next(verb, scope, self.deadline(timeout)?, body)?,
         )?;
-        stream.set_until(Some(Instant::now() + timeout));
         loop {
             let (frame, fds) = recv_frame(stream)?;
             session.accept(&frame, self.now()?)?;
@@ -160,11 +162,12 @@ impl ActorSession {
         ensure!(self.alive(), "actor session lost");
         let mut lane = lock(&self.control_lane);
         let Lane { stream, session } = &mut *lane;
+        // One fresh absolute deadline, installed before the write and kept through the reply.
+        stream.set_until(Some(Instant::now() + timeout));
         write_frame(
             stream,
             &session.next(verb, scope, self.deadline(timeout)?, body)?,
         )?;
-        stream.set_until(Some(Instant::now() + timeout));
         let frame = read_frame(stream)?;
         session.accept(&frame, self.now()?)?;
         Ok(frame)

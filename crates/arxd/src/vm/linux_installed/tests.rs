@@ -187,7 +187,13 @@ fn frame_spans_must_carry_the_original_sender() {
         pid: me.pid.wrapping_add(1),
         ..me
     };
-    let mut b = PeerStream::arm(b, other).unwrap();
+    crate::service::linux_test_installed::peer::wire::arm_credentials(&b).unwrap();
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::getpid(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
+    let mut b = PeerStream::adopt(b, other, pidfd).unwrap();
     lane::send_frame(&a, &control_frame(Verb::Grant, vec![7; 32]), &[]).unwrap();
     assert!(recv_frame(&mut b).is_err(), "another sender's span");
 
@@ -196,6 +202,29 @@ fn frame_spans_must_carry_the_original_sender() {
     std::io::Write::write_all(&mut &a, &64u32.to_be_bytes()).unwrap();
     drop(a);
     assert!(recv_frame(&mut b).is_err(), "EOF inside the frame");
+}
+
+/// Descriptors ride only on a frame's very first byte: rights attached to the second byte
+/// of the length prefix refuse the frame.
+#[test]
+fn rights_on_any_but_the_first_byte_refuse() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (x, _y) = UnixStream::pair().unwrap();
+    let a = PeerStream::local(a).unwrap();
+    let mut b = PeerStream::local(b).unwrap();
+    let bytes = control_frame(Verb::Grant, vec![7; 32]).encode().unwrap();
+    let mut frame = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(&bytes);
+    a.send_with(&frame[..1], &[]).unwrap();
+    a.send_with(&frame[1..], &[x.as_fd()]).unwrap();
+    assert!(recv_frame(&mut b).is_err(), "rights on byte 2");
+
+    let (a, b) = UnixStream::pair().unwrap();
+    let a = PeerStream::local(a).unwrap();
+    let mut b = PeerStream::local(b).unwrap();
+    a.send_with(&frame, &[x.as_fd()]).unwrap();
+    let (_, fds) = recv_frame(&mut b).unwrap();
+    assert_eq!(fds.len(), 1, "rights on byte 1");
 }
 
 /// A qualifier journal permit that always refuses.

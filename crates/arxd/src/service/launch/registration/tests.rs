@@ -527,6 +527,8 @@ struct Run {
 fn run(fault: Fault) -> Run {
     let (s, c) = Wire::pair();
     let log = Arc::new(Mutex::new(Vec::new()));
+    // The supervisor side has returned (an invalidated link must not race its last checks).
+    let (finished, supervisor_done) = std::sync::mpsc::channel::<()>();
     let supervisor = Supervisor {
         wire: s,
         fault,
@@ -578,6 +580,7 @@ fn run(fault: Fault) -> Run {
                     if fault == Fault::InvalidatedLink {
                         link.invalidate();
                         assert!(link.evidence().is_none() && link.handles().is_none());
+                        let _ = supervisor_done.recv();
                     }
                     if link.serve() { 0 } else { BODY_REFUSED }
                 }
@@ -595,6 +598,7 @@ fn run(fault: Fault) -> Run {
         }
         Err(error) => (None, Some(format!("{error:#}"))),
     };
+    drop(finished);
     let (b1, role4) = child.join().unwrap();
     let (sent, log): (Vec<String>, Vec<String>) = log
         .lock()

@@ -6,12 +6,21 @@
 //! - [`Sender`] is the kernel's `SCM_CREDENTIALS` identity of one received span.
 //! - [`Latch`] invalidates a generation, lane or channel permanently. Nothing resets it.
 //! - [`shortened`] is the only cutoff arithmetic: an exchange may shorten the enclosing
-//!   operation cutoff to `entry + limit`, never extend it.
+//!   operation cutoff to `entry + limit`, never extend it. A registered exchange shortens
+//!   the **shared** context cutoff ([`OperationContext::shorten`]), so the whole operation,
+//!   nested exchanges included, stays inside one budget.
 //! - [`OperationContext`] is the scoped, synchronous `RequestScope` context: the immutable
-//!   original binding, one shared earliest cutoff, cancellation and a revocation hook. It is
+//!   original binding (registration, generation, request, attempt, purpose and the original
+//!   issuer view), one shared earliest cutoff, cancellation and a revocation hook. It is
 //!   entered on a thread through an RAII [`ScopeGuard`] (not `Send`), propagated explicitly
 //!   (clone and re-enter) across workers, attempts, `Held` and polls, and a missing,
 //!   replaced or mismatched context refuses. No global "latest" binding exists.
+//! - [`lock_until`] bounds every authority mutex acquisition by the caller's absolute
+//!   cutoff and fails closed on poison.
+//! - [`bracketed_roster`], [`filter_evidence`], [`actor_task`] and [`supervisor_task`] are
+//!   the self-census rules: a stable task roster read before and after, and every task's
+//!   IDs, groups, five capability masks, `NoNewPrivs`, inherited seccomp filter and
+//!   placement.
 //! - [`check_actor_peer`] / [`check_supervisor_peer`] are the per-lane role tables.
 //! - [`grant_request`], [`auth_reply`] and [`payload_fault`] fix the `ARXAUTH1` framing
 //!   (33-byte request, 177-byte reply). The child verb stays closed in production.
@@ -27,7 +36,7 @@ use std::{
     cell::RefCell,
     marker::PhantomData,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -90,6 +99,31 @@ pub(crate) fn shortened(enclosing: Option<Instant>, entry: Instant, limit: Durat
     enclosing.map_or(own, |cutoff| cutoff.min(own))
 }
 
+/// The lock-wait slice of a bounded mutex acquisition.
+const LOCK_SLICE: Duration = Duration::from_millis(1);
+
+/// Acquires `lock` before the absolute `until`, never blocking past it. A poisoned mutex
+/// is a refusal, never recovered.
+///
+/// # Errors
+///
+/// The cutoff passed while another holder kept the lock, or the lock is poisoned.
+pub(crate) fn lock_until<T: ?Sized>(
+    lock: &Mutex<T>,
+    until: Instant,
+) -> anyhow::Result<MutexGuard<'_, T>> {
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => anyhow::bail!("authority lock poisoned"),
+            Err(TryLockError::WouldBlock) => {
+                let left = until.saturating_duration_since(Instant::now());
+                anyhow::ensure!(!left.is_zero(), "authority lock contended past the cutoff");
+                std::thread::sleep(LOCK_SLICE.min(left));
+            }
+        }
+    }
+}
 /// Why a scoped operation refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ScopeFault {
@@ -116,6 +150,15 @@ impl Revocation for Latch {
     }
 }
 
+/// The original issuer view an operation is bound to: the enrollment and issuer epoch the
+/// issuer's first verified grant named.
+pub(crate) type IssuerView = ([u8; 16], [u8; 16]);
+
+/// The issuer view a verified grant payload names: its enrollment and issuer epoch.
+pub(crate) fn grant_view(payload: &[u8; AUTH_PAYLOAD]) -> IssuerView {
+    (id_at(payload, 0), id_at(payload, 16))
+}
+
 /// What an operation context may authorize.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Purpose {
@@ -138,6 +181,21 @@ pub(crate) struct OperationBinding {
     pub(crate) request: [u8; 16],
     pub(crate) attempt: [u8; 16],
     pub(crate) purpose: Purpose,
+    /// The original issuer view. `None` only for issuer-open's enrollment-only context,
+    /// whose first verified grant pins the channel's view; a guest operation must carry it.
+    pub(crate) issuer: Option<IssuerView>,
+}
+
+impl OperationBinding {
+    /// An operation is bound to an issuer view; only enrollment may open one.
+    pub(crate) fn well_formed(&self) -> bool {
+        match self.purpose {
+            Purpose::EnrollmentOnly => self.issuer.is_none() && self.attempt == [0; 16],
+            Purpose::Operation => self
+                .issuer
+                .is_some_and(|(enrollment, epoch)| enrollment != [0; 16] && epoch != [0; 16]),
+        }
+    }
 }
 
 struct ContextInner {
@@ -197,6 +255,7 @@ impl OperationContext {
                 request: [0; 16],
                 attempt: [0; 16],
                 purpose: Purpose::EnrollmentOnly,
+                issuer: None,
             },
             cutoff,
             revocation,
@@ -207,20 +266,27 @@ impl OperationContext {
         self.0.binding
     }
 
+    /// The shared earliest cutoff. A poisoned cutoff is never recovered: it cancels the
+    /// context and reads as already expired.
     pub(crate) fn cutoff(&self) -> Instant {
-        *self.0.cutoff.lock().unwrap_or_else(PoisonError::into_inner)
+        if let Ok(cutoff) = self.0.cutoff.lock() {
+            *cutoff
+        } else {
+            self.0.cancelled.trip();
+            Instant::now()
+        }
     }
 
     /// Shortens the shared earliest cutoff to at most `until` and returns it. It never
     /// extends: a later, longer limit leaves the earlier cutoff in force.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "C4/C5 propagate nested operation limits")
-    )]
     pub(crate) fn shorten(&self, until: Instant) -> Instant {
-        let mut cutoff = self.0.cutoff.lock().unwrap_or_else(PoisonError::into_inner);
-        *cutoff = (*cutoff).min(until);
-        *cutoff
+        if let Ok(mut cutoff) = self.0.cutoff.lock() {
+            *cutoff = (*cutoff).min(until);
+            *cutoff
+        } else {
+            self.0.cancelled.trip();
+            Instant::now()
+        }
     }
 
     #[cfg_attr(
@@ -231,9 +297,10 @@ impl OperationContext {
         self.0.cancelled.trip();
     }
 
-    /// Cancellation, revocation and the earliest cutoff, in that order.
+    /// Cancellation, revocation and the earliest cutoff, in that order. A malformed binding
+    /// (an operation without its issuer view) is cancelled.
     pub(crate) fn check(&self, now: Instant) -> Result<(), ScopeFault> {
-        if self.0.cancelled.tripped() {
+        if self.0.cancelled.tripped() || !self.0.binding.well_formed() {
             return Err(ScopeFault::Cancelled);
         }
         if self.0.revocation.revoked() {
@@ -449,17 +516,122 @@ pub(crate) fn unit_cgroup(own: &str, leaf: &str) -> Option<String> {
     clean.then(|| unit.to_owned())
 }
 
-/// The actor's thread census: every task's own status is the enrolled non-root profile
-/// (`check_actor_status`) with exactly the enrolled IDs. An empty roster refuses.
-pub(crate) fn actor_threads(statuses: &[String], owner: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(!statuses.is_empty(), "empty actor thread roster");
-    for status in statuses {
+/// Most tasks a self-census accepts.
+pub(crate) const ROSTER_MAX: usize = 64;
+
+/// One bracketed self-census: the task roster is read, every task is read and checked, and
+/// the roster read again must be the same nonempty bounded set. The TIDs are kept and
+/// returned; a task that appears, exits or is replaced in between refuses.
+///
+/// # Errors
+///
+/// An unreadable, empty, oversized or changed roster, or any refused task.
+pub(crate) fn bracketed_roster(
+    mut roster: impl FnMut() -> anyhow::Result<Vec<u32>>,
+    mut task: impl FnMut(u32) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<u32>> {
+    let mut read = || -> anyhow::Result<Vec<u32>> {
+        let mut tids = roster()?;
+        tids.sort_unstable();
+        tids.dedup();
         anyhow::ensure!(
-            super::actor::check_actor_status(status)? == owner,
-            "actor thread changed credentials"
+            !tids.is_empty() && tids.len() <= ROSTER_MAX && !tids.contains(&0),
+            "task roster bound"
         );
+        Ok(tids)
+    };
+    let before = read()?;
+    for tid in &before {
+        task(*tid)?;
     }
+    anyhow::ensure!(read()? == before, "task roster changed during the census");
+    Ok(before)
+}
+
+fn status_field<'a>(status: &'a str, key: &str) -> Option<&'a str> {
+    let mut values = status.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name == key).then(|| value.trim())
+    });
+    match (values.next(), values.next()) {
+        (Some(value), None) => Some(value),
+        _ => None,
+    }
+}
+
+/// The inherited seccomp filter evidence of one task status: `Seccomp: 2` (filter mode) and
+/// its nonzero `Seccomp_filters` count. `None` for anything else.
+pub(crate) fn filter_evidence(status: &str) -> Option<u64> {
+    let count: u64 = status_field(status, "Seccomp_filters")?.parse().ok()?;
+    (status_field(status, "Seccomp")? == "2" && count != 0).then_some(count)
+}
+
+/// One actor task: the enrolled non-root profile (`check_actor_status`: four equal IDs, no
+/// groups, `NoNewPrivs`, five empty capability masks) with exactly the enrolled IDs, the
+/// pinned inherited filter, and the exact unified placement line `0::<unit>/actor/process`.
+///
+/// # Errors
+///
+/// Any difference.
+pub(crate) fn actor_task(
+    status: &str,
+    cgroup: &str,
+    owner: (u32, u32),
+    filters: u64,
+    unit: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        super::actor::check_actor_status(status)? == owner,
+        "actor task changed credentials"
+    );
+    anyhow::ensure!(
+        filter_evidence(status) == Some(filters),
+        "actor task lost its inherited filter"
+    );
+    anyhow::ensure!(
+        cgroup == format!("0::{unit}/actor/process\n"),
+        "actor task placement"
+    );
     Ok(())
+}
+
+/// One supervisor task: `profile` is the caller's closed (or, for the pinned main of an
+/// `Eligible` slot only, eligible) root profile verdict; the task's groups are the pinned
+/// main's, its inherited filter the pinned one, and its unified placement exactly
+/// `0::<unit>/supervisor`.
+///
+/// # Errors
+///
+/// Any difference.
+pub(crate) fn supervisor_task(
+    status: &str,
+    cgroup: &str,
+    profile: bool,
+    (groups, filters): (&str, u64),
+    unit: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(profile, "supervisor task profile");
+    anyhow::ensure!(
+        status_field(status, "Groups") == Some(groups),
+        "supervisor task groups"
+    );
+    anyhow::ensure!(
+        filter_evidence(status) == Some(filters),
+        "supervisor task lost its inherited filter"
+    );
+    anyhow::ensure!(
+        cgroup == format!("0::{unit}/supervisor\n"),
+        "supervisor task placement"
+    );
+    Ok(())
+}
+
+/// The supervisor's pinned task facts from its main status: `(groups, filter count)`.
+pub(crate) fn supervisor_pins(status: &str) -> Option<(String, u64)> {
+    Some((
+        status_field(status, "Groups")?.to_owned(),
+        filter_evidence(status)?,
+    ))
 }
 
 /// The C3 provisional session never joins `issuer-ready`: C5 owns records 10–11 and PR D

@@ -16,8 +16,11 @@ use crate::service::{
     linux_test_installed::{
         actor::native::serve_registered,
         peer::{
-            Latch, PeerSeen, Revocation, Sender, actor_threads, check_supervisor_peer,
-            registered::{LinkAuthority, LinkFacts, MANAGER_BUDGET, publish_link, socket_live},
+            Latch, PeerSeen, ROSTER_MAX, Revocation, Sender, actor_task, bracketed_roster,
+            check_supervisor_peer, filter_evidence, lock_until,
+            registered::{
+                LinkAuthority, LinkFacts, MANAGER_BUDGET, budget, publish_link, socket_live,
+            },
             unit_cgroup,
             wire::peer_credentials,
         },
@@ -37,8 +40,8 @@ use rustix::{
 };
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
@@ -275,9 +278,12 @@ impl Actor for Live {
 }
 
 /// The actor's registered link as its P2 lane authority (ADR 0101 (c), D2-2 C3): every
-/// original handle from records 5–9 plus a pinned manager connection. Its census never
-/// opens a root-only `process` or `cgroup.procs` file and never reopens a PID.
-/// **Unverified on real hardware.**
+/// original handle from records 5–9 plus a pinned manager connection. Its census reads only
+/// this process's own procfs (a bracketed task roster: every task's IDs, groups, five
+/// masks, `NoNewPrivs`, the inherited filter pinned at open and its own placement) and the
+/// no-follow `O_PATH` leaf pin; it never opens a root-only `process` or `cgroup.procs` file
+/// and never reopens a PID. The manager connection is taken under the caller's absolute
+/// cutoff and a poisoned one refuses. **Unverified on real hardware.**
 pub(crate) struct LiveLink {
     facts: LinkFacts,
     socket: OwnedFd,
@@ -292,6 +298,8 @@ pub(crate) struct LiveLink {
     leaf_pin: OwnedFd,
     leaf: (u64, u64, u64),
     control_group: String,
+    /// The inherited seccomp filter count at open (`Seccomp: 2`).
+    filters: u64,
     unit: Mutex<ArxdUnitQuery>,
     expected: ExpectedUnit,
     latch: Latch,
@@ -325,16 +333,26 @@ fn leaf_identity(pin: &OwnedFd) -> Option<(u64, u64, u64)> {
     ))
 }
 
-fn task_statuses() -> Option<Vec<String>> {
-    let mut statuses = Vec::new();
-    for entry in std::fs::read_dir("/proc/self/task").ok()? {
-        let tid = entry.ok()?.file_name();
-        statuses.push(proc_text(&format!(
-            "/proc/self/task/{}/status",
-            tid.to_str()?
-        ))?);
+/// This process's own task IDs, from procfs only.
+fn task_ids() -> anyhow::Result<Vec<u32>> {
+    let directory = std::fs::File::open("/proc/self/task")?;
+    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+    let magic = fs::fstatfs(&directory)?.f_type as u64;
+    anyhow::ensure!(magic == PROC_SUPER_MAGIC, "task roster outside procfs");
+    let mut tids = Vec::new();
+    for entry in
+        std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?.take(ROSTER_MAX + 1)
+    {
+        let name = entry?.file_name();
+        tids.push(name.to_str().unwrap_or_default().parse()?);
     }
-    Some(statuses)
+    Ok(tids)
+}
+
+/// One own task's procfs text, or a refusal.
+fn task_text(tid: u32, file: &str) -> anyhow::Result<String> {
+    proc_text(&format!("/proc/self/task/{tid}/{file}"))
+        .ok_or_else(|| anyhow::anyhow!("task {tid} {file}"))
 }
 
 impl LiveLink {
@@ -387,6 +405,10 @@ impl LiveLink {
         );
         let own_cgroup = proc_text("/proc/self/cgroup").context("own cgroup")?;
         let control_group = unit_cgroup(&own_cgroup, "actor/process").context("actor placement")?;
+        let filters = proc_text("/proc/thread-self/status")
+            .as_deref()
+            .and_then(filter_evidence)
+            .context("actor inherited filter")?;
         let leaf_pin =
             pin_leaf(&format!("{control_group}/actor/process")).context("actor leaf pin")?;
         anyhow::ensure!(leaf_identity(&leaf_pin) == Some(a.leaf), "actor leaf");
@@ -411,18 +433,33 @@ impl LiveLink {
             leaf_pin,
             leaf: a.leaf,
             control_group,
+            filters,
             unit: Mutex::new(unit),
             expected,
             latch: Latch::default(),
         };
-        link.revalidate(MANAGER_BUDGET)?;
+        link.revalidate(Instant::now() + MANAGER_BUDGET)?;
         Ok(link)
+    }
+
+    /// Every own task, between two equal roster reads.
+    fn roster(&self) -> anyhow::Result<()> {
+        bracketed_roster(task_ids, |tid| {
+            actor_task(
+                &task_text(tid, "status")?,
+                &task_text(tid, "cgroup")?,
+                self.facts.owner,
+                self.filters,
+                &self.control_group,
+            )
+        })
+        .map(drop)
     }
 
     fn census_now(&self) -> bool {
         let live = |m: &ExecMonitor| matches!(m.poll_state(), MonitorState::Live);
         !self.latch.tripped()
-            && task_statuses().is_some_and(|s| actor_threads(&s, self.facts.owner).is_ok())
+            && self.roster().is_ok()
             && proc_text("/proc/self/cgroup").as_deref()
                 == Some(format!("0::{}/actor/process\n", self.control_group).as_str())
             && leaf_identity(&self.leaf_pin) == Some(self.leaf)
@@ -483,23 +520,26 @@ impl LinkAuthority for LiveLink {
         }
     }
 
-    fn revalidate(&self, budget: Duration) -> anyhow::Result<()> {
+    fn revalidate(&self, until: Instant) -> anyhow::Result<()> {
         self.census()?;
-        let verified = self
-            .unit
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .verify(
+        // Contention for the manager connection counts against the same absolute cutoff,
+        // and the bus budget starts only once it is held. A poisoned connection refuses.
+        let verified = lock_until(&self.unit, until).and_then(|mut unit| {
+            unit.verify(
                 self.parent.as_fd(),
                 self.own.as_fd(),
                 &self.expected,
-                budget,
-            );
-        if verified.is_err() {
+                budget(until)?,
+            )
+            .map_err(|_| anyhow::anyhow!("manager refused the registered unit"))
+        });
+        if let Err(error) = verified {
             self.latch.trip();
-            anyhow::bail!("manager refused the registered unit");
+            return Err(error);
         }
-        self.census()
+        self.census()?;
+        anyhow::ensure!(Instant::now() < until, "manager revalidation cutoff");
+        Ok(())
     }
 
     fn revocation(&self) -> Arc<dyn Revocation> {

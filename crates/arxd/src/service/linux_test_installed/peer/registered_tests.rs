@@ -6,7 +6,7 @@
 use super::*;
 use crate::service::linux_test_installed::peer::{
     AUTH_PAYLOAD, AUTH_REPLY, AUTH_REQUEST, OperationBinding, Purpose, VERB_CHILD, VERB_GRANT,
-    auth_reply,
+    auth_reply, lock_until,
 };
 use rustix::process::{PidfdFlags, getgid, getpid, getuid, pidfd_open};
 use std::{
@@ -43,12 +43,22 @@ fn link_facts() -> LinkFacts {
     }
 }
 
+/// What the fixture does at its `n`-th census.
+enum AtCensus {
+    Cancel(OperationContext),
+    Stall(Duration),
+}
+
 #[derive(Default)]
 struct FakeLink {
     refuse_lane: AtomicBool,
     refuse_census: AtomicBool,
     revalidations: AtomicUsize,
     latch: Latch,
+    /// The manager connection; a holder stalls every revalidation.
+    manager: std::sync::Mutex<()>,
+    censuses: AtomicUsize,
+    at_census: std::sync::Mutex<Option<(usize, AtCensus)>>,
 }
 
 impl LinkAuthority for FakeLink {
@@ -70,6 +80,15 @@ impl LinkAuthority for FakeLink {
     }
 
     fn census(&self) -> Result<()> {
+        let n = self.censuses.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut hook = self.at_census.lock().unwrap();
+        if hook.as_ref().is_some_and(|(at, _)| *at == n) {
+            match hook.take().map(|(_, action)| action) {
+                Some(AtCensus::Cancel(context)) => context.cancel(),
+                Some(AtCensus::Stall(time)) => thread::sleep(time),
+                None => {}
+            }
+        }
         ensure!(
             !self.refuse_census.load(Ordering::SeqCst) && !self.latch.tripped(),
             "fixture census"
@@ -77,8 +96,9 @@ impl LinkAuthority for FakeLink {
         Ok(())
     }
 
-    fn revalidate(&self, _: Duration) -> Result<()> {
+    fn revalidate(&self, until: Instant) -> Result<()> {
         self.revalidations.fetch_add(1, Ordering::SeqCst);
+        drop(lock_until(&self.manager, until)?);
         self.census()
     }
 
@@ -91,7 +111,19 @@ impl LinkAuthority for FakeLink {
     }
 }
 
+/// The issuer view [`grant`] names.
+const VIEW: ([u8; 16], [u8; 16]) = ([0x10; 16], [0x11; 16]);
+
 fn operation(registration: [u8; 16], cutoff: Instant, link: &FakeLink) -> OperationContext {
+    bound(registration, cutoff, link, VIEW)
+}
+
+fn bound(
+    registration: [u8; 16],
+    cutoff: Instant,
+    link: &FakeLink,
+    view: ([u8; 16], [u8; 16]),
+) -> OperationContext {
     OperationContext::new(
         OperationBinding {
             registration,
@@ -99,10 +131,15 @@ fn operation(registration: [u8; 16], cutoff: Instant, link: &FakeLink) -> Operat
             request: [1; 16],
             attempt: [2; 16],
             purpose: Purpose::Operation,
+            issuer: Some(view),
         },
         cutoff,
         link.revocation(),
     )
+}
+
+fn enrollment(cutoff: Instant, link: &FakeLink) -> OperationContext {
+    OperationContext::enrollment_only(LAUNCH, 7, cutoff, link.revocation())
 }
 
 fn grant() -> [u8; AUTH_PAYLOAD] {
@@ -127,6 +164,8 @@ struct Sockets {
 fn sockets() -> Sockets {
     let request = UnixStream::pair().unwrap();
     let (authority, service) = UnixStream::pair().unwrap();
+    // The actor arms its authority socket before any traffic (before `connect` live).
+    wire::arm_credentials(&authority).unwrap();
     Sockets {
         request,
         authority,
@@ -195,12 +234,22 @@ fn a_registered_channel_needs_the_entered_original_binding() {
     assert!(link.begin(VERB_GRANT, [0; 16]).is_err(), "latched");
 }
 
+/// A registered channel whose issuer view was pinned by issuer-open's enrollment-only
+/// grant read, as `serve_on` opens it.
+fn opened(fake: &FakeLink, s: &Sockets) -> ChannelLink {
+    let link = ChannelLink::bind(&s.authority, &s.request.0).unwrap();
+    let context = enrollment(Instant::now() + Duration::from_secs(5), fake);
+    let _scope = context.enter().unwrap();
+    exchange(&link, s, grant()).unwrap();
+    link
+}
+
 #[test]
 fn a_registered_exchange_reads_one_grant_inside_its_cutoff() {
     let fake = Arc::new(FakeLink::default());
     let _registered = install_test_link(fake.clone());
     let s = sockets();
-    let link = ChannelLink::bind(&s.authority, &s.request.0).unwrap();
+    let link = opened(&fake, &s);
     let context = operation(LAUNCH, Instant::now() + Duration::from_secs(5), &fake);
     let _scope = context.enter().unwrap();
     let before = fake.revalidations.load(Ordering::SeqCst);
@@ -262,7 +311,7 @@ fn mismatched_expired_revoked_or_out_of_binding_exchanges_refuse() {
         let fake = Arc::new(FakeLink::default());
         let _registered = install_test_link(fake.clone());
         let s = sockets();
-        let link = ChannelLink::bind(&s.authority, &s.request.0).unwrap();
+        let link = opened(&fake, &s);
         let (context, verb, arg) = case(&fake);
         let _scope = context.enter().unwrap();
         assert!(link.begin(verb, arg).is_err(), "case {i}");
@@ -275,7 +324,7 @@ fn an_abandoned_armed_exchange_retires_before_unlock() {
     let fake = Arc::new(FakeLink::default());
     let _registered = install_test_link(fake.clone());
     let s = sockets();
-    let link = ChannelLink::bind(&s.authority, &s.request.0).unwrap();
+    let link = opened(&fake, &s);
     let context = operation(LAUNCH, Instant::now() + Duration::from_secs(5), &fake);
     let _scope = context.enter().unwrap();
     let lock = std::sync::Mutex::new(());
@@ -377,27 +426,62 @@ fn the_scope_hook_requires_the_same_live_context_at_return() {
     let _registered = install_test_link(fake.clone());
     let source = ScopeSource::registered().unwrap();
     assert!(
-        ScopeHook::capture().at_return(Some(&source)).is_err(),
+        ScopeHook::capture().at_return(Some(&source), VIEW).is_err(),
         "missing"
     );
     assert!(
-        ScopeHook::capture().at_return(None).is_ok(),
+        ScopeHook::capture().at_return(None, VIEW).is_ok(),
         "test fallback"
     );
     let context = operation(LAUNCH, Instant::now() + Duration::from_secs(5), &fake);
     let scope = context.enter().unwrap();
     let hook = ScopeHook::capture();
-    hook.at_return(Some(&source)).unwrap();
+    hook.at_return(Some(&source), VIEW).unwrap();
+    assert!(
+        hook.at_return(Some(&source), ([0x10; 16], [0x12; 16]))
+            .is_err(),
+        "another issuer view"
+    );
     drop(scope);
-    assert!(hook.at_return(Some(&source)).is_err(), "left the scope");
+    assert!(
+        hook.at_return(Some(&source), VIEW).is_err(),
+        "left the scope"
+    );
     let other = operation([9; 16], Instant::now() + Duration::from_secs(5), &fake);
     let _scope = other.enter().unwrap();
     assert!(
-        ScopeHook::capture().at_return(Some(&source)).is_err(),
+        ScopeHook::capture().at_return(Some(&source), VIEW).is_err(),
         "mismatched"
     );
     fake.invalidate();
-    assert!(ScopeHook::capture().at_return(None).is_err(), "revoked");
+    assert!(
+        ScopeHook::capture().at_return(None, VIEW).is_err(),
+        "revoked"
+    );
+}
+
+#[test]
+fn the_scope_hook_rechecks_the_context_after_its_final_census() {
+    for stall in [false, true] {
+        let fake = Arc::new(FakeLink::default());
+        let _registered = install_test_link(fake.clone());
+        let source = ScopeSource::registered().unwrap();
+        let cutoff = Instant::now() + Duration::from_millis(if stall { 50 } else { 5_000 });
+        let context = operation(LAUNCH, cutoff, &fake);
+        let _scope = context.enter().unwrap();
+        let hook = ScopeHook::capture();
+        let next = fake.censuses.load(Ordering::SeqCst) + 1;
+        let action = if stall {
+            AtCensus::Stall(Duration::from_millis(100))
+        } else {
+            AtCensus::Cancel(context.clone())
+        };
+        *fake.at_census.lock().unwrap() = Some((next, action));
+        assert!(
+            hook.at_return(Some(&source), VIEW).is_err(),
+            "expiry or cancellation during the final census (stall {stall})"
+        );
+    }
 }
 
 struct FakePair {
@@ -411,17 +495,21 @@ impl PairAuthority for FakePair {
         self.facts
     }
 
-    fn check_lane(&mut self, socket: BorrowedFd<'_>, _: Duration) -> Result<()> {
+    fn check_lane(&mut self, socket: BorrowedFd<'_>, _: Instant) -> Result<OwnedFd> {
         self.checked += 1;
         ensure!(!self.refuse, "fixture refusal");
         ensure!(
             wire::peer_credentials(socket)? == self.facts.child,
             "fixture peer"
         );
+        Ok(pidfd_open(getpid(), PidfdFlags::empty())?)
+    }
+
+    fn check_pidfd(&mut self, _: BorrowedFd<'_>) -> Result<()> {
         Ok(())
     }
 
-    fn revalidate(&mut self, _: Duration) -> Result<()> {
+    fn revalidate(&mut self, _: Instant) -> Result<()> {
         Ok(())
     }
 
@@ -450,6 +538,7 @@ fn pair_facts() -> PairFacts {
 #[test]
 fn a_lane_is_authenticated_before_any_byte() {
     let (service, actor) = UnixStream::pair().unwrap();
+    wire::arm_credentials(&service).unwrap();
     let mut refusing = FakePair {
         facts: pair_facts(),
         refuse: true,
@@ -474,7 +563,18 @@ fn a_lane_is_authenticated_before_any_byte() {
         refuse: false,
         checked: 0,
     };
+    let (unarmed, _peer) = UnixStream::pair().unwrap();
+    assert!(
+        accept_lane(&mut pair, unarmed, until).is_err(),
+        "a lane armed only after traffic could queue refuses"
+    );
+    // Accepted sockets inherit the listener's pre-`listen` arming.
+    wire::arm_credentials(&service).unwrap();
     let mut lane = accept_lane(&mut pair, service, until).unwrap();
+    assert!(
+        lane.peer_pidfd().is_some(),
+        "the original peer pidfd is retained"
+    );
     assert!(rustix::net::sockopt::socket_passcred(lane.get_ref()).unwrap());
     actor.write_all(b"ok").unwrap();
     let mut got = [0; 2];
@@ -491,11 +591,168 @@ fn an_actor_lane_connects_only_to_the_registered_supervisor() {
     let fake = FakeLink::default();
     let (actor, _service) = UnixStream::pair().unwrap();
     let until = Instant::now() + Duration::from_secs(5);
+    assert!(
+        connect_lane(&fake, actor, until).is_err(),
+        "not armed before connect"
+    );
+    let (actor, _service) = UnixStream::pair().unwrap();
+    wire::arm_credentials(&actor).unwrap();
     let lane = connect_lane(&fake, actor, until).unwrap();
     assert!(rustix::net::sockopt::socket_passcred(lane.get_ref()).unwrap());
+    assert!(
+        lane.peer_pidfd().is_some(),
+        "the original peer pidfd is retained"
+    );
+    let before = fake.revalidations.load(Ordering::SeqCst);
+    let (authority, _service) = UnixStream::pair().unwrap();
+    wire::arm_credentials(&authority).unwrap();
+    let (_authority, _peer) = connect_authority(&fake, authority, until).unwrap();
+    assert!(
+        fake.revalidations.load(Ordering::SeqCst) > before,
+        "the authority socket gets the manager at connect"
+    );
     fake.refuse_lane.store(true, Ordering::SeqCst);
     let (actor, _service) = UnixStream::pair().unwrap();
+    wire::arm_credentials(&actor).unwrap();
     assert!(connect_lane(&fake, actor, until).is_err());
+}
+
+#[test]
+fn an_immediate_preamble_carries_credentials_on_a_lane_armed_before_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actor.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            // The service writes its preamble the instant it accepts.
+            let (mut lane, _) = listener.accept().unwrap();
+            // The unarmed second client may already be gone.
+            let _ = lane.write_all(&[0x5a; 48]);
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let fake = FakeLink::default();
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut lane = connect_lane(&fake, wire::connect_armed(&path).unwrap(), until).unwrap();
+    let mut preamble = [0; 48];
+    lane.read_exact(&mut preamble).unwrap();
+    assert_eq!(
+        preamble, [0x5a; 48],
+        "every span carried the peer's credentials"
+    );
+    // A socket connected unarmed is refused before any byte is read.
+    let late = UnixStream::connect(&path).unwrap();
+    assert!(connect_lane(&fake, late, until).is_err());
+    server.join().unwrap();
+}
+
+#[test]
+fn nested_exchanges_share_one_shortened_operation_cutoff() {
+    let fake = Arc::new(FakeLink::default());
+    let _registered = install_test_link(fake.clone());
+    let s = sockets();
+    let link = opened(&fake, &s);
+    let far = Instant::now() + Duration::from_secs(30);
+    let context = operation(LAUNCH, far, &fake);
+    let _scope = context.enter().unwrap();
+    let entry = Instant::now();
+    exchange(&link, &s, grant()).unwrap();
+    let first = context.cutoff();
+    assert!(
+        first <= entry + EXCHANGE_LIMIT + Duration::from_millis(50) && first < far,
+        "the shared context cutoff, not a local copy, is shortened"
+    );
+    exchange(&link, &s, grant()).unwrap();
+    assert!(
+        context.cutoff() <= first,
+        "a nested exchange never extends it"
+    );
+}
+
+#[test]
+fn a_stalled_manager_refuses_inside_the_exchange_cutoff() {
+    let fake = Arc::new(FakeLink::default());
+    let _registered = install_test_link(fake.clone());
+    let s = sockets();
+    let link = opened(&fake, &s);
+    let context = operation(LAUNCH, Instant::now() + Duration::from_millis(100), &fake);
+    let _scope = context.enter().unwrap();
+    let started = Instant::now();
+    let held = fake.manager.lock().unwrap();
+    assert!(link.begin(VERB_GRANT, [0; 16]).is_err());
+    drop(held);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "contention counts against the same absolute cutoff"
+    );
+    assert!(retired(&s));
+}
+
+#[test]
+fn cancellation_or_expiry_during_the_final_census_refuses() {
+    // Count the censuses of one clean exchange: the last one is the final census.
+    let probe = Arc::new(FakeLink::default());
+    let finals = {
+        let _registered = install_test_link(probe.clone());
+        let s = sockets();
+        let link = opened(&probe, &s);
+        let context = operation(LAUNCH, Instant::now() + Duration::from_secs(5), &probe);
+        let _scope = context.enter().unwrap();
+        let before = probe.censuses.load(Ordering::SeqCst);
+        exchange(&link, &s, grant()).unwrap();
+        probe.censuses.load(Ordering::SeqCst) - before
+    };
+    for stall in [false, true] {
+        let fake = Arc::new(FakeLink::default());
+        let _registered = install_test_link(fake.clone());
+        let s = sockets();
+        let link = opened(&fake, &s);
+        let cutoff = Instant::now() + Duration::from_millis(if stall { 300 } else { 5_000 });
+        let context = operation(LAUNCH, cutoff, &fake);
+        let _scope = context.enter().unwrap();
+        let at = fake.censuses.load(Ordering::SeqCst) + finals;
+        let action = if stall {
+            AtCensus::Stall(Duration::from_millis(400))
+        } else {
+            AtCensus::Cancel(context.clone())
+        };
+        *fake.at_census.lock().unwrap() = Some((at, action));
+        assert_eq!(
+            exchange(&link, &s, grant()),
+            Err(Some(PayloadFault::Binding)),
+            "stall {stall}"
+        );
+        assert!(retired(&s));
+    }
+}
+
+#[test]
+fn a_guest_operation_needs_the_original_issuer_view() {
+    let fake = Arc::new(FakeLink::default());
+    let _registered = install_test_link(fake.clone());
+    let s = sockets();
+    let link = ChannelLink::bind(&s.authority, &s.request.0).unwrap();
+    {
+        let context = operation(LAUNCH, Instant::now() + Duration::from_secs(5), &fake);
+        let _scope = context.enter().unwrap();
+        assert!(
+            link.begin(VERB_GRANT, [0; 16]).is_err(),
+            "no guest use before issuer-open pinned the view"
+        );
+    }
+    let s = sockets();
+    let link = opened(&fake, &s);
+    let other = bound(
+        LAUNCH,
+        Instant::now() + Duration::from_secs(5),
+        &fake,
+        ([0x10; 16], [0x12; 16]),
+    );
+    let _scope = other.enter().unwrap();
+    assert!(
+        link.begin(VERB_GRANT, [0; 16]).is_err(),
+        "another issuer view"
+    );
 }
 
 #[test]

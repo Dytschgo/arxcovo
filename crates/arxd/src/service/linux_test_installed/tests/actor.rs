@@ -209,10 +209,18 @@ mod native_tests {
         },
         path::Path,
         sync::Arc,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     const LAUNCH: [u8; 16] = [7; 16];
+
+    /// A connected pair whose actor end is armed before any traffic, as `connect_armed`
+    /// arms it before `connect`.
+    fn armed_pair() -> (UnixStream, UnixStream) {
+        let (actor, service) = UnixStream::pair().unwrap();
+        crate::service::linux_test_installed::peer::wire::arm_credentials(&actor).unwrap();
+        (actor, service)
+    }
 
     /// A registered link whose supervisor is this test process (or, when `refuse` is set,
     /// a peer that never authenticates).
@@ -265,7 +273,7 @@ mod native_tests {
             Ok(())
         }
 
-        fn revalidate(&self, _: Duration) -> anyhow::Result<()> {
+        fn revalidate(&self, _: Instant) -> anyhow::Result<()> {
             self.census()
         }
 
@@ -300,7 +308,7 @@ mod native_tests {
     /// registered supervisor, and binds `Hello` to the registered launch ID.
     #[test]
     fn actor_requires_the_registered_supervisor_before_any_byte() {
-        let (actor_end, mut service_end) = UnixStream::pair().unwrap();
+        let (actor_end, mut service_end) = armed_pair();
         let mut lanes = vec![actor_end];
         let worker = std::thread::spawn(move || {
             serve_on(
@@ -321,7 +329,7 @@ mod native_tests {
         drop(service_end);
         worker.join().unwrap().unwrap();
 
-        let (actor_end, mut service_end) = UnixStream::pair().unwrap();
+        let (actor_end, mut service_end) = armed_pair();
         let mut lanes = vec![actor_end];
         let refusing = FixtureLink {
             refuse: true,
@@ -341,7 +349,7 @@ mod native_tests {
     #[test]
     fn a_preamble_for_another_installation_or_boot_gets_no_hello() {
         for pre in [preamble(1, 9, 3), preamble(1, 2, 9)] {
-            let (actor_end, mut service_end) = UnixStream::pair().unwrap();
+            let (actor_end, mut service_end) = armed_pair();
             let mut lanes = vec![actor_end];
             let worker = std::thread::spawn(move || {
                 serve_on(
@@ -366,6 +374,11 @@ mod native_tests {
 
     /// The service side of one enrolled connection: preamble, the actor's `Hello`, `Enrolled`.
     fn enroll(service_end: &mut UnixStream, pre: [u8; PREAMBLE], body: &[u8]) {
+        enroll_until(service_end, pre, body, 0);
+    }
+
+    /// As [`enroll`], with `Enrolled`'s deadline `extend` ms past the `Hello`'s.
+    fn enroll_until(service_end: &mut UnixStream, pre: [u8; PREAMBLE], body: &[u8], extend: u64) {
         use crate::service::linux_test_installed::protocol::{Role, Session, write_frame};
         service_end.write_all(&pre).unwrap();
         let hello = read_frame(service_end).unwrap();
@@ -378,11 +391,63 @@ mod native_tests {
             .next(
                 Verb::Enrolled,
                 hello.scope,
-                hello.deadline_mono_ms,
+                hello.deadline_mono_ms + extend,
                 body.to_vec(),
             )
             .unwrap();
         write_frame(service_end, &enrolled).unwrap();
+    }
+
+    /// Fix 1/3 #5: an `Enrolled` reaching past its `Hello`'s deadline, a truncated
+    /// `Enrolled` and a lane that never connected armed all refuse before any authority
+    /// channel or issuer.
+    #[test]
+    fn the_actor_refuses_an_extended_truncated_or_unarmed_enrollment() {
+        let mut body = 9u64.to_le_bytes().to_vec();
+        body.extend_from_slice(&[2; 16]);
+        body.extend_from_slice(b"owner");
+        for case in ["extended", "truncated", "unarmed"] {
+            let (actor_end, mut service_end) = if case == "unarmed" {
+                UnixStream::pair().unwrap()
+            } else {
+                armed_pair()
+            };
+            let (authority, mut authority_far) = armed_pair();
+            let mut lanes = vec![authority, actor_end];
+            let worker = std::thread::spawn(move || {
+                serve_on(
+                    &FixtureLink::default(),
+                    Path::new("/unused-runtime"),
+                    move || lanes.pop().ok_or_else(|| anyhow::anyhow!("no lane")),
+                )
+            });
+            match case {
+                "extended" => enroll_until(&mut service_end, preamble(1, 2, 3), &body, 1),
+                "truncated" => {
+                    service_end.write_all(&preamble(1, 2, 3)).unwrap();
+                    let _ = read_frame(&mut service_end).unwrap();
+                    service_end.write_all(&[0]).unwrap();
+                    drop(service_end);
+                }
+                _ => {
+                    service_end
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut rest = Vec::new();
+                    assert_eq!(service_end.read_to_end(&mut rest).unwrap(), 0);
+                }
+            }
+            assert!(worker.join().unwrap().is_err(), "{case}");
+            let mut byte = [0; 1];
+            authority_far
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(
+                authority_far.read(&mut byte).unwrap(),
+                0,
+                "no authority channel or issuer ({case})"
+            );
+        }
     }
 
     /// After `Enrolled` the actor connects its authority channel and then its control lane,
@@ -402,9 +467,9 @@ mod native_tests {
                 "another installation or boot",
             ),
         ] {
-            let (actor_end, mut service_end) = UnixStream::pair().unwrap();
-            let (authority, mut authority_far) = UnixStream::pair().unwrap();
-            let (control, mut control_far) = UnixStream::pair().unwrap();
+            let (actor_end, mut service_end) = armed_pair();
+            let (authority, mut authority_far) = armed_pair();
+            let (control, mut control_far) = armed_pair();
             let mut lanes = vec![control, authority, actor_end];
             let worker = std::thread::spawn(move || {
                 serve_on(

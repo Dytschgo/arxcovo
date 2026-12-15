@@ -10,9 +10,9 @@ use crate::service::linux_test_installed::{
     peer::{AUTH_REPLY, Sender},
     protocol::Scope,
 };
-use rustix::process::{getgid, getuid};
+use rustix::process::{PidfdFlags, getgid, getpid, getuid, pidfd_open};
 use std::{
-    os::fd::BorrowedFd,
+    os::fd::{BorrowedFd, OwnedFd},
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -46,6 +46,11 @@ struct Fixture {
     retired: Arc<AtomicBool>,
     lanes: Arc<AtomicUsize>,
     installation: Option<[u8; 16]>,
+    /// Manager checks so far; the pair is withdrawn from the `withdraw_from`-th on.
+    revalidations: Arc<AtomicUsize>,
+    withdraw_from: Option<usize>,
+    /// Retirement kills but reports a failure.
+    retire_fails: bool,
 }
 
 struct FixturePair(Fixture);
@@ -68,7 +73,7 @@ impl PairAuthority for FixturePair {
         }
     }
 
-    fn check_lane(&mut self, socket: BorrowedFd<'_>, _: Duration) -> Result<()> {
+    fn check_lane(&mut self, socket: BorrowedFd<'_>, _: Instant) -> Result<OwnedFd> {
         self.0.lanes.fetch_add(1, Ordering::SeqCst);
         ensure!(
             !self.0.refuse_lane.load(Ordering::SeqCst),
@@ -78,16 +83,27 @@ impl PairAuthority for FixturePair {
             crate::service::linux_test_installed::peer::wire::peer_credentials(socket)? == me(),
             "fixture peer"
         );
+        Ok(pidfd_open(getpid(), PidfdFlags::empty())?)
+    }
+
+    fn check_pidfd(&mut self, _: BorrowedFd<'_>) -> Result<()> {
+        ensure!(!self.0.retired.load(Ordering::SeqCst), "retired pair");
         Ok(())
     }
 
-    fn revalidate(&mut self, _: Duration) -> Result<()> {
+    fn revalidate(&mut self, _: Instant) -> Result<()> {
+        let n = self.0.revalidations.fetch_add(1, Ordering::SeqCst) + 1;
         ensure!(!self.0.retired.load(Ordering::SeqCst), "retired pair");
+        ensure!(
+            self.0.withdraw_from.is_none_or(|from| n < from),
+            "fixture pair withdrawn"
+        );
         Ok(())
     }
 
     fn retire(&mut self) -> Result<()> {
         self.0.retired.store(true, Ordering::SeqCst);
+        ensure!(!self.0.retire_fails, "fixture retire failure");
         Ok(())
     }
 }
@@ -133,6 +149,15 @@ fn hello(
     invocation: [u8; 16],
     replay: Option<&Frame>,
 ) -> Option<(UnixStream, Session, Frame)> {
+    hello_scoped(socket, invocation, replay, Scope::default())
+}
+
+fn hello_scoped(
+    socket: &Path,
+    invocation: [u8; 16],
+    replay: Option<&Frame>,
+    scope: Scope,
+) -> Option<(UnixStream, Session, Frame)> {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -142,7 +167,7 @@ fn hello(
     let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, invocation)).unwrap();
     let deadline = clock().sample().unwrap().release().monotonic_ms + 5_000;
     let frame = session
-        .next(Verb::Hello, Scope::default(), deadline, Vec::new())
+        .next(Verb::Hello, scope, deadline, Vec::new())
         .unwrap();
     write_frame(&mut stream, replay.unwrap_or(&frame)).unwrap();
     Some((stream, session, frame))
@@ -186,6 +211,7 @@ fn accept(
         Box::new(FixturePair(fixture.clone())),
         deployment,
         &AtomicBool::new(false),
+        Ok,
     )
 }
 
@@ -263,7 +289,12 @@ struct Seen {
 
 /// A full actor: request lane, authority channel, control lane, one `ARXAUTH1` request,
 /// then everything until the service closes the request lane.
-fn full_actor(socket: &Path, auth_request: [u8; 33], got: &mpsc::Sender<()>) -> Seen {
+fn full_actor(
+    socket: &Path,
+    auth_request: [u8; 33],
+    go: &mpsc::Receiver<()>,
+    got: &mpsc::Sender<()>,
+) -> Seen {
     let (mut stream, mut session, greeting) = hello(socket, LAUNCH, None).unwrap();
     let body = enrolled(&mut stream, &mut session).expect("Enrolled");
     let mut authority = UnixStream::connect(socket).unwrap();
@@ -276,7 +307,9 @@ fn full_actor(socket: &Path, auth_request: [u8; 33], got: &mpsc::Sender<()>) -> 
         again, body,
         "the control lane is enrolled into the same session"
     );
-    authority.write_all(&auth_request).unwrap();
+    go.recv().unwrap();
+    // A closed channel may refuse the write; the actor then reads nothing.
+    let _ = authority.write_all(&auth_request);
     let mut auth = Vec::new();
     let _ = (&authority)
         .take(u64::try_from(AUTH_REPLY).unwrap())
@@ -301,27 +334,56 @@ fn grant_request(verb: u8) -> [u8; 33] {
 
 /// Runs one full provisional session and its refused join.
 fn provisional(base: &Path, auth_request: [u8; 33]) -> (Seen, Vec<u8>, Fixture) {
+    let fixture = Fixture::default();
+    let (seen, record, refused) =
+        provisional_with(base, auth_request, &fixture, &AtomicBool::new(false), || {});
+    assert!(!refused.contains("cleanup failed"), "{refused}");
+    (seen, record, fixture)
+}
+
+/// Runs one full provisional session over `fixture` inside `accept_registered`: `during`
+/// runs after publication and before the actor's grant read, then the join is refused.
+/// Returns what the actor saw, the record and the refusal with its cleanup chain.
+fn provisional_with(
+    base: &Path,
+    auth_request: [u8; 33],
+    fixture: &Fixture,
+    stop: &AtomicBool,
+    during: impl FnOnce(),
+) -> (Seen, Vec<u8>, String) {
     let route = route(base);
     let path = socket(base);
     let (tx, rx) = mpsc::channel();
-    let actor = thread::spawn(move || full_actor(&path, auth_request, &tx));
-    let fixture = Fixture::default();
-    let session = accept(&route, &fixture, &|| Ok(LIVE)).unwrap();
-    assert_eq!(
-        fixture.lanes.load(Ordering::SeqCst),
-        3,
-        "every lane authenticated"
-    );
-    let record = std::fs::read(record(base)).unwrap();
-    rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let refused = session.join_issuer_ready().err().unwrap();
-    assert!(refused.to_string().contains("C5"), "{refused}");
+    let (go, wait) = mpsc::channel();
+    let actor = thread::spawn(move || full_actor(&path, auth_request, &wait, &tx));
+    let refused = route
+        .accept_registered(
+            Box::new(FixturePair(fixture.clone())),
+            &|| Ok(LIVE),
+            stop,
+            |session| {
+                assert_eq!(
+                    fixture.lanes.load(Ordering::SeqCst),
+                    3,
+                    "every lane authenticated"
+                );
+                during();
+                go.send(()).unwrap();
+                rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                session.join_issuer_ready()
+            },
+        )
+        .err()
+        .unwrap();
+    let refused = format!("{refused:#}");
+    assert!(refused.contains("C5"), "{refused}");
     assert!(
         fixture.retired.load(Ordering::SeqCst),
         "join retires the pair"
     );
+    let record = std::fs::read(record(base)).unwrap();
     drop(route);
-    (actor.join().unwrap(), record, fixture)
+    (actor.join().unwrap(), record, refused)
 }
 
 #[test]
@@ -366,9 +428,150 @@ fn the_responder_serves_only_exact_grant_reads() {
     with_argument[20] = 1;
     for request in [grant_request(2), grant_request(9), with_argument] {
         let tmp = crate::service::application::tests::private_temp();
-        let (seen, _, _) = provisional(tmp.path(), request);
+        let fixture = Fixture::default();
+        let (seen, _, refused) = provisional_with(
+            tmp.path(),
+            request,
+            &fixture,
+            &AtomicBool::new(false),
+            || {},
+        );
         assert!(seen.auth.is_empty(), "the channel closes: {:?}", request[0]);
+        assert!(
+            refused.contains("grant responder") && refused.contains("not an exact grant read"),
+            "the worker's refusal is returned: {refused}"
+        );
     }
+}
+
+/// Fix 1/3 #1: the grant worker revalidates the live pair at receipt and again before
+/// queueing; a withdrawal at either point sends nothing and is returned by the join.
+#[test]
+fn a_pair_withdrawn_at_receipt_or_before_queueing_gets_no_grant() {
+    if getuid().is_root() {
+        return;
+    }
+    // Three publication checks, then receipt (4th) and before queueing (5th).
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    let (seen, _, refused) = provisional_with(
+        tmp.path(),
+        grant_request(1),
+        &fixture,
+        &AtomicBool::new(false),
+        || {},
+    );
+    assert_eq!(seen.auth.len(), AUTH_REPLY, "{refused}");
+    assert_eq!(fixture.revalidations.load(Ordering::SeqCst), 5);
+    assert!(!refused.contains("cleanup failed"), "{refused}");
+    for (from, at) in [(4, "at receipt"), (5, "before queueing")] {
+        let tmp = crate::service::application::tests::private_temp();
+        let fixture = Fixture {
+            withdraw_from: Some(from),
+            ..Fixture::default()
+        };
+        let (seen, _, refused) = provisional_with(
+            tmp.path(),
+            grant_request(1),
+            &fixture,
+            &AtomicBool::new(false),
+            || {},
+        );
+        assert!(seen.auth.is_empty(), "no grant {at}");
+        assert!(
+            refused.contains(at) && refused.contains("fixture pair withdrawn"),
+            "{at}: {refused}"
+        );
+    }
+}
+
+/// Fix 1/3 #1: the opening's stop reaches an idle grant worker, which ends without
+/// serving a later read.
+#[test]
+fn a_stop_while_idle_ends_the_grant_worker() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    let stop = AtomicBool::new(false);
+    let (seen, _, refused) =
+        provisional_with(tmp.path(), grant_request(1), &fixture, &stop, || {
+            stop.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(200));
+        });
+    assert!(seen.auth.is_empty(), "no grant after the stop");
+    assert_eq!(fixture.revalidations.load(Ordering::SeqCst), 3);
+    assert!(
+        !refused.contains("cleanup failed"),
+        "a clean end: {refused}"
+    );
+}
+
+/// Fix 1/3 #7: a failing pair retirement is returned with the refusal on every path.
+#[test]
+fn a_failing_pair_retirement_is_reported() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let route = route(tmp.path());
+    let fixture = Fixture {
+        installation: Some([9; 16]),
+        retire_fails: true,
+        ..Fixture::default()
+    };
+    let error = format!(
+        "{:#}",
+        accept(&route, &fixture, &|| Ok(LIVE)).err().unwrap()
+    );
+    assert!(
+        error.contains("does not match the route") && error.contains("fixture retire failure"),
+        "{error}"
+    );
+    drop(route);
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture {
+        retire_fails: true,
+        ..Fixture::default()
+    };
+    let (_, _, refused) = provisional_with(
+        tmp.path(),
+        grant_request(1),
+        &fixture,
+        &AtomicBool::new(false),
+        || {},
+    );
+    assert!(refused.contains("fixture retire failure"), "{refused}");
+}
+
+/// Fix 1/3 #5: a `Hello` carrying any scope enrolls nothing.
+#[test]
+fn a_scoped_hello_is_refused() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let route = route(tmp.path());
+    let path = socket(tmp.path());
+    let actor = thread::spawn(move || {
+        let scope = Scope {
+            attempt: 1,
+            ..Scope::default()
+        };
+        let (mut stream, mut session, _) = hello_scoped(&path, LAUNCH, None, scope)?;
+        enrolled(&mut stream, &mut session)
+    });
+    let fixture = Fixture::default();
+    let error = accept(&route, &fixture, &|| Ok(LIVE)).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("Hello carries a scope"),
+        "{error:#}"
+    );
+    drop(route);
+    assert_eq!(actor.join().unwrap(), None, "no Enrolled");
+    assert!(!record(tmp.path()).exists());
+    assert!(fixture.retired.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -487,6 +690,7 @@ fn cancelled_open_retires_its_listener_without_enrolling() {
         Box::new(FixturePair(fixture.clone())),
         &|| Ok(LIVE),
         &AtomicBool::new(true),
+        Ok,
     );
     if !getuid().is_root() {
         assert!(result.is_err_and(|error| error.to_string() == "TEST open cancelled"));

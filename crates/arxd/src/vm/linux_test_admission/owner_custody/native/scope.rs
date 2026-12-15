@@ -276,7 +276,8 @@ impl ScopeObserver for KernelScopeObserver {
         if self.authority.current_grant()? != g {
             return Err(Refusal::Binding);
         }
-        hook.at_return(self.pidfds.2.as_ref()).map_err(bind)?;
+        hook.at_return(self.pidfds.2.as_ref(), (g.epochs.0, g.epochs.1))
+            .map_err(bind)?;
         Ok(scope)
     }
     fn runtime_directory(&self) -> Result<PinnedRuntimeDir> {

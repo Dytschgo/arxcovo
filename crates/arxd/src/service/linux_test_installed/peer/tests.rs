@@ -7,6 +7,7 @@ use super::*;
 
 const LAUNCH: [u8; 16] = [0x4c; 16];
 const INVOCATION: [u8; 16] = [0x49; 16];
+const VIEW: IssuerView = ([0x10; 16], [0x11; 16]);
 
 fn context(purpose: Purpose, cutoff: Instant) -> (OperationContext, Latch) {
     let revoked = Latch::default();
@@ -16,6 +17,7 @@ fn context(purpose: Purpose, cutoff: Instant) -> (OperationContext, Latch) {
         request: [1; 16],
         attempt: [2; 16],
         purpose,
+        issuer: Some(VIEW),
     };
     let context = OperationContext::new(binding, cutoff, Arc::new(revoked.clone()));
     (context, revoked)
@@ -386,27 +388,208 @@ fn placement_is_the_exact_unit_leaf() {
 }
 
 fn status(uid: &str) -> String {
+    filtered(uid, "2", "3")
+}
+
+fn filtered(uid: &str, mode: &str, filters: &str) -> String {
     format!(
         "Name:\tarxd\nUid:\t{uid}\nGid:\t1001\t1001\t1001\t1001\nGroups:\t\nNoNewPrivs:\t1\n\
          CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n\
-         CapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\n"
+         CapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nSeccomp:\t{mode}\n\
+         Seccomp_filters:\t{filters}\n"
     )
 }
 
+const UNIT: &str = "/system.slice/arxd.service";
+const OWNER: (u32, u32) = (1000, 1001);
+
+fn actor_place() -> String {
+    format!("0::{UNIT}/actor/process\n")
+}
+
 #[test]
-fn every_actor_thread_must_keep_the_enrolled_profile() {
+fn every_actor_task_keeps_the_enrolled_profile_filter_and_placement() {
     let good = status("1000\t1000\t1000\t1000");
-    actor_threads(&[good.clone(), good.clone()], (1000, 1001)).unwrap();
-    assert!(actor_threads(&[], (1000, 1001)).is_err(), "empty roster");
+    actor_task(&good, &actor_place(), OWNER, 3, UNIT).unwrap();
     assert!(
-        actor_threads(std::slice::from_ref(&good), (1000, 1002)).is_err(),
+        actor_task(&good, &actor_place(), (1000, 1002), 3, UNIT).is_err(),
         "other IDs"
     );
     let root = status("0\t0\t0\t0");
-    assert!(
-        actor_threads(&[good, root], (1000, 1001)).is_err(),
-        "one thread changed credentials"
+    assert!(actor_task(&root, &actor_place(), OWNER, 3, UNIT).is_err());
+    // A missing or altered inherited filter refuses.
+    let owner = "1000\t1000\t1000\t1000";
+    for (mode, count) in [("0", "0"), ("1", "0"), ("2", "0"), ("2", "4"), ("2", "x")] {
+        assert!(
+            actor_task(
+                &filtered(owner, mode, count),
+                &actor_place(),
+                OWNER,
+                3,
+                UNIT
+            )
+            .is_err(),
+            "filter {mode}/{count}"
+        );
+    }
+    let no_filter_lines = good.replace("Seccomp:\t2\nSeccomp_filters:\t3\n", "");
+    assert!(actor_task(&no_filter_lines, &actor_place(), OWNER, 3, UNIT).is_err());
+    // Placement drift: another leaf, another unit or a second line.
+    for place in [
+        format!("0::{UNIT}/supervisor\n"),
+        "0::/other.service/actor/process\n".to_owned(),
+        format!("0::{UNIT}/actor/process\n0::/x\n"),
+        format!("0::{UNIT}/actor/process"),
+    ] {
+        assert!(
+            actor_task(&good, &place, OWNER, 3, UNIT).is_err(),
+            "{place:?}"
+        );
+    }
+}
+
+#[test]
+fn filter_evidence_needs_filter_mode_and_a_nonzero_count() {
+    assert_eq!(filter_evidence(&status("1\t1\t1\t1")), Some(3));
+    assert_eq!(
+        filter_evidence(&filtered("1", "1", "0")),
+        None,
+        "strict mode"
     );
+    assert_eq!(filter_evidence(&filtered("1", "2", "0")), None, "no filter");
+    let twice = format!("{}Seccomp:\t2\n", status("1"));
+    assert_eq!(filter_evidence(&twice), None, "a duplicated field");
+}
+
+#[test]
+fn a_supervisor_task_keeps_its_profile_groups_filter_and_placement() {
+    let root =
+        format!("{}Groups:\t0\n", filtered("0\t0\t0\t0", "2", "5")).replace("Groups:\t\n", "");
+    let place = format!("0::{UNIT}/supervisor\n");
+    assert_eq!(supervisor_pins(&root), Some(("0".to_owned(), 5)));
+    supervisor_task(&root, &place, true, ("0", 5), UNIT).unwrap();
+    assert!(
+        supervisor_task(&root, &place, false, ("0", 5), UNIT).is_err(),
+        "profile"
+    );
+    assert!(
+        supervisor_task(&root, &place, true, ("0 4", 5), UNIT).is_err(),
+        "groups"
+    );
+    assert!(
+        supervisor_task(&root, &place, true, ("0", 6), UNIT).is_err(),
+        "filter"
+    );
+    for drift in [
+        format!("0::{UNIT}/actor/process\n"),
+        "0::/other.service/supervisor\n".to_owned(),
+    ] {
+        assert!(
+            supervisor_task(&root, &drift, true, ("0", 5), UNIT).is_err(),
+            "{drift:?}"
+        );
+    }
+}
+
+#[test]
+fn a_roster_census_keeps_its_tids_and_refuses_churn() {
+    let tids = || Ok(vec![12, 10, 11]);
+    let mut seen = Vec::new();
+    let kept = bracketed_roster(tids, |tid| {
+        seen.push(tid);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(kept, [10, 11, 12], "every TID is kept and checked");
+    assert_eq!(seen, [10, 11, 12]);
+    // A thread appears, exits or is replaced between the two reads.
+    for after in [vec![10, 11, 12, 13], vec![10, 11], vec![10, 11, 14]] {
+        let mut reads = 0;
+        let churn = bracketed_roster(
+            || {
+                reads += 1;
+                Ok(if reads == 1 {
+                    vec![10, 11, 12]
+                } else {
+                    after.clone()
+                })
+            },
+            |_| Ok(()),
+        );
+        assert!(churn.is_err(), "{after:?}");
+    }
+    assert!(
+        bracketed_roster(|| Ok(Vec::new()), |_| Ok(())).is_err(),
+        "empty"
+    );
+    let huge: Vec<u32> = (1..=u32::try_from(ROSTER_MAX).unwrap() + 1).collect();
+    assert!(
+        bracketed_roster(|| Ok(huge.clone()), |_| Ok(())).is_err(),
+        "bound"
+    );
+    assert!(
+        bracketed_roster(tids, |tid| {
+            anyhow::ensure!(tid != 11, "one task refused");
+            Ok(())
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn a_bounded_lock_never_waits_past_its_cutoff_or_recovers_poison() {
+    let lock = Arc::new(Mutex::new(0_u8));
+    let (held, release) = std::sync::mpsc::channel::<()>();
+    let (taken, ready) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let lock = Arc::clone(&lock);
+        std::thread::spawn(move || {
+            let _stalled = lock.lock().unwrap();
+            taken.send(()).unwrap();
+            let _ = release.recv();
+        })
+    };
+    ready.recv().unwrap();
+    let started = Instant::now();
+    assert!(lock_until(&lock, Instant::now() + Duration::from_millis(30)).is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a stalled holder is bounded"
+    );
+    held.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(*lock_until(&lock, later()).unwrap(), 0);
+    let poisoned = Arc::clone(&lock);
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned.lock().unwrap();
+        panic!("poison the lock");
+    })
+    .join();
+    assert!(
+        lock_until(&lock, later()).is_err(),
+        "poison is never recovered"
+    );
+}
+
+#[test]
+fn an_operation_must_carry_its_issuer_view_and_enrollment_none() {
+    let (operation, _) = context(Purpose::Operation, later());
+    assert!(operation.binding().well_formed());
+    let mut unbound = operation.binding();
+    unbound.issuer = None;
+    let unbound = OperationContext::new(unbound, later(), Arc::new(Latch::default()));
+    assert_eq!(
+        unbound.check(Instant::now()),
+        Err(ScopeFault::Cancelled),
+        "a guest operation without its issuer view never authorizes"
+    );
+    let enrollment =
+        OperationContext::enrollment_only(LAUNCH, 7, later(), Arc::new(Latch::default()));
+    assert!(enrollment.binding().well_formed() && enrollment.binding().issuer.is_none());
+    let mut grant = [0; AUTH_PAYLOAD];
+    grant[..16].fill(0x10);
+    grant[16..32].fill(0x11);
+    assert_eq!(grant_view(&grant), VIEW);
 }
 
 #[test]

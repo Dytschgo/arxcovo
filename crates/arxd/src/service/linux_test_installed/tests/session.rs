@@ -184,3 +184,40 @@ fn a_renewal_refused_by_the_actor_is_an_error() {
     actor.join().unwrap();
     assert!(session.alive(), "a refusal is not a transport failure");
 }
+
+/// Fix 1/3 #6: each call installs its own fresh absolute deadline before its write, so a
+/// second call made after the first call's timeout has elapsed still completes, on each lane.
+#[test]
+fn a_later_call_never_inherits_an_expired_deadline() {
+    const SHORT: Duration = Duration::from_millis(300);
+    let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+    let (session, mut request, mut control) = session(&clock);
+    let actor_clock = Arc::clone(&clock);
+    let actor = thread::spawn(move || {
+        for _ in 0..2 {
+            let call = request.read(&actor_clock);
+            request.reply(&call, Verb::Status, b"\"Started\"".to_vec());
+            let push = control.read(&actor_clock);
+            control.reply(&push, Verb::Status, vec![1]);
+        }
+    });
+    for round in 0..2 {
+        if round == 1 {
+            thread::sleep(SHORT * 2);
+        }
+        let (verb, _) = session
+            .call(Verb::GuestStart, Scope::default(), Vec::new(), SHORT, None)
+            .unwrap();
+        assert_eq!(verb, Verb::Status, "request lane, round {round}");
+        let (verb, body) = session
+            .control(Verb::Grant, Scope::default(), vec![0; 101], SHORT)
+            .unwrap();
+        assert_eq!(
+            (verb, body),
+            (Verb::Status, vec![1]),
+            "control lane, round {round}"
+        );
+    }
+    actor.join().unwrap();
+    assert!(session.alive());
+}

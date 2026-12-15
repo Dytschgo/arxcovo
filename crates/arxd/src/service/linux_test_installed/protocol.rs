@@ -210,8 +210,8 @@ pub(crate) struct Session {
     next_in: u64,
     next_out: u64,
     pending: usize,
-    /// Our own unanswered requests, oldest first: `(sequence, scope)`.
-    awaiting: VecDeque<(u64, Scope)>,
+    /// Our own unanswered requests, oldest first: `(sequence, scope, deadline)`.
+    awaiting: VecDeque<(u64, Scope, u64)>,
 }
 
 impl Session {
@@ -259,7 +259,7 @@ impl Session {
         if reply {
             self.pending -= 1;
         } else {
-            self.awaiting.push_back((sequence, scope));
+            self.awaiting.push_back((sequence, scope, deadline_mono_ms));
         }
         Ok(Frame {
             verb,
@@ -271,7 +271,9 @@ impl Session {
         })
     }
 
-    /// Accepts one inbound frame at `now_mono_ms`, or refuses it with no state change.
+    /// Accepts one inbound frame at `now_mono_ms`, or refuses it with no state change. A
+    /// reply answers the oldest own request: the same scope, a deadline no later than that
+    /// request's, and received before the **request's** deadline.
     pub(crate) fn accept(&mut self, frame: &Frame, now_mono_ms: u64) -> Result<()> {
         if frame.verb.sender() == self.me {
             bail!("actor frame from own role");
@@ -287,8 +289,14 @@ impl Session {
             ensure!(
                 self.awaiting
                     .front()
-                    .is_some_and(|(_, scope)| *scope == frame.scope),
+                    .is_some_and(|(_, scope, _)| *scope == frame.scope),
                 "actor reply unsolicited or for another request"
+            );
+            ensure!(
+                self.awaiting.front().is_some_and(|(_, _, deadline)| {
+                    frame.deadline_mono_ms <= *deadline && now_mono_ms < *deadline
+                }),
+                "actor reply past its request's deadline"
             );
         } else {
             ensure!(

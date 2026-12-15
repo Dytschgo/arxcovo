@@ -316,6 +316,7 @@ impl Rig {
             deadline,
             route,
             start,
+            context: None,
         };
         self.fence.scope_request(Some(scope));
     }

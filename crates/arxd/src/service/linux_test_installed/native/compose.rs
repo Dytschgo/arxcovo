@@ -4,7 +4,7 @@
 
 use super::{
     super::{
-        authority::{ActorRoute, DeploymentNow, ProvisionalSession, RouteConfig},
+        authority::{ActorRoute, DeploymentNow, ProvisionalSession, RouteConfig, with_cleanup},
         clock::{KernelClock, PairedClock},
         grants::{self, GrantKind, GrantRegistry},
         peer::registered::PairAuthority,
@@ -179,17 +179,21 @@ impl StagedRoute {
             Ok((d.writer_epoch, d.policy_generation, d.workload_policy))
         };
         // Provisional P2 publication over the registered pair, then the `issuer-ready`
-        // join, which C3 always refuses (C5 owns it): nothing below runs in C3.
-        let joined = route
-            .accept_registered(pair, &deployment, opening_stop)
-            .and_then(ProvisionalSession::join_issuer_ready);
+        // join, which C3 always refuses (C5 owns it): nothing below runs in C3. The
+        // refusal carries every cleanup outcome (responder, pair, listener).
+        let joined = route.accept_registered(
+            pair,
+            &deployment,
+            opening_stop,
+            ProvisionalSession::join_issuer_ready,
+        );
         let session = match joined {
             Ok(session) => Arc::new(session),
             Err(error) => {
-                route
+                let listener = route
                     .retire()
-                    .context("listener cleanup incomplete after actor refusal")?;
-                return Err(error);
+                    .context("listener cleanup incomplete after actor refusal");
+                return Err(with_cleanup(error, listener));
             }
         };
         self.slot.bind(session.clone())?;
@@ -258,10 +262,7 @@ fn bind_actor_route(
     let boot = config.boot;
     match ActorRoute::bind(base, state, config, Arc::clone(clock)) {
         Ok(route) => Ok((route, boot, pair)),
-        Err(error) => {
-            let _ = pair.retire();
-            Err(error)
-        }
+        Err(error) => Err(with_cleanup(error, pair.retire())),
     }
 }
 

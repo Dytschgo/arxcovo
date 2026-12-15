@@ -279,10 +279,10 @@ pub(crate) mod native {
             clock::{KernelClock, PairedClock},
             peer::{
                 EXCHANGE_LIMIT, OperationContext, join_issuer_ready,
-                registered::{LinkAuthority, LinkFacts, budget, connect_lane},
-                wire::PeerStream,
+                registered::{LinkAuthority, LinkFacts, connect_authority, connect_lane},
+                wire::{self, PeerStream},
             },
-            protocol::{Role, Scope, Session, Verb, read_frame, write_frame},
+            protocol::{Frame, Role, Scope, Session, Verb, read_frame, write_frame},
         },
         vm::{
             BOOTSTRAP_HANDOFF_MAX, bootstrap_handoff_name,
@@ -336,8 +336,10 @@ pub(crate) mod native {
             return EXIT_REFUSED;
         };
         let (socket, owner_runtime) = actor_paths(Path::new(INSTALLED));
+        // Every lane arms `SO_PASSCRED` before `connect`, so even an immediate preamble
+        // carries credentials.
         match serve_on(&**link, &owner_runtime, || {
-            Ok(UnixStream::connect(&socket)?)
+            Ok(wire::connect_armed(&socket)?)
         }) {
             Ok(()) => 0,
             Err(_) => EXIT_UNAVAILABLE,
@@ -354,10 +356,22 @@ pub(crate) mod native {
     /// The service's preamble, the actor session, and the `Enrolled` body of one connection.
     type Enrollment = ([u8; PREAMBLE], Session, Vec<u8>);
 
+    /// Reads the service's answer to `Hello`: `None` only for a clean end before its first
+    /// byte (the service refused without effect). Any read error, a partial frame or a
+    /// malformed one refuses; a read error is never a clean end.
+    fn answer(stream: &mut PeerStream) -> Result<Option<Frame>> {
+        let mut first = [0; 1];
+        if stream.read(&mut first)? == 0 {
+            return Ok(None);
+        }
+        read_frame(&mut (&first[..]).chain(&mut *stream)).map(Some)
+    }
+
     /// One enrolled lane, already authenticated as the registered supervisor before any
     /// byte: the preamble must name the registered installation and boot, then `Hello` is
-    /// bound to the registered launch ID (never the manager invocation) and `Enrolled` read.
-    /// `None` when the service closes before `Enrolled` (no effect).
+    /// bound to the registered launch ID (never the manager invocation) and `Enrolled` read,
+    /// whose deadline may not extend beyond `Hello`'s. `None` only when the service closes
+    /// cleanly before `Enrolled` (no effect).
     fn handshake(
         stream: &mut PeerStream,
         facts: &LinkFacts,
@@ -377,7 +391,7 @@ pub(crate) mod native {
             .ok_or_else(|| anyhow::anyhow!("hello deadline overflow"))?;
         let hello = session.next(Verb::Hello, Scope::default(), deadline, Vec::new())?;
         write_frame(stream, &hello)?;
-        let Ok(enrolled) = read_frame(stream) else {
+        let Some(enrolled) = answer(stream)? else {
             return Ok(None);
         };
         session.accept(&enrolled, now()?)?;
@@ -385,13 +399,18 @@ pub(crate) mod native {
             enrolled.verb == Verb::Enrolled,
             "service did not enroll the actor"
         );
+        ensure!(
+            enrolled.deadline_mono_ms <= deadline && enrolled.scope == Scope::default(),
+            "Enrolled extends beyond Hello"
+        );
         stream.set_until(None);
         Ok(Some((pre, session, enrolled.body)))
     }
 
     /// Authenticates and enrolls the request lane, connects the dedicated authority channel
-    /// and the control lane (each peer checked as the registered supervisor before any
-    /// byte; the control lane must be enrolled into the same session), opens the issuer
+    /// and the control lane (every socket armed before `connect` and fully validated at
+    /// connect, the manager included, before any byte, with its original peer pidfd
+    /// retained; the control lane must be enrolled into the same session), opens the issuer
     /// under a bounded enrollment-only context, and then refuses at `issuer-ready`: neither
     /// dispatch, guest custody, the qualifier host nor the control reader starts in C3.
     pub(super) fn serve_on(
@@ -410,8 +429,8 @@ pub(crate) mod native {
             installation == facts.installation,
             "Enrolled names another installation"
         );
-        let authority = connect()?;
-        drop(link.check_lane(authority.as_fd())?);
+        let (authority, authority_peer) =
+            connect_authority(link, connect()?, Instant::now() + IO_DEADLINE)?;
         let mut control = connect_lane(link, connect()?, Instant::now() + IO_DEADLINE)?;
         let (lane_pre, lane, lane_enrolled) =
             handshake(&mut control, &facts, &clock)?.context("control lane was not enrolled")?;
@@ -419,7 +438,8 @@ pub(crate) mod native {
             lane_pre[16..] == pre[16..] && lane_enrolled == enrolled,
             "control lane enrolled a different session"
         );
-        link.revalidate(budget(Instant::now() + IO_DEADLINE)?)?;
+        link.revalidate(Instant::now() + IO_DEADLINE)?;
+        link.check_pidfd(authority_peer.as_fd())?;
         let issuer = {
             let context = OperationContext::enrollment_only(
                 facts.launch_id,
@@ -432,7 +452,8 @@ pub(crate) mod native {
                 .map_err(|fault| anyhow::anyhow!("issuer scope: {fault:?}"))?;
             open_issuer(stream.get_ref(), &authority)?
         };
-        link.revalidate(budget(Instant::now() + IO_DEADLINE)?)?;
+        link.revalidate(Instant::now() + IO_DEADLINE)?;
+        link.check_pidfd(authority_peer.as_fd())?;
         join_issuer_ready()?;
         let owner = (
             rustix::process::getuid().as_raw(),

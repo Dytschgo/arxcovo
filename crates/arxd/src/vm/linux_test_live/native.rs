@@ -83,6 +83,8 @@ impl NativeGuestCustody {
             deadline: request.deadline().into_std(),
             route,
             start,
+            // The operation context entered by the guest dispatcher (C4), if any.
+            context: crate::service::linux_test_installed::peer::OperationContext::current(),
         }
     }
 

@@ -3,18 +3,26 @@
 //! **Unverified on real hardware.**
 //!
 //! - [`PairAuthority`] / [`accept_lane`]: the supervisor authenticates every accepted lane
-//!   (request, authority, control) **before any protocol byte**: `SO_PASSCRED` armed, the
-//!   peer's `SO_PEERCRED` and `SO_PEERPIDFD` are the registered birth child as the owner, the
-//!   manager confirms both original handles, and the pair's live self-census holds.
-//! - [`LinkAuthority`] / [`connect_lane`]: the actor's mirror on each connect.
-//! - [`ChannelLink`]: `installed.rs`'s `Channel` validity. It arms `SO_PASSCRED` on the
-//!   dedicated authority socket at connect, binds the registration generation, and gives each
-//!   `exchange` one absolute cutoff captured before the mutex wait, credential-checked spans,
-//!   and checks before writing and after the last byte. A failed or abandoned exchange
-//!   retires the channel (latch and shutdown) before its mutex unlocks.
+//!   (request, authority, control) **before any protocol byte**: `SO_PASSCRED` was armed on
+//!   the listener before `listen` (inherited, read back here), the peer's `SO_PEERCRED` and
+//!   `SO_PEERPIDFD` are the registered birth child as the owner, the manager confirms both
+//!   original handles, and the pair's live self-census holds. The lane keeps that original
+//!   peer pidfd.
+//! - [`LinkAuthority`] / [`connect_lane`] / [`connect_authority`]: the actor's mirror on
+//!   each connect, every lane (the dedicated authority socket included) armed before
+//!   `connect` and fully validated by the manager at connect.
+//! - [`ChannelLink`]: `installed.rs`'s `Channel` validity. It requires `SO_PASSCRED` on the
+//!   dedicated authority socket before any traffic, retains both sockets' original peer
+//!   pidfds, binds the registration generation and pins the issuer view of its first
+//!   verified grant. Each `exchange` shortens the operation's **shared** cutoff to
+//!   `min(enclosing, entry + 2 s)` before the mutex wait, re-queries the manager under that
+//!   same absolute cutoff, uses credential-checked spans, and re-checks the original context
+//!   after its last census. A failed or abandoned exchange retires the channel (latch and
+//!   shutdown) before its mutex unlocks.
 //! - [`ScopeSource`] / [`ScopeHook`]: `scope.rs`'s protected evidence source. The service
 //!   sample comes from authenticated registration evidence and the retained original peer
-//!   pidfd, never from cross-UID procfs.
+//!   pidfd, never from cross-UID procfs. Scope return binds the observed issuer view and
+//!   re-checks the original context after its final census.
 //!
 //! Production has no unregistered fallback: without a published link both hooks refuse.
 //! Only `#[cfg(test)]` builds accept a socket-only channel so the frozen socketpair tests
@@ -22,11 +30,12 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    EXCHANGE_LIMIT, Latch, OperationContext, PayloadFault, Revocation, Sender, payload_fault,
-    shortened,
+    EXCHANGE_LIMIT, IssuerView, Latch, OperationContext, PayloadFault, Revocation, Sender,
+    VERB_GRANT, grant_view, payload_fault, shortened,
     wire::{self, PeerStream, SpanIo},
 };
 use anyhow::{Context, Result, ensure};
+use arxcovo_b1::net;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     os::{
@@ -41,6 +50,16 @@ use std::{
 pub(crate) const MANAGER_BUDGET: Duration = Duration::from_secs(2);
 /// The lock-wait slice of a bounded authority mutex acquisition.
 const LOCK_SLICE: Duration = Duration::from_millis(1);
+
+/// `fresh` (a peer pidfd just taken from a socket) names the same task as the retained
+/// original `held`.
+fn same_task(fresh: &OwnedFd, held: BorrowedFd<'_>) -> Result<()> {
+    ensure!(
+        net::pidfd_identity(fresh)? == net::pidfd_identity(held)?,
+        "lane peer is not the original task"
+    );
+    Ok(())
+}
 
 /// The remaining budget before `until`, capped by [`MANAGER_BUDGET`].
 pub(crate) fn budget(until: Instant) -> Result<Duration> {
@@ -101,21 +120,28 @@ impl PairFacts {
     }
 }
 
-/// The supervisor's registered pair as the authority over its P2 lanes.
-pub(crate) trait PairAuthority {
+/// The supervisor's registered pair as the authority over its P2 lanes. Every check runs
+/// under the caller's absolute cutoff; none may block past it.
+pub(crate) trait PairAuthority: Send {
     fn facts(&self) -> PairFacts;
     /// Authenticates one accepted lane socket before any protocol byte: the live birth
     /// child as the owner (credentials and original pidfd), the manager answer for both
-    /// original handles, and the pair's self-census.
-    fn check_lane(&mut self, socket: BorrowedFd<'_>, budget: Duration) -> Result<()>;
-    /// Fresh manager validity and the pair's self-census (publication, issuer return, P3).
-    fn revalidate(&mut self, budget: Duration) -> Result<()>;
-    /// Kills, drains and reaps the actor subtree and invalidates the pair. Idempotent.
+    /// original handles, and the pair's self-census. Returns the lane's original peer
+    /// pidfd, which the lane retains.
+    fn check_lane(&mut self, socket: BorrowedFd<'_>, until: Instant) -> Result<OwnedFd>;
+    /// A retained lane pidfd still names the live birth child.
+    fn check_pidfd(&mut self, pidfd: BorrowedFd<'_>) -> Result<()>;
+    /// Fresh manager validity and the pair's self-census (publication, grant receipt and
+    /// queueing, issuer return, P3).
+    fn revalidate(&mut self, until: Instant) -> Result<()>;
+    /// Kills, drains and reaps the actor subtree and invalidates the pair. Idempotent;
+    /// a cleanup step that could not be proven is returned, never dropped.
     fn retire(&mut self) -> Result<()>;
 }
 
-/// Accepts one lane of the registered pair: `SO_PASSCRED` first, then the full check, all
-/// before any protocol byte and within `until`.
+/// Accepts one lane of the registered pair: `SO_PASSCRED` already armed (inherited from the
+/// listener, which armed it before `listen`), then the full check, all before any protocol
+/// byte and within `until`. The lane keeps its original peer pidfd.
 ///
 /// # Errors
 ///
@@ -126,10 +152,10 @@ pub(crate) fn accept_lane(
     until: Instant,
 ) -> Result<PeerStream> {
     ensure!(Instant::now() < until, "lane deadline");
-    wire::arm_credentials(&stream).context("lane SO_PASSCRED")?;
-    pair.check_lane(stream.as_fd(), budget(until)?)?;
+    wire::require_armed(&stream).context("lane SO_PASSCRED")?;
+    let peer = pair.check_lane(stream.as_fd(), until)?;
     ensure!(Instant::now() < until, "lane deadline");
-    let mut stream = PeerStream::arm(stream, pair.facts().child)?;
+    let mut stream = PeerStream::adopt(stream, pair.facts().child, peer)?;
     stream.set_until(Some(until));
     Ok(stream)
 }
@@ -181,18 +207,33 @@ pub(crate) trait LinkAuthority: Send + Sync {
     fn check_lane(&self, socket: BorrowedFd<'_>) -> Result<OwnedFd>;
     /// `pidfd` is live and names the registered supervisor task.
     fn check_pidfd(&self, pidfd: BorrowedFd<'_>) -> Result<()>;
-    /// The live self-census: threads, IDs and profile, placement and leaf pin, both
+    /// The live self-census: a bracketed task roster (IDs, groups, five masks,
+    /// `NoNewPrivs`, inherited filter and placement of every task), the leaf pin, both
     /// monitors, the generation object and the registration channel. No bus I/O.
     fn census(&self) -> Result<()>;
-    /// Fresh manager validity under `budget`, then [`Self::census`].
-    fn revalidate(&self, budget: Duration) -> Result<()>;
+    /// Fresh manager validity, then [`Self::census`], all before the absolute `until`:
+    /// contention for the manager connection counts against the same cutoff.
+    fn revalidate(&self, until: Instant) -> Result<()>;
     /// The generation's revocation state (C3: the link's own latch).
     fn revocation(&self) -> Arc<dyn Revocation>;
     /// Permanently invalidates the generation.
     fn invalidate(&self);
 }
 
-/// Connects one actor lane: `SO_PASSCRED` first, then the full check, before any byte.
+/// The full connect-time check of one actor socket, armed before `connect`: the live
+/// registered supervisor (credentials and original pidfd) and fresh manager validity, before
+/// any byte and within `until`. Returns the original peer pidfd, which the caller retains.
+fn connect_check(link: &dyn LinkAuthority, stream: &UnixStream, until: Instant) -> Result<OwnedFd> {
+    ensure!(Instant::now() < until, "lane deadline");
+    wire::require_armed(stream).context("lane SO_PASSCRED before connect")?;
+    let peer = link.check_lane(stream.as_fd())?;
+    link.revalidate(until)?;
+    link.check_pidfd(peer.as_fd())?;
+    ensure!(Instant::now() < until, "lane deadline");
+    Ok(peer)
+}
+
+/// Connects one actor preamble lane (request or control).
 ///
 /// # Errors
 ///
@@ -202,14 +243,26 @@ pub(crate) fn connect_lane(
     stream: UnixStream,
     until: Instant,
 ) -> Result<PeerStream> {
-    ensure!(Instant::now() < until, "lane deadline");
-    wire::arm_credentials(&stream).context("lane SO_PASSCRED")?;
-    drop(link.check_lane(stream.as_fd())?);
-    link.revalidate(budget(until)?)?;
-    ensure!(Instant::now() < until, "lane deadline");
-    let mut stream = PeerStream::arm(stream, link.facts().supervisor)?;
+    let peer = connect_check(link, &stream, until)?;
+    let mut stream = PeerStream::adopt(stream, link.facts().supervisor, peer)?;
     stream.set_until(Some(until));
     Ok(stream)
+}
+
+/// Connects the dedicated authority socket with the same full check as a preamble lane,
+/// the manager included. Its traffic is `installed.rs`'s; the original peer pidfd is
+/// returned for the caller to retain for the channel's whole life.
+///
+/// # Errors
+///
+/// As [`connect_lane`].
+pub(crate) fn connect_authority(
+    link: &dyn LinkAuthority,
+    stream: UnixStream,
+    until: Instant,
+) -> Result<(UnixStream, OwnedFd)> {
+    let peer = connect_check(link, &stream, until)?;
+    Ok((stream, peer))
 }
 
 /// The process's one registration identity. It holds the immutable registered link only,
@@ -274,45 +327,73 @@ fn refused<E>(_: E) -> Refused {
 pub(crate) struct ChannelLink {
     link: Option<Arc<dyn LinkAuthority>>,
     sender: Sender,
+    /// The original peer pidfds of the authority and request sockets, retained for the
+    /// channel's whole life (registered channels only).
+    peers: Option<[OwnedFd; 2]>,
+    /// The issuer view the channel's first verified grant named; every later grant and
+    /// every guest operation context must name the same one.
+    view: OnceLock<IssuerView>,
     retire: OwnedFd,
     latch: Latch,
 }
 
 impl ChannelLink {
-    /// Binds the authority socket: `SO_PASSCRED` before application traffic, the same live
-    /// kernel peer on both sockets, and (with a published link) both sockets' original peer
-    /// pidfds naming the registered supervisor. Production refuses without a link.
+    /// Binds the authority socket: `SO_PASSCRED` armed before any traffic (before `connect`
+    /// on a registered actor), the same live kernel peer on both sockets, and (with a
+    /// published link) both sockets' original peer pidfds naming the registered supervisor,
+    /// retained. Production refuses without a link.
     ///
     /// # Errors
     ///
     /// Any failed step.
     pub(crate) fn bind(authority: &UnixStream, request: &UnixStream) -> Result<Self, Refused> {
-        wire::arm_credentials(authority).map_err(refused)?;
+        let link = registered_link();
+        if link.is_some() {
+            wire::require_armed(authority).map_err(refused)?;
+        } else {
+            // Only `#[cfg(test)]` socketpairs reach here (production refuses below).
+            wire::arm_credentials(authority).map_err(refused)?;
+        }
         let sender = wire::peer_credentials(authority).map_err(refused)?;
         if wire::peer_credentials(request).map_err(refused)? != sender {
             return Err(Refused);
         }
-        let link = registered_link();
-        match &link {
+        let peers = match &link {
             Some(link) => {
                 if link.facts().supervisor != sender {
                     return Err(Refused);
                 }
-                drop(link.check_lane(authority.as_fd()).map_err(refused)?);
-                drop(link.check_lane(request.as_fd()).map_err(refused)?);
+                let peers = [
+                    link.check_lane(authority.as_fd()).map_err(refused)?,
+                    link.check_lane(request.as_fd()).map_err(refused)?,
+                ];
                 link.census().map_err(refused)?;
+                Some(peers)
             }
             #[cfg(test)]
-            None => {}
+            None => None,
             #[cfg(not(test))]
             None => return Err(Refused),
-        }
+        };
         Ok(Self {
             link,
             sender,
+            peers,
+            view: OnceLock::new(),
             retire: authority.as_fd().try_clone_to_owned().map_err(refused)?,
             latch: Latch::default(),
         })
+    }
+
+    /// An operation's issuer view against the channel's pinned one: issuer-open's
+    /// enrollment-only context (`None`) may pin it; a guest operation needs it pinned and
+    /// equal.
+    fn issuer_bound(&self, issuer: Option<IssuerView>) -> bool {
+        match (issuer, self.view.get()) {
+            (None, _) => true,
+            (Some(want), Some(pinned)) => want == *pinned,
+            (Some(_), None) => false,
+        }
     }
 
     /// Latches and shuts the channel down; needs no mutex.
@@ -322,9 +403,11 @@ impl ChannelLink {
     }
 
     /// Starts one exchange **before** the mutex wait: the original binding, verb, argument
-    /// and one absolute cutoff `min(enclosing, entry + 2 s)`. With a registered link the
-    /// operation's entered context is required and the manager is re-queried here, never
-    /// under the authority mutex.
+    /// and one absolute cutoff. With an entered context the context's **shared** cutoff is
+    /// shortened to `min(enclosing, entry + 2 s)`, so nested exchanges stay inside one
+    /// operation budget. With a registered link the operation's entered context is required
+    /// and the manager is re-queried here under that same cutoff, never under the
+    /// authority mutex.
     ///
     /// # Errors
     ///
@@ -333,11 +416,8 @@ impl ChannelLink {
     pub(crate) fn begin(&self, verb: u8, arg: [u8; 16]) -> Result<PendingExchange<'_>, Refused> {
         let entry = Instant::now();
         let context = OperationContext::current();
-        let cutoff = shortened(
-            context.as_ref().map(OperationContext::cutoff),
-            entry,
-            EXCHANGE_LIMIT,
-        );
+        let own = shortened(None, entry, EXCHANGE_LIMIT);
+        let cutoff = context.as_ref().map_or(own, |context| context.shorten(own));
         let pending = PendingExchange {
             channel: self,
             cutoff,
@@ -374,11 +454,13 @@ impl<'c> PendingExchange<'c> {
             let context = self.context.as_ref().ok_or(Refused)?;
             let facts = link.facts();
             let binding = context.binding();
-            if (binding.registration, binding.generation) != (facts.launch_id, facts.generation) {
+            if (binding.registration, binding.generation) != (facts.launch_id, facts.generation)
+                || !self.channel.issuer_bound(binding.issuer)
+            {
                 return Err(Refused);
             }
-            let left = self.cutoff.saturating_duration_since(Instant::now());
-            link.revalidate(left.min(MANAGER_BUDGET)).map_err(refused)?;
+            link.revalidate(self.cutoff).map_err(refused)?;
+            context.check(Instant::now()).map_err(refused)?;
         }
         (Instant::now() < self.cutoff).then_some(()).ok_or(Refused)
     }
@@ -469,10 +551,18 @@ impl<'s> ArmedExchange<'_, 's> {
             }
         }
         if let Some(link) = &self.channel.link {
-            for peer in peers {
-                drop(link.check_lane(peer).map_err(refused)?);
+            let held = self.channel.peers.as_ref().ok_or(Refused)?;
+            for (peer, held) in peers.into_iter().zip(held) {
+                let fresh = link.check_lane(peer).map_err(refused)?;
+                link.check_pidfd(held.as_fd()).map_err(refused)?;
+                same_task(&fresh, held.as_fd()).map_err(refused)?;
             }
             link.census().map_err(refused)?;
+        }
+        // The original context and cutoff, again after the last observation.
+        if let Some(context) = &self.context {
+            context.expect_current().map_err(refused)?;
+            context.check(Instant::now()).map_err(refused)?;
         }
         (Instant::now() < self.cutoff).then_some(()).ok_or(Refused)
     }
@@ -503,9 +593,27 @@ impl<'s> ArmedExchange<'_, 's> {
         if let Some(fault) = payload_fault(self.verb, payload, invocations) {
             return Err(fault);
         }
+        if self.verb == VERB_GRANT {
+            self.pin_view(grant_view(payload))
+                .map_err(|_| PayloadFault::Binding)?;
+        }
         self.live(request).map_err(|_| PayloadFault::Binding)?;
         self.done = true;
         Ok(())
+    }
+
+    /// A verified grant names the channel's pinned issuer view (the first one pins it) and
+    /// the operation's own, when it carries one.
+    fn pin_view(&self, view: IssuerView) -> Result<(), Refused> {
+        let bound = self
+            .context
+            .as_ref()
+            .and_then(|context| context.binding().issuer);
+        if bound.is_some_and(|want| want != view) {
+            return Err(Refused);
+        }
+        let pinned = self.channel.view.get_or_init(|| view);
+        (*pinned == view).then_some(()).ok_or(Refused)
     }
 }
 
@@ -597,7 +705,8 @@ impl ScopeSource {
 
 /// The scope-return hook of `observe_live_scope`: the context entered at its start must
 /// still be the current one and valid when it returns; a registered source also needs a
-/// context and a fresh census.
+/// context bound to the registration, generation and the observed issuer view, and a fresh
+/// census, after which the original context is checked once more.
 pub(crate) struct ScopeHook(Option<OperationContext>);
 
 impl ScopeHook {
@@ -605,22 +714,32 @@ impl ScopeHook {
         Self(OperationContext::current())
     }
 
+    /// `view` is the issuer view the returning scope observed (its grant's enrollment and
+    /// issuer epoch).
+    ///
     /// # Errors
     ///
-    /// A missing, replaced or invalid context, or a failed census.
-    pub(crate) fn at_return(&self, source: Option<&ScopeSource>) -> Result<(), Refused> {
-        if let Some(context) = &self.0 {
-            context.expect_current().map_err(refused)?;
-            context.check(Instant::now()).map_err(refused)?;
-        }
+    /// A missing, replaced or invalid context, another issuer view, or a failed census.
+    pub(crate) fn at_return(
+        &self,
+        source: Option<&ScopeSource>,
+        view: IssuerView,
+    ) -> Result<(), Refused> {
         if let Some(source) = source {
             let context = self.0.as_ref().ok_or(Refused)?;
             let facts = source.0.facts();
             let binding = context.binding();
-            if (binding.registration, binding.generation) != (facts.launch_id, facts.generation) {
+            if (binding.registration, binding.generation) != (facts.launch_id, facts.generation)
+                || binding.issuer.is_some_and(|want| want != view)
+            {
                 return Err(Refused);
             }
             source.0.census().map_err(refused)?;
+        }
+        // The original context and cutoff, after the final census.
+        if let Some(context) = &self.0 {
+            context.expect_current().map_err(refused)?;
+            context.check(Instant::now()).map_err(refused)?;
         }
         Ok(())
     }

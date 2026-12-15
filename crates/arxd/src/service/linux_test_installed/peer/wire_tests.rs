@@ -10,12 +10,35 @@ use std::{
     time::Duration,
 };
 
+/// A lane armed before traffic and adopted for `sender`, as the authorities adopt one.
+fn adopted(stream: UnixStream, sender: Sender) -> PeerStream {
+    arm_credentials(&stream).unwrap();
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::getpid(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
+    PeerStream::adopt(stream, sender, pidfd).unwrap()
+}
+
 fn me() -> Sender {
     Sender {
         pid: std::process::id(),
         uid: rustix::process::getuid().as_raw(),
         gid: rustix::process::getgid().as_raw(),
     }
+}
+
+#[test]
+fn an_unarmed_lane_is_never_adopted() {
+    let (_a, b) = UnixStream::pair().unwrap();
+    assert!(require_armed(&b).is_err());
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::getpid(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
+    assert!(PeerStream::adopt(b, me(), pidfd).is_err());
 }
 
 #[test]
@@ -29,7 +52,8 @@ fn credentials_are_armed_and_read_back() {
 #[test]
 fn every_span_of_the_original_sender_is_accepted_even_fragmented() {
     let (a, b) = UnixStream::pair().unwrap();
-    let mut reader = PeerStream::arm(b, me()).unwrap();
+    let mut reader = adopted(b, me());
+    assert!(reader.peer_pidfd().is_some());
     reader.set_until(Some(Instant::now() + Duration::from_secs(5)));
     let writer = PeerStream::local(a).unwrap();
     let sent = thread::spawn(move || {
@@ -50,7 +74,7 @@ fn every_span_of_the_original_sender_is_accepted_even_fragmented() {
 #[test]
 fn a_span_from_another_process_refuses() {
     let (a, b) = UnixStream::pair().unwrap();
-    let mut reader = PeerStream::arm(b, me()).unwrap();
+    let mut reader = adopted(b, me());
     reader.set_until(Some(Instant::now() + Duration::from_secs(5)));
     let mut child = Command::new("sh")
         .args(["-c", "printf abc"])
@@ -71,9 +95,12 @@ fn descriptors_ride_only_on_a_permitted_first_span() {
     let mut reader = PeerStream::local(b).unwrap();
     reader.set_until(Some(Instant::now() + Duration::from_secs(5)));
     writer.send_with(b"ab", &[x.as_fd()]).unwrap();
-    let mut head = [0; 2];
+    let mut head = [0; 1];
     let (n, fds) = reader.recv_head(&mut head).unwrap();
-    assert_eq!((n, fds.len()), (2, 1));
+    assert_eq!((n, fds.len(), head), (1, 1, *b"a"));
+    let mut rest = [0; 1];
+    reader.read_exact(&mut rest).unwrap();
+    assert_eq!(&rest, b"b");
 
     // The same frame where no rights are permitted: the control does not fit and refuses.
     writer.send_with(b"cd", &[x.as_fd()]).unwrap();

@@ -471,11 +471,28 @@ impl ListenerCustody {
         Acl::Directory.verify(&self.parent, self.ids, self.owner)
     }
 
+    /// Binds `service/actor.sock`. `SO_PASSCRED` is armed and read back before `listen`, so
+    /// every accepted lane inherits it before any byte can be queued (ADR 0101 A).
     pub(super) fn bind(&mut self) -> Result<UnixListener> {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
         self.verify_parent()?;
         ensure!(self.leaf.is_none(), "listener already bound");
+        let socket = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        sockopt::set_socket_passcred(&socket, true)?;
+        ensure!(
+            sockopt::socket_passcred(&socket)?,
+            "actor listener SO_PASSCRED"
+        );
         // bind fails on every preexisting leaf, including a same-shape stale socket.
-        let listener = UnixListener::bind(proc_name(&self.parent).join(SOCKET))?;
+        let path = proc_name(&self.parent).join(SOCKET);
+        net::bind(&socket, &SocketAddrUnix::new(path.as_path())?)?;
+        net::listen(&socket, 128)?;
+        let listener = UnixListener::from(socket);
         let pin = open(&self.parent, SOCKET, PIN)?;
         same_name(&self.parent, SOCKET, &pin)?;
         // A 0077 umask leaves traversal closed until the final socket ACL is applied.
