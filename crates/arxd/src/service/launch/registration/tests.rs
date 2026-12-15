@@ -85,6 +85,8 @@ enum Fault {
     RetireFails,
     /// An otherwise valid owner record 5 whose sender is another task: only the PID differs.
     WrongTaskFive,
+    /// Role 4 invalidates its registered link before serving it.
+    InvalidatedLink,
 }
 
 /// Another task than the birth child, with the owner's IDs.
@@ -500,8 +502,12 @@ impl Actor for ChildTask {
         !unsolicited && self.check_confirm(received, f)
     }
     fn release(&mut self) {}
-    fn wait_eof(&mut self) -> bool {
-        self.wire.rx.recv().is_err()
+    fn serve(&mut self, link: role4::Served<u32>) -> bool {
+        let ended = self.wire.rx.recv().is_err();
+        // The live kernel hands every original handle to its lane authority.
+        assert_eq!((link.monitor, &link.received[..]), (40, &[61, 60][..]));
+        assert_eq!(link.confirmed.launch_id, link.activation.launch_id);
+        ended
     }
 }
 
@@ -569,11 +575,11 @@ fn run(fault: Fault) -> Run {
                     );
                     let (monitor, received) = link.handles().expect("retained handles");
                     assert_eq!((*monitor, received), (40, &[61, 60][..]));
-                    let ended = link.wait_eof();
-                    link.invalidate();
-                    assert!(link.evidence().is_none() && link.handles().is_none());
-                    link.cleanup();
-                    if ended { 0 } else { BODY_REFUSED }
+                    if fault == Fault::InvalidatedLink {
+                        link.invalidate();
+                        assert!(link.evidence().is_none() && link.handles().is_none());
+                    }
+                    if link.serve() { 0 } else { BODY_REFUSED }
                 }
                 Err(_) => BODY_REFUSED,
             })
@@ -710,6 +716,17 @@ fn supervisor_traffic_after_record_nine_invalidates_role4s_link() {
         run.role4,
         Some(BODY_REFUSED),
         "Role 4 lends nothing once its retained channel carries an unsolicited byte"
+    );
+}
+
+#[test]
+fn an_invalidated_role4_link_serves_nothing() {
+    let run = run(Fault::InvalidatedLink);
+    assert!(run.registered.is_some(), "the supervisor side registered");
+    assert_eq!(
+        run.role4,
+        Some(BODY_REFUSED),
+        "an invalidated link lends nothing and never reaches the lane authority"
     );
 }
 

@@ -106,6 +106,15 @@ pub(super) mod qualification_production;
 ))]
 #[path = "userdb_varlink.rs"]
 pub(super) mod userdb_varlink;
+// ADR 0101 D2-2 C3: the narrow `arxd.service` pair query (bus properties only).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "unit_query.rs"]
+pub(super) mod unit_query;
 use custody::Snapshot;
 pub(super) use custody::{Sample, Step};
 use std::collections::{BTreeSet, VecDeque};

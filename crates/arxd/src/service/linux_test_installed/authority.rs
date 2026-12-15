@@ -1,158 +1,82 @@
-//! Live service–actor authority (F-3 §2, alignment §4.5): the service end of the authenticated
-//! private actor route. The service binds `service/actor.sock` (enrolled-UID ACL), and for each actor
-//! connection verifies, before reading a byte, the `SO_PEERCRED` owner ids, a pidfd opened for
-//! that pid, its start time on both sides of the pidfd open, its single cgroup v2 path inside
-//! the actor unit, and its `INVOCATION_ID`. The session binding carries that kernel-observed
-//! invocation, so a `Hello` from any other invocation (a forged actor or a CLI process) fails
-//! `Session::accept` and nothing is minted: no enrollment record, no epoch, no grant. Only then
-//! is `owner-enrollment.v1` (0440, 364 bytes) written atomically and `Enrolled` sent. The second
-//! connection from the same live process becomes the dedicated `ARXAUTH1` authority channel and
-//! the third the control lane (its own preamble challenge, `Hello` and the same `Enrolled` body),
-//! which carries grant renewal, revoke and guest-link polls beside long guest requests. Every
-//! accept is bounded: a peer that never connects (or a same-UID process that connects first and
-//! fails verification) costs at most the deadline and mints nothing.
+//! Live service–actor authority (F-3 §2, alignment §4.5; ADR 0101 (c), A and P2, D2-2 C3):
+//! the service end of the authenticated private actor route.
+//!
+//! The service binds `service/actor.sock` (enrolled-UID ACL) and accepts only the lanes of
+//! one registered M1 pair. Every accepted lane is authenticated by the pair **before any
+//! protocol byte**: `SO_PASSCRED` is armed, the peer's `SO_PEERCRED` and original
+//! `SO_PEERPIDFD` are the registered birth child as the owner, the manager confirms both
+//! original handles of the registered `arxd.service` invocation, and the pair's census holds.
+//! No PID is reopened and no cross-UID procfs is read. Every later span on every lane must
+//! carry exactly the original child's credentials.
+//!
+//! The session binding carries the registered **launch ID** (never the manager invocation),
+//! so a `Hello` from anything else fails `Session::accept` and nothing is minted. The
+//! provisional P2 publication then writes `owner-enrollment.v1` (0440, 364 bytes) only while
+//! the live deployment still names the original nonzero P1 writer epoch, the pair is valid,
+//! the open is not cancelled and the provisional window holds, and re-checks the same before
+//! the request lane's `Enrolled` and after the authority and control lanes, before the
+//! control lane's `Enrolled`. The grant-only `ARXAUTH1` responder is armed before that last
+//! `Enrolled` and serves only after it was written.
+//!
+//! The C3 session never joins `issuer-ready`: [`ProvisionalSession::join_issuer_ready`]
+//! always refuses and retires the pair, so neither side reaches dispatch, the actor slot,
+//! guest or control workers, the grants registry, the heartbeat or the journal. Every
+//! kernel, manager and ACL path is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
-    actor::{
-        EnrollmentRecord, PREAMBLE, PeerFacts, RecordInvocation, binding_from_preamble,
-        parse_cgroup, parse_invocation, verify_actor_peer,
-    },
+    actor::{EnrollmentRecord, PREAMBLE, RecordInvocation, binding_from_preamble},
     clock::PairedClock,
-    filesystem::ListenerCustody,
+    filesystem::{ListenerCustody, PublishedEnrollment},
+    peer::{
+        AUTH_PAYLOAD, AUTH_REQUEST, EXCHANGE_LIMIT, Latch, VERB_GRANT, auth_reply, grant_request,
+        join_issuer_ready,
+        registered::{PairAuthority, PairFacts, accept_lane, budget},
+        shortened,
+        wire::PeerStream,
+    },
     protocol::{Frame, Role, Session, Verb, read_frame, write_frame},
     session::{ActorSession, Lane},
 };
-use anyhow::{Context, Result, bail, ensure};
-use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    net::sockopt,
-    process::{Pid, PidfdFlags, pidfd_open},
-};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
-    fs::File,
     io::{Read, Write},
     os::{
-        fd::{AsFd, OwnedFd},
-        unix::{
-            fs::MetadataExt,
-            net::{UnixListener, UnixStream},
-        },
+        fd::AsFd,
+        unix::net::{UnixListener, UnixStream},
     },
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 pub(crate) const IO_DEADLINE: Duration = Duration::from_secs(5);
-/// How long the service waits for the manager-started actor's first connection.
+/// How long the service waits for the registered actor's first connection.
 const ACCEPT_DEADLINE: Duration = Duration::from_secs(30);
-const PROC_TEXT: u64 = 64 * 1024;
-const AUTH_MAGIC: &[u8; 8] = b"ARXAUTH1";
-const AUTH_REQUEST: usize = 33;
-const AUTH_PAYLOAD: usize = 152;
-const VERB_GRANT: u8 = 1;
+/// The provisional P2 window: publication through the control `Enrolled`, and the longest
+/// the gated grant responder idles.
+pub(crate) const PROVISIONAL: Duration = Duration::from_secs(10);
 const PRINCIPAL_MAX: usize = 256;
+const GATE_SLICE: Duration = Duration::from_millis(1);
 
-/// One connected peer as the service observes it in the kernel.
-pub(crate) struct Observed {
-    pub(crate) facts: PeerFacts,
-    pub(crate) pidfd: OwnedFd,
-    pub(crate) invocation: [u8; 16],
-    pub(crate) image: (u64, [u8; 16]),
-}
+/// The live deployment facts P2 publication binds: the P1 writer epoch, policy generation
+/// and workload policy, as `deployment.current(None)` reports them now.
+pub(crate) type DeploymentNow = ([u8; 16], u64, [u8; 32]);
 
-/// Kernel observation of a connected peer; tests substitute fixture facts.
-pub(crate) trait PeerProbe: Send + Sync {
-    fn observe(&self, stream: &UnixStream) -> Result<Observed>;
-}
-
-fn read_bounded(path: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    File::open(path)?
-        .take(PROC_TEXT + 1)
-        .read_to_end(&mut out)?;
-    ensure!(u64::try_from(out.len())? <= PROC_TEXT, "procfs text bound");
-    Ok(out)
-}
-
-/// Field 22 of `/proc/<pid>/stat`, parsed after the last `)`.
-pub(crate) fn start_ticks(stat: &str) -> Result<u64> {
-    let rest = stat.rsplit_once(')').context("stat comm")?.1;
-    let ticks = rest
-        .split_ascii_whitespace()
-        .nth(19)
-        .context("stat start")?;
-    let ticks: u64 = ticks.parse()?;
-    ensure!(ticks != 0, "stat start");
-    Ok(ticks)
-}
-
-/// The single `INVOCATION_ID` entry of a NUL-separated environment block.
-pub(crate) fn environ_invocation(environ: &[u8]) -> Result<[u8; 16]> {
-    let mut found = None;
-    for entry in environ.split(|b| *b == 0) {
-        if let Some(v) = entry.strip_prefix(b"INVOCATION_ID=") {
-            ensure!(found.is_none(), "duplicate INVOCATION_ID");
-            found = Some(parse_invocation(std::str::from_utf8(v)?)?);
-        }
-    }
-    found.context("peer has no INVOCATION_ID")
-}
-
-/// Production probe over `SO_PEERCRED`, `pidfd_open` and procfs.
-pub(crate) struct KernelProbe;
-
-impl PeerProbe for KernelProbe {
-    fn observe(&self, stream: &UnixStream) -> Result<Observed> {
-        let cred = sockopt::socket_peercred(stream)?;
-        let raw = cred.pid.as_raw_nonzero().get();
-        let pid = u32::try_from(raw)?;
-        let stat = |p: u32| -> Result<u64> {
-            start_ticks(&String::from_utf8(read_bounded(&format!(
-                "/proc/{p}/stat"
-            ))?)?)
-        };
-        let before = stat(pid)?;
-        let pidfd = pidfd_open(Pid::from_raw(raw).context("peer pid")?, PidfdFlags::empty())?;
-        // The pidfd names the same process only if its start time did not change around it.
-        ensure!(stat(pid)? == before, "peer pid was reused");
-        let cgroup = parse_cgroup(&String::from_utf8(read_bounded(&format!(
-            "/proc/{pid}/cgroup"
-        ))?)?)?;
-        let invocation = environ_invocation(&read_bounded(&format!("/proc/{pid}/environ"))?)?;
-        let exe = std::fs::metadata(format!("/proc/{pid}/exe"))?;
-        let image = (exe.dev(), u128::from(exe.ino()).to_le_bytes());
-        ensure!(stat(pid)? == before, "peer exited during observation");
-        Ok(Observed {
-            facts: PeerFacts {
-                pid,
-                uid: cred.uid.as_raw(),
-                gid: cred.gid.as_raw(),
-                start_ticks: before,
-                cgroup,
-            },
-            pidfd,
-            invocation,
-            image,
-        })
-    }
-}
-
-/// The service's own facts recorded into `owner-enrollment.v1`.
+/// The service's own facts recorded into `owner-enrollment.v1`. The pair supplies the
+/// service and actor identities.
 #[derive(Clone)]
 pub(crate) struct RouteConfig {
     pub(crate) owner: (u32, u32),
-    pub(crate) unit_cgroup: String,
     pub(crate) installation: [u8; 16],
     pub(crate) boot: [u8; 16],
     pub(crate) principal: String,
-    pub(crate) service: RecordInvocation,
-    /// Pid, user, cgroup and mount namespace identities shared by service and actor.
-    pub(crate) namespaces: [[u8; 16]; 4],
+    /// The original nonzero P1 writer epoch.
     pub(crate) writer_epoch: [u8; 16],
     pub(crate) policy_generation: u64,
     pub(crate) workload_policy: [u8; 32],
@@ -161,9 +85,52 @@ pub(crate) struct RouteConfig {
 
 fn random16() -> Result<[u8; 16]> {
     let mut id = [0; 16];
-    getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+    getrandom::fill(&mut id).map_err(|e| anyhow!("random: {e}"))?;
     id[0] |= 1;
     Ok(id)
+}
+
+fn ino(ino: u64) -> [u8; 16] {
+    u128::from(ino).to_le_bytes()
+}
+
+/// The enrollment record of one registered pair: the supervisor and the actor (whose
+/// invocation is the registered launch ID) at their registered births.
+fn pair_record(cfg: &RouteConfig, f: &PairFacts) -> Result<EnrollmentRecord> {
+    ensure!(
+        f.launch_id != f.invocation,
+        "launch ID equals the manager invocation"
+    );
+    Ok(EnrollmentRecord {
+        owner: cfg.owner,
+        peer: random16()?,
+        session: random16()?,
+        enrollment: random16()?,
+        issuer_epoch: random16()?,
+        service: RecordInvocation {
+            id: f.invocation,
+            pid: f.supervisor_pid,
+            start_ticks: f.supervisor_start,
+            image: (f.supervisor_image.0, ino(f.supervisor_image.1)),
+        },
+        actor: RecordInvocation {
+            id: f.launch_id,
+            pid: f.child.pid,
+            start_ticks: f.child_start,
+            image: (f.child_image.0, ino(f.child_image.1)),
+        },
+        namespaces: [
+            cfg.boot,
+            ino(f.namespaces[0].1),
+            ino(f.namespaces[1].1),
+            ino(f.namespaces[2].1),
+            ino(f.namespaces[3].1),
+        ],
+        policy_generation: cfg.policy_generation,
+        workload_policy: cfg.workload_policy,
+        writer_epoch: cfg.writer_epoch,
+        service_ids: cfg.service_ids,
+    })
 }
 
 /// The bound owner-only actor listener under the installed root.
@@ -171,7 +138,6 @@ pub(crate) struct ActorRoute {
     listener: Option<UnixListener>,
     custody: ListenerCustody,
     cfg: RouteConfig,
-    probe: Arc<dyn PeerProbe>,
     clock: Arc<PairedClock>,
 }
 
@@ -180,17 +146,15 @@ impl ActorRoute {
         base: &Path,
         state: &Path,
         cfg: RouteConfig,
-        probe: Arc<dyn PeerProbe>,
         clock: Arc<PairedClock>,
     ) -> Result<Self> {
         let custody = ListenerCustody::installed(base, state, cfg.owner)?;
-        Self::bind_in(custody, cfg, probe, clock)
+        Self::bind_in(custody, cfg, clock)
     }
 
     fn bind_in(
         mut custody: ListenerCustody,
         cfg: RouteConfig,
-        probe: Arc<dyn PeerProbe>,
         clock: Arc<PairedClock>,
     ) -> Result<Self> {
         ensure!(cfg.owner.0 != 0 && cfg.owner.1 != 0, "actor route owner");
@@ -211,7 +175,6 @@ impl ActorRoute {
             listener: Some(listener),
             custody,
             cfg,
-            probe,
             clock,
         })
     }
@@ -221,39 +184,22 @@ impl ActorRoute {
         self.custody.retire_leaf()
     }
 
-    pub(crate) fn verify_enrollment(&self, session: &ActorSession) -> Result<()> {
-        let enrollment = session
-            .enrollment
-            .as_ref()
-            .context("missing published enrollment")?;
-        self.custody.verify_enrollment(enrollment)
-    }
-
     fn now(&self) -> Result<u64> {
         Ok(self.clock.sample()?.release().monotonic_ms)
     }
 
-    /// The next connection within `within`, verified in the kernel before any byte is read.
-    fn accept_verified(
-        &self,
-        within: Duration,
-        stop: &AtomicBool,
-    ) -> Result<(UnixStream, Observed)> {
-        let deadline = Instant::now() + within;
+    /// The next connection before `until`.
+    fn next_connection(&self, until: Instant, stop: &AtomicBool) -> Result<UnixStream> {
         let listener = self.listener.as_ref().context("actor listener retired")?;
-        let stream = loop {
+        loop {
             ensure!(!stop.load(Ordering::SeqCst), "TEST open cancelled");
             match listener.accept() {
-                Ok((stream, _)) => break stream,
+                Ok((stream, _)) => return Ok(stream),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let left = deadline.saturating_duration_since(Instant::now());
+                    let left = until.saturating_duration_since(Instant::now());
                     ensure!(!left.is_zero(), "actor accept deadline");
-                    let left = left.min(Duration::from_millis(100));
-                    let slice = Timespec {
-                        tv_sec: i64::try_from(left.as_secs())?,
-                        tv_nsec: i64::from(left.subsec_nanos()),
-                    };
+                    let slice = Timespec::try_from(left.min(Duration::from_millis(100)))?;
                     let mut fds = [PollFd::from_borrowed_fd(listener.as_fd(), PollFlags::IN)];
                     match poll(&mut fds, Some(&slice)) {
                         Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -262,39 +208,31 @@ impl ActorRoute {
                 }
                 Err(e) => return Err(e.into()),
             }
-        };
+        }
+    }
+
+    /// One lane of the registered pair, authenticated before any byte within `until`.
+    fn accept_lane(
+        &self,
+        pair: &mut dyn PairAuthority,
+        until: Instant,
+        stop: &AtomicBool,
+    ) -> Result<PeerStream> {
+        let stream = self.next_connection(until, stop)?;
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(IO_DEADLINE))?;
         stream.set_write_timeout(Some(IO_DEADLINE))?;
-        let seen = self.probe.observe(&stream)?;
-        verify_actor_peer(
-            &seen.facts,
-            self.cfg.owner,
-            &self.cfg.unit_cgroup,
-            self.cfg.service.pid,
-        )?;
-        Ok((stream, seen))
+        accept_lane(pair, stream, until)
     }
 
-    /// A further connection of the same enrolled process (same pid, start time and invocation).
-    fn accept_same(&self, seen: &Observed, what: &str, stop: &AtomicBool) -> Result<UnixStream> {
-        let (stream, again) = self.accept_verified(IO_DEADLINE, stop)?;
-        ensure!(
-            (again.facts.pid, again.facts.start_ticks, again.invocation)
-                == (seen.facts.pid, seen.facts.start_ticks, seen.invocation),
-            "{what} from another process"
-        );
-        Ok(stream)
-    }
-
-    /// Writes a fresh preamble and accepts exactly the kernel-observed invocation's `Hello`.
-    fn greet(&self, stream: &mut UnixStream, invocation: [u8; 16]) -> Result<(Session, Frame)> {
+    /// Writes a fresh preamble and accepts exactly the registered launch ID's `Hello`.
+    fn greet(&self, stream: &mut PeerStream, launch_id: [u8; 16]) -> Result<(Session, Frame)> {
         let mut pre = [0; PREAMBLE];
         pre[..16].copy_from_slice(&random16()?);
         pre[16..32].copy_from_slice(&self.cfg.installation);
         pre[32..].copy_from_slice(&self.cfg.boot);
         stream.write_all(&pre)?;
-        let mut session = Session::new(Role::Service, binding_from_preamble(&pre, invocation))?;
+        let mut session = Session::new(Role::Service, binding_from_preamble(&pre, launch_id))?;
         let hello = read_frame(stream)?;
         session.accept(&hello, self.now()?)?;
         ensure!(
@@ -304,40 +242,81 @@ impl ActorRoute {
         Ok((session, hello))
     }
 
-    /// Authenticates one actor and enrolls it. Any refusal before the record leaves no record
-    /// and mints nothing; a refusal after it leaves no session (the record names no live one).
-    pub(crate) fn accept(&self, stop: &AtomicBool) -> Result<ActorSession> {
-        let (mut stream, seen) = self.accept_verified(ACCEPT_DEADLINE, stop)?;
-        let (mut session, hello) = self.greet(&mut stream, seen.invocation)?;
-        let record = EnrollmentRecord {
-            owner: self.cfg.owner,
-            peer: random16()?,
-            session: random16()?,
-            enrollment: random16()?,
-            issuer_epoch: random16()?,
-            service: self.cfg.service,
-            actor: RecordInvocation {
-                id: seen.invocation,
-                pid: seen.facts.pid,
-                start_ticks: seen.facts.start_ticks,
-                image: seen.image,
-            },
-            namespaces: [
-                self.cfg.boot,
-                self.cfg.namespaces[0],
-                self.cfg.namespaces[1],
-                self.cfg.namespaces[2],
-                self.cfg.namespaces[3],
-            ],
-            policy_generation: self.cfg.policy_generation,
-            workload_policy: self.cfg.workload_policy,
-            writer_epoch: self.cfg.writer_epoch,
-            service_ids: self.cfg.service_ids,
-        };
-        let encoded = record.encode()?;
-        ensure!(self.cfg.writer_epoch != [0; 16], "missing P1 writer epoch");
+    /// The publication preconditions, re-checked at every P2 point: not cancelled, inside
+    /// the provisional window, the live deployment still the original P1 writer epoch and
+    /// policy, and the pair (manager and census) still valid.
+    fn still_valid(
+        &self,
+        pair: &mut dyn PairAuthority,
+        deployment: &dyn Fn() -> Result<DeploymentNow>,
+        stop: &AtomicBool,
+        until: Instant,
+    ) -> Result<()> {
         ensure!(!stop.load(Ordering::SeqCst), "TEST open cancelled");
+        ensure!(Instant::now() < until, "provisional window expired");
+        ensure!(
+            deployment()?
+                == (
+                    self.cfg.writer_epoch,
+                    self.cfg.policy_generation,
+                    self.cfg.workload_policy
+                ),
+            "the P1 writer epoch or deployment changed"
+        );
+        pair.revalidate(budget(until)?)?;
+        ensure!(!stop.load(Ordering::SeqCst), "TEST open cancelled");
+        ensure!(Instant::now() < until, "provisional window expired");
+        Ok(())
+    }
+
+    /// Authenticates the registered pair's lanes and publishes the provisional P2 session.
+    /// Any refusal retires the pair (its subtree is killed and drained). A refusal before
+    /// the record leaves no record and mints nothing.
+    ///
+    /// # Errors
+    ///
+    /// Any failed check, cancellation or deadline.
+    pub(crate) fn accept_registered(
+        &self,
+        mut pair: Box<dyn PairAuthority>,
+        deployment: &dyn Fn() -> Result<DeploymentNow>,
+        stop: &AtomicBool,
+    ) -> Result<ProvisionalSession> {
+        match self.provisional(&mut *pair, deployment, stop) {
+            Ok(mut session) => {
+                session.pair = Some(pair);
+                Ok(session)
+            }
+            Err(error) => {
+                let _ = pair.retire();
+                Err(error)
+            }
+        }
+    }
+
+    fn provisional(
+        &self,
+        pair: &mut dyn PairAuthority,
+        deployment: &dyn Fn() -> Result<DeploymentNow>,
+        stop: &AtomicBool,
+    ) -> Result<ProvisionalSession> {
+        let facts = pair.facts();
+        ensure!(
+            facts.coherent()
+                && facts.owner == self.cfg.owner
+                && facts.installation == self.cfg.installation
+                && facts.boot == self.cfg.boot,
+            "registered pair does not match the route"
+        );
+        ensure!(self.cfg.writer_epoch != [0; 16], "missing P1 writer epoch");
+        let mut stream = self.accept_lane(pair, Instant::now() + ACCEPT_DEADLINE, stop)?;
+        let until = Instant::now() + PROVISIONAL;
+        let (mut session, hello) = self.greet(&mut stream, facts.launch_id)?;
+        let record = pair_record(&self.cfg, &facts)?;
+        let encoded = record.encode()?;
+        self.still_valid(pair, deployment, stop, until)?;
         let enrollment = self.custody.publish(&encoded)?;
+        self.still_valid(pair, deployment, stop, until)?;
         let epoch = u64::from_le_bytes(random16()?[..8].try_into()?) | 1;
         let mut body = epoch.to_le_bytes().to_vec();
         body.extend_from_slice(&self.cfg.installation);
@@ -349,26 +328,25 @@ impl ActorRoute {
             body.clone(),
         )?;
         write_frame(&mut stream, &enrolled)?;
-        let authority = self.accept_same(&seen, "authority channel", stop)?;
-        let mut control = self.accept_same(&seen, "control lane", stop)?;
-        let (mut lane, hello) = self.greet(&mut control, seen.invocation)?;
+        let lanes = until.min(Instant::now() + IO_DEADLINE);
+        let authority = self.accept_lane(pair, lanes, stop)?;
+        let mut control = self.accept_lane(pair, lanes, stop)?;
+        let (mut lane, hello) = self.greet(&mut control, facts.launch_id)?;
         let again = lane.next(Verb::Enrolled, hello.scope, hello.deadline_mono_ms, body)?;
-        ensure!(!stop.load(Ordering::SeqCst), "TEST open cancelled");
         self.custody.verify_enrollment(&enrollment)?;
+        self.still_valid(pair, deployment, stop, until)?;
+        let responder = AuthorityLane::start(authority, grant_payload(&record), until)?;
         write_frame(&mut control, &again)?;
-        let authority = AuthorityLane::start(authority, grant_payload(&record))?;
-        stream.set_read_timeout(None)?;
-        let mut session = ActorSession::assemble(
-            Lane::new(stream, session),
-            Lane::new(control, lane),
-            seen.pidfd,
-            Arc::clone(&self.clock),
-            (epoch, seen.invocation, seen.facts.pid),
-        );
-        session.enrollment = Some(enrollment);
-        session.authority = Some(authority);
-        self.verify_enrollment(&session)?;
-        Ok(session)
+        responder.open();
+        stream.set_until(None);
+        control.set_until(None);
+        Ok(ProvisionalSession {
+            request: Lane::new(stream, session),
+            control: Lane::new(control, lane),
+            authority: Some(responder),
+            _enrollment: enrollment,
+            pair: None,
+        })
     }
 }
 
@@ -377,6 +355,51 @@ impl Drop for ActorRoute {
         if self.retire().is_err() {
             eprintln!("arxd: installed TEST listener cleanup incomplete");
         }
+    }
+}
+
+/// The provisional P2 session of one registered pair: enrolled lanes, the published
+/// record and the gated grant responder. It never becomes a joined session in C3.
+pub(crate) struct ProvisionalSession {
+    request: Lane,
+    control: Lane,
+    authority: Option<AuthorityLane>,
+    _enrollment: PublishedEnrollment,
+    pair: Option<Box<dyn PairAuthority>>,
+}
+
+impl ProvisionalSession {
+    /// The `issuer-ready` join. C5 owns records 10–11 and PR D owns `attest_accepted`, so
+    /// in C3 this always refuses and retires the session: the lanes and responder close and
+    /// the pair is retired (its subtree killed, drained and reaped).
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub(crate) fn join_issuer_ready(mut self) -> Result<ActorSession> {
+        let refused = match join_issuer_ready() {
+            Err(error) => error,
+            Ok(()) => anyhow!("issuer-ready join is closed until D2-2 C5"),
+        };
+        self.retire();
+        Err(refused)
+    }
+
+    fn retire(&mut self) {
+        if let Some(authority) = self.authority.take() {
+            authority.shutdown();
+        }
+        self.request.shutdown();
+        self.control.shutdown();
+        if let Some(mut pair) = self.pair.take() {
+            let _ = pair.retire();
+        }
+    }
+}
+
+impl Drop for ProvisionalSession {
+    fn drop(&mut self) {
+        self.retire();
     }
 }
 
@@ -401,47 +424,90 @@ fn grant_payload(r: &EnrollmentRecord) -> [u8; AUTH_PAYLOAD] {
     p
 }
 
-/// Serves `ARXAUTH1` on the dedicated authority channel. Child bindings need the service's guest
-/// ledger attempt bindings, which F-3f composes (declared in its scope); until then every child
-/// verb (2) closes the channel and the actor refuses the child.
+/// Unread bytes (or a hangup) are waiting on `stream`.
+fn pending(stream: &PeerStream) -> bool {
+    let mut fds = [PollFd::from_borrowed_fd(stream.as_fd(), PollFlags::IN)];
+    !matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
+}
+
+/// Serves exactly one grant read: the first byte within the idle window, the rest of an
+/// exact 33-byte grant request within `min(expiry, first byte + 2 s)`, no trailing byte,
+/// and the reply only while the latch is clear and the cutoff holds.
+fn serve_one(
+    stream: &mut PeerStream,
+    grant: &[u8; AUTH_PAYLOAD],
+    expiry: Instant,
+    latch: &Latch,
+) -> bool {
+    let mut request = [0; AUTH_REQUEST];
+    stream.set_until(Some(expiry));
+    if !matches!(stream.read(&mut request[..1]), Ok(1)) {
+        return false;
+    }
+    let cutoff = shortened(Some(expiry), Instant::now(), EXCHANGE_LIMIT);
+    stream.set_until(Some(cutoff));
+    if stream.read_exact(&mut request[1..]).is_err() || pending(stream) {
+        return false;
+    }
+    let Some(challenge) = grant_request(&request) else {
+        return false;
+    };
+    if latch.tripped() || Instant::now() >= cutoff {
+        return false;
+    }
+    stream
+        .write_all(&auth_reply(VERB_GRANT, challenge, grant))
+        .is_ok()
+}
+
+/// Serves `ARXAUTH1` grant reads on the dedicated authority channel. Armed before the
+/// control lane's `Enrolled` and gated on it; bounded by the provisional expiry. Child
+/// bindings (verb 2) stay closed: any other request closes the channel and the actor
+/// refuses. Any failure latches and shuts the channel down.
 pub(super) struct AuthorityLane {
-    endpoint: UnixStream,
-    worker: Option<std::thread::JoinHandle<()>>,
+    endpoint: PeerStream,
+    gate: Arc<AtomicBool>,
+    latch: Latch,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl AuthorityLane {
-    fn start(mut stream: UnixStream, grant: [u8; AUTH_PAYLOAD]) -> Result<Self> {
-        stream.set_read_timeout(None)?;
+    fn start(mut stream: PeerStream, grant: [u8; AUTH_PAYLOAD], expiry: Instant) -> Result<Self> {
         let endpoint = stream.try_clone()?;
+        let gate = Arc::new(AtomicBool::new(false));
+        let latch = Latch::default();
+        let (open, closed) = (Arc::clone(&gate), latch.clone());
         let worker = std::thread::Builder::new()
             .name("arx-actor-authority".into())
             .spawn(move || {
-                let mut request = [0; AUTH_REQUEST];
-                while stream.read_exact(&mut request).is_ok() {
-                    let (verb, arg) = (request[0], &request[17..]);
-                    // The child verb (no registered child binding yet), an unknown verb or an
-                    // unregistered attempt closes the channel: the actor refuses.
-                    let payload =
-                        (verb == VERB_GRANT && arg.iter().all(|b| *b == 0)).then_some(grant);
-                    let Some(payload) = payload else { return };
-                    let mut reply = Vec::with_capacity(8 + 1 + 16 + AUTH_PAYLOAD);
-                    reply.extend_from_slice(AUTH_MAGIC);
-                    reply.push(verb);
-                    reply.extend_from_slice(&request[1..17]);
-                    reply.extend_from_slice(&payload);
-                    if stream.write_all(&reply).is_err() {
+                while !open.load(Ordering::SeqCst) {
+                    if closed.tripped() || Instant::now() >= expiry {
+                        closed.trip();
+                        stream.shutdown();
                         return;
                     }
+                    std::thread::sleep(GATE_SLICE);
                 }
+                while !closed.tripped() && serve_one(&mut stream, &grant, expiry, &closed) {}
+                closed.trip();
+                stream.shutdown();
             })?;
         Ok(Self {
             endpoint,
+            gate,
+            latch,
             worker: Some(worker),
         })
     }
 
+    /// Opens the gate after the control lane's `Enrolled` was written.
+    fn open(&self) {
+        self.gate.store(true, Ordering::SeqCst);
+    }
+
     pub(super) fn shutdown(&self) {
-        let _ = self.endpoint.shutdown(std::net::Shutdown::Both);
+        self.latch.trip();
+        self.endpoint.shutdown();
     }
 }
 

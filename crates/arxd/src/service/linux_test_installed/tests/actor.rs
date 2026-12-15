@@ -170,58 +170,8 @@ fn enrollment_record_refuses_root_dead_or_aliased_processes() {
 }
 
 #[test]
-fn forged_actor_peer_mints_nothing() {
-    let unit = "/system.slice/arxcovo-linux-test-actor.service";
-    let good = PeerFacts {
-        pid: 401,
-        uid: 1000,
-        gid: 1001,
-        start_ticks: 9_100,
-        cgroup: unit.to_owned(),
-    };
-    verify_actor_peer(&good, (1000, 1001), unit, 400).unwrap();
-    let nested = PeerFacts {
-        cgroup: format!("{unit}/actor"),
-        ..good.clone()
-    };
-    verify_actor_peer(&nested, (1000, 1001), unit, 400).unwrap();
-    let forged: [PeerFacts; 7] = [
-        PeerFacts {
-            uid: 0,
-            ..good.clone()
-        },
-        PeerFacts {
-            gid: 27,
-            ..good.clone()
-        },
-        PeerFacts {
-            pid: 400,
-            ..good.clone()
-        },
-        PeerFacts {
-            start_ticks: 0,
-            ..good.clone()
-        },
-        PeerFacts {
-            cgroup: "/user.slice/user-1000.slice/session-3.scope".into(),
-            ..good.clone()
-        },
-        PeerFacts {
-            cgroup: format!("{unit}x"),
-            ..good.clone()
-        },
-        PeerFacts {
-            cgroup: format!("{unit}/../../user.slice"),
-            ..good.clone()
-        },
-    ];
-    for facts in &forged {
-        assert!(
-            verify_actor_peer(facts, (1000, 1001), unit, 400).is_err(),
-            "{facts:?}"
-        );
-    }
-    assert!(verify_actor_peer(&good, (1000, 1001), "/system.slice/arxd.scope", 400).is_err());
+fn cgroup_lines_parse_strictly() {
+    let unit = "/system.slice/arxd.service";
     assert_eq!(parse_cgroup(&format!("0::{unit}\n")).unwrap(), unit);
     for bad in [
         "",
@@ -243,8 +193,90 @@ fn forged_actor_peer_mints_nothing() {
 mod native_tests {
     use super::super::native::{entry, serve_on};
     use super::*;
-    use crate::service::linux_test_installed::protocol::{Verb, read_frame};
-    use std::{io::Read as _, io::Write as _, os::unix::net::UnixStream};
+    use crate::service::linux_test_installed::{
+        peer::{
+            Latch, Revocation, Sender,
+            registered::{LinkAuthority, LinkFacts},
+            wire::peer_credentials,
+        },
+        protocol::{Verb, read_frame},
+    };
+    use std::{
+        io::{Read as _, Write as _},
+        os::{
+            fd::{BorrowedFd, OwnedFd},
+            unix::net::UnixStream,
+        },
+        path::Path,
+        sync::Arc,
+        time::Duration,
+    };
+
+    const LAUNCH: [u8; 16] = [7; 16];
+
+    /// A registered link whose supervisor is this test process (or, when `refuse` is set,
+    /// a peer that never authenticates).
+    #[derive(Default)]
+    struct FixtureLink {
+        refuse: bool,
+        latch: Latch,
+    }
+
+    impl LinkAuthority for FixtureLink {
+        fn facts(&self) -> LinkFacts {
+            LinkFacts {
+                supervisor: Sender {
+                    pid: std::process::id(),
+                    uid: rustix::process::getuid().as_raw(),
+                    gid: rustix::process::getgid().as_raw(),
+                },
+                supervisor_start: 9,
+                supervisor_image: (1, 2),
+                launch_id: LAUNCH,
+                invocation: [8; 16],
+                generation: 5,
+                boot: [3; 16],
+                installation: [2; 16],
+                namespaces: [(4, 5); 4],
+                owner: (1000, 1001),
+                child_pid: std::process::id() + 1,
+                child_start: 11,
+            }
+        }
+
+        fn check_lane(&self, socket: BorrowedFd<'_>) -> anyhow::Result<OwnedFd> {
+            anyhow::ensure!(!self.refuse, "fixture refusal");
+            anyhow::ensure!(
+                peer_credentials(socket)? == self.facts().supervisor,
+                "fixture peer"
+            );
+            Ok(rustix::process::pidfd_open(
+                rustix::process::getpid(),
+                rustix::process::PidfdFlags::empty(),
+            )?)
+        }
+
+        fn check_pidfd(&self, _: BorrowedFd<'_>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn census(&self) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.latch.tripped(), "fixture census");
+            Ok(())
+        }
+
+        fn revalidate(&self, _: Duration) -> anyhow::Result<()> {
+            self.census()
+        }
+
+        fn revocation(&self) -> Arc<dyn Revocation> {
+            Arc::new(self.latch.clone())
+        }
+
+        fn invalidate(&self) {
+            self.latch.trip();
+        }
+    }
 
     #[test]
     fn cli_invocations_exit_before_any_effect() {
@@ -256,48 +288,80 @@ mod native_tests {
         assert_eq!(entry(&os(&["linux-test-actor"])), EXIT_REFUSED);
     }
 
-    /// F-3b N8: the actor reads and writes nothing unless the service end of its socket has
-    /// the expected `SO_PEERCRED` uid (root in production; injected here so the check runs
-    /// unprivileged against a real kernel socket pair).
+    fn preamble(challenge: u8, installation: u8, boot: u8) -> [u8; PREAMBLE] {
+        let mut pre = [0u8; PREAMBLE];
+        pre[..16].fill(challenge);
+        pre[16..32].fill(installation);
+        pre[32..].fill(boot);
+        pre
+    }
+
+    /// ADR 0101 (c): the actor reads and writes nothing unless its lane peer is the
+    /// registered supervisor, and binds `Hello` to the registered launch ID.
     #[test]
-    fn actor_requires_the_service_peer_uid_before_any_byte() {
-        let me = rustix::process::geteuid().as_raw();
-        let invocation = [7; 16];
+    fn actor_requires_the_registered_supervisor_before_any_byte() {
         let (actor_end, mut service_end) = UnixStream::pair().unwrap();
+        let mut lanes = vec![actor_end];
         let worker = std::thread::spawn(move || {
             serve_on(
-                actor_end,
-                invocation,
-                me,
-                std::path::Path::new("/unused-runtime"),
-                || anyhow::bail!("no authority channel"),
+                &FixtureLink::default(),
+                Path::new("/unused-runtime"),
+                move || {
+                    lanes
+                        .pop()
+                        .ok_or_else(|| anyhow::anyhow!("no authority channel"))
+                },
             )
         });
-        let mut pre = [0u8; PREAMBLE];
-        pre[..16].fill(1);
-        pre[16..32].fill(2);
-        pre[32..].fill(3);
+        let pre = preamble(1, 2, 3);
         service_end.write_all(&pre).unwrap();
         let hello = read_frame(&mut service_end).unwrap();
         assert_eq!((hello.verb, hello.sequence), (Verb::Hello, 1));
-        assert_eq!(hello.binding, binding_from_preamble(&pre, invocation));
+        assert_eq!(hello.binding, binding_from_preamble(&pre, LAUNCH));
         drop(service_end);
         worker.join().unwrap().unwrap();
 
         let (actor_end, mut service_end) = UnixStream::pair().unwrap();
-        let refused = serve_on(
-            actor_end,
-            invocation,
-            me.wrapping_add(1),
-            std::path::Path::new("/unused-runtime"),
-            || anyhow::bail!("no authority channel"),
-        );
+        let mut lanes = vec![actor_end];
+        let refusing = FixtureLink {
+            refuse: true,
+            ..FixtureLink::default()
+        };
+        let refused = serve_on(&refusing, Path::new("/unused-runtime"), move || {
+            lanes.pop().ok_or_else(|| anyhow::anyhow!("no lane"))
+        });
         assert!(refused.is_err());
         let mut rest = Vec::new();
         service_end
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         assert_eq!(service_end.read_to_end(&mut rest).unwrap(), 0, "no Hello");
+    }
+
+    #[test]
+    fn a_preamble_for_another_installation_or_boot_gets_no_hello() {
+        for pre in [preamble(1, 9, 3), preamble(1, 2, 9)] {
+            let (actor_end, mut service_end) = UnixStream::pair().unwrap();
+            let mut lanes = vec![actor_end];
+            let worker = std::thread::spawn(move || {
+                serve_on(
+                    &FixtureLink::default(),
+                    Path::new("/unused-runtime"),
+                    move || lanes.pop().ok_or_else(|| anyhow::anyhow!("no lane")),
+                )
+            });
+            service_end.write_all(&pre).unwrap();
+            let error = worker.join().unwrap().unwrap_err();
+            assert!(
+                error.to_string().contains("another installation"),
+                "{error:#}"
+            );
+            let mut rest = Vec::new();
+            service_end
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(service_end.read_to_end(&mut rest).unwrap(), 0, "no Hello");
+        }
     }
 
     /// The service side of one enrolled connection: preamble, the actor's `Hello`, `Enrolled`.
@@ -306,8 +370,7 @@ mod native_tests {
         service_end.write_all(&pre).unwrap();
         let hello = read_frame(service_end).unwrap();
         assert_eq!(hello.verb, Verb::Hello);
-        let mut session =
-            Session::new(Role::Service, binding_from_preamble(&pre, [7; 16])).unwrap();
+        let mut session = Session::new(Role::Service, binding_from_preamble(&pre, LAUNCH)).unwrap();
         session
             .accept(&hello, hello.deadline_mono_ms.saturating_sub(1))
             .unwrap();
@@ -322,58 +385,45 @@ mod native_tests {
         write_frame(service_end, &enrolled).unwrap();
     }
 
-    fn preamble(challenge: u8) -> [u8; PREAMBLE] {
-        let mut pre = [0u8; PREAMBLE];
-        pre[..16].fill(challenge);
-        pre[16..32].fill(2);
-        pre[32..].fill(3);
-        pre
-    }
-
     /// After `Enrolled` the actor connects its authority channel and then its control lane,
     /// which must be enrolled into the same session (same installation, boot and `Enrolled`
     /// body); a control lane enrolled otherwise, or never enrolled, refuses before any custody.
     #[test]
     fn the_actor_requires_its_control_lane_in_the_same_enrolled_session() {
-        let me = rustix::process::geteuid().as_raw();
         let mut body = 9u64.to_le_bytes().to_vec();
         body.extend_from_slice(&[2; 16]);
         body.extend_from_slice(b"owner");
         for (lane_pre, lane_body, expect) in [
-            (preamble(5), b"other".to_vec(), "different session"),
-            (preamble(5), Vec::new(), "not enrolled"),
+            (preamble(5, 2, 3), b"other".to_vec(), "different session"),
+            (preamble(5, 2, 3), Vec::new(), "not enrolled"),
             (
-                {
-                    let mut p = preamble(5);
-                    p[32..].fill(4);
-                    p
-                },
+                preamble(5, 2, 4),
                 body.clone(),
-                "different session",
+                "another installation or boot",
             ),
         ] {
             let (actor_end, mut service_end) = UnixStream::pair().unwrap();
             let (authority, mut authority_far) = UnixStream::pair().unwrap();
             let (control, mut control_far) = UnixStream::pair().unwrap();
-            let mut lanes = vec![control, authority];
+            let mut lanes = vec![control, authority, actor_end];
             let worker = std::thread::spawn(move || {
                 serve_on(
-                    actor_end,
-                    [7; 16],
-                    me,
-                    std::path::Path::new("/unused-runtime"),
+                    &FixtureLink::default(),
+                    Path::new("/unused-runtime"),
                     move || {
                         lanes
                             .pop()
-                            .ok_or_else(|| anyhow::anyhow!("a third connection"))
+                            .ok_or_else(|| anyhow::anyhow!("a fourth connection"))
                     },
                 )
             });
-            enroll(&mut service_end, preamble(1), &body);
+            enroll(&mut service_end, preamble(1, 2, 3), &body);
             if lane_body.is_empty() {
                 control_far.write_all(&lane_pre).unwrap();
                 let _ = read_frame(&mut control_far).unwrap();
                 drop(control_far);
+            } else if expect.starts_with("another") {
+                control_far.write_all(&lane_pre).unwrap();
             } else {
                 enroll(&mut control_far, lane_pre, &lane_body);
             }
@@ -381,7 +431,7 @@ mod native_tests {
             assert!(err.to_string().contains(expect), "{expect}: {err:#}");
             let mut byte = [0; 1];
             authority_far
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 authority_far.read(&mut byte).unwrap(),

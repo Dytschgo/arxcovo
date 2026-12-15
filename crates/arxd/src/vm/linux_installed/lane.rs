@@ -18,103 +18,41 @@ use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::linux_test_installed::{
         clock::PairedClock,
+        peer::wire::{self, PeerStream},
         protocol::{Frame, HEADER, MAX_FRAME, Session, Verb, read_frame, write_frame},
     },
     vm::linux_test_live::native::PublicEffects,
 };
 use anyhow::{Result, ensure};
-use rustix::{
-    io::Errno,
-    net::{
-        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-        SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
-    },
-};
 use std::{
-    io::{self, IoSlice, IoSliceMut, Read},
-    mem::MaybeUninit,
-    os::{
-        fd::{BorrowedFd, OwnedFd},
-        unix::net::UnixStream,
-    },
+    io::{self, Read},
+    os::fd::{BorrowedFd, OwnedFd},
     sync::{Arc, PoisonError},
 };
 
 /// Most descriptors one frame may carry (one role per verb in practice).
-pub(crate) const MAX_FDS: usize = 2;
-const CONTROL: usize = rustix::cmsg_space!(ScmRights(MAX_FDS));
+pub(crate) const MAX_FDS: usize = wire::MAX_FDS;
 
 /// Writes one length-prefixed frame; `fds` ride on its first byte as one `SCM_RIGHTS` message.
-pub(crate) fn send_frame(stream: &UnixStream, frame: &Frame, fds: &[BorrowedFd<'_>]) -> Result<()> {
+pub(crate) fn send_frame(stream: &PeerStream, frame: &Frame, fds: &[BorrowedFd<'_>]) -> Result<()> {
     ensure!(fds.len() <= MAX_FDS, "actor frame descriptor count");
     let bytes = frame.encode()?;
     let mut out = u32::try_from(bytes.len())?.to_be_bytes().to_vec();
     out.extend_from_slice(&bytes);
-    let mut space = [MaybeUninit::uninit(); CONTROL];
-    let mut ancillary = SendAncillaryBuffer::new(&mut space);
-    ensure!(
-        fds.is_empty() || ancillary.push(SendAncillaryMessage::ScmRights(fds)),
-        "actor frame descriptor control"
-    );
-    let mut sent = 0;
-    while sent < out.len() {
-        match sendmsg(
-            stream,
-            &[IoSlice::new(&out[sent..])],
-            &mut ancillary,
-            SendFlags::NOSIGNAL,
-        ) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-            Ok(n) => sent += n,
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(io::Error::from(e).into()),
-        }
-        // The descriptors went with the first accepted byte; never resend them.
-        ancillary.clear();
-    }
+    stream.send_with(&out, fds)?;
     Ok(())
 }
 
-/// Reads one length-prefixed frame and the descriptors attached to its first byte.
-pub(crate) fn recv_frame(stream: &mut UnixStream) -> Result<(Frame, Vec<OwnedFd>)> {
+/// Reads one length-prefixed frame and the descriptors attached to its first byte. Every
+/// span, the first and each tail read, carries exactly the original peer's credentials
+/// (ADR 0101 (c)); descriptors are permitted only on the first span.
+pub(crate) fn recv_frame(stream: &mut PeerStream) -> Result<(Frame, Vec<OwnedFd>)> {
     let mut len = [0; 4];
-    let mut space = [MaybeUninit::uninit(); CONTROL];
-    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-    let msg = loop {
-        match recvmsg(
-            &*stream,
-            &mut [IoSliceMut::new(&mut len)],
-            &mut ancillary,
-            RecvFlags::CMSG_CLOEXEC,
-        ) {
-            Ok(msg) => break msg,
-            Err(Errno::INTR) => {}
-            Err(e) => return Err(io::Error::from(e).into()),
-        }
-    };
-    let (mut fds, mut vectors, mut unexpected) = (Vec::new(), 0_usize, false);
-    for message in ancillary.drain() {
-        match message {
-            RecvAncillaryMessage::ScmRights(rights) => {
-                vectors += 1;
-                fds.extend(rights);
-            }
-            _ => unexpected = true,
-        }
-    }
-    ensure!(
-        !unexpected
-            && vectors <= 1
-            && fds.len() <= MAX_FDS
-            && !msg
-                .flags
-                .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC),
-        "actor frame descriptors"
-    );
-    if msg.bytes == 0 {
+    let (head, fds) = stream.recv_head(&mut len)?;
+    if head == 0 {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
     }
-    stream.read_exact(&mut len[msg.bytes..])?;
+    stream.read_exact(&mut len[head..])?;
     let len = usize::try_from(u32::from_be_bytes(len))?;
     ensure!((HEADER..=MAX_FRAME).contains(&len), "actor frame size");
     let mut bytes = vec![0; len];
@@ -124,13 +62,13 @@ pub(crate) fn recv_frame(stream: &mut UnixStream) -> Result<(Frame, Vec<OwnedFd>
 
 /// The actor's end of the control lane: its own stream, session and single reader.
 pub(crate) struct ControlLane {
-    stream: UnixStream,
+    stream: PeerStream,
     session: Session,
     clock: Arc<PairedClock>,
 }
 
 impl ControlLane {
-    pub(crate) fn new(stream: UnixStream, session: Session, clock: Arc<PairedClock>) -> Self {
+    pub(crate) fn new(stream: PeerStream, session: Session, clock: Arc<PairedClock>) -> Self {
         Self {
             stream,
             session,

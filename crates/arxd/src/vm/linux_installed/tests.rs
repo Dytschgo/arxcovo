@@ -5,6 +5,7 @@
 use super::*;
 use crate::service::linux_test_installed::{
     clock::KernelClock,
+    peer::wire::PeerStream,
     protocol::{Binding, Role},
 };
 use crate::vm::linux_kvm_worker::{Error as WorkerError, JournalAuthority};
@@ -45,8 +46,12 @@ fn nested_journal_outside_a_served_request_refuses_without_io() {
         invocation: [4; 16],
     };
     let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
-    let channel =
-        ActorChannel::new(actor, Session::new(Role::Actor, binding).unwrap(), clock).unwrap();
+    let channel = ActorChannel::new(
+        PeerStream::local(actor).unwrap(),
+        Session::new(Role::Actor, binding).unwrap(),
+        clock,
+    )
+    .unwrap();
     assert!(channel.journal(Scope::default(), Vec::new(), &[]).is_err());
     service.set_nonblocking(true).unwrap();
     let mut byte = [0; 1];
@@ -150,7 +155,8 @@ fn the_control_lane_carries_only_grant_revoke_and_reconcile() {
 
 #[test]
 fn frames_carry_at_most_their_attached_descriptors_and_never_unseen_ones() {
-    let (a, mut b) = UnixStream::pair().unwrap();
+    let (a, b) = UnixStream::pair().unwrap();
+    let (a, mut b) = (PeerStream::local(a).unwrap(), PeerStream::local(b).unwrap());
     let frame = control_frame(Verb::Grant, vec![7; 32]);
     let (x, _y) = UnixStream::pair().unwrap();
     lane::send_frame(&a, &frame, &[x.as_fd()]).unwrap();
@@ -167,6 +173,29 @@ fn frames_carry_at_most_their_attached_descriptors_and_never_unseen_ones() {
     drop(a);
     let eof = recv_frame(&mut b).unwrap_err();
     assert!(is_eof(&eof));
+}
+
+/// A frame's tail is credential-checked too: a stream whose expected sender is another
+/// task refuses the first span, and a frame cut off after its length prefix is EOF.
+#[test]
+fn frame_spans_must_carry_the_original_sender() {
+    use crate::service::linux_test_installed::peer::Sender;
+    let (a, b) = UnixStream::pair().unwrap();
+    let me = crate::service::linux_test_installed::peer::wire::peer_credentials(&b).unwrap();
+    let a = PeerStream::local(a).unwrap();
+    let other = Sender {
+        pid: me.pid.wrapping_add(1),
+        ..me
+    };
+    let mut b = PeerStream::arm(b, other).unwrap();
+    lane::send_frame(&a, &control_frame(Verb::Grant, vec![7; 32]), &[]).unwrap();
+    assert!(recv_frame(&mut b).is_err(), "another sender's span");
+
+    let (a, b) = UnixStream::pair().unwrap();
+    let mut b = PeerStream::local(b).unwrap();
+    std::io::Write::write_all(&mut &a, &64u32.to_be_bytes()).unwrap();
+    drop(a);
+    assert!(recv_frame(&mut b).is_err(), "EOF inside the frame");
 }
 
 /// A qualifier journal permit that always refuses.

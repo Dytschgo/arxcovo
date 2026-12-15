@@ -12,18 +12,34 @@ use crate::service::{
     launch_uapi::{self, CellKind},
     linux_test_installed::actor::check_actor_status,
 };
+use crate::service::{
+    linux_test_installed::{
+        actor::native::serve_registered,
+        peer::{
+            Latch, PeerSeen, Revocation, Sender, actor_threads, check_supervisor_peer,
+            registered::{LinkAuthority, LinkFacts, MANAGER_BUDGET, publish_link, socket_live},
+            unit_cgroup,
+            wire::peer_credentials,
+        },
+    },
+    owner_agreement::{ArxdUnitQuery, ExpectedUnit, QueryRole},
+};
 use arxcovo_b1::{
     net::{self, RecvError},
     protocol::{self, Activation, BODY_REFUSED, Confirmed, Credentials, Kind, Nonce},
     transition::dropped_profile,
 };
 use rustix::{
-    fs::{self, Mode, OFlags},
+    fs::{self, AtFlags, Mode, OFlags, StatxFlags},
     io::FdFlags,
     net::{RecvFlags, sockopt},
-    process::{getgid, getpid, getppid, getuid},
+    process::{PidfdFlags, getgid, getpid, getppid, getuid, pidfd_open},
 };
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::{
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 const TEXT_MAX: u64 = 8192;
@@ -228,15 +244,270 @@ impl Actor for Live {
         let _ = rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both);
     }
 
-    fn wait_eof(&mut self) -> bool {
-        // Registration is over: no receive deadline, and nothing but EOF is acceptable.
+    fn serve(&mut self, link: role4::Served<OwnedFd>) -> bool {
+        // Registration is over: no receive deadline on the registration channel.
         if sockopt::set_socket_timeout(&self.socket, sockopt::Timeout::Recv, None).is_err() {
             return false;
         }
-        matches!(
+        let (Some(monitor), Some(parent)) = (self.monitor.take(), self.parent_pidfd.take()) else {
+            return false;
+        };
+        let Ok(socket) = self.socket.try_clone() else {
+            return false;
+        };
+        let Ok(link) = LiveLink::open(link, socket, parent, monitor) else {
+            return false;
+        };
+        let link: Arc<dyn LinkAuthority> = Arc::new(link);
+        if publish_link(Arc::clone(&link)).is_err() {
+            return false;
+        }
+        let status = serve_registered(&link);
+        link.invalidate();
+        // The provisional session always ends refused (C5 owns `issuer-ready`); the body
+        // still waits for the supervisor to close the registration channel.
+        let ended = matches!(
             net::receive(&self.socket, Kind::MAX_LEN, 0, RecvFlags::empty()),
             Err(RecvError::Eof)
-        )
+        );
+        status == 0 && ended
+    }
+}
+
+/// The actor's registered link as its P2 lane authority (ADR 0101 (c), D2-2 C3): every
+/// original handle from records 5–9 plus a pinned manager connection. Its census never
+/// opens a root-only `process` or `cgroup.procs` file and never reopens a PID.
+/// **Unverified on real hardware.**
+pub(crate) struct LiveLink {
+    facts: LinkFacts,
+    socket: OwnedFd,
+    /// The registered supervisor's original pidfd and its pidfs identity.
+    parent: OwnedFd,
+    parent_id: (u64, u64),
+    own: OwnedFd,
+    monitor: ExecMonitor,
+    supervisor_monitor: ExecMonitor,
+    generation: (OwnedFd, (u64, u64, u64)),
+    /// The no-follow `O_PATH` pin of this actor's own `actor/process` leaf.
+    leaf_pin: OwnedFd,
+    leaf: (u64, u64, u64),
+    control_group: String,
+    unit: Mutex<ArxdUnitQuery>,
+    expected: ExpectedUnit,
+    latch: Latch,
+}
+
+/// Walks `/sys/fs/cgroup` to `path` one component at a time, `O_PATH | O_NOFOLLOW`.
+fn pin_leaf(path: &str) -> Option<OwnedFd> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = fs::open("/sys/fs/cgroup", flags, Mode::empty()).ok()?;
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        if part == "." || part == ".." {
+            return None;
+        }
+        dir = fs::openat(&dir, part, flags, Mode::empty()).ok()?;
+    }
+    Some(dir)
+}
+
+fn leaf_identity(pin: &OwnedFd) -> Option<(u64, u64, u64)> {
+    let st = fs::statx(
+        pin,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::INO | StatxFlags::MNT_ID,
+    )
+    .ok()?;
+    Some((
+        st.stx_mnt_id,
+        (u64::from(st.stx_dev_major) << 32) | u64::from(st.stx_dev_minor),
+        st.stx_ino,
+    ))
+}
+
+fn task_statuses() -> Option<Vec<String>> {
+    let mut statuses = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/task").ok()? {
+        let tid = entry.ok()?.file_name();
+        statuses.push(proc_text(&format!(
+            "/proc/self/task/{}/status",
+            tid.to_str()?
+        ))?);
+    }
+    Some(statuses)
+}
+
+impl LiveLink {
+    fn open(
+        link: role4::Served<OwnedFd>,
+        socket: OwnedFd,
+        parent: OwnedFd,
+        monitor: ExecMonitor,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let role4::Served {
+            received,
+            activation: a,
+            confirmed,
+            ..
+        } = link;
+        let [supervisor_monitor, object]: [OwnedFd; 2] = received
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("record 8 handles"))?;
+        let supervisor_monitor = ExecMonitor::from_received_fd(supervisor_monitor)
+            .map_err(|e| anyhow::anyhow!("supervisor monitor: {e:?}"))?;
+        let own_pid = getpid().as_raw_nonzero().get().cast_unsigned();
+        let facts = LinkFacts {
+            supervisor: Sender {
+                pid: a.supervisor_pid,
+                uid: 0,
+                gid: 0,
+            },
+            supervisor_start: a.supervisor_start,
+            supervisor_image: a.supervisor_image,
+            launch_id: a.launch_id,
+            invocation: a.invocation,
+            generation: confirmed.generation,
+            boot: a.boot,
+            installation: a.installation,
+            namespaces: a.namespaces,
+            owner: a.owner,
+            child_pid: a.child_pid,
+            child_start: confirmed.child_start,
+        };
+        anyhow::ensure!(
+            facts.coherent() && own_pid == a.child_pid,
+            "registered link facts"
+        );
+        let peer = net::peer_pidfd(&socket)?;
+        let parent_id = net::pidfd_identity(&parent)?;
+        anyhow::ensure!(
+            net::pidfd_identity(&peer)? == parent_id,
+            "registration peer task"
+        );
+        let own_cgroup = proc_text("/proc/self/cgroup").context("own cgroup")?;
+        let control_group = unit_cgroup(&own_cgroup, "actor/process").context("actor placement")?;
+        let leaf_pin =
+            pin_leaf(&format!("{control_group}/actor/process")).context("actor leaf pin")?;
+        anyhow::ensure!(leaf_identity(&leaf_pin) == Some(a.leaf), "actor leaf");
+        let expected = ExpectedUnit {
+            invocation: a.invocation,
+            main_pid: a.supervisor_pid,
+            actor_pid: a.child_pid,
+            control_group: control_group.clone(),
+            revision: a.unit_definition,
+        };
+        let unit = ArxdUnitQuery::connect(QueryRole::Actor, MANAGER_BUDGET)
+            .map_err(|_| anyhow::anyhow!("manager connection refused"))?;
+        let link = Self {
+            facts,
+            socket,
+            parent,
+            parent_id,
+            own: pidfd_open(getpid(), PidfdFlags::empty())?,
+            monitor,
+            supervisor_monitor,
+            generation: (object, confirmed.generation_object),
+            leaf_pin,
+            leaf: a.leaf,
+            control_group,
+            unit: Mutex::new(unit),
+            expected,
+            latch: Latch::default(),
+        };
+        link.revalidate(MANAGER_BUDGET)?;
+        Ok(link)
+    }
+
+    fn census_now(&self) -> bool {
+        let live = |m: &ExecMonitor| matches!(m.poll_state(), MonitorState::Live);
+        !self.latch.tripped()
+            && task_statuses().is_some_and(|s| actor_threads(&s, self.facts.owner).is_ok())
+            && proc_text("/proc/self/cgroup").as_deref()
+                == Some(format!("0::{}/actor/process\n", self.control_group).as_str())
+            && leaf_identity(&self.leaf_pin) == Some(self.leaf)
+            && live(&self.monitor)
+            && live(&self.supervisor_monitor)
+            && launch_uapi::check_received(
+                self.generation.0.as_fd(),
+                CellKind::Generation,
+                self.generation.1,
+            )
+            .is_ok_and(|generation| generation == self.facts.generation)
+            && net::is_unix_seqpacket(&self.socket)
+            && socket_live(self.socket.as_fd())
+            && net::pidfd_live(&self.parent)
+    }
+}
+
+impl LinkAuthority for LiveLink {
+    fn facts(&self) -> LinkFacts {
+        self.facts
+    }
+
+    fn check_lane(&self, socket: BorrowedFd<'_>) -> anyhow::Result<OwnedFd> {
+        let checked = (|| -> anyhow::Result<OwnedFd> {
+            let pidfd = net::peer_pidfd(socket)?;
+            let seen = PeerSeen {
+                credentials: peer_credentials(socket)?,
+                pidfs: net::pidfd_identity(&pidfd)?,
+                live: net::pidfd_live(&pidfd) && socket_live(socket),
+            };
+            let own = getpid().as_raw_nonzero().get().cast_unsigned();
+            check_supervisor_peer(&seen, self.facts.supervisor, self.parent_id, own)
+                .map_err(|fault| anyhow::anyhow!("supervisor lane peer: {fault:?}"))?;
+            Ok(pidfd)
+        })();
+        if checked.is_err() {
+            self.latch.trip();
+        }
+        checked
+    }
+
+    fn check_pidfd(&self, pidfd: BorrowedFd<'_>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.latch.tripped()
+                && net::pidfd_identity(pidfd).is_ok_and(|id| id == self.parent_id)
+                && net::pidfd_live(pidfd),
+            "registered supervisor handle"
+        );
+        Ok(())
+    }
+
+    fn census(&self) -> anyhow::Result<()> {
+        if self.census_now() {
+            Ok(())
+        } else {
+            self.latch.trip();
+            anyhow::bail!("actor self-census failed")
+        }
+    }
+
+    fn revalidate(&self, budget: Duration) -> anyhow::Result<()> {
+        self.census()?;
+        let verified = self
+            .unit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .verify(
+                self.parent.as_fd(),
+                self.own.as_fd(),
+                &self.expected,
+                budget,
+            );
+        if verified.is_err() {
+            self.latch.trip();
+            anyhow::bail!("manager refused the registered unit");
+        }
+        self.census()
+    }
+
+    fn revocation(&self) -> Arc<dyn Revocation> {
+        Arc::new(self.latch.clone())
+    }
+
+    fn invalidate(&self) {
+        self.latch.trip();
     }
 }
 
@@ -316,7 +587,7 @@ mod tests {
         fn release(&mut self) {
             self.released = true;
         }
-        fn wait_eof(&mut self) -> bool {
+        fn serve(&mut self, _: role4::Served<OwnedFd>) -> bool {
             false
         }
     }

@@ -11,6 +11,7 @@ use crate::service::linux_test_installed::{
 };
 use rustix::process::{PidfdFlags, getpid, pidfd_open};
 use std::{
+    os::unix::net::UnixStream,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -59,7 +60,7 @@ fn session(clock: &Arc<PairedClock>) -> (Arc<ActorSession>, Actor, Actor) {
     let (service_control, actor_control) = UnixStream::pair().unwrap();
     let lane = |stream, challenge| {
         Lane::new(
-            stream,
+            crate::service::linux_test_installed::peer::wire::PeerStream::local(stream).unwrap(),
             Session::new(Role::Service, binding(challenge)).unwrap(),
         )
     };

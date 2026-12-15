@@ -1,0 +1,416 @@
+//! D2-2 C3 portable rules: latches, cutoffs, scoped operation contexts, `ARXAUTH1`
+//! framing and payloads, the per-lane role tables, placement and thread census, and the
+//! always-refused `issuer-ready` join.
+#![forbid(unsafe_code)]
+
+use super::*;
+
+const LAUNCH: [u8; 16] = [0x4c; 16];
+const INVOCATION: [u8; 16] = [0x49; 16];
+
+fn context(purpose: Purpose, cutoff: Instant) -> (OperationContext, Latch) {
+    let revoked = Latch::default();
+    let binding = OperationBinding {
+        registration: LAUNCH,
+        generation: 7,
+        request: [1; 16],
+        attempt: [2; 16],
+        purpose,
+    };
+    let context = OperationContext::new(binding, cutoff, Arc::new(revoked.clone()));
+    (context, revoked)
+}
+
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(30)
+}
+
+#[test]
+fn a_latch_is_permanent_and_shared_by_clones() {
+    let latch = Latch::default();
+    let clone = latch.clone();
+    assert!(!latch.tripped());
+    clone.trip();
+    assert!(latch.tripped() && clone.tripped());
+    assert!(Revocation::revoked(&latch));
+}
+
+#[test]
+fn an_exchange_shortens_but_never_extends_its_cutoff() {
+    let entry = Instant::now();
+    let limit = EXCHANGE_LIMIT;
+    assert_eq!(limit, Duration::from_secs(2), "installed.rs DEADLINE");
+    assert_eq!(shortened(None, entry, limit), entry + limit);
+    let earlier = entry + Duration::from_millis(10);
+    assert_eq!(shortened(Some(earlier), entry, limit), earlier);
+    let far = entry + Duration::from_secs(30);
+    assert_eq!(shortened(Some(far), entry, limit), entry + limit);
+}
+
+#[test]
+fn a_context_is_entered_scoped_and_never_replaced() {
+    assert!(OperationContext::current().is_none());
+    let (first, _) = context(Purpose::Operation, later());
+    let (second, _) = context(Purpose::Operation, later());
+    assert_eq!(first.expect_current(), Err(ScopeFault::Missing));
+    {
+        let _scope = first.enter().unwrap();
+        assert!(OperationContext::current().unwrap().same(&first));
+        first.expect_current().unwrap();
+        // Re-entering the same context nests; another one is a replacement and refuses.
+        let nested = first.enter().unwrap();
+        assert!(matches!(second.enter(), Err(ScopeFault::Replaced)));
+        assert_eq!(second.expect_current(), Err(ScopeFault::Mismatched));
+        drop(nested);
+        first.expect_current().unwrap();
+    }
+    assert!(OperationContext::current().is_none(), "the guard restores");
+}
+
+#[test]
+fn a_context_propagates_explicitly_to_another_thread() {
+    let (context, _) = context(Purpose::Operation, later());
+    let clone = context.clone();
+    let seen = std::thread::spawn(move || {
+        let before = OperationContext::current().is_none();
+        let _scope = clone.enter().unwrap();
+        (before, clone.expect_current().is_ok())
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        seen,
+        (true, true),
+        "no ambient context leaks across threads"
+    );
+    assert!(OperationContext::current().is_none());
+}
+
+#[test]
+fn cancellation_revocation_and_expiry_refuse_in_order() {
+    let (live, revoked) = context(Purpose::Operation, later());
+    assert_eq!(live.check(Instant::now()), Ok(()));
+    revoked.trip();
+    assert_eq!(live.check(Instant::now()), Err(ScopeFault::Revoked));
+    live.cancel();
+    assert_eq!(live.check(Instant::now()), Err(ScopeFault::Cancelled));
+    let (expired, _) = context(Purpose::Operation, Instant::now());
+    assert_eq!(expired.check(Instant::now()), Err(ScopeFault::Expired));
+}
+
+#[test]
+fn a_shared_cutoff_only_shortens_across_clones() {
+    let (context, _) = context(Purpose::Operation, later());
+    let clone = context.clone();
+    let soon = Instant::now() + Duration::from_millis(5);
+    assert_eq!(clone.shorten(soon), soon);
+    assert_eq!(context.cutoff(), soon, "clones share the earliest cutoff");
+    assert_eq!(context.shorten(later()), soon, "never extended");
+    assert_eq!(
+        context.check(soon + Duration::from_millis(1)),
+        Err(ScopeFault::Expired)
+    );
+}
+
+#[test]
+fn a_binding_permits_only_its_own_verbs() {
+    let (operation, _) = context(Purpose::Operation, later());
+    assert!(operation.permits(VERB_GRANT, [0; 16]));
+    assert!(
+        !operation.permits(VERB_GRANT, [2; 16]),
+        "grant with an argument"
+    );
+    assert!(operation.permits(VERB_CHILD, [2; 16]));
+    assert!(!operation.permits(VERB_CHILD, [3; 16]), "another attempt");
+    assert!(!operation.permits(9, [0; 16]), "unknown verb");
+    let enrollment =
+        OperationContext::enrollment_only(LAUNCH, 7, later(), Arc::new(Latch::default()));
+    assert_eq!(enrollment.binding().purpose, Purpose::EnrollmentOnly);
+    assert!(enrollment.permits(VERB_GRANT, [0; 16]));
+    assert!(!enrollment.permits(VERB_CHILD, [0; 16]));
+    assert!(!enrollment.permits(VERB_CHILD, [2; 16]));
+}
+
+fn request(verb: u8, arg: [u8; 16]) -> [u8; AUTH_REQUEST] {
+    let mut request = [0; AUTH_REQUEST];
+    request[0] = verb;
+    request[1..17].fill(0x3c);
+    request[17..].copy_from_slice(&arg);
+    request
+}
+
+#[test]
+fn only_an_exact_grant_request_is_answered() {
+    assert_eq!(
+        grant_request(&request(VERB_GRANT, [0; 16])),
+        Some([0x3c; 16])
+    );
+    assert_eq!(
+        grant_request(&request(VERB_GRANT, [1; 16])),
+        None,
+        "argument"
+    );
+    assert_eq!(
+        grant_request(&request(VERB_CHILD, [1; 16])),
+        None,
+        "child stays closed"
+    );
+    assert_eq!(
+        grant_request(&request(VERB_GRANT, [0; 16])[..32]),
+        None,
+        "short"
+    );
+    let mut long = request(VERB_GRANT, [0; 16]).to_vec();
+    long.push(0);
+    assert_eq!(grant_request(&long), None, "trailing");
+    let reply = auth_reply(VERB_GRANT, [0x3c; 16], &[0x77; AUTH_PAYLOAD]);
+    assert_eq!(reply.len(), AUTH_REPLY);
+    assert_eq!((&reply[..8], reply[8]), (&AUTH_MAGIC[..], VERB_GRANT));
+    assert_eq!(&reply[9..25], &[0x3c; 16]);
+}
+
+fn grant() -> [u8; AUTH_PAYLOAD] {
+    let mut p = [0; AUTH_PAYLOAD];
+    for (i, chunk) in p[..112].chunks_mut(16).enumerate() {
+        chunk.fill(0x10 + u8::try_from(i).unwrap());
+    }
+    p[48..64].copy_from_slice(&INVOCATION);
+    p[64..80].copy_from_slice(&LAUNCH);
+    p[112..120].copy_from_slice(&5_u64.to_le_bytes());
+    p[120..].fill(0x77);
+    p
+}
+
+fn child() -> [u8; AUTH_PAYLOAD] {
+    let mut p = [0; AUTH_PAYLOAD];
+    p[..16].fill(0x3d);
+    p[16..20].copy_from_slice(&12_u32.to_le_bytes());
+    p[20..28].copy_from_slice(&5_u64.to_le_bytes());
+    p[28..60].fill(0x77);
+    p
+}
+
+#[test]
+fn payloads_are_validated_inside_the_exchange() {
+    let registered = Some((INVOCATION, LAUNCH));
+    assert_eq!(payload_fault(VERB_GRANT, &grant(), None), None);
+    assert_eq!(payload_fault(VERB_GRANT, &grant(), registered), None);
+    let swapped = Some((LAUNCH, INVOCATION));
+    assert_eq!(
+        payload_fault(VERB_GRANT, &grant(), swapped),
+        Some(PayloadFault::Binding),
+        "the actor invocation must be the launch ID, not the manager invocation"
+    );
+    let mut same = grant();
+    same[64..80].copy_from_slice(&INVOCATION);
+    assert_eq!(
+        payload_fault(VERB_GRANT, &same, None),
+        Some(PayloadFault::Binding),
+        "launch ID equal to the invocation"
+    );
+    for (at, len) in [(0, 16), (32, 16), (96, 16), (112, 8), (120, 32)] {
+        let mut zero = grant();
+        zero[at..at + len].fill(0);
+        assert_eq!(
+            payload_fault(VERB_GRANT, &zero, None),
+            Some(PayloadFault::Binding),
+            "{at}"
+        );
+    }
+    assert_eq!(payload_fault(VERB_CHILD, &child(), None), None);
+    for mutate in [
+        (|p: &mut [u8; AUTH_PAYLOAD]| p[..16].fill(0)) as fn(&mut [u8; AUTH_PAYLOAD]),
+        |p| p[16..20].copy_from_slice(&11_u32.to_le_bytes()),
+        |p| p[20..28].fill(0),
+        |p| p[28..60].fill(0),
+        |p| p[151] = 1,
+    ] {
+        let mut bad = child();
+        mutate(&mut bad);
+        assert_eq!(
+            payload_fault(VERB_CHILD, &bad, None),
+            Some(PayloadFault::Child)
+        );
+    }
+    assert_eq!(
+        payload_fault(3, &grant(), None),
+        Some(PayloadFault::Binding)
+    );
+}
+
+const CHILD: Sender = Sender {
+    pid: 401,
+    uid: 1000,
+    gid: 1001,
+};
+const SUPERVISOR: Sender = Sender {
+    pid: 400,
+    uid: 0,
+    gid: 0,
+};
+
+fn seen(credentials: Sender, pidfs: (u64, u64)) -> PeerSeen {
+    PeerSeen {
+        credentials,
+        pidfs,
+        live: true,
+    }
+}
+
+#[test]
+fn the_supervisor_accepts_only_the_live_birth_child_as_the_owner() {
+    let birth = (9, 77);
+    check_actor_peer(&seen(CHILD, birth), CHILD, birth, 400).unwrap();
+    let dead = PeerSeen {
+        live: false,
+        ..seen(CHILD, birth)
+    };
+    assert_eq!(
+        check_actor_peer(&dead, CHILD, birth, 400),
+        Err(PeerFault::Exited)
+    );
+    for credentials in [
+        Sender { uid: 0, ..CHILD },
+        Sender { gid: 7, ..CHILD },
+        Sender { pid: 402, ..CHILD },
+        SUPERVISOR,
+    ] {
+        assert_eq!(
+            check_actor_peer(&seen(credentials, birth), CHILD, birth, 400),
+            Err(PeerFault::Credentials),
+            "{credentials:?}"
+        );
+    }
+    let root_child = Sender { uid: 0, ..CHILD };
+    assert_eq!(
+        check_actor_peer(&seen(root_child, birth), root_child, birth, 400),
+        Err(PeerFault::Credentials),
+        "a root actor is never accepted"
+    );
+    assert_eq!(
+        check_actor_peer(&seen(CHILD, (9, 78)), CHILD, birth, 400),
+        Err(PeerFault::Handle),
+        "another task with the same PID"
+    );
+    assert_eq!(
+        check_actor_peer(&seen(CHILD, (0, 0)), CHILD, (0, 0), 400),
+        Err(PeerFault::Handle)
+    );
+    assert_eq!(
+        check_actor_peer(&seen(CHILD, birth), CHILD, birth, 401),
+        Err(PeerFault::Role),
+        "the supervisor itself"
+    );
+}
+
+#[test]
+fn the_actor_accepts_only_the_registered_supervisor_as_root() {
+    let registration = (9, 66);
+    check_supervisor_peer(
+        &seen(SUPERVISOR, registration),
+        SUPERVISOR,
+        registration,
+        401,
+    )
+    .unwrap();
+    let dead = PeerSeen {
+        live: false,
+        ..seen(SUPERVISOR, registration)
+    };
+    assert_eq!(
+        check_supervisor_peer(&dead, SUPERVISOR, registration, 401),
+        Err(PeerFault::Exited)
+    );
+    for credentials in [
+        CHILD,
+        Sender {
+            pid: 399,
+            ..SUPERVISOR
+        },
+    ] {
+        assert_eq!(
+            check_supervisor_peer(
+                &seen(credentials, registration),
+                SUPERVISOR,
+                registration,
+                401
+            ),
+            Err(PeerFault::Credentials)
+        );
+    }
+    assert_eq!(
+        check_supervisor_peer(&seen(CHILD, registration), CHILD, registration, 401),
+        Err(PeerFault::Credentials),
+        "a non-root supervisor"
+    );
+    assert_eq!(
+        check_supervisor_peer(&seen(SUPERVISOR, (9, 67)), SUPERVISOR, registration, 401),
+        Err(PeerFault::Handle)
+    );
+    assert_eq!(
+        check_supervisor_peer(
+            &seen(SUPERVISOR, registration),
+            SUPERVISOR,
+            registration,
+            400
+        ),
+        Err(PeerFault::Role),
+        "the actor itself"
+    );
+}
+
+#[test]
+fn placement_is_the_exact_unit_leaf() {
+    let unit = "/system.slice/arxd.service";
+    assert_eq!(
+        unit_cgroup(&format!("0::{unit}/supervisor\n"), "supervisor").as_deref(),
+        Some(unit)
+    );
+    assert_eq!(
+        unit_cgroup(&format!("0::{unit}/actor/process\n"), "actor/process").as_deref(),
+        Some(unit)
+    );
+    for bad in [
+        format!("0::{unit}/actor/process\n"),
+        format!("0::{unit}/supervisorx\n"),
+        format!("0::{unit}/x/supervisor\n0::/b\n"),
+        format!("1:cpu:{unit}/supervisor\n"),
+        "0::/supervisor\n".to_owned(),
+        "0::supervisor\n".to_owned(),
+        "0::/a/../b/supervisor\n".to_owned(),
+        "0::/a//b/supervisor\n".to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(unit_cgroup(&bad, "supervisor"), None, "{bad:?}");
+    }
+}
+
+fn status(uid: &str) -> String {
+    format!(
+        "Name:\tarxd\nUid:\t{uid}\nGid:\t1001\t1001\t1001\t1001\nGroups:\t\nNoNewPrivs:\t1\n\
+         CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n\
+         CapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\n"
+    )
+}
+
+#[test]
+fn every_actor_thread_must_keep_the_enrolled_profile() {
+    let good = status("1000\t1000\t1000\t1000");
+    actor_threads(&[good.clone(), good.clone()], (1000, 1001)).unwrap();
+    assert!(actor_threads(&[], (1000, 1001)).is_err(), "empty roster");
+    assert!(
+        actor_threads(std::slice::from_ref(&good), (1000, 1002)).is_err(),
+        "other IDs"
+    );
+    let root = status("0\t0\t0\t0");
+    assert!(
+        actor_threads(&[good, root], (1000, 1001)).is_err(),
+        "one thread changed credentials"
+    );
+}
+
+#[test]
+fn issuer_ready_never_joins_in_c3() {
+    let refused = join_issuer_ready().unwrap_err().to_string();
+    assert!(refused.contains("C5"), "{refused}");
+}

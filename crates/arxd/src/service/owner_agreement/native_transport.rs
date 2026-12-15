@@ -126,6 +126,14 @@ impl Pidfd {
         Ok(Self(Arc::new(retry(until, || uapi::peer_pidfd(fd))?)))
     }
 
+    /// A close-on-exec duplicate of an original pidfd the caller already holds (C3's
+    /// `GetUnitByPIDFD` handles). It never opens a PID.
+    pub(super) fn duplicate(pidfd: BorrowedFd<'_>) -> Observation<Self> {
+        Ok(Self(Arc::new(
+            pidfd.try_clone_to_owned().map_err(|_| Missing)?,
+        )))
+    }
+
     pub(super) fn live(&self, until: Ns) -> Observation<Task> {
         self.check(until)?;
         let pidfs = self.id(until)?;

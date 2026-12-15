@@ -11,23 +11,20 @@
 use super::{
     authority::{AuthorityLane, IO_DEADLINE},
     clock::PairedClock,
-    filesystem::PublishedEnrollment,
     grants::{GrantRegistry, LEASE_MS, RevokeAck, RevokeOutcome},
+    peer::wire::PeerStream,
     protocol::{Frame, Scope, Session, Verb, read_frame, write_frame},
 };
 use crate::vm::linux_installed::{ActorRpc, JournalServer, recv_frame};
 use anyhow::{Context, Result, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::net::UnixStream,
-    },
+    os::fd::{AsFd, OwnedFd},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Heartbeat period: four renewals per lease, so one lost renewal never lapses a live grant.
@@ -35,13 +32,17 @@ const HEARTBEAT: Duration = Duration::from_millis(LEASE_MS / 4);
 
 /// One authenticated connection of the enrolled actor: its stream and its own session.
 pub(crate) struct Lane {
-    stream: UnixStream,
+    stream: PeerStream,
     session: Session,
 }
 
 impl Lane {
-    pub(crate) fn new(stream: UnixStream, session: Session) -> Self {
+    pub(crate) fn new(stream: PeerStream, session: Session) -> Self {
         Self { stream, session }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.stream.shutdown();
     }
 }
 
@@ -60,12 +61,18 @@ pub(crate) struct ActorSession {
     invocation: [u8; 16],
     actor_pid: u32,
     pub(super) authority: Option<AuthorityLane>,
-    pub(super) enrollment: Option<PublishedEnrollment>,
 }
 
 impl ActorSession {
     /// Assembles the session from the request and control lanes of one enrolled process:
-    /// `(grant epoch, kernel-observed invocation, actor pid)` and its pidfd.
+    /// `(grant epoch, registered launch ID, actor pid)` and its pidfd.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "D2-2 C5 assembles the joined session after issuer-ready"
+        )
+    )]
     pub(super) fn assemble(
         request: Lane,
         control: Lane,
@@ -83,7 +90,6 @@ impl ActorSession {
             invocation,
             actor_pid,
             authority: None,
-            enrollment: None,
         }
     }
 
@@ -125,7 +131,7 @@ impl ActorSession {
             stream,
             &session.next(verb, scope, self.deadline(timeout)?, body)?,
         )?;
-        stream.set_read_timeout(Some(timeout))?;
+        stream.set_until(Some(Instant::now() + timeout));
         loop {
             let (frame, fds) = recv_frame(stream)?;
             session.accept(&frame, self.now()?)?;
@@ -158,7 +164,7 @@ impl ActorSession {
             stream,
             &session.next(verb, scope, self.deadline(timeout)?, body)?,
         )?;
-        stream.set_read_timeout(Some(timeout))?;
+        stream.set_until(Some(Instant::now() + timeout));
         let frame = read_frame(stream)?;
         session.accept(&frame, self.now()?)?;
         Ok(frame)
@@ -221,7 +227,7 @@ impl ActorSession {
             authority.shutdown();
         }
         for lane in [&self.request_lane, &self.control_lane] {
-            let _ = lock(lane).stream.shutdown(std::net::Shutdown::Both);
+            lock(lane).stream.shutdown();
         }
     }
 

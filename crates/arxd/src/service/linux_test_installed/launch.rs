@@ -28,6 +28,13 @@ use crate::{
             },
         },
         launch_uapi::{CellKind, SealedCell},
+        linux_test_installed::peer::{
+            PeerSeen, Sender, check_actor_peer,
+            registered::{PairAuthority, PairFacts, socket_live},
+            unit_cgroup,
+            wire::peer_credentials,
+        },
+        owner_agreement::{ArxdUnitQuery, ExpectedUnit, QueryRole},
         release_manifest::Verified,
         unix::bootstrap::LaunchSlot,
     },
@@ -969,4 +976,166 @@ pub(super) fn register_launch<'c>(
     // From here the registration's own guard (accept) and refusal (register) reap the
     // child and retire both names.
     registration::register(Registration::accept(custody, listener, born)?)
+}
+
+/// The registered pair as the supervisor's P2 lane authority (ADR 0101 (c), D2-2 C3). It
+/// owns the pair and its one pinned manager connection; every lane check, revalidation and
+/// retirement goes through it. **Unverified on real hardware.**
+pub(crate) struct LivePair<'c> {
+    pair: Option<crate::service::launch::registration::RegisteredPair<Registration<'c>>>,
+    facts: PairFacts,
+    /// pidfs identity of the birth child's original spawn-time pidfd.
+    birth: (u64, u64),
+    /// The supervisor's own pidfd, for the manager's `GetUnitByPIDFD`.
+    own: OwnedFd,
+    unit: ArxdUnitQuery,
+    expected: ExpectedUnit,
+}
+
+impl<'c> LivePair<'c> {
+    /// Adopts a registered pair: its authenticated facts, the supervisor's own exact
+    /// `supervisor` placement under the unit, and a pinned manager connection, then one full
+    /// manager revalidation. Any failure cleans the pair up.
+    ///
+    /// # Errors
+    ///
+    /// Incoherent facts, an unexpected placement or a manager refusal.
+    pub(crate) fn open(
+        mut pair: crate::service::launch::registration::RegisteredPair<Registration<'c>>,
+        budget: Duration,
+    ) -> Result<Self> {
+        let adopted = (|| -> Result<_> {
+            let evidence = *pair.evidence()?;
+            let a = evidence.activation;
+            let side = pair.side()?;
+            let child_image = dev_ino(side.held_arxd.as_ref().context("held arxd")?)?;
+            let birth = net::pidfd_identity(side.child.pidfd())?;
+            let facts = PairFacts {
+                owner: a.owner,
+                child: Sender {
+                    pid: a.child_pid,
+                    uid: a.owner.0,
+                    gid: a.owner.1,
+                },
+                child_start: evidence.child_start,
+                child_image,
+                launch_id: a.launch_id,
+                invocation: a.invocation,
+                boot: a.boot,
+                installation: a.installation,
+                supervisor_pid: a.supervisor_pid,
+                supervisor_start: a.supervisor_start,
+                supervisor_image: a.supervisor_image,
+                namespaces: a.namespaces,
+            };
+            ensure!(facts.coherent(), "registered pair facts");
+            let control_group = unit_cgroup(&proc_text("/proc/self/cgroup")?, "supervisor")
+                .context("supervisor placement")?;
+            let expected = ExpectedUnit {
+                invocation: a.invocation,
+                main_pid: a.supervisor_pid,
+                actor_pid: a.child_pid,
+                control_group,
+                revision: a.unit_definition,
+            };
+            let own = pidfd_open(getpid(), PidfdFlags::empty())?;
+            let unit = ArxdUnitQuery::connect(QueryRole::Supervisor, budget)
+                .map_err(|_| anyhow::anyhow!("manager connection refused"))?;
+            Ok((facts, birth, own, unit, expected))
+        })();
+        match adopted {
+            Ok((facts, birth, own, unit, expected)) => {
+                let mut live = Self {
+                    pair: Some(pair),
+                    facts,
+                    birth,
+                    own,
+                    unit,
+                    expected,
+                };
+                if let Err(error) = live.revalidate(budget) {
+                    let _ = live.retire();
+                    return Err(error);
+                }
+                Ok(live)
+            }
+            Err(error) => {
+                pair.cleanup();
+                Err(error)
+            }
+        }
+    }
+
+    fn pair(
+        &mut self,
+    ) -> Result<&mut crate::service::launch::registration::RegisteredPair<Registration>> {
+        self.pair.as_mut().context("registered pair retired")
+    }
+
+    /// The live census, then the manager for both original handles: the birth pidfd and
+    /// the supervisor's own. No lock is held across the bus call.
+    fn manager(&mut self, budget: Duration) -> Result<()> {
+        let pair = self.pair.as_mut().context("registered pair retired")?;
+        let side = pair.side()?;
+        let verified =
+            self.unit
+                .verify(side.child.pidfd(), self.own.as_fd(), &self.expected, budget);
+        if verified.is_err() {
+            pair.invalidate();
+            bail!("manager refused the registered unit");
+        }
+        pair.side()?;
+        Ok(())
+    }
+}
+
+impl PairAuthority for LivePair<'_> {
+    fn facts(&self) -> PairFacts {
+        self.facts
+    }
+
+    fn check_lane(&mut self, socket: BorrowedFd<'_>, budget: Duration) -> Result<()> {
+        let checked = (|| -> Result<()> {
+            let credentials = peer_credentials(socket)?;
+            let pidfd = net::peer_pidfd(socket)?;
+            let seen = PeerSeen {
+                credentials,
+                pidfs: net::pidfd_identity(&pidfd)?,
+                live: net::pidfd_live(&pidfd) && socket_live(socket),
+            };
+            check_actor_peer(
+                &seen,
+                self.facts.child,
+                self.birth,
+                self.facts.supervisor_pid,
+            )
+            .map_err(|fault| anyhow::anyhow!("actor lane peer: {fault:?}"))?;
+            self.manager(budget)?;
+            ensure!(net::pidfd_live(&pidfd), "actor lane peer exited");
+            Ok(())
+        })();
+        if checked.is_err()
+            && let Ok(pair) = self.pair()
+        {
+            pair.invalidate();
+        }
+        checked
+    }
+
+    fn revalidate(&mut self, budget: Duration) -> Result<()> {
+        self.manager(budget)
+    }
+
+    fn retire(&mut self) -> Result<()> {
+        if let Some(pair) = self.pair.take() {
+            pair.cleanup();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LivePair<'_> {
+    fn drop(&mut self) {
+        let _ = self.retire();
+    }
 }

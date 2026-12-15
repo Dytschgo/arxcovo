@@ -235,62 +235,6 @@ impl EnrollmentRecord {
     }
 }
 
-/// Kernel facts about a connected actor peer, as the service observes them.
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_pointer_width = "64",
-        any(target_env = "gnu", target_env = "musl")
-    )
-))]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PeerFacts {
-    pub(crate) pid: u32,
-    pub(crate) uid: u32,
-    pub(crate) gid: u32,
-    pub(crate) start_ticks: u64,
-    /// The single cgroup v2 path from `/proc/<pid>/cgroup` (`0::<path>`).
-    pub(crate) cgroup: String,
-}
-
-/// The connected peer must be the installing owner, alive at its recorded start, inside the
-/// actor unit (or its delegated subgroup), and distinct from the service.
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_pointer_width = "64",
-        any(target_env = "gnu", target_env = "musl")
-    )
-))]
-pub(crate) fn verify_actor_peer(
-    facts: &PeerFacts,
-    owner: (u32, u32),
-    unit_cgroup: &str,
-    service_pid: u32,
-) -> Result<()> {
-    let inside = facts.cgroup == unit_cgroup
-        || facts
-            .cgroup
-            .strip_prefix(unit_cgroup)
-            .is_some_and(|rest| rest.starts_with('/') && !rest.contains(".."));
-    ensure!(
-        (facts.uid, facts.gid) == owner
-            && owner.0 != 0
-            && facts.pid != 0
-            && facts.pid != service_pid
-            && facts.start_ticks != 0
-            && unit_cgroup.starts_with('/')
-            && unit_cgroup.ends_with(".service")
-            && inside,
-        "actor peer is not the enrolled actor unit"
-    );
-    Ok(())
-}
-
 /// The single `0::<path>` line of a cgroup v2 `/proc/<pid>/cgroup`.
 #[cfg(any(
     test,
@@ -333,12 +277,17 @@ pub(crate) mod native {
         service::linux_test_installed::{
             authority::decode_enrolled,
             clock::{KernelClock, PairedClock},
+            peer::{
+                EXCHANGE_LIMIT, OperationContext, join_issuer_ready,
+                registered::{LinkAuthority, LinkFacts, budget, connect_lane},
+                wire::PeerStream,
+            },
             protocol::{Role, Scope, Session, Verb, read_frame, write_frame},
         },
         vm::{
             BOOTSTRAP_HANDOFF_MAX, bootstrap_handoff_name,
             linux_installed::{
-                ActorChannel, ActorDispatcher, ActorEnv, BootstrapStager, ControlLane,
+                ActorChannel, ActorDispatcher, ActorEnv, BootstrapStager, ControlLane, open_issuer,
             },
         },
     };
@@ -347,10 +296,10 @@ pub(crate) mod native {
         ffi::{CString, OsString},
         fs::File,
         io::Read,
-        os::unix::net::UnixStream,
+        os::{fd::AsFd, unix::net::UnixStream},
         path::{Path, PathBuf},
         sync::Arc,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     const INSTALLED: &str = "/run/arxcovo/installed";
@@ -379,21 +328,21 @@ pub(crate) mod native {
         EXIT_REFUSED
     }
 
-    /// The retained actor body. Proof 3 Role 4 enters it only after B1 registration
-    /// confirmed the fresh launch ID (D2-2 PR C2); until then no route reaches it.
-    #[allow(dead_code)]
-    pub(crate) fn serve_registered(launch_id: [u8; 16]) -> i32 {
+    /// The retained actor body. Role 4 enters it only after B1 registration confirmed the
+    /// fresh launch ID and published `link` (D2-2 PR C2/C3). The provisional session always
+    /// ends refused at `issuer-ready` until C5.
+    pub(crate) fn serve_registered(link: &Arc<dyn LinkAuthority>) -> i32 {
         let Ok(_owner) = own_status().and_then(|s| check_actor_status(&s)) else {
             return EXIT_REFUSED;
         };
-        match serve(launch_id) {
+        let (socket, owner_runtime) = actor_paths(Path::new(INSTALLED));
+        match serve_on(&**link, &owner_runtime, || {
+            Ok(UnixStream::connect(&socket)?)
+        }) {
             Ok(()) => 0,
             Err(_) => EXIT_UNAVAILABLE,
         }
     }
-
-    /// The installed service runs as root; its end of the actor socket must say so.
-    const SERVICE_UID: u32 = 0;
 
     fn actor_paths(installed: &Path) -> (PathBuf, PathBuf) {
         (
@@ -402,40 +351,27 @@ pub(crate) mod native {
         )
     }
 
-    fn serve(invocation: [u8; 16]) -> Result<()> {
-        let (socket, owner_runtime) = actor_paths(Path::new(INSTALLED));
-        serve_on(
-            UnixStream::connect(&socket)?,
-            invocation,
-            SERVICE_UID,
-            &owner_runtime,
-            || Ok(UnixStream::connect(&socket)?),
-        )
-    }
-
     /// The service's preamble, the actor session, and the `Enrolled` body of one connection.
     type Enrollment = ([u8; PREAMBLE], Session, Vec<u8>);
 
-    /// One enrolled connection: refuses unless the peer's `SO_PEERCRED` uid is `service_uid`,
-    /// before reading or writing a byte; then sends `Hello` bound to the service's preamble and
-    /// reads `Enrolled`. `None` when the service closes before `Enrolled` (no effect).
+    /// One enrolled lane, already authenticated as the registered supervisor before any
+    /// byte: the preamble must name the registered installation and boot, then `Hello` is
+    /// bound to the registered launch ID (never the manager invocation) and `Enrolled` read.
+    /// `None` when the service closes before `Enrolled` (no effect).
     fn handshake(
-        stream: &mut UnixStream,
-        invocation: [u8; 16],
-        service_uid: u32,
+        stream: &mut PeerStream,
+        facts: &LinkFacts,
         clock: &PairedClock,
     ) -> Result<Option<Enrollment>> {
-        let peer = rustix::net::sockopt::socket_peercred(&*stream)?;
-        ensure!(
-            peer.uid.as_raw() == service_uid,
-            "actor socket peer is not the installed service"
-        );
-        stream.set_read_timeout(Some(IO_DEADLINE))?;
-        stream.set_write_timeout(Some(IO_DEADLINE))?;
+        stream.set_until(Some(Instant::now() + IO_DEADLINE));
         let mut pre = [0; PREAMBLE];
         stream.read_exact(&mut pre)?;
+        ensure!(
+            pre[16..32] == facts.installation && pre[32..] == facts.boot,
+            "the preamble names another installation or boot"
+        );
         let now = || -> Result<u64> { Ok(clock.sample()?.release().monotonic_ms) };
-        let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, invocation))?;
+        let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, facts.launch_id))?;
         let deadline = now()?
             .checked_add(5_000)
             .ok_or_else(|| anyhow::anyhow!("hello deadline overflow"))?;
@@ -449,42 +385,61 @@ pub(crate) mod native {
             enrolled.verb == Verb::Enrolled,
             "service did not enroll the actor"
         );
-        stream.set_read_timeout(None)?;
+        stream.set_until(None);
         Ok(Some((pre, session, enrolled.body)))
     }
 
-    /// Enrolls the request lane, then connects the dedicated authority channel and the control
-    /// lane (which must be enrolled for the same installation, boot and `Enrolled` body), opens
-    /// the issuer, guest custody and qualifier host, and serves service requests until EOF.
+    /// Authenticates and enrolls the request lane, connects the dedicated authority channel
+    /// and the control lane (each peer checked as the registered supervisor before any
+    /// byte; the control lane must be enrolled into the same session), opens the issuer
+    /// under a bounded enrollment-only context, and then refuses at `issuer-ready`: neither
+    /// dispatch, guest custody, the qualifier host nor the control reader starts in C3.
     pub(super) fn serve_on(
-        mut stream: UnixStream,
-        invocation: [u8; 16],
-        service_uid: u32,
+        link: &dyn LinkAuthority,
         owner_runtime: &Path,
         mut connect: impl FnMut() -> Result<UnixStream>,
     ) -> Result<()> {
+        let facts = link.facts();
         let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
-        let Some((pre, session, enrolled)) =
-            handshake(&mut stream, invocation, service_uid, &clock)?
-        else {
+        let mut stream = connect_lane(link, connect()?, Instant::now() + IO_DEADLINE)?;
+        let Some((pre, session, enrolled)) = handshake(&mut stream, &facts, &clock)? else {
             return Ok(());
         };
         let (epoch, installation, principal) = decode_enrolled(&enrolled)?;
+        ensure!(
+            installation == facts.installation,
+            "Enrolled names another installation"
+        );
         let authority = connect()?;
-        let mut control = connect()?;
+        drop(link.check_lane(authority.as_fd())?);
+        let mut control = connect_lane(link, connect()?, Instant::now() + IO_DEADLINE)?;
         let (lane_pre, lane, lane_enrolled) =
-            handshake(&mut control, invocation, service_uid, &clock)?
-                .context("control lane was not enrolled")?;
+            handshake(&mut control, &facts, &clock)?.context("control lane was not enrolled")?;
         ensure!(
             lane_pre[16..] == pre[16..] && lane_enrolled == enrolled,
             "control lane enrolled a different session"
         );
+        link.revalidate(budget(Instant::now() + IO_DEADLINE)?)?;
+        let issuer = {
+            let context = OperationContext::enrollment_only(
+                facts.launch_id,
+                facts.generation,
+                Instant::now() + EXCHANGE_LIMIT,
+                link.revocation(),
+            );
+            let _scope = context
+                .enter()
+                .map_err(|fault| anyhow::anyhow!("issuer scope: {fault:?}"))?;
+            open_issuer(stream.get_ref(), &authority)?
+        };
+        link.revalidate(budget(Instant::now() + IO_DEADLINE)?)?;
+        join_issuer_ready()?;
         let owner = (
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),
         );
         let env = ActorEnv {
-            invocation,
+            invocation: facts.launch_id,
             installation,
             principal,
             clock: Arc::clone(&clock),
@@ -492,16 +447,12 @@ pub(crate) mod native {
                 runtime: OwnerRuntime::open(owner_runtime, owner)?,
             }),
         };
-        let request = stream.try_clone()?;
         let control = ControlLane::new(control, lane, Arc::clone(&clock));
         let channel = ActorChannel::new(stream, session, clock)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        ActorDispatcher::open(
-            channel, control, &request, &authority, &env, epoch, &runtime,
-        )?
-        .serve(&runtime)
+        ActorDispatcher::open(channel, control, issuer, &env, epoch, &runtime)?.serve(&runtime)
     }
 
     /// Stages the one-use bootstrap record as `runtime/bootstrap-<cookie>.v1`: exclusive,
