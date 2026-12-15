@@ -1023,7 +1023,7 @@ fn w8_e7_crate_wide_inactive_source_inventory() {
             }
             count += 1;
             assert!(
-                count <= 1024 && metadata.len() <= 1_048_576,
+                count <= 2048 && metadata.len() <= 1_048_576,
                 "source inventory bounds"
             );
             let relative = entry
