@@ -28,7 +28,7 @@ pub(crate) struct VmStore {
         target_pointer_width = "64",
         any(target_env = "gnu", target_env = "musl")
     ))]
-    storage_admission: Mutex<()>,
+    storage_admission: std::sync::Arc<tokio::sync::Mutex<()>>,
     #[cfg_attr(
         not(all(windows, target_arch = "x86_64")),
         allow(dead_code, reason = "holds the opened database")
@@ -208,7 +208,7 @@ impl VmStore {
                 target_pointer_width = "64",
                 any(target_env = "gnu", target_env = "musl")
             ))]
-            storage_admission: Mutex::new(()),
+            storage_admission: std::sync::Arc::default(),
             database_hold: database,
             lock_hold: lock,
         })
@@ -255,7 +255,7 @@ impl VmStore {
                 target_pointer_width = "64",
                 any(target_env = "gnu", target_env = "musl")
             ))]
-            storage_admission: Mutex::new(()),
+            storage_admission: std::sync::Arc::default(),
             database_hold: database,
             lock_hold: lock,
         })
@@ -269,9 +269,10 @@ impl VmStore {
         target_pointer_width = "64",
         any(target_env = "gnu", target_env = "musl")
     ))]
-    pub(crate) fn storage_admission(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+    pub(crate) fn storage_admission(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         self.storage_admission
-            .try_lock()
+            .clone()
+            .try_lock_owned()
             .map_err(|_| anyhow::anyhow!("installed storage admission unavailable"))
     }
 

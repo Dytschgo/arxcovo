@@ -105,6 +105,18 @@ impl From<ClaimScope> for ScopeRecord {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
+    ClaimScope {
+        supervisor: Id,
+        index: u8,
+    },
+    BindClone {
+        ticket: super::resource::Ticket,
+        allocation: Allocation,
+    },
+    CloneMedia {
+        ticket: super::resource::Ticket,
+        allocation: Allocation,
+    },
     Activate {
         challenge: Id,
         supervisor: Id,
@@ -330,6 +342,80 @@ impl ManagerPort {
             self.failed.set(true);
         }
         result
+    }
+
+    pub(in super::super) fn claim_scope(
+        &self,
+        index: u8,
+        by: Instant,
+    ) -> Result<Option<ClaimScope>> {
+        ensure!(index < 16, UNCONFIRMED);
+        let (reply, []): (Option<ScopeRecord>, _) = self.call(
+            &Request::ClaimScope {
+                supervisor: self.invocation,
+                index,
+            },
+            by,
+        )?;
+        Ok(reply.map(Into::into))
+    }
+
+    fn ticket(
+        &self,
+        link: &super::WriterLink,
+        activation: &Activation,
+    ) -> Result<super::resource::Ticket> {
+        link.check()?;
+        activation.validate()?;
+        ensure!(
+            activation.previous_boot.is_none() && activation.cleanup.is_none(),
+            UNCONFIRMED
+        );
+        Ok(super::resource::Ticket {
+            supervisor: self.invocation,
+            helper: link.invocation(),
+            scope: link.request.scope.id,
+            activation: *activation,
+        })
+    }
+
+    pub(in super::super) fn bind_clone(
+        &self,
+        link: &super::WriterLink,
+        active: &Activation,
+        allocation: Allocation,
+        by: Instant,
+    ) -> Result<()> {
+        let ticket = self.ticket(link, active)?;
+        let (reply, []): (super::pair::Bound, _) =
+            self.call(&Request::BindClone { ticket, allocation }, by)?;
+        ensure!(
+            reply.ticket == ticket && reply.allocation == allocation,
+            UNCONFIRMED
+        );
+        link.check()
+    }
+
+    pub(in super::super) fn media(
+        &self,
+        link: &super::WriterLink,
+        active: &Activation,
+        allocation: Allocation,
+        by: Instant,
+    ) -> Result<super::media::Inputs> {
+        let ticket = self.ticket(link, active)?;
+        let (reply, files): (super::media::Manifest, [OwnedFd; 3]) =
+            self.call(&Request::CloneMedia { ticket, allocation }, by)?;
+        ensure!(
+            reply.ticket == ticket && reply.allocation == allocation,
+            UNCONFIRMED
+        );
+        link.check()?;
+        Ok(super::media::Inputs {
+            files,
+            golden: reply.golden,
+            pins: reply.pins,
+        })
     }
 
     pub(super) fn prepare(

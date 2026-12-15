@@ -99,6 +99,20 @@ impl<'a> NativeSession<'a> {
         })
     }
 
+    pub(super) fn bind(
+        &mut self,
+        claim: crate::vm::linux_storage::clone::writer::Allocation,
+    ) -> Result<()> {
+        ensure!(
+            self.pin.assignment.allocation.is_none() && self.staged.is_none(),
+            UNCONFIRMED
+        );
+        self.writer.bind_reservation(self.epoch, claim)?;
+        self.pin.assignment.allocation = Some(claim);
+        self.writer.check_scope(claim, self.pin.assignment.scope)?;
+        Ok(())
+    }
+
     pub(super) fn perform(
         &mut self,
         active: Activation,

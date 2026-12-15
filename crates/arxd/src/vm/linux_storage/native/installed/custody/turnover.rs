@@ -29,6 +29,19 @@ impl<T> SessionSlot<T> {
         check(&self.current.as_ref().ok_or(UNCONFIRMED)?.1)
     }
 
+    pub(super) fn bound(&mut self, target: Target) -> Result<()> {
+        ensure!(!self.uncertain, UNCONFIRMED);
+        let (current, _) = self.current.as_mut().ok_or(UNCONFIRMED)?;
+        ensure!(
+            current.scope == target.scope
+                && current.allocation.is_none()
+                && target.allocation.is_some(),
+            UNCONFIRMED
+        );
+        *current = target;
+        Ok(())
+    }
+
     pub(super) fn current_mut(&mut self) -> Result<&mut T> {
         ensure!(!self.uncertain, UNCONFIRMED);
         Ok(&mut self.current.as_mut().ok_or(UNCONFIRMED)?.1)

@@ -169,9 +169,9 @@ fn run() -> Result<()> {
     resource::serve(
         ticket,
         fds,
-        &socket,
-        &service,
+        (&socket, &service),
         &roles,
+        (&startup, &manager),
         Context {
             qualification: &qualification,
             activation: ticket.activation,
@@ -185,6 +185,11 @@ pub(super) fn serve_effects(
     service: &LivePeer,
     roles: &NamedRoles,
     context: Context<'_>,
+    setup: (
+        &OwnedFd,
+        &LivePeer,
+        &crate::vm::linux_storage::native::installed::ProfilePins,
+    ),
     provisioned: &NativeStart<'_>,
     startup_deadline: Instant,
 ) -> Result<()> {
@@ -194,19 +199,33 @@ pub(super) fn serve_effects(
         let _frame = journal.begin_activation(context.activation, startup_deadline)?;
         NativeSession::open(provisioned, context.activation, roles.scope)?
     };
-    serve_frames(
-        socket,
-        service,
-        context,
-        startup_deadline,
-        |request, fds, by| {
+    service.check()?;
+    wire::send_packet(socket, &context.ready()?, startup_deadline)?;
+    let mut sequence = Sequence::qualified();
+    loop {
+        if service.setup_ready(socket, setup.0)? {
             ensure!(roles.check()? == context.qualification.anchor, UNCONFIRMED);
-            let _frame = journal.begin(context.activation, request.sequence, &request.body, by)?;
-            native.perform(context.activation, roles.scope, request.body, fds, by)
-        },
-    )
+            super::pair::receive(setup, &context, journal, &mut native)?;
+            continue;
+        }
+        if !frame(
+            socket,
+            service,
+            &context,
+            &mut sequence,
+            |request, fds, by| {
+                ensure!(roles.check()? == context.qualification.anchor, UNCONFIRMED);
+                let _frame =
+                    journal.begin(context.activation, request.sequence, &request.body, by)?;
+                native.perform(context.activation, roles.scope, request.body, fds, by)
+            },
+        )? {
+            return Ok(());
+        }
+    }
 }
 
+#[cfg(test)]
 pub(super) fn serve_frames(
     socket: &OwnedFd,
     service: &LivePeer,
@@ -219,36 +238,48 @@ pub(super) fn serve_frames(
     let mut sequence = Sequence::qualified();
     loop {
         service.wait_for_request(socket)?;
-        let by = Instant::now() + STARTUP;
-        let mut byte = [0; 1];
-        let (count, _) = recv(socket, &mut byte, RecvFlags::PEEK | RecvFlags::DONTWAIT)?;
-        if count == 0 {
+        if !frame(socket, service, &context, &mut sequence, &mut perform)? {
             return Ok(());
         }
-        let (request, fds): (Record<Work>, _) =
-            context.receive(socket, service, false, sequence.next()?, by)?;
-        let op_by = Instant::now() + effect_wire::remaining(request.deadline)?;
-        ensure!(
-            request.operation == request.body.effect.opcode()
-                && fds.len() == usize::from(request.body.effect.takes_input()),
-            UNCONFIRMED
-        );
-        request.body.effect.check(context.activation)?;
-        let (sequence, operation, deadline) =
-            (request.sequence, request.operation, request.deadline);
-        let result = perform(request, fds, op_by);
-        let reply = Record {
-            sequence,
-            operation,
-            deadline,
-            body: result.unwrap_or(Reply::Refused),
-        };
-        service.check()?;
-        wire::send_packet(socket, &context.encode(&reply, true)?, op_by)?;
-        // Keep the native lease across a successful completion transaction.
-        // Refusal invalidates this session, including any local staged FD.
-        ensure!(reply.body != Reply::Refused, UNCONFIRMED);
     }
+}
+
+fn frame(
+    socket: &OwnedFd,
+    service: &LivePeer,
+    context: &Context<'_>,
+    sequence: &mut Sequence,
+    perform: impl FnOnce(Record<Work>, Vec<OwnedFd>, Instant) -> Result<Reply>,
+) -> Result<bool> {
+    let by = Instant::now() + STARTUP;
+    let mut byte = [0; 1];
+    let (count, _) = recv(socket, &mut byte, RecvFlags::PEEK | RecvFlags::DONTWAIT)?;
+    if count == 0 {
+        return Ok(false);
+    }
+    let (request, fds): (Record<Work>, _) =
+        context.receive(socket, service, false, sequence.next()?, by)?;
+    let op_by = Instant::now() + effect_wire::remaining(request.deadline)?;
+    ensure!(
+        request.operation == request.body.effect.opcode()
+            && fds.len() == usize::from(request.body.effect.takes_input()),
+        UNCONFIRMED
+    );
+    request.body.effect.check(context.activation)?;
+    let (sequence, operation, deadline) = (request.sequence, request.operation, request.deadline);
+    let result = perform(request, fds, op_by);
+    let reply = Record {
+        sequence,
+        operation,
+        deadline,
+        body: result.unwrap_or(Reply::Refused),
+    };
+    service.check()?;
+    wire::send_packet(socket, &context.encode(&reply, true)?, op_by)?;
+    // Keep the native lease across a successful completion transaction.
+    // Refusal invalidates this session, including any local staged FD.
+    ensure!(reply.body != Reply::Refused, UNCONFIRMED);
+    Ok(true)
 }
 
 fn directory((mount, device, inode): (u64, (u32, u32), u64)) -> DirectoryIdentity {

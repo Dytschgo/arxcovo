@@ -37,6 +37,10 @@ pub(in super::super) struct Call {
 pub(in super::super) enum Request {
     #[cfg(test)]
     Probe(u64, u64, SyncSender<Result<()>>),
+    Admit(
+        Box<super::create::Input>,
+        SyncSender<Result<Arc<super::create::Admission>>>,
+    ),
     Qualify(Box<QualificationRequest>, SyncSender<Result<()>>),
     Prepare(
         Box<InstalledCreatePlan>,
@@ -69,6 +73,7 @@ impl Custody<'_> {
         let mut session = self.bootstrap(journal, by)?;
         self.published.publish_bootstrap(session.binding)?;
         ready.try_send(Ok(())).map_err(|_| UNCONFIRMED)?;
+        let mut admission = std::sync::Weak::new();
         loop {
             match queue.recv_timeout(Duration::from_millis(100)) {
                 Ok(call) => match call.request {
@@ -79,12 +84,31 @@ impl Custody<'_> {
                         });
                         let _ = done.try_send(result);
                     }
+                    Request::Admit(input, done) => {
+                        let result = self.admit(&mut session, *input, call.by);
+                        if let Ok(selected) = &result {
+                            admission = Arc::downgrade(selected);
+                        }
+                        let _ = done.try_send(result);
+                    }
                     Request::Qualify(request, done) => {
                         let result = self.qualify_probe(&mut session, *request, call.by);
                         let _ = done.try_send(result);
                     }
                     Request::Prepare(plan, grants, done) => {
                         let result = (|| {
+                            if journal.is_none() {
+                                let selected = std::mem::take(&mut admission)
+                                    .upgrade()
+                                    .ok_or(UNCONFIRMED)?;
+                                return self.prepare_installed(
+                                    &mut session,
+                                    &selected,
+                                    &plan,
+                                    &grants,
+                                    call.by,
+                                );
+                            }
                             let journal = journal.ok_or(UNCONFIRMED)?;
                             let target = self.vm_target(session.binding, &plan)?;
                             self.on_assignment(
@@ -119,6 +143,7 @@ impl Custody<'_> {
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
             if !self.slot.is_vacant() {
+                self.published.get()?;
                 self.slot.validate(WriterLink::check)?;
             }
         }

@@ -74,6 +74,15 @@ impl Ticket {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum ResourceCommand {
+    BoundObserver {
+        setup: Box<super::pair::Setup>,
+    },
+    RetireAdmission {
+        bound: super::pair::Bound,
+    },
+    CloneMedia {
+        bound: super::pair::Bound,
+    },
     Reconcile {
         supervisor: Id,
         challenge: Id,
@@ -131,6 +140,62 @@ impl<'a> ResourcePort<'a> {
             socket,
             peer: manager::root_peer(&socket)?,
         })
+    }
+
+    pub(super) fn observer(
+        &self,
+        setup: &super::pair::Setup,
+        fds: [BorrowedFd<'_>; 2],
+        by: Instant,
+    ) -> Result<super::pair::Ack> {
+        self.peer.check()?;
+        manager::send_record(
+            &self.socket,
+            &ResourceCommand::BoundObserver {
+                setup: Box::new(*setup),
+            },
+            &fds,
+            by,
+        )?;
+        let (ack, []): (super::pair::Ack, _) = manager::receive(&self.socket, &self.peer, by)?;
+        Ok(ack)
+    }
+
+    pub(super) fn retire_admission(&self, bound: &super::pair::Bound, by: Instant) -> Result<()> {
+        self.peer.check()?;
+        manager::send_record(
+            &self.socket,
+            &ResourceCommand::RetireAdmission { bound: *bound },
+            &[],
+            by,
+        )?;
+        let (reply, []): (super::pair::Ack, _) = manager::receive(&self.socket, &self.peer, by)?;
+        ensure!(
+            reply == super::pair::Ack::Retired { bound: *bound },
+            UNCONFIRMED
+        );
+        Ok(())
+    }
+
+    pub(super) fn media(
+        &self,
+        bound: &super::pair::Bound,
+        by: Instant,
+    ) -> Result<(super::media::Manifest, [OwnedFd; 3])> {
+        self.peer.check()?;
+        manager::send_record(
+            &self.socket,
+            &ResourceCommand::CloneMedia { bound: *bound },
+            &[],
+            by,
+        )?;
+        let (reply, files): (super::media::Manifest, [OwnedFd; 3]) =
+            manager::receive(&self.socket, &self.peer, by)?;
+        ensure!(
+            reply.ticket == bound.ticket && reply.allocation == bound.allocation,
+            UNCONFIRMED
+        );
+        Ok((reply, files))
     }
 
     pub(super) fn provision(
@@ -435,9 +500,9 @@ impl ScopedVolume<'_> {
 pub(super) fn serve(
     ticket: Ticket,
     fds: Vec<OwnedFd>,
-    socket: &OwnedFd,
-    service: &LivePeer,
+    (socket, service): (&OwnedFd, &LivePeer),
     roles: &NamedRoles,
+    setup: (&OwnedFd, &LivePeer),
     context: Context<'_>,
     by: Instant,
 ) -> Result<()> {
@@ -525,6 +590,7 @@ pub(super) fn serve(
         service,
         roles,
         context,
+        (setup.0, setup.1, &local.profile),
         &NativeStart {
             authority: &authority,
             journal: &journal,

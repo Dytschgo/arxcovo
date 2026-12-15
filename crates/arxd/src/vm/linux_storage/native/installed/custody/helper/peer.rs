@@ -145,6 +145,22 @@ impl LivePeer {
         super::wire::wait(&self.pidfd, PollFlags::IN, by)
     }
 
+    pub(super) fn setup_ready(&self, socket: &OwnedFd, setup: &OwnedFd) -> Result<bool> {
+        let mut fds = [
+            PollFd::new(socket, PollFlags::IN),
+            PollFd::new(setup, PollFlags::IN),
+            PollFd::new(&self.pidfd, PollFlags::IN),
+        ];
+        loop {
+            match poll(&mut fds, None) {
+                Ok(1) if fds[1].revents() == PollFlags::IN => return Ok(true),
+                Ok(1) if fds[0].revents().contains(PollFlags::IN) => return Ok(false),
+                Err(rustix::io::Errno::INTR) => {}
+                _ => return Err(UNCONFIRMED.into()),
+            }
+        }
+    }
+
     /// Wait between requests without expiring an otherwise valid session.
     /// The original peer's pidfd also wakes the wait if its socket survives.
     pub(super) fn wait_for_request(&self, socket: &impl AsFd) -> Result<()> {

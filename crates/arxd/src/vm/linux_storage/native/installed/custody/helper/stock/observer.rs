@@ -39,6 +39,8 @@ struct Grant {
     allocation: Option<Allocation>,
     view: DirectoryPins,
     socket: (u64, u64),
+    #[serde(default)]
+    setup: Option<super::super::pair::Setup>,
 }
 
 impl Grant {
@@ -112,9 +114,20 @@ fn run() -> Result<()> {
         view.as_fd(),
         UnixDatagram::from(socket),
     )?;
-    drop(secret);
     control.peer.check()?;
-    manager::send_record(&control.socket, &grant.ticket, &[], by)?;
+    if let Some(setup) = grant.setup {
+        let ack = setup.observer(
+            &grant.ticket,
+            grant.allocation,
+            &grant.profile,
+            grant.socket,
+            &secret,
+        )?;
+        manager::send_record(&control.socket, &ack, &[], by)?;
+    } else {
+        manager::send_record(&control.socket, &grant.ticket, &[], by)?;
+    }
+    drop(secret);
     loop {
         // EOF, revocation, peer loss or any unexpected traffic retires the
         // observer before processing another datagram.
@@ -191,6 +204,7 @@ mod tests {
                 identity: (3, (7, 1), 20),
             },
             socket: (9, 11),
+            setup: None,
         };
         let credentials = (profile.owner, profile.scope.1);
         assert!(grant.pin(grant.observer, credentials).is_ok());
