@@ -731,6 +731,31 @@ fn independent_kernel_manager_and_enrollment_must_agree() {
 }
 
 #[test]
+fn a_half_closed_reply_drains_even_if_the_last_manager_check_refuses() {
+    let mut baseline = root_lab(Role::Service);
+    run(&mut baseline).unwrap();
+    assert_eq!(baseline.completed.len(), 1);
+    for check in [baseline.manager.n - 1, baseline.manager.n] {
+        let mut server = root_lab(Role::Service);
+        server.manager.missing_at = check;
+        assert_eq!(run(&mut server), Err(Stop::Missing));
+        assert!(server.kernel.shut);
+        assert_eq!(server.draining.len(), 1);
+        assert_eq!(server.draining[0].0, CALL.deadline_ns);
+        assert_eq!(server.draining[0].1.socket, server.kernel.socket.cookie);
+        assert!(server.completed.is_empty());
+        assert!(server.cookies.contains(&server.kernel.socket.cookie));
+        assert!(server.challenges.contains(&CALL.challenge));
+        server.kernel.reset();
+        assert_eq!(run(&mut server), Err(Stop::Replay));
+    }
+    let mut server = root_lab(Role::Service);
+    server.kernel.fail_shutdown = true;
+    assert_eq!(run(&mut server), Err(Stop::Missing));
+    assert!(server.draining.is_empty() && server.completed.is_empty());
+}
+
+#[test]
 fn every_bracket_including_lookup_and_final_rejects_restart_exit_or_disconnect() {
     for role in ROLES {
         let mut base = lab(role);

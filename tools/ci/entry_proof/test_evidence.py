@@ -749,6 +749,23 @@ class Differential(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ProofError, "^boot B exchange completed$"):
                 evaluate(passing(), bad)
 
+    def test_exchange_timeout_precedes_fixed_lookup_loss_diagnostics(self):
+        self.assertEqual(evidence.CHECK_BUDGET_US, 30_000_000)
+        for result, label in (("exit-code", "lost-exit"), ("signal", "lost-signal"),
+                              ("other-result", "lost")):
+            for offset in (-1, 0, 1):
+                b = disagreement()
+                b["exchange"]["lost"] = True
+                b["lookup"]["last"]["result"] = result
+                final = b["activation"]["final"]
+                end = final["exec_main_start"] + evidence.CHECK_BUDGET_US + offset
+                final["exec_main_exit"] = end
+                final["stop_post"][0].update(start=end+1, exit=end+2)
+                expected = label if offset < 0 else "not-timeout"
+                with self.subTest(result=result, offset=offset), self.assertRaisesRegex(
+                        ProofError, f"^boot B exchange {expected}$"):
+                    evaluate(passing(), b)
+
     def test_exchange_requires_matching_reply_eof_within_activation(self):
         self.mutations(lambda a, b: b["exchange"], dict(candidate=10, connections=[], stops=0,
                        unknown=1, overflow=True, lost=True, detached=False, census=[1], attempts=4, threads_seen=1))
@@ -760,7 +777,7 @@ class Differential(unittest.TestCase):
         final = b["activation"]["final"]
         for record, keys in ((final, ["exec_main_exit"]), (final["stop_post"][0], ["start", "exit"])):
             for key in keys:
-                record[key] += 10_000_000
+                record[key] += evidence.CHECK_BUDGET_US
         with self.assertRaisesRegex(ProofError, "not-timeout"):
             evaluate(passing(), b)
 

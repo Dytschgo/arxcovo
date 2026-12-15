@@ -114,13 +114,13 @@ impl Fake {
 }
 
 impl Systemd for Fake {
-    fn owner(&mut self, _: Ns) -> Observation<String> {
+    fn owner(&mut self, _: Ns) -> Observation<Option<String>> {
         self.calls += 1;
-        Ok(if self.owners.is_empty() {
+        Ok(Some(if self.owners.is_empty() {
             OWNER.to_owned()
         } else {
             self.owners.remove(0)
-        })
+        }))
     }
     fn property(
         &mut self,
@@ -129,14 +129,14 @@ impl Systemd for Fake {
         _: &str,
         name: &str,
         _: Ns,
-    ) -> Observation<Vec<u8>> {
+    ) -> Observation<Option<Vec<u8>>> {
         self.calls += 1;
         require(owner == OWNER && self.fail != Some(name))?;
         assert!(object.starts_with("/org/freedesktop/systemd1/unit/"));
-        self.properties.get(name).cloned().ok_or(Missing)
+        self.properties.get(name).cloned().map(Some).ok_or(Missing)
     }
-    fn quiet(&mut self, _: Ns) -> Observation<()> {
-        Ok(())
+    fn quiet(&mut self, _: Ns) -> Observation<Option<()>> {
+        Ok(Some(()))
     }
 }
 
@@ -484,12 +484,14 @@ fn invocation_main_pid_or_owner_change_between_samples_refuses() {
     fake.owners = vec![":1.99".to_owned()];
     let mut rig3 = rig(Role::Service, fake, disk(true, 0));
     assert!(observe(&mut rig3, Role::Service).is_err());
+    assert!(rig3.systemd.is_none());
     assert!(rig3.watch().reexec() && rig3.watch().changed());
     // Also when it changes after the first owner check of a sample.
     let mut fake = good(Role::Service);
     fake.owners = vec![OWNER.to_owned(), ":1.99".to_owned()];
     let mut rig4 = rig(Role::Service, fake, disk(true, 0));
     assert!(observe(&mut rig4, Role::Service).is_err());
+    assert!(rig4.systemd.is_none());
     assert!(rig4.watch().reexec());
 }
 
@@ -506,6 +508,213 @@ fn a_per_peer_invocation_refusal_keeps_the_stream_for_the_next_peer() {
         // A later valid peer on the same manager proceeds.
         assert!(observe(&mut m, Role::Service).is_ok());
         assert!(!watch.changed());
+    }
+}
+
+mod peer_exit {
+    use super::super::super::{
+        Clock, bus_production::tests::serve_manager, native_transport::Monotonic,
+    };
+    use super::*;
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        process::{Pid, PidfdFlags, getpid, pidfd_open},
+    };
+    use std::{
+        io::{ErrorKind, Read, Write},
+        os::{fd::AsFd, unix::net::UnixStream},
+        process::{Child, Command, Stdio},
+        thread,
+    };
+
+    // Use real pidfd liveness, with the same synthetic credentials and
+    // disk facts as the other manager tests. No PIDFD_GET_INFO required.
+    impl Probe<Pidfd> for Echo {
+        fn live(&mut self, original: &Pidfd, _: Ns) -> Observation<Task> {
+            let mut fds = [PollFd::new(original, PollFlags::IN)];
+            require(poll(&mut fds, Some(&Timespec::default()))? == 0)?;
+            Ok(task((0, 0)))
+        }
+    }
+
+    fn handle(pid: Pid) -> Pidfd {
+        let fd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        Pidfd::duplicate(fd.as_fd()).unwrap()
+    }
+
+    fn peer(status: i32) -> (Child, Pidfd) {
+        let child = Command::new("/bin/sh")
+            .args(["-c", &format!("read -r line; exit {status}")])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        (child, handle(pid))
+    }
+
+    fn pair() -> (ProductionManager<'static, Bus, Echo, FakeDisk>, UnixStream) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let manager = ProductionManager::new(
+            Bus::over_test_socket(client.into()),
+            ([5; 16], OWNER.to_owned()),
+            CANDIDATE,
+            Identity::Root,
+            [6; 32],
+            Echo,
+            disk(true, 0),
+        );
+        (manager, server)
+    }
+
+    fn until() -> Ns {
+        Monotonic.now().unwrap() + 5_000_000_000
+    }
+
+    fn property_name(body: &[u8]) -> &str {
+        for interface in [UNIT_IFACE, SERVICE_IFACE] {
+            let mut prefix = Vec::new();
+            wire::string(&mut prefix, interface);
+            prefix.resize(prefix.len().next_multiple_of(4), 0);
+            if let Some(name) = body.strip_prefix(prefix.as_slice()) {
+                return wire::single_string(name).unwrap();
+            }
+        }
+        panic!("unknown property interface");
+    }
+
+    #[test]
+    fn exit_before_either_pidfd_send_refuses_only_that_peer() {
+        for (trigger, prior_calls) in [("GetNameOwner", 0), ("ExecStart", 1)] {
+            for status in [3, 0] {
+                let (mut manager, server) = pair();
+                let watch = manager.watch();
+                let (mut child, original) = peer(status);
+                let responder = thread::spawn(move || {
+                    let properties = good(Role::Service).properties;
+                    let mut exited = false;
+                    let mut calls = 0;
+                    serve_manager(server, |member, body| {
+                        let name = if member == "Get" {
+                            property_name(body)
+                        } else {
+                            member
+                        };
+                        // Wait for exit before releasing the reply immediately
+                        // preceding the selected GetUnitByPIDFD call.
+                        if !exited && name == trigger {
+                            assert_eq!(calls, prior_calls);
+                            assert_eq!(child.wait().unwrap().code(), Some(status));
+                            exited = true;
+                        }
+                        let mut reply = Vec::new();
+                        match member {
+                            "GetNameOwner" => {
+                                wire::string(&mut reply, OWNER);
+                                ("s", reply)
+                            }
+                            "GetUnitByPIDFD" => {
+                                calls += 1;
+                                wire::string(&mut reply, CANDIDATE.object);
+                                wire::string(&mut reply, CANDIDATE.id);
+                                reply.resize(reply.len().next_multiple_of(4), 0);
+                                reply.extend(16u32.to_le_bytes());
+                                reply.extend(INVOCATION);
+                                ("osay", reply)
+                            }
+                            "Get" => ("v", properties[name].clone()),
+                            _ => panic!("unexpected method"),
+                        }
+                    });
+                    assert!(exited);
+                    assert_eq!(calls, prior_calls + 2);
+                });
+                assert!(matches!(manager.observe(&original, until()), Err(Missing)));
+                assert!(manager.systemd.is_some() && !watch.changed());
+                let next = manager.observe(&handle(getpid()), until()).unwrap();
+                assert_eq!(next.invocation, INVOCATION);
+                assert!(!watch.changed());
+                drop(manager);
+                responder.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hangup_wins_over_a_readable_pidfd_even_at_expiry() {
+        let (mut child, original) = peer(3);
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+        for deadline in [until(), 0] {
+            let (mut manager, server) = pair();
+            drop(server);
+            let watch = manager.watch();
+            assert!(
+                manager
+                    .bus(|s| s.invocation(OWNER, &CANDIDATE, &original, deadline))
+                    .is_err()
+            );
+            assert!(manager.systemd.is_none() && watch.changed() && !watch.reexec());
+        }
+    }
+
+    #[test]
+    fn only_an_unwritten_deadline_keeps_the_stream() {
+        let (mut manager, mut server) = pair();
+        let watch = manager.watch();
+        let live = handle(getpid());
+        assert!(manager.observe(&live, 0).is_err());
+        assert!(manager.owner_unchanged(0).is_err());
+        assert!(manager.get(UNIT_IFACE, "Id", 0).is_err());
+        assert!(
+            manager
+                .bus(|s| s.invocation(OWNER, &CANDIDATE, &live, 0))
+                .is_err()
+        );
+        assert!(manager.systemd.is_some() && !watch.changed());
+        server.set_nonblocking(true).unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            server.read(&mut byte).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        // Leave the request unanswered. A timeout reading the reply must
+        // discard the bus even if no reply bytes have arrived yet.
+        let deadline = Monotonic.now().unwrap() + 250_000_000;
+        assert!(
+            manager
+                .bus(|s| s.invocation(OWNER, &CANDIDATE, &live, deadline))
+                .is_err()
+        );
+        assert_eq!(server.read(&mut byte).unwrap(), 1);
+        assert!(manager.systemd.is_none() && watch.changed() && !watch.reexec());
+    }
+
+    #[test]
+    fn a_truncated_reply_loses_the_stream() {
+        let (mut manager, mut server) = pair();
+        let watch = manager.watch();
+        let responder = thread::spawn(move || {
+            let mut header = [0; 16];
+            server.read_exact(&mut header).unwrap();
+            assert_eq!(header[1], 1);
+            server.write_all(b"short").unwrap();
+            server.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        let live = handle(getpid());
+        assert!(
+            manager
+                .bus(|s| s.invocation(OWNER, &CANDIDATE, &live, until()))
+                .is_err()
+        );
+        responder.join().unwrap();
+        assert!(manager.systemd.is_none() && watch.changed() && !watch.reexec());
+    }
+
+    #[test]
+    fn an_unexpected_frame_still_loses_the_stream() {
+        let (mut manager, mut server) = pair();
+        server.write_all(b"unexpected").unwrap();
+        assert!(manager.observe(&handle(getpid()), until()).is_err());
+        assert!(manager.systemd.is_none() && manager.watch().changed());
     }
 }
 

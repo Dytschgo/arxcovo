@@ -165,17 +165,16 @@ pub(super) const WINDOW: Ns = 60 * 1_000_000_000;
 // A refusal that no later connection can clear ends the service, including
 // an own view of the enrolled custody that changed or could not be read
 // (`Runtime::begin`). Every other refusal belongs to one connection, which
-// has already been closed, and an unauthenticated peer never reaches a ledger
-// slot.
+// closes immediately or drains after a half-closed reply. An unauthenticated
+// peer never reaches a ledger slot.
 fn fatal(stop: &Stop) -> bool {
     matches!(stop, Stop::Enrollment | Stop::Custody)
 }
 
 impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_, K, M, C, T> {
-    /// Serve exchanges one at a time. A refused, malformed or unauthorized
-    /// connection is closed and the loop continues. It stops only when the
-    /// next horizon is unavailable, on a [`fatal`] refusal, an exhausted
-    /// ledger, or a failed health check. `SIGTERM` keeps its default action.
+    /// Serve exchanges one at a time. Continue after a per-peer refusal.
+    /// Stop only on a missing horizon, a [`fatal`] refusal, an exhausted
+    /// ledger or a failed health check. `SIGTERM` keeps its default action.
     pub(in super::super) fn serve_loop(
         &mut self,
         mut horizon: impl FnMut(&mut Self) -> Observation<Ns>,

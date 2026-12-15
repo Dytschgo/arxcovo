@@ -691,6 +691,12 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Session<'_
     }
 
     fn send(&mut self, bytes: &[u8], cap: usize) -> Checked<()> {
+        self.send_and_shutdown(bytes, cap)?;
+        self.check()?;
+        Ok(())
+    }
+
+    fn send_and_shutdown(&mut self, bytes: &[u8], cap: usize) -> Checked<()> {
         if bytes.is_empty() || bytes.len() > cap {
             return Err(Stop::Frame);
         }
@@ -707,7 +713,6 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Session<'_
         self.rt
             .kernel
             .shutdown_write(&self.conn.socket, self.until)?;
-        self.check()?;
         Ok(())
     }
 
@@ -991,10 +996,14 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
             || session.check().map(|_| ()),
         )?;
         let reply = codec::encode_reply(request, facts.lookups(), session.check()?)?;
-        session.send(&reply, codec::MAX_REPLY)?;
+        session.send_and_shutdown(&reply, codec::MAX_REPLY)?;
+        // The client can consume EOF and exit during this final check. Keep
+        // the half-closed endpoint even on refusal, but never rotate an abort.
+        let checked = session.check();
         let (cookie, until) = (session.socket.cookie, session.until);
-        session.rt.complete(request.challenge, cookie, until);
         session.rt.draining.push((until, session.conn));
+        checked?;
+        session.rt.complete(request.challenge, cookie, until);
         Ok(())
     }
 }

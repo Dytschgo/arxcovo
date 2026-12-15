@@ -408,7 +408,7 @@ pub(super) fn confirm_sealed() -> Observation<()> {
 /// Each `arxd` owner check, from a fresh enrollment to the post-exchange
 /// recheck, runs under this absolute cutoff from its start.
 #[cfg(feature = "full")]
-pub(super) const CHECK_BUDGET: Duration = Duration::from_secs(10);
+pub(super) const CHECK_BUDGET: Duration = Duration::from_secs(30);
 
 /// The `arx-lookup` enrollment, manager connection and bind run under this
 /// absolute cutoff from the verified release; the watchdog enforces it.

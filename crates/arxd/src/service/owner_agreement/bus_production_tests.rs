@@ -121,6 +121,28 @@ fn reply(
     finish(out, serial, body)
 }
 
+/// Answer calls on a `Bus::over_test_socket` stream until the manager drops it.
+pub(in super::super) fn serve_manager(
+    mut stream: UnixStream,
+    mut answer: impl FnMut(&str, &[u8]) -> (&'static str, Vec<u8>),
+) {
+    let mut serial = 0;
+    while let Some(call) = read_call(&mut stream) {
+        serial += 1;
+        assert_eq!(call.serial, serial);
+        let (signature, body) = answer(&call.member, &call.body);
+        let frame = reply(
+            Style::Daemon,
+            &call,
+            &call.destination,
+            ":1.9",
+            signature,
+            &body,
+        );
+        stream.write_all(&frame).unwrap();
+    }
+}
+
 fn acquired(style: Style) -> Vec<u8> {
     let mut out = vec![b'l', 4, u8::from(style == Style::Broker), 1];
     out.extend([0; 12]);

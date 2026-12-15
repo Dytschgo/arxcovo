@@ -85,6 +85,18 @@ pub(super) fn ready(
     allow_hup: bool,
     until: Ns,
 ) -> Observation<()> {
+    ready_or_refuse(fd, events, original, allow_hup, until)?.ok_or(Missing)
+}
+
+/// Only a caller that has not yet written its request can use `None`
+/// (deadline or peer exit) to keep an otherwise intact stream.
+pub(super) fn ready_or_refuse(
+    fd: &OwnedFd,
+    events: PollFlags,
+    original: Option<&Pidfd>,
+    allow_hup: bool,
+    until: Ns,
+) -> Observation<Option<()>> {
     let mut pollfds = [PollFd::new(fd, events), PollFd::new(fd, PollFlags::empty())];
     let count = if let Some(original) = original {
         pollfds[1] = PollFd::new(original, PollFlags::IN);
@@ -93,23 +105,44 @@ pub(super) fn ready(
         1
     };
     loop {
-        match poll(&mut pollfds[..count], Some(&remaining(until)?)) {
-            Err(Errno::INTR) => continue,
-            Ok(0) => return Err(Missing),
+        // Even at expiry take a zero-time sample. A broken stream wins
+        // over a simultaneous peer exit or deadline.
+        let nanos = until.saturating_sub(Monotonic.now()?);
+        let timeout = Timespec::try_from(Duration::from_nanos(nanos)).map_err(|_| Missing)?;
+        match poll(&mut pollfds[..count], Some(&timeout)) {
+            Err(Errno::INTR) if nanos > 0 => continue,
+            Ok(0) => return Ok(None),
             result => result?,
         };
-        before(until)?;
-        let seen = pollfds[0].revents();
-        let closed = seen.contains(PollFlags::HUP) && !allow_hup;
-        if closed
-            || seen.intersects(PollFlags::ERR | PollFlags::NVAL)
-            || !pollfds[1].revents().is_empty()
-            || !seen.intersects(events)
-        {
-            return Err(Missing);
-        }
-        return Ok(());
+        return readiness(
+            pollfds[0].revents(),
+            pollfds[1].revents(),
+            events,
+            allow_hup,
+            until,
+        );
     }
+}
+
+fn readiness(
+    seen: PollFlags,
+    peer: PollFlags,
+    events: PollFlags,
+    allow_hup: bool,
+    until: Ns,
+) -> Observation<Option<()>> {
+    if (seen.contains(PollFlags::HUP) && !allow_hup)
+        || seen.intersects(PollFlags::ERR | PollFlags::NVAL)
+    {
+        return Err(Missing);
+    }
+    if peer.contains(PollFlags::IN) || Monotonic.now()? >= until {
+        return Ok(None);
+    }
+    if !peer.is_empty() || !seen.intersects(events) {
+        return Err(Missing);
+    }
+    Ok(Some(()))
 }
 
 #[derive(Clone)]
