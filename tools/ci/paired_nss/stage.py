@@ -30,7 +30,7 @@ else:
     import readback
 
 
-# Hosted measurement 49142751889, job 151171235845. These pins authorize
+# Pending hosted D2-3 measurement on b11fed5ee (prior: 49142751889). These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
 # The three .service pins are the reviewed RuntimeMaxSec=160s unit text.
 _ROLE_PINS = {
