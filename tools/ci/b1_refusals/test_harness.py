@@ -6,6 +6,7 @@ same D-Bus vectors are parsed by `arxcovo_b1::manager`'s own tests."""
 import hashlib
 import os
 import re
+import signal
 import struct
 import sys
 import unittest
@@ -277,6 +278,148 @@ class Cases(unittest.TestCase):
 
 KNOBS = ("bound", "nnp", "filtered", "b1_uids", "b1_gids", "listener", "relay", "garbage", "owner", "arxd",
          "replace_after_attest", "deny", "manager", "probe")
+
+
+def facts(uid, gid, groups, bound, caps):
+    return {"Uid": (uid,) * 4, "Gid": (gid,) * 4, "Groups": tuple(groups), "CapBnd": bound, "CapEff": caps,
+            "CapPrm": caps, "CapInh": 0, "CapAmb": 0, "NoNewPrivs": 1}
+
+
+class ExitCredentials(unittest.TestCase):
+    """`kernel::Live`'s post-go order: NNP, setgroups([]), setresgid, the bounding drop
+    (ascending, CAP_CHOWN already gone, so CAP_SETGID is the first bit it drops), setresuid
+    (the kernel clears E/P for a nonroot UID), capset to zero, read back."""
+
+    OWNER = harness.OWNER
+    START, REG = wire.B1_START, wire.B1_REGISTERING
+    # The task exactly as each failing (or faked) step leaves it.
+    STAGES = {
+        "arxd replaced after record 3": facts(0, 0, harness.SUPERVISOR_GROUPS, REG, REG),
+        "wrong arxd image": facts(0, 0, harness.SUPERVISOR_GROUPS, REG, REG),
+        "group-writable arxd": facts(0, 0, harness.SUPERVISOR_GROUPS, REG, REG),
+        "dynamic loader ELF arxd": facts(0, 0, harness.SUPERVISOR_GROUPS, REG, REG),
+        "failed setgroups": facts(0, 0, harness.SUPERVISOR_GROUPS, REG, REG),
+        "failed setresgid": facts(0, 0, (), REG, REG),
+        "failed bounding drop": facts(0, OWNER[1], (), REG, REG),
+        "supplementary groups survive": facts(OWNER[0], OWNER[1], harness.SUPERVISOR_GROUPS, 0, 0),
+        "bad final UID 0": facts(0, OWNER[1], (), 0, 0),
+        "held execveat fails": facts(OWNER[0], OWNER[1], (), 0, 0),
+        "final registration absent": facts(OWNER[0], OWNER[1], (), 0, 0),
+        "final registration from another task": facts(OWNER[0], OWNER[1], (), 0, 0),
+        "positive control: zero-set owner registration through the held exec": facts(OWNER[0], OWNER[1], (), 0, 0),
+    }
+
+    def test_every_exited_predicate_is_the_failing_steps_state(self):
+        with_exit = {c.name: c for c in harness.CASES if c.exited is not None}
+        self.assertEqual(set(with_exit), set(self.STAGES))
+        for name, want in self.STAGES.items():
+            self.assertTrue(with_exit[name].exited(want), name)
+            for other, state in self.STAGES.items():
+                if state != want:
+                    self.assertFalse(with_exit[name].exited(state), f"{name} accepts {other}'s state")
+
+    def test_the_denied_steps_are_the_ones_b1_calls_in_that_order(self):
+        by_name = {c.name: c for c in harness.CASES}
+        self.assertEqual(by_name["failed setgroups"].deny, (("setgroups", {}, 1),))
+        self.assertEqual(by_name["failed setresgid"].deny, (("setresgid", {}, 1),))
+        self.assertEqual(by_name["failed bounding drop"].deny, (("prctl", {0: 24, 1: 6}, 1),),
+                         "PR_CAPBSET_DROP of CAP_SETGID, the first bit left after CAP_CHOWN")
+        self.assertEqual(by_name["failed CAP_CHOWN drop"].deny, (("capset", {}, 1),))
+        self.assertEqual(wire.SYS, {"setgroups": 116, "setresuid": 117, "setresgid": 119, "capset": 126,
+                                    "prctl": 157, "execveat": 322})
+        with open(os.path.join(HERE, "..", "..", "..", "crates", "arxcovo-b1", "src", "transition.rs"),
+                  encoding="utf-8") as f:
+            transition = f.read()
+        order = ["k.set_no_new_privs()", "k.clear_groups()", "k.set_gids(", "k.drop_bounding()", "k.set_uids(",
+                 "k.clear_capabilities()", "need(dropped_profile("]
+        at = [transition.index(step) for step in order]
+        self.assertEqual(at, sorted(at))
+
+    def test_the_bus_count_is_all_or_nothing(self):
+        # `manager_facts` asks all eight calls before `facts_match` judges any answer, so a
+        # manager refusal still answers eight; a record 2 refusal answers none.
+        with open(os.path.join(HERE, "..", "..", "..", "crates", "arxcovo-b1", "src", "kernel.rs"),
+                  encoding="utf-8") as f:
+            kernel = f.read()
+        facts_fn = kernel.split("fn manager_facts", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(facts_fn.count("bus.unit_of(") + facts_fn.count("bus.property("), harness.BUS_ANSWERS)
+        self.assertIn("manager::facts_match(&f, a, own, &unit)", kernel)
+
+
+@unittest.skipUnless(hasattr(os, "fork") and os.path.exists("/bin/sh"), "POSIX fork")
+class Spawn(unittest.TestCase):
+    """The relay is a plain fork: the executed task's parent is the relay, never the caller."""
+
+    def run_task(self, script, relay):
+        pid = harness.spawn("/bin/sh", ["sh", "-c", script], lambda: None, relay=relay)
+        _, status = os.waitpid(pid, 0)
+        return os.waitstatus_to_exitcode(status)
+
+    def test_the_relay_parents_the_task_and_relays_its_status(self):
+        me = os.getpid()
+        not_mine = f'[ "$PPID" != "{me}" ] && exit 7; exit 3'
+        self.assertEqual(self.run_task(not_mine, relay=True), 7)
+        self.assertEqual(self.run_task(not_mine, relay=False), 3, "without a relay the caller is the parent")
+
+    def test_a_signalled_task_is_reported(self):
+        self.assertEqual(self.run_task("kill -9 $$", relay=True), 128 + 9)
+        self.assertEqual(self.run_task("kill -9 $$", relay=False), -9)
+
+
+class Reporting(unittest.TestCase):
+    def test_the_relay_executes_no_second_interpreter(self):
+        # A re-executed interpreter would hold only 0x1c1 and could not reach the B1 image.
+        text = source("harness.py")
+        self.assertNotIn("sys.executable", text)
+        self.assertNotIn("RELAY", text)
+        self.assertIn("pid = spawn(world[\"b1_image\"], ARGV, prepare_b1(case), relay=case.relay)", text)
+
+    def test_a_signal_is_named(self):
+        case = harness.CASES[0]
+        observed = {"status": -9, "reached": case.reached, "registration": case.registration,
+                    "facts": facts(*harness.OWNER, (), 0, 0)}
+        self.assertEqual(harness.judge(case, observed), [f"killed by {harness.signal_name(9)}, want 0"])
+        if hasattr(signal, "SIGKILL"):
+            self.assertEqual(harness.signal_name(9), "SIGKILL")
+        self.assertEqual(harness.relayed_status(7 << 8), 7)
+
+    def test_every_case_runs_and_all_failures_are_reported(self):
+        failing = {harness.CASES[3].name, harness.CASES[9].name}
+        ran = []
+
+        def run_case(case, world, manager):
+            ran.append(case.name)
+            if case.name in failing:
+                raise harness.CaseFailed(f"{case.name}: exited 1, want 7")
+            return case.name
+
+        saved = harness.build_world, harness.Manager, harness.run_case
+        harness.build_world, harness.Manager, harness.run_case = (lambda *a: {}), (lambda w: None), run_case
+        try:
+            with self.assertRaises(harness.Refused) as raised:
+                harness.init_main("b1", "probe")
+        finally:
+            harness.build_world, harness.Manager, harness.run_case = saved
+        self.assertEqual(ran, [c.name for c in harness.CASES])
+        self.assertIn(f"2 of {len(harness.CASES)} cases failed", str(raised.exception))
+        for name in failing:
+            self.assertIn(name, str(raised.exception))
+
+    def test_a_broken_world_still_aborts(self):
+        ran = []
+
+        def run_case(case, world, manager):
+            ran.append(case.name)
+            raise harness.Refused("the unit subtree did not empty")
+
+        saved = harness.build_world, harness.Manager, harness.run_case
+        harness.build_world, harness.Manager, harness.run_case = (lambda *a: {}), (lambda w: None), run_case
+        try:
+            with self.assertRaises(harness.Refused):
+                harness.init_main("b1", "probe")
+        finally:
+            harness.build_world, harness.Manager, harness.run_case = saved
+        self.assertEqual(len(ran), 1)
 
 
 class Records(unittest.TestCase):

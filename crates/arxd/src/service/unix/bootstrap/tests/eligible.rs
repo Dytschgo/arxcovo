@@ -134,14 +134,14 @@ fn an_eligible_main_keeps_p8_never_e8_and_serves_the_slot_instead_of_joining() {
         entry.events(),
         [
             // E8 cleared, P8 kept, before the filter and the clone.
-            "main:set E41 P1c1",
+            "main:set Ec1 P1c1",
             "main:seccomp",
             "main:arm",
             "main:slot",
             // The first ordinary thread drops its own inherited P8.
-            "worker:set E41 Pc1",
+            "worker:set Ec1 Pc1",
             "worker:enter",
-            "main:set E41 Pc1",
+            "main:set Ec1 Pc1",
             "main:served",
         ]
     );
@@ -157,11 +157,11 @@ fn a_perf_denial_strips_p8_before_the_clone_and_builds_no_slot() {
     assert_eq!(
         entry.events(),
         [
-            "main:set E41 P1c1",
+            "main:set Ec1 P1c1",
             "main:seccomp",
             "main:arm",
-            "main:set E41 Pc1",
-            "worker:set E41 Pc1",
+            "main:set Ec1 Pc1",
+            "worker:set Ec1 Pc1",
             "worker:enter",
         ]
     );

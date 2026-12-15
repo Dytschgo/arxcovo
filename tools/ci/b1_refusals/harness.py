@@ -83,6 +83,10 @@ class Refused(Exception):
     pass
 
 
+class CaseFailed(Refused):
+    """One case's verdict failed; the world was reset (`kill_unit`), so later cases still run."""
+
+
 def guard_problems(environ, euid, mountinfo):
     """Every reason this host is not the disposable runner the harness needs."""
     problems = [f"{key}={environ.get(key)!r}" for key, want in GUARDS.items() if environ.get(key) != want]
@@ -277,6 +281,8 @@ CASES = (
     Case("bad real UID", reached="none", b1_uids=(4242, 0, 0)),
     Case("bad GIDs", reached="none", b1_gids=(4242, 4242, 4242)),
     Case("no registration socket", reached="none", listener=False),
+    # B1's parent is a forked relay: `SO_PEERCRED` names the supervisor, `getppid` the relay,
+    # so B1 refuses at connect before record 1 and the relay exits with B1's 7.
     Case("receiver is not the parent", reached="none", relay=True),
     Case("failed CAP_CHOWN drop", reached="none", deny=(("capset", {}, 1),)),
     Case("garbage record 2", reached="hello", bus=0, garbage=True),
@@ -291,6 +297,9 @@ CASES = (
     # answered), then refuses the held image before record 3, still root before any drop.
     Case("dynamic loader ELF arxd", reached="hello", bus=BUS_ANSWERS, arxd="loader", exited=ROOT),
     Case("arxd replaced after record 3", reached="go", replace_after_attest=True, exited=ROOT),
+    # After the go B1 runs NNP -> setgroups([]) -> setresgid(owner) -> drop bounding bits
+    # ascending, CAP_SETPCAP last -> setresuid(owner) -> clear E/P/I/A -> read back; each
+    # case's `exited` is the task exactly as the failing step left it.
     Case("failed setgroups", reached="go", deny=(("setgroups", {}, 1),), exited=ROOT),
     Case("failed setresgid", reached="go", deny=(("setresgid", {}, 1),),
          exited=ids(0, 0, (), wire.B1_REGISTERING, wire.B1_REGISTERING)),
@@ -346,7 +355,20 @@ def recv_record(conn, length, nfds):
     return data, creds, fds
 
 
-def spawn(path, argv, prepare):
+def relayed_status(status):
+    """A relay's own exit code for its task's wait status: the code, or 128 + the signal."""
+    code = os.waitstatus_to_exitcode(status)
+    return code if code >= 0 else 128 - code
+
+
+def spawn(path, argv, prepare, relay=False):
+    """Forks the task that runs `prepare` and executes `path`; returns the supervisor's child.
+
+    With `relay`, that child is a plain fork that never executes anything: it forks the task,
+    waits for it and exits with its status, so the task's parent is the relay, not the
+    supervisor. The relay keeps the supervisor's full effective set and so reaches the B1
+    image wherever it lives; executing a second interpreter with only `0x1c1` cannot (no
+    `CAP_DAC_OVERRIDE` for a runner home of mode 0750)."""
     pid = os.fork()
     if pid == 0:
         try:
@@ -354,6 +376,10 @@ def spawn(path, argv, prepare):
             for target in (0, 1, 2):
                 os.dup2(null, target)
             os.closerange(3, 65536)
+            if relay:
+                task = os.fork()
+                if task != 0:
+                    os._exit(relayed_status(os.waitpid(task, 0)[1]))
             prepare()
             os.execve(path, argv, {})
         finally:
@@ -376,6 +402,13 @@ def exited_facts(pid, deadline):
         facts = {}
     _, status = os.waitpid(pid, 0)
     return os.waitstatus_to_exitcode(status), facts
+
+
+def signal_name(code):
+    try:
+        return signal.Signals(code).name
+    except ValueError:
+        return str(code)
 
 
 def kill_and_reap(pid):
@@ -419,8 +452,8 @@ def activation(case, world, b1_pid):
 
 def prepare_b1(case):
     def prepare():
-        if not case.relay:
-            write(f"{CGROUP}{UNIT}/actor/process/cgroup.procs", "0")
+        # The task itself (under a relay too) joins the actor leaf before it executes B1.
+        write(f"{CGROUP}{UNIT}/actor/process/cgroup.procs", "0")
         if case.b1_gids:
             os.setresgid(*case.b1_gids)
         if case.b1_uids:
@@ -428,13 +461,6 @@ def prepare_b1(case):
         if case.deny:
             install_filter(list(case.deny))
     return prepare
-
-
-RELAY = ("import os,sys\n"
-         "pid = os.fork()\n"
-         "if pid == 0:\n"
-         "    os.execve(sys.argv[1], sys.argv[2:], {})\n"
-         "sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n")
 
 
 def converse(case, world, listener, pid, observed):
@@ -515,10 +541,8 @@ def supervise(case, world):
         listener.bind(LAUNCH_SOCKET)
         listener.listen(1)
     observed = {"reached": "none", "messages": [], "hello_nonce": None}
-    if case.relay:
-        pid = spawn(sys.executable, [sys.executable, "-I", "-B", "-c", RELAY, world["b1_image"], *ARGV], prepare_b1(case))
-    else:
-        pid = spawn(world["b1_image"], ARGV, prepare_b1(case))
+    # Under a relay, `pid` is the relay and B1 is its child: B1's parent is not the receiver.
+    pid = spawn(world["b1_image"], ARGV, prepare_b1(case), relay=case.relay)
     reaped = False
     try:
         if listener is not None:
@@ -527,7 +551,11 @@ def supervise(case, world):
         reaped = True
     finally:
         if not reaped:
-            kill_and_reap(pid)
+            # The task (B1, or the relay's child) first, so no grandchild outlives its relay.
+            try:
+                write(f"{CGROUP}{UNIT}/actor/process/cgroup.kill", "1")
+            finally:
+                kill_and_reap(pid)
         if listener is not None:
             listener.close()
             os.unlink(LAUNCH_SOCKET)
@@ -538,7 +566,9 @@ def supervise(case, world):
 def judge(case, observed):
     problems = []
     if observed["status"] != case.status:
-        problems.append(f"exited {observed['status']}, want {case.status}")
+        status = observed["status"]
+        ended = f"killed by {signal_name(-status)}" if status < 0 else f"exited {status}"
+        problems.append(f"{ended}, want {case.status}")
     if observed["reached"] != case.reached:
         problems.append(f"wire reached {observed['reached']}, want {case.reached}")
     if observed["registration"] != case.registration:
@@ -646,6 +676,9 @@ class Manager:
 def run_case(case, world, manager):
     """Forks one supervisor, serves the bus until it ends, and relays its verdict."""
     install_world_case(case, world)
+    if os.path.lexists(LAUNCH_SOCKET):
+        # Only a killed supervisor of an earlier, already failed case leaves its socket.
+        os.unlink(LAUNCH_SOCKET)
     manager.answered = 0
     verdict_r, verdict_w = os.pipe()
     pid = os.fork()
@@ -684,7 +717,7 @@ def run_case(case, world, manager):
     if verdict == "ok" and manager.answered != case.bus:
         verdict = f"the manager answered {manager.answered} calls, want {case.bus}"
     if verdict != "ok":
-        raise Refused(f"{case.name}: {verdict}")
+        raise CaseFailed(f"{case.name}: {verdict}")
     return case.name
 
 
@@ -774,8 +807,17 @@ def init_main(b1_image, probe_image):
     """PID 1 of the new PID namespace."""
     world = build_world(b1_image, probe_image)
     manager = Manager(world)
+    failed = []
     for case in CASES:
-        print(f"PASS {run_case(case, world, manager)}", flush=True)
+        # A failed verdict is reported and the next case runs; anything else (the unit
+        # subtree not emptying, a broken world) still aborts the whole run.
+        try:
+            print(f"PASS {run_case(case, world, manager)}", flush=True)
+        except CaseFailed as failure:
+            failed.append(case.name)
+            print(f"FAIL {failure}", flush=True)
+    if failed:
+        raise Refused(f"{len(failed)} of {len(CASES)} cases failed: {'; '.join(failed)}")
     print(f"PASS arxcovo-b1 privileged transition: {len(CASES)} cases, 0 skipped", flush=True)
 
 

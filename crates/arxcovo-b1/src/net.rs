@@ -5,9 +5,11 @@
 //! [`pending_connection`] observe a retained channel and its listener without consuming.
 //!
 //! [`receive`] sizes the control buffer for exactly one `SCM_CREDENTIALS` set and exactly
-//! the expected `SCM_RIGHTS` count, with `MSG_CMSG_CLOEXEC`. Every other control, an extra
-//! credential set or two descriptors past the count does not fit and sets `MSG_CTRUNC`, so
-//! the record refuses even though rustix's typed drain skips unknown types. A missing or
+//! the expected `SCM_RIGHTS` count, with `MSG_CMSG_CLOEXEC`. rustix adds 8 bytes of
+//! alignment slack per control (16 in all), less than any further control needs, so every
+//! other control does not fit and sets `MSG_CTRUNC`, and the record refuses even though
+//! rustix's typed drain skips unknown types. Surplus descriptors either fit in the slack and
+//! refuse as a wrong rights count or overflow it and set `MSG_CTRUNC`. A missing or
 //! duplicated credential set, any other rights count, data or control truncation, EOF and
 //! an oversized record all refuse; every received descriptor is owned and closed on refusal.
 //! The P1 account-exchange receiver, which rejects every right, is separate and unchanged.
@@ -49,7 +51,8 @@ pub enum RecvError {
     Eof,
     /// Data truncation or a record longer than the caller's bound.
     Truncated,
-    /// Control truncation: an extra or unknown control or surplus descriptors.
+    /// Control truncation: an extra or unknown control, or more surplus descriptors than
+    /// the receive buffer's alignment slack holds (those that fit are [`Self::Rights`]).
     ControlTruncated,
     /// Not exactly one `SCM_CREDENTIALS` set.
     Credentials,
@@ -350,7 +353,16 @@ mod tests {
             receive(&b, 16, 2, RecvFlags::DONTWAIT).err(),
             Some(RecvError::Rights)
         );
+        // rustix's `cmsg_space!` adds `align_of::<cmsghdr>()` slack to each control, so the
+        // one-right buffer (72 bytes) still holds 4 to 6 descriptors after the credentials:
+        // surplus descriptors that fit are received, closed and refused as `Rights`; only
+        // more than fit set `MSG_CTRUNC`.
         send(&a, b"three", &[file.as_fd(); 4]).unwrap();
+        assert_eq!(
+            receive(&b, 16, 1, RecvFlags::DONTWAIT).err(),
+            Some(RecvError::Rights)
+        );
+        send(&a, b"many", &[file.as_fd(); RIGHTS_MAX]).unwrap();
         assert_eq!(
             receive(&b, 16, 1, RecvFlags::DONTWAIT).err(),
             Some(RecvError::ControlTruncated)
