@@ -36,8 +36,8 @@ use std::{
     cell::RefCell,
     marker::PhantomData,
     sync::{
-        Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -48,7 +48,21 @@ use std::{
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
+pub(crate) mod generation;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
 pub(crate) mod registered;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) mod use_time;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -124,6 +138,11 @@ pub(crate) fn lock_until<T: ?Sized>(
         }
     }
 }
+/// `at` as nanoseconds after `base`: `0` for anything not after it, saturating far ahead.
+fn after(base: Instant, at: Instant) -> u64 {
+    u64::try_from(at.saturating_duration_since(base).as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Why a scoped operation refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ScopeFault {
@@ -165,10 +184,6 @@ pub(crate) enum Purpose {
     /// Issuer-open's bounded reverse witness before any guest request: grant reads only.
     EnrollmentOnly,
     /// One guest operation attempt: grants and its own child binding.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "C4/C5 enter guest operation contexts")
-    )]
     Operation,
 }
 
@@ -200,9 +215,25 @@ impl OperationBinding {
 
 struct ContextInner {
     binding: OperationBinding,
-    cutoff: Mutex<Instant>,
+    /// The cutoff's origin: never later than the original cutoff or the creation time.
+    base: Instant,
+    /// The shared earliest cutoff in nanoseconds after `base`. Lock-free (it is read inside
+    /// effect sections) and only ever lowered. A cutoff before `base` is stored as `base`,
+    /// which is already past at every check.
+    cutoff: AtomicU64,
     revocation: Arc<dyn Revocation>,
     cancelled: Latch,
+    /// The one issuer (its address while borrowed) this operation's child uses bind to.
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        )),
+        allow(dead_code, reason = "only the Linux child row binds an issuer")
+    )]
+    issuer: OnceLock<usize>,
 }
 
 /// One operation's scoped context. Clones share the binding, the earliest cutoff,
@@ -233,11 +264,14 @@ impl OperationContext {
         cutoff: Instant,
         revocation: Arc<dyn Revocation>,
     ) -> Self {
+        let base = cutoff.min(Instant::now());
         Self(Arc::new(ContextInner {
             binding,
-            cutoff: Mutex::new(cutoff),
+            base,
+            cutoff: AtomicU64::new(after(base, cutoff)),
             revocation,
             cancelled: Latch::default(),
+            issuer: OnceLock::new(),
         }))
     }
 
@@ -266,39 +300,49 @@ impl OperationContext {
         self.0.binding
     }
 
-    /// The shared earliest cutoff. A poisoned cutoff is never recovered: it cancels the
-    /// context and reads as already expired.
+    /// The shared earliest cutoff. One atomic load: it never blocks.
     pub(crate) fn cutoff(&self) -> Instant {
-        if let Ok(cutoff) = self.0.cutoff.lock() {
-            *cutoff
-        } else {
-            self.0.cancelled.trip();
-            Instant::now()
-        }
+        let nanos = self.0.cutoff.load(Ordering::SeqCst);
+        self.0
+            .base
+            .checked_add(Duration::from_nanos(nanos))
+            .unwrap_or(self.0.base)
     }
 
     /// Shortens the shared earliest cutoff to at most `until` and returns it. It never
-    /// extends: a later, longer limit leaves the earlier cutoff in force.
+    /// extends: a later, longer limit leaves the earlier cutoff in force. Lock-free.
     pub(crate) fn shorten(&self, until: Instant) -> Instant {
-        if let Ok(mut cutoff) = self.0.cutoff.lock() {
-            *cutoff = (*cutoff).min(until);
-            *cutoff
-        } else {
-            self.0.cancelled.trip();
-            Instant::now()
-        }
+        self.0
+            .cutoff
+            .fetch_min(after(self.0.base, until), Ordering::SeqCst);
+        self.cutoff()
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "C4/C5 cancel guest operation contexts")
-    )]
     pub(crate) fn cancel(&self) {
         self.0.cancelled.trip();
     }
 
+    /// Binds this operation's child uses to one issuer: the first binding holds, any other
+    /// issuer refuses. The address only distinguishes issuers; it authenticates nothing.
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        )),
+        allow(dead_code, reason = "only the Linux child row binds an issuer")
+    )]
+    pub(crate) fn bind_issuer(&self, issuer: usize) -> Result<(), ScopeFault> {
+        let bound = *self.0.issuer.get_or_init(|| issuer);
+        (bound == issuer)
+            .then_some(())
+            .ok_or(ScopeFault::Mismatched)
+    }
+
     /// Cancellation, revocation and the earliest cutoff, in that order. A malformed binding
-    /// (an operation without its issuer view) is cancelled.
+    /// (an operation without its issuer view) is cancelled. Nonblocking: atomics, the
+    /// immutable binding and the revocation hook's own nonblocking read only.
     pub(crate) fn check(&self, now: Instant) -> Result<(), ScopeFault> {
         if self.0.cancelled.tripped() || !self.0.binding.well_formed() {
             return Err(ScopeFault::Cancelled);

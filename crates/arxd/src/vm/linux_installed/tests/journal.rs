@@ -24,7 +24,7 @@ use crate::{
         },
         linux_test_admission::{
             native::{
-                LocalGuestJournal,
+                VmStoreHandle,
                 tests::{
                     INSTALLATION, NOW_MS, WRITER_BINDING_1, make_authority, sample_reserve,
                     seed_origin, seed_writer, to_running,
@@ -44,6 +44,11 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant as TokioInstant;
+
+/// A nested request's cutoff comfortably ahead.
+fn later() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(30)
+}
 
 fn wire() -> WireQuery {
     let boot = BootIdentity {
@@ -102,7 +107,8 @@ fn a_service_without_ledger_authority_refuses_every_call_and_confirms_nothing() 
     let (server, ledger) = open_server([1; 16], [2; 16], None, leaves);
     let body = serde_json::to_vec(&JournalCall::Charge([1; 16])).unwrap();
     let reply: JournalReply =
-        serde_json::from_slice(&server.serve(&Scope::default(), &body, Vec::new())).unwrap();
+        serde_json::from_slice(&server.serve(&Scope::default(), later(), &body, Vec::new()))
+            .unwrap();
     assert!(matches!(reply, JournalReply::Refused));
     let boot = wire().3;
     assert!(!ledger.closed(&boot) && !ledger.running(&boot));
@@ -141,6 +147,28 @@ fn origin(store: &VmStore, auth: &LedgerAuthority, leaf: &Path, salt: u8) -> Res
     req
 }
 
+/// Stall the next real journal access after dispatch, counting every handle lookup so a
+/// second access (opening a mutation after a stalled read) cannot go unnoticed.
+struct StoreProbe {
+    store: Arc<VmStore>,
+    stall: Mutex<Option<Instant>>,
+    accesses: std::sync::atomic::AtomicUsize,
+}
+
+impl VmStoreHandle for StoreProbe {
+    fn vm_store(&self) -> &VmStore {
+        self.accesses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(cutoff) = self.stall.lock().unwrap().take() {
+            let left = cutoff.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "lookup started before cutoff");
+            std::thread::sleep(left);
+            assert!(Instant::now() >= cutoff);
+        }
+        &self.store
+    }
+}
+
 /// The service journal server over a real guest ledger, with a stand-in leaf directory on the
 /// test filesystem (the registry is told that filesystem instead of cgroup2). The server's
 /// session is the records' original actor invocation on their host boot.
@@ -149,12 +177,21 @@ struct Fx {
     leaf_dir: tempfile::TempDir,
     store: Arc<VmStore>,
     auth: LedgerAuthority,
+    probe: Arc<StoreProbe>,
     server: Arc<GuestJournalServer>,
     req: ReserveAttempt,
 }
 
 impl Fx {
     fn new(salt: u8) -> Self {
+        Self::with_live(salt, None)
+    }
+
+    /// As [`Self::new`], with every journal effect serialized with `live` when given.
+    fn with_live(
+        salt: u8,
+        live: Option<Arc<dyn super::super::journal::LiveAuthorization>>,
+    ) -> Self {
         let state = private_temp();
         let store = Arc::new(VmStore::open(state.path(), NOW_MS).unwrap());
         seed_writer(&store, 1, WRITER_BINDING_1);
@@ -167,15 +204,24 @@ impl Fx {
             std::process::id(),
             filesystem,
         ));
-        let journal = Arc::new(LocalGuestJournal::new(store.clone()).unwrap());
+        let probe = Arc::new(StoreProbe {
+            store: store.clone(),
+            stall: Mutex::default(),
+            accesses: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let journal = Arc::new(LocalGuestJournal::new(probe.clone()).unwrap());
         let id = auth.scope.identity();
-        let ledger = ServiceLedger::new(journal, Box::new(auth));
+        let ledger = match live {
+            Some(live) => ServiceLedger::authorized(journal, Box::new(auth), live),
+            None => ServiceLedger::new(journal, Box::new(auth)),
+        };
         let server = GuestJournalServer::new(ledger, leaves, id.actor.id, id.boot);
         Self {
             _state: state,
             leaf_dir,
             store,
             auth,
+            probe,
             server: Arc::new(server),
             req,
         }
@@ -190,9 +236,28 @@ impl Fx {
         OwnedFd::from(fs::File::open(self.leaf_dir.path()).unwrap())
     }
 
-    fn serve(&self, call: &JournalCall, fds: Vec<OwnedFd>) -> JournalReply {
+    /// Served like the actor's channel sends it inside the service's request for `served`:
+    /// the frame repeats that request's scope, and a transition's frame names its revision.
+    fn serve_in(
+        &self,
+        served: &BootIdentity,
+        call: &JournalCall,
+        cutoff: std::time::Instant,
+        fds: Vec<OwnedFd>,
+    ) -> JournalReply {
         let body = serde_json::to_vec(call).unwrap();
-        serde_json::from_slice(&self.server.serve(&Scope::default(), &body, fds)).unwrap()
+        let scope = Scope {
+            expected_revision: match call {
+                JournalCall::Transition { target, .. } => u64::try_from(target.2).unwrap(),
+                _ => 1,
+            },
+            ..served_scope(served)
+        };
+        serde_json::from_slice(&self.server.serve(&scope, cutoff, &body, fds)).unwrap()
+    }
+
+    fn serve(&self, call: &JournalCall, fds: Vec<OwnedFd>) -> JournalReply {
+        self.serve_in(&self.req.query.boot, call, later(), fds)
     }
 
     fn reserve(&self, fds: Vec<OwnedFd>) -> JournalReply {
@@ -201,17 +266,22 @@ impl Fx {
 
     fn reserve_for(&self, req: &ReserveAttempt, fds: Vec<OwnedFd>) -> JournalReply {
         let call = JournalCall::Reserve(Box::new(wire_reserve(req).unwrap()));
-        self.serve(&call, fds)
+        self.serve_in(&req.query.boot, &call, later(), fds)
     }
 
     fn step(&self, rec: &AttemptRecord, tr: WireTransition, fds: Vec<OwnedFd>) -> JournalReply {
-        let target = (INSTALLATION, rec.operation_id(), rec.revision);
-        let call = JournalCall::Transition {
-            target,
-            reconcile: false,
-            tr,
-        };
-        self.serve(&call, fds)
+        self.serve_in(&rec.boot, &transition(rec, tr), later(), fds)
+    }
+
+    fn stall_first_access(&self, call: &JournalCall, fds: Vec<OwnedFd>) {
+        use std::sync::atomic::Ordering;
+        let before = self.probe.accesses.load(Ordering::SeqCst);
+        let cutoff = Instant::now() + Duration::from_millis(250);
+        *self.probe.stall.lock().unwrap() = Some(cutoff);
+        let refused = self.serve_in(&self.req.query.boot, call, cutoff, fds);
+        assert!(matches!(refused, JournalReply::Refused), "{refused:?}");
+        assert!(self.probe.stall.lock().unwrap().is_none(), "reached lookup");
+        assert_eq!(self.probe.accesses.load(Ordering::SeqCst), before + 1);
     }
 
     fn charged(&self) -> bool {
@@ -219,6 +289,26 @@ impl Fx {
             self.serve(&JournalCall::Charge(INSTALLATION), Vec::new()),
             JournalReply::Charge(Some(_))
         )
+    }
+}
+
+/// The scope the service sets on its own guest request for `boot` (`scope_for`).
+fn served_scope(boot: &BootIdentity) -> Scope {
+    Scope {
+        transaction: boot.boot_id,
+        operation: boot.vm.vm_id,
+        attempt: 1,
+        writer_generation: 1,
+        expected_revision: 1,
+    }
+}
+
+/// The transition `tr` of `rec` at its current revision.
+fn transition(rec: &AttemptRecord, tr: WireTransition) -> JournalCall {
+    JournalCall::Transition {
+        target: (INSTALLATION, rec.operation_id(), rec.revision),
+        reconcile: false,
+        tr,
     }
 }
 
@@ -527,4 +617,168 @@ fn one_actor_session_serves_more_sequential_boots_than_it_remembers() {
         record(fx.step(&rec, dirty, Vec::new()));
     }
     assert!(!fx.charged());
+}
+
+#[test]
+fn two_attempts_never_cross_authorize_a_revision_their_frames_share() {
+    let fx = Fx::new(0x7c);
+    // Attempt B runs and settles first (one active charge per installation); its query stays
+    // remembered, so B's served request reads B's real record.
+    let other = fx.req.clone();
+    let (stop, child, birth) = run_to_stop(&fx, &other);
+    let closed = record(close(&fx, &other, &stop, (child, birth), 0));
+    let dirty = WireTransition::SettleRuntime(disposition_code(Disposition::Dirty));
+    let settled = record(fx.step(&closed, dirty, Vec::new()));
+    assert_ne!(settled.operation_id(), [0; 16]);
+    // Attempt A is seeded after B settles (the singleton allocation row holds one origin at a
+    // time) and reserved; its own transition names A's revision as its frame revision.
+    let req_a = fx.next(0x7d);
+    // A is now a valid, uncharged reservation. Serving it in B must refuse on scope alone.
+    let reserve_a = JournalCall::Reserve(Box::new(wire_reserve(&req_a).unwrap()));
+    let misplaced = fx.serve_in(&other.query.boot, &reserve_a, later(), vec![fx.leaf()]);
+    assert!(matches!(misplaced, JournalReply::Refused));
+    assert!(!fx.charged());
+    let a = record(fx.reserve_for(&req_a, vec![fx.leaf()]));
+    assert_ne!(
+        a.operation_id(),
+        settled.operation_id(),
+        "two distinct attempts"
+    );
+    let call = transition(&a, WireTransition::LeafConfigured);
+    // Served inside B's request, the same frame (same revision) never authorizes A.
+    let foreign = fx.serve_in(&other.query.boot, &call, later(), Vec::new());
+    assert!(matches!(foreign, JournalReply::Refused), "{foreign:?}");
+    // Nor inside a request for a boot the service never remembered.
+    let mut unknown = a.boot;
+    unknown.boot_id[1] ^= 1;
+    let unremembered = fx.serve_in(&unknown, &call, later(), Vec::new());
+    assert!(matches!(unremembered, JournalReply::Refused));
+    // Nothing was consumed: inside A's own request the transition applies exactly once.
+    let applied = record(fx.serve_in(&a.boot, &call, later(), Vec::new()));
+    assert_eq!(applied.revision, a.revision + 1);
+    assert!(matches!(
+        fx.serve_in(&a.boot, &call, later(), Vec::new()),
+        JournalReply::Refused
+    ));
+}
+
+#[test]
+fn a_reservation_waiting_on_the_database_cannot_commit_after_cutoff() {
+    let fx = Fx::new(0x73);
+    let cutoff = Instant::now() + Duration::from_millis(500);
+    let ledger = fx.server.ledger.journal.ledger_before(cutoff).unwrap();
+    let (started, waiting) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            fx.store
+                .read_only(|_| {
+                    started.send(()).unwrap();
+                    let remaining = cutoff.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero());
+                    std::thread::sleep(remaining);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(Instant::now() < cutoff);
+        assert!(ledger.reserve(&fx.req, &fx.auth).is_err());
+        assert!(Instant::now() >= cutoff);
+        holder.join().unwrap();
+    });
+    assert!(!fx.charged());
+    let reserved = record(fx.reserve(vec![fx.leaf()]));
+    assert_eq!(reserved.phase, AttemptPhase::Reserved);
+}
+
+#[test]
+fn a_stalled_reservation_or_attempt_lookup_cannot_start_a_late_mutation() {
+    let fx = Fx::new(0x71);
+    let reserve = JournalCall::Reserve(Box::new(wire_reserve(&fx.req).unwrap()));
+    fx.stall_first_access(&reserve, vec![fx.leaf()]);
+    assert!(!fx.charged());
+    let original = record(fx.serve(&reserve, vec![fx.leaf()]));
+    let call = transition(&original, WireTransition::LeafConfigured);
+    fx.stall_first_access(&call, Vec::new());
+    let read = JournalCall::Read(wire_query(&fx.req.query).unwrap());
+    assert_eq!(record(fx.serve(&read, Vec::new())), original);
+    let applied = record(fx.serve(&call, Vec::new()));
+    assert_eq!(applied.revision, original.revision + 1);
+}
+
+#[test]
+fn a_stalled_lookup_cannot_reconcile_a_closed_attempt_after_cutoff() {
+    let fx = Fx::new(0x72);
+    let (stop, child, birth) = run_to_stop(&fx, &fx.req);
+    let closed = record(close(&fx, &fx.req, &stop, (child, birth), 0));
+    let reconcile = JournalCall::Transition {
+        target: (INSTALLATION, closed.operation_id(), closed.revision),
+        reconcile: true,
+        tr: WireTransition::SettleRuntime(disposition_code(Disposition::Dirty)),
+    };
+    fx.stall_first_access(&reconcile, Vec::new());
+    let read = JournalCall::Read(wire_query(&fx.req.query).unwrap());
+    assert_eq!(record(fx.serve(&read, Vec::new())), closed);
+    assert!(fx.charged());
+    let applied = record(fx.serve(&reconcile, Vec::new()));
+    assert_eq!(applied.revision, closed.revision + 1);
+    assert_eq!(applied.phase, AttemptPhase::SettledDirty);
+    assert!(!fx.charged());
+}
+
+#[test]
+fn a_nested_transition_runs_only_at_its_frame_revision_before_a_cutoff_that_survives_queueing() {
+    use crate::service::linux_test_installed::peer::generation::{GenerationWriter, Revoked};
+    let (writer, _reader) = GenerationWriter::create(0x0c4c_0c4c_0c4c_0001).unwrap();
+    let writer = Arc::new(writer);
+    let live: Arc<dyn super::super::journal::LiveAuthorization> = writer.clone();
+    let fx = Fx::with_live(0x7f, Some(live));
+    let rec = record(fx.reserve(vec![fx.leaf()]));
+    let boot = rec.boot;
+    let at = |revision: u64, cutoff| -> JournalReply {
+        let body = serde_json::to_vec(&transition(&rec, WireTransition::LeafConfigured)).unwrap();
+        let scope = Scope {
+            expected_revision: revision,
+            ..served_scope(&boot)
+        };
+        serde_json::from_slice(&fx.server.serve(&scope, cutoff, &body, Vec::new())).unwrap()
+    };
+    let current = u64::try_from(rec.revision).unwrap();
+    // The frame's own revision differs from the transition's: refused before anything runs.
+    assert!(matches!(at(current + 1, later()), JournalReply::Refused));
+    // A valid call queued behind another live authorization: its cutoff passes in the queue.
+    let (held, release) = (
+        Arc::new(std::sync::Barrier::new(2)),
+        Arc::new(std::sync::Barrier::new(2)),
+    );
+    let holder = {
+        let (writer, held, release) = (writer.clone(), held.clone(), release.clone());
+        std::thread::spawn(move || {
+            writer
+                .authorize(later(), || {
+                    held.wait();
+                    release.wait();
+                })
+                .unwrap();
+        })
+    };
+    held.wait();
+    let queued = std::time::Instant::now() + Duration::from_millis(150);
+    let reply = at(current, queued);
+    assert!(
+        std::time::Instant::now() >= queued,
+        "it waited in the queue until its cutoff"
+    );
+    assert!(matches!(reply, JournalReply::Refused), "{reply:?}");
+    release.wait();
+    holder.join().unwrap();
+    // The queued call consumed nothing: the bound call still applies exactly once.
+    let next = record(at(current, later()));
+    assert_eq!(next.revision, rec.revision + 1);
+    // Once the supervisor revoked the generation, no journal effect applies.
+    let revoked = writer.revoke(Duration::from_secs(1), &mut || {});
+    assert_eq!(revoked, Revoked::Acknowledged);
+    let step = fx.step(&next, WireTransition::SpawnIntent, Vec::new());
+    assert!(matches!(step, JournalReply::Refused));
+    assert!(matches!(fx.reserve(vec![fx.leaf()]), JournalReply::Refused));
 }

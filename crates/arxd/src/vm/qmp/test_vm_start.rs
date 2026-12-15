@@ -8,6 +8,37 @@ use super::{
 };
 use crate::service::Shutdown;
 
+/// A per-poll write guard refused before any byte reached the stream: a
+/// provably unwritten refusal, never a possible delivery.
+#[derive(Debug)]
+pub(in crate::vm) struct Unwritten;
+
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("write refused before any byte")
+    }
+}
+
+impl std::error::Error for Unwritten {}
+
+/// The error a write guard returns when it refuses before any byte.
+#[cfg_attr(
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )),
+    allow(dead_code, reason = "only the Linux fenced monitor refuses unwritten")
+)]
+pub(in crate::vm) fn unwritten() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, Unwritten)
+}
+
+fn is_unwritten(error: &std::io::Error) -> bool {
+    matches!(error.get_ref(), Some(inner) if inner.is::<Unwritten>())
+}
+
 /// Once a write may have transferred bytes, only a verified reply before
 /// cutoff proves delivery. A partial or indeterminate write closes the stream.
 #[derive(Debug, Eq, PartialEq)]
@@ -57,6 +88,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                 else {
                     return Poll::Pending;
                 };
+                // A guard that refused before any byte leaves the write provably unissued.
+                if result.as_ref().is_err_and(is_unwritten) {
+                    return Poll::Ready(Err(ChannelError::Refused));
+                }
                 issued = true;
                 match result {
                     Ok(0) | Err(_) => Poll::Ready(Err(ChannelError::Io)),

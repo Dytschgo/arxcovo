@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::time::Instant;
 
 use super::super::{AdmissionError, Disposition, Id, Refusal, Result};
 use super::{ALL_KNOWN_FLAGS, nonzero};
@@ -57,20 +58,49 @@ WHERE a.operation=?1 AND a.vm=?2 AND a.generation=?3 AND a.principal=?4 AND s.an
   AND r.epoch=?6 AND r.operation=?7 AND r.activity=?8 AND r.boot=?9
   AND r.worker=?10 AND r.transport=?11 AND r.release_owner IS NULL";
 
-pub(in crate::vm) struct GuestLedger<'a>(&'a VmStore);
+/// A service request's original deadline follows the write through storage admission,
+/// the transaction lock, row validation, SQL execution and the final commit guard.
+#[derive(Clone, Copy)]
+struct WriteDeadline(Option<Instant>);
+
+impl WriteDeadline {
+    fn check(self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.0.is_none_or(|end| Instant::now() < end),
+            "guest journal cutoff"
+        );
+        Ok(())
+    }
+}
+
+pub(in crate::vm) struct GuestLedger<'a> {
+    store: &'a VmStore,
+    deadline: WriteDeadline,
+}
 
 impl<'a> GuestLedger<'a> {
     pub(in crate::vm) fn open_private(store: &'a VmStore) -> Result<Self> {
+        Self::open_until(store, None)
+    }
+
+    pub(super) fn open_until(store: &'a VmStore, cutoff: Option<Instant>) -> Result<Self> {
+        let deadline = WriteDeadline(cutoff);
+        deadline.check().map_err(|_| Refusal::Ledger)?;
         store
-            .transact(|db| {
-                db.execute_batch(CREATE_SQL)?;
-                let q = "SELECT count(*) FROM linux_test_guest_attempt_v1 WHERE schema_version<>1";
-                let bad: i64 = db.query_row(q, [], |r| r.get(0))?;
-                anyhow::ensure!(bad == 0, "unsupported guest ledger schema");
-                Ok(())
-            })
+            .transact_guarded(
+                |db| {
+                    deadline.check()?;
+                    db.execute_batch(CREATE_SQL)?;
+                    let q =
+                        "SELECT count(*) FROM linux_test_guest_attempt_v1 WHERE schema_version<>1";
+                    let bad: i64 = db.query_row(q, [], |r| r.get(0))?;
+                    anyhow::ensure!(bad == 0, "unsupported guest ledger schema");
+                    Ok(())
+                },
+                |_| deadline.check(),
+            )
             .map_err(|_| Refusal::Ledger)?;
-        Ok(Self(store))
+        Ok(Self { store, deadline })
     }
 
     pub(in crate::vm) fn authenticate_replay(
@@ -89,7 +119,7 @@ impl<'a> GuestLedger<'a> {
         auth: &LedgerAuthority,
     ) -> Result<Option<AttemptRecord>> {
         q.validate()?;
-        self.0
+        self.store
             .read_only(|db| {
                 if let Err(e) = verify_current_authority(db, auth) {
                     return Ok(Err(e));
@@ -109,7 +139,7 @@ impl<'a> GuestLedger<'a> {
     ) -> Result<Option<ActiveCapacityCharge>> {
         nonzero(&[inst])?;
         let sql = format!("{SELECT_SQL} WHERE installation=?1 AND active_slot=1");
-        self.0
+        self.store
             .read_only(|db| {
                 if let Err(e) = verify_current_authority(db, auth) {
                     return Ok(Err(e));
@@ -133,11 +163,17 @@ impl<'a> GuestLedger<'a> {
     ) -> std::result::Result<AttemptRecord, AdmissionError> {
         req.validate(auth).map_err(AdmissionError::Refused)?;
         let _admission = self
-            .0
+            .store
             .storage_admission()
             .map_err(|_| AdmissionError::Refused(Refusal::CleanupUnconfirmed))?;
-        self.0
-            .transact(|db| run_reserve(db, req, auth))
+        self.deadline
+            .check()
+            .map_err(|_| AdmissionError::Refused(Refusal::Ledger))?;
+        self.store
+            .transact_guarded(
+                |db| run_reserve(db, req, auth, self.deadline),
+                |_| self.deadline.check(),
+            )
             .map_err(|_| AdmissionError::Refused(Refusal::Ledger))?
     }
 
@@ -180,8 +216,11 @@ impl<'a> GuestLedger<'a> {
         if nonzero(&[inst, op]).is_err() || rev < 1 {
             return Err(Refusal::Binding);
         }
-        self.0
-            .transact(|db| run_apply(db, inst, op, rev, auth, tr, reconciling))
+        self.store
+            .transact_guarded(
+                |db| run_apply(db, (inst, op, rev), auth, tr, reconciling, self.deadline),
+                |_| self.deadline.check(),
+            )
             .map_err(|_| Refusal::Ledger)?
     }
 }
@@ -236,7 +275,9 @@ fn run_reserve(
     db: &Connection,
     req: &ReserveAttempt,
     auth: &LedgerAuthority,
+    deadline: WriteDeadline,
 ) -> anyhow::Result<std::result::Result<AttemptRecord, AdmissionError>> {
+    deadline.check()?;
     if let Err(e) = verify_current_authority(db, auth) {
         return Ok(Err(AdmissionError::Refused(e)));
     }
@@ -275,6 +316,7 @@ fn run_reserve(
         rec.subject_meta.4,
         raw
     ];
+    deadline.check()?;
     db.execute(ins, p)?;
     Ok(load_op(db, rec.installation, rec.operation_id())?
         .ok_or(AdmissionError::Refused(Refusal::Ledger)))
@@ -282,13 +324,13 @@ fn run_reserve(
 
 fn run_apply(
     db: &Connection,
-    inst: Id,
-    op: Id,
-    rev: i64,
+    (inst, op, rev): (Id, Id, i64),
     auth: &LedgerAuthority,
     tr: AttemptTransition,
     reconciling: bool,
+    deadline: WriteDeadline,
 ) -> anyhow::Result<Result<AttemptRecord>> {
+    deadline.check()?;
     if let Err(e) = verify_current_authority(db, auth) {
         return Ok(Err(e));
     }
@@ -339,6 +381,7 @@ fn run_apply(
         i64::from(rec.foreign_member_evidence.is_some()),
         raw,
     ];
+    deadline.check()?;
     if db.execute(upd, p)? != 1 {
         return Ok(Err(Refusal::Ledger));
     }

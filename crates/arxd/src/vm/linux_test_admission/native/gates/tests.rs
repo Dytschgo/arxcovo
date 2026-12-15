@@ -15,8 +15,9 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicUsize, Ordering},
+        mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -41,8 +42,17 @@ use crate::vm::{
         Stamp, TimePair,
         owner_custody::{EndpointLeases, transfer_tests::connect},
     },
-    linux_test_live::native::WriteFence,
+    linux_test_live::native::{StopFenceRegistry, WriteFence, transports::FencedStream},
     qemu_distribution::test_linux_distribution,
+};
+use crate::{
+    mcp::vm::linux_test_run::{BootIdentity, OwnedTestVm},
+    service::linux_test_installed::peer::{
+        OperationContext,
+        generation::Revoked,
+        registered::{TestLinkGuard, install_test_link},
+        use_time::tests::TestLink,
+    },
 };
 
 const GREETING: &[u8] = concat!(
@@ -489,4 +499,397 @@ fn both_clocks_at_equality_or_a_stale_capture_refuse_at_the_effect() {
         assert!(rig.with(|e| e.spent.0));
         rig.fx.issuer.signal_registered(rig.key).unwrap();
     }
+}
+
+// ADR 0101 A.2–A.6 (D2-2 C4): the registered actor's operation through the gates.
+
+/// A registered test actor and one operation for `rig`'s attempt.
+fn registered(rig: &Rig) -> (Arc<TestLink>, TestLinkGuard, OperationContext) {
+    let link = TestLink::new();
+    let installed = install_test_link(link.clone());
+    let cutoff = Instant::now() + Duration::from_secs(5);
+    let op = link.operation(rig.key.spawn_attempt_id(), cutoff);
+    (link, installed, op)
+}
+
+fn boot_of(b: u8) -> BootIdentity {
+    let vm = OwnedTestVm {
+        owner: [b; 16],
+        vm_id: [b + 1; 16],
+        generation: [b + 2; 16],
+        claim: [b + 3; 16],
+    };
+    BootIdentity {
+        vm,
+        boot_id: [b + 4; 16],
+    }
+}
+
+/// As [`live`], for a registered actor: the request carries `op`, and the
+/// paused monitor reaches QMP only through the boot's fenced stream, whose
+/// negotiation slot takes `op`'s shared section on every write/flush poll.
+fn live_op(salt: u8, start: Arc<Script>) -> (Live, Arc<TestLink>, TestLinkGuard) {
+    let (mut rig, child, peer) = ready(Rig::new(salt));
+    let (link, installed, op) = registered(&rig);
+    rig.scope_op(Route::Force, Some(start.clone()), 5_000, Some(op.clone()));
+    rig.fence.journal_gate(&child, Gate::Exec).unwrap();
+    let sent = rig.fence.release_gate(&child, Gate::Exec, permit());
+    assert!(matches!(sent, Dispatch::Sent(_)));
+    let peers = connect(&rig.fx, rig.key);
+    let leases = rig.fence.lease().unwrap();
+    let (near, far) = duplex(4096);
+    let (conts, rt) = (Arc::new(AtomicUsize::new(0)), Runtime::new().unwrap());
+    rt.spawn(stand_in(far, Arc::clone(&conts), true));
+    let (boot, registry) = (boot_of(salt), StopFenceRegistry::default());
+    registry.open(boot, Some(op)).unwrap();
+    let fenced = FencedStream::new(near, boot, registry);
+    let slot = MonitorSlot::new(
+        rt.handle().clone(),
+        test_linux_distribution(),
+        Box::new(fenced),
+    );
+    rig.fence.attach_monitor(slot).unwrap();
+    let l = Live {
+        rig,
+        child,
+        start,
+        conts,
+        _held: (rt, peers, leases, peer),
+    };
+    (l, link, installed)
+}
+
+#[test]
+fn the_frozen_child_row_holds_one_bound_operation_of_the_registered_actor() {
+    let rig = Rig::new(0x5a);
+    let _child = rig.born("30");
+    let (binding, key) = (rig.binding(), rig.key);
+    let issuer = &rig.fx.issuer;
+    // Unregistered fixtures keep the plain row.
+    assert!(issuer.child(&binding, key).is_ok());
+    let (link, _installed, op) = registered(&rig);
+    // Registered: no entered operation, no row.
+    assert_eq!(issuer.child(&binding, key).err(), Some(Refusal::Child));
+    {
+        let _entered = op.enter().unwrap();
+        assert!(issuer.child(&binding, key).is_ok());
+        assert!(issuer.child(&binding, key).is_ok());
+    }
+    // Another attempt's operation never reads this row, and is withdrawn by it.
+    let cutoff = Instant::now() + Duration::from_secs(5);
+    let other = link.operation([0x5b; 16], cutoff);
+    {
+        let _entered = other.enter().unwrap();
+        assert_eq!(issuer.child(&binding, key).err(), Some(Refusal::Child));
+    }
+    assert!(other.check(Instant::now()).is_err());
+    // A failed census withdraws the operation; it is never renewed.
+    let lost = link.operation(key.spawn_attempt_id(), cutoff);
+    {
+        let _entered = lost.enter().unwrap();
+        link.census_passes(0);
+        assert_eq!(issuer.child(&binding, key).err(), Some(Refusal::Child));
+        link.census_passes(-1);
+        assert_eq!(issuer.child(&binding, key).err(), Some(Refusal::Child));
+    }
+    // After the supervisor revokes the generation, nothing answers.
+    let late = link.operation(key.spawn_attempt_id(), cutoff);
+    link.revoke();
+    {
+        let _entered = late.enter().unwrap();
+        assert_eq!(issuer.child(&binding, key).err(), Some(Refusal::Child));
+    }
+    assert!(op.check(Instant::now()).is_err());
+    rig.fx.issuer.signal_registered(rig.key).unwrap();
+}
+
+#[test]
+fn a_registered_go_needs_the_operation_and_a_withdrawal_at_the_cut_sends_nothing() {
+    // Registered, but the request carries no operation: the GO is never sent.
+    let (mut rig, child, peer) = ready(Rig::new(0x5c));
+    let unbound = registered(&rig);
+    rig.scope(Route::Force, Some(Arc::new(CountingFence::default())));
+    rig.fence.journal_gate(&child, Gate::Exec).unwrap();
+    let sent = rig.fence.release_gate(&child, Gate::Exec, permit());
+    assert!(refused(&sent).is_some());
+    assert_eq!(guest_go_count(peer.as_fd()), 0);
+    assert!(rig.with(|e| e.spent.0));
+    assert_ne!(rig.record().phase, AttemptPhase::Quarantined);
+    rig.fx.issuer.signal_registered(rig.key).unwrap();
+    drop(unbound);
+    // The generation is revoked inside the start fence, after every earlier
+    // check: refused before any byte, never uncertain.
+    for (salt, revoke) in [(0x5d, true), (0x5e, false)] {
+        let (mut rig, child, peer) = ready(Rig::new(salt));
+        let (link, _installed, op) = registered(&rig);
+        let start = script(1);
+        rig.scope_op(Route::Force, Some(start.clone()), 5_000, Some(op));
+        rig.fence.journal_gate(&child, Gate::Exec).unwrap();
+        let hook: Hook = if revoke {
+            Box::new(move || {
+                let _ = link.revoke();
+            })
+        } else {
+            Box::new(move || link.census_passes(0))
+        };
+        assert!(start.hook.set(hook).is_ok());
+        let sent = rig.fence.release_gate(&child, Gate::Exec, permit());
+        assert!(refused(&sent).is_some(), "{salt:#x}");
+        assert_eq!(guest_go_count(peer.as_fd()), 0);
+        assert!(rig.with(|e| e.spent.0));
+        assert_ne!(rig.record().phase, AttemptPhase::Quarantined);
+        rig.fx.issuer.signal_registered(rig.key).unwrap();
+    }
+}
+
+#[test]
+fn a_registered_go_and_resume_run_through_the_fenced_monitor() {
+    let (mut l, _link, _installed) = live_op(0x60, script(0));
+    l.resume_intent().unwrap();
+    assert!(
+        l.rig
+            .with(|e| e.paused.is_some() && e.paused_operation.is_some())
+    );
+    assert!(matches!(l.release(), Dispatch::Sent(_)));
+    assert_eq!(l.conts(), 1);
+    l.reap();
+}
+
+/// Where each census of one registered `Resume` intent runs: inside the entered operation
+/// (the child observation's use guard) or not (the fenced QMP polls and the publication
+/// section), from an unwithdrawn baseline run.
+fn resume_census_trace() -> Vec<bool> {
+    let (mut l, link, _installed) = live_op(0x7f, script(0));
+    let before = link.census_trace().len();
+    l.resume_intent().unwrap();
+    let trace = link.census_trace().split_off(before);
+    l.reap();
+    trace
+}
+
+#[test]
+fn withdrawal_at_any_prelaunch_poll_or_publication_leaves_no_pause() {
+    let trace = resume_census_trace();
+    assert!(trace.contains(&true), "the child observation: {trace:?}");
+    assert_eq!(
+        trace.first(),
+        Some(&false),
+        "the prelaunch polls: {trace:?}"
+    );
+    assert_eq!(trace.last(), Some(&false), "the publication: {trace:?}");
+    // Withdrawn at census `n`: an entered census is the child row (`Child`), every other
+    // one the handshake or the publication (`Paused`); past the last, the pause publishes.
+    for n in 0..=trace.len() {
+        let (mut l, link, _installed) = live_op(0x80 + u8::try_from(n).unwrap(), script(0));
+        link.census_passes(isize::try_from(n).unwrap());
+        let paused = l.resume_intent();
+        let published = l
+            .rig
+            .with(|e| (e.paused.is_some(), e.paused_operation.is_some()));
+        let expected = match trace.get(n) {
+            None => Ok(()),
+            Some(true) => Err(Refusal::Child),
+            Some(false) => Err(Refusal::Paused),
+        };
+        assert_eq!(paused, expected, "census {n} of {trace:?}");
+        let pause = expected.is_ok();
+        assert_eq!(published, (pause, pause), "census {n}");
+        assert_eq!(l.conts(), 0);
+        l.reap();
+    }
+}
+
+#[test]
+fn the_worker_cancelled_during_the_child_observation_publishes_no_pause() {
+    let (mut l, link, _installed) = live_op(0x78, script(0));
+    let cancel = l.rig.fence.request().unwrap().cancel;
+    link.at_census(move |entered| {
+        if entered {
+            cancel.cancel();
+        }
+        entered
+    });
+    // The child row itself still answers (the worker's signal is not the operation's latch);
+    // the publication samples the signal again and refuses.
+    assert_eq!(l.resume_intent(), Err(Refusal::Paused));
+    assert!(
+        l.rig
+            .with(|e| e.paused.is_none() && e.paused_operation.is_none())
+    );
+    assert_eq!(l.conts(), 0);
+    l.reap();
+}
+
+/// A start fence whose guard reports its drop, after the guarded `sendmsg`.
+struct Reporting {
+    acquired: AtomicU32,
+    dropped: std::sync::Mutex<mpsc::Sender<()>>,
+}
+
+struct Report(mpsc::Sender<()>);
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl WriteFence for Reporting {
+    fn acquire(&self) -> io::Result<Box<dyn Send>> {
+        self.acquired.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Report(self.dropped.lock().unwrap().clone())))
+    }
+}
+
+/// Simulate `InFlight::drop` waiting for the effects mutex after `sendmsg`.
+struct StalledStart {
+    dropping: mpsc::Sender<()>,
+    effects: Arc<std::sync::Mutex<()>>,
+}
+
+impl WriteFence for StalledStart {
+    fn acquire(&self) -> io::Result<Box<dyn Send>> {
+        struct Guard(mpsc::Sender<()>, Arc<std::sync::Mutex<()>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                drop(self.1.lock().unwrap());
+            }
+        }
+        Ok(Box::new(Guard(self.dropping.clone(), self.effects.clone())))
+    }
+}
+
+#[test]
+fn generation_drains_while_the_go_start_guard_waits_for_the_effects_mutex() {
+    let (mut rig, child, peer) = ready(Rig::new(0x7a));
+    let (link, _installed, op) = registered(&rig);
+    let (dropping, waiting) = mpsc::channel();
+    let effects = Arc::new(std::sync::Mutex::new(()));
+    let start = Arc::new(StalledStart {
+        dropping,
+        effects: effects.clone(),
+    });
+    rig.scope_op(Route::Force, Some(start), 5_000, Some(op));
+    rig.fence.journal_gate(&child, Gate::Exec).unwrap();
+    let (locked, ready) = mpsc::channel();
+    let revoker = std::thread::spawn(move || {
+        let held = effects.lock().unwrap();
+        locked.send(()).unwrap();
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let result = link.revoke();
+        drop(held);
+        result
+    });
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let sent = rig.fence.release_gate(&child, Gate::Exec, permit());
+    assert_eq!(revoker.join().unwrap(), Revoked::Acknowledged);
+    assert!(matches!(sent, Dispatch::Sent(_)));
+    assert_eq!(guest_go_count(peer.as_fd()), 1);
+    rig.fx.issuer.signal_registered(rig.key).unwrap();
+}
+
+#[test]
+fn a_contended_request_slot_never_blocks_the_final_check_inside_the_go_section() {
+    let (mut rig, child, peer) = ready(Rig::new(0x79));
+    let (link, _installed, op) = registered(&rig);
+    let (report, dropped) = mpsc::channel();
+    let start = Arc::new(Reporting {
+        acquired: AtomicU32::new(0),
+        dropped: std::sync::Mutex::new(report),
+    });
+    rig.scope_op(Route::Force, Some(start.clone()), 5_000, Some(op));
+    rig.fence.journal_gate(&child, Gate::Exec).unwrap();
+    // At the GO section's own census (inside the start fence, outside an entered context),
+    // another thread takes the request slot and keeps it until the GO's guard dropped.
+    let shared = Arc::clone(&rig.fence.shared);
+    let (held, outcome) = (Arc::new(std::sync::Barrier::new(2)), mpsc::channel());
+    let mut holder = Some((shared, held, dropped, outcome.0));
+    let fenced = Arc::clone(&start);
+    link.at_census(move |entered| {
+        if entered || fenced.acquired.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let Some((shared, held, dropped, outcome)) = holder.take() else {
+            return true;
+        };
+        let taken = Arc::clone(&held);
+        std::thread::spawn(move || {
+            let slot = shared.request_slot().lock().unwrap();
+            taken.wait();
+            let sent = dropped.recv_timeout(Duration::from_secs(3)).is_ok();
+            drop(slot);
+            outcome.send(sent).unwrap();
+        });
+        held.wait();
+        true
+    });
+    let sent = rig.fence.release_gate(&child, Gate::Exec, permit());
+    assert_eq!(
+        outcome.1.recv_timeout(Duration::from_secs(10)),
+        Ok(true),
+        "the GO was sent and its guard dropped while the request slot was held"
+    );
+    assert!(matches!(sent, Dispatch::Sent(_)));
+    assert_eq!(guest_go_count(peer.as_fd()), 1);
+    assert_eq!(start.acquired.load(Ordering::SeqCst), 1);
+    rig.fx.issuer.signal_registered(rig.key).unwrap();
+}
+
+#[test]
+fn withdrawal_at_status_or_each_cont_poll_is_refused_or_quarantined_never_resent() {
+    // Census loss before `Status`, inside the `cont` write guard and inside
+    // the flush guard (the GO took start acquisition 1).
+    let mut seen = (false, false);
+    for (salt, at) in [(0x6b, 0), (0x6c, 2), (0x6d, 3)] {
+        let (mut l, link, _installed) = live_op(salt, script(at));
+        l.resume_intent().unwrap();
+        if at == 0 {
+            link.census_passes(0);
+        } else {
+            let lost = Arc::clone(&link);
+            assert!(
+                l.start
+                    .hook
+                    .set(Box::new(move || lost.census_passes(0)))
+                    .is_ok()
+            );
+        }
+        let sent = l.release();
+        let phase = l.rig.record().phase;
+        match at {
+            0 | 2 => {
+                // Provably unwritten: no `cont` byte, a plain refusal.
+                assert!(refused(&sent).is_some(), "{at}");
+                assert_eq!((phase, l.conts()), (AttemptPhase::ResumeIntent, 0), "{at}");
+                seen.0 = true;
+            }
+            _ => {
+                // Possibly delivered: sticky uncertainty, at most one `cont`.
+                assert!(matches!(sent, Dispatch::Uncertain), "{at}");
+                assert_eq!(phase, AttemptPhase::Quarantined, "{at}");
+                seen.1 = true;
+            }
+        }
+        link.census_passes(-1);
+        l.rig.scope(Route::Force, None);
+        assert_eq!(refused(&l.release()), Some(Refusal::Spent));
+        assert!(l.conts() <= 1);
+        l.reap();
+    }
+    assert_eq!(seen, (true, true));
+}
+
+#[test]
+fn a_pause_published_under_one_operation_never_resumes_under_another() {
+    let (mut l, link, _installed) = live_op(0x6f, script(0));
+    l.resume_intent().unwrap();
+    let cutoff = Instant::now() + Duration::from_secs(5);
+    let other = link.operation(l.rig.key.spawn_attempt_id(), cutoff);
+    l.rig
+        .scope_op(Route::Force, Some(l.start.clone()), 5_000, Some(other));
+    assert_eq!(refused(&l.release()), Some(Refusal::Paused));
+    assert_eq!(l.conts(), 0);
+    assert!(l.rig.with(|e| !e.spent.1));
+    l.reap();
 }

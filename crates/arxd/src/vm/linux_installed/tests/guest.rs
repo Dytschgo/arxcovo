@@ -104,7 +104,13 @@ impl ActorRpc for ScriptedRpc {
 struct NoJournal;
 
 impl JournalServer for NoJournal {
-    fn serve(&self, _: &Scope, _: &[u8], _: Vec<std::os::fd::OwnedFd>) -> Vec<u8> {
+    fn serve(
+        &self,
+        _: &Scope,
+        _: std::time::Instant,
+        _: &[u8],
+        _: Vec<std::os::fd::OwnedFd>,
+    ) -> Vec<u8> {
         Vec::new()
     }
 }

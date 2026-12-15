@@ -31,8 +31,12 @@ use crate::{
         },
         launch_uapi::{CellKind, SealedCell},
         linux_test_installed::peer::{
-            PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
-            registered::{PairAuthority, PairFacts, manager_confirm, manager_cutoff, socket_live},
+            Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
+            generation::{self, GenerationWriter},
+            registered::{
+                MANAGER_BUDGET, PairAuthority, PairFacts, manager_confirm, manager_cutoff,
+                socket_live,
+            },
             supervisor_pins, supervisor_task, unit_cgroup,
             wire::peer_credentials,
         },
@@ -70,6 +74,12 @@ use std::{
 /// The one registration window, from the claim's reply to the authenticated record 9.
 const REGISTRATION_WINDOW: Duration = Duration::from_secs(10);
 const DRAIN_WINDOW: Duration = Duration::from_secs(5);
+/// The bounded drain of a generation revocation (ADR 0101 A.4).
+const REVOKE_DRAIN: Duration = Duration::from_secs(2);
+/// The idle loss watch's probe interval.
+const WATCH_TICK: Duration = Duration::from_millis(100);
+/// The idle watch asks the manager once per this many ticks (and on its first round).
+const MANAGER_TICKS: u32 = 10;
 const NAMESPACES: [&str; 4] = ["pid", "user", "cgroup", "mnt"];
 
 /// The main TID's exec monitor, armed before the first ordinary clone of an eligible
@@ -513,7 +523,7 @@ pub(crate) struct Registration<'c> {
     b1_image: (u64, u64),
     held_arxd: Option<OwnedFd>,
     actor_monitor: Option<ExecMonitor>,
-    generation: Option<(SealedCell, OwnedFd, u64)>,
+    generation: Option<Arc<GenerationWriter>>,
 }
 
 /// Everything an accept proves, built before any handle is moved into a [`Registration`].
@@ -872,12 +882,15 @@ impl Side for Registration<'_> {
     }
 
     fn generation(&mut self) -> Result<(OwnedFd, u64, CellIdentity)> {
-        let generation = u64::from_le_bytes(random::<8>()?);
-        let cell = SealedCell::create(CellKind::Generation, generation)?;
-        let lock = cell.open_read_only()?;
-        let reader = cell.open_read_only()?;
-        let identity = cell.identity()?;
-        self.generation = Some((cell, lock, generation));
+        let generation = loop {
+            let candidate = u64::from_le_bytes(random::<8>()?);
+            if generation::carried(candidate) {
+                break candidate;
+            }
+        };
+        let (writer, reader) = GenerationWriter::create(generation)?;
+        let identity = writer.identity()?;
+        self.generation = Some(Arc::new(writer));
         Ok((reader, generation, identity))
     }
 
@@ -916,8 +929,10 @@ impl Side for Registration<'_> {
         }
         self.exclusive()?;
         ensure!(self.monitors_live(), "exec monitor invalidated");
-        let (cell, _, generation) = self.generation.as_ref().context("generation")?;
-        ensure!(cell.load() == *generation, "generation changed");
+        ensure!(
+            self.generation.as_ref().context("generation")?.live(),
+            "generation not live"
+        );
         ensure!(
             net::is_unix_seqpacket(&self.connection),
             "registration channel"
@@ -925,6 +940,10 @@ impl Side for Registration<'_> {
         Ok(())
     }
 
+    /// Revokes the generation first (latch `Closing`, bounded drain, `Retired`), fencing by
+    /// the kill and reap of the held subtree when the drain times out; then always reaps.
+    /// A failed reap or a drain still unconfirmed after the fence is returned, never a
+    /// retirement success.
     fn refuse(&mut self) -> Result<()> {
         // Close the listening description before its name is retired.
         self.listener = None;
@@ -935,14 +954,15 @@ impl Side for Registration<'_> {
             Custody::Refused(tree) => Some(tree.as_ref()),
             Custody::Gone => None,
         };
-        let reaped = match tree {
-            Some(tree) => reap_held(tree, Owed::Born(&mut self.child)),
+        let writer = self.generation.take();
+        let child = &mut self.child;
+        let retired = generation::retire(writer.as_deref(), REVOKE_DRAIN, || match tree {
+            Some(tree) => reap_held(tree, Owed::Born(child)),
             None => Err(anyhow::anyhow!("actor leaf custody lost before the reap")),
-        };
-        self.generation = None;
+        });
         self.actor_monitor = None;
         self.held_arxd = None;
-        reap::join([reaped, retire_listeners(&mut *self.custody)])
+        reap::join([retired, retire_listeners(&mut *self.custody)])
     }
 }
 
@@ -1017,6 +1037,9 @@ pub(crate) struct LivePair<'c> {
     expected: ExpectedUnit,
     /// The main task's supplementary groups and inherited filter count at adoption.
     pins: (String, u64),
+    /// The idle loss watch: stopped and joined on retirement, its outcome carried through
+    /// cleanup; on loss it revokes the generation and fences the whole activation.
+    watch: Option<(Latch, std::thread::JoinHandle<Option<generation::Revoked>>)>,
 }
 
 impl<'c> LivePair<'c> {
@@ -1083,8 +1106,9 @@ impl<'c> LivePair<'c> {
                     unit,
                     expected,
                     pins,
+                    watch: None,
                 };
-                match live.revalidate(until) {
+                match live.revalidate(until).and_then(|()| live.watch(until)) {
                     Ok(()) => Ok(live),
                     Err(error) => Err(with_cleanup(error, live.retire())),
                 }
@@ -1132,6 +1156,86 @@ impl<'c> LivePair<'c> {
             pair.invalidate();
         }
         checked
+    }
+
+    /// Arms the idle loss watch (ADR 0101 A.4): with no request in flight, the loss of any
+    /// required source (the birth task's pidfd, the registration channel, the actor's or
+    /// the supervisor's exec monitor, or the manager's answer for the unit) revokes the
+    /// generation. A drain timeout fences the whole activation: `cgroup.kill` of the held
+    /// actor subtree through an independent copy of the tree, then a bounded wait for it to
+    /// drain. The thread's outcome is joined at retirement.
+    fn watch(&mut self, until: Instant) -> Result<()> {
+        let (expected, own) = (self.expected.clone(), self.own.try_clone()?);
+        let side = self.pair()?.side()?;
+        let writer = Arc::clone(side.generation.as_ref().context("generation")?);
+        let tree = match &side.leaf {
+            Custody::Delegated(leaf) => leaf.tree().try_clone_with(OwnedFd::try_clone)?,
+            _ => bail!("registered pair custody"),
+        };
+        let (actor, birth) = (
+            side.child.pidfd().try_clone_to_owned()?,
+            side.child.pidfd().try_clone_to_owned()?,
+        );
+        let channel = side.connection.try_clone()?;
+        let monitor = |fd| {
+            ExecMonitor::from_received_fd(fd).map_err(|e| anyhow::anyhow!("exec monitor: {e:?}"))
+        };
+        let actor_monitor = monitor(
+            side.actor_monitor
+                .as_ref()
+                .context("actor monitor")?
+                .try_clone_fd()?,
+        )?;
+        let supervisor_monitor =
+            monitor(MAIN_MONITOR.get().context("main monitor")?.try_clone_fd()?)?;
+        let mut unit = ArxdUnitQuery::connect(QueryRole::Supervisor, manager_cutoff(until)?)
+            .map_err(|_| anyhow::anyhow!("watch manager connection refused"))?;
+        let mut round = 0_u32;
+        let live = |m: &ExecMonitor| matches!(m.poll_state(), MonitorState::Live);
+        let sources = generation::IdleSources {
+            actor: Box::new(move || net::pidfd_live(&actor)),
+            channel: Box::new(move || socket_live(channel.as_fd())),
+            actor_monitor: Box::new(move || live(&actor_monitor)),
+            supervisor_monitor: Box::new(move || live(&supervisor_monitor)),
+            manager: Box::new(move || {
+                round = round.wrapping_add(1);
+                round % MANAGER_TICKS != 1
+                    || unit
+                        .verify(
+                            birth.as_fd(),
+                            own.as_fd(),
+                            &expected,
+                            Instant::now() + MANAGER_BUDGET,
+                        )
+                        .is_ok()
+            }),
+        };
+        let fence = move || {
+            if actor_leaf::kill(&KernelTree, &tree).is_ok() {
+                let until = Instant::now() + DRAIN_WINDOW;
+                while Instant::now() < until
+                    && !actor_leaf::drained(&KernelTree, &tree).unwrap_or(false)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let stop = Latch::default();
+        let handle = generation::watch_loss(
+            writer,
+            sources,
+            fence,
+            (WATCH_TICK, REVOKE_DRAIN),
+            stop.clone(),
+        )?;
+        self.watch = Some((stop, handle));
+        Ok(())
+    }
+
+    fn pair(
+        &mut self,
+    ) -> Result<&mut crate::service::launch::registration::RegisteredPair<Registration<'c>>> {
+        self.pair.as_mut().context("registered pair retired")
     }
 
     /// The census, then the manager for both original handles (the birth pidfd and the
@@ -1232,10 +1336,28 @@ impl PairAuthority for LivePair<'_> {
         self.manager(until)
     }
 
+    /// Stops the loss watch, then revokes the generation and reaps (`Registration::refuse`).
     fn retire(&mut self) -> Result<()> {
-        match self.pair.take() {
+        // The watch's outcome is carried through cleanup: a panicked watch is an error,
+        // and a fenced revocation is settled (or refused) by the pair's own retirement.
+        let watched = match self.watch.take() {
+            Some((stop, handle)) => {
+                stop.trip();
+                handle
+                    .join()
+                    .map(drop)
+                    .map_err(|_| anyhow::anyhow!("generation watch panicked"))
+            }
+            None => Ok(()),
+        };
+        let cleaned = match self.pair.take() {
             Some(pair) => pair.cleanup(),
             None => Ok(()),
+        };
+        match (cleaned, watched) {
+            (Ok(()), watched) => watched,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(watch)) => Err(error.context(format!("{watch:#}"))),
         }
     }
 }

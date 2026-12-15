@@ -177,7 +177,9 @@ impl ActorGuest {
                 budget_ms,
             } => {
                 let fence = bind_fence(&self.effects, &boot, &grant, EffectKind::Stop)?;
-                self.fences.bind(boot, fence).ok()?;
+                self.fences
+                    .bind(boot, fence, by(budget_ms).into_std())
+                    .ok()?;
                 let stopped = matches!(
                     self.backend.graceful_stop(boot, by(budget_ms)).await,
                     GracefulStop::Released(_)

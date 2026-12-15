@@ -151,10 +151,11 @@ impl NativeLinuxFence {
             if e.leaf.foreign().is_some() {
                 return Err(DENY);
             }
-            let (scope, epoch) = (
-                self.parts.issuer.scope()?,
-                self.parts.producers.writer()?.epoch,
-            );
+            let scope = {
+                let _op = self.entered()?;
+                self.parts.issuer.scope()?
+            };
+            let epoch = self.parts.producers.writer()?.epoch;
             LeafEmptyEvidence::observe(e.leaf.dir(), e.leaf.identity(), &scope, epoch, state)
         };
         if observed.is_err() {
@@ -215,6 +216,7 @@ impl NativeLinuxFence {
     /// actor on its own boot, so cross-boot recovery never writes one.
     pub(in crate::vm) fn recover(&mut self, query: &ReplayQuery) -> Result<Disposition> {
         self.sample()?;
+        let _op = self.entered()?;
         let auth = self.authority()?;
         let journal = &self.parts.journal;
         let rec = journal.read_attempt(query, &auth)?.ok_or(Refusal::Ledger)?;

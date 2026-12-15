@@ -256,6 +256,34 @@ impl<D> ActorTree<D> {
             self.workloads.1,
         ]
     }
+
+    /// The same held tree through other handles on its directories (`dup` of each), so a
+    /// fence that does not own the tree can still [`kill`] the subtree and observe
+    /// [`drained`]. Every identity stays the held one; nothing is reopened by path.
+    ///
+    /// # Errors
+    ///
+    /// The first failed `dup`.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code, reason = "only the Linux idle watch fences through a copy")
+    )]
+    pub(crate) fn try_clone_with<E>(
+        &self,
+        mut dup: impl FnMut(&D) -> Result<D, E>,
+    ) -> Result<Self, E> {
+        Ok(Self {
+            unit_path: self.unit_path.clone(),
+            owner: self.owner,
+            root: self.root,
+            walk: self.walk.clone(),
+            unit: (dup(&self.unit.0)?, self.unit.1),
+            supervisor: self.supervisor,
+            actor: (dup(&self.actor.0)?, self.actor.1),
+            process: (dup(&self.process.0)?, self.process.1),
+            workloads: (dup(&self.workloads.0)?, self.workloads.1),
+        })
+    }
 }
 
 /// Phase 1: the root-only tree. Every directory and control file is root's and the owner
