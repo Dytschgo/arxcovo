@@ -1,9 +1,15 @@
 # 0099 Installing-owner Linux TEST custody
 
-Status: Proposed for independent review. Slice F-2a-qualifier implements the
-private qualifier port on Linux x86-64 LP64 GNU and musl. Installed selection
-and dispatch remain dormant pending Slice F-2b and Sentinel qualification.
-Amended by [ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md).
+Status: Accepted (Step 4, 2026-12-15; amended by
+[ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md) and
+[ADR 0101](0101-limited-root-service-handshake.md)). Promoted from
+`Proposed for independent review` at Step 4, as ADR 0100 requires. No decision
+below changed. Acceptance records the design only. Installed admission, KVM,
+storage enforcement, Sentinel, LH-07 and LH-08 remain **unverified on real
+hardware** until Step 6 Path A qualification, and the production `TEST` launch
+gate stays closed. Slice F-2a-qualifier implements the private qualifier port
+on Linux x86-64 LP64 GNU and musl. Installed selection and dispatch remain
+dormant pending Steps 5 and 6.
 
 > **Amendment (ADR 0100, 2026-12-09).** Besides the actor-side
 > `InstalledIssuer::scope`, the service may mint `InstalledOwnerScope` through
