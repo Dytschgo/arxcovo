@@ -31,27 +31,61 @@ impl CloneGrant {
     #[cfg(test)]
     pub(crate) fn fixture(vm: Id, operation: Id) -> (Self, std::sync::Arc<super::GrantRegistry>) {
         let registry = std::sync::Arc::new(super::GrantRegistry::new(1).unwrap());
+        (
+            Self::issue_native_fixture(&registry, vm, operation, [1; 32]),
+            registry,
+        )
+    }
+
+    #[cfg(test)]
+    fn issue_native_fixture(
+        registry: &std::sync::Arc<super::GrantRegistry>,
+        vm: Id,
+        operation: Id,
+        digest: [u8; 32],
+    ) -> Self {
         let grant = registry
             .issue_fixture(
                 super::GrantRequest {
                     boot: vm,
                     operation,
                     kind: super::GrantKind::Clone,
-                    activation_digest: [1; 32],
+                    activation_digest: digest,
                     by_mono_ms: u64::MAX,
                     receipts_expire_mono_ms: u64::MAX,
                 },
                 monotonic_ms().unwrap(),
             )
             .unwrap();
-        (
-            Self {
-                registry: registry.clone(),
-                grant,
-                now: Box::new(monotonic_ms),
-            },
-            registry,
-        )
+        Self {
+            registry: registry.clone(),
+            grant,
+            now: Box::new(monotonic_ms),
+        }
+    }
+
+    // The service fixture uses a scripted clock. Native custody uses CLOCK_MONOTONIC.
+    // Arm its edge before withdrawal, on the very same registry.
+    #[cfg(test)]
+    pub(crate) fn arm_native_fixture<F: FnOnce(&CloneGrantEdge<'_>)>(
+        &self,
+        vm: Id,
+        operation: Id,
+        digest: [u8; 32],
+        check: F,
+    ) -> impl FnOnce() + use<F> {
+        let grant = Self::issue_native_fixture(&self.registry, vm, operation, digest);
+        let by = grant
+            .edge(vm, operation, Instant::now() + Duration::from_secs(5))
+            .unwrap()
+            .deadline();
+        move || {
+            assert!(
+                Instant::now() < by,
+                "native grant expired before withdrawal check"
+            );
+            check(&CloneGrantEdge { grant: &grant, by });
+        }
     }
 }
 

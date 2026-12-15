@@ -252,6 +252,57 @@ pub(super) fn extract_verified_completion(
 }
 
 impl InstalledTestRuntime {
+    /// Carry an admitted transfer and its actual guest tokens across a withdrawal.
+    #[cfg(test)]
+    pub(crate) fn arm_delivery_probe(
+        self: &Arc<Self>,
+        binding: &IntakeBinding,
+        digest: [u8; 32],
+    ) -> impl FnOnce() + use<> {
+        use super::super::grants::{GrantKind, issue_armed};
+        let boot = BootIdentity {
+            vm: OwnedTestVm {
+                owner: [1; 16],
+                vm_id: [2; 16],
+                generation: [3; 16],
+                claim: [4; 16],
+            },
+            boot_id: [5; 16],
+        };
+        let fence = InstalledDeliveryFence {
+            runtime: Arc::downgrade(self),
+            binding: binding.clone_for_dispatch(),
+            digest,
+            reply: ReplyLifecycle::new(CancellationToken::new()),
+            boot: OnceLock::from(boot),
+        };
+        let registry = self.release.grants.clone();
+        let now = super::mono_ms(&*self.effects).unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let tokens = [GrantKind::Start, GrantKind::Stop].map(|kind| {
+            let mut token = None;
+            fence
+                .deliver(boot, deadline(), &mut || {
+                    token = issue_armed(boot.boot_id, kind, u64::MAX);
+                    Ok(())
+                })
+                .unwrap();
+            let grant = token.unwrap();
+            assert!(registry.admits(&grant, now));
+            grant
+        });
+        move || {
+            for grant in tokens {
+                assert!(!registry.admits(&grant, now));
+                assert!(registry.renew(grant.grant_id(), now).is_none());
+            }
+            let mut rejected =
+                || -> Result<()> { panic!("withdrawn transfer or GuestReady commit") };
+            assert!(fence.deliver(boot, deadline(), &mut rejected).is_err());
+            assert!(fence.commit(boot, &mut rejected).is_err());
+        }
+    }
+
     /// Admit and drive `vm_start` / `vm_stop` through F-1 `submit_guarded` bound to
     /// `admitted_digest`. The exact boot intent and tentative epoch commit before the F-1
     /// commit can authorize any worker; the worker spends the fence at backend transfer.
