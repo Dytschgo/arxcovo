@@ -3,7 +3,7 @@
 //! `AttemptTransition` by value, so `MarkClosed` stays sealed across it.
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use super::{
     super::{AdmissionError, Disposition, Id, Result},
@@ -66,6 +66,11 @@ impl LocalGuestJournal {
     pub(in crate::vm) fn new(handle: Arc<dyn VmStoreHandle>) -> Result<Self> {
         GuestLedger::open_private(handle.vm_store())?;
         Ok(Self { handle })
+    }
+
+    /// Service mutations must remain bounded even if storage blocks after dispatch.
+    pub(in crate::vm) fn ledger_before(&self, cutoff: Instant) -> Result<GuestLedger<'_>> {
+        GuestLedger::open_until(self.handle.vm_store(), Some(cutoff))
     }
 
     /// A borrowed ledger over the shared store. `GuestLedger` exposes only

@@ -49,6 +49,7 @@ use crate::{
     mcp::vm::linux_test_run::{BootIdentity, OwnedTestVm},
     service::linux_test_installed::peer::{
         OperationContext,
+        generation::Revoked,
         registered::{TestLinkGuard, install_test_link},
         use_time::tests::TestLink,
     },
@@ -738,6 +739,54 @@ impl WriteFence for Reporting {
         self.acquired.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Report(self.dropped.lock().unwrap().clone())))
     }
+}
+
+/// Simulate `InFlight::drop` waiting for the effects mutex after `sendmsg`.
+struct StalledStart {
+    dropping: mpsc::Sender<()>,
+    effects: Arc<std::sync::Mutex<()>>,
+}
+
+impl WriteFence for StalledStart {
+    fn acquire(&self) -> io::Result<Box<dyn Send>> {
+        struct Guard(mpsc::Sender<()>, Arc<std::sync::Mutex<()>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                drop(self.1.lock().unwrap());
+            }
+        }
+        Ok(Box::new(Guard(self.dropping.clone(), self.effects.clone())))
+    }
+}
+
+#[test]
+fn generation_drains_while_the_go_start_guard_waits_for_the_effects_mutex() {
+    let (mut rig, child, peer) = ready(Rig::new(0x7a));
+    let (link, _installed, op) = registered(&rig);
+    let (dropping, waiting) = mpsc::channel();
+    let effects = Arc::new(std::sync::Mutex::new(()));
+    let start = Arc::new(StalledStart {
+        dropping,
+        effects: effects.clone(),
+    });
+    rig.scope_op(Route::Force, Some(start), 5_000, Some(op));
+    rig.fence.journal_gate(&child, Gate::Exec).unwrap();
+    let (locked, ready) = mpsc::channel();
+    let revoker = std::thread::spawn(move || {
+        let held = effects.lock().unwrap();
+        locked.send(()).unwrap();
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let result = link.revoke();
+        drop(held);
+        result
+    });
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let sent = rig.fence.release_gate(&child, Gate::Exec, permit());
+    assert_eq!(revoker.join().unwrap(), Revoked::Acknowledged);
+    assert!(matches!(sent, Dispatch::Sent(_)));
+    assert_eq!(guest_go_count(peer.as_fd()), 1);
+    rig.fx.issuer.signal_registered(rig.key).unwrap();
 }
 
 #[test]

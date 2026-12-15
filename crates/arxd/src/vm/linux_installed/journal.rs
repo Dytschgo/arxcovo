@@ -26,8 +26,9 @@ use crate::{
             AdmissionError, Disposition, Refusal, Result as AdmitResult,
             native::{
                 ActiveCapacityCharge, ActorSession, AttemptPhase, AttemptRecord, AttemptTransition,
-                ClosedAttemptEvidence, GuestJournal, LedgerAuthority, ReleaseRouteKind,
-                ReplayQuery, ReserveAttempt, ServiceWitness, closure_report, seal_closure_report,
+                ClosedAttemptEvidence, GuestJournal, LedgerAuthority, LocalGuestJournal,
+                ReleaseRouteKind, ReplayQuery, ReserveAttempt, ServiceWitness, closure_report,
+                seal_closure_report,
             },
         },
     },
@@ -272,7 +273,7 @@ impl GuestJournal for ActorJournalProxy {
 /// The service's guest ledger and its own ledger authority (F-3e composes it from the installed
 /// storage writer custody; without it the journal server refuses every call).
 pub(crate) struct ServiceLedger {
-    journal: Arc<dyn GuestJournal>,
+    journal: Arc<LocalGuestJournal>,
     auth: Box<LedgerAuthority>,
     live: Arc<dyn LiveAuthorization>,
 }
@@ -311,14 +312,14 @@ impl ServiceLedger {
     /// The installed storage writer custody (F-3e) is the production producer of the journal
     /// and authority; until it lands only tests compose a ledger.
     #[cfg(test)]
-    pub(in crate::vm) fn new(journal: Arc<dyn GuestJournal>, auth: Box<LedgerAuthority>) -> Self {
+    pub(in crate::vm) fn new(journal: Arc<LocalGuestJournal>, auth: Box<LedgerAuthority>) -> Self {
         Self::authorized(journal, auth, Arc::new(AlwaysLive))
     }
 
     /// A ledger whose every journal effect is serialized with `live`.
     #[cfg(test)]
     pub(in crate::vm) fn authorized(
-        journal: Arc<dyn GuestJournal>,
+        journal: Arc<LocalGuestJournal>,
         auth: Box<LedgerAuthority>,
         live: Arc<dyn LiveAuthorization>,
     ) -> Self {
@@ -353,14 +354,22 @@ pub(crate) struct GuestJournalServer {
 struct Served {
     vm: Id,
     boot: Id,
+    cutoff: Instant,
 }
 
 impl Served {
-    fn of(scope: &Scope) -> Self {
+    fn of(scope: &Scope, cutoff: Instant) -> Self {
         Self {
             vm: scope.operation,
             boot: scope.transaction,
+            cutoff,
         }
+    }
+
+    fn check(self) -> AdmitResult<()> {
+        (Instant::now() < self.cutoff)
+            .then_some(())
+            .ok_or(Refusal::GateClosed)
     }
 
     fn names(self, boot: &BootIdentity) -> bool {
@@ -440,11 +449,12 @@ impl GuestJournalServer {
             .cloned()
             .collect();
         candidates.iter().any(|q| {
-            matches!(
-                self.ledger.journal.read_attempt(q, &self.ledger.auth),
-                Ok(Some(rec)) if rec.boot == q.boot
-                    && (rec.installation, rec.operation_id()) == (target.0, target.1)
-            )
+            served.check().is_ok()
+                && matches!(
+                    self.ledger.journal.read_attempt(q, &self.ledger.auth),
+                    Ok(Some(rec)) if rec.boot == q.boot
+                        && (rec.installation, rec.operation_id()) == (target.0, target.1)
+                )
         })
     }
 
@@ -484,21 +494,25 @@ impl GuestJournalServer {
                     return Err(Refusal::Binding);
                 }
                 self.remember(&q);
+                served.check()?;
                 let rec = self
                     .ledger
                     .journal
                     .read_attempt(&q, &self.ledger.auth)?
                     .ok_or(Refusal::CleanupUnconfirmed)?;
+                served.check()?;
                 let (leaf, pidfd) = self
                     .leaves
                     .witness(&rec)
                     .ok_or(Refusal::CleanupUnconfirmed)?;
+                served.check()?;
                 let witness = ServiceWitness {
                     leaf_dir: leaf.as_fd(),
                     received,
                     pidfd: pidfd.as_ref().map(AsFd::as_fd),
                 };
                 let mut session = self.session.lock().map_err(|_| Refusal::Hierarchy)?;
+                served.check()?;
                 let current = self.ledger.auth.scope.identity();
                 let ev =
                     seal_closure_report(&mut session, route, &report, &rec, &current, &witness)?;
@@ -521,10 +535,14 @@ impl GuestJournalServer {
             return Err(Refusal::Binding);
         }
         self.remember(&r.query);
+        served.check()?;
         if !self.leaves.leaf_matches(&leaf, r.leaf) {
             return Err(Refusal::Hierarchy);
         }
-        match j.reserve(&r, a) {
+        served.check()?;
+        let ledger = j.ledger_before(served.cutoff)?;
+        served.check()?;
+        match ledger.reserve(&r, a) {
             Ok(rec) => {
                 let key = (rec.installation, rec.operation_id());
                 if !self.leaves.register_leaf(key, r.leaf, leaf) {
@@ -547,6 +565,7 @@ impl GuestJournalServer {
         if !self.serves(served, target) {
             return Err(Refusal::Binding);
         }
+        served.check()?;
         let key = (target.0, target.1);
         let birth = match &tr {
             WireTransition::BirthRecorded(child) => Some(*child),
@@ -558,11 +577,15 @@ impl GuestJournalServer {
         {
             return Err(Refusal::Child);
         }
+        served.check()?;
         let tr = self.transition((received, served), tr)?;
+        served.check()?;
+        let ledger = j.ledger_before(served.cutoff)?;
+        served.check()?;
         let rec = if reconcile {
-            j.reconcile(target, a, tr)
+            ledger.reconcile(target.0, target.1, target.2, a, tr)
         } else {
-            j.transition(target, a, tr)
+            ledger.transition(target.0, target.1, target.2, a, tr)
         }?;
         if let Some(fd) = pidfd
             && !self.leaves.register_pidfd(key, fd)
@@ -633,7 +656,7 @@ impl GuestJournalServer {
         let mut reply = None;
         let authorized = self.ledger.live.authorize(cutoff, &mut || {
             if let Some((call, fds)) = once.take() {
-                reply = Some(self.apply((received, Served::of(scope)), call, fds));
+                reply = Some(self.apply((received, Served::of(scope, cutoff)), call, fds));
             }
         });
         match reply {

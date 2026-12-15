@@ -300,7 +300,7 @@ fn the_registry_wait_is_bounded_by_the_original_cutoff() {
     let _registered = install_test_link(link.clone());
     let cutoff = Instant::now() + Duration::from_millis(100);
     let op = link.operation(ATTEMPT, cutoff);
-    let _entered = op.enter().unwrap();
+    let entered = op.enter().unwrap();
     let guard = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
     let registry = Arc::new(Mutex::new(()));
     let holder = registry.lock().unwrap();
@@ -317,7 +317,7 @@ fn the_registry_wait_is_bounded_by_the_original_cutoff() {
     })
     .join();
     let op = link.operation(ATTEMPT, soon());
-    drop(_entered);
+    drop(entered);
     let _entered = op.enter().unwrap();
     let guard = ChildUse::begin(ISSUER, ATTEMPT).unwrap();
     assert!(guard.lock(&poisoned).is_err());
@@ -446,117 +446,117 @@ fn grant() -> [u8; AUTH_PAYLOAD] {
     p
 }
 
-/// One grant exchange the way the frozen `exchange` runs it. `serve` answers the request on
-/// the service end; `between` runs after the reply is queued, before the actor reads it.
-fn exchange(
-    link: &ChannelLink,
-    authority: &UnixStream,
-    request: &UnixStream,
-    service: &UnixStream,
-    serve: impl FnOnce(&mut UnixStream, [u8; AUTH_REPLY]) + Send + 'static,
-    between: impl FnOnce(),
-) -> bool {
-    let Ok(pending) = link.begin(VERB_GRANT, [0; 16]) else {
-        return false;
-    };
-    let Ok(armed) = pending.arm(authority, request) else {
-        return false;
-    };
-    let mut service = service.try_clone().unwrap();
-    let answer = thread::spawn(move || {
-        let mut asked = [0; AUTH_REQUEST];
-        service.read_exact(&mut asked).unwrap();
-        let challenge: [u8; 16] = asked[1..17].try_into().unwrap();
-        serve(&mut service, auth_reply(VERB_GRANT, challenge, &grant()));
-    });
-    let mut wire = armed.wire();
-    let mut asked = [0; AUTH_REQUEST];
-    asked[0] = VERB_GRANT;
-    asked[1..17].fill(0x3c);
-    if wire.write_all(&asked).is_err() {
-        return false;
-    }
-    answer.join().unwrap();
-    between();
-    let mut reply = [0; AUTH_REPLY];
-    if wire.read_exact(&mut reply).is_err() {
-        return false;
-    }
-    let payload: [u8; AUTH_PAYLOAD] = reply[25..].try_into().unwrap();
-    armed.complete(request, &payload).is_ok()
+/// Both ends stay live through the entire exchange, including the final refusal.
+struct Channel {
+    link: ChannelLink,
+    request: (UnixStream, UnixStream),
+    authority: UnixStream,
+    service: UnixStream,
 }
 
-fn whole(service: &mut UnixStream, reply: [u8; AUTH_REPLY]) {
-    service.write_all(&reply).unwrap();
+impl Channel {
+    fn opened(link: &TestLink) -> Self {
+        let (request, authority, service) = sockets();
+        let channel = Self {
+            link: ChannelLink::bind(&authority, &request.0).unwrap(),
+            request,
+            authority,
+            service,
+        };
+        let enrollment =
+            OperationContext::enrollment_only(LAUNCH, GENERATION, soon(), link.revocation());
+        let _entered = enrollment.enter().unwrap();
+        assert!(channel.exchange(Cut::None).unwrap(), "enrollment pins VIEW");
+        channel
+    }
+
+    /// Single small records fit in the socketpair. Run the responder synchronously so
+    /// setup, queuing and the exact cut must succeed before any negative assertion.
+    fn exchange(&self, cut: Cut<'_>) -> std::io::Result<bool> {
+        let pending = self
+            .link
+            .begin(VERB_GRANT, [0; 16])
+            .expect("entered issuer view");
+        let armed = pending.arm(&self.authority, &self.request.0).unwrap();
+        let mut wire = armed.wire();
+        let mut request = [0; AUTH_REQUEST];
+        request[0] = VERB_GRANT;
+        request[1..17].fill(0x3c);
+        wire.write_all(&request).unwrap();
+
+        let mut service = &self.service;
+        let mut asked = [0; AUTH_REQUEST];
+        service.read_exact(&mut asked).unwrap();
+        assert_eq!(asked, request);
+        let challenge = asked[1..17].try_into().unwrap();
+        let reply = auth_reply(VERB_GRANT, challenge, &grant());
+        let mut received = [0; AUTH_REPLY];
+        let first = if matches!(cut, Cut::Fragmented(_)) {
+            40
+        } else {
+            AUTH_REPLY
+        };
+        service
+            .write_all(&reply[..first])
+            .expect("responder queued reply");
+        match cut {
+            Cut::None => {}
+            Cut::Revoke(link) => {
+                assert_eq!(link.revoke(), Revoked::Acknowledged);
+            }
+            Cut::Queued(cutoff) | Cut::Fragmented(cutoff) => {
+                if first < AUTH_REPLY {
+                    wire.read_exact(&mut received[..first]).unwrap();
+                    assert_eq!(received[..first], reply[..first]);
+                }
+                let remaining = cutoff.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "queued before the cutoff");
+                thread::sleep(remaining);
+                assert!(Instant::now() >= cutoff);
+                if first < AUTH_REPLY {
+                    service
+                        .write_all(&reply[first..])
+                        .expect("late fragment queued");
+                }
+            }
+        }
+        let offset = if first < AUTH_REPLY { first } else { 0 };
+        wire.read_exact(&mut received[offset..])?;
+        assert_eq!(received, reply);
+        let payload = received[25..].try_into().unwrap();
+        Ok(armed.complete(&self.request.0, &payload).is_ok())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Cut<'a> {
+    None,
+    Revoke(&'a TestLink),
+    Queued(Instant),
+    Fragmented(Instant),
 }
 
 #[test]
 fn a_reply_queued_across_a_revocation_is_refused_with_both_peers_live() {
     let link = TestLink::new();
     let _registered = install_test_link(link.clone());
-    let (request, authority, service) = sockets();
-    let channel = ChannelLink::bind(&authority, &request.0).unwrap();
+    let channel = Channel::opened(&link);
     let op = link.operation(ATTEMPT, soon());
     let _entered = op.enter().unwrap();
-    assert!(exchange(
-        &channel,
-        &authority,
-        &request.0,
-        &service,
-        whole,
-        || ()
-    ));
-    let revoker = Arc::clone(&link);
-    assert!(!exchange(
-        &channel,
-        &authority,
-        &request.0,
-        &service,
-        whole,
-        move || assert_eq!(revoker.revoke(), Revoked::Acknowledged),
-    ));
+    assert!(channel.exchange(Cut::None).unwrap());
+    assert!(!channel.exchange(Cut::Revoke(&link)).unwrap());
 }
 
 #[test]
 fn a_reply_queued_or_fragmented_past_the_cutoff_is_refused() {
     let link = TestLink::new();
     let _registered = install_test_link(link.clone());
-    let (request, authority, service) = sockets();
-    let channel = ChannelLink::bind(&authority, &request.0).unwrap();
-    let op = link.operation(ATTEMPT, Instant::now() + Duration::from_millis(150));
-    let _entered = op.enter().unwrap();
-    // Queued whole, then only the cutoff passes.
-    assert!(!exchange(
-        &channel,
-        &authority,
-        &request.0,
-        &service,
-        whole,
-        || thread::sleep(Duration::from_millis(200)),
-    ));
-
-    let (request, authority, service) = sockets();
-    let channel = ChannelLink::bind(&authority, &request.0).unwrap();
-    let op = link.operation(ATTEMPT, Instant::now() + Duration::from_millis(150));
-    drop(_entered);
-    let _entered = op.enter().unwrap();
-    // The second fragment arrives after the cutoff.
-    let split = |service: &mut UnixStream, reply: [u8; AUTH_REPLY]| {
-        service.write_all(&reply[..40]).unwrap();
-        thread::spawn({
-            let mut service = service.try_clone().unwrap();
-            move || {
-                thread::sleep(Duration::from_millis(250));
-                let _ = service.write_all(&reply[40..]);
-            }
-        });
-    };
-    assert!(!exchange(
-        &channel,
-        &authority,
-        &request.0,
-        &service,
-        split,
-        || ()
-    ));
+    for cut in [Cut::Queued, Cut::Fragmented] {
+        let channel = Channel::opened(&link);
+        let cutoff = Instant::now() + Duration::from_millis(300);
+        let op = link.operation(ATTEMPT, cutoff);
+        let _entered = op.enter().unwrap();
+        let error = channel.exchange(cut(cutoff)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
 }

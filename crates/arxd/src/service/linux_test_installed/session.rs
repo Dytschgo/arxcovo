@@ -10,7 +10,7 @@
 
 use super::{
     authority::{AuthorityLane, IO_DEADLINE},
-    clock::PairedClock,
+    clock::{PairedClock, PairedSample},
     grants::{GrantRegistry, LEASE_MS, RevokeAck, RevokeOutcome},
     peer::wire::PeerStream,
     protocol::{Frame, Scope, Session, Verb, read_frame, write_frame},
@@ -48,6 +48,19 @@ impl Lane {
 
 fn lock(lane: &Mutex<Lane>) -> MutexGuard<'_, Lane> {
     lane.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Charge time spent validating the frame to the original paired sample. The wire clock
+/// rounds down to milliseconds, so discard its partial first millisecond as well.
+fn journal_cutoff(sample: PairedSample, deadline_ms: u64) -> Result<Instant> {
+    let remaining = deadline_ms.saturating_sub(sample.release().monotonic_ms);
+    let cutoff = sample
+        .vm()
+        .monotonic
+        .checked_add(Duration::from_millis(remaining.saturating_sub(1)))
+        .context("journal deadline overflow")?;
+    ensure!(Instant::now() < cutoff, "journal cutoff elapsed");
+    Ok(cutoff)
 }
 
 /// The service end of one enrolled actor session.
@@ -134,8 +147,8 @@ impl ActorSession {
         write_frame(stream, &session.next(verb, scope, deadline, body)?)?;
         loop {
             let (frame, fds) = recv_frame(stream)?;
-            let now = self.now()?;
-            session.accept(&frame, now)?;
+            let sample = self.clock.sample()?;
+            session.accept(&frame, sample.release().monotonic_ms)?;
             if frame.verb != Verb::Journal {
                 ensure!(fds.is_empty(), "actor reply carried descriptors");
                 return Ok(frame);
@@ -150,8 +163,7 @@ impl ActorSession {
                 bound && frame.deadline_mono_ms <= deadline,
                 "nested journal outside its request"
             );
-            let cutoff =
-                Instant::now() + Duration::from_millis(frame.deadline_mono_ms.saturating_sub(now));
+            let cutoff = journal_cutoff(sample, frame.deadline_mono_ms)?;
             let answer = journal.map_or_else(Vec::new, |j| {
                 j.serve(&frame.scope, cutoff, &frame.body, fds)
             });

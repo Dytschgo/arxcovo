@@ -25,7 +25,10 @@ use super::{
     fence::{GuestEntry, Placement},
 };
 use crate::{
-    service::linux_test_installed::peer::{OperationContext, use_time::effect_section},
+    service::linux_test_installed::peer::{
+        OperationContext,
+        use_time::{EffectSection, effect_section},
+    },
     vm::{
         linux_bootstrap::channel::{GuardedSend, Wait},
         linux_test_live::PrivateStream,
@@ -76,6 +79,13 @@ fn same_operation(a: Option<&OperationContext>, b: Option<&OperationContext>) ->
         (None, None) => true,
         _ => false,
     }
+}
+
+/// Fields drop in declaration order. Release the generation lock before the start
+/// guard can wait for the public effects mutex, including on unwind.
+struct EffectGuard {
+    _section: Option<EffectSection>,
+    _started: Box<dyn Send>,
 }
 
 impl NativeLinuxFence {
@@ -191,8 +201,10 @@ impl NativeLinuxFence {
             kvm_present_enabled: true,
             non_running_prelaunch: true,
         });
-        e.paused_operation = request.context.clone();
+        // Retire any previous context only after the generation lock is released.
+        let previous = std::mem::replace(&mut e.paused_operation, request.context.clone());
         drop(section);
+        drop(previous);
         Ok(())
     }
 
@@ -306,7 +318,13 @@ impl NativeLinuxFence {
             return Err(Refusal::Cancelled);
         }
         stored.set(Some(now));
-        Ok((Box::new((started, section)), held))
+        Ok((
+            Box::new(EffectGuard {
+                _section: section,
+                _started: started,
+            }),
+            held,
+        ))
     }
 
     /// `Err(None)` means a possible delivery; `Err(Some(_))` a refusal.
