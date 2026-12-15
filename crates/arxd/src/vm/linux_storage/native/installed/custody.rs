@@ -29,8 +29,7 @@ use self::{
     session::{Call, CloneGrantSource, PublishedWriter, Request, WriterGrantCell, serve},
 };
 use super::{
-    AllocatorIssuer, Closed, EnforcedGroupQuota, ProfilePins, StorageFactory, TrimPolicy,
-    UNCONFIRMED, require_view,
+    AllocatorIssuer, Closed, ProfilePins, StorageFactory, TrimPolicy, UNCONFIRMED, require_view,
 };
 use crate::{
     mcp::vm::linux_test_run::OfflineTestVm,
@@ -68,8 +67,6 @@ struct QualificationRequest {
 /// Host observations only. Store, writer and scope authority stay in custody.
 pub(crate) struct HostStorageProducers {
     allocator: Box<dyn AllocatorIssuer + Send>,
-    // Held for the confined quota transport in Step 3e.
-    _group_quota: Box<dyn EnforcedGroupQuota + Send>,
     trim: Box<dyn TrimPolicy + Send>,
 }
 
@@ -82,19 +79,7 @@ pub(crate) struct ManagerStorageRoles {
     pub(in crate::vm::linux_storage) provisioning: LiveProvisioning,
 }
 
-pub(crate) use helper::{manager_entry, writer_entry};
-
-impl HostStorageProducers {
-    pub(crate) const fn stock() -> Option<(ManagerStorageRoles, Self)> {
-        None
-    }
-
-    /// Step 3e installs the helper-local allocator and trim observation
-    /// providers. This entry has no supervisor or manager socket.
-    pub(super) const fn stock_writer() -> Option<Self> {
-        None
-    }
-}
+pub(crate) use helper::{manager_entry, observer_entry, writer_entry};
 
 pub(crate) struct InstalledStorageCustody {
     #[cfg(test)]

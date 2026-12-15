@@ -11,6 +11,8 @@ mod peer;
 mod resource;
 pub(super) use resource::Prepared;
 mod responder;
+mod stock;
+pub(crate) use stock::observer_entry;
 mod wire;
 mod worker;
 pub(crate) use responder::manager_entry;

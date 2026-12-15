@@ -245,6 +245,7 @@ struct ScopedProfile {
     facts: GrantFacts,
     volume_socket: (u64, u64),
     quota_socket: (u64, u64),
+    metadata_margin_bytes: u64,
     quota_key_sha256: [u8; 32],
 }
 
@@ -273,6 +274,7 @@ pub(in super::super) struct Prepared {
     pub(in super::super) profile: ProfilePins,
     pub(in super::super) allocation: Option<Allocation>,
     pub(in super::super) facts: GrantFacts,
+    pub(in super::super) metadata_margin_bytes: u64,
 }
 
 impl ScopedResources {
@@ -282,6 +284,7 @@ impl ScopedResources {
             profile: self.local.profile,
             allocation: self.local.allocation,
             facts: self.local.facts,
+            metadata_margin_bytes: self.local.metadata_margin_bytes,
         }
     }
 
@@ -467,7 +470,6 @@ pub(super) fn serve(
         key,
         socket: UnixDatagram::from(quota),
     };
-    let producers = HostStorageProducers::stock_writer().ok_or(UNCONFIRMED)?;
     let profile = StorageProfile::from_pins(&local.profile).map_err(|_| UNCONFIRMED)?;
     ensure!(
         current_writer()? == (local.profile.owner, roles.scope.gid),
@@ -475,6 +477,8 @@ pub(super) fn serve(
     );
     let enrollment = profile.enrollment;
     let outer = reopen_enrolled_outer(&outer, enrollment.outer, enrollment.primary_gid)?;
+    let allocator = HostStorageProducers::stock_writer(outer.as_fd(), local.metadata_margin_bytes)
+        .ok_or(UNCONFIRMED)?;
     let pinned = roles.pinned(outer.as_fd());
     ensure!(
         directory_identity(pinned.workspace).map_err(|_| UNCONFIRMED)? == enrollment.workspace
@@ -513,13 +517,8 @@ pub(super) fn serve(
         volume: &volume,
         modes: &modes,
     };
-    let factory = StorageFactory::open(
-        &profile,
-        pinned,
-        &issuer,
-        Some(producers.allocator.as_ref()),
-    )
-    .map_err(|_| UNCONFIRMED)?;
+    let factory = StorageFactory::open(&profile, pinned, &issuer, Some(&allocator))
+        .map_err(|_| UNCONFIRMED)?;
     let authority = factory.authority(local.allocation)?;
     serve_effects(
         socket,
@@ -537,7 +536,7 @@ pub(super) fn serve(
     )
 }
 
-fn sealed_bytes(fd: &OwnedFd, maximum: usize) -> Result<Vec<u8>> {
+pub(super) fn sealed_bytes(fd: &OwnedFd, maximum: usize) -> Result<Vec<u8>> {
     let size: usize = immutable_size(fd)?.try_into()?;
     ensure!((1..=maximum).contains(&size), UNCONFIRMED);
     let mut bytes = vec![0; size];

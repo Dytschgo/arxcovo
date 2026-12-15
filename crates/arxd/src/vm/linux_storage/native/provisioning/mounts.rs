@@ -10,12 +10,41 @@ use std::{
         fd::{AsFd, BorrowedFd},
         unix::ffi::OsStrExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-pub(super) struct Mount {
-    pub(super) path: Vec<u8>,
-    pub(super) read_only: bool,
+pub(in crate::vm::linux_storage::native) struct Mount {
+    pub(in crate::vm::linux_storage::native) path: Vec<u8>,
+    pub(in crate::vm::linux_storage::native) read_only: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::vm::linux_storage) struct QuotaMount<'a> {
+    pub(in crate::vm::linux_storage::native) id: u64,
+    pub(in crate::vm::linux_storage::native) path: &'a [u8],
+}
+
+/// Stage-pinned identity and namespace path of the read-only quota view.
+pub(in crate::vm::linux_storage::native) struct QuotaViewPin {
+    pub(in crate::vm::linux_storage::native) identity: DirectoryIdentity,
+    pub(in crate::vm::linux_storage::native) path: PathBuf,
+}
+
+impl QuotaViewPin {
+    pub(in crate::vm::linux_storage::native) fn observe(
+        &self,
+        view: BorrowedFd<'_>,
+        workspace: DirectoryIdentity,
+    ) -> Result<QuotaMount<'_>, NativeRefusal> {
+        super::super::installed::require_view_of(view, workspace).map_err(|_| UNKNOWN)?;
+        if !self.path.is_absolute() || directory_identity(view)? != self.identity {
+            return Err(UNKNOWN);
+        }
+        Ok(QuotaMount {
+            id: legacy_mount(view)?,
+            path: self.path.as_os_str().as_bytes(),
+        })
+    }
 }
 
 struct MountRow<'a> {
@@ -68,6 +97,45 @@ impl<'a> MountRow<'a> {
             read_only,
         })
     }
+
+    fn nodiscard(&self) -> bool {
+        // ext4 can omit the default nodiscard from mountinfo.
+        [self.options, self.super_options]
+            .into_iter()
+            .all(|options| {
+                !options
+                    .split(|byte| *byte == b',')
+                    .any(|entry| entry == b"discard" || entry.starts_with(b"discard="))
+            })
+    }
+
+    fn require_quota_view(&self, device: &[u8], path: &[u8]) -> Result<(), NativeRefusal> {
+        if self.root != b"/"
+            || [b"nodev".as_slice(), b"nosuid", b"noexec"]
+                .iter()
+                .any(|flag_name| !flag(self.options, flag_name))
+            || self.device != device
+            || self.filesystem != b"ext4"
+            || !flag(self.options, b"ro")
+            || flag(self.options, b"rw")
+            || flag(self.super_options, b"ro") == flag(self.super_options, b"rw")
+            || !self.group_quota()
+            || !self.nodiscard()
+        {
+            return Err(UNKNOWN);
+        }
+        mount_path(self.root)?;
+        if mount_path(self.path)? != path {
+            return Err(UNKNOWN);
+        }
+        Ok(())
+    }
+
+    fn group_quota(&self) -> bool {
+        flag(self.super_options, b"grpquota")
+            && !flag(self.options, b"noquota")
+            && !flag(self.super_options, b"noquota")
+    }
 }
 
 fn flag(options: &[u8], flag: &[u8]) -> bool {
@@ -107,15 +175,28 @@ fn rows(table: &[u8]) -> impl Iterator<Item = Result<MountRow<'_>, NativeRefusal
         .map(MountRow::parse)
 }
 
-pub(super) fn ext4_mount(
+pub(in crate::vm::linux_storage::native) fn ext4_mount(
     table: &[u8],
     id: u64,
     device: (u32, u32),
+    quota_mount: Option<QuotaMount<'_>>,
 ) -> Result<Mount, NativeRefusal> {
+    if id == 0 || quota_mount.is_some_and(|quota| quota.id == id || quota.id == 0) {
+        return Err(UNKNOWN);
+    }
     let device = format!("{}:{}", device.0, device.1);
     let mut matching = None;
+    let mut seen_quota = false;
     for row in rows(table) {
         let row = row?;
+        if let Some(quota) = quota_mount.filter(|quota| quota.id == row.id) {
+            if seen_quota || row.root != b"/" {
+                return Err(UNKNOWN);
+            }
+            row.require_quota_view(device.as_bytes(), quota.path)?;
+            seen_quota = true;
+            continue;
+        }
         match (row.device == device.as_bytes(), row.id == id) {
             (false, false) => continue,
             (true, true) => {}
@@ -124,8 +205,8 @@ pub(super) fn ext4_mount(
         if matching.is_some() || row.root != b"/" || row.filesystem != b"ext4" {
             return Err(UNKNOWN);
         }
-        if flag(row.options, b"discard")
-            || flag(row.super_options, b"discard")
+        if !row.nodiscard()
+            || (quota_mount.is_some() && !row.group_quota())
             || [b"nodev".as_slice(), b"nosuid", b"noexec"]
                 .iter()
                 .any(|required| !flag(row.options, required))
@@ -134,7 +215,35 @@ pub(super) fn ext4_mount(
         }
         matching = Some(row.view()?);
     }
-    matching.ok_or(UNKNOWN)
+    let writer = matching.ok_or(UNKNOWN)?;
+    if quota_mount.is_some_and(|quota| !seen_quota || writer.read_only || writer.path == quota.path)
+    {
+        return Err(UNKNOWN);
+    }
+    Ok(writer)
+}
+
+/// A read-only view may be a bind mount of the writable workspace. The
+/// writer's row is expected on the same device with a different mount ID.
+pub(in crate::vm::linux_storage::native) fn ext4_quota_view(
+    table: &[u8],
+    quota: QuotaMount<'_>,
+    device: (u32, u32),
+) -> Result<(), NativeRefusal> {
+    let device = format!("{}:{}", device.0, device.1);
+    let mut found = false;
+    for row in rows(table) {
+        let row = row?;
+        if row.id != quota.id {
+            continue;
+        }
+        if found {
+            return Err(UNKNOWN);
+        }
+        row.require_quota_view(device.as_bytes(), quota.path)?;
+        found = true;
+    }
+    found.then_some(()).ok_or(UNKNOWN)
 }
 
 fn btrfs_mount(
@@ -170,7 +279,9 @@ fn btrfs_mount(
     matching.then_some(()).ok_or(UNKNOWN)
 }
 
-pub(super) fn legacy_mount(fd: BorrowedFd<'_>) -> Result<u64, NativeRefusal> {
+pub(in crate::vm::linux_storage::native) fn legacy_mount(
+    fd: BorrowedFd<'_>,
+) -> Result<u64, NativeRefusal> {
     let stat = storage::statx(fd, libc::STATX_MNT_ID).map_err(|_| UNKNOWN)?;
     if stat.stx_mask & libc::STATX_MNT_ID == 0 || stat.stx_mnt_id == 0 {
         return Err(UNKNOWN);
@@ -367,12 +478,56 @@ mod tests {
     #[test]
     fn ext4_retains_exact_device_flags_and_alias_checks() {
         let row = b"95 1 7:4 / /test rw,nodev,nosuid,noexec - ext4 /dev/loop4 rw";
-        assert!(!ext4_mount(row, 95, (7, 4)).unwrap().read_only);
-        assert!(ext4_mount(row, 95, (7, 5)).is_err());
+        assert!(!ext4_mount(row, 95, (7, 4), None).unwrap().read_only);
+        assert!(ext4_mount(row, 95, (7, 5), None).is_err());
         let alias = b"99 1 7:4 / /alias rw,nodev,nosuid,noexec - ext4 /dev/loop4 rw";
         let aliased = [row.as_slice(), alias.as_slice()].join(&b'\n');
-        assert!(ext4_mount(&aliased, 95, (7, 4)).is_err());
+        assert!(ext4_mount(&aliased, 95, (7, 4), None).is_err());
         let unsafe_mount = b"95 1 7:4 / /test rw,nodev,nosuid - ext4 /dev/loop4 rw,discard";
-        assert!(ext4_mount(unsafe_mount, 95, (7, 4)).is_err());
+        assert!(ext4_mount(unsafe_mount, 95, (7, 4), None).is_err());
+    }
+
+    #[test]
+    fn writer_allows_only_the_pinned_read_only_quota_view() {
+        let writer = "95 1 7:4 / /test rw,nodev,nosuid,noexec - ext4 /dev/loop4 rw,grpquota";
+        let view = "96 1 7:4 / /observer ro,nodev,nosuid,noexec - ext4 /dev/loop4 rw,grpquota";
+        let table = format!("{writer}\n{view}\n");
+        let read = |table: &str, pin: Option<u64>| {
+            ext4_mount(
+                table.as_bytes(),
+                95,
+                (7, 4),
+                pin.map(|id| QuotaMount {
+                    id,
+                    path: b"/observer",
+                }),
+            )
+        };
+        let writer_mount = read(&table, Some(96)).unwrap();
+        assert_eq!(writer_mount.path, b"/test");
+        assert!(!writer_mount.read_only);
+        assert!(read(&table, None).is_err());
+        assert!(read(writer, Some(96)).is_err());
+        assert!(read(&table.replace("ro,nodev", "ro"), Some(96)).is_err());
+        assert!(read(&table.replace(" /test ", " /observer "), Some(96)).is_err());
+        assert!(read(&table, Some(97)).is_err());
+        assert!(read(&table, Some(95)).is_err());
+        let unexpected = view
+            .replace("96 ", "97 ")
+            .replace("/observer", "/unexpected");
+        assert!(read(&format!("{table}{unexpected}\n"), Some(96)).is_err());
+        assert!(read(&format!("{table}{view}\n"), Some(96)).is_err());
+        for changed in [
+            view.replace("ro,nodev", "rw,nodev"),
+            view.replace("/observer", "/foreign"),
+            view.replace("ro,nodev", "ro,noquota,nodev"),
+            view.replace("rw,grpquota", "rw,grpquota,noquota"),
+            view.replace("rw,grpquota", "rw,discard,grpquota"),
+            view.replace("rw,grpquota", "rw,discard=async,grpquota"),
+            view.replace("rw,grpquota", "rw,nodiscard"),
+            view.replace("7:4", "7:5"),
+        ] {
+            assert!(read(&format!("{writer}\n{changed}\n"), Some(96)).is_err());
+        }
     }
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::{
     Counters, Directory, DirectoryIdentity, FilesystemObservation, FilesystemScope,
     HeldDirectories, NativeRefusal, UNKNOWN,
@@ -22,6 +24,7 @@ pub(crate) mod installed;
 pub(super) mod lease;
 pub(super) mod provisioning;
 pub(super) mod qualification;
+mod stock;
 pub(super) mod sweep;
 
 /// Pin an already-open directory for enrollment. Its identity is kept with

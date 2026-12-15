@@ -331,7 +331,8 @@ impl SessionManager for ManagerSession<'_> {
         let expected = self.held.descriptors.roles.profile();
         let selected = StorageProfile::from_pins(&data.profile).map_err(|_| UNCONFIRMED)?;
         ensure!(
-            selected.enrollment == expected.enrollment
+            data.metadata_margin_bytes == self.held.pins.metadata_margin_bytes
+                && selected.enrollment == expected.enrollment
                 && selected.limits == expected.limits
                 && selected.scope == target.scope
                 && data.allocation == target.allocation,

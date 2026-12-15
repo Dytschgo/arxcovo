@@ -1,5 +1,4 @@
-//! A qualified allocator producer supplies the maintenance read permit and
-//! one coherent sample. This adapter cannot qualify a stock sysfs producer.
+//! Checks the allocator permit and bounds the age of each observation.
 #![forbid(unsafe_code)]
 
 use crate::vm::{
@@ -33,19 +32,19 @@ pub(in crate::vm::linux_storage) enum Balance {
     Unknown,
 }
 
-/// Protected installed producer. Read permits may coexist and must prevent
-/// balance/conversion from starting for the lifetime of the last permit.
-/// Each grant must freshly reject active or paused conversion.
+/// Installed producer bound to the enrolled outer directory and profile.
+/// Each grant must freshly reject active or paused maintenance.
 pub(in crate::vm::linux_storage) trait AllocatorIssuer {
     fn hold(&self, pin: AllocatorPin) -> Result<Box<dyn AllocatorPermit + '_>, NativeRefusal>;
 }
 
+/// Rechecks maintenance and produces a fresh observation. The stock permit
+/// can observe idleness and cannot lock out kernel work or privileged tools.
 pub(in crate::vm::linux_storage) trait AllocatorPermit {
     fn status(&self) -> Result<(AllocatorPin, Balance), NativeRefusal>;
 
-    /// Capture the complete profile under allocator locks or across proven
-    /// quiescence of every relevant writer, including kernel background work.
-    /// Torn, absent, or otherwise unqualified observations return an error.
+    /// Capture a qualified sample. The stock permit brackets its reads and
+    /// uses conservative counters and a margin for unobserved activity.
     fn coherent_sample(&self) -> Result<MetadataObservation, NativeRefusal>;
 }
 
