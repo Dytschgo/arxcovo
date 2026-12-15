@@ -123,10 +123,11 @@ cleanup pending, require evidence that cleanup stayed with its original
 generation or the transition was blocked. Leave an unobserved outcome
 unknown. [ADR 0101](adr/0101-limited-root-service-handshake.md) keeps TEST
 closed until Steps 5 and 6 pass, even when the ordinary service reports ready.
-The D2-2 packaging and its qualification
-([D2-3, 7 of 7 on `a4cc2b8ca`](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15))
-ran only under QEMU TCG on a hosted runner, so the installed D2-2 service
-stays **unverified on real hardware**.
+Live Proofs 2 and 3 of D2-3
+([7 of 7 on `a4cc2b8ca`](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15),
+alongside hosted CI checks, Proof 1 static SQLite and independent cross-family
+reviews) ran only under QEMU TCG on a hosted runner, so the installed D2-2
+service stays **unverified on real hardware**.
 
 **Package hold (Path A).** [ADR 0101](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14)
 requires `systemd`, `systemd-libs` and `filesystem` held on Sentinel at the

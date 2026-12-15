@@ -13,10 +13,12 @@ Gate status in this section is as of `main` at `5420d70f4`. It is a snapshot, so
 re-check it at the commit under review.
 
 - **Service state.** The D2-2 `arxd` unit pair, the hardening drop-in and the
-  static `arx-lookup` unit are packaged in `packaging/linux` on `main`, but
-  nothing is installed on Sentinel. The ordinary service can report readiness
-  with TEST closed. `require_actor_launch()` and `PUBLICATION_CLOSED` are still
-  closed, so the production `TEST` launch gate stays closed.
+  static `arx-lookup` unit are packaged in `packaging/linux` on `main`, and the
+  D2-2 candidate has not been deployed to Sentinel; current installed state on
+  Sentinel stays `unknown` pending an authorized receipt (an earlier preflight
+  recorded a resident, enabled `arxd` unit). The ordinary service can report
+  readiness with TEST closed. `require_actor_launch()` and `PUBLICATION_CLOSED`
+  are still closed, so the production `TEST` launch gate stays closed.
 - **Proofs 1–3 and D2-2/D2-3 qualification.** D2-3 passed all 7 items on one
   frozen commit, `a4cc2b8ca`
   ([Batch 71](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15),
@@ -52,10 +54,14 @@ re-check it at the commit under review.
   A Step 5 pass leaves every installed Linux host, KVM, Sentinel, LH-07 and
   LH-08 path **unverified on real hardware**.
 - **Stock storage producers landed in #1008 and are unexercised on hardware.**
-  `HostStorageProducers::stock()` and `stock_writer()` now return the stock
-  allocator issuer, group-quota observer and trim policy
-  (`provisioning.rs` is the approved blob `d4b1fbe3`). Their tests ran only in
-  hosted `ubuntu-latest` CI: 4,553 passed, 47 skipped. Keep hosted results and
+  `HostStorageProducers::stock()` and `stock_writer()` now attempt stock
+  producer construction and can still return `None`: `stock()` supplies manager
+  roles, the stock allocator issuer and trim policy, `stock_writer()` supplies
+  the allocator issuer, and the separate confined observer serves group quota
+  (`provisioning.rs` is the approved blob `d4b1fbe3`). Their executed tests ran
+  only in hosted `ubuntu-latest` CI: 4,553 passed, 47 skipped (the new
+  `#[ignore]` real sysfs bind-mount test was skipped and gets no execution
+  credit). Keep hosted results and
   fixture-backed P1–P3 separate from the required predeployment trace through P3
   with real shipping producers under
   [ADR 0101](adr/0101-limited-root-service-handshake.md#acceptance). Carry two

@@ -205,9 +205,11 @@ and [(b)](adr/0101-limited-root-service-handshake.md#b-service-listener-and-priv
   [V24](../crates/arxd/src/store/vm/linux_test/qualification.rs#L25) migrate fresh and
   old stores. The ADR 0100 3c-3 crash, reopen, refusal and scope-reuse cases run.
 - [ ] Missing producers refuse with `AllocatorUnavailable` before any listener. After
-  [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) `stock()` and `stock_writer()`
-  no longer return `None`, so show the refusal still holds for a build or host without a
-  stock producer, and that the quota view exception applies only to the pinned read-only
+  [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) `stock()` (manager roles,
+  allocator, trim) and `stock_writer()` (allocator; separate confined observer serves
+  quota) attempt stock construction and can still return `None`, so show the refusal
+  still holds when stock construction returns `None` or a build or host lacks a stock
+  producer, and that the quota view exception applies only to the pinned read-only
   ext4 view (nit N1 covers its mount namespace on Sentinel).
 - [ ] Btrfs: `exclusive_operation` reads `none` on both sides of the sample. A paused
   balance counts as active. A bind-mounted leaf on another sysfs mount yields

@@ -10,7 +10,7 @@
 
 The exact run IDs are in [Batch 71](#docs-batch-71--main-a4cc2b8ca-2026-12-15). Neither #1007 nor #1008 dispatched a QEMU live run.
 
-**Hardware honesty:** installed admission, the installed service paths, real Arch `systemd` and D-Bus, M1 cgroup placement, Btrfs and ext4 quota, `exclusive_operation`, the sysfs bind-mount refusal, `fstrim`/mount trim exclusion, KVM, Sentinel, `LH-07` and `LH-08` remain **unverified on real hardware**. Every new Step 3d and 3e test ran on the hosted `ubuntu-latest` runner only.
+**Hardware honesty:** installed admission, the installed service paths, real Arch `systemd` and D-Bus, M1 cgroup placement, Btrfs and ext4 quota, `exclusive_operation`, the sysfs bind-mount refusal, `fstrim`/mount trim exclusion, KVM, Sentinel, `LH-07` and `LH-08` remain **unverified on real hardware**. Hosted `ubuntu-latest` CI ran 4,507 passed / 46 skipped on #1007 and 4,553 passed / 47 skipped on #1008 (+46 executed Linux tests); the new `#[ignore]` sysfs bind-mount test in `stock/allocator/tests.rs` was skipped and gets no execution credit until Sentinel hardware evidence runs it.
 
 Batch 71 ([#1006](https://github.com/Dytschgo/arxcovo/pull/1006), `ecfa3ac9e`) recorded through [#1005](https://github.com/Dytschgo/arxcovo/pull/1005). This batch records the two PRs merged since: `#1007` and `#1008`.
 
