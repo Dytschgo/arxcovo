@@ -493,7 +493,8 @@ python3 -I -B - "$b1" <<'PY'
 import subprocess, sys
 image, abi = sys.argv[1], "--unit-abi=d2-2"
 # Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
-cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
+# Standalone, with no launch slot or socket, the exact vector reaches B1's body, which refuses with 7.
+cases = ((["arxcovo-b1", abi], {}, 7), (["arxcovo-b1"], {}, 3),
          (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),
          ([image, abi], {}, 3), (["arxcovo-b1", abi], {"A": "1"}, 3))
 for argv, env, want in cases:
@@ -522,7 +523,7 @@ test('the Linux Rust job builds the static B1 attestor, audits its entry with th
   const head = "      - name: Build, audit and smoke-test the static B1 attestor entry\n        if: runner.os == 'Linux'\n";
   const build = '          cargo build --locked --release --package arxcovo-b1 --target x86_64-unknown-linux-musl\n';
   const gate = ' --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3\n';
-  const accepted = '          cases = ((["arxcovo-b1", abi], {}, 0),';
+  const accepted = '          cases = ((["arxcovo-b1", abi], {}, 7),';
   const strict = '          set -euo pipefail\n';
   for (const needle of [head, build, gate, accepted, strict]) assert.ok(workflow.includes(needle), needle);
   for (const mutated of [
@@ -532,6 +533,7 @@ test('the Linux Rust job builds the static B1 attestor, audits its entry with th
     workflow.replace(gate, ' --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:4\n'),
     workflow.replace(gate, '\n'),
     workflow.replace(accepted, '          cases = ((["arxcovo-b1", abi], {}, 3),'),
+    workflow.replace(accepted, '          cases = ((["arxcovo-b1", abi], {}, 0),'),
     workflow.replace(strict, ''),
     workflow.replace(head, head.replace('        if:', '        continue-on-error: true\n        if:')),
   ]) {
@@ -595,6 +597,87 @@ test('the Rust job runs the Proof 3 entry lifecycle harness offline on every OS,
   ]) {
     assert.notEqual(mutated, workflow);
     assert.throws(() => assertEntryProofStep(mutated), { code: 'ERR_ASSERTION' });
+  }
+});
+
+const b1RefusalSteps = [
+  {
+    name: 'Check the privileged B1 refusal harness offline',
+    env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}' },
+    run: "python -I -B -m unittest discover -s tools/ci/b1_refusals -p 'test_*.py' -v",
+  },
+  {
+    name: 'Run the privileged B1 transition harness on the disposable runner',
+    if: "runner.os == 'Linux' && matrix.os == 'ubuntu-latest' && runner.environment == 'github-hosted'",
+    shell: 'bash',
+    env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}' },
+    run: `set -euo pipefail
+# Nothing privileged runs unless this is the hosted Ubuntu leg of this repository's ci.yml run.
+[ "\${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo "REFUSED: not a GitHub-hosted runner" >&2; exit 1; }
+[ "\${ImageOS:-}" = ubuntu24 ] || { echo "REFUSED: not the hosted Ubuntu 24.04 image" >&2; exit 1; }
+[ "\${GITHUB_REPOSITORY:-}" = Dytschgo/arxcovo ] || { echo "REFUSED: foreign repository" >&2; exit 1; }
+case "\${GITHUB_WORKFLOW_REF:-}" in
+  Dytschgo/arxcovo/.github/workflows/ci.yml@*) ;;
+  *) echo "REFUSED: foreign workflow ref" >&2; exit 1 ;;
+esac
+case "\${GITHUB_RUN_ID:-}" in
+  ''|*[!0-9]*) echo "REFUSED: no numeric run ID" >&2; exit 1 ;;
+esac
+b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
+probe="$RUNNER_TEMP/arxcovo-b1-probe"
+rustc --edition 2024 -C opt-level=1 --target x86_64-unknown-linux-musl -C target-feature=+crt-static -C relocation-model=pie -o "$probe" tools/ci/b1_refusals/probe.rs
+sudo -n --preserve-env=CI,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH,GITHUB_REPOSITORY,GITHUB_JOB,GITHUB_WORKFLOW_REF,GITHUB_RUN_ID,ImageOS /usr/bin/python3 -I -B tools/ci/b1_refusals/harness.py "$b1" "$probe"
+`,
+  },
+];
+
+const b1RunnerGuards = [
+  '[ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]',
+  '[ "${ImageOS:-}" = ubuntu24 ]',
+  '[ "${GITHUB_REPOSITORY:-}" = Dytschgo/arxcovo ]',
+  'Dytschgo/arxcovo/.github/workflows/ci.yml@*) ;;',
+  "''|*[!0-9]*) echo \"REFUSED: no numeric run ID\" >&2; exit 1 ;;",
+];
+
+function assertB1RefusalSteps(workflowText) {
+  const rust = yaml.load(workflowText, { schema: yaml.CORE_SCHEMA }).jobs.rust;
+  const found = rust.steps.filter(step => b1RefusalSteps.some(pinned => pinned.name === step.name));
+  assert.deepEqual(found, b1RefusalSteps);
+  const first = rust.steps.indexOf(found[0]);
+  assert.equal(rust.steps[first - 1].name, 'Check the Proof 3 entry lifecycle harness offline');
+  assert.equal(rust.steps[first + 1], found[1]);
+  assert.equal(rust.steps.filter(step => String(step.run ?? '').includes('tools/ci/b1_refusals')).length, 2);
+  // The job keeps no Git credential on disk, and every runner guard precedes the one `sudo -n`.
+  assert.deepEqual(rust.steps[0], { uses: checkout.slice('uses: '.length), with: { 'persist-credentials': false } });
+  const run = found[1].run;
+  assert.equal(run.split('sudo ').length, 2);
+  for (const guard of b1RunnerGuards) assert.ok(run.indexOf(guard) >= 0 && run.indexOf(guard) < run.indexOf('sudo -n '), guard);
+}
+
+test('the Rust job runs the privileged B1 transition harness only on the hosted Ubuntu leg, guarded before sudo', () => {
+  assertB1RefusalSteps(workflow);
+  const guard = 'sudo -n --preserve-env=CI,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH,GITHUB_REPOSITORY,GITHUB_JOB,GITHUB_WORKFLOW_REF,GITHUB_RUN_ID,ImageOS ';
+  const head = "      - name: Run the privileged B1 transition harness on the disposable runner\n        if: runner.os == 'Linux' && matrix.os == 'ubuntu-latest' && runner.environment == 'github-hosted'\n";
+  const credentials = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n      - uses: dtolnay";
+  const images = 'harness.py "$b1" "$probe"';
+  for (const needle of [guard, head, credentials, images, ...b1RunnerGuards]) assert.ok(workflow.includes(needle), needle);
+  for (const mutated of [
+    workflow.replace(head, head.replace("runner.os == 'Linux'", "runner.os == 'macOS'")),
+    workflow.replace(head, head.replace(" && matrix.os == 'ubuntu-latest'", '')),
+    workflow.replace(head, head.replace(" && runner.environment == 'github-hosted'", '')),
+    workflow.replace(head, head.replace('        if:', '        continue-on-error: true\n        if:')),
+    workflow.replace(credentials, credentials.replace('        with:\n          persist-credentials: false\n', '')),
+    workflow.replace(credentials, credentials.replace('false', 'true')),
+    workflow.replace(guard, guard.replace('RUNNER_ENVIRONMENT,', '')),
+    workflow.replace(guard, guard.replace(',ImageOS', '')),
+    workflow.replace(guard, guard.replace('sudo -n ', 'sudo ')),
+    workflow.replace(guard, 'sudo -E '),
+    workflow.replace(images, 'harness.py "$b1"'),
+    ...b1RunnerGuards.map(needle => workflow.replace(needle, 'true')),
+    workflow.replace("-s tools/ci/b1_refusals -p 'test_*.py' -v", "-s tools/ci/b1_refusals -p 'test_none.py' -v"),
+  ]) {
+    assert.notEqual(mutated, workflow);
+    assert.throws(() => assertB1RefusalSteps(mutated), { code: 'ERR_ASSERTION' });
   }
 });
 
@@ -672,7 +755,9 @@ test('the entry lifecycle live workflow admits one owner dispatch of main and on
 
 test('Rust retains every native, Python and package validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('rust'), [
-    checkout,
+    `${checkout}
+        with:
+          persist-credentials: false`,
     `uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
@@ -779,7 +864,8 @@ test('Rust retains every native, Python and package validation with exact comman
           import subprocess, sys
           image, abi = sys.argv[1], "--unit-abi=d2-2"
           # Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
-          cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
+          # Standalone, with no launch slot or socket, the exact vector reaches B1's body, which refuses with 7.
+          cases = ((["arxcovo-b1", abi], {}, 7), (["arxcovo-b1"], {}, 3),
                    (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),
                    ([image, abi], {}, 3), (["arxcovo-b1", abi], {"A": "1"}, 3))
           for argv, env, want in cases:
@@ -793,6 +879,34 @@ test('Rust retains every native, Python and package validation with exact comman
           TMP: \${{ runner.temp }}
           TEMP: \${{ runner.temp }}
         run: python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v`,
+    `name: Check the privileged B1 refusal harness offline
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/b1_refusals -p 'test_*.py' -v`,
+    `name: Run the privileged B1 transition harness on the disposable runner
+        if: runner.os == 'Linux' && matrix.os == 'ubuntu-latest' && runner.environment == 'github-hosted'
+        shell: bash
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          # Nothing privileged runs unless this is the hosted Ubuntu leg of this repository's ci.yml run.
+          [ "\${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo "REFUSED: not a GitHub-hosted runner" >&2; exit 1; }
+          [ "\${ImageOS:-}" = ubuntu24 ] || { echo "REFUSED: not the hosted Ubuntu 24.04 image" >&2; exit 1; }
+          [ "\${GITHUB_REPOSITORY:-}" = Dytschgo/arxcovo ] || { echo "REFUSED: foreign repository" >&2; exit 1; }
+          case "\${GITHUB_WORKFLOW_REF:-}" in
+            Dytschgo/arxcovo/.github/workflows/ci.yml@*) ;;
+            *) echo "REFUSED: foreign workflow ref" >&2; exit 1 ;;
+          esac
+          case "\${GITHUB_RUN_ID:-}" in
+            ''|*[!0-9]*) echo "REFUSED: no numeric run ID" >&2; exit 1 ;;
+          esac
+          b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
+          probe="$RUNNER_TEMP/arxcovo-b1-probe"
+          rustc --edition 2024 -C opt-level=1 --target x86_64-unknown-linux-musl -C target-feature=+crt-static -C relocation-model=pie -o "$probe" tools/ci/b1_refusals/probe.rs
+          sudo -n --preserve-env=CI,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH,GITHUB_REPOSITORY,GITHUB_JOB,GITHUB_WORKFLOW_REF,GITHUB_RUN_ID,ImageOS /usr/bin/python3 -I -B tools/ci/b1_refusals/harness.py "$b1" "$probe"`,
     `if: runner.os == 'Linux'
         run: cargo fmt --all --check`,
     `name: Check tracked Rust formatting

@@ -76,9 +76,33 @@ pub(super) trait Entry: Clone + Send + 'static {
     fn release(&self, channel: &SyncSender<()>) -> Result<()> {
         Ok(channel.send(())?)
     }
+    /// ADR 0101 S1: whether this activation may keep P8 on its original main TID and serve
+    /// the one launch slot. Constant `false` for every production entry: no environment,
+    /// argument or feature opens it. Only `#[cfg(test)]` entries override it.
+    fn launch_eligible(&self) -> bool {
+        false
+    }
+    /// Arms the main TID's exec monitor before the first ordinary clone. `false` (perf
+    /// denied or unsupported) closes the slot permanently; it never blocks readiness.
+    fn arm_main_monitor(&self) -> bool {
+        false
+    }
+    /// Eligible activations only: creates the sealed snapshot and slot on the single main
+    /// TID before the first clone and publishes the launch port. Returns the main TID's slot
+    /// loop and the ordinary thread's completion signal (a drop guard, independent of any
+    /// port clone).
+    fn launch_slot(&self, _main: Pid) -> Result<LaunchSlot> {
+        anyhow::bail!("this activation has no launch slot")
+    }
     /// The runtime boundary: the activation receipt, Tokio and the
     /// application, carrying the release this process verified.
     fn enter(&self, rights: Rights, release: Verified) -> ExitCode;
+}
+
+/// An eligible activation's slot: the main TID's loop and the ordinary thread's signal.
+pub(crate) struct LaunchSlot {
+    pub(crate) serve: Box<dyn FnOnce() -> ExitCode>,
+    pub(crate) finish: Box<dyn FnOnce(ExitCode) + Send>,
 }
 
 #[derive(Clone)]
@@ -128,6 +152,26 @@ impl Entry for Kernel {
 
     fn enter(&self, rights: Rights, release: Verified) -> ExitCode {
         run_ordinary(rights, release)
+    }
+
+    // `launch_eligible` keeps the trait's constant `false`: production never reaches the
+    // two methods below. They are the real kernel steps a test-seam activation would take.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    fn arm_main_monitor(&self) -> bool {
+        crate::service::linux_test_installed::launch::arm_main_monitor()
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    fn launch_slot(&self, main: Pid) -> Result<LaunchSlot> {
+        crate::service::linux_test_installed::launch::launch_slot(main)
     }
 }
 
@@ -203,22 +247,44 @@ fn dispatch_checked(
 fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode> {
     let by = Instant::now() + TIMEOUT;
     let (main, _main) = entry.pin_main()?;
-    prepare_main(
+    let mut eligible = entry.launch_eligible();
+    let prepare = if eligible {
+        clear_effective_setpcap
+    } else {
+        prepare_main
+    };
+    prepare(
         main,
         bound,
-        || entry.roster(),
-        || entry.profile(),
-        |expected| entry.set(expected),
+        &mut || entry.roster(),
+        &mut || entry.profile(),
+        &mut |expected| entry.set(expected),
     )?;
     // Still the verified single main TID: every later thread, worker and
     // child inherits the filter. No thread exists unless this succeeds.
     entry.install_seccomp()?;
+    // The main TID's monitor is armed before any ordinary clone. A denial closes the slot
+    // for this activation: P8 goes before the clone and readiness never waits on perf.
+    if eligible && !entry.arm_main_monitor() {
+        strip_setpcap(bound, || entry.profile(), |expected| entry.set(expected))?;
+        eligible = false;
+    }
     let initial = entry.status(main)?;
     ensure!(
-        serving_status(&initial, bound),
+        main_status(&initial, bound, eligible),
         "main thread service credentials"
     );
     let groups = exactly(&initial, "Groups:").context("missing service supplementary groups")?;
+    // The sealed `DONTFORK` snapshot and the slot exist before the first clone.
+    let slot = if eligible {
+        Some(entry.launch_slot(main)?)
+    } else {
+        None
+    };
+    let (serve, finish) = match slot {
+        Some(LaunchSlot { serve, finish }) => (Some(serve), Some(finish)),
+        None => (None, None),
+    };
 
     let (ack, checked) = sync_channel(1);
     let (release, admitted) = sync_channel(1);
@@ -226,7 +292,7 @@ fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode
     let thread = std::thread::Builder::new()
         .name("arxd-ordinary".into())
         .spawn(move || {
-            first_ordinary(
+            let code = first_ordinary(
                 &ack,
                 &admitted,
                 || {
@@ -234,11 +300,15 @@ fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode
                     Ok(gettid())
                 },
                 || worker.enter(Rights::Standard, verified),
-            )
+            );
+            if let Some(finish) = finish {
+                finish(code);
+            }
+            code
         })?;
     let first = checked.recv_timeout(by.saturating_duration_since(Instant::now()))??;
     let before = verified_handoff_roster(
-        main,
+        (main, eligible),
         first,
         || entry.roster(),
         |tid| entry.status(tid),
@@ -250,13 +320,25 @@ fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode
         "ordinary handoff expired or changed"
     );
     entry.release(&release)?;
-    thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("ordinary service thread failed"))
+    // An eligible main TID serves the slot instead of joining; the ordinary thread's
+    // return, through its guard, ends the loop with the slot closed.
+    let joined = |thread: std::thread::JoinHandle<ExitCode>| {
+        thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("ordinary service thread failed"))
+    };
+    match serve {
+        None => joined(thread),
+        Some(serve) => {
+            let code = serve();
+            joined(thread)?;
+            Ok(code)
+        }
+    }
 }
 
 fn verified_handoff_roster(
-    main: Pid,
+    (main, eligible): (Pid, bool),
     first: Pid,
     observe: impl FnOnce() -> Result<Vec<Pid>>,
     read_status: impl Fn(Pid) -> Result<String>,
@@ -273,7 +355,8 @@ fn verified_handoff_roster(
     for tid in expected {
         let status = read_status(tid)?;
         ensure!(
-            serving_status(&status, bound) && exactly(&status, "Groups:") == Some(groups),
+            main_status(&status, bound, eligible && tid == main)
+                && exactly(&status, "Groups:") == Some(groups),
             "ordinary service credentials"
         );
     }
@@ -359,6 +442,19 @@ pub(crate) fn require_actor_launch() -> std::result::Result<(), LaunchClosed> {
     Err(LaunchClosed)
 }
 
+/// Closes an eligible launch slot on the original main TID (ADR 0101 S1): removes P8 from
+/// the effective and permitted sets and reads both words, the bounding set and the ambient
+/// set back. A failed readback leaves the slot unclosed.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) fn close_main_slot() -> Result<()> {
+    ensure!(gettid() == getpid(), "slot close off the main thread");
+    strip_setpcap(Kernel::BOUND, read_profile, set_own_capabilities)
+}
+
 /// P0 is restricted to the closed stock activation until a verified B1 producer exists.
 #[cfg(all(
     target_arch = "x86_64",
@@ -441,15 +537,43 @@ fn standard_capabilities(live: LiveProfile, bound: u64) -> Result<CapabilitySets
     Ok(live.sets)
 }
 
+type Observe<'a, T> = &'a mut dyn FnMut() -> Result<T>;
+type Write<'a> = &'a mut dyn FnMut(CapabilitySets) -> Result<()>;
+
 fn prepare_main(
     main: Pid,
     bound: u64,
-    observe_roster: impl FnOnce() -> Result<Vec<Pid>>,
-    observe_profile: impl FnMut() -> Result<LiveProfile>,
-    set: impl FnOnce(CapabilitySets) -> Result<()>,
+    observe_roster: Observe<'_, Vec<Pid>>,
+    observe_profile: Observe<'_, LiveProfile>,
+    set: Write<'_>,
 ) -> Result<()> {
     ensure!(observe_roster()? == [main], "initial service roster");
     strip_setpcap(bound, observe_profile, set)
+}
+
+/// The eligible main TID's preparation (ADR 0101 S1): on the single main TID, clear
+/// `CAP_SETPCAP` from the effective set only and read both words back. P8 stays permitted
+/// for the slot; no thread ever holds E8.
+fn clear_effective_setpcap(
+    main: Pid,
+    bound: u64,
+    observe_roster: Observe<'_, Vec<Pid>>,
+    observe_profile: Observe<'_, LiveProfile>,
+    set: Write<'_>,
+) -> Result<()> {
+    ensure!(observe_roster()? == [main], "initial service roster");
+    let mut expected = standard_capabilities(observe_profile()?, bound)?;
+    ensure!(
+        expected.permitted.contains(CapabilitySet::SETPCAP),
+        "eligible main thread lacks P8"
+    );
+    expected.effective.remove(CapabilitySet::SETPCAP);
+    set(expected)?;
+    ensure!(
+        standard_capabilities(observe_profile()?, bound)? == expected,
+        "service E8 clear readback"
+    );
+    Ok(())
 }
 
 fn strip_setpcap(
@@ -471,6 +595,33 @@ fn strip_setpcap(
 /// Closed activation profile. An ordinary or closed main TID has lost P8.
 pub(crate) fn supervisor_status(status: &str) -> bool {
     serving_status(status, SERVICE_MASK)
+}
+
+/// The eligible original main TID's profile (ADR 0101 S1): the closed profile except that
+/// `CAP_SETPCAP` may stay permitted, never effective. Only a census bracketed by a stable
+/// `Eligible` snapshot may accept it, and only for the pinned main TID.
+pub(crate) fn eligible_main_status(status: &str) -> bool {
+    let setpcap = CapabilitySet::SETPCAP.bits();
+    let mask = |name| {
+        let raw = exactly(status, name)?;
+        u64::from_str_radix(raw, 16).ok()
+    };
+    let (Some(permitted), Some(effective)) = (mask("CapPrm:"), mask("CapEff:")) else {
+        return false;
+    };
+    let without = status.replace(
+        &format!("CapPrm:\t{permitted:016x}"),
+        &format!("CapPrm:\t{:016x}", permitted & !setpcap),
+    );
+    effective & setpcap == 0 && serving_status(&without, SERVICE_MASK)
+}
+
+fn main_status(status: &str, bound: u64, eligible: bool) -> bool {
+    if eligible && bound == SERVICE_MASK {
+        eligible_main_status(status)
+    } else {
+        serving_status(status, bound)
+    }
 }
 
 fn serving_status(status: &str, bound: u64) -> bool {
@@ -629,6 +780,7 @@ mod tests {
         );
     }
 
+    mod eligible;
     pub(super) mod restart;
     mod seccomp;
 
@@ -665,23 +817,23 @@ mod tests {
 
         let observed = Cell::new(live_standard(LAUNCH_BOUND));
         let main = Pid::from_raw(17).unwrap();
-        let roster = || Ok(vec![main]);
-        let read = || Ok(observed.get());
-        let set = |sets| {
+        let mut roster = || Ok(vec![main]);
+        let mut read = || Ok(observed.get());
+        let mut set = |sets| {
             observed.set(LiveProfile {
                 sets,
                 ..observed.get()
             });
             Ok(())
         };
-        prepare_main(main, LAUNCH_BOUND, roster, read, set).unwrap();
+        prepare_main(main, LAUNCH_BOUND, &mut roster, &mut read, &mut set).unwrap();
         let ordinary = CapabilitySet::from_bits_retain(ORDINARY_MASK);
         assert_eq!(observed.get().sets.effective, ordinary);
         assert_eq!(observed.get().sets.permitted, ordinary);
 
         observed.set(live_standard(LAUNCH_BOUND));
         // A rejected or lost write cannot release the first worker.
-        assert!(prepare_main(main, LAUNCH_BOUND, roster, read, |_| Ok(())).is_err());
+        assert!(prepare_main(main, LAUNCH_BOUND, &mut roster, &mut read, &mut |_| Ok(())).is_err());
     }
 
     #[test]
@@ -692,9 +844,9 @@ mod tests {
             prepare_main(
                 main,
                 SERVICE_MASK,
-                || Ok(vec![main, surprise]),
-                || Ok(live_standard(SERVICE_MASK)),
-                |_| panic!("changed credentials with an unexpected thread"),
+                &mut || Ok(vec![main, surprise]),
+                &mut || Ok(live_standard(SERVICE_MASK)),
+                &mut |_| panic!("changed credentials with an unexpected thread"),
             )
             .is_err()
         );
@@ -707,7 +859,7 @@ mod tests {
         let foreign = Pid::from_raw(21).unwrap();
         assert_eq!(
             verified_handoff_roster(
-                main,
+                (main, false),
                 first,
                 || Ok(vec![main, first]),
                 |_| Ok(CLOSED_STATUS.into()),
@@ -719,7 +871,7 @@ mod tests {
         );
         assert!(
             verified_handoff_roster(
-                main,
+                (main, false),
                 first,
                 || Ok(vec![main, foreign]),
                 |_| Ok(CLOSED_STATUS.into()),

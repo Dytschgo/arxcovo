@@ -101,12 +101,30 @@ extern "C" fn stop_cleanup_body(out: *mut c_void) {
     unsafe { out.cast::<Outcome>().write(outcome) };
 }
 
-/// Proof 3 Role 4: re-verify the exact vector and the empty environment, then
-/// exit 0. It activates no privilege.
+/// Proof 3 Role 4: re-verify the exact vector and the empty environment, then run the
+/// registration body over the inherited fd 3. Standalone, without B1's registration socket,
+/// the body refuses with [`arxcovo_b1::protocol::BODY_REFUSED`]; a wrong vector exits 3. It
+/// activates no privilege (D2-2 C2).
 extern "C" fn b1_actor_body(out: *mut c_void) {
-    let status = if b1_actor_vector_is_exact() { 0 } else { 3 };
+    let status = if b1_actor_vector_is_exact() {
+        i32::from(role4())
+    } else {
+        3
+    };
     // SAFETY: `out` is the `MaybeUninit<i32>` of `b1_actor`.
     unsafe { out.cast::<i32>().write(status) };
+}
+
+fn role4() -> u8 {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: B1's held exec leaves descriptor 3 as the only inherited descriptor beyond
+    // stdio, and nothing in this process has adopted or closed it before this single-
+    // threaded body; `F_GETFD` first confirms it is open, so it is adopted exactly once.
+    let socket = unsafe { (libc::fcntl(3, libc::F_GETFD) >= 0).then(|| OwnedFd::from_raw_fd(3)) };
+    socket.map_or(
+        arxcovo_b1::protocol::BODY_REFUSED,
+        super::launch::role4_kernel::run,
+    )
 }
 
 fn b1_actor_vector_is_exact() -> bool {

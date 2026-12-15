@@ -280,6 +280,30 @@ pub(crate) fn install_lookup_no_exec_filter() -> std::io::Result<[u8; 32]> {
     Ok(digest)
 }
 
+/// Test-only: sets NNP and makes `perf_event_open` fail with `EACCES` on every thread of
+/// this process, as a restrictive host policy would; every other syscall is allowed. Only a
+/// re-executed single-purpose test child calls it.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+pub(crate) fn install_perf_denial_for_test() -> std::io::Result<()> {
+    const SYS_PERF_EVENT_OPEN: u32 = 298;
+    const EACCES: u32 = 13;
+    rustix::thread::set_no_new_privs(true)?;
+    install_filter(&[
+        BpfInsn::statement(LOAD_WORD_ABS, ARCH_OFFSET),
+        BpfInsn::branch(JUMP_EQ, AUDIT_ARCH_X86_64, 1, 0),
+        BpfInsn::statement(RETURN, KILL_PROCESS),
+        BpfInsn::statement(LOAD_WORD_ABS, NR_OFFSET),
+        BpfInsn::branch(JUMP_EQ, SYS_PERF_EVENT_OPEN, 0, 1),
+        BpfInsn::statement(RETURN, ERRNO | EACCES),
+        BpfInsn::statement(RETURN, ALLOW),
+    ])
+}
+
 /// The one kernel entry for both pinned programs: confirm process-wide kill,
 /// then load `program` with TSYNC on every thread of the calling process.
 #[cfg(all(

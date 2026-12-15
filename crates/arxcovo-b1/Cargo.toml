@@ -8,6 +8,9 @@ rust-version.workspace = true
 publish = false
 build = "build.rs"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "arxcovo-b1"
 path = "src/main.rs"
@@ -15,3 +18,8 @@ test = false
 
 [dependencies]
 arx-entry = { path = "../arx-entry" }
+sha2 = "=0.10.9"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "=0.2.191"
+rustix = { version = "=1.1.6", features = ["event", "fs", "net", "process", "rand", "thread", "time"] }

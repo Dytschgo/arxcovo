@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{PeerEnrollment, manager::PeerRecord};
+use crate::service::launch::eligibility::{self, EligibilitySource};
 use crate::vm::linux_storage::native::{installed::UNCONFIRMED, provisioning::kernel_text};
 use anyhow::{Result, ensure};
 use rustix::{
@@ -56,7 +57,15 @@ impl LivePeer {
         );
         let base = format!("/proc/{}", record.pid);
         self.check()?;
-        require_task_roster(&base, &format!("0::{}\n", record.cgroup), owner, scope)?;
+        // Stock storage census: `eligibility::stock()` (`None`) is valid only because this
+        // activation is proven never eligible; see `require_task_roster`.
+        require_task_roster(
+            &base,
+            &format!("0::{}\n", record.cgroup),
+            owner,
+            scope,
+            eligibility::stock(),
+        )?;
         ensure!(start_ticks(&base)? == record.start_ticks, UNCONFIRMED);
         self.check()
     }
@@ -99,7 +108,8 @@ impl LivePeer {
                 && enrolled.st_mode & 0o6022 == 0,
             UNCONFIRMED
         );
-        require_task_roster(&base, &cgroup, owner, scope_gid)?;
+        // Stock storage census, as above: never eligible, so `stock()` (`None`) is exact.
+        require_task_roster(&base, &cgroup, owner, scope_gid, eligibility::stock())?;
         let expected = Binding {
             start_ticks: pins.start_ticks,
             cgroup: &cgroup,
@@ -156,26 +166,40 @@ impl LivePeer {
     }
 }
 
+/// The peer's thread census. A supervisor census reads its eligibility snapshot through
+/// `eligibility`: `None` is a strict `Closed` census, and with a source every thread is
+/// counted between two equal stable reads while the pinned main lives, where only the pinned
+/// main TID of an `Eligible` slot may show `CAP_SETPCAP` permitted (ADR 0101 S1). The
+/// storage helper passes [`eligibility::stock`] (`None`), which is valid only for a proven
+/// never-eligible stock activation; its wire and descriptor slots are unchanged.
 fn require_task_roster(
     base: &str,
     cgroup: &str,
     owner: (u32, u32),
     scope_gid: Option<u32>,
+    eligibility: Option<&dyn EligibilitySource>,
 ) -> Result<()> {
-    let threads = thread_ids(base)?;
-    for thread in &threads {
-        let path = format!("{base}/task/{thread}");
-        let status = proc_text(&format!("{path}/status"))?;
-        ensure!(
-            scope_gid.map_or_else(
-                || supervisor_credentials(&status),
-                |gid| writer_credentials(&status, owner, gid),
-            ) && proc_text(&format!("{path}/cgroup"))? == cgroup,
-            UNCONFIRMED
-        );
-    }
-    ensure!(thread_ids(base)? == threads, UNCONFIRMED);
-    Ok(())
+    eligibility::bracket(eligibility, |state| {
+        let main = eligibility.map_or(0, EligibilitySource::main);
+        let threads = thread_ids(base)?;
+        for thread in &threads {
+            let path = format!("{base}/task/{thread}");
+            let status = proc_text(&format!("{path}/status"))?;
+            ensure!(
+                scope_gid.map_or_else(
+                    || {
+                        supervisor_credentials(&status)
+                            || (eligibility::may_hold_setpcap(state, *thread, main)
+                                && crate::service::unix::bootstrap::eligible_main_status(&status))
+                    },
+                    |gid| writer_credentials(&status, owner, gid),
+                ) && proc_text(&format!("{path}/cgroup"))? == cgroup,
+                UNCONFIRMED
+            );
+        }
+        ensure!(thread_ids(base)? == threads, UNCONFIRMED);
+        Ok(())
+    })
 }
 
 pub(super) fn valid_unit(path: &str) -> bool {

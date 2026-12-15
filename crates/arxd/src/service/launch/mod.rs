@@ -10,6 +10,20 @@
 
 pub(crate) mod actor_leaf;
 pub(crate) mod closure;
+pub(crate) mod controller;
+pub(crate) mod eligibility;
+pub(crate) mod reap;
+pub(crate) mod registration;
+pub(crate) mod role4;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+// Only the static musl image's role gate calls Role 4's kernel.
+#[cfg_attr(any(test, not(target_env = "musl")), allow(dead_code))]
+pub(crate) mod role4_kernel;
 
 pub(crate) use actor_leaf::ActorLeaf;
 

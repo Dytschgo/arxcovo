@@ -7,13 +7,15 @@
 //! edge stores token 3 in the gate and hands off to `_start`. `main` reaches
 //! the Role 3 body only through the role-gate caller, which checks token 3.
 //!
-//! Proof 3 scope: the body re-verifies the vector and exits 0. It activates
-//! no privilege.
+//! The body is the D2-2 PR C2 transition (`arxcovo_b1::transition`): it
+//! requires the supervised launch profile, drops `CAP_CHOWN` before any
+//! socket, registers over the root-only `launch.sock`, drops to the owner and
+//! executes the held `arxd` as Role 4. Run on its own (Proof 3's unsupervised
+//! exact vector) it refuses before any socket with status 7; a returning held
+//! exec exits 126.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
 mod role3 {
-    use std::os::unix::ffi::OsStrExt;
-
     arx_entry::arx_entry_b1!();
     arx_entry::arx_entry_role_gate!("arx_role_gate_b1_main", "arx_b1_role3_entry", "3", body);
 
@@ -24,12 +26,7 @@ mod role3 {
 
     /// Role 3. Reached only through `arx_b1_role3_entry`.
     extern "C" fn body() -> ! {
-        let args: Vec<_> = std::env::args_os().collect();
-        let exact = args.len() == 2
-            && args[0].as_bytes() == b"arxcovo-b1"
-            && args[1].as_bytes() == arx_entry::pins::UNIT_ABI_FLAG;
-        let empty = std::env::vars_os().next().is_none();
-        std::process::exit(if exact && empty { 0 } else { 3 })
+        std::process::exit(i32::from(arxcovo_b1::kernel::run_role3()))
     }
 }
 
