@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[3]
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 HOSTED_ENV = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Linux"}
 TOTAL = 174
+# Unoptimized arxd library test binaries exceed 256 MiB (ADR 0037 A5).
+ARTIFACT_BYTES = 512 * 1024**2
 ROOT_TEARDOWN = 14
 OUTER_MARGIN = 6
 CAMPAIGN_TIMEOUT = 124  # 102 s work + 17 s joined cleanup + process margin.
@@ -117,7 +119,7 @@ def checked_file(path):
     metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink < 1 or not metadata.st_mode & 0o100:
         raise ValueError("artifact type")
-    if not 1 <= metadata.st_size <= 256 * 1024**2:
+    if not 1 <= metadata.st_size <= ARTIFACT_BYTES:
         raise ValueError("artifact size")
     return path
 
