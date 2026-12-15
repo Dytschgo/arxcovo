@@ -1284,6 +1284,53 @@ Outside D2-3:
   TEST-open gate. This breaks its circular dependency on the Step 3e P0/P1 producers.
 - Step 3c-2 (B2) and the real-KVM rows stay in their own steps.
 
+###### D2-3 amendment: Option 1 (2026-12-15, supersedes Option A)
+
+Dylan decided on 2026-12-15 (Option 1) after the Proof 3 failure on `f04717580`
+(run `49546323061`, `boot B exchange lost`) and a non-root Sentinel 2×2 real-Linux
+diagnosis (mock D-Bus and systemd, zero root operations):
+
+- **Product bug.** A peer that exits after the initial liveness probe and before either
+  `GetUnitByPIDFD` send leaves its pidfd readable. `native_transport.rs:106` returned
+  `Missing` before any write, `bus_production.rs:151` propagated it, and
+  `manager_production.rs:689-695` set `self.systemd = None` and `LOST`. `Watched::healthy()`
+  then stayed false and the lookup service stopped permanently with exit `92`
+  (`Stopped::Credentials`). The diagnosis reproduced it `15/15` untraced and `4/4` traced,
+  including the agreement-exit `0` control. PR #1004 fixes it with a per-observation
+  refusal that keeps the stream and serial until a write succeeds, and scopes post-reply
+  draining (`account_exchange.rs:994-997`).
+- **`CHECK_BUDGET` 10 s → 30 s** (`agreed_resolver.rs:411`, `evidence.py:108`). A traced
+  exchange needs 12,500–13,600 `ptrace` stops (`PTRACE_SYSCALL` tracing under
+  `accel=tcg,thread=single -smp 1`), which can cross 10 s and trigger
+  `Watchdog::kill_self()`. The budget stays watchdog-enforced and strictly half of
+  `WINDOW = 60 s`. Boot B now reports only `lost-exit`, `lost-signal` or `lost`.
+- **Option A is superseded and void.** Its Proof 2 carry-forward from `94a58b866` no longer
+  applies because PR #1004 changed `crates/`. Both proofs run fresh on the frozen commit.
+
+###### D2-3 qualification record (2026-12-15)
+
+All seven items passed on **one frozen commit**, `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`
+(tree `fc0949af6f5b4e972a61261c1f545248b73871fc`):
+
+- Main CI `49604508922` (13 of 13 jobs; `rust (ubuntu-latest)` 4,496 of 4,496 tests, 27 of 27
+  B1 refusals), Ratchet `49604508770` (`800 / 7 / 0 / 72`) and Paired inputs `49604508709`
+  (150 tests): items 4 and 5.
+- Proof 1 `49612256777` (static SQLite, `libsqlite3.a` `610f6f844879f197dc1ff38d00a4390a28d3bca7f60a2925ccade853fc8a0370`), Proof 2
+  `49608060771` (Boot A agreed, Boot B disagreed) and Proof 3 `49608068776` (closure v3
+  `14d96b95169e8450adaebcfe4e5ee12e123eb65c82b66495492dd72b14d0a37c`, item 3 `serving-threads-filtered-and-bounded`): items 1, 2, 3 and 6.
+- Item 7: Codex `gpt-6.3-astra` high security review (R1 flagged the missing frozen-SHA
+  Proof 1, R2 passed after `49612256777`) and a Claude `claude-opus-5-5` high product/code
+  review (passed, 0 blockers).
+
+Live-run accounting: the separate D2-3 2-run allowance was used on `94a58b866` (2 of 2);
+the shared auto-continue cap stands at 2 of 3 used; Option 1's one-off 2-run grant is
+separate and fully used. The details are in [PROGRESS](../PROGRESS.md).
+
+Both QEMU proofs ran under TCG (`kvm_rw_access=no`). The installed Linux host paths, real
+Arch `systemd 262.1` and D-Bus, M1 cgroup placement and `Delegate=`, KVM, Sentinel and
+`LH-07` and `LH-08` remain **unverified on real hardware**. The production `TEST` launch
+gate stays closed until Steps 3d, 3e, 4, 5 and 6.
+
 ###### Matched-generation upgrade and release pins (2026-12-14)
 
 Keep the fixed installed paths under `/usr/local/libexec/arxcovo/` and a matched
