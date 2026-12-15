@@ -91,6 +91,27 @@ fn require_absent(
     Ok(())
 }
 
+fn unlink(directory: &File, name: &str) -> Result<()> {
+    fs::unlinkat(directory, name, AtFlags::empty()).with_context(|| format!("unlink {name}"))
+}
+
+fn sync(directory: &File, what: &str) -> Result<()> {
+    directory.sync_all().with_context(|| format!("sync {what}"))
+}
+
+/// The exact leaf's unlink, then every parent sync in order. The first failure is returned
+/// and nothing after it is claimed.
+fn retire_steps(
+    unlink: impl FnOnce() -> Result<()>,
+    syncs: [&dyn Fn() -> Result<()>; 2],
+) -> Result<()> {
+    unlink()?;
+    for sync in syncs {
+        sync()?;
+    }
+    Ok(())
+}
+
 fn require_ungranted_dir(file: &File) -> Result<()> {
     for name in [ACCESS, DEFAULT] {
         require_absent(|| fs::fgetxattr_query(file, name), "protected ancestry ACL")?;
@@ -526,17 +547,32 @@ impl ListenerCustody {
             Ok(())
         })();
         if let Err(error) = held {
-            if same_name(&directory, LAUNCH_SOCKET, &pin).is_ok() {
-                let _ = fs::unlinkat(&directory, LAUNCH_SOCKET, AtFlags::empty());
-            }
-            return Err(error);
+            // Roll back only the exact leaf this call bound; a failed comparison, unlink or
+            // parent sync is an incomplete rollback and travels with the error.
+            drop(socket);
+            let rollback = same_name(&directory, LAUNCH_SOCKET, &pin).and_then(|()| {
+                retire_steps(
+                    || unlink(&directory, LAUNCH_SOCKET),
+                    [&|| sync(&directory, "registration directory"), &|| {
+                        sync(&self.installed, "installed directory")
+                    }],
+                )
+            });
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(rollback) => error.context(format!("rollback failed: {rollback:#}")),
+            });
         }
         self.registration = Some((directory, pin));
         Ok(socket)
     }
 
-    /// Re-verifies and unlinks `launch.sock` under the lock, then syncs its parents. The
-    /// caller closes its listening description first.
+    /// Retires `launch.sock` under the lock (ADR 0101 completed stop or failed open): the
+    /// ancestry, the held directory and the held socket are revalidated against their pins,
+    /// IDs, modes and ACLs, the exact held leaf alone is unlinked, and both parents are
+    /// synced. A failed comparison, unlink or sync is an incomplete cleanup and an error;
+    /// the pins are kept, so every later retirement refuses too. The caller closes its
+    /// listening description first. Idempotent once retired.
     pub(super) fn retire_registration(&mut self) -> Result<()> {
         let Some((directory, pin)) = self.registration.as_ref() else {
             return Ok(());
@@ -544,11 +580,19 @@ impl ListenerCustody {
         self.verify_parent()?;
         same_name(&self.installed, REGISTRATION, directory)?;
         require_type(directory, FileType::Directory, self.ids, 0o700)?;
+        require_ungranted_dir(directory)?;
         same_name(directory, LAUNCH_SOCKET, pin)?;
         require_type(pin, FileType::Socket, self.ids, 0o600)?;
-        fs::unlinkat(directory, LAUNCH_SOCKET, AtFlags::empty())?;
-        directory.sync_all()?;
-        self.installed.sync_all()?;
+        require_absent(
+            || fs::getxattr_query(proc_name(pin), ACCESS),
+            "registration socket ACL",
+        )?;
+        retire_steps(
+            || unlink(directory, LAUNCH_SOCKET),
+            [&|| sync(directory, "registration directory"), &|| {
+                sync(&self.installed, "installed directory")
+            }],
+        )?;
         self.registration.take();
         Ok(())
     }
@@ -686,6 +730,91 @@ mod tests {
         assert!(!path.exists());
         drop(custody);
         assert!(with_custody(base.path()).bind().is_ok());
+    }
+
+    fn seqpacket_client(path: &Path) -> std::os::fd::OwnedFd {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        let client = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::connect(&client, &SocketAddrUnix::new(path).unwrap()).unwrap();
+        client
+    }
+
+    #[test]
+    fn a_registered_pairs_cleanup_retires_launch_sock_and_the_next_bind_succeeds() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("installed/registration/launch.sock");
+        let mut custody = with_custody(base.path());
+        let listener = custody.bind_registration().unwrap();
+        // B1's connection was accepted and the nine records completed.
+        let registered = seqpacket_client(&path);
+        // Record 9: the registration closes its listener and retires the name under the
+        // lock (`Registration::retire_listener`), keeping the registered connection.
+        drop(listener);
+        custody.retire_registration().unwrap();
+        assert!(!path.exists(), "a registered pair leaves no name behind");
+        // The pair's cleanup retires again (`Registration::refuse`): already clean.
+        custody.retire_registration().unwrap();
+        drop(registered);
+        // The same custodian binds `launch.sock` again cleanly.
+        let rebound = custody.bind_registration().unwrap();
+        drop(seqpacket_client(&path));
+        drop(rebound);
+        custody.retire_registration().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_replaced_leaf_or_a_failed_unlink_or_sync_is_an_explicit_retirement_error() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("installed/registration/launch.sock");
+        let mut custody = with_custody(base.path());
+        drop(custody.bind_registration().unwrap());
+        // Another inode now holds the name: never unlinked, always an error.
+        std::fs::remove_file(&path).unwrap();
+        let impostor = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(custody.retire_registration().is_err());
+        assert!(path.exists(), "the impostor survives");
+        assert!(
+            custody.retire_registration().is_err(),
+            "the pins are kept, so the cleanup stays incomplete"
+        );
+        drop(impostor);
+
+        let synced = std::cell::Cell::new(false);
+        let failed = retire_steps(
+            || anyhow::bail!("unlink launch.sock: EROFS"),
+            [
+                &|| {
+                    synced.set(true);
+                    Ok(())
+                },
+                &|| Ok(()),
+            ],
+        );
+        assert!(format!("{:#}", failed.unwrap_err()).contains("unlink launch.sock"));
+        assert!(!synced.get(), "nothing is claimed after a failed unlink");
+        let failed = retire_steps(
+            || Ok(()),
+            [&|| Ok(()), &|| {
+                Err(anyhow::anyhow!("EIO")).context("sync installed directory")
+            }],
+        );
+        assert!(
+            format!("{:#}", failed.unwrap_err()).contains("sync installed directory"),
+            "a failed parent sync is an error"
+        );
+        // The real step names its failure: there is no such leaf to unlink.
+        let dir = File::open(base.path().join("installed/registration")).unwrap();
+        assert!(
+            format!("{:#}", unlink(&dir, "absent.sock").unwrap_err())
+                .contains("unlink absent.sock")
+        );
     }
 
     #[test]

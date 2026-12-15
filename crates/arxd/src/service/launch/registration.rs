@@ -9,8 +9,9 @@
 //!
 //! The launch ID is minted once, before the spawn ([`mint_launch_id`]), travels with the
 //! birth child and must be the activation's launch ID. The activation must also be the one
-//! the read-only eligibility source is bound to (invocation, boot, original main TID and its
-//! start ticks), read in a stable `Closed` bracket.
+//! the read-only eligibility source is bound to (invocation, boot, the unit revision pinned
+//! at slot creation, original main TID and its start ticks), read in a stable `Closed`
+//! bracket, at registration and at every checked borrow of the pair.
 //!
 //! M1 custody stays root-only through record 9: the held leaf is re-verified (prepared,
 //! sole child, threads, distinct supervisor placement) before the go, at record 7 and after
@@ -110,7 +111,9 @@ pub(crate) trait Side {
     fn source(&self) -> Source;
     /// The retained channel and the held listener, observed without consuming.
     fn channel(&mut self) -> Result<Channel>;
-    /// Drops the held `launch.sock` listener once registration completed.
+    /// Closes the held `launch.sock` listener once registration completed and retires its
+    /// name under the listener custodian's lock (revalidated, exact unlink, parents
+    /// synced). A failure refuses the registration.
     fn retire_listener(&mut self) -> Result<()>;
 
     fn receive(&mut self, kind: Kind) -> Result<Received<Self::Fd>>;
@@ -143,11 +146,13 @@ pub(crate) trait Side {
     fn final_check(&mut self, deadline_ms: u64) -> Result<()>;
     /// The live self-census of a registered pair.
     fn census(&mut self) -> Result<()>;
-    /// Kills the held subtree, requires the reap and the drain, and retires both listeners.
+    /// Kills the held subtree, requires the reap and the drain, and retires both listeners
+    /// and their names under the custodian's lock.
     ///
     /// # Errors
     ///
-    /// Any cleanup step that could not be proven; every step is still attempted.
+    /// Any cleanup or retirement step that could not be proven; every step is still
+    /// attempted.
     fn refuse(&mut self) -> Result<()>;
 }
 
@@ -222,11 +227,11 @@ impl<S: Side> RegisteredPair<S> {
     }
 
     /// Explicit cleanup: kills the held subtree, requires the reap and the drain, and
-    /// retires both listeners.
+    /// retires both listeners and their names under the custodian's lock the pair holds.
     ///
     /// # Errors
     ///
-    /// Any cleanup step that could not be proven.
+    /// Any cleanup or retirement step that could not be proven.
     pub(crate) fn cleanup(mut self) -> Result<()> {
         self.invalid = true;
         self.side.refuse()
@@ -255,7 +260,8 @@ pub(crate) fn register<S: Side>(mut side: S) -> Result<RegisteredPair<S>> {
 }
 
 /// The activation is the one `source` is bound to, read in a stable bracket: the manager
-/// invocation, the boot, the original main TID (the supervisor PID) and its start ticks.
+/// invocation, the boot, the unit revision pinned at slot creation, the original main TID
+/// (the supervisor PID) and its start ticks.
 fn bound(source: &(dyn EligibilitySource + Send + Sync), a: &Activation) -> Result<()> {
     let read: &dyn EligibilitySource = source;
     eligibility::bracket(Some(read), |state| {
@@ -264,6 +270,7 @@ fn bound(source: &(dyn EligibilitySource + Send + Sync), a: &Activation) -> Resu
             state == State::Closed
                 && binding.invocation == a.invocation
                 && binding.boot == a.boot
+                && binding.unit_revision == a.unit_definition
                 && source.main() == a.supervisor_pid
                 && binding.main_start == a.supervisor_start,
             "activation not bound to the eligibility snapshot"

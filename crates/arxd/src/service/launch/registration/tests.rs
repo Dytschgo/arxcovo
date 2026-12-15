@@ -73,12 +73,16 @@ enum Fault {
     WrongLaunchId,
     /// The eligibility source is bound to another original main start.
     UnboundActivation,
+    /// Only the unit revision changed since the slot was created, same invocation.
+    UnitRevisionChanged,
     /// The eligibility source is not `Closed`.
     StillEligible,
     /// A refusal whose cleanup cannot be proven.
     CleanupFails,
     /// The supervisor writes to the retained channel after record 9, before C5.
     SupervisorTrafficAfterNine,
+    /// `launch.sock`'s name cannot be retired after record 9 (failed unlink or sync).
+    RetireFails,
 }
 
 /// The source the supervisor fake is bound to: `Closed`, the activation's invocation, boot,
@@ -89,6 +93,12 @@ fn source(fault: Fault) -> Source {
         Binding {
             invocation: [2; 16],
             boot: [3; 16],
+            // The slot pins the revision it was created under; the activation reads [6; 32].
+            unit_revision: if fault == Fault::UnitRevisionChanged {
+                [7; 32]
+            } else {
+                [6; 32]
+            },
             main_start: if fault == Fault::UnboundActivation {
                 78
             } else {
@@ -178,6 +188,10 @@ impl Side for Supervisor {
     }
     fn retire_listener(&mut self) -> Result<()> {
         self.note("retire listener");
+        ensure!(
+            self.fault != Fault::RetireFails,
+            "sync registration directory"
+        );
         if self.fault == Fault::SupervisorTrafficAfterNine {
             let _ = self
                 .wire
@@ -625,6 +639,7 @@ fn a_wrong_launch_id_or_an_unbound_activation_refuses_before_record_one() {
     for fault in [
         Fault::WrongLaunchId,
         Fault::UnboundActivation,
+        Fault::UnitRevisionChanged,
         Fault::StillEligible,
     ] {
         let run = run(fault);
@@ -679,6 +694,52 @@ fn a_cleanup_failure_is_returned_with_the_refusal() {
         "{error}"
     );
     assert_eq!(run.log.last().map(String::as_str), Some("refuse"));
+}
+
+#[test]
+fn a_failed_retirement_after_record_nine_refuses_and_the_pairs_cleanup_failure_surfaces() {
+    let run = run(Fault::RetireFails);
+    assert!(
+        run.registered.is_none(),
+        "no pair while launch.sock's name survives"
+    );
+    let error = run.error.unwrap();
+    assert!(error.contains("sync registration directory"), "{error}");
+    assert_eq!(
+        &run.log[run.log.len() - 2..],
+        ["retire listener", "refuse"],
+        "the refusal still reaps and retires"
+    );
+
+    // A registered pair's explicit cleanup returns its retirement or drain failure.
+    let (s, _c) = Wire::pair();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let pair = RegisteredPair {
+        side: Supervisor {
+            wire: s,
+            fault: Fault::CleanupFails,
+            now: 0,
+            log: log.clone(),
+        },
+        source: source(Fault::None),
+        evidence: Evidence {
+            activation: activation(),
+            child_start: START,
+            stage_one: [0; 32],
+            confirmation: [0; 32],
+            confirmed: Confirmed {
+                launch_id: BIRTH_ID,
+                generation: 1,
+                cutoff_ms: 1,
+                leaf: (0, 0, 0),
+                child_start: 1,
+                generation_object: (0, 0, 0),
+            },
+        },
+        invalid: false,
+    };
+    assert!(pair.cleanup().is_err(), "never a clean cleanup");
+    assert_eq!(log.lock().unwrap().as_slice(), ["refuse"]);
 }
 
 #[test]
@@ -797,6 +858,10 @@ fn a_registered_pair_census_needs_its_bound_source_and_a_quiet_channel() {
     assert!(good.evidence().is_ok());
     let (mut rebound, _child) = pair(Fault::None, source(Fault::UnboundActivation));
     assert!(rebound.evidence().is_err());
+    // Only the unit revision differs from the slot's pin: every checked borrow refuses.
+    let (mut revised, _child) = pair(Fault::None, source(Fault::UnitRevisionChanged));
+    assert!(revised.evidence().is_err());
+    assert!(revised.side().is_err() && revised.source().is_err());
     assert!(
         rebound.evidence().is_err(),
         "a failed census invalidates for good"

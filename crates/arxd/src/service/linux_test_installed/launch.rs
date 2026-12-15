@@ -8,6 +8,7 @@
 //! here is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
+use super::filesystem::ListenerCustody;
 use crate::{
     service::{
         exec_monitor::{ExecMonitor, MonitorState},
@@ -22,8 +23,8 @@ use crate::{
             eligibility::{Binding, EligibilitySink, EligibilitySource, Slot, encode},
             reap::{self, Exit, Reaper},
             registration::{
-                CellIdentity, Channel, Point, Received, Side, Source, mint_launch_id,
-                valid_launch_id,
+                self, CellIdentity, Channel, Point, Received, RegisteredPair, Side, Source,
+                mint_launch_id, valid_launch_id,
             },
         },
         launch_uapi::{CellKind, SealedCell},
@@ -83,7 +84,7 @@ pub(crate) fn arm_main_monitor() -> bool {
 }
 
 /// The sealed eligibility snapshot: sole writer, and the in-process source of censuses,
-/// bound to the activation's invocation, boot and original main start ticks.
+/// bound to the activation's invocation, boot, unit revision and original main start ticks.
 struct Snapshot {
     cell: Arc<SealedCell>,
     main: u32,
@@ -128,8 +129,29 @@ fn own_start_ticks() -> Result<u64> {
     protocol::stat_start_ticks(&proc_text("/proc/self/stat")?).context("supervisor start")
 }
 
+/// The unit revision: the digest of the `arxd.service` fragment and its drop-in, the same
+/// bytes B1 reads and the activation's `unit_definition` names.
+fn unit_revision() -> Result<Digest> {
+    let read = |path: &str| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(protocol::UNIT_MAX as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= protocol::UNIT_MAX, "unit bound");
+        Ok(bytes)
+    };
+    let unit = read(protocol::UNIT_PATH)?;
+    let dropin = read(protocol::DROPIN_PATH)?;
+    Ok(protocol::unit_definition(
+        "arxd.service",
+        &unit,
+        &[(protocol::DROPIN_PATH, &dropin)],
+    ))
+}
+
 /// Builds the eligible slot on the single main TID before the first clone: the sealed
-/// `DONTFORK` snapshot, the slot, and the published port.
+/// `DONTFORK` snapshot bound to the boot, invocation, original main start and the unit
+/// revision read now, the slot, and the published port.
 ///
 /// # Errors
 ///
@@ -149,6 +171,7 @@ pub(crate) fn launch_slot(main: rustix::process::Pid) -> Result<LaunchSlot> {
         binding: Binding {
             invocation: invocation()?,
             boot: boot_id()?,
+            unit_revision: unit_revision()?,
             main_start: own_start_ticks()?,
         },
     });
@@ -463,16 +486,19 @@ enum Custody {
     Gone,
 }
 
-/// The supervisor side of one registration, holding every original handle. It becomes the
-/// [`RegisteredPair`](crate::service::launch::registration::RegisteredPair)'s side.
-pub(crate) struct Registration {
+/// The supervisor side of one registration, holding every original handle and the single
+/// listener custodian (its installation lock and both name pins). It becomes the
+/// [`RegisteredPair`](crate::service::launch::registration::RegisteredPair)'s side, so the
+/// pair's cleanup retires `launch.sock` under that lock on success and refusal alike.
+pub(crate) struct Registration<'c> {
+    custody: &'c mut ListenerCustody,
     connection: OwnedFd,
     /// The held `launch.sock` listener, until registration completes.
     listener: Option<OwnedFd>,
     source: Arc<Snapshot>,
     peer: OwnedFd,
     child: Child,
-    custody: Custody,
+    leaf: Custody,
     activation: Activation,
     pins: LaunchPins,
     b1_image: (u64, u64),
@@ -481,26 +507,52 @@ pub(crate) struct Registration {
     generation: Option<(SealedCell, OwnedFd, u64)>,
 }
 
-impl Registration {
+/// Everything an accept proves, built before any handle is moved into a [`Registration`].
+struct Accepted {
+    connection: OwnedFd,
+    peer: OwnedFd,
+    activation: Activation,
+    source: Arc<Snapshot>,
+    b1_image: (u64, u64),
+}
+
+/// Retires both listener names under the custodian's lock; neither failure is swallowed.
+/// The callers have closed their listening descriptions first.
+fn retire_listeners(custody: &mut ListenerCustody) -> Result<()> {
+    let registration = custody
+        .retire_registration()
+        .context("launch.sock retirement");
+    let leaf = custody.retire_leaf().context("actor.sock retirement");
+    reap::join([registration, leaf])
+}
+
+impl<'c> Registration<'c> {
     /// Accepts the one registration connection for `born` on the held `launch.sock`
     /// listener: the peer is the birth child (`SO_PEERCRED` root and its PID,
     /// `SO_PEERPIDFD` the same task as the birth pidfd).
     ///
+    /// Every fallible step after the claim, the held B1 image's metadata included, runs
+    /// under one cleanup guard ([`reap::settle`]); the registration is then built
+    /// infallibly, so no error can drop the birth handle unreaped.
+    ///
     /// # Errors
     ///
-    /// No such connection before the deadline, or any peer mismatch; the subtree is killed
-    /// and its reap required.
-    fn accept(listener: OwnedFd, born: Born) -> Result<Self> {
+    /// No such connection before the deadline, or any peer or metadata failure; the subtree
+    /// is killed, its reap required and both listener names retired, and any cleanup
+    /// failure is attached.
+    fn accept(custody: &'c mut ListenerCustody, listener: OwnedFd, born: Born) -> Result<Self> {
         let controller::Claimed {
             placement,
             mut child,
         } = born;
-        let accepted = (|| -> Result<(OwnedFd, OwnedFd, Activation, Arc<Snapshot>)> {
+        let mut listener = Some(listener);
+        let accepted = (|| -> Result<Accepted> {
+            let listener = listener.as_ref().context("registration listener")?;
             let source = SOURCE.get().context("eligibility source")?.clone();
             let deadline = monotonic_ms()? + u64::try_from(REGISTRATION_WINDOW.as_millis())?;
             let until = Instant::now() + REGISTRATION_WINDOW;
             let connection = loop {
-                match rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC) {
+                match rustix::net::accept_with(listener, rustix::net::SocketFlags::CLOEXEC) {
                     Ok(connection) => break connection,
                     Err(rustix::io::Errno::AGAIN) if Instant::now() < until => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -528,35 +580,39 @@ impl Registration {
                 "registration peer task"
             );
             let activation = activation(&placement, &child, deadline)?;
-            Ok((connection, peer, activation, source))
-        })();
-        match accepted {
-            Ok((connection, peer, activation, source)) => Ok(Self {
+            let b1_image = dev_ino(&placement.b1)?;
+            Ok(Accepted {
                 connection,
-                listener: Some(listener),
-                source,
                 peer,
-                child,
-                b1_image: dev_ino(&placement.b1)?,
-                pins: placement.pins,
-                custody: Custody::Prepared(placement.leaf),
                 activation,
-                held_arxd: None,
-                actor_monitor: None,
-                generation: None,
-            }),
-            Err(error) => {
-                drop(listener);
-                match reap_held(placement.leaf.tree(), Owed::Born(&mut child)) {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => Err(error.context(format!("cleanup failed: {cleanup:#}"))),
-                }
-            }
-        }
+                source,
+                b1_image,
+            })
+        })();
+        let accepted = reap::settle(accepted, || {
+            drop(listener.take());
+            let reaped = reap_held(placement.leaf.tree(), Owed::Born(&mut child));
+            reap::join([reaped, retire_listeners(&mut *custody)])
+        })?;
+        Ok(Self {
+            custody,
+            connection: accepted.connection,
+            listener,
+            source: accepted.source,
+            peer: accepted.peer,
+            child,
+            b1_image: accepted.b1_image,
+            pins: placement.pins,
+            leaf: Custody::Prepared(placement.leaf),
+            activation: accepted.activation,
+            held_arxd: None,
+            actor_monitor: None,
+            generation: None,
+        })
     }
 
     fn process(&self) -> Option<&OwnedFd> {
-        match &self.custody {
+        match &self.leaf {
             Custody::Prepared(leaf) => Some(leaf.process()),
             Custody::Delegated(leaf) => Some(leaf.process()),
             Custody::Refused(_) | Custody::Gone => None,
@@ -590,16 +646,8 @@ fn activation(p: &Placement, child: &Child, deadline_ms: u64) -> Result<Activati
     let invocation = invocation()?;
     ensure!(invocation == p.invocation, "INVOCATION_ID changed");
     let boot = boot_id()?;
-    let read = |path: &str| -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(protocol::UNIT_MAX as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= protocol::UNIT_MAX, "unit bound");
-        Ok(bytes)
-    };
-    let unit = read(protocol::UNIT_PATH)?;
-    let dropin = read(protocol::DROPIN_PATH)?;
+    // Registration refuses a revision other than the one the slot was created under.
+    let unit_definition = unit_revision()?;
     let leaf = fs::statx(
         p.leaf.process(),
         "",
@@ -621,11 +669,7 @@ fn activation(p: &Placement, child: &Child, deadline_ms: u64) -> Result<Activati
         boot,
         installation: p.installation,
         release: p.release.release,
-        unit_definition: protocol::unit_definition(
-            "arxd.service",
-            &unit,
-            &[(protocol::DROPIN_PATH, &dropin)],
-        ),
+        unit_definition,
         arxd: p.pins.arxd,
         b1: p.pins.b1_attestor.sha256,
         closure: p.pins.launch_closure,
@@ -650,7 +694,7 @@ fn image_digest(fd: &OwnedFd) -> Result<Digest> {
     Ok(protocol::sha256(&read_all(&file, protocol::IMAGE_MAX)?))
 }
 
-impl Side for Registration {
+impl Side for Registration<'_> {
     type Fd = OwnedFd;
 
     fn birth_launch_id(&self) -> [u8; 16] {
@@ -674,9 +718,12 @@ impl Side for Registration {
         })
     }
 
+    /// Closes the held `launch.sock` listener, then retires its name under the custodian's
+    /// lock: revalidated, unlinked only on an exact match and its parents synced. A
+    /// registered pair leaves no name behind, so the next activation can bind again.
     fn retire_listener(&mut self) -> Result<()> {
         self.listener = None;
-        Ok(())
+        self.custody.retire_registration()
     }
 
     fn receive(&mut self, kind: Kind) -> Result<Received<OwnedFd>> {
@@ -799,7 +846,7 @@ impl Side for Registration {
     }
 
     fn verify_custody(&mut self, point: Point) -> Result<()> {
-        match &self.custody {
+        match &self.leaf {
             Custody::Prepared(leaf) => leaf
                 .verify(&KernelTree)
                 .map_err(|r| anyhow::anyhow!("actor leaf at {point:?}: {r:?}"))?,
@@ -830,16 +877,16 @@ impl Side for Registration {
     }
 
     fn delegate(&mut self) -> Result<()> {
-        let Custody::Prepared(leaf) = std::mem::replace(&mut self.custody, Custody::Gone) else {
+        let Custody::Prepared(leaf) = std::mem::replace(&mut self.leaf, Custody::Gone) else {
             bail!("actor leaf custody");
         };
         match leaf.delegate_workloads(&KernelTree) {
             Ok(delegated) => {
-                self.custody = Custody::Delegated(delegated);
+                self.leaf = Custody::Delegated(delegated);
                 Ok(())
             }
             Err(refused) => {
-                self.custody = Custody::Refused(refused.tree);
+                self.leaf = Custody::Refused(refused.tree);
                 bail!("delegation refused: {:?}", refused.refusal)
             }
         }
@@ -852,7 +899,7 @@ impl Side for Registration {
     }
 
     fn census(&mut self) -> Result<()> {
-        match &self.custody {
+        match &self.leaf {
             Custody::Delegated(leaf) => leaf
                 .verify(&KernelTree)
                 .map_err(|r| anyhow::anyhow!("delegated leaf: {r:?}"))?,
@@ -870,8 +917,9 @@ impl Side for Registration {
     }
 
     fn refuse(&mut self) -> Result<()> {
+        // Close the listening description before its name is retired.
         self.listener = None;
-        let custody = std::mem::replace(&mut self.custody, Custody::Gone);
+        let custody = std::mem::replace(&mut self.leaf, Custody::Gone);
         let tree = match &custody {
             Custody::Prepared(leaf) => Some(leaf.tree()),
             Custody::Delegated(leaf) => Some(leaf.tree()),
@@ -885,48 +933,40 @@ impl Side for Registration {
         self.generation = None;
         self.actor_monitor = None;
         self.held_arxd = None;
-        reaped
+        reap::join([reaped, retire_listeners(&mut *self.custody)])
     }
 }
 
 /// The one C2 launch: under the listener custodian's lock, binds the root-only
 /// `launch.sock`, claims the main TID's slot for `placement`, accepts B1's connection and
-/// runs the nine records. The result is only an opaque registered pair; any failure kills
-/// and drains the held subtree and retires both listeners under the lock.
+/// runs the nine records. The result is only an opaque registered pair that holds the
+/// custodian for its whole life: success retires `launch.sock` after record 9, and the
+/// pair's cleanup or any failure kills and drains the held subtree and retires both
+/// listener names under the lock, every retirement failure propagated.
 ///
 /// # Errors
 ///
 /// The activation is not eligible (production: always), the claim refused, or any
-/// registration failure.
-pub(super) fn register_launch(
-    custody: &mut super::filesystem::ListenerCustody,
+/// registration failure, with any cleanup or retirement failure attached.
+pub(super) fn register_launch<'c>(
+    custody: &'c mut ListenerCustody,
     placement: Placement,
-) -> Result<crate::service::launch::registration::RegisteredPair<Registration>> {
+) -> Result<RegisteredPair<Registration<'c>>> {
     crate::service::unix::bootstrap::require_actor_launch()?;
     let port = installed_launch_port().context("the launch slot is closed")?;
     let listener = custody.bind_registration()?;
-    let registered = match port.launch(placement) {
-        controller::Reply::Born(born) => Registration::accept(listener, born)
-            .and_then(crate::service::launch::registration::register),
-        controller::Reply::Refused(Ok(())) => Err(anyhow::anyhow!("launch slot refused")),
-        controller::Reply::Refused(Err(cleanup)) => Err(anyhow::anyhow!(
-            "launch slot refused; cleanup failed: {cleanup:#}"
-        )),
-    };
-    match registered {
-        Ok(pair) => Ok(pair),
-        Err(error) => {
-            // Both listeners are retired; neither failure is swallowed.
-            let retired = custody.retire_registration();
-            let leaf = custody.retire_leaf();
-            match (retired, leaf) {
-                (Ok(()), Ok(())) => Err(error),
-                (retired, leaf) => Err(error.context(format!(
-                    "listener retirement failed: {:?} / {:?}",
-                    retired.err(),
-                    leaf.err()
-                ))),
-            }
+    let born = match port.launch(placement) {
+        controller::Reply::Born(born) => born,
+        controller::Reply::Refused(refused) => {
+            drop(listener);
+            let error = match refused {
+                Ok(()) => anyhow::anyhow!("launch slot refused"),
+                Err(cleanup) => anyhow::anyhow!("launch slot refused; cleanup failed: {cleanup:#}"),
+            };
+            return Err(reap::refusal(error, retire_listeners(&mut *custody)));
         }
-    }
+    };
+    // From here the registration's own guard (accept) and refusal (register) reap the
+    // child and retire both names.
+    registration::register(Registration::accept(custody, listener, born)?)
 }

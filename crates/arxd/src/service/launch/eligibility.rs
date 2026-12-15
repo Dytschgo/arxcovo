@@ -9,8 +9,9 @@
 //! the pinned main task is still live; only then may the pinned main hold `CAP_SETPCAP` in
 //! its permitted set, and only while the slot is `Eligible`.
 //!
-//! The published source is bound to its activation: the manager invocation, the boot and
-//! the pinned main task's start ticks ([`Binding`]). Every bracket requires the same binding
+//! The published source is bound to its activation: the manager invocation, the boot, the
+//! unit revision and the pinned main task's start ticks ([`Binding`]), all fixed when the
+//! slot is created. Every bracket requires the same binding
 //! on both reads, and registration (`registration::RegisteredPair`) holds the very same
 //! read-only source, so registration and every eligible observer agree on one
 //! authenticated snapshot of one activation.
@@ -88,13 +89,20 @@ pub(crate) struct Binding {
     pub(crate) invocation: [u8; 16],
     /// The kernel boot ID.
     pub(crate) boot: [u8; 16],
+    /// The unit revision the slot was created under: the `arxd.service` fragment and
+    /// drop-in digest (`protocol::unit_definition`) read at slot creation. A registration
+    /// whose activation names another revision is refused.
+    pub(crate) unit_revision: [u8; 32],
     /// The pinned main task's start time in clock ticks.
     pub(crate) main_start: u64,
 }
 
 impl Binding {
     fn well_formed(&self) -> bool {
-        self.invocation != [0; 16] && self.boot != [0; 16] && self.main_start != 0
+        self.invocation != [0; 16]
+            && self.boot != [0; 16]
+            && self.unit_revision != [0; 32]
+            && self.main_start != 0
     }
 }
 
@@ -191,6 +199,7 @@ impl Cell {
             Binding {
                 invocation: [0x1a; 16],
                 boot: [0xb0; 16],
+                unit_revision: [0xd0; 32],
                 main_start: 77,
             },
         )
@@ -377,6 +386,7 @@ mod tests {
                 Some(Binding {
                     invocation: [1; 16],
                     boot: [2; 16],
+                    unit_revision: [4; 32],
                     main_start: 3,
                 })
             }
@@ -439,6 +449,7 @@ mod tests {
         let good = Binding {
             invocation: [1; 16],
             boot: [2; 16],
+            unit_revision: [4; 32],
             main_start: 3,
         };
         let word = encode(Snapshot {
@@ -458,8 +469,23 @@ mod tests {
             main_start: 4,
             ..good
         };
+        let revised = Binding {
+            unit_revision: [5; 32],
+            ..good
+        };
         for (name, bindings) in [
             ("rebound during the census", vec![Some(good), Some(other)]),
+            (
+                "unit revision changed during the census",
+                vec![Some(good), Some(revised)],
+            ),
+            (
+                "zero unit revision",
+                vec![Some(Binding {
+                    unit_revision: [0; 32],
+                    ..good
+                })],
+            ),
             ("unbound", vec![None, None]),
             (
                 "zero invocation",

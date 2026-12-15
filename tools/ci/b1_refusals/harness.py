@@ -7,15 +7,21 @@ at a scratch cgroup holding `arxd.service/{supervisor,actor/process}`, and a
 private mount namespace with a fresh procfs, a fresh cgroup2 mount and fresh
 tmpfs trees for `/run`, the libexec directory and `/etc/systemd/system`. Every
 mount is a direct syscall (no `mount(8)`, so no `/run/mount/utab`), and each
-fresh tree is proven empty before anything is written to it.
+fresh tree is proven empty before anything is written to it. The inherited
+cgroup2 mount is detached first: the kernel refuses (`EBUSY`) to stack the same
+cgroup2 superblock on the root of its own mount, and only after the detach does
+the new mount show the cgroup namespace's own root.
 
 The positive control completes B1's whole transition: B1 attests, receives the
 bound go, drops to the owner and executes the held `arxd`, here a tiny static-PIE
 probe that asserts five zero capability sets, the owner IDs, no supplementary
-groups, NNP and the inherited fd 3, then registers a marker on fd 3 that the
-supervisor authenticates by `SCM_CREDENTIALS` as the B1 task and the owner. The
-refusal cases each break exactly one fact and require exit 7 (or 126 for a held
-exec failure) at the stage the wire and the exited task's credentials prove.
+groups, NNP and the inherited fd 3, then sends Role 4's record 5 on fd 3. The
+supervisor accepts it exactly as `registration::stage_two` does: one record 5,
+from the B1 task as the owner (`SCM_CREDENTIALS`), no descriptors, a nonzero
+nonce that is not stage one's. The refusal cases each break exactly one fact and
+require exit 7 (or 126 for a held exec failure) at the stage the wire, the fake
+manager's answered calls (B1 queries the manager only after it verified record 2)
+and the exited task's credentials prove.
 
 Only a disposable GitHub-hosted Ubuntu runner of this repository's `ci.yml`
 `rust` job may run it; every guard must hold before anything is touched. It sets
@@ -54,7 +60,8 @@ ARGV = ["arxcovo-b1", "--unit-abi=d2-2"]
 BODY_REFUSED = 7
 EXEC_FAILED = 126
 OWNER = (4242, 4243)
-MARKER = b"arxcovo-b1-probe: zero-set owner registration\n"
+# B1's manager query: GetUnitByPIDFD for the supervisor and for itself, then six properties.
+BUS_ANSWERS = 8
 STEP_TIMEOUT = 15
 CASE_TIMEOUT = 45
 TOTAL_TIMEOUT = 600
@@ -142,12 +149,15 @@ def mount_target(candidates, exists):
 PR_SET_NO_NEW_PRIVS, PR_CAPBSET_DROP, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 38, 24, 22, 2
 CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWPID = 0x00020000, 0x02000000, 0x20000000
 MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 2, 4, 8, 0x4000, 1 << 18
+MNT_DETACH = 2
+FRESH = MS_NOSUID | MS_NODEV | MS_NOEXEC
 
 
 def libc():
     lib = ctypes.CDLL(None, use_errno=True)
     lib.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
     lib.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
+    lib.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
     return lib
 
 
@@ -159,6 +169,28 @@ def checked(result, what):
 def mount(source, target, fstype, flags, data=None):
     enc = (lambda s: None if s is None else s.encode())
     checked(libc().mount(enc(source), enc(target), enc(fstype), flags, enc(data)), f"mount {target}")
+
+
+def umount2(target, flags):
+    checked(libc().umount2(target.encode(), flags), f"umount2 {target}")
+
+
+def isolation_calls(fresh):
+    """Every mount-table change of the isolated world, in order, as `(syscall, args)`.
+
+    `/` goes private and recursive first, so nothing below propagates to the host. A new
+    procfs belongs to the new PID namespace. The inherited cgroup2 mount at `/sys/fs/cgroup`
+    shares the one cgroup2 superblock, and the kernel refuses (`EBUSY`) to mount that
+    superblock on the root of a mount of itself, so the inherited mount is lazily detached
+    in this private namespace before the fresh cgroup2 mount, which then roots at this
+    cgroup namespace's root. Each fresh tree is a new tmpfs on an existing mount point.
+    """
+    calls = [(mount, (None, "/", None, MS_REC | MS_PRIVATE, None)),
+             (mount, ("proc", "/proc", "proc", FRESH, None)),
+             (umount2, (CGROUP, MNT_DETACH)),
+             (mount, ("cgroup2", CGROUP, "cgroup2", FRESH, None))]
+    calls += [(mount, ("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755")) for target in fresh]
+    return calls
 
 
 def install_filter(rules):
@@ -205,13 +237,17 @@ class Case:
 
     reached: "none" (no record 1), "hello" (record 1, no record 3) or "go" (record 4 sent).
     exited: the task's credentials when it ended, as a predicate over `wire.status_facts`.
+    bus: the manager calls PID 1 answered; `BUS_ANSWERS` proves B1 passed record 2.
+    registration: the supervisor's record 5 verdict (`registration_verdict`).
     """
 
-    def __init__(self, name, *, reached, status=BODY_REFUSED, registration="absent", exited=None,
+    def __init__(self, name, *, reached, status=BODY_REFUSED, registration="absent", exited=None, bus=None,
                  bound=wire.B1_START, nnp=True, filtered=True, b1_uids=None, b1_gids=None, listener=True,
                  relay=False, garbage=False, owner=OWNER, arxd="probe", replace_after_attest=False,
                  deny=(), manager="exact", probe="registered"):
         self.name, self.reached, self.status, self.registration, self.exited = name, reached, status, registration, exited
+        # How many manager calls PID 1 answered: B1 queries only after verifying record 2.
+        self.bus = {"none": 0, "go": BUS_ANSWERS}.get(reached) if bus is None else bus
         self.bound, self.nnp, self.filtered, self.b1_uids, self.b1_gids = bound, nnp, filtered, b1_uids, b1_gids
         self.listener, self.relay, self.garbage, self.owner, self.arxd = listener, relay, garbage, owner, arxd
         self.replace_after_attest, self.deny, self.manager, self.probe = replace_after_attest, deny, manager, probe
@@ -243,14 +279,17 @@ CASES = (
     Case("no registration socket", reached="none", listener=False),
     Case("receiver is not the parent", reached="none", relay=True),
     Case("failed CAP_CHOWN drop", reached="none", deny=(("capset", {}, 1),)),
-    Case("garbage record 2", reached="hello", garbage=True),
-    Case("root owner in the activation", reached="hello", owner=(0, OWNER[1])),
-    Case("sentinel owner in the activation", reached="hello", owner=(OWNER[0], 0xFFFFFFFF)),
-    Case("manager names B1 as MainPID", reached="hello", manager="main-is-b1"),
-    Case("manager puts B1 in another unit", reached="hello", manager="b1-elsewhere"),
-    Case("wrong arxd image", reached="hello", arxd="wrong"),
-    Case("group-writable arxd", reached="hello", arxd="writable"),
-    Case("dynamic loader ELF arxd", reached="hello", arxd="loader"),
+    Case("garbage record 2", reached="hello", bus=0, garbage=True),
+    Case("root owner in the activation", reached="hello", bus=0, owner=(0, OWNER[1])),
+    Case("sentinel owner in the activation", reached="hello", bus=0, owner=(OWNER[0], 0xFFFFFFFF)),
+    Case("manager names B1 as MainPID", reached="hello", bus=BUS_ANSWERS, manager="main-is-b1"),
+    Case("manager puts B1 in another unit", reached="hello", bus=BUS_ANSWERS, manager="b1-elsewhere"),
+    Case("wrong arxd image", reached="hello", bus=BUS_ANSWERS, arxd="wrong", exited=ROOT),
+    Case("group-writable arxd", reached="hello", bus=BUS_ANSWERS, arxd="writable", exited=ROOT),
+    # The supervisor evidence stays the valid static-PIE release image; only the held
+    # target is the dynamic loader ELF. B1 verifies record 2 and the manager (all calls
+    # answered), then refuses the held image before record 3, still root before any drop.
+    Case("dynamic loader ELF arxd", reached="hello", bus=BUS_ANSWERS, arxd="loader", exited=ROOT),
     Case("arxd replaced after record 3", reached="go", replace_after_attest=True, exited=ROOT),
     Case("failed setgroups", reached="go", deny=(("setgroups", {}, 1),), exited=ROOT),
     Case("failed setresgid", reached="go", deny=(("setresgid", {}, 1),),
@@ -267,8 +306,10 @@ CASES = (
 )
 
 
-def registration_verdict(messages, b1_pid, owner):
-    """`registered` only for exactly one marker from the B1 task as the owner."""
+def registration_verdict(messages, b1_pid, owner, hello_nonce):
+    """The supervisor's record 5 check, as `registration::stage_two` runs it: `registered`
+    only for exactly one record 5 from the B1 task as the owner, carrying a nonzero nonce
+    other than stage one's; every other outcome names the refusal."""
     if not messages:
         return "absent"
     if len(messages) != 1:
@@ -278,7 +319,8 @@ def registration_verdict(messages, b1_pid, owner):
         return "wrong-task"
     if creds[1:] != owner:
         return "wrong-ids"
-    return "registered" if data == MARKER else "wrong-bytes"
+    nonce = wire.actor_hello_nonce(data)
+    return "registered" if nonce is not None and nonce != hello_nonce else "wrong-bytes"
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +456,7 @@ def converse(case, world, listener, pid, observed):
         if hello is None or wire.body(hello[0], 1) is None or hello[1] != (pid, 0, 0):
             return
         observed["reached"] = "hello"
+        observed["hello_nonce"] = hello[0][wire.HEADER:]
         transcript = wire.Transcript()
         transcript.absorb(hello[0])
         a = activation(case, world, pid)
@@ -448,8 +491,9 @@ def converse(case, world, listener, pid, observed):
             place(ARXD_PATH, world["probe"], 0o755)
         conn.send(wire.go(transcript.digest(), a.launch_id, wire.start_ticks(read(f"/proc/{pid}/stat"))))
         observed["reached"] = "go"
+        # Record 5 until Role 4's end of the connection closes.
         while True:
-            message = recv_record(conn, len(MARKER), 0)
+            message = recv_record(conn, wire.LENGTHS[5], 0)
             if message is None:
                 break
             observed["messages"].append((message[0], message[1] and tuple(message[1])))
@@ -470,7 +514,7 @@ def supervise(case, world):
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         listener.bind(LAUNCH_SOCKET)
         listener.listen(1)
-    observed = {"reached": "none", "messages": []}
+    observed = {"reached": "none", "messages": [], "hello_nonce": None}
     if case.relay:
         pid = spawn(sys.executable, [sys.executable, "-I", "-B", "-c", RELAY, world["b1_image"], *ARGV], prepare_b1(case))
     else:
@@ -487,7 +531,7 @@ def supervise(case, world):
         if listener is not None:
             listener.close()
             os.unlink(LAUNCH_SOCKET)
-    observed["registration"] = registration_verdict(observed["messages"], pid, OWNER)
+    observed["registration"] = registration_verdict(observed["messages"], pid, OWNER, observed["hello_nonce"])
     return observed
 
 
@@ -510,6 +554,7 @@ def judge(case, observed):
 class Manager:
     def __init__(self, world):
         self.world = world
+        self.answered = 0
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(PRIVATE_BUS)
         os.chmod(PRIVATE_BUS, 0o600)
@@ -550,6 +595,7 @@ class Manager:
                 reply = ("v", wire.variant(*values[name]))
         if reply is None:
             return wire.error(serial + 1000, serial), actor
+        self.answered += 1
         return wire.method_return(serial + 1000, serial, *reply), actor
 
     def serve(self, conn, case, supervisor, deadline):
@@ -600,6 +646,7 @@ class Manager:
 def run_case(case, world, manager):
     """Forks one supervisor, serves the bus until it ends, and relays its verdict."""
     install_world_case(case, world)
+    manager.answered = 0
     verdict_r, verdict_w = os.pipe()
     pid = os.fork()
     if pid == 0:
@@ -634,6 +681,8 @@ def run_case(case, world, manager):
             kill_and_reap(pid)
         os.close(verdict_r)
     kill_unit()
+    if verdict == "ok" and manager.answered != case.bus:
+        verdict = f"the manager answered {manager.answered} calls, want {case.bus}"
     if verdict != "ok":
         raise Refused(f"{case.name}: {verdict}")
     return case.name
@@ -659,16 +708,14 @@ def kill_unit():
 # The isolated world, built by PID 1 of the new PID namespace.
 
 def build_world(b1_image, probe_image):
-    mount(None, "/", None, MS_REC | MS_PRIVATE)
-    mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
-    mount("cgroup2", CGROUP, "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC)
     fresh = []
     for candidates in FRESH_MOUNTS:
         target = mount_target(candidates, os.path.isdir)
         if target is None:
             raise Refused(f"no mount point for {candidates[0]}")
-        mount("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755")
         fresh.append(target)
+    for syscall, args in isolation_calls(fresh):
+        syscall(*args)
     info = read("/proc/self/mountinfo")
     if not private_root(info) or not all(fresh_private(info, p, "tmpfs") for p in fresh):
         raise Refused("the fresh trees are not private tmpfs mounts")
@@ -685,6 +732,8 @@ def build_world(b1_image, probe_image):
         os.makedirs(d, mode=0o755, exist_ok=True)
     os.chmod(os.path.dirname(LAUNCH_SOCKET), 0o700)
     world = {"b1_image": b1_image, "probe": open(probe_image, "rb").read(), "loader": open("/usr/bin/true", "rb").read()}
+    if not wire.dynamic_loader_elf(world["loader"]) or wire.dynamic_loader_elf(world["probe"]):
+        raise Refused("the loader fixture must name an interpreter and the probe must not")
     world["b1"] = wire.sha256(open(b1_image, "rb").read())
     world["invocation"] = secrets.token_bytes(16)
     world["installation"] = secrets.token_bytes(16)
@@ -698,14 +747,22 @@ def build_world(b1_image, probe_image):
     return world
 
 
+def held_image(case, world):
+    """The bytes installed as the held `arxd`; only this differs between the arxd cases."""
+    if case.arxd == "wrong":
+        with open(world["b1_image"], "rb") as f:
+            return f.read()
+    return {"probe": world["probe"], "writable": world["probe"], "loader": world["loader"]}[case.arxd]
+
+
 def install_world_case(case, world):
-    """The release this case runs: the held arxd, the supervisor image and the manifest."""
-    loader = case.arxd == "loader"
-    image = world["loader"] if loader else world["probe"]
-    world["arxd"] = wire.sha256(image)
-    place(SUPERVISOR_IMAGE, image, 0o755)
-    held = {"probe": world["probe"], "wrong": open(world["b1_image"], "rb").read(),
-            "writable": world["probe"], "loader": world["loader"]}[case.arxd]
+    """The release this case runs: the held arxd, the supervisor image and the manifest.
+
+    The supervisor image and the release's `arxd` digest are always the valid static-PIE
+    probe, so record 2 verifies in every case; an arxd case changes only the held target."""
+    world["arxd"] = wire.sha256(world["probe"])
+    place(SUPERVISOR_IMAGE, world["probe"], 0o755)
+    held = held_image(case, world)
     place(ARXD_PATH, held, 0o775 if case.arxd == "writable" else 0o755)
     manifest = wire.manifest(world["b1"], wire.sha256(b"arx-lookup placeholder"), world["arxd"])
     place(MANIFEST_PATH, manifest, 0o644)

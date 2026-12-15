@@ -14,12 +14,22 @@ impl Log {
     }
 }
 
+/// How the roster checks behave.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Roster {
+    #[default]
+    Passes,
+    Fails,
+    /// The first check fails, every later one succeeds.
+    FailsOnce,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Faults {
     rewalk: bool,
     spawn: Option<u8>,
     strip: bool,
-    roster: bool,
+    roster: Roster,
     /// The error a drain returns, if any.
     drain: Option<&'static str>,
 }
@@ -28,6 +38,7 @@ struct Fake {
     log: Arc<Log>,
     cell: Arc<Cell>,
     faults: Faults,
+    rosters: u32,
 }
 
 impl Fake {
@@ -66,7 +77,10 @@ impl SlotKernel for Fake {
     }
     fn verify_roster(&mut self) -> Result<()> {
         self.log.push("roster");
-        if self.faults.roster {
+        self.rosters += 1;
+        if self.faults.roster == Roster::Fails
+            || (self.faults.roster == Roster::FailsOnce && self.rosters == 1)
+        {
             anyhow::bail!("surprise thread")
         }
         Ok(())
@@ -107,6 +121,7 @@ fn run(
         log: log.clone(),
         cell: cell.clone(),
         faults,
+        rosters: 0,
     };
     let mut slot = Slot::open(SharedSink(cell.clone()), eligible).unwrap();
     let (port, guard, queue) = channel();
@@ -193,18 +208,30 @@ fn every_failed_or_uncertain_spawn_still_strips_closes_and_drains() {
 
 #[test]
 fn a_failed_readback_or_roster_never_publishes_closed_and_kills_the_child() {
-    for faults in [
-        Faults {
-            strip: true,
-            ..Faults::default()
-        },
-        Faults {
-            roster: true,
-            ..Faults::default()
-        },
+    for (faults, cause) in [
+        (
+            Faults {
+                strip: true,
+                ..Faults::default()
+            },
+            "readback",
+        ),
+        (
+            Faults {
+                roster: Roster::Fails,
+                ..Faults::default()
+            },
+            "surprise thread",
+        ),
     ] {
         let (log, replies, state, code) = run(faults, true, |port| vec![launch(port, 7)]);
-        assert_eq!(replies, ["refused"]);
+        assert_eq!(
+            replies,
+            [format!(
+                "refused, cleanup failed: launch slot close: {cause}"
+            )],
+            "a failed close is never a clean refusal, even after a good drain"
+        );
         assert!(
             log.contains(&"drain 7 Some(1007) None".to_string()),
             "{log:?}"
@@ -257,6 +284,7 @@ fn the_loop_ends_on_ordinary_return_even_while_port_clones_live() {
         log: log.clone(),
         cell: cell.clone(),
         faults: Faults::default(),
+        rosters: 0,
     };
     let mut slot = Slot::open(SharedSink(cell), true).unwrap();
     let (port, guard, queue) = channel::<u32, u32>();
@@ -284,7 +312,7 @@ fn a_failed_drain_is_carried_by_the_refusal_and_ends_the_activation_as_layout() 
     let (log, replies, state, code) = run(faults, true, |port| vec![launch(port, 7)]);
     assert_eq!(
         replies,
-        ["refused, cleanup failed: subtree not drained"],
+        ["refused, cleanup failed: drain: subtree not drained"],
         "never a clean refusal"
     );
     assert!(log.contains(&"drain 7 None Some(\"pidfd kept\")".to_string()));
@@ -306,6 +334,7 @@ fn a_lost_reply_drains_the_born_child_and_a_failed_drain_is_not_swallowed() {
                 drain,
                 ..Faults::default()
             },
+            rosters: 0,
         };
         let mut slot = Slot::open(SharedSink(cell), true).unwrap();
         let (port, guard, queue) = channel::<u32, u32>();
@@ -324,4 +353,57 @@ fn a_lost_reply_drains_the_born_child_and_a_failed_drain_is_not_swallowed() {
         );
         assert_eq!(code, want, "drain failure {drain:?}");
     }
+}
+
+#[test]
+fn a_one_shot_close_failure_stays_failed_after_a_successful_retry() {
+    let faults = Faults {
+        roster: Roster::FailsOnce,
+        ..Faults::default()
+    };
+    // In a claim: the drain succeeds, the failed roster is still carried.
+    let (log, replies, state, code) = run(faults, true, |port| vec![launch(port, 7)]);
+    assert_eq!(
+        replies,
+        ["refused, cleanup failed: launch slot close: surprise thread"]
+    );
+    assert_eq!(
+        log,
+        [
+            "rewalk 7 in InTransition",
+            "spawn 7",
+            "strip in InTransition",
+            "roster",
+            "drain 7 Some(1007) None",
+            "strip in InTransition",
+            "roster"
+        ],
+        "the ordinary return retries the close"
+    );
+    assert_eq!(
+        (state.as_str(), code),
+        ("Closed", ExitCode::Layout),
+        "the retry closes the slot but never makes the activation clean"
+    );
+
+    // An explicit close: the failed close answers `false` and the return stays `Layout`.
+    let (log, replies, state, code) = run(faults, true, |port| vec![port.close().to_string()]);
+    assert_eq!(replies, ["false"]);
+    assert_eq!(
+        log,
+        [
+            "strip in InTransition",
+            "roster",
+            "strip in InTransition",
+            "roster"
+        ]
+    );
+    assert_eq!((state.as_str(), code), ("Closed", ExitCode::Layout));
+
+    // A cancel's close result is not ignored either.
+    let (_, _, state, code) = run(faults, true, |port| {
+        port.cancel();
+        Vec::new()
+    });
+    assert_eq!((state.as_str(), code), ("Closed", ExitCode::Layout));
 }

@@ -1,7 +1,7 @@
 """Pure encoders the privileged B1 harness speaks (ADR 0101 D2-2 C2).
 
 Everything here is a byte-exact mirror of `arxcovo_b1::protocol` and
-`arxcovo_b1::manager`: records 1-4, the stage-one transcript, the launch
+`arxcovo_b1::manager`: records 1-5, the stage-one transcript, the launch
 closure, the unit definition digest, the release manifest, the minimal D-Bus
 wire PID 1 answers B1 with, classic-BPF seccomp programs, and the `/proc`
 status facts the harness reads back. No I/O, so the offline tests cover it.
@@ -23,7 +23,8 @@ UNIT_PATH = "/etc/systemd/system/arxd.service"
 DROPIN_PATH = "/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf"
 
 ACTIVATION_LEN = 16 * 4 + 32 * 5 + 4 * 5 + 8 * 2 + 16 + 16 * 4 + 24
-LENGTHS = {1: HEADER + 32, 2: HEADER + 64 + ACTIVATION_LEN, 3: HEADER + 32 + 16 + 32 + 32, 4: HEADER + 32 + 16 + 8}
+LENGTHS = {1: HEADER + 32, 2: HEADER + 64 + ACTIVATION_LEN, 3: HEADER + 32 + 16 + 32 + 32, 4: HEADER + 32 + 16 + 8,
+           5: HEADER + 32}
 
 
 def header(kind):
@@ -77,6 +78,38 @@ def b1_attest(record):
 
 def go(transcript, launch_id, child_start):
     return header(4) + transcript + launch_id + struct.pack("<Q", child_start)
+
+
+def actor_hello(nonce):
+    """Record 5 (`ActorHello`): Role 4's first record, as the owner, after the held exec."""
+    return header(5) + nonce
+
+
+def actor_hello_nonce(record):
+    """Record 5's nonce when it is one well-formed record 5 the supervisor accepts as a
+    body: nonzero and never stage one's hello nonce (`registration::stage_two`); else None."""
+    b = body(record, 5)
+    return b if b is not None and b != bytes(32) else None
+
+
+PT_INTERP, PT_DYNAMIC = 3, 2
+
+
+def program_headers(image):
+    """The ELF64 little-endian program header types of `image`, or None for anything else."""
+    if len(image) < 64 or image[:4] != b"\x7fELF" or image[4] != 2 or image[5] != 1:
+        return None
+    phoff, = struct.unpack_from("<Q", image, 32)
+    phentsize, phnum = struct.unpack_from("<HH", image, 54)
+    if phentsize < 4 or phoff + phentsize * phnum > len(image):
+        return None
+    return [struct.unpack_from("<I", image, phoff + i * phentsize)[0] for i in range(phnum)]
+
+
+def dynamic_loader_elf(image):
+    """A dynamically linked ELF: it names a program interpreter (`PT_INTERP`)."""
+    headers = program_headers(image)
+    return headers is not None and PT_INTERP in headers
 
 
 class Transcript:

@@ -5,15 +5,18 @@
 //! `arxd`, so a successful B1 transition executes it as Role 4 would start: with the
 //! exact actor vector, an empty environment, the owner's IDs, no supplementary groups,
 //! NNP, the inherited filter, five zero capability sets and exactly fd 3 open beyond
-//! stdio, a connected socket. Only when every fact holds does it write the marker on
-//! fd 3; the harness authenticates it by `SCM_CREDENTIALS` (B1's task, the owner).
-//! The harness-owned mode file can make it stay silent or register from another task,
-//! so the harness proves it refuses both. Not part of any release.
+//! stdio, a connected socket. Only when every fact holds does it send Role 4's record 5
+//! (`ActorHello`: the wire header and a fresh nonzero nonce) on fd 3; the harness
+//! supervisor accepts it as `registration::stage_two` does, by `SCM_CREDENTIALS` (B1's
+//! task, the owner), no descriptors and the nonce. The harness-owned mode file can make
+//! it stay silent or send record 5 from another task, so the harness proves the
+//! supervisor refuses both. Not part of any release.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 
-const MARKER: &[u8] = b"arxcovo-b1-probe: zero-set owner registration\n";
+/// `ARXL`, wire version 1, kind 5 (`ActorHello`), two zero bytes.
+const ACTOR_HELLO: [u8; 8] = *b"ARXL\x01\x05\x00\x00";
 const OWNER: (u32, u32) = (4242, 4243);
 const MODE: &str = "/run/arxcovo-harness/probe-mode";
 
@@ -68,11 +71,25 @@ fn checks() -> Result<(), i32> {
     Ok(())
 }
 
+/// Record 5 with a fresh nonzero nonce.
+fn actor_hello() -> Option<[u8; 40]> {
+    let mut record = [0_u8; 40];
+    record[..8].copy_from_slice(&ACTOR_HELLO);
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut record[8..])
+        .ok()?;
+    (record[8..] != [0; 32]).then_some(record)
+}
+
 fn register() -> i32 {
+    let Some(record) = actor_hello() else {
+        return 23;
+    };
     // SAFETY: fd 3 is the inherited registration socket checked above (or, in the
     // `send` child, inherited from that checked parent); nothing else owns it.
     let mut socket = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(3) });
-    if socket.write_all(MARKER).is_ok() {
+    if socket.write_all(&record).is_ok() {
         0
     } else {
         19
@@ -90,7 +107,7 @@ fn main() {
     let code = match mode.as_str() {
         "registered" => register(),
         "silent" => 0,
-        // Another task writes the marker: the harness must refuse it by PID.
+        // Another task sends record 5: the supervisor must refuse it by PID.
         "fork" => std::process::Command::new("/proc/self/exe")
             .arg("send")
             .env_clear()

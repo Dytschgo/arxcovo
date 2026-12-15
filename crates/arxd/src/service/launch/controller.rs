@@ -12,17 +12,23 @@
 //! main TID, read both capability words and the bounding and ambient sets back, verify the
 //! thread roster, and only then publish `Closed` and reply. A failed readback never
 //! publishes `Closed`, so every later census refuses. A failed or uncertain spawn keeps any
-//! pidfd it got, kills the held subtree, reaps and proves it drained. A drain that fails is
-//! never swallowed: the refusal carries it, and a failed drain (including one for a born
-//! child whose reply was lost) also ends the activation as `Layout`. `Close` and `Cancel`
-//! close the slot the same way without spawning; the ordinary thread's return, observed
-//! through a drop guard that does not depend on any port clone, ends the loop.
+//! pidfd it got, kills the held subtree, reaps and proves it drained. Neither a failed
+//! close (strip, readback, roster or `Closed` publication) nor a failed drain is ever
+//! swallowed: the refusal carries both, even when the other step succeeded, and either one
+//! (including a drain for a born child whose reply was lost) ends the activation as
+//! `Layout` for good. A later close that succeeds still strips P8 and publishes `Closed`
+//! but never makes the activation clean again. `Close` and `Cancel` close the slot the same
+//! way without spawning; the ordinary thread's return, observed through a drop guard that
+//! does not depend on any port clone, ends the loop.
 //!
 //! The production gate stays closed: only a `#[cfg(test)]` seam makes an activation
 //! eligible, so production never reaches this loop.
 #![forbid(unsafe_code)]
 
-use super::eligibility::{EligibilitySink, Slot, State};
+use super::{
+    eligibility::{EligibilitySink, Slot, State},
+    reap,
+};
 use crate::service::ExitCode;
 use anyhow::Result;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -76,8 +82,8 @@ pub(crate) struct Claimed<P, C> {
 pub(crate) enum Reply<P, C> {
     /// B1 was born and the slot is `Closed`; registration may proceed off the main TID.
     Born(Claimed<P, C>),
-    /// The slot refused. `Ok` when nothing of this request survives; the cleanup error
-    /// when the held subtree could not be proven reaped and drained.
+    /// The slot refused. `Ok` only when nothing of this request survives and the slot was
+    /// proven closed; otherwise the failed close and any drain failure, never dropped.
     Refused(Result<()>),
 }
 
@@ -167,7 +173,8 @@ pub(crate) fn serve_slot<K: SlotKernel, S: EligibilitySink>(
     slot: &mut Slot<S>,
     queue: &SlotQueue<K::Placement, K::Child>,
 ) -> ExitCode {
-    // Any cleanup that could not be proven ends the activation as `Layout`.
+    // Any close or cleanup that could not be proven ends the activation as `Layout`; the
+    // flag never clears, so a later successful retry cannot make it clean.
     let mut failed = false;
     loop {
         let Ok(request) = queue.0.recv() else {
@@ -190,14 +197,18 @@ pub(crate) fn serve_slot<K: SlotKernel, S: EligibilitySink>(
                 }
             }
             Request::Close(reply) => {
-                let _ = reply.try_send(close(kernel, slot).is_ok());
+                let closed = close(kernel, slot).is_ok();
+                failed |= !closed;
+                let _ = reply.try_send(closed);
             }
             Request::Cancel => {
-                let _ = close(kernel, slot);
+                failed |= close(kernel, slot).is_err();
             }
             Request::OrdinaryReturned(code) => {
-                return if !failed && (slot.state() == State::Closed || close(kernel, slot).is_ok())
-                {
+                // The slot is closed on every return; only an activation that never failed
+                // a close or a cleanup ends with the ordinary code.
+                let closed = slot.state() == State::Closed || close(kernel, slot).is_ok();
+                return if closed && !failed {
                     code
                 } else {
                     ExitCode::Layout
@@ -238,13 +249,18 @@ fn claim<K: SlotKernel, S: EligibilitySink>(
         .and_then(|()| slot.close());
     match (spawned, closed) {
         (Spawned::Born(child), Ok(())) => Reply::Born(Claimed { placement, child }),
-        (spawned, _) => {
+        (spawned, closed) => {
             let (child, unknown) = match spawned {
                 Spawned::Born(child) => (Some(child), None),
                 Spawned::Unknown(unknown) => (None, Some(unknown)),
                 Spawned::NeverCreated => (None, None),
             };
-            Reply::Refused(kernel.drain(placement, child, unknown))
+            let drained = kernel.drain(placement, child, unknown);
+            // A failed close stays failed even when the drain succeeds, and the reverse.
+            Reply::Refused(reap::join([
+                closed.map_err(|error| error.context("launch slot close")),
+                drained.map_err(|error| error.context("drain")),
+            ]))
         }
     }
 }
