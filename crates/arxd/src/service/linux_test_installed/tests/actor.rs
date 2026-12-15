@@ -170,6 +170,89 @@ fn enrollment_record_refuses_root_dead_or_aliased_processes() {
 }
 
 #[test]
+fn enrollment_record_decode_is_the_exact_inverse_of_encode() {
+    let r = record();
+    let bytes = r.encode().unwrap();
+    assert_eq!(EnrollmentRecord::decode(&bytes).unwrap(), r);
+    // Byte parity: every distinct record re-encodes to exactly the bytes it decoded from.
+    let mut other = r;
+    other.service_ids = (991, 992);
+    other.namespaces[3] = [0x77; 16];
+    let other_bytes = other.encode().unwrap();
+    assert_ne!(other_bytes, bytes);
+    assert_eq!(EnrollmentRecord::decode(&other_bytes).unwrap(), other);
+    assert_eq!(
+        EnrollmentRecord::decode(&other_bytes)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        other_bytes
+    );
+}
+
+#[test]
+fn enrollment_record_decode_refuses_every_malformed_record() {
+    let bytes = record().encode().unwrap();
+    let refuses = |b: &[u8]| EnrollmentRecord::decode(b).is_err();
+    assert!(refuses(&bytes[..ENROLLMENT_LEN - 1]), "short");
+    assert!(refuses(&[&bytes[..], &[0][..]].concat()), "long");
+    assert!(refuses(&[]), "empty");
+    let field = |at: usize, value: &[u8]| {
+        let mut b = bytes;
+        b[at..at + value.len()].copy_from_slice(value);
+        b
+    };
+    let cases: [(&str, [u8; ENROLLMENT_LEN]); 12] = [
+        ("magic", field(0, b"ARXENRL2")),
+        ("version 0", field(8, &0u32.to_le_bytes())),
+        ("version 2", field(8, &2u32.to_le_bytes())),
+        ("root owner", field(12, &0u32.to_le_bytes())),
+        ("root group", field(16, &0u32.to_le_bytes())),
+        ("service birth", field(100, &[0xee; 16])),
+        ("actor birth", field(156, &[0xee; 16])),
+        ("service pid", field(332, &0u32.to_le_bytes())),
+        ("aliased actor", field(336, &400u32.to_le_bytes())),
+        ("service ticks", field(340, &0u64.to_le_bytes())),
+        ("actor ticks", field(348, &0u64.to_le_bytes())),
+        // The recorded pid moves while its birth stays: the births no longer match.
+        ("moved actor pid", field(336, &402u32.to_le_bytes())),
+    ];
+    for (name, case) in cases {
+        assert!(refuses(&case), "{name}");
+    }
+    // A self-consistent birth for another pid and start still decodes as that record.
+    let mut moved = field(336, &402u32.to_le_bytes());
+    moved[156..172].copy_from_slice(&birth_id(402, 9_100));
+    assert_eq!(EnrollmentRecord::decode(&moved).unwrap().actor.pid, 402);
+}
+
+#[test]
+fn the_grant_payload_derives_from_the_record_alone() {
+    let r = record();
+    let g = r.grant();
+    let ids = [
+        r.enrollment,
+        r.issuer_epoch,
+        r.writer_epoch,
+        r.service.id,
+        r.actor.id,
+        r.peer,
+        r.session,
+    ];
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(g[16 * i..16 * i + 16], id, "id {i}");
+    }
+    assert_eq!(g[112..120], 7u64.to_le_bytes());
+    assert_eq!(g[120..], [0x50; 32]);
+    assert_eq!(
+        EnrollmentRecord::decode(&r.encode().unwrap())
+            .unwrap()
+            .grant(),
+        g
+    );
+}
+
+#[test]
 fn cgroup_lines_parse_strictly() {
     let unit = "/system.slice/arxd.service";
     assert_eq!(parse_cgroup(&format!("0::{unit}\n")).unwrap(), unit);

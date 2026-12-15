@@ -69,7 +69,7 @@ impl Actor {
 }
 
 /// The service session plus the actor ends of its request and control lanes.
-fn session(clock: &Arc<PairedClock>) -> (Arc<ActorSession>, Actor, Actor) {
+fn session(clock: &Arc<PairedClock>) -> (Arc<ActorSession<'static>>, Actor, Actor) {
     let (service_request, actor_request) = UnixStream::pair().unwrap();
     let (service_control, actor_control) = UnixStream::pair().unwrap();
     let lane = |stream, challenge| {
@@ -234,4 +234,84 @@ fn a_later_call_never_inherits_an_expired_deadline() {
     }
     actor.join().unwrap();
     assert!(session.alive());
+}
+
+/// A real socket passed to this test process by its parent, with the record and
+/// registration that the service witness must independently corroborate.
+impl ActorSession<'static> {
+    pub(crate) fn witness_fixture(
+        stream: UnixStream,
+        pidfd: OwnedFd,
+        files: (std::fs::File, std::fs::File),
+        registered: PairFacts,
+        record: &crate::service::linux_test_installed::actor::EnrollmentRecord,
+    ) -> Self {
+        let peer = stream.try_clone().unwrap().into();
+        let lane = |stream, challenge| {
+            Lane::new(
+                PeerStream::local(stream).unwrap(),
+                Session::new(Role::Service, binding(challenge)).unwrap(),
+            )
+        };
+        let mut session = Self::assemble(
+            lane(stream.try_clone().unwrap(), 1),
+            lane(stream, 9),
+            pidfd,
+            Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap()),
+            (EPOCH, registered.launch_id, registered.child.pid),
+        );
+        let mut enrolled = EPOCH.to_le_bytes().to_vec();
+        enrolled.extend(registered.installation);
+        enrolled.extend(b"owner");
+        let role = |id, pid, ticks| issuer_ready::RoleId {
+            id,
+            birth: issuer_ready::birth_id(pid, ticks),
+        };
+        session.published = Some(Box::new(Published {
+            peer,
+            root: files.0.into(),
+            pin: files.1.into(),
+            record: record.encode().unwrap(),
+            enrolled,
+            stage: (registered.installation, "owner".into()),
+            owner: registered.owner,
+            registered,
+            grant: record.grant(),
+            readiness: issuer_ready::Session {
+                transcript: [8; 32],
+                service: role(
+                    record.service.id,
+                    record.service.pid,
+                    record.service.start_ticks,
+                ),
+                actor: role(record.actor.id, record.actor.pid, record.actor.start_ticks),
+                generation: 1,
+                enrollment: record.enrollment,
+                issuer_epoch: record.issuer_epoch,
+                enrolled_epoch: EPOCH,
+                writer_epoch: record.writer_epoch,
+            },
+        }));
+        session
+    }
+
+    pub(crate) fn swap_witness_pidfd(&mut self, other: OwnedFd) -> OwnedFd {
+        std::mem::replace(&mut self.pidfd, other)
+    }
+
+    pub(crate) fn cross_witness(&mut self, field: &str) {
+        let facts = self.published.as_mut().unwrap();
+        match field {
+            "installation" => facts.stage.0[0] ^= 1,
+            "principal" => {
+                facts.stage.1 = if facts.stage.1 == "owner" {
+                    "other".into()
+                } else {
+                    "owner".into()
+                }
+            }
+            "grant" => facts.grant[0] ^= 1,
+            _ => panic!("unknown witness field"),
+        }
+    }
 }

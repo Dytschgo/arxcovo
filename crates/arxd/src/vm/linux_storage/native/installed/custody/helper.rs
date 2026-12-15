@@ -207,6 +207,23 @@ impl WriterHealth {
         self.peer.check()?;
         self.manager.check()
     }
+
+    /// Test health whose helper and manager are both the live process `pid`.
+    #[cfg(test)]
+    pub(super) fn of_pid(pid: rustix::process::Pid) -> Result<Self> {
+        let pin = || {
+            LivePeer::pin(rustix::net::UCred {
+                pid,
+                uid: rustix::process::getuid(),
+                gid: rustix::process::getgid(),
+            })
+            .map(Arc::new)
+        };
+        Ok(Self {
+            peer: pin()?,
+            manager: pin()?,
+        })
+    }
 }
 
 impl WriterLink {

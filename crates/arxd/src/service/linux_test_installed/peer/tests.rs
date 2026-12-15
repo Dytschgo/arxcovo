@@ -623,7 +623,10 @@ fn an_operation_must_carry_its_issuer_view_and_enrollment_none() {
 }
 
 #[test]
-fn issuer_ready_never_joins_before_pr_d() {
+fn the_actor_never_reaches_dispatch_while_publication_is_closed() {
     let refused = join_issuer_ready().unwrap_err().to_string();
-    assert_eq!(refused, crate::service::launch::issuer_ready::JOIN_CLOSED);
+    assert_eq!(
+        refused,
+        crate::service::launch::issuer_ready::PUBLICATION_CLOSED
+    );
 }

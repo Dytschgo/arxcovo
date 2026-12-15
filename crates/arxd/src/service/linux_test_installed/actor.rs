@@ -145,7 +145,7 @@ pub(crate) struct RecordInvocation {
         any(target_env = "gnu", target_env = "musl")
     )
 ))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EnrollmentRecord {
     pub(crate) owner: (u32, u32),
     pub(crate) peer: [u8; 16],
@@ -232,6 +232,96 @@ impl EnrollmentRecord {
         }
         out.try_into()
             .map_err(|_| anyhow::anyhow!("enrollment record layout"))
+    }
+
+    /// The service's independent reader of its own published record (ADR 0100 Decision 3,
+    /// Step 3c-2): the exact 364-byte layout [`Self::encode`] writes and the custody issuer
+    /// decodes, with the same refusals. Each process birth must equal
+    /// [`birth_id`]`(pid, start ticks)` of the trailing pid and start fields. The frozen
+    /// issuer decoder stays private to the actor's custody.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() == ENROLLMENT_LEN && bytes.starts_with(b"ARXENRL1"),
+            "enrollment record layout"
+        );
+        let mut at = 8;
+        let mut take = |n: usize| {
+            let field = &bytes[at..at + n];
+            at += n;
+            field
+        };
+        let id = |b: &[u8]| -> [u8; 16] { b.try_into().expect("16-byte field") };
+        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4-byte field"));
+        let quad = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8-byte field"));
+        let version = word(take(4));
+        let owner = (word(take(4)), word(take(4)));
+        let [peer, session, enrollment, issuer_epoch] = [(); 4].map(|()| id(take(16)));
+        // Each invocation: id, birth id, image volume, image file.
+        let mut invocation = || (id(take(16)), id(take(16)), quad(take(8)), id(take(16)));
+        let (service, actor) = (invocation(), invocation());
+        let namespaces = [(); 5].map(|()| id(take(16)));
+        let policy_generation = quad(take(8));
+        let workload_policy: [u8; 32] = take(32).try_into().expect("32-byte field");
+        let writer_epoch = id(take(16));
+        let pids = (word(take(4)), word(take(4)));
+        let starts = (quad(take(8)), quad(take(8)));
+        let service_ids = (word(take(4)), word(take(4)));
+        ensure!(version == 1, "enrollment record version");
+        let record = Self {
+            owner,
+            peer,
+            session,
+            enrollment,
+            issuer_epoch,
+            service: RecordInvocation {
+                id: service.0,
+                pid: pids.0,
+                start_ticks: starts.0,
+                image: (service.2, service.3),
+            },
+            actor: RecordInvocation {
+                id: actor.0,
+                pid: pids.1,
+                start_ticks: starts.1,
+                image: (actor.2, actor.3),
+            },
+            namespaces,
+            policy_generation,
+            workload_policy,
+            writer_epoch,
+            service_ids,
+        };
+        ensure!(
+            service.1 == birth_id(pids.0, starts.0) && actor.1 == birth_id(pids.1, starts.1),
+            "enrollment record births"
+        );
+        // The writer's own refusals: a nonzero owner and distinct live processes.
+        ensure!(
+            record.encode()?[..] == *bytes,
+            "enrollment record is not canonical"
+        );
+        Ok(record)
+    }
+
+    /// The `ARXAUTH1` grant payload this record derives: epochs, invocations, owner tags,
+    /// policy generation and the workload policy, exactly as recorded.
+    pub(crate) fn grant(&self) -> [u8; super::peer::AUTH_PAYLOAD] {
+        let mut p = [0; super::peer::AUTH_PAYLOAD];
+        let ids = [
+            self.enrollment,
+            self.issuer_epoch,
+            self.writer_epoch,
+            self.service.id,
+            self.actor.id,
+            self.peer,
+            self.session,
+        ];
+        for (i, id) in ids.iter().enumerate() {
+            p[i * 16..i * 16 + 16].copy_from_slice(id);
+        }
+        p[112..120].copy_from_slice(&self.policy_generation.to_le_bytes());
+        p[120..].copy_from_slice(&self.workload_policy);
+        p
     }
 }
 
@@ -334,8 +424,7 @@ pub(crate) mod native {
 
     /// The retained actor body. Role 4 enters it only after B1 registration confirmed the
     /// fresh launch ID and published `link` (D2-2 PR C2/C3). After its `issuer-ready`
-    /// acknowledgement (C5) the provisional session always ends refused at the join until
-    /// PR D.
+    /// acknowledgement the actor still refuses while TEST publication is closed.
     pub(crate) fn serve_registered(link: &Arc<dyn LinkAuthority>) -> i32 {
         let Ok(_owner) = own_status().and_then(|s| check_actor_status(&s)) else {
             return EXIT_REFUSED;
@@ -465,8 +554,8 @@ pub(crate) mod native {
     /// connect, the manager included, before any byte, with its original peer pidfd
     /// retained; the control lane must be enrolled into the same session), opens the issuer
     /// under a bounded enrollment-only context, answers `issuer-ready` (records 10–11, C5)
-    /// and then refuses at the join: neither dispatch, guest custody, the qualifier host nor
-    /// the control reader starts before PR D.
+    /// and refuses while TEST publication is closed, before starting dispatch, guest
+    /// custody, the qualifier host or the control reader.
     pub(super) fn serve_on(
         link: &dyn LinkAuthority,
         owner_runtime: &Path,

@@ -31,13 +31,11 @@
 //! Phase 2 (`issuer-ready`, records 10–11, D2-2 C5) then runs over the pair's retained
 //! registration channel ([`ActorRoute::issuer_ready`]) while the responder serves the
 //! actor's bounded issuer-open grant reads, and mints an `IssuerReadyProof` bound to this
-//! provisional session and generation only while the whole provisional session is live (all
-//! three lanes and the responder). The join ([`ProvisionalSession::join_readiness`]) needs PR
-//! D's B2 service witness and always refuses and retires the pair in C5, so neither side
-//! reaches dispatch, the actor slot, guest or control workers, the grants registry, the
-//! heartbeat or the journal. Every cleanup outcome (the responder's join and result, the
-//! pair's retirement) is returned with the refusal, never dropped. Every kernel, manager and
-//! ACL path is **unverified on real hardware**.
+//! provisional session and generation. The join ([`ActorRoute::join`], D2-2 PR D) spends
+//! that proof only together with the B2 service witness taken over the same assembled
+//! session, before any slot, grant, route, heartbeat or dispatch publication; any failure
+//! retires everything. TEST publication itself stays closed (Step 5). Every kernel, manager
+//! and ACL path is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -86,7 +84,7 @@ const IDLE_SLICE: Duration = Duration::from_millis(10);
 const RETIRE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The registered pair, shared by the provisional session and its grant responder.
-type SharedPair<'c> = Arc<Mutex<Box<dyn PairAuthority + 'c>>>;
+pub(super) type SharedPair<'c> = Arc<Mutex<Box<dyn PairAuthority + 'c>>>;
 
 /// Runs `f` on the shared pair, taken before the absolute `until` (a poisoned pair refuses).
 fn with_pair<T>(
@@ -100,7 +98,7 @@ fn with_pair<T>(
 
 /// Retires the shared pair. Retirement kills, so a poisoned pair is still retired, and the
 /// poison is reported with the outcome.
-fn retire_pair(pair: &SharedPair<'_>) -> Result<()> {
+pub(super) fn retire_pair(pair: &SharedPair<'_>) -> Result<()> {
     match lock_until(pair, Instant::now() + RETIRE_DEADLINE) {
         Ok(mut held) => held.retire(),
         Err(error) => {
@@ -122,7 +120,7 @@ pub(crate) fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow:
 }
 
 /// Both cleanup outcomes, the first failure carrying the second.
-fn both(first: Result<()>, second: Result<()>) -> Result<()> {
+pub(super) fn both(first: Result<()>, second: Result<()>) -> Result<()> {
     match (first, second) {
         (Ok(()), second) => second,
         (Err(first), second) => Err(with_cleanup(first, second)),
@@ -337,7 +335,7 @@ impl ActorRoute {
     }
 
     /// Authenticates the registered pair's lanes, publishes the provisional P2 session and
-    /// hands it to `then` (C5: Phase 2 and the always-refused join). The session's grant
+    /// hands it to `then` for Phase 2 and the dual-proof join. The session's grant
     /// responder shares the opening's original `stop` state itself (no copy, relay or
     /// propagation delay), so a stop is visible to its next check at once. Any refusal
     /// retires the pair (its subtree is killed and drained); a refusal before the record
@@ -350,7 +348,7 @@ impl ActorRoute {
     /// Any failed check, cancellation or deadline, or `then`'s.
     pub(crate) fn accept_registered<'c, T>(
         &self,
-        scope: &'c thread::Scope<'c, '_>,
+        scope: impl ResponderScope<'c>,
         pair: Box<dyn PairAuthority + 'c>,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
         stop: &Arc<AtomicBool>,
@@ -365,7 +363,7 @@ impl ActorRoute {
 
     fn provisional<'c>(
         &self,
-        scope: &'c thread::Scope<'c, '_>,
+        scope: impl ResponderScope<'c>,
         pair: &SharedPair<'c>,
         deployment: &dyn Fn() -> Result<DeploymentNow>,
         stop: &Arc<AtomicBool>,
@@ -399,6 +397,7 @@ impl ActorRoute {
             hello.deadline_mono_ms,
             body.clone(),
         )?;
+        let enrolled_body = body.clone();
         write_frame(&mut stream, &enrolled)?;
         let lanes = until.min(Instant::now() + IO_DEADLINE);
         let authority = self.accept_lane(pair, lanes, stop)?;
@@ -414,8 +413,7 @@ impl ActorRoute {
         };
         // The grant-only responder is armed before the control `Enrolled`, so the actor's
         // bounded issuer-open grant reads never wait on Phase 2 or P3.
-        let responder =
-            AuthorityLane::start(scope, authority, grant_payload(&record), until, source)?;
+        let responder = AuthorityLane::start(scope, authority, record.grant(), until, source)?;
         if let Err(error) = write_frame(&mut control, &again) {
             return Err(with_cleanup(error, responder.close()));
         }
@@ -425,12 +423,13 @@ impl ActorRoute {
         stream.set_until(None);
         control.set_until(None);
         Ok(ProvisionalSession {
-            request: Lane::new(stream, session),
-            control: Lane::new(control, lane),
+            request: Some(Lane::new(stream, session)),
+            control: Some(Lane::new(control, lane)),
             authority: Some(responder),
             enrollment,
             pair: Some(Arc::clone(pair)),
             record,
+            enrolled: enrolled_body,
             epoch,
             until,
             phase: Some(phase),
@@ -449,16 +448,18 @@ impl Drop for ActorRoute {
 }
 
 /// The provisional P2 session of one registered pair: enrolled lanes, the published
-/// record, the gated grant responder and its one-shot Phase 2. It never becomes a joined
-/// session in C5.
+/// record, the gated grant responder and its one-shot Phase 2. Only the dual-proof join
+/// ([`ActorRoute::join`]) moves its lanes and pair into a joined session.
 pub(crate) struct ProvisionalSession<'c> {
-    request: Lane,
-    control: Lane,
+    request: Option<Lane>,
+    control: Option<Lane>,
     authority: Option<AuthorityLane<'c>>,
     enrollment: PublishedEnrollment,
     pair: Option<SharedPair<'c>>,
     /// The published record's fields.
     record: EnrollmentRecord,
+    /// The `Enrolled` body both lanes received.
+    enrolled: Vec<u8>,
     /// The control-lane `Enrolled` session epoch.
     epoch: u64,
     /// The enclosing open (provisional window) cutoff.
@@ -477,8 +478,9 @@ impl ProvisionalSession<'_> {
     /// outcome is returned.
     fn retire(&mut self) -> Result<()> {
         let responder = self.authority.take().map_or(Ok(()), AuthorityLane::close);
-        self.request.shutdown();
-        self.control.shutdown();
+        for lane in [&self.request, &self.control].into_iter().flatten() {
+            lane.shutdown();
+        }
         self.registration = None;
         self.ready = None;
         let pair = self.pair.take().map_or(Ok(()), |pair| retire_pair(&pair));
@@ -492,27 +494,6 @@ impl Drop for ProvisionalSession<'_> {
             eprintln!("arxd: provisional actor session cleanup incomplete: {error:#}");
         }
     }
-}
-
-/// The `ARXAUTH1` grant payload: epochs, invocations, owner tags, policy generation and the
-/// workload policy, exactly as recorded.
-fn grant_payload(r: &EnrollmentRecord) -> [u8; AUTH_PAYLOAD] {
-    let mut p = [0; AUTH_PAYLOAD];
-    let ids = [
-        r.enrollment,
-        r.issuer_epoch,
-        r.writer_epoch,
-        r.service.id,
-        r.actor.id,
-        r.peer,
-        r.session,
-    ];
-    for (i, id) in ids.iter().enumerate() {
-        p[i * 16..i * 16 + 16].copy_from_slice(id);
-    }
-    p[112..120].copy_from_slice(&r.policy_generation.to_le_bytes());
-    p[120..].copy_from_slice(&r.workload_policy);
-    p
 }
 
 /// Unread bytes (or a hangup) are waiting on `stream`.
@@ -604,6 +585,48 @@ fn serve_one(
     Ok(true)
 }
 
+/// A borrowed pair's responder never escapes the scope that owns its listener custody.
+/// Only a fully owned pair can supply the worker of a persistent session.
+pub(super) trait ResponderScope<'c> {
+    fn start(self, run: impl FnOnce() -> Result<()> + Send + 'c) -> std::io::Result<Responder<'c>>;
+}
+
+pub(super) enum Responder<'c> {
+    Scoped(ScopedJoinHandle<'c, Result<()>>),
+    Owned(thread::JoinHandle<Result<()>>),
+}
+
+impl Responder<'_> {
+    fn join(self) -> thread::Result<Result<()>> {
+        match self {
+            Self::Scoped(handle) => handle.join(),
+            Self::Owned(handle) => handle.join(),
+        }
+    }
+}
+
+impl<'c> ResponderScope<'c> for &'c thread::Scope<'c, '_> {
+    fn start(self, run: impl FnOnce() -> Result<()> + Send + 'c) -> std::io::Result<Responder<'c>> {
+        thread::Builder::new()
+            .name("arx-actor-authority".into())
+            .spawn_scoped(self, run)
+            .map(Responder::Scoped)
+    }
+}
+
+pub(super) struct OwnedResponder;
+impl ResponderScope<'static> for OwnedResponder {
+    fn start(
+        self,
+        run: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> std::io::Result<Responder<'static>> {
+        thread::Builder::new()
+            .name("arx-actor-authority".into())
+            .spawn(run)
+            .map(Responder::Owned)
+    }
+}
+
 /// Serves `ARXAUTH1` grant reads on the dedicated authority channel. Armed before the
 /// control lane's `Enrolled` and gated on it; bounded by the provisional expiry. Child
 /// bindings (verb 2) stay closed: any other request closes the channel and the actor
@@ -613,12 +636,12 @@ pub(super) struct AuthorityLane<'c> {
     endpoint: PeerStream,
     gate: Arc<AtomicBool>,
     latch: Latch,
-    worker: Option<ScopedJoinHandle<'c, Result<()>>>,
+    worker: Option<Responder<'c>>,
 }
 
 impl<'c> AuthorityLane<'c> {
     fn start(
-        scope: &'c thread::Scope<'c, '_>,
+        scope: impl ResponderScope<'c>,
         mut stream: PeerStream,
         grant: [u8; AUTH_PAYLOAD],
         expiry: Instant,
@@ -628,23 +651,21 @@ impl<'c> AuthorityLane<'c> {
         let gate = Arc::new(AtomicBool::new(false));
         let latch = source.latch.clone();
         let open = Arc::clone(&gate);
-        let worker = std::thread::Builder::new()
-            .name("arx-actor-authority".into())
-            .spawn_scoped(scope, move || {
-                let served = (|| -> Result<()> {
-                    while !open.load(Ordering::SeqCst) {
-                        if source.stopped() || Instant::now() >= expiry {
-                            return Ok(());
-                        }
-                        std::thread::sleep(GATE_SLICE);
+        let worker = scope.start(move || {
+            let served = (|| -> Result<()> {
+                while !open.load(Ordering::SeqCst) {
+                    if source.stopped() || Instant::now() >= expiry {
+                        return Ok(());
                     }
-                    while serve_one(&mut stream, &grant, expiry, &source)? {}
-                    Ok(())
-                })();
-                source.latch.trip();
-                stream.shutdown();
-                served
-            })?;
+                    std::thread::sleep(GATE_SLICE);
+                }
+                while serve_one(&mut stream, &grant, expiry, &source)? {}
+                Ok(())
+            })();
+            source.latch.trip();
+            stream.shutdown();
+            served
+        })?;
         Ok(Self {
             endpoint,
             gate,
@@ -678,7 +699,7 @@ impl<'c> AuthorityLane<'c> {
     /// withdrawn pair or a panic is an error.
     pub(super) fn close(mut self) -> Result<()> {
         self.shutdown();
-        match self.worker.take().map(ScopedJoinHandle::join) {
+        match self.worker.take().map(Responder::join) {
             None => Ok(()),
             Some(Ok(served)) => served.context("grant responder"),
             Some(Err(_)) => bail!("grant responder panicked"),
@@ -715,6 +736,10 @@ pub(crate) fn decode_enrolled(body: &[u8]) -> Result<(u64, [u8; 16], String)> {
 }
 
 mod phase_two;
+pub(crate) use phase_two::{Joined, Witnessed};
 #[cfg(test)]
 #[path = "tests/authority.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::join_for_publication;

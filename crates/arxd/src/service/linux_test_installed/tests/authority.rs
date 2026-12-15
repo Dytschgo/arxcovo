@@ -1,13 +1,13 @@
 //! Service–actor authority over a fixture registered pair: lanes authenticated before any
 //! byte, the launch ID binding, provisional P2 publication and its re-checks, the gated
 //! grant-only responder, Phase 2 (`issuer-ready`, records 10–11) over a real
-//! `SOCK_SEQPACKET` registration socketpair, the always-refused join, and strict parsing.
+//! `SOCK_SEQPACKET` registration socketpair, the dual-proof join, and strict parsing.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::service::{
     launch::issuer_ready::{
-        IssuerReadyProof, JOIN_CLOSED, MAX_LEN, birth_id, decode_challenge, encode_ready,
+        IssuerReadyProof, MAX_LEN, PUBLICATION_CLOSED, birth_id, decode_challenge, encode_ready,
         kernel::KernelChannel,
     },
     linux_test_installed::{
@@ -15,6 +15,7 @@ use crate::service::{
         grants::RevokeAck,
         peer::{AUTH_REPLY, Sender, registered::PhaseTwo},
         protocol::Scope,
+        session::ActorSession,
     },
 };
 use arxcovo_b1::net;
@@ -76,7 +77,7 @@ struct Fixture {
     on_revalidate: Option<OnRevalidate>,
 }
 
-struct FixturePair<'c>(&'c Fixture);
+struct FixturePair<'c>(std::borrow::Cow<'c, Fixture>);
 
 impl PairAuthority for FixturePair<'_> {
     fn facts(&self) -> PairFacts {
@@ -136,6 +137,10 @@ impl PairAuthority for FixturePair<'_> {
         self.0.retired.store(true, Ordering::SeqCst);
         ensure!(!self.0.retire_fails, "fixture retire failure");
         Ok(())
+    }
+
+    fn actor_pidfd(&mut self) -> Result<OwnedFd> {
+        Ok(pidfd_open(getpid(), PidfdFlags::empty())?)
     }
 
     fn issuer_ready_channel(&mut self) -> Result<PhaseTwo> {
@@ -257,7 +262,7 @@ fn accept(
     thread::scope(|scope| {
         route.accept_registered(
             scope,
-            Box::new(FixturePair(fixture)),
+            Box::new(FixturePair(std::borrow::Cow::Borrowed(fixture))),
             deployment,
             &Arc::default(),
             |_| Ok(()),
@@ -379,10 +384,17 @@ fn actor_then(
     let _ = (&authority)
         .take(u64::try_from(AUTH_REPLY).unwrap())
         .read_to_end(&mut auth);
+    // The Hello timeout only bounds the handshake. Keep all three lanes alive until
+    // supervisor shutdown, with a separate guard against a stuck fixture.
+    stream
+        .set_read_timeout(Some(Duration::from_mins(1)))
+        .unwrap();
     got.send(()).unwrap();
     after([&stream, &authority, &control]);
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest);
+    if let Err(error) = stream.read_to_end(&mut rest) {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+    }
     Seen {
         body,
         auth,
@@ -427,7 +439,7 @@ fn provisional_with(
     let refused = thread::scope(|scope| {
         route.accept_registered(
             scope,
-            Box::new(FixturePair(fixture)),
+            Box::new(FixturePair(std::borrow::Cow::Borrowed(fixture))),
             &|| Ok(LIVE),
             stop,
             |mut session| {
@@ -795,7 +807,7 @@ fn cancelled_open_retires_its_listener_without_enrolling() {
     let result = thread::scope(|scope| {
         route.accept_registered(
             scope,
-            Box::new(FixturePair(&fixture)),
+            Box::new(FixturePair(std::borrow::Cow::Borrowed(&fixture))),
             &|| Ok(LIVE),
             &Arc::new(AtomicBool::new(true)),
             |_| Ok(()),
@@ -900,19 +912,27 @@ fn open_provisional_then<'c>(
     fixture: &'c Fixture,
     after: AfterGrant,
 ) -> Open<'c> {
+    open_pair(
+        scope,
+        base,
+        FixturePair(std::borrow::Cow::Borrowed(fixture)),
+        after,
+    )
+}
+
+fn open_pair<'c>(
+    scope: impl ResponderScope<'c>,
+    base: &Path,
+    pair: FixturePair<'c>,
+    after: AfterGrant,
+) -> Open<'c> {
     let route = route(base);
     let path = socket(base);
     let (tx, rx) = mpsc::channel();
     let (go, wait) = mpsc::channel();
     let lanes = thread::spawn(move || actor_then(&path, grant_request(1), &wait, &tx, after));
     let session = route
-        .accept_registered(
-            scope,
-            Box::new(FixturePair(fixture)),
-            &|| Ok(LIVE),
-            &Arc::default(),
-            Ok,
-        )
+        .accept_registered(scope, Box::new(pair), &|| Ok(LIVE), &Arc::default(), Ok)
         .unwrap();
     go.send(()).unwrap();
     // The grant-only responder served the actor's issuer-open read before record 10.
@@ -942,7 +962,7 @@ impl Open<'_> {
 }
 
 #[test]
-fn issuer_ready_binds_this_provisional_session_and_the_join_stays_closed() {
+fn issuer_ready_binds_this_provisional_session_and_the_join_spends_it_with_p3() {
     if getuid().is_root() {
         return;
     }
@@ -986,18 +1006,56 @@ fn issuer_ready_binds_this_provisional_session_and_the_join_stays_closed() {
             "a proof retires nothing"
         );
 
-        let refused = open.session.join_readiness(proof).err().unwrap();
-        assert_eq!(refused.to_string(), JOIN_CLOSED);
+        let Open {
+            route,
+            session,
+            lanes,
+        } = open;
+        let record_bytes = std::fs::read(record(tmp.path())).unwrap();
+        let joined = route
+            .join(
+                session,
+                proof,
+                &|| Ok(LIVE),
+                &AtomicBool::new(false),
+                |joined| {
+                    // P3 sees the assembled, unpublished session and its published P2 facts.
+                    assert_eq!(joined.readiness().unwrap(), s);
+                    assert_eq!(&joined.enrollment_record().unwrap()[..], &record_bytes[..]);
+                    assert_eq!(*joined.grant().unwrap(), published.grant());
+                    assert_eq!(joined.registered().unwrap().launch_id, LAUNCH);
+                    assert_eq!(joined.owner().unwrap(), owner());
+                    assert_eq!(
+                        joined.enrolled().unwrap(),
+                        ([1; 16], "owner".to_owned()),
+                        "the Enrolled body both lanes received"
+                    );
+                    assert_eq!(joined.stage().unwrap(), ([1; 16], "owner"));
+                    assert_eq!((joined.epoch(), joined.invocation()), (epoch_bound, LAUNCH));
+                    assert!(
+                        !fixture.retired.load(Ordering::SeqCst),
+                        "P3 runs before the pair moves"
+                    );
+                    Witnessed::of(joined, 7_u8)
+                },
+            )
+            .unwrap();
+        assert_eq!(joined.witness, 7);
+        assert!(
+            !fixture.retired.load(Ordering::SeqCst),
+            "the joined session owns the live pair"
+        );
+        drop(joined.session);
         assert!(
             fixture.retired.load(Ordering::SeqCst),
-            "the closed join retires"
+            "dropping the joined session retires its pair"
         );
-        drop(open.route);
-        let seen = open.lanes.join().unwrap();
+        drop(route);
+        let seen = lanes.join().unwrap();
         assert_eq!(decode_enrolled(&seen.body).unwrap().0, epoch_bound);
         assert_eq!(
             seen.after, 0,
-            "no request, grant or heartbeat after the join"
+            "no request, grant or heartbeat from an unpublished join"
         );
         assert!(
             matches!(
@@ -1283,7 +1341,17 @@ fn stray_data_or_hangup_after_the_ack_fails_the_join_and_retires() {
             } else {
                 drop(far);
             }
-            let refused = open.session.join_readiness(proof).err().unwrap();
+            let refused = open
+                .route
+                .join(
+                    open.session,
+                    proof,
+                    &|| Ok(LIVE),
+                    &AtomicBool::new(false),
+                    |s| Witnessed::of(s, ()),
+                )
+                .err()
+                .unwrap();
             assert!(
                 format!("{refused:#}").contains("record after 11"),
                 "{stray}: {refused:#}"
@@ -1374,7 +1442,7 @@ fn a_lane_or_the_responder_lost_before_the_proof_refuses_it() {
             let far = actor.join().unwrap();
             let error = format!("{error:#}");
             assert!(error.contains(loss.refusal()), "{loss:?}: {error}");
-            assert!(!error.contains(JOIN_CLOSED), "{loss:?}: {error}");
+            assert!(!error.contains(PUBLICATION_CLOSED), "{loss:?}: {error}");
             assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
             assert!(open.session.ready.is_none(), "{loss:?}: no bound session");
             assert_eq!(open.close().after, 0, "{loss:?}: nothing after the refusal");
@@ -1385,7 +1453,7 @@ fn a_lane_or_the_responder_lost_before_the_proof_refuses_it() {
 
 /// Fix 1/3 #1: a proof does not outlive its provisional session. Losing any one lane or the
 /// grant responder after the proof was minted, with the pair and the registration socket
-/// still live, is an invalid proof at the join (never `JOIN_CLOSED`) and retires.
+/// still live, is an invalid proof at the join (never `PUBLICATION_CLOSED`) and retires.
 #[test]
 fn a_lane_or_the_responder_lost_after_the_proof_fails_the_join() {
     if getuid().is_root() {
@@ -1402,9 +1470,21 @@ fn a_lane_or_the_responder_lost_after_the_proof_fails_the_join() {
             assert!(!fixture.retired.load(Ordering::SeqCst), "{loss:?}: minted");
             cue.send(()).unwrap();
             gone.recv_timeout(Duration::from_secs(10)).unwrap();
-            let refused = format!("{:#}", open.session.join_readiness(proof).err().unwrap());
+            let refused = format!(
+                "{:#}",
+                open.route
+                    .join(
+                        open.session,
+                        proof,
+                        &|| Ok(LIVE),
+                        &AtomicBool::new(false),
+                        |s| Witnessed::of(s, ())
+                    )
+                    .err()
+                    .unwrap()
+            );
             assert!(refused.contains(loss.refusal()), "{loss:?}: {refused}");
-            assert!(!refused.contains(JOIN_CLOSED), "{loss:?}: {refused}");
+            assert!(!refused.contains(PUBLICATION_CLOSED), "{loss:?}: {refused}");
             assert!(fixture.retired.load(Ordering::SeqCst), "{loss:?} retires");
             drop(open.route);
             assert_eq!(open.lanes.join().unwrap().after, 0, "{loss:?}");
@@ -1414,7 +1494,7 @@ fn a_lane_or_the_responder_lost_after_the_proof_fails_the_join() {
 }
 
 /// Fix 1/3 #3: the join's manager wait is bounded by the proof's cutoff, and what changes
-/// during it is an invalid proof, never `JOIN_CLOSED`: the cutoff passing while the manager
+/// during it is an invalid proof, never `PUBLICATION_CLOSED`: the cutoff passing while the manager
 /// is slow, or a duplicate record 11 queued meanwhile.
 #[test]
 fn what_changes_during_the_join_revalidation_is_an_invalid_proof() {
@@ -1457,7 +1537,19 @@ fn what_changes_during_the_join_revalidation_is_an_invalid_proof() {
             let cutoff = Instant::now()
                 + Duration::from_millis(proof.bound().cutoff_ms.saturating_sub(now_ms));
             armed.store(true, Ordering::SeqCst);
-            let refused = format!("{:#}", open.session.join_readiness(proof).err().unwrap());
+            let refused = format!(
+                "{:#}",
+                open.route
+                    .join(
+                        open.session,
+                        proof,
+                        &|| Ok(LIVE),
+                        &AtomicBool::new(false),
+                        |s| Witnessed::of(s, ())
+                    )
+                    .err()
+                    .unwrap()
+            );
             let until = bounded.lock().unwrap().expect("the join revalidated");
             assert!(
                 until <= cutoff + Duration::from_millis(5),
@@ -1469,11 +1561,227 @@ fn what_changes_during_the_join_revalidation_is_an_invalid_proof() {
                 "record after 11"
             };
             assert!(refused.contains(expected), "{expire}: {refused}");
-            assert!(!refused.contains(JOIN_CLOSED), "{expire}: {refused}");
+            assert!(!refused.contains(PUBLICATION_CLOSED), "{expire}: {refused}");
             assert!(fixture.retired.load(Ordering::SeqCst));
             drop(open.route);
             assert_eq!(open.lanes.join().unwrap().after, 0);
             drop(far);
         });
+    }
+}
+
+/// Runs the join of `open` with `proof` and `witness`; returns the refusal after the lanes
+/// saw nothing further.
+fn join_with(
+    open: Open<'_>,
+    proof: IssuerReadyProof,
+    deployment: &dyn Fn() -> Result<DeploymentNow>,
+    witness: impl FnOnce(&ActorSession) -> Result<Witnessed<()>>,
+) -> String {
+    let Open {
+        route,
+        session,
+        lanes,
+    } = open;
+    let refused = route
+        .join(session, proof, deployment, &AtomicBool::new(false), witness)
+        .err()
+        .expect("the join must refuse");
+    drop(route);
+    assert_eq!(lanes.join().unwrap().after, 0, "nothing after the refusal");
+    format!("{refused:#}")
+}
+
+#[test]
+fn a_failed_or_crossed_b2_witness_refuses_the_join_and_retires() {
+    type Cross = fn(&mut crate::service::launch::issuer_ready::Session);
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    thread::scope(|scope| {
+        let (open, proof, _far) = proven(scope, &fixture, tmp.path());
+        let refused = join_with(open, proof, &|| Ok(LIVE), |_| {
+            Err(anyhow!("B2 service witness refused: Binding"))
+        });
+        assert!(refused.contains("B2 service witness refused"), "{refused}");
+        assert!(
+            fixture.retired.load(Ordering::SeqCst),
+            "a failed P3 retires"
+        );
+    });
+
+    let crossings: [Cross; 3] = [
+        |s| s.generation += 1,
+        |s| s.enrollment[0] ^= 1,
+        |s| s.enrolled_epoch ^= 2,
+    ];
+    for cross in crossings {
+        let tmp = crate::service::application::tests::private_temp();
+        let fixture = Fixture::default();
+        thread::scope(|scope| {
+            let (open, proof, _far) = proven(scope, &fixture, tmp.path());
+            let refused = join_with(open, proof, &|| Ok(LIVE), |s| {
+                let mut other = s.readiness()?;
+                cross(&mut other);
+                Ok(Witnessed::bound_to(other, ()))
+            });
+            assert!(
+                refused.contains("B2 witness for another provisional session"),
+                "{refused}"
+            );
+            assert!(fixture.retired.load(Ordering::SeqCst));
+        });
+    }
+}
+
+#[test]
+fn a_proof_from_another_provisional_session_never_joins() {
+    if getuid().is_root() {
+        return;
+    }
+    let (one, two) = (
+        crate::service::application::tests::private_temp(),
+        crate::service::application::tests::private_temp(),
+    );
+    let (first, second) = (Fixture::default(), Fixture::default());
+    thread::scope(|scope| {
+        let (open, _own, _far) = proven(scope, &first, one.path());
+        let (other, foreign, _other_far) = proven(scope, &second, two.path());
+        let witnessed = AtomicBool::new(false);
+        let refused = join_with(open, foreign, &|| Ok(LIVE), |s| {
+            witnessed.store(true, Ordering::SeqCst);
+            Witnessed::of(s, ())
+        });
+        assert!(
+            refused.contains("issuer-ready proof for another provisional session"),
+            "{refused}"
+        );
+        assert!(
+            !witnessed.load(Ordering::SeqCst),
+            "a crossed proof refuses before the B2 witness runs"
+        );
+        assert!(first.retired.load(Ordering::SeqCst));
+        assert_eq!(other.close().after, 0);
+    });
+}
+
+#[test]
+fn a_p1_change_or_cancellation_at_the_join_refuses_after_p3() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    thread::scope(|scope| {
+        let (open, proof, _far) = proven(scope, &fixture, tmp.path());
+        let changed = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&changed);
+        let deployment = move || -> Result<DeploymentNow> {
+            Ok(if changed.load(Ordering::SeqCst) {
+                ([0; 16], 1, [11; 32])
+            } else {
+                LIVE
+            })
+        };
+        // The P1 writer epoch moves (to zero) while P3 runs: the final recheck refuses.
+        let refused = join_with(open, proof, &deployment, |s| {
+            flip.store(true, Ordering::SeqCst);
+            Witnessed::of(s, ())
+        });
+        assert!(refused.contains("writer epoch"), "{refused}");
+        assert!(fixture.retired.load(Ordering::SeqCst));
+    });
+
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    thread::scope(|scope| {
+        let (open, proof, _far) = proven(scope, &fixture, tmp.path());
+        let Open {
+            route,
+            session,
+            lanes,
+        } = open;
+        let stop = AtomicBool::new(false);
+        let refused = route
+            .join(session, proof, &|| Ok(LIVE), &stop, |s| {
+                stop.store(true, Ordering::SeqCst);
+                Witnessed::of(s, ())
+            })
+            .err()
+            .unwrap();
+        assert!(format!("{refused:#}").contains("cancelled"), "{refused:#}");
+        assert!(fixture.retired.load(Ordering::SeqCst));
+        drop(route);
+        assert_eq!(lanes.join().unwrap().after, 0);
+    });
+}
+
+#[test]
+fn a_substituted_record_refuses_the_join() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    thread::scope(|scope| {
+        let (open, proof, _far) = proven(scope, &fixture, tmp.path());
+        let path = record(tmp.path());
+        let refused = join_with(open, proof, &|| Ok(LIVE), |s| {
+            // Same bytes, another inode: the pinned named inode no longer matches.
+            let bytes = std::fs::read(&path)?;
+            let staged = path.with_extension("swap");
+            std::fs::write(&staged, &bytes)?;
+            std::fs::rename(&staged, &path)?;
+            Witnessed::of(s, ())
+        });
+        assert!(refused.contains("enrollment"), "{refused}");
+        assert!(fixture.retired.load(Ordering::SeqCst));
+    });
+}
+
+/// A real actor route with three lanes, a retained registration and an owned pair.
+/// Call the returned function after closing the session to reap the fixture actor.
+pub(in crate::service::linux_test_installed) fn join_for_publication<T>(
+    base: &Path,
+    retired: Arc<AtomicBool>,
+    retire_fails: bool,
+    witness: impl FnOnce(&ActorSession) -> Result<Witnessed<T>>,
+) -> Result<(ActorRoute, Joined<'static, T>, impl FnOnce())> {
+    let fixture = Fixture {
+        retired,
+        retire_fails,
+        ..Fixture::default()
+    };
+    let far = registration_pair(&fixture);
+    let mut open = open_pair(
+        OwnedResponder,
+        base,
+        FixturePair(std::borrow::Cow::Owned(fixture)),
+        Box::new(|_| {}),
+    );
+    let actor = thread::spawn(move || {
+        let ten = receive_ten(&far);
+        net::send(&far, &ready_for(&ten), &[]).unwrap();
+        far
+    });
+    let stop = AtomicBool::new(false);
+    let proof = open.issuer_ready(&|| Ok(LIVE), &stop)?;
+    let far = actor.join().unwrap();
+    let finish_actor = move || {
+        drop(far);
+        assert_eq!(open.lanes.join().unwrap().after, 0);
+    };
+    match open
+        .route
+        .join(open.session, proof, &|| Ok(LIVE), &stop, witness)
+    {
+        Ok(joined) => Ok((open.route, joined, finish_actor)),
+        Err(error) => {
+            // A refused join has already shut down the supervisor lanes.
+            finish_actor();
+            Err(error)
+        }
     }
 }

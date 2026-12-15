@@ -1,6 +1,6 @@
 //! Phase 2 (`issuer-ready`, records 10–11) over a fake in-memory `SOCK_SEQPACKET` wire with
 //! a fixed fake monotonic clock: the bound happy path, every refusal, retirement on every
-//! failure with cleanup errors propagated, and the always-closed join.
+//! failure with cleanup errors propagated, and the join's one-shot spend.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -434,25 +434,33 @@ fn the_cutoff_is_fresh_and_capped_by_the_open_cutoff() {
 }
 
 #[test]
-fn the_join_checks_the_proof_and_always_refuses_in_c5() {
+fn the_join_spends_only_this_sessions_unexpired_proof() {
     let rig = Rig::new();
     let mut sup = rig.sup();
     let (proof, _, _) = exchange(&rig, &mut sup, rig.act(), view(&session()));
-    let error = join_readiness(proof.unwrap(), &session(), NOW).unwrap_err();
-    assert_eq!(error.to_string(), JOIN_CLOSED);
+    let proof = proof.unwrap();
+    proof.check(&session(), NOW).unwrap();
+    let bound = *proof.bound();
+    assert_eq!(spend(proof, &session(), NOW).unwrap(), bound);
 
     let mut crossed = session();
     crossed.enrolled_epoch += 2;
-    let rig = Rig::new();
-    let mut sup = rig.sup();
-    let (proof, _, _) = exchange(&rig, &mut sup, rig.act(), view(&session()));
-    let error = join_readiness(proof.unwrap(), &crossed, NOW).unwrap_err();
-    assert!(error.to_string().contains("another provisional session"));
+    let mut other_generation = session();
+    other_generation.generation += 1;
+    for other in [crossed, other_generation] {
+        let rig = Rig::new();
+        let mut sup = rig.sup();
+        let (proof, _, _) = exchange(&rig, &mut sup, rig.act(), view(&session()));
+        let proof = proof.unwrap();
+        assert!(proof.check(&other, NOW).is_err());
+        let error = spend(proof, &other, NOW).unwrap_err();
+        assert!(error.to_string().contains("another provisional session"));
+    }
 
     let rig = Rig::new();
     let mut sup = rig.sup();
     let (proof, _, _) = exchange(&rig, &mut sup, rig.act(), view(&session()));
-    let error = join_readiness(proof.unwrap(), &session(), OPEN).unwrap_err();
+    let error = spend(proof.unwrap(), &session(), OPEN).unwrap_err();
     assert!(error.to_string().contains("expired"));
 }
 

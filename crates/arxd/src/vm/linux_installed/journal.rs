@@ -20,16 +20,19 @@ use super::{
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::linux_test_installed::protocol::Scope,
+    store::vm::VmStore,
     vm::{
         Id,
+        linux_storage::native::installed::InstalledStorageCustody,
         linux_test_admission::{
             AdmissionError, Disposition, Refusal, Result as AdmitResult,
             native::{
                 ActiveCapacityCharge, ActorSession, AttemptPhase, AttemptRecord, AttemptTransition,
                 ClosedAttemptEvidence, GuestJournal, LedgerAuthority, LocalGuestJournal,
-                ReleaseRouteKind, ReplayQuery, ReserveAttempt, ServiceWitness, closure_report,
-                seal_closure_report,
+                ReleaseRouteKind, ReplayQuery, ReserveAttempt, ServiceWitness, StorageWriterGrant,
+                closure_report, seal_closure_report,
             },
+            owner_custody::InstalledOwnerScope,
         },
     },
 };
@@ -270,12 +273,20 @@ impl GuestJournal for ActorJournalProxy {
     }
 }
 
-/// The service's guest ledger and its own ledger authority (F-3e composes it from the installed
-/// storage writer custody; without it the journal server refuses every call).
+/// The service's guest ledger and its own ledger authority: the B2-attested owner scope and
+/// the storage custody's current writer grant, read afresh for every use (ADR 0100 Step
+/// 3c-2). Without a ledger the journal server refuses every call.
 pub(crate) struct ServiceLedger {
     journal: Arc<LocalGuestJournal>,
-    auth: Box<LedgerAuthority>,
+    scope: InstalledOwnerScope,
+    grants: Arc<dyn WriterGrants>,
     live: Arc<dyn LiveAuthorization>,
+}
+
+/// The storage custody's writer grant cell: always the current writer session's grant, written
+/// only by the custody thread. A withdrawn or unhealthy writer refuses.
+pub(in crate::vm) trait WriterGrants: Send + Sync {
+    fn current(&self) -> AdmitResult<StorageWriterGrant>;
 }
 
 /// The service's live authorization of its pair's generation (ADR 0101 A.5): one journal
@@ -308,26 +319,86 @@ impl LiveAuthorization for AlwaysLive {
     }
 }
 
+/// A test ledger's fixed authority's writer grant.
+#[cfg(test)]
+struct FixedGrant(Box<LedgerAuthority>);
+
+#[cfg(test)]
+impl WriterGrants for FixedGrant {
+    fn current(&self) -> AdmitResult<StorageWriterGrant> {
+        Ok(self.0.storage_writer)
+    }
+}
+
 impl ServiceLedger {
-    /// The installed storage writer custody (F-3e) is the production producer of the journal
-    /// and authority; until it lands only tests compose a ledger.
+    /// P3 (ADR 0100 Decision 2 and 3): the B2 service witness of the accepted `session`, then
+    /// the matching nonzero P1 writer epoch, and only then the custody's writer grants and
+    /// the store's guest journal. Every journal effect is serialized with `live`.
+    ///
+    /// # Errors
+    ///
+    /// A refused witness, a missing or mismatched P1 writer epoch (no grant or journal is
+    /// touched), unavailable writer grants or journal.
+    pub(crate) fn attested(
+        session: &crate::service::linux_test_installed::ActorSession,
+        store: Arc<VmStore>,
+        custody: &InstalledStorageCustody,
+        live: Arc<dyn LiveAuthorization>,
+    ) -> anyhow::Result<Self> {
+        let scope = InstalledOwnerScope::attest_accepted(session)
+            .map_err(|refusal| anyhow::anyhow!("B2 service witness refused: {refusal:?}"))?;
+        let epoch = scope.identity().writer_epoch;
+        anyhow::ensure!(
+            epoch != [0; 16] && custody.writer_epoch_id() == Some(epoch),
+            "missing or mismatched P1 writer epoch"
+        );
+        let grants = custody.writer_grants()?;
+        let journal: Arc<LocalGuestJournal> = Arc::new(
+            LocalGuestJournal::new(store)
+                .map_err(|refusal| anyhow::anyhow!("guest journal: {refusal:?}"))?,
+        );
+        Ok(Self::with_grants(journal, &scope, grants, live))
+    }
+
+    /// A ledger over `journal` whose authority is `scope` with the writer `grants`' current
+    /// grant at each use.
+    pub(in crate::vm) fn with_grants(
+        journal: Arc<LocalGuestJournal>,
+        scope: &InstalledOwnerScope,
+        grants: Arc<dyn WriterGrants>,
+        live: Arc<dyn LiveAuthorization>,
+    ) -> Self {
+        Self {
+            journal,
+            scope: *scope,
+            grants,
+            live,
+        }
+    }
+
+    /// A fixed-authority test ledger.
     #[cfg(test)]
     pub(in crate::vm) fn new(journal: Arc<LocalGuestJournal>, auth: Box<LedgerAuthority>) -> Self {
         Self::authorized(journal, auth, Arc::new(AlwaysLive))
     }
 
-    /// A ledger whose every journal effect is serialized with `live`.
+    /// A fixed-authority test ledger whose every journal effect is serialized with `live`.
     #[cfg(test)]
     pub(in crate::vm) fn authorized(
         journal: Arc<LocalGuestJournal>,
         auth: Box<LedgerAuthority>,
         live: Arc<dyn LiveAuthorization>,
     ) -> Self {
-        Self {
-            journal,
-            auth,
-            live,
-        }
+        let scope = auth.scope;
+        Self::with_grants(journal, &scope, Arc::new(FixedGrant(auth)), live)
+    }
+
+    /// The service's authority now: the attested scope with the current writer grant.
+    fn auth(&self) -> AdmitResult<LedgerAuthority> {
+        Ok(LedgerAuthority {
+            scope: self.scope,
+            storage_writer: self.grants.current()?,
+        })
     }
 }
 
@@ -432,7 +503,7 @@ impl GuestJournalServer {
         q: &ReplayQuery,
         boot: &BootIdentity,
     ) -> AdmitResult<Option<AttemptPhase>> {
-        let rec = self.ledger.journal.read_attempt(q, &self.ledger.auth)?;
+        let rec = self.ledger.journal.read_attempt(q, &self.ledger.auth()?)?;
         Ok(rec.filter(|r| r.boot == *boot).map(|r| r.phase))
     }
 
@@ -451,7 +522,7 @@ impl GuestJournalServer {
         candidates.iter().any(|q| {
             served.check().is_ok()
                 && matches!(
-                    self.ledger.journal.read_attempt(q, &self.ledger.auth),
+                    self.ledger.auth().and_then(|auth| self.ledger.journal.read_attempt(q, &auth)),
                     Ok(Some(rec)) if rec.boot == q.boot
                         && (rec.installation, rec.operation_id()) == (target.0, target.1)
                 )
@@ -495,10 +566,11 @@ impl GuestJournalServer {
                 }
                 self.remember(&q);
                 served.check()?;
+                let auth = self.ledger.auth()?;
                 let rec = self
                     .ledger
                     .journal
-                    .read_attempt(&q, &self.ledger.auth)?
+                    .read_attempt(&q, &auth)?
                     .ok_or(Refusal::CleanupUnconfirmed)?;
                 served.check()?;
                 let (leaf, pidfd) = self
@@ -513,7 +585,7 @@ impl GuestJournalServer {
                 };
                 let mut session = self.session.lock().map_err(|_| Refusal::Hierarchy)?;
                 served.check()?;
-                let current = self.ledger.auth.scope.identity();
+                let current = auth.scope.identity();
                 let ev =
                     seal_closure_report(&mut session, route, &report, &rec, &current, &witness)?;
                 AttemptTransition::MarkClosed(route, Box::new(ev))
@@ -529,7 +601,7 @@ impl GuestJournalServer {
         r: wire::WireReserve,
         leaf: OwnedFd,
     ) -> AdmitResult<JournalReply> {
-        let (j, a) = (&self.ledger.journal, &*self.ledger.auth);
+        let (j, a) = (&self.ledger.journal, &self.ledger.auth()?);
         let r = reserve(r)?;
         if !served.names(&r.query.boot) {
             return Err(Refusal::Binding);
@@ -561,7 +633,7 @@ impl GuestJournalServer {
         (target, reconcile, tr): ((Id, Id, i64), bool, WireTransition),
         pidfd: Option<OwnedFd>,
     ) -> AdmitResult<JournalReply> {
-        let (j, a) = (&self.ledger.journal, &*self.ledger.auth);
+        let (j, a) = (&self.ledger.journal, &self.ledger.auth()?);
         if !self.serves(served, target) {
             return Err(Refusal::Binding);
         }
@@ -607,7 +679,10 @@ impl GuestJournalServer {
         if !roles_match(&call, fds.len()) {
             return JournalReply::Refused;
         }
-        let (j, a) = (&self.ledger.journal, &*self.ledger.auth);
+        let Ok(auth) = self.ledger.auth() else {
+            return JournalReply::Refused;
+        };
+        let (j, a) = (&self.ledger.journal, &auth);
         let outcome = match call {
             JournalCall::Replay(q) => query(q)
                 .inspect(|q| self.remember(q))

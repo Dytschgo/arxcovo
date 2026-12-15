@@ -60,7 +60,11 @@ use std::{
 const QUALIFY_BUDGET: Duration = Duration::from_mins(2);
 
 /// The enrolled session, its grant registry and the heartbeat's stop flag.
-type SessionParts = (Arc<ActorSession>, Arc<GrantRegistry>, Arc<AtomicBool>);
+type SessionParts = (
+    Arc<ActorSession<'static>>,
+    Arc<GrantRegistry>,
+    Arc<AtomicBool>,
+);
 
 /// The sealed golden the enrollment binds: `(template id, generation, recipe id, digest)`.
 type GoldenPins = (Id, Id, String, [u8; 32]);
@@ -69,7 +73,7 @@ pub(crate) struct NativeInstalledEffects {
     enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
     clock: Arc<PairedClock>,
     rpc: Arc<dyn ActorRpc>,
-    session: OnceLock<SessionParts>,
+    session: Mutex<Option<SessionParts>>,
     listener: Mutex<Option<ActorRoute>>,
     route: Option<StagedRoute>,
     golden: GoldenPins,
@@ -114,7 +118,7 @@ impl NativeInstalledEffects {
             enrollment,
             clock,
             rpc,
-            session: OnceLock::new(),
+            session: Mutex::new(None),
             listener: Mutex::new(None),
             route: None,
             golden,
@@ -241,7 +245,11 @@ impl InstalledTestEffects for NativeInstalledEffects {
     }
 
     fn grant_registry(&self) -> Option<Arc<GrantRegistry>> {
-        self.session.get().map(|(_, grants, _)| grants.clone())
+        self.session
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|(_, grants, _)| grants.clone())
     }
 
     /// Reads the sealed golden back from the private VM ledger against the staged pins, through
@@ -288,20 +296,12 @@ impl InstalledTestEffects for NativeInstalledEffects {
 
     fn bind_route(
         &self,
-        _: &VmController<InstalledClock>,
+        controller: &VmController<InstalledClock>,
         _: &InstalledScope,
         stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         if let Some(route) = &self.route {
-            let (parts, listener) = route.accept(self, stop)?;
-            // Refuse guest work until P3 supplies the ledger and qualifier inputs.
-            self.session
-                .set(parts)
-                .map_err(|_| anyhow::anyhow!("actor route already bound"))?;
-            *self
-                .listener
-                .lock()
-                .map_err(|_| anyhow::anyhow!("actor listener lock"))? = Some(listener);
+            route.accept(self, controller, stop)?;
         }
         Ok(())
     }
@@ -312,9 +312,14 @@ impl InstalledTestEffects for NativeInstalledEffects {
             .lock()
             .map_err(|_| anyhow::anyhow!("actor listener lock"))?;
         if let Some(listener) = listener.as_mut() {
-            if let Some((session, grants, stop)) = self.session.get() {
+            if let Some((session, grants, stop)) = self
+                .session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
                 stop.store(true, Ordering::SeqCst);
-                let _ = session.revoke(grants);
+                let _ = session.revoke(&grants);
                 session.close();
             }
             listener.retire()?;

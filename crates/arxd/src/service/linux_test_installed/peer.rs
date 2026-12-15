@@ -24,8 +24,9 @@
 //! - [`check_actor_peer`] / [`check_supervisor_peer`] are the per-lane role tables.
 //! - [`grant_request`], [`auth_reply`] and [`payload_fault`] fix the `ARXAUTH1` framing
 //!   (33-byte request, 177-byte reply). The child verb stays closed in production.
-//! - [`join_issuer_ready`] always refuses: after C5's `issuer-ready` acknowledgement the join
-//!   still needs PR D's `attest_accepted`.
+//! - [`join_issuer_ready`] always refuses: after C5's `issuer-ready` acknowledgement the
+//!   supervisor's PR D join needs its `attest_accepted` witness, and TEST publication stays
+//!   independently closed.
 //!
 //! The Linux kernel paths (credential-aware streams, the registered pair and link, the
 //! manager query and the self-censuses) live in the `wire` and `registered` children. Every
@@ -679,13 +680,13 @@ pub(crate) fn supervisor_pins(status: &str) -> Option<(String, u64)> {
 }
 
 /// The actor's side of the closed join: after its `issuer-ready` acknowledgement (C5,
-/// records 10–11) the provisional session still needs PR D's B2 service witness
-/// (`attest_accepted`). Neither side reaches dispatch, the actor slot, guest or control
-/// workers, the grants registry, the heartbeat or the journal.
+/// records 10–11) the supervisor joins it with its B2 service witness (PR D), but TEST
+/// publication stays independently closed, so the actor never reaches dispatch, guest or
+/// control workers, the grants registry, the heartbeat or the journal.
 ///
 /// # Errors
 ///
 /// Always.
 pub(crate) fn join_issuer_ready() -> anyhow::Result<()> {
-    anyhow::bail!(crate::service::launch::issuer_ready::JOIN_CLOSED)
+    anyhow::bail!(crate::service::launch::issuer_ready::PUBLICATION_CLOSED)
 }

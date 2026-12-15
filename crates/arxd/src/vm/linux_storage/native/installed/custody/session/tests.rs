@@ -8,6 +8,7 @@ use crate::vm::linux_storage::{
 };
 
 mod composed;
+mod grant_cell;
 pub(super) mod p1;
 mod qualification;
 mod settlement;

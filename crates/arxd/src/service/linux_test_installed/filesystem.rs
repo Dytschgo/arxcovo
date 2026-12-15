@@ -230,6 +230,12 @@ impl Acl {
     }
 }
 
+/// The exact `system.posix_acl_access` bytes of a published enrollment record for the
+/// enrolled `owner` UID (the B2 service witness compares them independently).
+pub(crate) fn record_acl(owner: u32) -> [u8; 44] {
+    Acl::Record.entries(owner)
+}
+
 fn verify_ancestry(path: &Path, held: &[File]) -> Result<()> {
     let named = root_ancestry(path)?;
     ensure!(
@@ -325,6 +331,18 @@ impl OwnerRuntime {
 pub(super) struct PublishedEnrollment {
     pin: File,
     bytes: [u8; ENROLLMENT_LEN],
+}
+
+impl PublishedEnrollment {
+    /// A duplicate of the published record's pinned inode.
+    pub(super) fn pin(&self) -> Result<std::os::fd::OwnedFd> {
+        Ok(self.pin.try_clone()?.into())
+    }
+
+    /// The exact bytes `publish` wrote.
+    pub(super) fn bytes(&self) -> [u8; ENROLLMENT_LEN] {
+        self.bytes
+    }
 }
 
 pub(super) struct ListenerCustody {
@@ -679,6 +697,11 @@ impl ListenerCustody {
             let _ = fs::unlinkat(&self.installed, name.as_str(), AtFlags::empty());
         }
         result
+    }
+
+    /// A duplicate of the held installed root directory.
+    pub(super) fn installed_root(&self) -> Result<std::os::fd::OwnedFd> {
+        Ok(self.installed.try_clone()?.into())
     }
 
     pub(super) fn verify_enrollment(&self, enrollment: &PublishedEnrollment) -> Result<()> {

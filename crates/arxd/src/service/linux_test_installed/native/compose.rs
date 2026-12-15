@@ -1,10 +1,18 @@
-//! Staged TEST composition. P0 qualifies storage, P1 binds its writer, and P2
-//! accepts the authenticated actor. Linux paths are **unverified on real hardware**.
+//! Staged TEST composition. P0 qualifies storage, P1 binds its writer, P2 accepts the
+//! authenticated actor, and the dual-proof join (D2-2 PR D) spends the issuer-ready proof
+//! with P3: the B2 service witness, the attested ledger and journal server, the custody
+//! qualifier and a refreshed admission witness, all before any slot, qualifier, grant
+//! registry, heartbeat, route journal or session publication. Production launch stays
+//! closed by `require_actor_launch()` first, and TEST publication stays independently
+//! closed ([`PUBLICATION_CLOSED`]). Linux paths are **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
     super::{
-        authority::{ActorRoute, DeploymentNow, RouteConfig, with_cleanup},
+        authority::{
+            ActorRoute, DeploymentNow, Joined, OwnedResponder, RouteConfig, Witnessed, both,
+            with_cleanup,
+        },
         clock::{KernelClock, PairedClock},
         grants::{self, GrantKind, GrantRegistry},
         peer::registered::PairAuthority,
@@ -12,14 +20,15 @@ use super::{
         runtime::InstalledTestEffects,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
-    NativeInstalledEffects, SessionParts,
+    ActorSession, InstalledClock, LiveWitnesses, NativeInstalledEffects, QualifierCustody,
+    SessionParts, VmController,
     actor_slot::ActorSlot,
     deployment::{StagedDeployment, profile_pins, qualify_storage},
 };
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::{
-        launch::LaunchPins,
+        launch::{LaunchPins, issuer_ready::PUBLICATION_CLOSED},
         layout::Layout,
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
@@ -27,13 +36,17 @@ use crate::{
         unix::bootstrap::require_actor_launch,
     },
     vm::linux_installed::{
-        ActorBackendProxy, ActorRpc, GrantIssuer, LeafRegistry, guest_journal_server,
+        ActorBackendProxy, ActorRpc, GrantIssuer, JournalServer, LeafRegistry, LedgerView,
+        LiveAuthorization, ServiceLedger, guest_journal_server,
     },
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const RUN_BASE: &str = "/run/arxcovo";
@@ -162,13 +175,14 @@ impl StagedRoute {
     pub(super) fn accept(
         &self,
         effects: &NativeInstalledEffects,
+        controller: &VmController<InstalledClock>,
         opening_stop: &Arc<AtomicBool>,
-    ) -> Result<(SessionParts, ActorRoute)> {
+    ) -> Result<()> {
         let state = effects
             .qualifier_dir
             .parent()
             .context("installation state directory")?;
-        let (mut route, boot, pair) =
+        let (mut route, boot, mut pair) =
             bind_actor_route(Path::new(RUN_BASE), state, &effects.clock, || {
                 let d = self.deployment.current(None)?;
                 let pair = registered_pair(&d.launch)?;
@@ -178,38 +192,44 @@ impl StagedRoute {
             let d = self.deployment.current(None)?;
             Ok((d.writer_epoch, d.policy_generation, d.workload_policy))
         };
-        // Provisional P2 publication over the registered pair, Phase 2 (`issuer-ready`,
-        // records 10–11) over its retained registration channel, then the join, which needs
-        // PR D's B2 service witness and always refuses in C5: nothing below runs in C5. The
-        // refusal carries every cleanup outcome (responder, pair, listener).
-        let joined = std::thread::scope(|scope| {
-            route.accept_registered(scope, pair, &deployment, opening_stop, |mut provisional| {
-                let ready = route.issuer_ready(&mut provisional, &deployment, opening_stop)?;
-                provisional.join_readiness(ready)
-            })
-        });
-        let session = match joined {
-            Ok(session) => Arc::new(session),
+        let live = match pair.live_authorization() {
+            Ok(live) => live,
             Err(error) => {
-                let listener = route
-                    .retire()
-                    .context("listener cleanup incomplete after actor refusal");
-                return Err(with_cleanup(error, listener));
+                let cleanup = both(pair.retire(), route.retire());
+                return Err(with_cleanup(error, cleanup));
             }
         };
-        self.slot.bind(session.clone())?;
-        let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
-        let stop = Arc::new(AtomicBool::new(false));
-        // Step 3c-2 supplies the attested ledger. This server refuses every nested request.
-        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
-        effects.live.bind_route_journal(guest_journal_server(
-            session.invocation(),
+        let inputs = P3Inputs {
+            effects,
+            controller,
+            custody: Arc::clone(self.deployment.custody()),
+            live,
             boot,
-            None,
-            leaves,
-        ))?;
-        session.spawn_heartbeat(Arc::clone(&grants), Arc::clone(&stop))?;
-        Ok(((session, grants, stop), route))
+        };
+        // Provisional P2 publication over the registered pair, Phase 2 (`issuer-ready`,
+        // records 10–11) over its retained registration channel, then the dual-proof join:
+        // the proof is spent only with the B2 witness and P3 of the same session.
+        let joined = route.accept_registered(
+            OwnedResponder,
+            pair,
+            &deployment,
+            opening_stop,
+            |mut provisional| {
+                let ready = route.issuer_ready(&mut provisional, &deployment, opening_stop)?;
+                route.join(provisional, ready, &deployment, opening_stop, |session| {
+                    Witnessed::of(session, inputs.prove(session)?)
+                })
+            },
+        );
+        let joined = joined.map_err(|error| with_cleanup(error, route.retire()))?;
+        publish(
+            effects,
+            &self.slot,
+            route,
+            joined,
+            publication_gate,
+            heartbeat,
+        )
     }
 
     fn route_config(&self, effects: &NativeInstalledEffects) -> Result<RouteConfig> {
@@ -218,7 +238,14 @@ impl StagedRoute {
             d.writer_epoch != [0; 16],
             "storage writer must bind before the actor route"
         );
-        ensure!(effects.session.get().is_none(), "actor route already bound");
+        ensure!(
+            effects
+                .session
+                .lock()
+                .map_err(|_| anyhow!("actor session lock"))?
+                .is_none(),
+            "actor route already bound"
+        );
         let enrollment = &effects.enrollment;
         let (installation, _) = self.deployment.stage().host();
         let boot = witness::host_boot_id()?;
@@ -238,14 +265,156 @@ impl StagedRoute {
     }
 }
 
+/// P3 of one joined session: the attested ledger's journal server and the custody
+/// qualifier and the refreshed admission sample. Nothing in it is published yet.
+struct P3 {
+    admission: LiveWitnesses,
+    journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
+    qualifier: Arc<dyn QualifierCustody>,
+}
+
+/// What P3 needs besides the assembled session.
+struct P3Inputs<'a> {
+    effects: &'a NativeInstalledEffects,
+    controller: &'a VmController<InstalledClock>,
+    custody: Arc<crate::vm::linux_storage::native::installed::InstalledStorageCustody>,
+    live: Arc<dyn LiveAuthorization>,
+    boot: [u8; 16],
+}
+
+impl P3Inputs<'_> {
+    /// `attest_accepted` (inside the attested ledger, with the matching nonzero P1 writer
+    /// epoch before any grant or ledger), the journal server over that ledger, the custody
+    /// qualifier and its inputs, then a freshly acquired admission witness must still hold.
+    /// The actor slot is still unbound, so this invokes no actor RPC and runs no
+    /// qualification.
+    fn prove(self, session: &ActorSession) -> Result<P3> {
+        let ledger = ServiceLedger::attested(
+            session,
+            self.controller.share_native_store(),
+            &self.custody,
+            self.live,
+        )?;
+        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
+        let journal = guest_journal_server(session.invocation(), self.boot, Some(ledger), leaves);
+        let qualifier = self.custody.qualifier(&self.effects.qualifier_dir)?;
+        P3::refresh(self.effects, journal, qualifier)
+    }
+}
+
+/// TEST publication stays closed, independently of the production launch gate, until the
+/// Step 5 shipping credential-history and deployment checks exist.
+fn publication_gate() -> Result<()> {
+    Err(anyhow!(PUBLICATION_CLOSED))
+}
+
+impl P3 {
+    fn refresh(
+        effects: &NativeInstalledEffects,
+        journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
+        qualifier: Arc<dyn QualifierCustody>,
+    ) -> Result<Self> {
+        let admission = effects.acquire(Phase::Admission, None)?;
+        ensure!(
+            admission.writer_identity != [0; 32],
+            "P3 writer identity missing"
+        );
+        Ok(Self {
+            admission,
+            journal,
+            qualifier,
+        })
+    }
+}
+
+/// Keep the listener local until the gate, all locks and heartbeat startup succeed.
+/// Every refusal retires both the joined pair and the listener, reporting both outcomes.
+fn publish(
+    effects: &NativeInstalledEffects,
+    slot: &ActorSlot,
+    route: ActorRoute,
+    joined: Joined<'static, P3>,
+    gate: impl FnOnce() -> Result<()>,
+    start: impl FnOnce(&SessionParts) -> Result<()>,
+) -> Result<()> {
+    let session = Arc::new(joined.session);
+    let mut route = Some(route);
+    let result = gate().and_then(|()| {
+        let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
+        let parts = (
+            Arc::clone(&session),
+            grants,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let result = commit(effects, slot, &mut route, &parts, joined.witness, start);
+        if result.is_err() {
+            parts.2.store(true, Ordering::SeqCst);
+            parts.1.close();
+        }
+        result
+    });
+    result.map_err(|error| {
+        let closed = session.close_checked();
+        let retired = route.as_mut().map_or(Ok(()), ActorRoute::retire);
+        with_cleanup(error, both(closed, retired))
+    })
+}
+
+fn heartbeat((actor, grants, stop): &SessionParts) -> Result<()> {
+    actor.spawn_heartbeat(Arc::clone(grants), Arc::clone(stop))
+}
+
+/// The journal is the sole irreversible, fallible write. The slot and every other
+/// reader stay locked through that write. On refusal no value (including P0) changed.
+fn commit(
+    effects: &NativeInstalledEffects,
+    slot: &ActorSlot,
+    route: &mut Option<ActorRoute>,
+    parts: &SessionParts,
+    p3: P3,
+    start: impl FnOnce(&SessionParts) -> Result<()>,
+) -> Result<()> {
+    let mut listener = effects
+        .listener
+        .lock()
+        .map_err(|_| anyhow!("actor listener lock"))?;
+    ensure!(
+        listener.is_none() && route.is_some(),
+        "actor listener already bound"
+    );
+    let mut session = effects
+        .session
+        .lock()
+        .map_err(|_| anyhow!("actor session lock"))?;
+    ensure!(session.is_none(), "actor route already bound");
+    let mut qualifier = effects
+        .qualifier
+        .lock()
+        .map_err(|_| anyhow!("qualifier lock"))?;
+    ensure!(qualifier.is_none(), "qualifier already bound");
+    let mut cached = effects
+        .last_good
+        .lock()
+        .map_err(|_| anyhow!("admission cache lock"))?;
+    slot.bind_after(parts.0.clone(), || {
+        start(parts)?;
+        effects.live.bind_route_journal(p3.journal)?;
+        *session = Some(parts.clone());
+        *qualifier = Some(p3.qualifier);
+        *cached = p3.admission;
+        *listener = route.take();
+        Ok(())
+    })
+}
+
 /// The registered M1 pair the route accepts. Stage v3 carries only the typed relative leaf,
 /// which is never a cgroup path, prefix or peer identity. Only a completed C2 registration
-/// (held leaf, birth pidfd and launch ID) is a pair, and D2-2 C5 composes it; until then
-/// none qualifies. Production launch is already closed ahead of this.
+/// (held leaf, birth pidfd and launch ID) is a pair; none qualifies until Step 3e replaces
+/// the closed launch gate. Production launch is already closed ahead of this.
 fn registered_pair(launch: &LaunchPins) -> Result<Box<dyn PairAuthority>> {
     ensure!(launch.coherent(), "stage launch tuple is incoherent");
     Err(anyhow!(
-        "no registered M1 pair for {} until D2-2 C5",
+        "no registered M1 pair for {} until Step 3e",
         launch.actor_leaf.as_str()
     ))
 }
@@ -309,10 +478,13 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "no registered M1 pair for actor/process until D2-2 C5"
+            "no registered M1 pair for actor/process until Step 3e"
         );
         let mut wrong = launch;
         wrong.launch_closure[0] ^= 1;
         assert!(registered_pair(&wrong).is_err());
     }
 }
+
+#[cfg(test)]
+mod publication;

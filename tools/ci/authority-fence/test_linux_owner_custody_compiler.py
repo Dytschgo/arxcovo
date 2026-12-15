@@ -55,7 +55,11 @@ IMPORT_PORTABLE = [
     ("fixtures_absent", {"E0432", "E0603"}, f"{MOD}::fixtures as _F1", f"use {MOD}::fixtures as _F1;"),
 ]
 ADM = "crate::vm::linux_test_admission::native"
+INSTALLED = "crate::service::linux_test_installed"
 IMPORT_LINUX = [
+    ("service_mod_private", {"E0603"}, "service", f"use {MOD}::service as _S;"),
+    ("service_probe_ctor", {"E0603"}, "service", f"use {MOD}::service::ServiceScopeProbe as _Probe;"),
+    ("session_mod_private", {"E0603"}, "session", f"use {INSTALLED}::session as _M;"),
     ("native_mod_private", {"E0603"}, "native", f"use {MOD}::native as _N1;"),
     ("persisted_closure_private", {"E0603"}, "closure", f"use {ADM}::closure::Closure as _N2;"),
 ] + P.IMPORT + F3.IMPORT
@@ -77,6 +81,9 @@ TRAIT_AND_CALL_PORTABLE = [
     ("scope_tuple_field", {"E0616"}, "0", set(), "pub fn _m5(s: InstalledOwnerScope) { let _ = s.0; }"),
 ]
 TRAIT_AND_CALL_LINUX = [
+    ("attest_accepted_fabricated", {"E0308"}, "&id", set(), "pub fn _b2_fake(id: ScopeIdentity) { let _ = InstalledOwnerScope::attest_accepted(&id); }"),
+    ("session_assemble_private", {"E0624"}, "assemble", set(), f"pub fn _b2_build() {{ let _ = {INSTALLED}::ActorSession::assemble; }}"),
+    ("session_field_private", {"E0616"}, "pidfd", set(), f"pub fn _b2_field(s: &{INSTALLED}::ActorSession) {{ let _ = &s.pidfd; }}"),
     ("open_installed_fabricated_scope", {"E0308"}, "id", set(), "pub fn _m6(id: ScopeIdentity, a: &std::os::unix::net::UnixStream) { let _ = InstalledIssuer::open_installed(id, a); }"),
     ("issuer_test_ctor_absent", {"E0599"}, "from_parts", set(), "pub fn _m7() { let _ = InstalledIssuer::from_parts; }"),
     ("receipt_ctor_private", {"E0624"}, "new", set(), "pub fn _m8() { let _ = ChildClosureReceipt::new; }"),

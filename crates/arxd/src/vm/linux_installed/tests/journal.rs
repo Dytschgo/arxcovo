@@ -782,3 +782,49 @@ fn a_nested_transition_runs_only_at_its_frame_revision_before_a_cutoff_that_surv
     assert!(matches!(step, JournalReply::Refused));
     assert!(matches!(fx.reserve(vec![fx.leaf()]), JournalReply::Refused));
 }
+
+/// A writer grant cell the test turns over: `None` is a withdrawn writer.
+struct TurnedOver(std::sync::Mutex<Option<StorageWriterGrant>>);
+
+impl WriterGrants for TurnedOver {
+    fn current(&self) -> AdmitResult<StorageWriterGrant> {
+        self.0.lock().unwrap().ok_or(Refusal::Binding)
+    }
+}
+
+#[test]
+fn the_ledger_reads_the_current_writer_grant_at_every_use() {
+    let state = private_temp();
+    let store = Arc::new(VmStore::open(state.path(), NOW_MS).unwrap());
+    seed_writer(&store, 1, WRITER_BINDING_1);
+    let auth = make_authority(1, WRITER_BINDING_1);
+    let grants = Arc::new(TurnedOver(std::sync::Mutex::new(Some(auth.storage_writer))));
+    let journal = Arc::new(LocalGuestJournal::new(store.clone()).unwrap());
+    let ledger =
+        ServiceLedger::with_grants(journal, &auth.scope, grants.clone(), Arc::new(AlwaysLive));
+    let id = auth.scope.identity();
+    let leaves = Arc::new(LeafRegistry::new(std::process::id()));
+    let server = GuestJournalServer::new(ledger, leaves, id.actor.id, id.boot);
+    let charge = || -> JournalReply {
+        let body = serde_json::to_vec(&JournalCall::Charge(INSTALLATION)).unwrap();
+        serde_json::from_slice(&server.serve(&Scope::default(), later(), &body, Vec::new()))
+            .unwrap()
+    };
+    assert!(matches!(charge(), JournalReply::Charge(None)));
+    // P1 writer turnover: the store names writer 2 while the cell still holds writer 1.
+    seed_writer(&store, 2, [0xbb; 32]);
+    assert!(matches!(charge(), JournalReply::Refused), "stale grant");
+    *grants.0.lock().unwrap() = Some(StorageWriterGrant {
+        binding: [0xbb; 32],
+        epoch: 2,
+    });
+    assert!(
+        matches!(charge(), JournalReply::Charge(None)),
+        "the next use reads the new writer"
+    );
+    *grants.0.lock().unwrap() = None;
+    assert!(
+        matches!(charge(), JournalReply::Refused),
+        "withdrawn writer"
+    );
+}
