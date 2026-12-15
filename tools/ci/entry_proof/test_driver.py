@@ -82,6 +82,8 @@ class Driver(unittest.TestCase):
         self.assertEqual(const("DONE").encode("ascii"), protocol.DONE)
         self.assertEqual(const("ACK").encode("ascii"), protocol.ACK)
         self.assertEqual(const("SCHEMA"), evidence.SCHEMA)
+        exchange = flat(WITNESS).split('jobj(&[("candidate",')[1].split("])")[0]
+        self.assertEqual(["candidate", *re.findall(r'\("([a-z_]+)",', exchange)], list(evidence.EXCHANGE_KEYS))
 
     def test_guest_paths_and_vectors(self):
         self.assertEqual(const("ARXD"), "/" + rootfs.ARXD)

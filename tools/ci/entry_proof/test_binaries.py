@@ -213,7 +213,9 @@ class Build(unittest.TestCase):
                     self.assertEqual(argv[-1], "filter_test::unprivileged_reader_cannot_claim_a_dump")
                     self.assertIn("sys::tests::partial_attach_drains_stops_before_retry", argv)
                     self.assertIn("witness::tests::bus_frames_cannot_claim_the_exchange", argv)
-                    return "test result: ok. 6 passed; 0 failed; 0 ignored;"
+                    self.assertIn("witness::tests::teardown_requires_terminal_confirmation", argv)
+                    self.assertIn("witness::teardown::unexpected_or_missing_terminal_status_fails", argv)
+                    return "test result: ok. 11 passed; 0 failed; 0 ignored;"
                 if "--metadata" in argv:
                     checks.append((argv[-3].name, argv[-1].name))
                 if "--role-gate" in argv:

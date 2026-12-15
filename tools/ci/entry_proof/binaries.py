@@ -499,6 +499,11 @@ def build(job, deadline_ns, *, sizing=False):
                      "witness::tests::early_clone_stop_uses_thread_group",
                      "witness::tests::bus_frames_cannot_claim_the_exchange",
                      "witness::tests::reply_requires_observed_send",
+                     "witness::tests::teardown_requires_terminal_confirmation",
+                     "witness::teardown::only_candidate_siblings_after_leader_exit_group_three",
+                     "witness::teardown::incomplete_exchange_never_defers_esrch",
+                     "witness::teardown::teardown_cannot_erase_an_unexpected_receive_or_close",
+                     "witness::teardown::unexpected_or_missing_terminal_status_fails",
                      "filter_test::unprivileged_reader_cannot_claim_a_dump")
             result = stock.run([control, "--test-threads=1", "--exact", *cases],
                                first, work, deadline_ns, capture=True)

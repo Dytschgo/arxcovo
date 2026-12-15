@@ -65,7 +65,8 @@ def disagreement():
                 sent=224, send_calls=1, sent_at=start+300, shutdown_at=start+400, closed_at=0,
                 client_tid=201, client_fd=8, received=224, received_at=start+500, eof_at=start+600, rechecks=2, client_closed_at=start+700)
     b.update(activation=a, exchange=dict(candidate=f["exec_main_pid"], census=[150], attempts=1,
-             threads_seen=3, stops=400, unknown=0, lost=False, overflow=False, detached=True,
+             threads_seen=3, stops=400, unknown=0, client_teardown_esrch=0,
+             lost=False, overflow=False, detached=True,
              connections=[conn]))
     return b
 
@@ -722,6 +723,31 @@ class Differential(unittest.TestCase):
             b["activation"]["receipt"] = receipt.replace(old, new)
             with self.assertRaises(ProofError):
                 evaluate(passing(), b)
+
+    def test_teardown_count_is_a_required_u64(self):
+        for value in (None, True, -1, 1 << 64, "1"):
+            b = disagreement()
+            if value is None:
+                del b["exchange"]["client_teardown_esrch"]
+            else:
+                b["exchange"]["client_teardown_esrch"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ProofError, "^summary exchange$"):
+                evidence.parse(raw(b), SECOND, "B")
+
+    def test_teardown_never_excuses_a_witness_failure(self):
+        b = disagreement()
+        b["exchange"].update(client_teardown_esrch=1, stops=12)
+        self.assertEqual(evaluate(passing(), b), evaluate(passing()))
+        for key, value in dict(detached=False, lost=True, overflow=True, unknown=1, stops=11).items():
+            bad = copy.deepcopy(b)
+            bad["exchange"][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ProofError, f"^boot B exchange {key}$"):
+                evaluate(passing(), bad)
+        for key, value in dict(received=223, eof_at=0, rechecks=1, client_closed_at=0).items():
+            bad = copy.deepcopy(b)
+            bad["exchange"]["connections"][0][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ProofError, "^boot B exchange completed$"):
+                evaluate(passing(), bad)
 
     def test_exchange_requires_matching_reply_eof_within_activation(self):
         self.mutations(lambda a, b: b["exchange"], dict(candidate=10, connections=[], stops=0,

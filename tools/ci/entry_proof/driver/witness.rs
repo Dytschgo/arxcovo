@@ -17,7 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
 use crate::sys::{
-    PTRACE_DETACH, PTRACE_EVENT_CLONE, PTRACE_GET_SYSCALL_INFO, PTRACE_GETEVENTMSG,
+    ESRCH, PTRACE_DETACH, PTRACE_EVENT_CLONE, PTRACE_GET_SYSCALL_INFO, PTRACE_GETEVENTMSG,
     PTRACE_INTERRUPT, PTRACE_O_TRACECLONE, PTRACE_SYSCALL, SIGTRAP, SYS_CLOSE,
     SYS_INOTIFY_ADD_WATCH, SYS_INOTIFY_INIT1, SYS_POLL, SYS_READ, SYS_RT_SIGPROCMASK,
     SYS_SIGNALFD4, decimal, exited, monotonic_us, ptrace, seize_stopped, status_fields, syscall4,
@@ -174,6 +174,9 @@ pub(crate) struct Witness {
     pid: i32,
     candidate: u64,
     clients: BTreeSet<i32>,
+    leader_exiting: bool,
+    exiting_siblings: BTreeSet<i32>,
+    client_teardown_esrch: u64,
     signals: i32,
     census: Vec<i32>,
     attempts: u32,
@@ -223,6 +226,9 @@ impl Witness {
             pid: pid as i32,
             candidate: 0,
             clients: BTreeSet::new(),
+            leader_exiting: false,
+            exiting_siblings: BTreeSet::new(),
+            client_teardown_esrch: 0,
             signals: signals as i32,
             census: census.clone(),
             attempts,
@@ -267,7 +273,7 @@ impl Witness {
             let Some((tid, status)) = wait_any()? else {
                 return Ok(());
             };
-            self.event(tid, status, false)?;
+            self.event(tid, status, false, ptrace)?;
         }
         Ok(())
     }
@@ -293,15 +299,52 @@ impl Witness {
         Ok(())
     }
 
+    // exit_group can kill a sibling after its stop was queued. ESRCH alone
+    // proves nothing: keep tracing it until wait confirms the group status.
+    fn defer_teardown(&mut self, tid: i32, result: isize, detaching: bool) -> bool {
+        if result == ESRCH
+            && !detaching
+            && self.leader_exiting
+            && u64::try_from(tid) != Ok(self.candidate)
+            && self.clients.contains(&tid)
+            && self.connections.first().is_some_and(|c| {
+                c.received == CHANGED_REPLY_BYTES as u64
+                    && c.eof_at > 0
+                    && c.rechecks >= 2
+                    && c.client_closed_at > 0
+            })
+            && self.exiting_siblings.insert(tid)
+        {
+            self.client_teardown_esrch += 1;
+            return true;
+        }
+        false
+    }
+
     /// Handle one stop and resume (or, when `detaching`, detach) the thread.
-    fn event(&mut self, tid: i32, status: i32, detaching: bool) -> io::Result<bool> {
+    fn event(
+        &mut self,
+        tid: i32,
+        status: i32,
+        detaching: bool,
+        mut trace: impl FnMut(usize, i32, usize, usize) -> isize,
+    ) -> io::Result<()> {
         if exited(status) {
+            if (self.exiting_siblings.remove(&tid)
+                || self.leader_exiting && u64::try_from(tid) == Ok(self.candidate))
+                && status != 0x300
+            {
+                self.unknown += 1;
+            }
             self.threads.remove(&tid);
             self.clients.remove(&tid);
             if tid == self.pid {
                 self.lost = true;
             }
-            return Ok(true);
+            return Ok(());
+        }
+        if self.exiting_siblings.contains(&tid) {
+            self.unknown += 1;
         }
         self.register_stop(tid, || {
             let fields = status_fields(&format!("/proc/{tid}/status"))?;
@@ -310,10 +353,25 @@ impl Witness {
         let (stop, event) = ((status >> 8) & 0xff, status >> 16);
         let mut inject = 0;
         if stop == SIGTRAP | 0x80 {
-            self.syscall(tid)?;
+            let mut info = [0u64; 12];
+            let got = trace(
+                PTRACE_GET_SYSCALL_INFO,
+                tid,
+                std::mem::size_of_val(&info),
+                info.as_mut_ptr() as usize,
+            );
+            self.stops += 1;
+            if self.defer_teardown(tid, got, detaching) {
+                return Ok(());
+            }
+            self.record_syscall(tid, got, &info)?;
         } else if event == PTRACE_EVENT_CLONE {
             let mut child = 0u64;
-            if ptrace(PTRACE_GETEVENTMSG, tid, 0, (&raw mut child) as usize) == 0 {
+            let result = trace(PTRACE_GETEVENTMSG, tid, 0, (&raw mut child) as usize);
+            if self.defer_teardown(tid, result, detaching) {
+                return Ok(());
+            }
+            if result == 0 {
                 let child = child as i32;
                 if self.clients.contains(&tid) {
                     self.clients.insert(child);
@@ -322,8 +380,8 @@ impl Witness {
                     self.threads.insert(child, None);
                     self.seen += 1;
                 }
-                if detaching {
-                    ptrace(PTRACE_INTERRUPT, child, 0, 0);
+                if detaching && trace(PTRACE_INTERRUPT, child, 0, 0) < 0 {
+                    self.unknown += 1;
                 }
             } else {
                 self.unknown += 1;
@@ -337,36 +395,28 @@ impl Witness {
         } else {
             PTRACE_SYSCALL
         };
-        if ptrace(request, tid, 0, inject) < 0 {
+        let result = trace(request, tid, 0, inject);
+        if result < 0 && !self.defer_teardown(tid, result, detaching) {
             self.unknown += 1;
         }
         if detaching {
             self.threads.remove(&tid);
         }
-        Ok(detaching)
-    }
-
-    fn syscall(&mut self, tid: i32) -> io::Result<()> {
-        let mut info = [0u64; 12];
-        let got = ptrace(
-            PTRACE_GET_SYSCALL_INFO,
-            tid,
-            std::mem::size_of_val(&info),
-            info.as_mut_ptr() as usize,
-        );
-        self.stops += 1;
-        if got < 33 || info[0] >> 32 != 0xc000003e {
-            self.unknown += 1;
-            return Ok(());
-        }
-        self.record_syscall(tid, got, &info)
+        Ok(())
     }
 
     fn record_syscall(&mut self, tid: i32, got: isize, info: &[u64; 12]) -> io::Result<()> {
+        if got < 33 || info[0] >> 32 != 0xc000_003e {
+            self.unknown += 1;
+            return Ok(());
+        }
         let slot = self.threads.entry(tid).or_insert(None);
         match info[0] & 0xff {
             1 if got >= 80 => {
                 *slot = Some([info[3], info[4], info[5], info[6]]);
+                if u64::try_from(tid) == Ok(self.candidate) && info[3] == 231 && info[4] == 3 {
+                    self.leader_exiting = true;
+                }
                 // The receive exit can be reaped before the send exit. Only
                 // sendto entry necessarily precedes delivery of the reply.
                 if info[3] == 44 && !self.clients.contains(&tid) {
@@ -525,24 +575,30 @@ impl Witness {
     /// Stop every traced thread, detach it and report the record.
     pub(crate) fn detach(mut self) -> io::Result<String> {
         for &tid in self.threads.keys() {
-            ptrace(PTRACE_INTERRUPT, tid, 0, 0);
+            if !self.exiting_siblings.contains(&tid) && ptrace(PTRACE_INTERRUPT, tid, 0, 0) < 0 {
+                self.unknown += 1;
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.threads.is_empty() && Instant::now() < deadline {
-            match wait_any()? {
-                Some((tid, status)) => {
-                    self.event(tid, status, true)?;
-                }
-                None => {
-                    poll(&[self.signals], Duration::from_millis(50))?;
-                    self.clear();
-                }
+            if let Some((tid, status)) = wait_any()? {
+                self.event(tid, status, true, ptrace)?;
+            } else {
+                poll(&[self.signals], Duration::from_millis(50))?;
+                self.clear();
             }
         }
-        let detached = self.threads.is_empty();
         // SAFETY: closes the witness's own signalfd once.
         unsafe { syscall4(SYS_CLOSE, self.signals as usize, 0, 0, 0) };
         sigmask(SIG_UNBLOCK)?;
+        Ok(self.report())
+    }
+
+    fn report(mut self) -> String {
+        let detached = self.threads.is_empty();
+        if !self.exiting_siblings.is_empty() {
+            self.unknown += 1;
+        }
         let list = |v: &[i32]| {
             format!(
                 "[{}]",
@@ -574,24 +630,55 @@ impl Witness {
                 ])
             })
             .collect();
-        Ok(jobj(&[
+        jobj(&[
             ("candidate", self.candidate.to_string()),
             ("census", list(&self.census)),
             ("attempts", self.attempts.to_string()),
             ("threads_seen", self.seen.to_string()),
             ("stops", self.stops.to_string()),
             ("unknown", self.unknown.to_string()),
+            (
+                "client_teardown_esrch",
+                self.client_teardown_esrch.to_string(),
+            ),
             ("lost", self.lost.to_string()),
             ("overflow", self.overflow.to_string()),
             ("detached", detached.to_string()),
             ("connections", format!("[{}]", connections.join(","))),
-        ]))
+        ])
     }
 }
 
 #[cfg(test)]
+#[path = "witness_teardown.rs"]
+mod teardown;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teardown_requires_terminal_confirmation() {
+        for (stop, request) in teardown::STOPS {
+            let mut w = teardown::exiting();
+            let mut calls = Vec::new();
+            w.event(21, stop, false, |op, tid, _, _| {
+                calls.push((op, tid));
+                ESRCH
+            })
+            .unwrap();
+            assert_eq!(calls, [(request, 21)]);
+            assert_eq!(w.exiting_siblings, BTreeSet::from([21]));
+            assert!(w.threads.contains_key(&21) && w.clients.contains(&21));
+            assert_eq!((w.unknown, w.client_teardown_esrch), (0, 1));
+            w.event(21, 0x300, true, ptrace).unwrap();
+            w.event(20, 0x300, false, ptrace).unwrap();
+            assert!(w.exiting_siblings.is_empty());
+            assert!(!w.threads.contains_key(&21) && !w.clients.contains(&21));
+            assert_eq!((w.unknown, w.client_teardown_esrch), (0, 1));
+            assert!(w.report().contains("\"client_teardown_esrch\":1,"));
+        }
+    }
 
     #[test]
     fn early_clone_stop_uses_thread_group() {
@@ -631,7 +718,7 @@ mod tests {
 
     fn enter_send(witness: &mut Witness, tid: i32, fd: u64) {
         let mut info = [0; 12];
-        info[0] = 1;
+        info[0] = 0xc000_003e_0000_0001;
         info[3] = 44;
         info[4] = fd;
         witness.record_syscall(tid, 80, &info).unwrap();
@@ -639,7 +726,7 @@ mod tests {
 
     fn finish_send(witness: &mut Witness) {
         let mut info = [0; 12];
-        info[0] = 2;
+        info[0] = 0xc000_003e_0000_0002;
         info[3] = 224;
         witness.record_syscall(10, 33, &info).unwrap();
     }
