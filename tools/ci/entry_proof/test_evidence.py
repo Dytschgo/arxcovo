@@ -107,6 +107,9 @@ def trace(kind):
     if kind == evidence.REFUSE:
         return {"exit": 3, "signal": None, "count": 9, "syscalls": [0, 39, 41, 42, 231], "last": 231,
                 "exit_group_arg": 3}
+    if kind == evidence.BODY_REFUSED:
+        return {"exit": 7, "signal": None, "count": 140, "syscalls": [0, 1, 3, 9, 13, 158, 218, 231, 257],
+                "last": 231, "exit_group_arg": 7}
     status = 0 if kind == evidence.ACCEPT else 2
     return {"exit": status, "signal": None, "count": 120, "syscalls": [0, 1, 9, 13, 39, 158, 218, 231],
             "last": 231, "exit_group_arg": status}
@@ -204,15 +207,40 @@ class Verdicts(unittest.TestCase):
             t["signal"], t["exit"] = 4, None
         self.check(signal, "direct b1_environment exit")
 
-    def test_accepts_need_startup_evidence_and_status(self):
+    def test_body_refusals_need_startup_exit_seven_and_no_effects(self):
         def mutate(s):
             s["direct"]["role3_exact"]["syscalls"] = [0, 39, 231]
         self.check(mutate, "direct role3_exact post-entry-startup")
 
-        def status(s):
-            t = s["direct"]["role4_exact"]
-            t["exit"] = t["exit_group_arg"] = 3
-        self.check(status, "direct role4_exact accept-status")
+        for name in ("role3_exact", "role4_exact"):
+            for status in (0, 3, 101, 126):
+                def wrong(s, status=status, name=name):
+                    t = s["direct"][name]
+                    t["exit"] = t["exit_group_arg"] = status
+                self.check(wrong, f"direct {name} body-refused-status")
+
+            def panic(s, name=name):
+                t = s["direct"][name]
+                t["signal"], t["exit"] = 6, None
+            self.check(panic, f"direct {name} exit")
+
+            def terminal(s, name=name):
+                s["direct"][name]["exit_group_arg"] = 3
+            self.check(terminal, f"direct {name} exit-group")
+
+            for effect in (59, 322, 56, 435, 57, 58, 41, 42, 298, 126, 117, 87):
+                def effects(s, effect=effect, name=name):
+                    t = s["direct"][name]
+                    t["syscalls"] = sorted(set(t["syscalls"]) | {effect})
+                self.check(effects, f"direct {name} body-effects")
+
+            def saturated(s, name=name):
+                t = s["direct"][name]
+                # Exactly the driver's cap of distinct numbers, none of them an effect.
+                quiet = [n for n in range(1024) if n not in evidence.BODY_FORBIDDEN | {158, 218, 231}]
+                t["syscalls"] = sorted([158, 218, 231] + quiet[:253])
+                t["count"] = 4096
+            self.check(saturated, f"direct {name} saturated-syscalls")
 
         def ordinary(s):
             t = s["direct"]["ordinary_dispatch"]

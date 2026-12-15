@@ -68,6 +68,9 @@ mod linux_kvm_launch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[allow(dead_code, reason = "the Linux VM worker is not wired yet")]
 mod linux_kvm_paused;
+/// The fs-verity measurement the D2-2 launch controller checks B1's asset pin against.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use linux_kvm_paused::assets::measure_verity;
 pub(crate) mod linux_kvm_seccomp;
 pub(crate) mod linux_kvm_worker;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]

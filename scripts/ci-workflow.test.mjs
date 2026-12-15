@@ -493,7 +493,8 @@ python3 -I -B - "$b1" <<'PY'
 import subprocess, sys
 image, abi = sys.argv[1], "--unit-abi=d2-2"
 # Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
-cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
+# Standalone, with no launch slot or socket, the exact vector reaches B1's body, which refuses with 7.
+cases = ((["arxcovo-b1", abi], {}, 7), (["arxcovo-b1"], {}, 3),
          (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),
          ([image, abi], {}, 3), (["arxcovo-b1", abi], {"A": "1"}, 3))
 for argv, env, want in cases:
@@ -522,7 +523,7 @@ test('the Linux Rust job builds the static B1 attestor, audits its entry with th
   const head = "      - name: Build, audit and smoke-test the static B1 attestor entry\n        if: runner.os == 'Linux'\n";
   const build = '          cargo build --locked --release --package arxcovo-b1 --target x86_64-unknown-linux-musl\n';
   const gate = ' --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3\n';
-  const accepted = '          cases = ((["arxcovo-b1", abi], {}, 0),';
+  const accepted = '          cases = ((["arxcovo-b1", abi], {}, 7),';
   const strict = '          set -euo pipefail\n';
   for (const needle of [head, build, gate, accepted, strict]) assert.ok(workflow.includes(needle), needle);
   for (const mutated of [
@@ -532,6 +533,7 @@ test('the Linux Rust job builds the static B1 attestor, audits its entry with th
     workflow.replace(gate, ' --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:4\n'),
     workflow.replace(gate, '\n'),
     workflow.replace(accepted, '          cases = ((["arxcovo-b1", abi], {}, 3),'),
+    workflow.replace(accepted, '          cases = ((["arxcovo-b1", abi], {}, 0),'),
     workflow.replace(strict, ''),
     workflow.replace(head, head.replace('        if:', '        continue-on-error: true\n        if:')),
   ]) {
@@ -595,6 +597,52 @@ test('the Rust job runs the Proof 3 entry lifecycle harness offline on every OS,
   ]) {
     assert.notEqual(mutated, workflow);
     assert.throws(() => assertEntryProofStep(mutated), { code: 'ERR_ASSERTION' });
+  }
+});
+
+const b1RefusalSteps = [
+  {
+    name: 'Check the privileged B1 refusal harness offline',
+    env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}' },
+    run: "python -I -B -m unittest discover -s tools/ci/b1_refusals -p 'test_*.py' -v",
+  },
+  {
+    name: 'Run the privileged B1 refusal harness on the disposable runner',
+    if: "runner.os == 'Linux'",
+    shell: 'bash',
+    env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}' },
+    run: `set -euo pipefail
+b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
+sudo --preserve-env=CI,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH,GITHUB_REPOSITORY,GITHUB_JOB,GITHUB_WORKFLOW_REF,GITHUB_RUN_ID,ImageOS /usr/bin/python3 -I -B tools/ci/b1_refusals/harness.py "$b1"
+`,
+  },
+];
+
+function assertB1RefusalSteps(workflowText) {
+  const rust = yaml.load(workflowText, { schema: yaml.CORE_SCHEMA }).jobs.rust;
+  const found = rust.steps.filter(step => b1RefusalSteps.some(pinned => pinned.name === step.name));
+  assert.deepEqual(found, b1RefusalSteps);
+  const first = rust.steps.indexOf(found[0]);
+  assert.equal(rust.steps[first - 1].name, 'Check the Proof 3 entry lifecycle harness offline');
+  assert.equal(rust.steps[first + 1], found[1]);
+  assert.equal(rust.steps.filter(step => String(step.run ?? '').includes('tools/ci/b1_refusals')).length, 2);
+}
+
+test('the Rust job runs the privileged B1 refusal harness on the disposable Linux runner after its offline checks', () => {
+  assertB1RefusalSteps(workflow);
+  const guard = 'sudo --preserve-env=CI,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH,GITHUB_REPOSITORY,GITHUB_JOB,GITHUB_WORKFLOW_REF,GITHUB_RUN_ID,ImageOS ';
+  const head = "      - name: Run the privileged B1 refusal harness on the disposable runner\n        if: runner.os == 'Linux'\n";
+  for (const needle of [guard, head]) assert.ok(workflow.includes(needle), needle);
+  for (const mutated of [
+    workflow.replace(head, head.replace("runner.os == 'Linux'", "runner.os == 'macOS'")),
+    workflow.replace(head, head.replace('        if:', '        continue-on-error: true\n        if:')),
+    workflow.replace(guard, guard.replace('RUNNER_ENVIRONMENT,', '')),
+    workflow.replace(guard, guard.replace(',ImageOS', '')),
+    workflow.replace(guard, 'sudo -E '),
+    workflow.replace("-s tools/ci/b1_refusals -p 'test_*.py' -v", "-s tools/ci/b1_refusals -p 'test_none.py' -v"),
+  ]) {
+    assert.notEqual(mutated, workflow);
+    assert.throws(() => assertB1RefusalSteps(mutated), { code: 'ERR_ASSERTION' });
   }
 });
 
@@ -779,7 +827,8 @@ test('Rust retains every native, Python and package validation with exact comman
           import subprocess, sys
           image, abi = sys.argv[1], "--unit-abi=d2-2"
           # Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
-          cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
+          # Standalone, with no launch slot or socket, the exact vector reaches B1's body, which refuses with 7.
+          cases = ((["arxcovo-b1", abi], {}, 7), (["arxcovo-b1"], {}, 3),
                    (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),
                    ([image, abi], {}, 3), (["arxcovo-b1", abi], {"A": "1"}, 3))
           for argv, env, want in cases:
@@ -793,6 +842,21 @@ test('Rust retains every native, Python and package validation with exact comman
           TMP: \${{ runner.temp }}
           TEMP: \${{ runner.temp }}
         run: python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v`,
+    `name: Check the privileged B1 refusal harness offline
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/b1_refusals -p 'test_*.py' -v`,
+    `name: Run the privileged B1 refusal harness on the disposable runner
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
+          sudo --preserve-env=CI,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH,GITHUB_REPOSITORY,GITHUB_JOB,GITHUB_WORKFLOW_REF,GITHUB_RUN_ID,ImageOS /usr/bin/python3 -I -B tools/ci/b1_refusals/harness.py "$b1"`,
     `if: runner.os == 'Linux'
         run: cargo fmt --all --check`,
     `name: Check tracked Rust formatting

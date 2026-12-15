@@ -130,7 +130,8 @@ jobs:
           import subprocess, sys
           image, abi = sys.argv[1], "--unit-abi=d2-2"
           # Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
-          cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
+          # Standalone, with no launch slot or socket, the exact vector reaches B1's body, which refuses with 7.
+          cases = ((["arxcovo-b1", abi], {}, 7), (["arxcovo-b1"], {}, 3),
                    (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),
                    ([image, abi], {}, 3), (["arxcovo-b1", abi], {"A": "1"}, 3))
           for argv, env, want in cases:
@@ -144,6 +145,21 @@ jobs:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
         run: python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v
+      - name: Check the privileged B1 refusal harness offline
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/b1_refusals -p 'test_*.py' -v
+      - name: Run the privileged B1 refusal harness on the disposable runner
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          b1="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
+          sudo --preserve-env=CI,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH,GITHUB_REPOSITORY,GITHUB_JOB,GITHUB_WORKFLOW_REF,GITHUB_RUN_ID,ImageOS /usr/bin/python3 -I -B tools/ci/b1_refusals/harness.py "$b1"
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Check tracked Rust formatting

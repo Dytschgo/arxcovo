@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 arx-entry = { path = "../arx-entry" }
+arxcovo-b1 = { path = "../arxcovo-b1" }
 arx-guest = { path = "../arx-guest" }
 ring = "=0.17.14"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }

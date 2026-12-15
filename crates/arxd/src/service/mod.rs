@@ -119,6 +119,17 @@ pub fn install_lookup_no_exec_seccomp() -> std::io::Result<[u8; 32]> {
 ))]
 mod exec_monitor;
 
+/// The sealed `MADV_DONTFORK` memfd cell behind the launch slot's eligibility snapshot
+/// and the registration generation object (ADR 0101 S1, D2-2 C2).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod launch_uapi;
+
 /// The production exec monitor, exposed only for the single-threaded
 /// `exec_monitor_hosted` kernel test binary.
 #[cfg(all(

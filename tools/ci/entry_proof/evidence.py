@@ -53,6 +53,23 @@ EXIT_GROUP = 231
 ENTRY_SYSCALLS = frozenset({0, 3, 5, 6, 7, 39, 41, 42, 46, 47, 52, 55, 102, 107, 217, 228, 257, 434})
 # musl's static startup after `_start`: arch_prctl(ARCH_SET_FS), set_tid_address.
 STARTUP_SYSCALLS = frozenset({158, 218})
+# The driver records at most this many distinct syscall numbers; a full set may
+# have dropped one, so it proves nothing about what did not run.
+SYSCALL_SET_MAX = 256
+# D2-2 C2: B1 (Role 3) and Role 4 run standalone under the proof, with no
+# launch slot and no registration socket, so each body must refuse with this
+# status after musl startup and before any of these: exec, fork or clone,
+# socket traffic, the exec monitor, or a credential, filesystem or ownership
+# change.
+BODY_REFUSED_STATUS = 7
+BODY_FORBIDDEN = frozenset({
+    56, 57, 58, 59, 322, 435,           # clone, fork, vfork, execve, execveat, clone3
+    41, 42, 43, 44, 45, 46, 47, 49, 50, 288,  # socket, connect, accept, send*, recv*, bind, listen, accept4
+    298,                                # perf_event_open
+    105, 106, 113, 114, 116, 117, 119, 122, 123, 126,  # set*id, setgroups, capset
+    82, 83, 84, 86, 87, 88, 90, 92, 93, 94,  # rename, mkdir, rmdir, link, unlink, symlink, chmod, chown...
+    258, 260, 263, 264, 265, 266, 268, 316,  # the *at forms of the same
+})
 
 LIFECYCLE = ("cold_start", "failed_start", "clean_stop", "crash_restart", "daemon_reload")
 # The six ADR 0101 lifecycle cases and the activation that shows each.
@@ -69,15 +86,15 @@ ENVIRONMENT = {
 # Entries systemd 259.5 `Manager.SetEnvironment` removes before they reach the
 # manager environment. The guest must observe the removal and start nothing.
 FILTERED = frozenset({"mainpid"})
-ACCEPT, REFUSE, ORDINARY = "accept", "refuse", "ordinary"
+ACCEPT, REFUSE, ORDINARY, BODY_REFUSED = "accept", "refuse", "ordinary", "body_refused"
 DIRECT = {
     "role1_outside_unit": REFUSE, "role2_outside_post_stop": REFUSE,
     "run_argv0_mismatch": REFUSE, "stop_cleanup_argv0_mismatch": REFUSE,
     "run_wrong_tag": REFUSE, "run_extra_argument": REFUSE,
     "b1_actor_missing_tag": REFUSE, "b1_actor_wrong_argv0": REFUSE,
     "b1_actor_environment": REFUSE, "b1_actor_extra_argument": REFUSE,
-    "role4_exact": ACCEPT, "test_actor_mixed": REFUSE, "test_bootstrap_mixed": REFUSE,
-    "ordinary_dispatch": ORDINARY, "role3_exact": ACCEPT, "b1_missing_tag": REFUSE,
+    "role4_exact": BODY_REFUSED, "test_actor_mixed": REFUSE, "test_bootstrap_mixed": REFUSE,
+    "ordinary_dispatch": ORDINARY, "role3_exact": BODY_REFUSED, "b1_missing_tag": REFUSE,
     "b1_wrong_tag": REFUSE, "b1_extra_argument": REFUSE, "b1_wrong_argv0": REFUSE,
     "b1_environment": REFUSE,
 }
@@ -168,7 +185,7 @@ def _trace(t, label):
     for key in ("exit", "signal", "last", "exit_group_arg"):
         _need(t[key] is None or (type(t[key]) is int and 0 <= t[key] < 1 << 64), label)
     _u64(t["count"], label)
-    _need(type(t["syscalls"]) is list and len(t["syscalls"]) <= 256
+    _need(type(t["syscalls"]) is list and len(t["syscalls"]) <= SYSCALL_SET_MAX
           and all(type(n) is int and 0 <= n < 1 << 64 for n in t["syscalls"])
           and t["syscalls"] == sorted(set(t["syscalls"])), label)
 
@@ -463,6 +480,14 @@ def _direct(name, t, expected):
         case.need(calls <= ENTRY_SYSCALLS | {EXIT_GROUP} and t["count"] <= 4096, "post-entry-effects")
         return
     case.need(calls & STARTUP_SYSCALLS, "post-entry-startup")
+    if expected == BODY_REFUSED:
+        # The entry accepted the exact vector and the standalone body refused:
+        # exactly 7 through exit_group(7), never 0, 3 or a panic, and a set the
+        # driver did not saturate shows none of the body's effects.
+        case.need(len(t["syscalls"]) < SYSCALL_SET_MAX, "saturated-syscalls")
+        case.need(t["exit"] == BODY_REFUSED_STATUS, "body-refused-status")
+        case.need(not calls & BODY_FORBIDDEN, "body-effects")
+        return
     if expected == ACCEPT:
         case.need(t["exit"] == 0, "accept-status")
     else:

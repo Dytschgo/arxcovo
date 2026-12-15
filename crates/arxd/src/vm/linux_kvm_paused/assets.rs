@@ -107,6 +107,12 @@ const MEASURE_VERITY: libc::Ioctl = libc::_IOWR::<[u16; 2]>(b'f' as u32, 134);
 const SHA256: u16 = 1;
 const SHA256_SIZE: u16 = 32;
 
+/// The fs-verity SHA-256 digest of a held read-only regular file, for the D2-2 launch
+/// controller's B1 asset pin. `None` when the file has no fs-verity or is not read-only.
+pub(crate) fn measure_verity(file: &File) -> Option<[u8; 32]> {
+    inspect(file).map(|evidence| evidence.verity_sha256)
+}
+
 fn inspect(file: &File) -> Option<AssetEvidence> {
     let identity = identity(file)?;
     let fd = file.as_raw_fd();

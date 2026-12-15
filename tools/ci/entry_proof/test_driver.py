@@ -137,7 +137,9 @@ class Driver(unittest.TestCase):
         self.assertEqual(vectors["role1_outside_unit"], ["ARXD", "ARXD", '&["service","run",TAG]', "Envp::Inherit"])
         self.assertEqual(vectors["role2_outside_post_stop"][:3], ["ARXD", "ARXD", '&["service","stop-cleanup",TAG]'])
         self.assertEqual(vectors["ordinary_dispatch"], ["ARXD", '"arxd"', '&["service","bogus"]', "Envp::Empty"])
-        self.assertEqual([k for k, v in evidence.DIRECT.items() if v == evidence.ACCEPT], ["role4_exact", "role3_exact"])
+        self.assertEqual([k for k, v in evidence.DIRECT.items() if v == evidence.ACCEPT], [])
+        self.assertEqual([k for k, v in evidence.DIRECT.items() if v == evidence.BODY_REFUSED],
+                         ["role4_exact", "role3_exact"])
         self.assertEqual([k for k, v in evidence.DIRECT.items() if v == evidence.ORDINARY], ["ordinary_dispatch"])
 
     def test_lifecycle_order_and_cases(self):

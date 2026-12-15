@@ -18,6 +18,9 @@ use std::{
 const ACCESS: &CStr = c"system.posix_acl_access";
 const DEFAULT: &CStr = c"system.posix_acl_default";
 const SOCKET: &str = "actor.sock";
+/// ADR 0101 M1: the root-only registration directory and socket under `installed/`.
+const REGISTRATION: &str = "registration";
+const LAUNCH_SOCKET: &str = "launch.sock";
 const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY);
 const PIN: OFlags = OFlags::PATH;
 const NO_FOLLOW: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
@@ -308,6 +311,8 @@ pub(super) struct ListenerCustody {
     installed: File,
     parent: File,
     leaf: Option<File>,
+    /// The registration directory and `launch.sock` pin, held under the same lock.
+    registration: Option<(File, File)>,
     ids: (u32, u32),
     owner: u32,
     origin_mode: Option<u32>,
@@ -423,6 +428,7 @@ impl ListenerCustody {
             installed,
             parent,
             leaf: None,
+            registration: None,
             ids,
             owner: owner.0,
             origin_mode: None,
@@ -467,6 +473,84 @@ impl ListenerCustody {
         self.parent.sync_all()?;
         listener.set_nonblocking(true)?;
         Ok(listener)
+    }
+
+    // Reached only through the closed C2 launch gate.
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// Binds the root-only registration listener `installed/registration/launch.sock`
+    /// (ADR 0101 M1, D2-2 C2) under this custody's installation lock: a `0700` directory
+    /// and `0600` `SOCK_SEQPACKET` socket owned by the service IDs, with no ACL, armed with
+    /// `SO_PASSCRED` before `listen` and a backlog of one. A preexisting leaf is never
+    /// reclaimed: `bind` fails on it.
+    pub(super) fn bind_registration(&mut self) -> Result<std::os::fd::OwnedFd> {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
+        self.verify_parent()?;
+        ensure!(
+            self.registration.is_none(),
+            "registration listener already bound"
+        );
+        match fs::mkdirat(&self.installed, REGISTRATION, Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let directory = open(&self.installed, REGISTRATION, DIR)?;
+        same_name(&self.installed, REGISTRATION, &directory)?;
+        require_type(&directory, FileType::Directory, self.ids, 0o700)?;
+        require_ungranted_dir(&directory)?;
+        let socket = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )?;
+        sockopt::set_socket_passcred(&socket, true)?;
+        let path = proc_name(&directory).join(LAUNCH_SOCKET);
+        net::bind(&socket, &SocketAddrUnix::new(path.as_path())?)?;
+        let pin = open(&directory, LAUNCH_SOCKET, PIN)?;
+        same_name(&directory, LAUNCH_SOCKET, &pin)?;
+        let held = (|| {
+            fs::chmod(proc_name(&pin), Mode::from_raw_mode(0o600))?;
+            require_type(&pin, FileType::Socket, self.ids, 0o600)?;
+            require_absent(
+                || fs::getxattr_query(proc_name(&pin), ACCESS),
+                "registration socket ACL",
+            )?;
+            same_name(&directory, LAUNCH_SOCKET, &pin)?;
+            directory.sync_all()?;
+            self.installed.sync_all()?;
+            ensure!(
+                sockopt::socket_passcred(&socket)?,
+                "registration SO_PASSCRED"
+            );
+            net::listen(&socket, 1)?;
+            Ok(())
+        })();
+        if let Err(error) = held {
+            if same_name(&directory, LAUNCH_SOCKET, &pin).is_ok() {
+                let _ = fs::unlinkat(&directory, LAUNCH_SOCKET, AtFlags::empty());
+            }
+            return Err(error);
+        }
+        self.registration = Some((directory, pin));
+        Ok(socket)
+    }
+
+    /// Re-verifies and unlinks `launch.sock` under the lock, then syncs its parents. The
+    /// caller closes its listening description first.
+    pub(super) fn retire_registration(&mut self) -> Result<()> {
+        let Some((directory, pin)) = self.registration.as_ref() else {
+            return Ok(());
+        };
+        self.verify_parent()?;
+        same_name(&self.installed, REGISTRATION, directory)?;
+        require_type(directory, FileType::Directory, self.ids, 0o700)?;
+        same_name(directory, LAUNCH_SOCKET, pin)?;
+        require_type(pin, FileType::Socket, self.ids, 0o600)?;
+        fs::unlinkat(directory, LAUNCH_SOCKET, AtFlags::empty())?;
+        directory.sync_all()?;
+        self.installed.sync_all()?;
+        self.registration.take();
+        Ok(())
     }
 
     /// The caller closes its listening description before cleanup.
@@ -602,6 +686,50 @@ mod tests {
         assert!(!path.exists());
         drop(custody);
         assert!(with_custody(base.path()).bind().is_ok());
+    }
+
+    #[test]
+    fn registration_listener_is_root_only_seqpacket_and_never_reclaims_a_leaf() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
+        let base = tempfile::tempdir().unwrap();
+        let mut custody = with_custody(base.path());
+        let listener = custody.bind_registration().unwrap();
+        assert!(
+            custody.bind_registration().is_err(),
+            "one registration listener"
+        );
+        assert!(sockopt::socket_passcred(&listener).unwrap());
+        assert_eq!(
+            sockopt::socket_type(&listener).unwrap(),
+            SocketType::SEQPACKET
+        );
+        let dir = base.path().join("installed/registration");
+        let path = dir.join("launch.sock");
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap().mode() & 0o7777,
+            0o600
+        );
+        let client = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::connect(&client, &SocketAddrUnix::new(path.as_path()).unwrap()).unwrap();
+        drop((client, listener));
+        // A leftover leaf from a lost custody is never reclaimed.
+        drop(custody);
+        assert!(path.exists());
+        let mut next = with_custody(base.path());
+        assert!(next.bind_registration().is_err());
+        std::fs::remove_file(&path).unwrap();
+        let listener = next.bind_registration().unwrap();
+        drop(listener);
+        next.retire_registration().unwrap();
+        assert!(!path.exists());
+        next.retire_registration().unwrap();
     }
 
     #[test]

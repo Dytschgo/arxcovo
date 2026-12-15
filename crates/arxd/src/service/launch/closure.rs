@@ -141,4 +141,15 @@ mod tests {
                 .all(|a| !a.is_empty() && a.is_ascii() && !a.contains(&0))
         );
     }
+
+    #[test]
+    fn b1_shares_the_same_closure_and_role_vectors() {
+        let (b1, arxd) = ([0x11; 32], [0x22; 32]);
+        assert_eq!(
+            super::launch_closure(&b1, &arxd),
+            arxcovo_b1::protocol::launch_closure(&b1, &arxd)
+        );
+        assert_eq!(super::ATTESTOR_ARGV, arxcovo_b1::protocol::ATTESTOR_ARGV);
+        assert_eq!(super::ACTOR_ARGV, arxcovo_b1::protocol::ACTOR_ARGV);
+    }
 }

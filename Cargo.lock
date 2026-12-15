@@ -84,6 +84,9 @@ name = "arxcovo-b1"
 version = "0.1.0"
 dependencies = [
  "arx-entry",
+ "libc",
+ "rustix",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -94,6 +97,7 @@ dependencies = [
  "argon2",
  "arx-entry",
  "arx-guest",
+ "arxcovo-b1",
  "axum",
  "cc",
  "flate2",

@@ -1,0 +1,543 @@
+//! The supervisor's state machine, B1's real transition and Role 4's body, run against each
+//! other over an in-memory nine-record channel. Descriptors are `u32` tokens.
+use super::*;
+use crate::service::launch::role4::{self, Actor};
+use arxcovo_b1::{
+    protocol::{
+        B1_REGISTERING, B1_START, BODY_REFUSED, CLOCK_MONOTONIC, Credentials, Id, SupervisorAttest,
+    },
+    transition::{self, Kernel, Outcome, Peer},
+};
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{Receiver, Sender, channel},
+};
+
+const SUPERVISOR: u32 = 50;
+const CHILD: u32 = 100;
+const OWNER: (u32, u32) = (1000, 1001);
+const START: u64 = 4242;
+const ARXD: Digest = [0xad; 32];
+const B1: Digest = [0xb1; 32];
+
+/// One record in flight: bytes, sender `(pid, uid, gid)` and descriptor tokens.
+type Packet = (Vec<u8>, (u32, u32, u32), Vec<u32>);
+
+fn activation() -> Activation {
+    Activation {
+        launch_id: [1; 16],
+        invocation: [2; 16],
+        boot: [3; 16],
+        installation: [4; 16],
+        release: [5; 32],
+        unit_definition: [6; 32],
+        arxd: ARXD,
+        b1: B1,
+        closure: arxcovo_b1::protocol::launch_closure(&B1, &ARXD),
+        owner: OWNER,
+        supervisor_pid: SUPERVISOR,
+        child_pid: CHILD,
+        clock: CLOCK_MONOTONIC,
+        supervisor_start: 77,
+        deadline_ms: 9000,
+        supervisor_image: (3, 33),
+        namespaces: [(4, 40), (4, 41), (4, 42), (4, 43)],
+        leaf: (5, 6, 60),
+    }
+}
+
+/// What the supervisor fake may be told to get wrong.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    None,
+    LateNine,
+    BadActorEvidence,
+    CustodyAtSeven,
+    DelegateFails,
+    ForgedConfirm,
+    RootSendsFive,
+    EarlyRecordTen,
+    PerfDenied,
+}
+
+struct Wire {
+    tx: Sender<Packet>,
+    rx: Receiver<Packet>,
+}
+
+impl Wire {
+    fn pair() -> (Self, Self) {
+        let (a, b) = channel();
+        let (c, d) = channel();
+        (Wire { tx: a, rx: d }, Wire { tx: c, rx: b })
+    }
+    fn receive(&self, kind: Kind) -> Option<Packet> {
+        let (bytes, creds, fds) = self
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .ok()?;
+        (bytes.len() == kind.wire_len() && fds.len() == kind.rights())
+            .then_some((bytes, creds, fds))
+    }
+}
+
+struct Supervisor {
+    wire: Wire,
+    fault: Fault,
+    now: u64,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Supervisor {
+    fn note(&self, entry: &str) {
+        self.log.lock().unwrap().push(entry.into());
+    }
+}
+
+impl Side for Supervisor {
+    type Fd = u32;
+
+    fn receive(&mut self, kind: Kind) -> Result<Received<u32>> {
+        let (bytes, (pid, uid, gid), fds) = self.wire.receive(kind).context("receive")?;
+        if self.fault == Fault::LateNine && kind == Kind::Accepted {
+            self.now = 9000;
+        }
+        Ok(Received {
+            bytes,
+            pid,
+            uid,
+            gid,
+            fds,
+        })
+    }
+    fn send(&mut self, record: &[u8], fds: &[&u32]) -> Result<()> {
+        let mut bytes = record.to_vec();
+        if self.fault == Fault::ForgedConfirm && bytes[5] == Kind::Confirm as u8 {
+            bytes[8] ^= 1;
+        }
+        self.wire
+            .tx
+            .send((bytes, (SUPERVISOR, 0, 0), fds.iter().map(|f| **f).collect()))
+            .ok()
+            .context("send")
+    }
+    fn now_ms(&mut self) -> Result<u64> {
+        self.now += 1;
+        Ok(self.now)
+    }
+    fn nonce(&mut self) -> Result<Nonce> {
+        Ok([u8::try_from(self.now % 200).unwrap() + 10; 32])
+    }
+    fn activation(&mut self) -> Result<Activation> {
+        Ok(activation())
+    }
+    fn supervisor_evidence(&mut self) -> Result<Vec<u32>> {
+        Ok(vec![21, 22, 23, 24, 25])
+    }
+    fn child_start(&mut self) -> Result<u64> {
+        Ok(START)
+    }
+    fn check_b1(&mut self, fds: Vec<u32>, _: &Activation) -> Result<()> {
+        ensure!(fds == [31, 32, 33, 34, 35, 36], "B1 evidence");
+        Ok(())
+    }
+    fn check_actor(&mut self, fds: Vec<u32>, _: &Activation) -> Result<()> {
+        ensure!(
+            self.fault != Fault::BadActorEvidence && fds == [40, 41, 42, 43, 44, 45],
+            "actor evidence"
+        );
+        Ok(())
+    }
+    fn verify_custody(&mut self, point: Point) -> Result<()> {
+        self.note(&format!("custody {point:?}"));
+        ensure!(
+            !(self.fault == Fault::CustodyAtSeven && point == Point::AtSeven),
+            "custody"
+        );
+        Ok(())
+    }
+    fn generation(&mut self) -> Result<(u32, u64, CellIdentity)> {
+        Ok((60, 7, (9, 90, 4096)))
+    }
+    fn supervisor_monitor(&mut self) -> Result<u32> {
+        Ok(61)
+    }
+    fn delegate(&mut self) -> Result<()> {
+        self.note("delegate");
+        ensure!(self.fault != Fault::DelegateFails, "delegate");
+        Ok(())
+    }
+    fn final_check(&mut self, _: u64) -> Result<()> {
+        self.note("final");
+        Ok(())
+    }
+    fn census(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn refuse(&mut self) {
+        self.note("refuse");
+    }
+}
+
+/// B1 and then Role 4: the same task, before and after the held exec.
+struct ChildTask {
+    wire: Wire,
+    fault: Fault,
+    creds: Credentials,
+    clock: u64,
+    nonces: u8,
+    execed: bool,
+}
+
+impl ChildTask {
+    fn sender(&self) -> (u32, u32, u32) {
+        if self.fault == Fault::RootSendsFive || !self.execed {
+            (CHILD, 0, 0)
+        } else {
+            (CHILD, OWNER.0, OWNER.1)
+        }
+    }
+    fn put(&mut self, record: &[u8], fds: &[&u32]) -> bool {
+        let creds = self.sender();
+        self.wire
+            .tx
+            .send((record.to_vec(), creds, fds.iter().map(|f| **f).collect()))
+            .is_ok()
+    }
+    fn take(&mut self, kind: Kind) -> Option<transition::Received<u32>> {
+        let (bytes, (pid, uid, gid), fds) = self.wire.receive(kind)?;
+        Some(transition::Received {
+            bytes,
+            pid,
+            uid,
+            gid,
+            fds,
+        })
+    }
+}
+
+impl Kernel for ChildTask {
+    type Fd = u32;
+    fn vector_exact(&self) -> bool {
+        true
+    }
+    fn credentials(&mut self) -> Option<Credentials> {
+        Some(self.creds)
+    }
+    fn securebits(&mut self) -> Option<u32> {
+        Some(0)
+    }
+    fn pid(&mut self) -> u32 {
+        CHILD
+    }
+    fn start_ticks(&mut self) -> Option<u64> {
+        Some(START)
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        self.clock += 1;
+        Some(self.clock)
+    }
+    fn nonce(&mut self) -> Option<Nonce> {
+        self.nonces += 1;
+        Some([self.nonces + 100; 32])
+    }
+    fn drop_chown(&mut self) -> bool {
+        self.creds.caps = (B1_REGISTERING, B1_REGISTERING, 0, B1_REGISTERING, 0);
+        true
+    }
+    fn connect(&mut self) -> Option<Peer> {
+        Some(Peer {
+            pid: SUPERVISOR,
+            uid: 0,
+            parent: SUPERVISOR,
+        })
+    }
+    fn send(&mut self, record: &[u8], fds: &[&u32]) -> bool {
+        self.put(record, fds)
+    }
+    fn receive(&mut self, kind: Kind) -> Option<transition::Received<u32>> {
+        self.take(kind)
+    }
+    fn verify_supervisor(&mut self, _: &SupervisorAttest, fds: &[u32]) -> bool {
+        fds == [21, 22, 23, 24, 25]
+    }
+    fn own_evidence(&mut self) -> Option<[u32; 5]> {
+        Some([31, 32, 33, 34, 35])
+    }
+    fn open_arxd(&mut self, expected: &Digest) -> Option<u32> {
+        (*expected == ARXD).then_some(36)
+    }
+    fn arxd_still_named(&mut self, held: &u32) -> bool {
+        *held == 36
+    }
+    fn set_no_new_privs(&mut self) -> bool {
+        true
+    }
+    fn clear_groups(&mut self) -> bool {
+        self.creds.groups_empty = true;
+        true
+    }
+    fn set_gids(&mut self, gid: u32) -> bool {
+        self.creds.gid = Some(gid);
+        true
+    }
+    fn drop_bounding(&mut self) -> bool {
+        self.creds.caps.3 = 0;
+        true
+    }
+    fn set_uids(&mut self, uid: u32) -> bool {
+        self.creds.uid = Some(uid);
+        true
+    }
+    fn clear_capabilities(&mut self) -> bool {
+        self.creds.caps = (0, 0, 0, 0, 0);
+        true
+    }
+    fn inherit_registration(&mut self) -> bool {
+        true
+    }
+    fn exec(&mut self, held: &u32) {
+        self.execed = *held == 36;
+    }
+}
+
+impl Actor for ChildTask {
+    type Fd = u32;
+    fn preconditions(&mut self) -> bool {
+        self.execed
+    }
+    fn arm_monitor(&mut self) -> Option<u32> {
+        (self.fault != Fault::PerfDenied).then_some(40)
+    }
+    fn pid(&mut self) -> u32 {
+        CHILD
+    }
+    fn parent(&mut self) -> u32 {
+        SUPERVISOR
+    }
+    fn owner(&mut self) -> (u32, u32) {
+        OWNER
+    }
+    fn start_ticks(&mut self) -> Option<u64> {
+        Some(START)
+    }
+    fn now_ms(&mut self) -> Option<u64> {
+        self.monotonic_ms()
+    }
+    fn nonce(&mut self) -> Option<Nonce> {
+        Kernel::nonce(self)
+    }
+    fn send(&mut self, record: &[u8], fds: &[&u32]) -> bool {
+        if self.fault == Fault::EarlyRecordTen && record[5] == Kind::Accepted as u8 {
+            // An unsolicited Phase 2 record ahead of record 9, at record 9's length.
+            let mut ten = record.to_vec();
+            ten[5] = 10;
+            return self.put(&ten, &[]) && self.put(record, fds);
+        }
+        self.put(record, fds)
+    }
+    fn receive(&mut self, kind: Kind) -> Option<Received<u32>> {
+        self.take(kind).map(|r| Received {
+            bytes: r.bytes,
+            pid: r.pid,
+            uid: r.uid,
+            gid: r.gid,
+            fds: r.fds,
+        })
+    }
+    fn observes(&mut self, a: &Activation, now: u64) -> bool {
+        *a == activation() && now < a.deadline_ms
+    }
+    fn own_evidence(&mut self) -> Option<Vec<u32>> {
+        Some(vec![41, 42, 43, 44, 45])
+    }
+    fn check_confirm(&mut self, fds: &[u32], f: &Confirmed) -> bool {
+        fds == [61, 60] && f.generation == 7 && f.generation_object == (9, 90, 4096)
+    }
+    fn wait_eof(&mut self) -> bool {
+        self.wire.rx.recv().is_err()
+    }
+}
+
+struct Run {
+    registered: Option<Evidence>,
+    b1: Outcome,
+    role4: Option<u8>,
+    log: Vec<String>,
+}
+
+fn run(fault: Fault) -> Run {
+    let (s, c) = Wire::pair();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let supervisor = Supervisor {
+        wire: s,
+        fault,
+        now: 1000,
+        log: log.clone(),
+    };
+    let child = std::thread::spawn(move || {
+        let mut task = ChildTask {
+            wire: c,
+            fault,
+            creds: Credentials {
+                threads: 1,
+                uid: Some(0),
+                gid: Some(0),
+                groups_empty: false,
+                no_new_privs: true,
+                filtered: true,
+                caps: (B1_START, B1_START, 0, B1_START, 0),
+            },
+            clock: 1000,
+            nonces: 0,
+            execed: false,
+        };
+        let b1 = transition::run(&mut task);
+        let role4 = if !task.execed {
+            None
+        } else if matches!(fault, Fault::PerfDenied | Fault::ForgedConfirm) {
+            // The whole body, as the entry gate runs it.
+            Some(role4::run(&mut task))
+        } else {
+            Some(match role4::register(&mut task) {
+                Some(link) => {
+                    let (activation, confirmation, confirmed) = link.evidence();
+                    let (monitor, received) = link.handles();
+                    assert_eq!((*monitor, received), (40, &[61, 60][..]));
+                    assert_ne!(*confirmation, [0; 32]);
+                    assert_eq!(
+                        (confirmed.launch_id, confirmed.cutoff_ms, confirmed.leaf),
+                        (
+                            activation.launch_id,
+                            activation.deadline_ms,
+                            activation.leaf
+                        )
+                    );
+                    if task.wait_eof() { 0 } else { BODY_REFUSED }
+                }
+                None => BODY_REFUSED,
+            })
+        };
+        (b1, role4)
+    });
+    let registered = register(supervisor).ok().map(|mut pair| {
+        let evidence = *pair.evidence().unwrap();
+        // Dropping the pair (and its wire) is EOF for Role 4.
+        drop(pair);
+        evidence
+    });
+    let (b1, role4) = child.join().unwrap();
+    let log = log.lock().unwrap().clone();
+    Run {
+        registered,
+        b1,
+        role4,
+        log,
+    }
+}
+
+#[test]
+fn b1_role4_and_the_supervisor_complete_all_nine_records() {
+    let run = run(Fault::None);
+    let evidence = run.registered.expect("registered");
+    assert_eq!(evidence.activation, activation());
+    assert_eq!(evidence.child_start, START);
+    assert_eq!(evidence.confirmed.cutoff_ms, activation().deadline_ms);
+    assert_eq!(evidence.confirmed.generation_object, (9, 90, 4096));
+    assert_eq!(
+        run.b1,
+        Outcome::ExecFailed,
+        "the fake exec returns into Role 4"
+    );
+    assert_eq!(run.role4, Some(0));
+    assert_eq!(
+        run.log,
+        [
+            "custody Accepted",
+            "custody BeforeGo",
+            "custody AtSeven",
+            "custody AfterNine",
+            "delegate",
+            "final"
+        ],
+        "delegation only after record 9 and every custody point"
+    );
+}
+
+#[test]
+fn every_late_forged_or_unexpected_registration_refuses_and_drains() {
+    for fault in [
+        Fault::LateNine,
+        Fault::BadActorEvidence,
+        Fault::CustodyAtSeven,
+        Fault::DelegateFails,
+        Fault::ForgedConfirm,
+        Fault::RootSendsFive,
+        Fault::EarlyRecordTen,
+        Fault::PerfDenied,
+    ] {
+        let run = run(fault);
+        assert!(run.registered.is_none(), "{fault:?}");
+        assert_eq!(
+            run.log.last().map(String::as_str),
+            Some("refuse"),
+            "{fault:?}"
+        );
+        assert!(
+            !run.log.iter().any(|e| e == "delegate") || fault == Fault::DelegateFails,
+            "{fault:?} delegated: {:?}",
+            run.log
+        );
+        if fault == Fault::PerfDenied {
+            // Role 4 refuses before it sends record 5 or receives anything.
+            assert_eq!(run.role4, Some(BODY_REFUSED));
+            assert!(
+                !run.log.iter().any(|e| e == "custody AtSeven"),
+                "{:?}",
+                run.log
+            );
+        }
+        if fault == Fault::ForgedConfirm {
+            assert_eq!(
+                run.role4,
+                Some(BODY_REFUSED),
+                "Role 4 refuses a forged record 8"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_register_creates_a_pair_and_an_invalidated_pair_lends_nothing() {
+    let (s, _c) = Wire::pair();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut pair = RegisteredPair {
+        side: Supervisor {
+            wire: s,
+            fault: Fault::None,
+            now: 0,
+            log: log.clone(),
+        },
+        evidence: Evidence {
+            activation: activation(),
+            child_start: START,
+            stage_one: [0; 32],
+            confirmation: [0; 32],
+            confirmed: Confirmed {
+                launch_id: Id::default(),
+                generation: 1,
+                cutoff_ms: 1,
+                leaf: (0, 0, 0),
+                child_start: 1,
+                generation_object: (0, 0, 0),
+            },
+        },
+        invalid: false,
+    };
+    assert!(pair.evidence().is_ok());
+    pair.invalidate();
+    assert!(pair.evidence().is_err());
+    assert!(pair.side().is_err());
+    pair.cleanup();
+    assert_eq!(log.lock().unwrap().as_slice(), ["refuse"]);
+}
