@@ -130,10 +130,10 @@ fn descriptors_ride_only_on_a_permitted_first_span() {
     let writer = PeerStream::local(a).unwrap();
     let mut reader = PeerStream::local(b).unwrap();
     reader.set_until(Some(Instant::now() + Duration::from_secs(5)));
-    writer.send_with(b"ab", &[x.as_fd()]).unwrap();
+    writer.send_with(b"ab", &[x.as_fd(); MAX_FDS]).unwrap();
     let mut head = [0; 1];
     let (n, fds) = reader.recv_head(&mut head).unwrap();
-    assert_eq!((n, fds.len(), head), (1, 1, *b"a"));
+    assert_eq!((n, fds.len(), head), (1, MAX_FDS, *b"a"));
     let mut rest = [0; 1];
     reader.read_exact(&mut rest).unwrap();
     assert_eq!(&rest, b"b");
@@ -145,14 +145,11 @@ fn descriptors_ride_only_on_a_permitted_first_span() {
         reader.read(&mut tail).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
-    assert!(
-        send_span(
-            writer.as_fd(),
-            b"e",
-            &[x.as_fd(), x.as_fd(), x.as_fd()],
-            None
-        )
-        .is_err(),
+    assert_eq!(
+        send_span(writer.as_fd(), b"e", &[x.as_fd(); MAX_FDS + 1], None)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied,
         "over the descriptor cap"
     );
 }
