@@ -197,6 +197,32 @@ impl<L: ServerHandler> ServerHandler for InstalledCompositor<L> {
     }
 }
 
+/// Replay a request already queued by the compositor before a release was lost.
+#[cfg(test)]
+pub(crate) fn assert_dispatch_closed(
+    runtime: &Arc<InstalledTestRuntime>,
+    binding: &IntakeBinding,
+    digest: [u8; 32],
+    calls: &[(&str, &str)],
+) {
+    for &(name, args) in calls {
+        let request = CallToolRequestParams::new(name.to_owned())
+            .with_arguments(serde_json::from_str(args).unwrap());
+        let result = dispatch_installed(
+            runtime,
+            binding,
+            digest,
+            installed_vm_tool(name).unwrap(),
+            request,
+            &ReplyLifecycle::new(tokio_util::sync::CancellationToken::new()),
+        );
+        assert!(
+            matches!(result, Err(error) if error == closed_tool_error()),
+            "{name}"
+        );
+    }
+}
+
 /// Dispatch one of the seven installed VM tools. Returns `Err(ErrorData)` if the live
 /// release gate closed before commit/return, or `Ok(Outcome<Value>)` for structured replies.
 fn dispatch_installed(

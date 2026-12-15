@@ -7,7 +7,10 @@ use crate::{
     mcp::vm::linux_test_run::OfflineTestVm,
     service::{
         application::tests::private_temp,
-        linux_test_installed::{ActorSession, protocol::Scope},
+        linux_test_installed::{
+            ActorSession, InstalledTestRuntime, IntakeBinding, protocol::Scope,
+            runtime::ReplyLifecycle,
+        },
     },
     store::vm::VmStore,
     vm::{
@@ -694,5 +697,86 @@ fn a_matching_manifest_does_not_authorize_a_socket_directory_or_writable_launche
         rig.exercise(&server, &rig.start(), |proxy| {
             assert!(proxy.launcher(&rig.records.binding).is_err());
         });
+    }
+}
+
+/// Substitute the runtime's real held release for the media fixture's independent gate.
+/// Production currently supplies no media adapter and therefore refuses even earlier.
+struct RuntimeRelease {
+    runtime: Arc<InstalledTestRuntime>,
+    peer: IntakeBinding,
+    digest: [u8; 32],
+}
+
+impl LiveAuthorization for RuntimeRelease {
+    fn authorize(&self, until: Instant, apply: &mut dyn FnMut()) -> bool {
+        let reply = ReplyLifecycle::new(tokio_util::sync::CancellationToken::new());
+        let Ok(_held) = self
+            .runtime
+            .hold_live_release_for(&self.peer, self.digest, &reply, None)
+        else {
+            return false;
+        };
+        if Instant::now() >= until {
+            return false;
+        }
+        apply();
+        true
+    }
+}
+
+impl InstalledTestRuntime {
+    pub(crate) fn assert_records_fenced(self: &Arc<Self>, peer: &IntakeBinding, digest: [u8; 32]) {
+        let mut rig = Rig::new(true);
+        rig.server.ledger.sources.release = Some(Arc::new(RuntimeRelease {
+            runtime: self.clone(),
+            peer: peer.clone_for_dispatch(),
+            digest,
+        }));
+        let r = &rig.records;
+        let q = &r.req.query;
+        let b = &r.binding;
+        let changes = || rig.store.read_only(|db| Ok(db.total_changes())).unwrap();
+        let before = changes();
+        rig.exercise(&rig.server, &rig.start(), |proxy| {
+            // Produce is a read under the *generation* fence. It cannot transfer
+            // rights, reserve an attempt, or authorize a Media operation.
+            assert!(proxy.writer().is_ok());
+            assert!(proxy.reservation(b).is_ok());
+            assert!(proxy.storage(b).is_ok());
+            for role in [VerityRole::Executable, VerityRole::UefiCode] {
+                assert!(proxy.held_immutable(b, role).is_err());
+            }
+            assert!(proxy.birth_media(b).is_err());
+            assert!(proxy.launcher(b).is_err());
+            rig.generation.close();
+            assert!(proxy.subject(&q.boot).is_err());
+            assert!(proxy.query(q.owner, &q.subject).is_err());
+            assert!(proxy.binding(q).is_err());
+            assert!(proxy.reservation(b).is_err());
+            assert!(proxy.writer().is_err());
+            assert!(proxy.host(b).is_err());
+            assert!(proxy.idle(b).is_err());
+            assert!(proxy.storage(b).is_err());
+            assert!(proxy.network(b).is_err());
+            assert!(proxy.distribution(b).is_err());
+        });
+        assert_eq!(changes(), before);
+
+        // Keep generation independently live so only release can refuse disposal.
+        let mut disposal = Rig::new(false);
+        disposal.server.ledger.sources.release = rig.server.ledger.sources.release.clone();
+        disposal.exercise(&disposal.server, &disposal.start(), |proxy| {
+            assert!(proxy.birth_media(&disposal.records.binding).is_err());
+        });
+        let offline = OfflineTestVm::unstarted(disposal.records.req.query.boot.vm);
+        let call = GuestCall::Dispose {
+            offline,
+            budget_ms: 5000,
+        };
+        disposal.exercise(&disposal.server, &call, |proxy| {
+            assert!(proxy.dispose(&offline).is_err())
+        });
+        assert_eq!(disposal.records.media.disposals.load(Ordering::SeqCst), 0);
     }
 }
