@@ -20,9 +20,9 @@ from contextlib import ExitStack
 PROBE = 'cluster::pki::custody::hosted_probe::hosted_custody_probe'
 BASE = 'docker.io/library/ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a'
 ADOPTED_PINS = '28f882cb018eb956c60c190f8718fb982923cd096adb608e15e194c51fa2e167'
-# SHA256 of docs/briefs/m3-custody-hosted-pins.md after amendment A4 (2026-11-23).
+# SHA256 of docs/briefs/m3-custody-hosted-pins.md after amendment A5 (2026-12-15).
 # Recorded evidence uses this digest. ADR 0037 must quote it and ADOPTED_PINS.
-PINS = '65e3a466c1a118beba6243b37c90743a187858a91c6b16d246154aa1cb5e7d36'
+PINS = '7b57d18c2dfb20c5c2ac287ce558f278109422e0d8d66d0d85b0e666be6a1b9b'
 MIB = 1024 * 1024
 PIPE_CAP = 64 * 1024
 GIT_SOURCE_CAP = 256 * 1024
@@ -371,7 +371,7 @@ class BuildInput:
             self.record('input-object', subject=self.subject, uid=m.st_uid, gid=m.st_gid,
                         mode=stat.S_IMODE(m.st_mode), device=m.st_dev, inode=m.st_ino,
                         nlink=m.st_nlink, file_type=stat.S_IFMT(m.st_mode), size=m.st_size)
-            require(m.st_size <= 256*MIB, 'CandidateBounds', self.subject, 'size_256_mib')
+            require(m.st_size <= 512*MIB, 'CandidateBounds', self.subject, 'size_512_mib')
             self.fd = os.open(self.path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
                               getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_BINARY', 0))
             self.metadata = identity(m), m.st_size, m.st_mtime_ns, m.st_ctime_ns
@@ -401,7 +401,7 @@ class BuildInput:
         while data := os.read(self.fd, MIB):
             self.checkpoint()
             size += len(data)
-            require(size <= 256*MIB, 'CandidateBounds', self.subject, 'bounded_read')
+            require(size <= 512*MIB, 'CandidateBounds', self.subject, 'bounded_read')
             h.update(data)
             if output is not None:
                 output.write(data)
@@ -1055,10 +1055,10 @@ class Harness:
         self.command(['python3', '-I', '-B', '-m', 'unittest', 'discover', '-s', str(Path(__file__).parent), '-p', 'test_run.py'], 'preflight', 20)
         tmp = Path(os.environ['RUNNER_TEMP'])
         safe(tmp)
-        # RUNNER_TEMP only. Staged context is at most 257 MiB and the ext4 fixture
-        # is 64 MiB, 321 MiB together. 1 GiB free covers that scratch. Docker stores
-        # the image on its data root, which this check does not measure; image Size
-        # is capped separately at 768 MiB and is not added into this 1 GiB figure.
+        # RUNNER_TEMP only. Staged context is at most 513 MiB and the ext4 fixture
+        # is 64 MiB, 577 MiB together (amendment A5). 1 GiB free covers that scratch.
+        # Docker stores the image on its data root, which this check does not measure;
+        # image Size is capped separately at 1280 MiB and is not added into this 1 GiB figure.
         require(shutil.disk_usage(tmp).free >= 1024*MIB, 'DiskCapacity', 'qualify', 'shutil.disk_usage(tmp).free >= 1024 * MIB')
         self.root = Path(tempfile.mkdtemp(prefix='arx-custody-', dir=tmp))
         os.chmod(self.root, 0o700)
@@ -1071,7 +1071,7 @@ class Harness:
         require(re.fullmatch(r'[a-f0-9]{40}', source), 'SourcePin', 'qualify', "re.fullmatch('[a-f0-9]{40}', source)")
         self.source = source
         # Coordinator must persist adoption before hosted execution.
-        # PINS is amendment A4, the applicable revision. ADOPTED_PINS is the
+        # PINS is amendment A5, the applicable revision. ADOPTED_PINS is the
         # 2026-11-20 brief digest and stays in the ADR as the historical pin.
         note = Path('docs/adr/0037-acceptance-custody.md').read_text()
         require(ADOPTED_PINS in note and PINS in note, 'MissingAdoptedPins', 'qualify', 'ADOPTED_PINS in note and PINS in note')
@@ -1081,9 +1081,9 @@ class Harness:
         self.image = (self.root / 'image.id').read_text().strip()
         require(re.fullmatch(r'sha256:[a-f0-9]{64}', self.image), 'ImageIdentity', 'qualify', "re.fullmatch('sha256:[a-f0-9]{64}', self.image)")
         image = json.loads(self.command(['docker', 'image', 'inspect', self.image], 'image'))[0]
-        # image['Size'] worst case and the 768 MiB cap are amendment A4 in
+        # image['Size'] worst case and the 1280 MiB cap are amendment A5 in
         # docs/adr/0037-acceptance-custody.md.
-        require(image['Id'] == self.image and image['Architecture'] == 'amd64' and image['Os'] == 'linux' and image['Size'] <= 768*MIB, 'ImageIdentity', 'qualify', "image['Id'] == self.image and image['Architecture'] == 'amd64' and (image['Os'] == 'linux') and (image['Size'] <= 768 * MIB)")
+        require(image['Id'] == self.image and image['Architecture'] == 'amd64' and image['Os'] == 'linux' and image['Size'] <= 1280*MIB, 'ImageIdentity', 'qualify', "image['Id'] == self.image and image['Architecture'] == 'amd64' and (image['Os'] == 'linux') and (image['Size'] <= 1280 * MIB)")
         self.record('image', identity=self.image, bytes=image['Size'])
         self.record_scratch('image')
         self.run_nodes()
@@ -1155,7 +1155,7 @@ class Harness:
                     obj.verify()
                     inputs[relative] = obj.sha
             selected.verify()
-            require(sum(p.stat().st_size for p in context.iterdir()) <= 257*MIB, 'ContextCapacity', 'discover_and_stage', 'sum((p.stat().st_size for p in context.iterdir())) <= 257 * MIB')
+            require(sum(p.stat().st_size for p in context.iterdir()) <= 513*MIB, 'ContextCapacity', 'discover_and_stage', 'sum((p.stat().st_size for p in context.iterdir())) <= 513 * MIB')
             elf = self.command(['readelf', '--program-headers', '--dynamic', '--version-info', str(context / 'arxd-tests')], 'preflight')
             require(b'/lib64/ld-linux-x86-64.so.2' in elf and b'NEEDED' in elf, 'ElfABI', 'discover_and_stage', "b'/lib64/ld-linux-x86-64.so.2' in elf and b'NEEDED' in elf")
             versions = sorted(set(v.decode('ascii') for v in re.findall(rb'GLIBC_[0-9]+\.[0-9]+', elf)))

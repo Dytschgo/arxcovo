@@ -81,6 +81,25 @@ pipes stay 64 KiB, except `git show` of the four pinned source inputs
 (`git-source`), which is capped at 256 KiB. Every other adopted security
 and time limit is unchanged.
 
+Amendment A5 (2026-12-15) revises only the hosted candidate, context and
+image byte caps in `docs/briefs/m3-custody-hosted-pins.md`. The applicable
+brief SHA256 is
+`7b57d18c2dfb20c5c2ac287ce558f278109422e0d8d66d0d85b0e666be6a1b9b`.
+Per-candidate debug binary 512 MiB (`size_512_mib`), staged context 513 MiB,
+inspect image `Size` 1280 MiB. Counting the candidate twice (gzip 537,034,700
+plus unpacked 536,870,912) and the pinned base twice (packed 29,793,297 plus
+decompressed tar 80,715,776) sums to 1,184,414,685 bytes, about 1,129.5 MiB;
+1280 MiB leaves 157,762,595 bytes of headroom. On PR #992 (head
+`5bff392d2e4bf992ea657ecf3778f5850d8df11f`) hosted CI job 152237046812
+refused the 269,116,488-byte `arxd` `--lib` debug test binary under the
+A4 cap. The A4 digest
+`65e3a466c1a118beba6243b37c90743a187858a91c6b16d246154aa1cb5e7d36` and the
+2026-11-20 adoption digest above stay historical pins. `RUNNER_TEMP` free
+space stays 1 GiB and covers the 577 MiB scratch (513 MiB context plus the
+64 MiB fixture), not Docker's data root. The 64 KiB pipe cap, the 256 KiB
+`git-source` cap and every other adopted security and time limit are
+unchanged.
+
 Implementation is split: slice 3a adds codec, CA/member owners and file-backend primitives; slice 3b will add the hosted distinct-UID harness and CI step. Slice 3a alone makes no custody-isolation qualification claim.
 
 Implementation is split: slice 3a adds codec, CA/member owners and file-backend primitives; slice 3b will add the hosted distinct-UID harness and CI step. Slice 3a alone makes no custody-isolation qualification claim.
