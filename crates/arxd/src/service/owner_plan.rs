@@ -5,16 +5,10 @@ use super::{
     layout::{Error, Layout, Platform, Policy},
 };
 use std::path::{Path, PathBuf};
-pub const UNIT: &[u8] = include_bytes!("../../../../packaging/linux/arxd.service");
-pub const DROPIN: &[u8] =
-    include_bytes!("../../../../packaging/linux/50-arxcovo-standard-rights.conf");
 pub const PLIST: &[u8] = include_bytes!("../../../../packaging/macos/com.arxcovo.arxd.plist");
 /// ADR 0101 D2-2 account lookup unit, installed beside `arxd.service`.
 pub const LOOKUP_UNIT: &[u8] = include_bytes!("../../../../packaging/linux/arx-lookup.service");
-/// The static `arx-lookup` account policy (lookup identity option 1).
-pub const LOOKUP_SYSUSERS: &[u8] =
-    include_bytes!("../../../../packaging/linux/arx-lookup.sysusers.conf");
-pub const LOOKUP_SYSUSERS_PATH: &str = "/etc/sysusers.d/arx-lookup.conf";
+pub use super::owner_artifacts::{DROPIN, LOOKUP_SYSUSERS, LOOKUP_SYSUSERS_PATH, UNIT};
 pub use super::owner_query::{DROPIN_PATH, Expect, Gate, LOOKUP_UNIT_PATH};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstantGate {

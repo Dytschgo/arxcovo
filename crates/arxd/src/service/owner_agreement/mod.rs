@@ -33,6 +33,7 @@ pub mod account_lookup {
 }
 
 #[cfg(all(
+    feature = "full",
     test,
     target_os = "linux",
     target_arch = "x86_64",
@@ -43,6 +44,7 @@ pub(in crate::service) use account_exchange::agreed_resolver::unavailable_for_te
 /// `arxd.service`'s owner resolver (ADR 0101 D2-2): the live account
 /// agreement on targets with the native transport.
 #[cfg(all(
+    feature = "full",
     target_os = "linux",
     target_arch = "x86_64",
     target_pointer_width = "64",
@@ -53,6 +55,7 @@ pub(in crate::service) use account_exchange::agreed_resolver::{
 };
 /// The narrow `arxd.service` manager query of the D2-2 C3 pair (ADR 0101 (c)).
 #[cfg(all(
+    feature = "full",
     target_os = "linux",
     target_arch = "x86_64",
     target_pointer_width = "64",
@@ -62,12 +65,15 @@ pub(in crate::service) use account_exchange::unit_query::{ArxdUnitQuery, Expecte
 
 /// Without the native transport no owner can be agreed, so `arxd.service`
 /// refuses every Linux owner lookup on these targets.
-#[cfg(not(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64",
-    any(target_env = "gnu", target_env = "musl")
-)))]
+#[cfg(all(
+    feature = "full",
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))
+))]
 mod unsupported {
     use crate::service::{
         config::{Account, Resolver},
@@ -106,12 +112,15 @@ mod unsupported {
         Some(&REFUSING)
     }
 }
-#[cfg(not(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64",
-    any(target_env = "gnu", target_env = "musl")
-)))]
+#[cfg(all(
+    feature = "full",
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))
+))]
 pub(in crate::service) use unsupported::{
     ServiceResolver, installed_service_resolver, service_resolver,
 };

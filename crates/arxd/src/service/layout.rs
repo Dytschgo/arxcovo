@@ -1,4 +1,5 @@
 //! Fixed paths and pure protection policies. Observations require a native adapter.
+#[cfg(feature = "full")]
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(feature = "full")]
 pub struct Layout {
     platform: Platform,
     binary: PathBuf,
@@ -54,6 +56,7 @@ pub struct Layout {
     artifact: PathBuf,
     private_dirs: Vec<PathBuf>,
 }
+#[cfg(feature = "full")]
 impl Layout {
     /// # Errors
     ///
@@ -219,9 +222,11 @@ impl Layout {
             })
     }
 }
+#[cfg(feature = "full")]
 fn overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
+#[cfg(feature = "full")]
 fn lexical(value: &str, platform: Platform) -> Option<String> {
     if value.contains('\0') || value.len() > 4096 {
         return None;
@@ -265,7 +270,7 @@ fn lexical(value: &str, platform: Platform) -> Option<String> {
         format!("/{normalized}").trim_end_matches('/').to_owned()
     })
 }
-#[cfg(windows)]
+#[cfg(all(feature = "full", windows))]
 fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf, Error> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};

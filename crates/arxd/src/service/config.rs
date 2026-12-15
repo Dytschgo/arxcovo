@@ -807,8 +807,9 @@ fn revisions(wire: &Wire, resolver: &impl Resolver) -> Result<[Option<String>; 2
 }
 #[path = "config_owner_linux.rs"]
 pub(crate) mod owner_linux;
+pub use super::lookup_site::LinuxOwnerLookup;
+pub use owner_linux::LinuxOwnerCredential;
 pub(crate) use owner_linux::owner_sid_valid;
-pub use owner_linux::{LinuxOwnerCredential, LinuxOwnerLookup};
 /// Strict static facts for new owner input, checked before any observation.
 /// `Child::spawn` and the worker still vet the file, layout and accounts.
 fn launch_static(config: &str, intent: &str) -> bool {

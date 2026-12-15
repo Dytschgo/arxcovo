@@ -1,9 +1,13 @@
 //! Protected native observations and fixed macOS service endpoint creation.
+use super::layout::{Error, Protection};
+#[cfg(feature = "full")]
 use super::{
     config::{Account, MAX_CONFIG_BYTES, OwnerTokens, Resolver, ServiceConfig},
-    layout::{Error, Layout, Policy, Protection, check_protection},
+    layout::{Layout, Policy, check_protection},
 };
-use std::{fs::File, io::Read, path::Path};
+#[cfg(feature = "full")]
+use std::io::Read;
+use std::{fs::File, path::Path};
 #[cfg(unix)]
 #[path = "native_unix.rs"]
 pub(super) mod os;
@@ -13,12 +17,16 @@ mod os;
 
 #[cfg(target_os = "linux")]
 #[path = "native/linux_test_selection.rs"]
+#[cfg(feature = "full")]
 mod linux_test_selection;
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub(crate) mod ordinary;
 #[cfg(all(test, target_os = "linux"))]
+#[cfg(feature = "full")]
 pub(super) use linux_test_selection::tests::ConfigFixture as LinuxTestConfigFixture;
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub(super) use linux_test_selection::{
     PrivateStage, read_installed_config, read_private_stage, read_public_selection,
 };
@@ -50,11 +58,13 @@ pub(crate) fn macos_empty_acl(file: &File) -> Result<(), Error> {
     macos::empty_acl(file.as_raw_fd())
 }
 
+#[cfg(feature = "full")]
 pub struct NativeResolver;
 #[cfg(all(windows, test))]
 pub(crate) use os::descriptor_protection as windows_descriptor_protection;
 #[cfg(windows)]
 pub(crate) use os::protection as windows_protection;
+#[cfg(feature = "full")]
 impl Resolver for NativeResolver {
     fn account(&self, value: &str) -> Result<Account, Error> {
         if value.is_empty() || value.len() > 256 || value.contains('\0') {
@@ -80,7 +90,9 @@ impl Resolver for NativeResolver {
 /// ADR 0086 configure-time owner check: the `TokenUser` of this process's own
 /// live token, never a SAM lookup. Linux owner configure (ADR 0091) uses the
 /// account resolver instead, because `sudo` runs as root.
+#[cfg(feature = "full")]
 pub struct NativeOwnerTokens;
+#[cfg(feature = "full")]
 impl OwnerTokens for NativeOwnerTokens {
     #[cfg(windows)]
     fn caller(&self) -> Result<String, Error> {
@@ -101,6 +113,7 @@ pub struct Observed {
 }
 impl Observed {
     #[cfg(target_os = "linux")]
+    #[cfg(feature = "full")]
     pub(super) fn linux_stamp(&self) -> std::io::Result<(u64, u64, u32, u32, u32)> {
         use std::os::unix::fs::MetadataExt;
         let m = self.file.metadata()?;
@@ -113,6 +126,7 @@ impl Observed {
     }
 }
 
+#[cfg(feature = "full")]
 fn checked(path: &Path, directory: bool, policy: Policy, read: bool) -> Result<Observed, Error> {
     let observed = os::open(path, directory, read, true)?;
     check_protection(os::PLATFORM, policy, true, &observed.protection)?;
@@ -126,6 +140,7 @@ fn checked(path: &Path, directory: bool, policy: Policy, read: bool) -> Result<O
 /// Returns [`Error::Layout`] when the layout is for another platform or a path is
 /// not the fixed layout, and [`Error::Permissions`] when an opened object's
 /// protection does not match.
+#[cfg(feature = "full")]
 pub fn observe_layout(layout: &Layout) -> Result<Vec<Observed>, Error> {
     if layout.platform() != os::PLATFORM {
         return Err(Error::Layout);
@@ -158,6 +173,7 @@ pub fn observe_layout(layout: &Layout) -> Result<Vec<Observed>, Error> {
 }
 
 /// ADR 0086 dashboard profile inputs: the held pins and the UI snapshot.
+#[cfg(feature = "full")]
 pub struct ObservedDashboard {
     /// The UI root (binary integrity) and the credential state directory
     /// (private), held while the dashboard serves.
@@ -179,6 +195,7 @@ pub struct ObservedDashboard {
 /// Refuses a foreign platform layout, a missing path, a reparse point, a hard
 /// link, an invalid name or type, a bound overrun, or protection that fails
 /// either policy on any object.
+#[cfg(feature = "full")]
 pub fn observe_dashboard(layout: &Layout) -> Result<ObservedDashboard, Error> {
     if layout.platform() != os::PLATFORM {
         return Err(Error::Layout);
@@ -197,6 +214,7 @@ pub fn observe_dashboard(layout: &Layout) -> Result<ObservedDashboard, Error> {
     Ok(ObservedDashboard { pins, files })
 }
 
+#[cfg(feature = "full")]
 pub(super) fn dashboard_files(dist: &Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
     read_tree(dist, os::PLATFORM, |path, directory| {
         os::open(path, directory, !directory, true)
@@ -206,6 +224,7 @@ pub(super) fn dashboard_files(dist: &Path) -> Result<Vec<(String, Vec<u8>)>, Err
 /// Walks `root` with `open`, requiring the binary-integrity policy on every
 /// opened directory and file. A directory handle stays held while its
 /// entries are read, so it cannot be renamed or replaced meanwhile.
+#[cfg(feature = "full")]
 fn read_tree(
     root: &Path,
     platform: super::layout::Platform,
@@ -298,6 +317,7 @@ fn read_tree(
 /// protection that grants Users write access (Windows) or is world-writable
 /// (Unix); everything else gets a trusted protection.
 #[cfg(test)]
+#[cfg(feature = "full")]
 pub(super) fn read_fixture_tree(
     root: &Path,
     untrusted: &[std::path::PathBuf],
@@ -347,6 +367,7 @@ pub(super) fn read_fixture_tree(
 /// Returns [`Error::Layout`] or [`Error::Permissions`] when the pinned files cannot
 /// be opened, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or
 /// [`Error::Workspace`] when [`ServiceConfig::parse_inventory`] refuses the bytes.
+#[cfg(feature = "full")]
 pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
     read_config_with(layout, &NativeResolver, || pinned_inventory(layout))
 }
@@ -358,6 +379,7 @@ pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
 ///
 /// As [`read_config`].
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub(in crate::service) fn read_service_config(
     layout: &Layout,
     resolver: &impl Resolver,
@@ -367,6 +389,7 @@ pub(in crate::service) fn read_service_config(
 
 // Entry reads the protected installed selector without resolving users or invoking the app.
 #[cfg(target_os = "linux")]
+#[cfg(feature = "full")]
 pub(in crate::service) fn read_service_rights(
     layout: &Layout,
 ) -> Result<super::config::Rights, Error> {
@@ -374,6 +397,7 @@ pub(in crate::service) fn read_service_rights(
     ServiceConfig::read_service_rights(&bytes)
 }
 
+#[cfg(feature = "full")]
 fn pinned_inventory(layout: &Layout) -> Result<(Vec<u8>, Vec<Observed>), Error> {
     if layout.platform() != os::PLATFORM {
         return Err(Error::Layout);
@@ -395,6 +419,7 @@ fn pinned_inventory(layout: &Layout) -> Result<(Vec<u8>, Vec<Observed>), Error> 
     Ok((bytes, parents))
 }
 // The actual native read's parser selection shares this acquisition seam.
+#[cfg(feature = "full")]
 fn read_config_with<P>(
     layout: &Layout,
     resolver: &impl Resolver,
@@ -404,6 +429,7 @@ fn read_config_with<P>(
     ServiceConfig::parse_inventory(&bytes, layout, resolver)
 }
 #[cfg(unix)]
+#[cfg(feature = "full")]
 pub(crate) fn endpoint_guard(layout: &Layout) -> Result<Observed, Error> {
     checked(
         layout.endpoint().parent().ok_or(Error::Layout)?,
@@ -421,10 +447,12 @@ pub(crate) fn ensure_endpoint_directory(layout: &Layout) -> Result<Observed, Err
 /// Service state is provisioned by the owner, never repaired or ACL-relaxed here.
 /// `SQLite` uses a persistent TRUNCATE journal, so every mutable file can be
 /// checked before the first write. Retain namespace pins for its entire life.
+#[cfg(feature = "full")]
 pub(crate) fn state_guard(layout: &Layout) -> Result<Vec<Observed>, Error> {
     require_service_identity()?;
     state_members(layout)
 }
+#[cfg(feature = "full")]
 fn state_members(layout: &Layout) -> Result<Vec<Observed>, Error> {
     let mut pins = vec![checked(
         layout.state(),
@@ -468,6 +496,7 @@ fn state_members(layout: &Layout) -> Result<Vec<Observed>, Error> {
 }
 // Owner start keeps state policies SYSTEM-private.
 #[cfg(windows)]
+#[cfg(feature = "full")]
 pub(crate) fn owner_start_preflight(layout: &Layout) -> Result<(), Error> {
     start_preflight_with(
         || observe_layout(layout),
@@ -476,6 +505,7 @@ pub(crate) fn owner_start_preflight(layout: &Layout) -> Result<(), Error> {
     )
 }
 #[cfg(any(windows, test))]
+#[cfg(feature = "full")]
 fn start_preflight_with<L, C, S>(
     layout: impl FnOnce() -> Result<L, Error>,
     config: impl FnOnce() -> Result<C, Error>,
@@ -487,6 +517,7 @@ fn start_preflight_with<L, C, S>(
     Ok(())
 }
 #[cfg(all(test, windows))]
+#[cfg(feature = "full")]
 pub(crate) fn state_fixture_pins(dir: &Path) -> anyhow::Result<Vec<Observed>> {
     let mut pins = vec![os::open_state_fixture(dir, true)?];
     for name in [
@@ -505,6 +536,7 @@ pub(crate) fn state_fixture_pins(dir: &Path) -> anyhow::Result<Vec<Observed>> {
     }
     Ok(pins)
 }
+#[cfg(feature = "full")]
 pub(super) fn rollback_database_header(header: &[u8]) -> Result<(), Error> {
     if header.is_empty()
         || (header.len() == 20 && &header[..16] == b"SQLite format 3\0" && header[18..20] == [1, 1])
@@ -515,6 +547,7 @@ pub(super) fn rollback_database_header(header: &[u8]) -> Result<(), Error> {
     }
 }
 #[cfg(test)]
+#[cfg(feature = "full")]
 mod database_header_tests {
     use super::*;
     #[test]
@@ -538,6 +571,7 @@ mod database_header_tests {
         assert_eq!(rollback_database_header(&header), Err(Error::Permissions));
     }
 }
+#[cfg(feature = "full")]
 pub(crate) fn require_service_identity() -> Result<(), Error> {
     #[cfg(windows)]
     let valid = crate::local::current_identity().map_err(|_| Error::Permissions)? == "S-1-5-18";
@@ -549,6 +583,7 @@ pub(crate) fn require_service_identity() -> Result<(), Error> {
         Err(Error::Permissions)
     }
 }
+#[cfg(feature = "full")]
 fn bounded_read(file: &mut impl Read, io_error: Error) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     file.take((MAX_CONFIG_BYTES + 1) as u64)
@@ -619,6 +654,7 @@ pub(crate) fn components(path: &Path, windows: bool) -> Result<Vec<String>, Erro
 }
 
 #[cfg(test)]
+#[cfg(feature = "full")]
 mod tests {
     use super::*;
 
@@ -987,6 +1023,7 @@ mod stock_directory_observations {
 }
 
 #[cfg(test)]
+#[cfg(feature = "full")]
 mod owner_preflight_tests {
     use super::*;
     use std::cell::RefCell;

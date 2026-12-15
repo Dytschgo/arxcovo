@@ -918,6 +918,7 @@ C11_OLD_GATE = (
     '#[cfg_attr(\n    target_os = "linux",\n'
     '    ignore = "intermittent Linux C11 retained-joiners refusal: docs/ROADMAP.md Known issues"\n)]\n'
 )
+C11_MANIFEST = "crates/arxd/Cargo.toml"
 C11_LIB = "crates/arxd/src/lib.rs"
 C11_CLUSTER = "crates/arxd/src/cluster.rs"
 C11_CONSENSUS = "crates/arxd/src/cluster/consensus.rs"
@@ -929,7 +930,7 @@ C11_PROMO_DECL = "    mod promotion_campaign;"
 C11_ENROLL_DECL = '#[cfg(target_os = "linux")]\nmod enrollment_ingress;'
 C11_INNER_ALLOW = ("#![allow(dead_code)]",)
 C11_FILES = (
-    (C11_LIB, 2, 0, ()),
+    (C11_LIB, 20, 0, ()),
     (C11_CLUSTER, 2, 0, ()),
     (C11_CONSENSUS, 63, 0, C11_INNER_ALLOW),
     (C11_BOUND, 130, 0, C11_INNER_ALLOW),
@@ -939,7 +940,7 @@ C11_FILES = (
 C11_TEST_ATTR = '#[tokio::test(flavor = "current_thread")]'
 C11_BLOCK_TEST = _norm(C11_TEST_ATTR)
 C11_DECLS = (
-    (C11_LIB, "cluster", "", "pubmodcluster;"),
+    (C11_LIB, "cluster", '#[cfg(feature="full")]', "pubmodcluster;"),
     (C11_CLUSTER, "consensus", "", "pubmodconsensus;"),
     (C11_CONSENSUS, "bound_start", "", "modbound_start;"),
     (C11_BOUND, "enrollment_ingress", '#[cfg(target_os="linux")]', "modenrollment_ingress;"),
@@ -1115,9 +1116,23 @@ def _reject_c11_decl(path, source, masked, name, block, line):
         raise AssertionError(f"{path}: mod {name} attribute block drifted")
 
 
+def _assert_full_default_feature(source):
+    import tomllib
+    try:
+        manifest = tomllib.loads(source)
+    except tomllib.TOMLDecodeError as exc:
+        raise AssertionError(f"invalid Cargo.toml: {exc}") from exc
+    features = manifest.get("features")
+    default = features.get("default") if isinstance(features, dict) else None
+    if not isinstance(default, list) or "full" not in default:
+        raise AssertionError("crates/arxd/Cargo.toml must include 'full' in [features].default")
+
+
 def assert_c11_runs_on_linux(files):
-    if set(files) != {path for path, *_ in C11_FILES}:
+    expected = {path for path, *_ in C11_FILES} | {C11_MANIFEST}
+    if set(files) != expected:
         raise AssertionError("module chain files drifted")
+    _assert_full_default_feature(files[C11_MANIFEST])
     masked = {}
     for path, cfg, ignore, inners in C11_FILES:
         source = files[path]
@@ -1134,7 +1149,9 @@ def assert_c11_runs_on_linux(files):
 
 
 def _c11_sources():
-    return {path: (ROOT / path).read_text(encoding="utf-8") for path, *_ in C11_FILES}
+    sources = {path: (ROOT / path).read_text(encoding="utf-8") for path, *_ in C11_FILES}
+    sources[C11_MANIFEST] = (ROOT / C11_MANIFEST).read_text(encoding="utf-8")
+    return sources
 
 
 class C11LinuxCoverageTests(unittest.TestCase):
@@ -1179,6 +1196,7 @@ class C11LinuxCoverageTests(unittest.TestCase):
             (C11_PARENT, "#![cfg(any())]\n" + drop),
             (C11_PARENT, p.replace(pd, "///" + pd, 1)),
             (C11_PARENT, p.replace(pd, f"/*\n{pd}\n*/", 1)),
+            (C11_MANIFEST, files[C11_MANIFEST].replace('default = ["full"]', "default = []", 1)),
         )
         for idx, (path, text) in enumerate(mutants):
             with self.subTest(mutant=idx):

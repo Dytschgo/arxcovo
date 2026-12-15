@@ -6,67 +6,120 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["full"]
+# The default daemon includes the server, stores, and native execution backends.
+full = [
+    "dep:anyhow",
+    "dep:argon2",
+    "dep:arx-entry",
+    "dep:arx-guest",
+    "dep:arxcovo-b1",
+    "dep:axum",
+    "dep:flate2",
+    "dep:futures-util",
+    "dep:getrandom",
+    "dep:hex",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:log",
+    "dep:openraft",
+    "dep:rcgen",
+    "dep:ring",
+    "dep:rmcp",
+    "dep:rusqlite",
+    "dep:rustls",
+    "dep:serde",
+    "dep:subtle",
+    "dep:sysinfo",
+    "dep:tempfile",
+    "dep:time",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tokio-tungstenite",
+    "dep:tokio-util",
+    "dep:tracing",
+    "dep:windows-sys",
+    "dep:x509-parser",
+    "dep:zeroize",
+    "rustix/mm",
+    "rustix/param",
+    "rustix/termios",
+    "serde_json/raw_value",
+]
+
 [dependencies]
-arx-entry = { path = "../arx-entry" }
-arxcovo-b1 = { path = "../arxcovo-b1" }
-arx-guest = { path = "../arx-guest" }
-ring = "=0.17.14"
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring", "x509-parser"] }
-x509-parser = { version = "=0.18.1", default-features = false }
-time = { version = "=0.3.55", default-features = false, features = ["formatting", "parsing"] }
-anyhow = "=1.0.100"
-argon2 = { version = "=0.5.3", features = ["zeroize"] }
-axum = { version = "=0.8.6", features = ["ws"] }
-getrandom = "=0.3.4"
-hex = "=0.4.3"
-hyper = { version = "=1.12.0", features = ["http1", "server"] }
-hyper-util = { version = "=0.1.21", features = ["tokio", "service"] }
-futures-util = "=0.3.34"
-openraft = { version = "=0.10.0", default-features = false, features = ["tokio-rt"] }
-rmcp = { version = "=3.9.0", features = ["transport-streamable-http-server", "transport-io"] }
-rusqlite = { version = "=0.37.0", features = ["bundled", "backup"] }
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.145", features = ["raw_value"] }
+arx-entry = { optional = true, path = "../arx-entry" }
+arxcovo-b1 = { optional = true, path = "../arxcovo-b1" }
+arx-guest = { optional = true, path = "../arx-guest" }
+ring = { optional = true, version = "=0.17.14" }
+tokio-rustls = { optional = true, version = "=0.26.6", default-features = false, features = ["ring"] }
+rustls = { optional = true, version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rcgen = { optional = true, version = "=0.14.10", default-features = false, features = ["crypto", "ring", "x509-parser"] }
+x509-parser = { optional = true, version = "=0.18.1", default-features = false }
+time = { optional = true, version = "=0.3.55", default-features = false, features = ["formatting", "parsing"] }
+anyhow = { optional = true, version = "=1.0.100" }
+argon2 = { optional = true, version = "=0.5.3", features = ["zeroize"] }
+axum = { optional = true, version = "=0.8.6", features = ["ws"] }
+getrandom = { optional = true, version = "=0.3.4" }
+hex = { optional = true, version = "=0.4.3" }
+hyper = { optional = true, version = "=1.12.0", features = ["http1", "server"] }
+hyper-util = { optional = true, version = "=0.1.21", features = ["tokio", "service"] }
+futures-util = { optional = true, version = "=0.3.34" }
+openraft = { optional = true, version = "=0.10.0", default-features = false, features = ["tokio-rt"] }
+rmcp = { optional = true, version = "=3.9.0", features = ["transport-streamable-http-server", "transport-io"] }
+rusqlite = { optional = true, version = "=0.37.0", features = ["bundled", "backup"] }
+serde = { optional = true, version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
 sha2 = "=0.10.9"
-subtle = "=2.6.1"
-zeroize = "=1.9.1"
-sysinfo = "=0.37.2"
-tokio = { version = "=1.48.0", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util", "io-std", "sync"] }
-tokio-tungstenite = "=0.28.0"
-tokio-util = { version = "=0.7.19", features = ["io"] }
+subtle = { optional = true, version = "=2.6.1" }
+zeroize = { optional = true, version = "=1.9.1" }
+sysinfo = { optional = true, version = "=0.37.2" }
+tokio = { optional = true, version = "=1.48.0", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util", "io-std", "sync"] }
+tokio-tungstenite = { optional = true, version = "=0.28.0" }
+tokio-util = { optional = true, version = "=0.7.19", features = ["io"] }
 # rmcp logs complete tool requests and results at DEBUG. Cap tracing and
 # its log fallback even when a host enables a more permissive subscriber.
-tracing = { version = "=0.1.44", features = ["max_level_info", "release_max_level_info"] }
-log = { version = "=0.4.35", features = ["max_level_info", "release_max_level_info"] }
-flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+tracing = { optional = true, version = "=0.1.44", features = ["max_level_info", "release_max_level_info"] }
+log = { optional = true, version = "=0.4.35", features = ["max_level_info", "release_max_level_info"] }
+flate2 = { optional = true, version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_Authentication_Identity", "Win32_System_Threading", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Services", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Com", "Win32_NetworkManagement_NetManagement", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Environment", "Win32_System_Console", "Win32_System_StationsAndDesktops", "Win32_Graphics_Gdi", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_Storage_Vhd", "Win32_System_Ioctl", "Win32_System_SystemServices", "Wdk_System_SystemServices", "Wdk_Foundation", "Wdk_Storage_FileSystem"] }
+windows-sys = { optional = true, version = "=0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_Authentication_Identity", "Win32_System_Threading", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Services", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Com", "Win32_NetworkManagement_NetManagement", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Environment", "Win32_System_Console", "Win32_System_StationsAndDesktops", "Win32_Graphics_Gdi", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_Storage_Vhd", "Win32_System_Ioctl", "Win32_System_SystemServices", "Wdk_System_SystemServices", "Wdk_Foundation", "Wdk_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
-tempfile = "=3.23.0"
+tempfile = { optional = true, version = "=3.23.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "=1.1.6", features = ["termios", "thread"] }
+rustix = { version = "=1.1.6", features = ["thread"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64", any(target_env = "gnu", target_env = "musl")))'.dependencies]
-# The ADR 0101 account exchange transport, including its fresh challenges,
-# and the exec monitor's one-page perf control mapping.
-rustix = { version = "=1.1.6", features = ["event", "mm", "net", "param", "rand", "time"] }
+# The ADR 0101 account exchange transport, including its fresh challenges.
+rustix = { version = "=1.1.6", features = ["event", "net", "rand", "time"] }
+
+[[bin]]
+name = "arxd"
+path = "src/main.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "arx-vm-qualify"
+path = "src/bin/arx-vm-qualify/main.rs"
+required-features = ["full"]
 
 # Single-threaded real-kernel seccomp proofs; a no-op off Linux x86-64.
 [[test]]
 name = "supervisor_seccomp_hosted"
 harness = false
+required-features = ["full"]
 
 # Single-threaded real-kernel exec monitor proofs; a no-op off Linux x86-64.
 [[test]]
 name = "exec_monitor_hosted"
 harness = false
+required-features = ["full"]
 
 [dev-dependencies]
 tower = { version = "=0.5.3", features = ["util"] }

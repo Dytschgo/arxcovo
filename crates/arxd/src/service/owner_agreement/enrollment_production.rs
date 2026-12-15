@@ -22,6 +22,7 @@
 
 use super::manager_production::{UnitFacts, lookup_locked};
 use super::{Digest, Epoch, FileId, Id, Missing, Ns, Observation, Role, Unit};
+use crate::service::release_manifest::decode_lower_hex;
 use sha2::{Digest as _, Sha256};
 
 /// The fixed installed `arx-lookup` image.
@@ -29,7 +30,7 @@ pub(super) const LOOKUP_BINARY: &str = "/usr/local/libexec/arxcovo/arx-lookup";
 /// The root-owned release manifest (D2-2 release pins).
 pub(super) const MANIFEST: &str = "/usr/local/libexec/arxcovo/release.sha256";
 /// The lookup identity policy, installed with the lookup unit.
-pub(super) const SYSUSERS: &str = crate::service::owner_plan::LOOKUP_SYSUSERS_PATH;
+pub(super) const SYSUSERS: &str = crate::service::owner_artifacts::LOOKUP_SYSUSERS_PATH;
 /// The host dispatch policy. Both roles hash it into the policy pin.
 pub(super) const NSSWITCH: &str = "/etc/nsswitch.conf";
 /// The installed account locks. Read by root `arxd` only.
@@ -156,13 +157,8 @@ pub(super) fn manifest_digests(bytes: &[u8]) -> Observation<[Digest; 3]> {
     let mut digests = [[0; 32]; 3];
     for ((line, name), digest) in lines.iter().zip(RELEASE_IMAGES).zip(&mut digests) {
         let (hex_digest, rest) = line.split_at_checked(64).ok_or(Missing)?;
-        require(
-            rest.strip_prefix("  ") == Some(name)
-                && hex_digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        )?;
-        hex::decode_to_slice(hex_digest, digest).map_err(|_| Missing)?;
+        require(rest.strip_prefix("  ") == Some(name))?;
+        *digest = decode_lower_hex(hex_digest.as_bytes()).ok_or(Missing)?;
         require(*digest != [0; 32])?;
     }
     Ok(digests)
@@ -519,8 +515,7 @@ pub(super) fn boot_id(bytes: &[u8]) -> Observation<Id> {
             compact.push(b);
         }
     }
-    let mut id = [0; 16];
-    hex::decode_to_slice(compact, &mut id).map_err(|_| Missing)?;
+    let id = decode_lower_hex(&compact).ok_or(Missing)?;
     require(id != [0; 16])?;
     Ok(id)
 }

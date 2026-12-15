@@ -113,6 +113,7 @@ pub(super) mod userdb_varlink;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
+#[cfg(feature = "full")]
 #[path = "unit_query.rs"]
 pub(super) mod unit_query;
 use custody::Snapshot;
@@ -749,7 +750,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Session<'_
 }
 
 // Use the actual owner call site. Stored values never enter the wire context.
-pub(super) use crate::service::config::LinuxOwnerLookup as Site;
+pub(super) use crate::service::lookup_site::LinuxOwnerLookup as Site;
 impl<'a> Site<'a> {
     fn parts(self) -> (Operation, Request<'a>) {
         match self {
