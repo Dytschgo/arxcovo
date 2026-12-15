@@ -16,7 +16,7 @@ import evidence  # noqa: E402
 import protocol  # noqa: E402
 import rootfs  # noqa: E402
 
-SOURCE = binaries.DRIVER_SOURCE.read_text("utf-8")
+SOURCE = binaries.DRIVER_SOURCE.read_text("utf-8") + (binaries.DRIVER_DIR / "sys.rs").read_text("utf-8")
 
 
 def flat(text):
@@ -121,7 +121,7 @@ class Driver(unittest.TestCase):
         // Start only when PID 1 kept the entry. A filtered entry would start
         // an ordinary service that reaches READY, so report no activation.
         let run = if injected.iter().any(|entry| entry == set) {
-            Some(activation(&mut bus, After::SelfExit, false)?)
+            Some(activation(bus, obs, After::SelfExit, false, false)?)
         } else {
             None
         };""")
@@ -152,7 +152,7 @@ class Driver(unittest.TestCase):
     def test_activation_begins_only_on_a_new_nonempty_invocation_after_reload(self):
         reload_at = FLAT.index(flat("let reload_before = !reload || reload_manager(bus).is_ok();"))
         baseline_at = FLAT.index(flat("let before_invocation = bus.invocation()?;"))
-        start_at = FLAT.index(flat('let start_job = bus.unit_call("StartUnit"'))
+        start_at = FLAT.index(flat('let job = bus.start(UNIT)'))
         self.assertLess(reload_at, baseline_at)
         self.assertLess(baseline_at, start_at)
         self.has("if !invocation.is_empty() && invocation != before_invocation {")
@@ -169,7 +169,7 @@ class Driver(unittest.TestCase):
 
     def test_final_read_waits_out_pid1_gc(self):
         self.assertIn("const SETTLE: Duration = Duration::from_millis(300);", SOURCE)
-        self.has("std::thread::sleep(SETTLE); let last = snapshot(bus)?;")
+        self.has("obs.pump(SETTLE)?; let last = snapshot(bus)?;")
         self.assertIn(b"Before=arxd.service\n", rootfs.DRIVER_SERVICE)
 
     def test_observation_errors_are_not_absence(self):
@@ -178,7 +178,7 @@ class Driver(unittest.TestCase):
             self.assertRegex(FLAT, rf"fn{name}\(\)->io::Result<")
         self.assertNotIn("filter_map(Result::ok)", SOURCE)
         self.assertNotIn("map_or(0", SOURCE)
-        self.has("m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec())")
+        self.has("m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())")
 
     def test_ptrace_setup_is_checked(self):
         self.has('if ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL) < 0 '
@@ -198,10 +198,10 @@ class Driver(unittest.TestCase):
     def test_std_only_and_bounded(self):
         self.assertNotIn("extern crate", SOURCE)
         uses = re.findall(r"^use ([a-z_]+)::", SOURCE, re.M)
-        self.assertTrue(uses and set(uses) <= {"std", "core"}, uses)
+        self.assertTrue(uses and set(uses) <= {"std", "core", "sys", "witness", "crate"}, uses)
         self.assertIn("/run/systemd/private", SOURCE)
         self.assertIn("const WAIT: Duration", SOURCE)
-        self.assertLess(len(SOURCE), 64 * 1024)
+        self.assertLess(len(SOURCE), 80 * 1024)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Offline Proof 3 verdicts: one synthetic passing transcript and its mutations."""
 
 import copy
+import hashlib
+import struct
 import itertools
 import json
 from pathlib import Path
@@ -12,6 +14,65 @@ import evidence  # noqa: E402
 from protocol import ProofError  # noqa: E402
 
 NONCE = bytes(range(32))
+SECOND = bytes(reversed(NONCE))
+SHA = "ab" * 32
+# Independently spell the classic BPF bytes, including both branch offsets.
+FILTER = b"".join(struct.pack("<HBBI", *row) for row in (
+    (32, 0, 0, 4), (21, 1, 0, 0xc000003e), (6, 0, 0, 0x80000000), (32, 0, 0, 0),
+    (53, 2, 0, 0x40000000), (53, 0, 2, 512), (53, 1, 0, 548), (6, 0, 0, 0x80000000),
+    (21, 0, 10, 157), (32, 0, 0, 16), (21, 13, 0, 28), (21, 0, 4, 8),
+    (32, 0, 0, 24), (21, 0, 10, 0), (32, 0, 0, 28), (21, 9, 8, 0),
+    (21, 0, 8, 47), (32, 0, 0, 24), (21, 5, 6, 2), (21, 4, 0, 272),
+    (21, 3, 0, 308), (21, 0, 3, 56), (32, 0, 0, 16), (69, 0, 1, 0x7e020080),
+    (6, 0, 0, 0x50001), (6, 0, 0, 0x7fff0000)))
+
+
+def serving(pid):
+    tids = [pid, pid + 500]
+    return dict(attempts=1, census=tids, census_after=tids.copy(),
+                threads=[dict(tid=t, seccomp=2, filters=1, nnp=1, cap_inh=0, cap_amb=0,
+                              cap_prm=193, cap_eff=65, cap_bnd=449, filter_len=26,
+                              filter=FILTER.hex(), next=-2) for t in tids])
+
+
+def common(phase):
+    gid = 1072 if phase == "A" else 1073
+    lookup = dict(active="active", sub="running", result="success", main_pid=150,
+                  exec_main_start=5000, inactive_exit=4000, active_enter=6000,
+                  invocation="ab" * 16, n_restarts=0, restart="no")
+    manager = dict(baseline_environment=list(evidence.BASELINE), unit_object=evidence.UNIT_OBJECT)
+    manager.update(secure_bits=0, no_new_privileges=1, capability_bounding_set=449,
+                       ambient_capabilities=0)
+    nss = dict(forward=dict(uid=1061, gid=gid), reverse=dict(uid=1061, gid=gid, same_login=True),
+               primary_group=dict(gid=gid, members=0, member=False), groups=[gid, 1074],
+               sudo=dict(gid=27, members=0, member=False), wheel=None,
+               credentials=dict(uid=[981]*4, gid=[981]*4, groups=[], nnp=1, cap_eff="0"*16))
+    return dict(schema=evidence.SCHEMA, phase=phase, nonce=(NONCE if phase == "A" else SECOND).hex(),
+                boot_id=phase.lower()*32, manager=manager, nss=json.dumps(nss),
+                lookup=dict(first=lookup, last=lookup.copy()),
+                tracer=dict(seccomp=0, nnp=0, cap_eff=0x280000, securebits=0, ptrace_scope=1,
+                            seccomp_filter=True, checkpoint_restore=True))
+
+
+def disagreement():
+    b = common("B")
+    a = refused_case(Clock(), snap(), 3)
+    f = a["final"]
+    f["stop_post"][0]["status"] = 0
+    a["receipt"] = evidence.done_receipt(b["boot_id"], f["invocation"], SHA)
+    start = f["exec_main_start"]
+    conn = dict(fd=6, accepted=start+100, recv=114, recv_calls=1, request_eof=start+200,
+                sent=224, send_calls=1, sent_at=start+300, shutdown_at=start+400, closed_at=0,
+                client_tid=201, client_fd=8, received=224, received_at=start+500, eof_at=start+600, rechecks=2, client_closed_at=start+700)
+    b.update(activation=a, exchange=dict(candidate=f["exec_main_pid"], census=[150], attempts=1,
+             threads_seen=3, stops=400, unknown=0, lost=False, overflow=False, detached=True,
+             connections=[conn]))
+    return b
+
+
+def evaluate(a, b=None):
+    return evidence.evaluate(evidence.parse(raw(a), NONCE, "A"),
+                             evidence.parse(raw(disagreement() if b is None else b), SECOND, "B"), SHA)
 
 
 class Clock:
@@ -50,6 +111,12 @@ def activation(pre, final, **fields):
             "seen_running": True, "endpoint_live": True, "endpoint_at_crash": None, "pre": pre,
             "running": None, "crash": None, "restart": None, "final": final,
             "endpoint_after": False, "activation_dirs_after": 0, "state_changed": True}
+    active = fields.get("running")
+    restarted = fields.get("restart")
+    base.update(watch=True, published=bool(active), runtime_entries=0, committing=False,
+                job="done" if active else "failed", receipt_before=None, receipt=None, crash_receipt=None,
+                serving=serving(active["main_pid"]) if active else None,
+                restarted_serving=serving(restarted["main_pid"]) if restarted else None)
     return base | fields
 
 
@@ -141,9 +208,20 @@ def passing():
         environment[name] = {"manager_environment": evidence._merge(evidence.BASELINE, entry),
                              "activation": a, "restored_environment": list(evidence.BASELINE)}
         pre = after(a)
+    common_a = common("A")
+    receipt = None
+    for name, row in life.items():
+        if name != "failed_start":
+            if name == "crash_restart":
+                row["crash_receipt"] = evidence.done_receipt(common_a["boot_id"], row["crash"]["invocation"], SHA)
+            row["receipt_before"] = receipt
+            receipt = evidence.done_receipt(common_a["boot_id"], row["final"]["invocation"], SHA)
+            row["receipt"] = receipt
+    for row in environment.values():
+        if row["activation"]:
+            row["activation"].update(receipt_before=receipt, receipt=receipt)
     return {
-        "schema": evidence.SCHEMA, "nonce": NONCE.hex(),
-        "manager": {"baseline_environment": list(evidence.BASELINE), "unit_object": evidence.UNIT_OBJECT},
+        **common_a,
         "lifecycle": life, "environment": environment,
         "direct": {name: trace(kind) for name, kind in evidence.DIRECT.items()},
     }
@@ -162,12 +240,12 @@ class Verdicts(unittest.TestCase):
         summary = passing()
         mutate(summary)
         with self.assertRaises(ProofError) as caught:
-            evidence.evaluate(evidence.parse(raw(summary), NONCE))
+            evaluate(summary)
         self.assertEqual(caught.exception.label, label)
-        self.assertRegex(caught.exception.label, r"^[a-z0-9_ -]+$")
+        self.assertRegex(caught.exception.label, r"^[a-zA-Z0-9_ -]+$")
 
     def test_synthetic_transcript_passes_every_case(self):
-        verdict = evidence.evaluate(evidence.parse(raw(passing()), NONCE))
+        verdict = evaluate(passing())
         self.assertEqual(set(verdict["lifecycle"]), {"cold_start", "failed_start", "clean_stop", "crash",
                                                      "auto_restart", "daemon_reload"})
         self.assertEqual(len(verdict["environment"]), 10)
@@ -349,7 +427,7 @@ class Verdicts(unittest.TestCase):
 
         def baseline(s):
             s["manager"]["baseline_environment"] = list(reversed(evidence.BASELINE))
-        self.check(baseline, "manager baseline-environment")
+        self.check(baseline, "boot A manager baseline-environment")
 
     def test_every_snapshot_requires_normal_restart_mode(self):
         for path in (("lifecycle", "crash_restart", "crash"), ("lifecycle", "crash_restart", "restart"),
@@ -444,7 +522,7 @@ class Verdicts(unittest.TestCase):
         summary = passing()
         self.assertEqual(summary["direct"]["ordinary_dispatch"]["exit"], evidence.USAGE)
         self.assertEqual(summary["direct"]["ordinary_dispatch"]["exit_group_arg"], 2)
-        evidence.evaluate(evidence.parse(raw(summary), NONCE))
+        evaluate(summary)
         for status in (101, 1, 0, 3):
             def mutate(s, status=status):
                 t = s["direct"]["ordinary_dispatch"]
@@ -457,7 +535,7 @@ class Verdicts(unittest.TestCase):
         self.check(group, "direct ordinary_dispatch exit-group")
 
     def test_mainpid_is_filtered_and_mainpidfdid_injected(self):
-        verdict = evidence.evaluate(evidence.parse(raw(passing()), NONCE))
+        verdict = evaluate(passing())
         self.assertEqual(verdict["environment"]["mainpid"], "filtered")
         self.assertEqual(verdict["environment"]["mainpidfdid"], "refused")
         self.assertEqual(evidence.FILTERED, frozenset({"mainpid"}))
@@ -583,10 +661,106 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(merged, ["LANG=C", evidence.BASELINE[1]])
 
 
+class Differential(unittest.TestCase):
+    def mutations(self, pick, bad):
+        for key, value in bad.items():
+            a, b = passing(), disagreement()
+            row = pick(a, b)
+            with self.subTest(field=key):
+                self.assertNotEqual(row[key], value)
+                row[key] = value
+                with self.assertRaises(ProofError):
+                    evaluate(a, b)
+
+    def test_stable_all_thread_census_and_exact_policy(self):
+        self.assertEqual(hashlib.sha256(FILTER).hexdigest(), evidence.FILTER_SHA256)
+        for name in evidence.SERVING:
+            def selected(a, b):
+                return a["lifecycle"][name]["serving"]
+            self.mutations(selected, dict(attempts=0, census=[500], census_after=[], threads=[]))
+            self.mutations(lambda a, b: selected(a, b)["threads"][1],
+                           dict(tid=1, seccomp=0, filters=2, nnp=0, cap_bnd=193, cap_inh=1, cap_amb=1,
+                                cap_prm=449, cap_eff=2, filter="00"*208, filter_len=25, next=-1))
+        self.mutations(lambda a, b: a["lifecycle"]["crash_restart"]["restarted_serving"]["threads"][0],
+                       dict(cap_prm=0x100, cap_eff=0x100, cap_bnd=0))
+        self.mutations(lambda a, b: a["manager"], dict(secure_bits=1, no_new_privileges=0,
+                                                       capability_bounding_set=193, ambient_capabilities=1))
+
+    def test_both_tracers_and_lookup_identity(self):
+        for i in (0, 1):
+            self.mutations(lambda *boots: boots[i]["manager"], dict(secure_bits=1, no_new_privileges=0,
+                           capability_bounding_set=193, ambient_capabilities=1))
+            self.mutations(lambda *boots: boots[i]["tracer"],
+                           dict(nnp=1, securebits=1, seccomp=2, cap_eff=1 << 19, ptrace_scope=3,
+                                seccomp_filter=False, checkpoint_restore=False))
+            self.mutations(lambda *boots: boots[i]["lookup"]["last"],
+                           dict(main_pid=151, invocation="ef"*16, n_restarts=1, restart="always",
+                                active="failed", sub="exited", active_enter=6001, exec_main_start=5001,
+                                inactive_exit=4001, result="signal"))
+            a, b = passing(), disagreement()
+            for row in (a, b)[i]["lookup"].values():
+                row["active_enter"] = 2_000_000
+            with self.assertRaises(ProofError):
+                evaluate(a, b)
+
+    def test_receipts_are_fresh_and_canonical(self):
+        for name in evidence.SERVING:
+            self.mutations(lambda a, b: a["lifecycle"][name], dict(receipt=None, committing=True))
+        self.mutations(lambda a, b: a["lifecycle"]["crash_restart"], dict(crash_receipt="stale"))
+        self.mutations(lambda a, b: b["activation"]["pre"], dict(active="active", main_pid=2, exec_main_exit=1))
+        self.mutations(lambda a, b: b["activation"], dict(endpoint_at_crash=True, receipt_before="stale", committing=True,
+                       receipt=None, job="done", endpoint_after=True, seen_running=True, endpoint_live=True,
+                       activation_dirs_after=1, published=True, watch=False, runtime_entries=1, state_changed=True))
+        self.mutations(lambda a, b: b["activation"]["final"], dict(active_enter=1, exec_main_status=7,
+                       exec_main_code=2, n_restarts=1, invocation=""))
+        self.mutations(lambda a, b: b["activation"]["final"]["stop_post"][0],
+                       dict(status=3, code=2, start=1, pid=0))
+        for old, new in (("done", "open"), ("b"*32, "a"*32), ("0"*31+"1", "0"*31+"2"),
+                         (SHA, "cd"*32), ("v1", "v1 "), ("generation", "generation ")):
+            b = disagreement()
+            receipt = b["activation"]["receipt"]
+            b["activation"]["receipt"] = receipt.replace(old, new)
+            with self.assertRaises(ProofError):
+                evaluate(passing(), b)
+
+    def test_exchange_requires_matching_reply_eof_within_activation(self):
+        self.mutations(lambda a, b: b["exchange"], dict(candidate=10, connections=[], stops=0,
+                       unknown=1, overflow=True, lost=True, detached=False, census=[1], attempts=4, threads_seen=1))
+        self.mutations(lambda a, b: b["exchange"]["connections"][0],
+                       dict(fd=0, accepted=1, recv=113, recv_calls=2, sent=223, send_calls=2, request_eof=0,
+                            shutdown_at=0, sent_at=0, closed_at=1, received=223, received_at=0,
+                            client_fd=0, client_tid=0, eof_at=0, rechecks=1, client_closed_at=0))
+        b = disagreement()
+        final = b["activation"]["final"]
+        for record, keys in ((final, ["exec_main_exit"]), (final["stop_post"][0], ["start", "exit"])):
+            for key in keys:
+                record[key] += 10_000_000
+        with self.assertRaisesRegex(ProofError, "not-timeout"):
+            evaluate(passing(), b)
+
+    def test_views_phase_and_nonce_are_bound(self):
+        for phase in ("A", "B"):
+            a, b = passing(), disagreement()
+            s = a if phase == "A" else b
+            for key, value in (("groups", [1074]), ("primary_group", None), ("reverse", None), ("sudo", None)):
+                s["nss"] = json.dumps(json.loads(s["nss"]) | {key: value})
+                with self.assertRaises(ProofError):
+                    evaluate(a, b)
+                s["nss"] = common(phase)["nss"]
+            view = json.loads(s["nss"])
+            view["credentials"]["uid"] = [0]*4
+            s["nss"] = json.dumps(view)
+            with self.assertRaises(ProofError):
+                evaluate(a, b)
+        self.mutations(lambda a, b: b, dict(nonce=NONCE.hex(), phase="A", boot_id="a"*32, nss=common("A")["nss"]))
+        with self.assertRaises(ProofError):
+            evaluate(disagreement(), passing())
+
+
 class Schema(unittest.TestCase):
     def refuse(self, data, label, nonce=NONCE):
         with self.assertRaises(ProofError) as caught:
-            evidence.parse(data, nonce)
+            evidence.parse(data, nonce, "A")
         self.assertEqual(caught.exception.label, label)
 
     def test_tampered_nonce(self):
@@ -604,7 +778,7 @@ class Schema(unittest.TestCase):
         self.refuse(raw(s), "summary environment")
         s = passing()
         s["unexpected"] = 1
-        self.refuse(raw(s), "summary keys")
+        self.refuse(raw(s), "summary A keys")
 
     def test_truncated_trailing_and_encoding(self):
         data = raw(passing())
@@ -634,7 +808,7 @@ class Schema(unittest.TestCase):
         s["lifecycle"]["cold_start"]["final"]["result"] = "PASS injected"
         s["lifecycle"]["cold_start"]["running"]["sub"] = hostile[:4]
         try:
-            evidence.evaluate(evidence.parse(raw(s), NONCE))
+            evaluate(s)
         except ProofError as error:
             self.assertNotIn("injected", error.label)
             self.assertNotIn("evil", error.label)
@@ -643,7 +817,7 @@ class Schema(unittest.TestCase):
         mutated = copy.deepcopy(passing())
         mutated["schema"] = hostile
         with self.assertRaises(ProofError) as caught:
-            evidence.parse(json.dumps(mutated).encode("ascii"), NONCE)
+            evidence.parse(json.dumps(mutated).encode("ascii"), NONCE, "A")
         self.assertEqual(caught.exception.label, "summary schema")
 
 

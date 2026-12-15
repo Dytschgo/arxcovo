@@ -2,11 +2,18 @@
 //!
 //! PID 1 starts this program from `arx-entry-proof.service` with the raw
 //! virtio port `/dev/vport0p1` as fd 0 (`StandardInput=socket`). It never
-//! changes `arxd.service`. It drives the unit only through PID 1's private
-//! D-Bus endpoint `/run/systemd/private` and observes every case from outside
-//! the entry: PID 1's unit and command records, the runtime and state
-//! directories, and, for the direct vectors, a `ptrace` syscall trace of the
-//! child from `execve` to its exit.
+//! changes `arxd.service` or `arx-lookup.service`. It drives the units only
+//! through PID 1's private D-Bus endpoint `/run/systemd/private` and observes
+//! every case from outside the entry: PID 1's unit, job and command records,
+//! the runtime and state directories, an inotify watch for endpoint
+//! publication, `ptrace` syscall traces of the direct vectors, the item 3
+//! thread inspection and, in boot B, the lookup's exchange syscalls.
+//!
+//! Two boots (ADR 0101 D2-3 item 6, owner Option P2-A) share the kernel,
+//! initrd and root; only the userdb image differs. The driver learns its boot
+//! from the unprivileged default NSS observer: primary GID 1072 is boot A
+//! (agreement, the full lifecycle), 1073 is boot B (disagreement, one
+//! activation). The host requires the boot to match the image it attached.
 //!
 //! Port protocol (host side: `tools/ci/entry_proof/protocol.py`):
 //!   guest -> `ARXENTRY1 READY\n`
@@ -16,7 +23,11 @@
 //!
 //! The driver reports observations only. The host decides every verdict.
 
-use std::collections::BTreeSet;
+#[cfg(test)]
+mod filter_test;
+mod sys;
+mod witness;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
@@ -26,11 +37,19 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use sys::{Envp, Trace, syscall4, traced};
+use witness::{Observers, Watcher, Witness};
+
 const ARXD: &str = "/usr/local/libexec/arxcovo/arxd";
 const B1: &str = "/usr/local/libexec/arxcovo/arxcovo-b1";
+const OBSERVER: &str = "/usr/libexec/arxcovo-proof/nss-observer";
+/// The overlay's fixed unprivileged `arx-observer` account.
+const OBSERVER_ID: u32 = 981;
 const TAG: &str = "--unit-abi=d2-2";
 const UNIT: &str = "arxd.service";
 const UNIT_OBJECT: &str = "/org/freedesktop/systemd1/unit/arxd_2eservice";
+const LOOKUP_UNIT: &str = "arx-lookup.service";
+const LOOKUP_OBJECT: &str = "/org/freedesktop/systemd1/unit/arx_2dlookup_2eservice";
 const MANAGER: &str = "/org/freedesktop/systemd1";
 const MANAGER_IFACE: &str = "org.freedesktop.systemd1.Manager";
 const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
@@ -44,11 +63,20 @@ const STATE_FILES: [&str; 3] = [
     "activity.sqlite3",
     "activity.sqlite3-journal",
 ];
+/// The activation receipt and commit guard (`service/post_stop_receipt.rs`).
+/// The verified receipt is reported, never fingerprinted as a store change.
+const RECEIPT: &str = "activation.receipt";
+const COMMITTING: &str = "activation.committing";
+const RECEIPT_MAX: u64 = 256;
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+const AGREE_GID: u64 = 1072;
+const DISAGREE_GID: u64 = 1073;
+const OBSERVED_PREFIX: &str = "{\"forward\":{\"uid\":1061,\"gid\":";
 
 const READY: &[u8] = b"ARXENTRY1 READY\n";
 const DONE: &[u8] = b"ARXENTRY1 DONE\n";
 const ACK: &[u8] = b"ARXENTRY1 ACK\n";
-const SCHEMA: &str = "arx-entry-proof/1";
+const SCHEMA: &str = "arx-entry-proof/2";
 
 const POLL: Duration = Duration::from_millis(100);
 /// Pause after a terminal state before the final read. PID 1 sweeps its GC
@@ -59,171 +87,6 @@ const WAIT: Duration = Duration::from_secs(90);
 
 fn fail<T>(what: &'static str) -> io::Result<T> {
     Err(io::Error::other(what))
-}
-
-// ---------------------------------------------------------------------------
-// Raw syscalls for ptrace and wait4. std exposes neither.
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn syscall4(nr: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
-    let ret: isize;
-    // SAFETY: the caller passes a valid syscall number and arguments.
-    unsafe {
-        std::arch::asm!(
-            "syscall",
-            inlateout("rax") nr as isize => ret,
-            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-const SYS_WAIT4: usize = 61;
-const SYS_PTRACE: usize = 101;
-const SYS_KILL: usize = 62;
-const PTRACE_TRACEME: usize = 0;
-const PTRACE_GETREGS: usize = 12;
-const PTRACE_SYSCALL: usize = 24;
-const PTRACE_SETOPTIONS: usize = 0x4200;
-const PTRACE_O_TRACESYSGOOD: usize = 1;
-const PTRACE_O_EXITKILL: usize = 0x10_0000;
-const WALL: usize = 0x4000_0000;
-const SIGTRAP: i32 = 5;
-const SIGKILL: usize = 9;
-
-fn wait4(pid: i32) -> io::Result<i32> {
-    let mut status: i32 = 0;
-    loop {
-        // SAFETY: wait4 writes one int to `status`.
-        let r = unsafe { syscall4(SYS_WAIT4, pid as usize, (&raw mut status) as usize, WALL, 0) };
-        if r == pid as isize {
-            return Ok(status);
-        }
-        if r != -4 {
-            return fail("wait4");
-        }
-    }
-}
-
-fn ptrace(request: usize, pid: i32, addr: usize, data: usize) -> isize {
-    // SAFETY: the requests used here read registers into a caller buffer or
-    // only resume a stopped tracee.
-    unsafe { syscall4(SYS_PTRACE, request, pid as usize, addr, data) }
-}
-
-/// What a traced child did between `execve` and its exit.
-struct Trace {
-    exit: Option<i32>,
-    signal: Option<i32>,
-    count: u32,
-    distinct: BTreeSet<u64>,
-    last: Option<u64>,
-    exit_group_arg: Option<u64>,
-}
-
-#[derive(Clone, Copy)]
-enum Envp {
-    Empty,
-    One(&'static str),
-    Inherit,
-    InheritPlus(&'static str),
-}
-
-fn traced(path: &str, argv0: &str, args: &[&str], envp: Envp) -> io::Result<Trace> {
-    let mut command = Command::new(path);
-    command.arg0(argv0).args(args).env_clear();
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
-    if let Envp::Inherit | Envp::InheritPlus(_) = envp {
-        pairs.extend(std::env::vars_os());
-    }
-    if let Envp::One(pair) | Envp::InheritPlus(pair) = envp {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        pairs.push((k.into(), v.into()));
-    }
-    command.envs(pairs);
-    // SAFETY: the closure only issues one async-signal-safe raw syscall.
-    unsafe {
-        command.pre_exec(|| {
-            if syscall4(SYS_PTRACE, PTRACE_TRACEME, 0, 0, 0) < 0 {
-                return Err(io::Error::other("traceme"));
-            }
-            Ok(())
-        });
-    }
-    let child = command.spawn()?;
-    let pid = child.id() as i32;
-    // The tracer reaps the child itself; never call Child::wait.
-    std::mem::forget(child);
-    let mut trace = Trace {
-        exit: None,
-        signal: None,
-        count: 0,
-        distinct: BTreeSet::new(),
-        last: None,
-        exit_group_arg: None,
-    };
-    let status = wait4(pid)?;
-    if status & 0x7f != 0x7f || (status >> 8) & 0xff != SIGTRAP {
-        return fail("exec stop");
-    }
-    if ptrace(
-        PTRACE_SETOPTIONS,
-        pid,
-        0,
-        PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL,
-    ) < 0
-    {
-        return fail("setoptions");
-    }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut entering = true;
-    let mut resume_signal = 0usize;
-    loop {
-        if ptrace(PTRACE_SYSCALL, pid, 0, resume_signal) < 0 {
-            return fail("ptrace resume");
-        }
-        resume_signal = 0;
-        let status = wait4(pid)?;
-        if status & 0x7f == 0 {
-            trace.exit = Some((status >> 8) & 0xff);
-            return Ok(trace);
-        }
-        if status & 0x7f != 0x7f {
-            trace.signal = Some(status & 0x7f);
-            return Ok(trace);
-        }
-        let stop = (status >> 8) & 0xff;
-        if stop == SIGTRAP | 0x80 {
-            if entering {
-                let mut regs = [0u64; 27];
-                if ptrace(PTRACE_GETREGS, pid, 0, regs.as_mut_ptr() as usize) < 0 {
-                    return fail("getregs");
-                }
-                let (nr, rdi) = (regs[15], regs[14]);
-                trace.count += 1;
-                if trace.distinct.len() < 256 {
-                    trace.distinct.insert(nr);
-                }
-                trace.last = Some(nr);
-                if nr == 231 {
-                    trace.exit_group_arg = Some(rdi);
-                }
-            }
-            entering = !entering;
-        } else {
-            resume_signal = stop as usize;
-        }
-        if trace.count > 200_000 || Instant::now() > deadline {
-            // SAFETY: kill takes only integers.
-            unsafe { syscall4(SYS_KILL, pid as usize, SIGKILL, 0, 0) };
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +351,8 @@ struct Reply {
 struct Bus {
     s: UnixStream,
     serial: u32,
+    /// `JobRemoved` signals seen while reading replies: (job path, result).
+    jobs: Vec<(String, String)>,
 }
 
 fn read_line(s: &mut UnixStream) -> io::Result<Vec<u8>> {
@@ -520,7 +385,14 @@ impl Bus {
         if !read_line(&mut s)?.starts_with(b"OK ") {
             return fail("auth");
         }
-        Ok(Bus { s, serial: 0 })
+        let mut bus = Bus {
+            s,
+            serial: 0,
+            jobs: Vec::new(),
+        };
+        // Job completions arrive as `JobRemoved` signals, only to subscribers.
+        bus.manager("Subscribe", "", &[])?;
+        Ok(bus)
     }
 
     fn call(
@@ -581,7 +453,7 @@ impl Bus {
                 p: 16,
                 depth: 0,
             };
-            let (mut reply_serial, mut signature) = (None, String::new());
+            let (mut reply_serial, mut signature, mut name) = (None, String::new(), String::new());
             while r.p < fields_end {
                 r.align(8)?;
                 let code = r.take(1)?[0];
@@ -592,10 +464,16 @@ impl Bus {
                 }
                 let value = parse(&mut r, &kind, 0)?;
                 match code {
+                    3 => name = value.s()?,
                     5 => reply_serial = Some(value.u()?),
                     8 => signature = value.s()?,
                     _ => {}
                 }
+            }
+            if head[1] == 4 && name == "JobRemoved" && signature == "uoss" && self.jobs.len() < 4096
+            {
+                let fields = parse_body("uoss", &message[body_start..])?;
+                self.jobs.push((fields[1].s()?, fields[3].s()?));
             }
             if reply_serial != Some(u64::from(self.serial)) {
                 continue; // A signal or an unrelated message.
@@ -644,6 +522,28 @@ impl Bus {
     }
     fn service(&mut self, name: &str) -> io::Result<V> {
         self.get(UNIT_OBJECT, SERVICE_IFACE, name)
+    }
+    /// `StartUnit(unit, "replace")`: the queued job's object path.
+    fn start(&mut self, unit: &str) -> io::Result<String> {
+        let mut w = W::new();
+        w.string(unit);
+        w.string("replace");
+        let reply = self.manager("StartUnit", "ss", &w.b)?;
+        parse_body(&reply.signature, &reply.body)?.remove(0).s()
+    }
+    /// The result PID 1 reported for `job`, or "" before its removal.
+    fn job_result(&self, job: &str) -> String {
+        self.jobs
+            .iter()
+            .find(|(path, _)| path == job)
+            .map(|(_, result)| result.clone())
+            .unwrap_or_default()
+    }
+    fn load(&mut self, unit: &str) -> io::Result<String> {
+        let mut w = W::new();
+        w.string(unit);
+        let reply = self.manager("LoadUnit", "s", &w.b)?;
+        parse_body(&reply.signature, &reply.body)?.remove(0).s()
     }
     fn environment(&mut self) -> io::Result<Vec<String>> {
         self.get(MANAGER, MANAGER_IFACE, "Environment")?.strings()
@@ -816,7 +716,9 @@ fn activation_dirs() -> io::Result<u64> {
 }
 
 /// Device, inode, size and nanosecond mtime of every provisioned state file.
-fn state_fingerprint() -> io::Result<Vec<(String, u64, u64, u64, i64, i64)>> {
+/// The activation receipt is excluded: the host verifies its exact content
+/// instead. A leftover commit guard or receipt temp counts as a change.
+fn state_fingerprint() -> io::Result<Vec<(String, u64, u64, u64, i64, i64, i64, i64)>> {
     let mut rows = Vec::new();
     // The failed-start case moves the whole directory away.
     let Some(dir) = absent(fs::read_dir(STATE))? else {
@@ -824,18 +726,73 @@ fn state_fingerprint() -> io::Result<Vec<(String, u64, u64, u64, i64, i64)>> {
     };
     for entry in dir {
         let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == RECEIPT {
+            continue;
+        }
         let m = entry.metadata()?;
         rows.push((
-            entry.file_name().to_string_lossy().into_owned(),
+            name,
             m.dev(),
             m.ino(),
             m.size(),
             m.mtime(),
             m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
         ));
     }
     rows.sort();
     Ok(rows)
+}
+
+/// The receipt's bytes as printable text, `None` when absent. Anything but a
+/// bounded regular file of printable ASCII and newlines is a failed read.
+fn receipt() -> io::Result<Option<String>> {
+    let path = format!("{STATE}/{RECEIPT}");
+    let Some(m) = absent(fs::symlink_metadata(&path))? else {
+        return Ok(None);
+    };
+    if !m.file_type().is_file()
+        || m.len() > RECEIPT_MAX
+        || m.nlink() != 1
+        || m.uid() != 0
+        || m.gid() != 0
+        || m.mode() & 0o7777 != 0o600
+    {
+        return fail("receipt type");
+    }
+    let mut bytes = Vec::new();
+    File::open(&path)?
+        .take(RECEIPT_MAX + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > RECEIPT_MAX
+        || !bytes
+            .iter()
+            .all(|&b| b == b'\n' || (b' '..=b'~').contains(&b))
+    {
+        return fail("receipt bytes");
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| io::Error::other("receipt utf8"))
+}
+
+fn committing() -> io::Result<bool> {
+    Ok(absent(fs::symlink_metadata(format!("{STATE}/{COMMITTING}")))?.is_some())
+}
+
+/// Entries inside the manager-owned runtime directory, `None` when absent.
+fn runtime_entries() -> io::Result<Option<u64>> {
+    let Some(dir) = absent(fs::read_dir(RUNTIME))? else {
+        return Ok(None);
+    };
+    let mut count = 0;
+    for entry in dir {
+        entry?;
+        count += 1;
+    }
+    Ok(Some(count))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -855,9 +812,11 @@ struct Watch {
 /// Poll until `done(active, sub)` and return the exact state that satisfied
 /// it, or `None` at the deadline. `seen_running` records only a polled
 /// `active/running`; the snapshots' `ActiveEnterTimestampMonotonic` is the
-/// independent record of a READY that fell between two polls.
+/// independent record of a READY that fell between two polls. The observers
+/// are pumped between polls, so no tracee stop or inotify event waits.
 fn wait(
     bus: &mut Bus,
+    obs: &mut Observers,
     watch: &mut Watch,
     done: impl Fn(&str, &str) -> bool,
 ) -> io::Result<Option<(String, String)>> {
@@ -873,7 +832,7 @@ fn wait(
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        std::thread::sleep(POLL);
+        obs.pump(POLL)?;
     }
 }
 
@@ -881,52 +840,82 @@ fn is_ready(observed: &Option<(String, String)>) -> bool {
     observed.as_ref().is_some_and(|(a, s)| ready(a, s))
 }
 
-fn activation(bus: &mut Bus, after: After, reload: bool) -> io::Result<String> {
+fn stop(bus: &mut Bus) -> io::Result<()> {
+    bus.unit_call("StopUnit", |w| w.string("replace"), "ss")
+        .map(|_| ())
+}
+
+/// One activation of `arxd.service`, observed from outside. `inspect` adds
+/// the item 3 thread inspection of the serving main process at READY.
+fn activation(
+    bus: &mut Bus,
+    obs: &mut Observers,
+    after: After,
+    reload: bool,
+    inspect: bool,
+) -> io::Result<String> {
     let pre = snapshot(bus)?;
+    let receipt_before = receipt()?;
     let state_before = state_fingerprint()?;
     bus.unit_call("ResetFailedUnit", |_| {}, "s")?;
     let reload_before = !reload || reload_manager(bus).is_ok();
     // The baseline is read after any reload, so the reload cannot move it.
     let before_invocation = bus.invocation()?;
-    let start_job = bus
-        .unit_call("StartUnit", |w| w.string("replace"), "ss")
-        .is_ok();
+    // Armed before the start, kept through cleanup and the settle pause.
+    obs.watcher = Some(Watcher::arm()?);
+    let job = bus.start(UNIT).ok();
+    // Only the packaged Wants/After pulls lookup in. If we miss accept
+    // while attaching in B the missing exchange invalidates this boot.
+    if obs.first_lookup.is_none() && job.is_some() {
+        let pid = lookup_ready(bus)?;
+        if after == After::SelfExit {
+            obs.witness = Some(Witness::attach(pid)?);
+        }
+        obs.first_lookup = Some(lookup_snapshot(bus)?);
+        if bus.get(LOOKUP_OBJECT, SERVICE_IFACE, "MainPID")?.u()? != pid {
+            return fail("lookup replaced");
+        }
+    }
     let mut watch = Watch {
         seen_running: false,
     };
     // The activation begins when PID 1 acquires a new, non-empty invocation ID.
     let deadline = Instant::now() + WAIT;
     let mut began = false;
-    while start_job && Instant::now() < deadline {
+    while job.is_some() && Instant::now() < deadline {
         let invocation = bus.invocation()?;
         if !invocation.is_empty() && invocation != before_invocation {
             began = true;
             break;
         }
-        std::thread::sleep(POLL);
+        obs.pump(POLL)?;
     }
     let settled = if began {
-        wait(bus, &mut watch, |a, s| ready(a, s) || terminal(a, s))?
+        wait(bus, obs, &mut watch, |a, s| ready(a, s) || terminal(a, s))?
     } else {
         None
     };
-    let (mut running, mut crash, mut restart) = (None, None, None);
+    let (mut running, mut crash, mut restart, mut serving) = (None, None, None, None);
     let (mut endpoint_live, mut endpoint_at_crash, mut reload_mid) = (false, None, None);
+    let mut restarted_serving = None;
+    let mut crash_receipt = None;
     let mut complete = settled.is_some();
     if is_ready(&settled) {
         running = Some(snapshot(bus)?);
         endpoint_live = endpoint_present()?;
+        if inspect {
+            let main = bus.service("MainPID")?.u()?;
+            serving = Some(sys::serving(main)?);
+        }
         match after {
-            After::SelfExit => {
-                // A refusal case reached READY: the host fails it. Stop now
-                // instead of waiting out the timeout.
-                bus.unit_call("StopUnit", |w| w.string("replace"), "ss")?;
-            }
+            // A refusal case reached READY: the host fails it. Stop now
+            // instead of waiting out the timeout.
+            After::SelfExit => stop(bus)?,
             After::Stop => {
                 if reload {
                     reload_mid = Some(reload_manager(bus).is_ok());
                 }
-                bus.unit_call("StopUnit", |w| w.string("replace"), "ss")?;
+                stop(bus)?;
             }
             After::Kill => {
                 bus.unit_call(
@@ -937,34 +926,49 @@ fn activation(bus: &mut Bus, after: After, reload: bool) -> io::Result<String> {
                     },
                     "ssi",
                 )?;
-                complete = wait(bus, &mut watch, |_, s| s == "auto-restart")?.is_some();
+                complete = wait(bus, obs, &mut watch, |_, s| s == "auto-restart")?.is_some();
                 if complete {
                     crash = Some(snapshot(bus)?);
                     endpoint_at_crash = Some(endpoint_present()?);
+                    crash_receipt = receipt()?;
+                    if committing()? {
+                        return fail("crash receipt guard");
+                    }
                     watch.seen_running = false;
-                    let restarted = wait(bus, &mut watch, |a, s| ready(a, s) || terminal(a, s))?;
+                    let restarted =
+                        wait(bus, obs, &mut watch, |a, s| ready(a, s) || terminal(a, s))?;
                     complete = restarted.is_some();
                     if is_ready(&restarted) {
                         restart = Some(snapshot(bus)?);
+                        restarted_serving = Some(sys::serving(bus.service("MainPID")?.u()?)?);
                     }
                 }
-                bus.unit_call("StopUnit", |w| w.string("replace"), "ss")?;
+                stop(bus)?;
             }
         }
     }
-    let mut stopped = wait(bus, &mut watch, terminal)?.is_some();
+    let mut stopped = wait(bus, obs, &mut watch, terminal)?.is_some();
     if !stopped {
         // Never leave a restart loop running into the next case.
-        let _ = bus.unit_call("StopUnit", |w| w.string("replace"), "ss");
-        stopped = wait(bus, &mut watch, terminal)?.is_some();
+        let _ = stop(bus);
+        stopped = wait(bus, obs, &mut watch, terminal)?.is_some();
         complete = false;
     }
     // The final record must still be this activation's after PID 1's GC
     // sweep (the driver unit's `Before=arxd.service` reference keeps it).
-    std::thread::sleep(SETTLE);
+    obs.pump(SETTLE)?;
     let last = snapshot(bus)?;
+    let (published, watched) = match obs.watcher.take() {
+        Some(mut watcher) => {
+            watcher.drain()?;
+            (watcher.published, !watcher.broken)
+        }
+        None => (false, false),
+    };
+    let job_result = job.as_deref().map(|j| bus.job_result(j));
     Ok(jobj(&[
-        ("start_job", start_job.to_string()),
+        ("start_job", job.is_some().to_string()),
+        ("job", jopt(job_result.map(|r| js(&r)))),
         ("complete", (complete && stopped).to_string()),
         ("reload_before", reload_before.to_string()),
         ("reload_mid", jopt(reload_mid.map(|v: bool| v.to_string()))),
@@ -976,11 +980,23 @@ fn activation(bus: &mut Bus, after: After, reload: bool) -> io::Result<String> {
         ),
         ("pre", pre),
         ("running", jopt(running)),
+        ("serving", jopt(serving)),
+        ("restarted_serving", jopt(restarted_serving)),
         ("crash", jopt(crash)),
+        ("crash_receipt", jopt(crash_receipt.map(|r| js(&r)))),
         ("restart", jopt(restart)),
         ("final", last),
         ("endpoint_after", endpoint_present()?.to_string()),
         ("activation_dirs_after", activation_dirs()?.to_string()),
+        ("published", published.to_string()),
+        ("watch", watched.to_string()),
+        (
+            "runtime_entries",
+            jopt(runtime_entries()?.map(|n| n.to_string())),
+        ),
+        ("receipt_before", jopt(receipt_before.map(|r| js(&r)))),
+        ("receipt", jopt(receipt()?.map(|r| js(&r)))),
+        ("committing", committing()?.to_string()),
         (
             "state_changed",
             (state_fingerprint()? != state_before).to_string(),
@@ -1180,27 +1196,177 @@ fn trace_json(trace: &Trace) -> String {
     ])
 }
 
-fn summary(nonce: &[u8]) -> io::Result<String> {
-    let mut bus = Bus::connect()?;
-    let unit_object = {
-        let mut w = W::new();
-        w.string(UNIT);
-        let reply = bus.manager("LoadUnit", "s", &w.b)?;
-        parse_body(&reply.signature, &reply.body)?.remove(0).s()?
+// ---------------------------------------------------------------------------
+// The lookup service, the default NSS view and the boot.
+
+/// PID 1's record of `arx-lookup.service`. The host requires one unchanged
+/// main process from before the first arxd start to the end of the boot.
+fn lookup_snapshot(bus: &mut Bus) -> io::Result<String> {
+    let unit = |bus: &mut Bus, name: &str| bus.get(LOOKUP_OBJECT, UNIT_IFACE, name);
+    let service = |bus: &mut Bus, name: &str| bus.get(LOOKUP_OBJECT, SERVICE_IFACE, name);
+    let invocation = match unit(bus, "InvocationID")? {
+        V::Bytes(b) => b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
+        _ => return fail("lookup invocation"),
     };
+    Ok(jobj(&[
+        ("active", js(&unit(bus, "ActiveState")?.s()?)),
+        ("sub", js(&unit(bus, "SubState")?.s()?)),
+        ("result", js(&service(bus, "Result")?.s()?)),
+        ("main_pid", service(bus, "MainPID")?.u()?.to_string()),
+        (
+            "exec_main_start",
+            service(bus, "ExecMainStartTimestampMonotonic")?
+                .u()?
+                .to_string(),
+        ),
+        (
+            "active_enter",
+            unit(bus, "ActiveEnterTimestampMonotonic")?.u()?.to_string(),
+        ),
+        (
+            "inactive_exit",
+            unit(bus, "InactiveExitTimestampMonotonic")?
+                .u()?
+                .to_string(),
+        ),
+        ("invocation", js(&invocation)),
+        ("n_restarts", service(bus, "NRestarts")?.u()?.to_string()),
+        ("restart", js(&service(bus, "Restart")?.s()?)),
+    ]))
+}
+
+/// Wait for the daemon dependency to signal READY (active/running).
+fn lookup_ready(bus: &mut Bus) -> io::Result<u64> {
+    if bus.load(LOOKUP_UNIT)? != LOOKUP_OBJECT {
+        return fail("lookup object");
+    }
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let active = bus.get(LOOKUP_OBJECT, UNIT_IFACE, "ActiveState")?.s()?;
+        let sub = bus.get(LOOKUP_OBJECT, UNIT_IFACE, "SubState")?.s()?;
+        if ready(&active, &sub) {
+            break;
+        }
+        if active == "failed" || Instant::now() >= deadline {
+            return fail("lookup readiness");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    bus.get(LOOKUP_OBJECT, SERVICE_IFACE, "MainPID")?.u()
+}
+
+/// The unprivileged observer's default NSS view: run as `arx-observer`
+/// (981:981, no supplementary groups, `no_new_privs`) with an empty
+/// environment. Returns its bounded output and the primary GID it saw.
+fn observe_nss() -> io::Result<(String, u64)> {
+    let mut command = Command::new(OBSERVER);
+    command
+        .env_clear()
+        .current_dir("/")
+        .uid(OBSERVER_ID)
+        .gid(OBSERVER_ID)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: the closure makes one raw prctl syscall and allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            if syscall4(sys::SYS_PRCTL, sys::PR_SET_NO_NEW_PRIVS, 1, 0, 0) != 0 {
+                return Err(io::Error::other("no_new_privs"));
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let mut out = Vec::new();
+    child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("observer stdout"))?
+        .take(16 * 1024 + 1)
+        .read_to_end(&mut out)?;
+    let status = child.wait()?;
+    if !status.success() || out.len() > 16 * 1024 || !out.iter().all(|b| (b' '..=b'~').contains(b))
+    {
+        return fail("observer output");
+    }
+    let text = String::from_utf8(out).map_err(|_| io::Error::other("observer utf8"))?;
+    let Some(rest) = text.strip_prefix(OBSERVED_PREFIX) else {
+        return fail("observer shape");
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || digits.len() > 10 || !rest[digits.len()..].starts_with('}') {
+        return fail("observer gid");
+    }
+    let gid = digits
+        .parse()
+        .map_err(|_| io::Error::other("observer gid"))?;
+    Ok((text, gid))
+}
+
+fn boot_id() -> io::Result<String> {
+    let mut text = String::new();
+    File::open(BOOT_ID)?.take(64).read_to_string(&mut text)?;
+    let id: String = text.trim_end().chars().filter(|&c| c != '-').collect();
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fail("boot id");
+    }
+    Ok(id.to_ascii_lowercase())
+}
+
+/// PID 1's own rights for `arxd.service`, read back for item 3.
+fn manager_rights(bus: &mut Bus) -> io::Result<Vec<(&'static str, String)>> {
+    Ok(vec![
+        ("secure_bits", bus.service("SecureBits")?.i()?.to_string()),
+        (
+            "no_new_privileges",
+            bus.service("NoNewPrivileges")?.u()?.to_string(),
+        ),
+        (
+            "capability_bounding_set",
+            bus.service("CapabilityBoundingSet")?.u()?.to_string(),
+        ),
+        (
+            "ambient_capabilities",
+            bus.service("AmbientCapabilities")?.u()?.to_string(),
+        ),
+    ])
+}
+
+/// Boot A (agreement): the full lifecycle, the environment and the direct
+/// vectors, with item 3 inspected at every READY. `arxd.service` pulls
+/// `arx-lookup.service` in itself (`Wants=`, `After=`); the driver never
+/// starts it here, and records it once the cold start settled.
+fn boot_a(bus: &mut Bus, obs: &mut Observers) -> io::Result<Vec<(&'static str, String)>> {
     let baseline = bus.environment()?;
-    provision()?;
+    let unit_object = bus.load(UNIT)?;
 
     let mut lifecycle = Vec::new();
     // Ordered: cold_start must be the first activation since boot.
-    lifecycle.push(("cold_start", activation(&mut bus, After::Stop, false)?));
+    lifecycle.push((
+        "cold_start",
+        activation(bus, obs, After::Stop, false, true)?,
+    ));
+    let lookup_first = obs
+        .first_lookup
+        .clone()
+        .ok_or_else(|| io::Error::other("lookup"))?;
     fs::rename(STATE, HELD)?;
-    let failed = activation(&mut bus, After::SelfExit, false);
+    let failed = activation(bus, obs, After::SelfExit, false, false);
     fs::rename(HELD, STATE)?;
     lifecycle.push(("failed_start", failed?));
-    lifecycle.push(("clean_stop", activation(&mut bus, After::Stop, false)?));
-    lifecycle.push(("crash_restart", activation(&mut bus, After::Kill, false)?));
-    lifecycle.push(("daemon_reload", activation(&mut bus, After::Stop, true)?));
+    lifecycle.push((
+        "clean_stop",
+        activation(bus, obs, After::Stop, false, true)?,
+    ));
+    lifecycle.push((
+        "crash_restart",
+        activation(bus, obs, After::Kill, false, true)?,
+    ));
+    lifecycle.push((
+        "daemon_reload",
+        activation(bus, obs, After::Stop, true, true)?,
+    ));
 
     let mut environment = Vec::new();
     for (label, set, key) in ENVIRONMENT {
@@ -1209,7 +1375,7 @@ fn summary(nonce: &[u8]) -> io::Result<String> {
         // Start only when PID 1 kept the entry. A filtered entry would start
         // an ordinary service that reaches READY, so report no activation.
         let run = if injected.iter().any(|entry| entry == set) {
-            Some(activation(&mut bus, After::SelfExit, false)?)
+            Some(activation(bus, obs, After::SelfExit, false, false)?)
         } else {
             None
         };
@@ -1229,22 +1395,101 @@ fn summary(nonce: &[u8]) -> io::Result<String> {
     for (label, image, argv0, args, envp) in DIRECT {
         direct.push((label, trace_json(&traced(image, argv0, args, envp)?)));
     }
-
-    let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(jobj(&[
-        ("schema", js(SCHEMA)),
-        ("nonce", js(&nonce_hex)),
+    let lookup_last = lookup_snapshot(bus)?;
+    let mut manager = vec![
+        ("baseline_environment", jlist(&baseline)),
+        ("unit_object", js(&unit_object)),
+    ];
+    manager.extend(manager_rights(bus)?);
+    Ok(vec![
+        ("manager", jobj(&manager)),
         (
-            "manager",
-            jobj(&[
-                ("baseline_environment", jlist(&baseline)),
-                ("unit_object", js(&unit_object)),
-            ]),
+            "lookup",
+            jobj(&[("first", lookup_first), ("last", lookup_last)]),
         ),
         ("lifecycle", jobj(&lifecycle)),
         ("environment", jobj(&environment)),
         ("direct", jobj(&direct)),
-    ]))
+    ])
+}
+
+/// Boot B (disagreement): one fresh activation while the lookup's exchange
+/// syscalls are witnessed from lookup readiness through daemon cleanup.
+fn boot_b(bus: &mut Bus, obs: &mut Observers) -> io::Result<Vec<(&'static str, String)>> {
+    let baseline = bus.environment()?;
+    let unit_object = bus.load(UNIT)?;
+    let run = activation(bus, obs, After::SelfExit, false, false);
+    let lookup_first = obs
+        .first_lookup
+        .take()
+        .ok_or_else(|| io::Error::other("lookup"))?;
+    let exchange = match obs.witness.take() {
+        Some(witness) => witness.detach().ok(),
+        None => None,
+    };
+    let run = run?;
+    let lookup_last = lookup_snapshot(bus)?;
+    let mut manager = vec![
+        ("baseline_environment", jlist(&baseline)),
+        ("unit_object", js(&unit_object)),
+    ];
+    manager.extend(manager_rights(bus)?);
+    Ok(vec![
+        ("manager", jobj(&manager)),
+        (
+            "lookup",
+            jobj(&[("first", lookup_first), ("last", lookup_last)]),
+        ),
+        ("activation", run),
+        ("exchange", jopt(exchange)),
+    ])
+}
+
+fn infrastructure(bus: &mut Bus) -> io::Result<()> {
+    for name in [
+        "dbus.socket",
+        "dbus.service",
+        "systemd-userdbd.socket",
+        "systemd-userdbd.service",
+    ] {
+        let path = bus.load(name)?;
+        if bus.get(&path, UNIT_IFACE, "ActiveState")?.s()? != "active" {
+            return fail("infrastructure");
+        }
+    }
+    Ok(())
+}
+
+fn summary(nonce: &[u8]) -> io::Result<String> {
+    let tracer = sys::tracer_self()?;
+    let boot = boot_id()?;
+    let mut bus = Bus::connect()?;
+    infrastructure(&mut bus)?;
+    let (nss, gid) = observe_nss()?;
+    let phase = match gid {
+        AGREE_GID => "A",
+        DISAGREE_GID => "B",
+        _ => return fail("observed boot"),
+    };
+    provision()?;
+    let mut obs = Observers::default();
+    let body = if phase == "A" {
+        boot_a(&mut bus, &mut obs)?
+    } else {
+        boot_b(&mut bus, &mut obs)?
+    };
+    infrastructure(&mut bus)?;
+    let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let mut fields = vec![
+        ("schema", js(SCHEMA)),
+        ("nonce", js(&nonce_hex)),
+        ("phase", js(phase)),
+        ("boot_id", js(&boot)),
+        ("tracer", tracer),
+        ("nss", js(&nss)),
+    ];
+    fields.extend(body);
+    Ok(jobj(&fields))
 }
 
 fn run() -> io::Result<()> {

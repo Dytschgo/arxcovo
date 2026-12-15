@@ -693,9 +693,9 @@ function assertEntryProofWorkflow(text) {
     paths: ['.github/workflows/linux-entry-proof-live.yml', 'tools/ci/entry_proof/**'],
   });
   assert.deepEqual(parsed.permissions, { contents: 'read', actions: 'read' });
-  assert.deepEqual(Object.keys(parsed.jobs), ['contract', 'live']);
-  const { contract, live } = parsed.jobs;
-  for (const job of [contract, live]) {
+  assert.deepEqual(Object.keys(parsed.jobs), ['contract', 'sizing', 'live']);
+  const { contract, sizing, live } = parsed.jobs;
+  for (const job of [contract, sizing, live]) {
     assert.equal(job['runs-on'], 'ubuntu-latest');
     assert.equal(job.permissions, undefined);
     assert.equal(job['continue-on-error'], undefined);
@@ -706,6 +706,20 @@ function assertEntryProofWorkflow(text) {
     for (const guard of ["github.repository == 'Dytschgo/arxcovo'", "github.event.repository.visibility == 'public'",
       'github.event.repository.private == false', 'github.event.repository.fork == false']) {
       assert.ok(job.if.includes(guard), guard);
+    }
+    if (job === sizing) {
+      assert.equal(sizing.if, contract.if);
+      assert.equal(sizing['timeout-minutes'], 11);
+      assert.deepEqual(sizing.strategy, { 'fail-fast': false, matrix: { cold: [1, 2] } });
+      assert.equal(sizing.steps.length, 3);
+      assert.ok(sizing.steps[0].run.includes('time.monotonic_ns()'));
+      assert.equal(sizing.steps[1], checkoutStep);
+      assert.deepEqual(sizing.steps[2], {
+        name: 'Measure cold build through sealed readback without booting',
+        run: '/usr/bin/python3 -I -B -S tools/ci/entry_proof/size.py',
+      });
+      assert.ok(!JSON.stringify(sizing).includes('github.token'));
+      continue;
     }
     assert.equal(job.steps.filter(step => JSON.stringify(step).includes('github.token')).length, 1);
     assert.deepEqual(job.steps.at(-1).env?.GH_TOKEN, '${{ github.token }}');
@@ -733,9 +747,11 @@ function assertEntryProofWorkflow(text) {
   }
 }
 
-test('the entry lifecycle live workflow admits one owner dispatch of main and only offline checks on PRs', () => {
+test('the entry lifecycle live workflow admits one owner dispatch of main and only non-launching checks on PRs', () => {
   assertEntryProofWorkflow(entryProofWorkflow);
   for (const [from, to] of [
+    ['cold: [1, 2]', 'cold: [1]'],
+    ['entry_proof/size.py', 'entry_proof/live.py'],
     ['github.run_attempt == 1 &&', 'github.run_attempt >= 1 &&'],
     ["github.actor == 'Dytschgo' && ", ''],
     ['    timeout-minutes: 15\n', '    timeout-minutes: 30\n'],

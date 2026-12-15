@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 from pathlib import Path, PurePosixPath
 import stat
 import sys
@@ -16,7 +17,9 @@ import rootfs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 ELF = b"\x7fELF\x02\x01" + b"\0" * 58
-BINARIES = {rootfs.ARXD: ELF + b"arxd", rootfs.B1: ELF + b"b1", rootfs.DRIVER: ELF + b"driver"}
+BINARIES = {path: ELF + path.encode() for path in rootfs.BINARIES}
+BINARIES[rootfs.MANIFEST] = "".join(
+    f"{hashlib.sha256(BINARIES[path]).hexdigest()}  {name}\n" for name, path in rootfs.RELEASE).encode()
 PACKAGE_FILES = {"usr/lib/systemd/systemd": b"pid1", "bin/sh": b"sh", "usr/bin/busctl": b"busctl"}
 FAKE_PACKAGES = {"systemd=259.5-0ubuntu3": (1, "0" * 64, {
     name: ("./" + name, len(data), hashlib.sha256(data).hexdigest()) for name, data in PACKAGE_FILES.items()})}
@@ -68,12 +71,16 @@ class Units(unittest.TestCase):
                          (ROOT / "packaging/linux/arxd.service").read_bytes())
         self.assertEqual(units["etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf"],
                          (ROOT / "packaging/linux/50-arxcovo-standard-rights.conf").read_bytes())
-        for name, pin in ((rootfs.UNIT, rootfs.UNIT_PIN), (rootfs.DROPIN, rootfs.DROPIN_PIN)):
+        self.assertEqual([p[1] for p in rootfs.PINS.values()], [641, 146, 882, 196])
+        for name, (source, *values) in rootfs.PINS.items():
+            self.assertEqual(units[name], (rootfs.PACKAGING / source).read_bytes())
+            pin = tuple(values)
             self.assertEqual((len(units[name]), hashlib.sha256(units[name]).hexdigest()), pin)
 
     def test_a_changed_unit_refuses_staging(self):
-        with patch.object(rootfs, "UNIT_PIN", (641, "0" * 64)), self.assertRaises(ValueError):
-            rootfs.units()
+        for path, (source, size, _) in rootfs.PINS.copy().items():
+            with patch.dict(rootfs.PINS, {path: (source, size, "0"*64)}), self.assertRaises(ValueError):
+                rootfs.units()
 
     def test_unit_is_never_enabled_and_the_driver_owns_the_port(self):
         units = rootfs.units()
@@ -117,7 +124,7 @@ class Units(unittest.TestCase):
         # The packaged unit itself stays byte for byte, with no reverse edge.
         packaged = (ROOT / "packaging/linux/arxd.service").read_bytes()
         self.assertEqual(units[rootfs.UNIT], packaged)
-        self.assertEqual((len(packaged), hashlib.sha256(packaged).hexdigest()), rootfs.UNIT_PIN)
+        self.assertEqual((len(packaged), hashlib.sha256(packaged).hexdigest()), rootfs.PINS[rootfs.UNIT][1:])
         self.assertNotIn(b"arx-entry-proof", packaged)
 
     def test_config_is_ordinary_standard_rights_without_secrets(self):
@@ -127,7 +134,42 @@ class Units(unittest.TestCase):
         self.assertIn(b"fixture:x:1061:", pinned.account_images.PASSWD)
 
 
+    def test_locked_lookup_and_bound_owner(self):
+        config = json.loads(rootfs.SERVICE_CONFIG)
+        self.assertNotIn("build_account", config)
+        self.assertEqual(config["owner"], {"identity": "1061", "linux_account": {
+            "login": "fixture", "primary_gid": 1072}})
+        tree = FakeDebugfs(build_tar())
+        self.assertIn("work", tree.dirs)
+        self.assertIn(b"arx-lookup:x:982:982::/nonexistent:/usr/sbin/nologin", tree("cat /etc/passwd"))
+        self.assertIn(b"arx-lookup:!:::::::", tree("cat /etc/shadow"))
+        self.assertFalse(any("arx-lookup.service.d" in n for n in tree.files))
+        for name in ("dbus.service", "dbus.socket", "systemd-userdbd.service", "systemd-userdbd.socket"):
+            self.assertEqual(rootfs.DRIVER_SERVICE.count(name.encode()), 2)
+
+
 class Tree(unittest.TestCase):
+    def test_manifest_is_canonical_last_and_bounded(self):
+        manifest = BINARIES[rootfs.MANIFEST]
+        self.assertEqual(rootfs.file_mode(rootfs.MANIFEST), 0o644)
+        with tarfile.open(fileobj=io.BytesIO(build_tar())) as archive:
+            self.assertEqual(archive.getnames()[-1], rootfs.MANIFEST)
+        for broken in (manifest.rstrip(), manifest.replace(b"  ", b" "), manifest + b"x",
+                       b"".join(reversed(manifest.splitlines(True))), b"x"*513):
+            with self.assertRaises(ValueError):
+                rootfs.entries(BINARIES | {rootfs.MANIFEST: broken})
+        with patch.object(rootfs, "MAX_EXECUTABLES", 100), self.assertRaisesRegex(ValueError, "over bound"):
+            rootfs.entries(BINARIES)
+
+    def test_ext4_fit_is_verified_from_stats(self):
+        stats = (b"Filesystem magic number:  0xEF53\nBlock count: 65536\nBlock size: 4096\n"
+                 b"Free blocks: 1234\nInode count: 8192\nFree inodes: 100\n")
+        self.assertEqual(rootfs.fit(lambda command: stats)["used_bytes"], (65536-1234)*4096)
+        for old, new in ((b"EF53", b"EF51"), (b"65536", b"65535"), (b"1234", b"65537"),
+                         (b"8192", b"99"), (b"4096", b"4096\nBlock size: 4096")):
+            with self.assertRaises(ValueError):
+                rootfs.fit(lambda command: stats.replace(old, new))
+
     def test_modes(self):
         for name in rootfs.BINARIES:
             self.assertEqual(rootfs.file_mode(name), 0o555)
