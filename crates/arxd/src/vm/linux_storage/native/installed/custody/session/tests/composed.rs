@@ -318,3 +318,68 @@ fn revoking_the_exact_grant_during_helper_work_rolls_back_the_checkpoint() {
             .unwrap()
     );
 }
+
+impl CloneGrant {
+    /// Put a real helper and prepared allocation behind the runtime's registry.
+    /// The returned probe runs after the failure, while the grant is still in lease.
+    pub(crate) fn arm_storage_probe(&self, digest: [u8; 32]) -> impl FnOnce() + use<> {
+        let f = Fixture::new();
+        let (session, mut journal, vm) = setup(&f);
+
+        self.arm_native_fixture(vm, claim(&session), digest, move |edge| {
+            let by = edge.deadline();
+            let (mut link, writer) = fixture::pair(session.target.scope, session.activation);
+            let published = PublishedWriter::default();
+            published
+                .set(Some((session.binding, link.health())))
+                .unwrap();
+            std::thread::scope(|threads| {
+                let helper = threads.spawn(move || {
+                    writer.serve(by, |_, _, _| panic!("helper received withdrawn work"))
+                });
+                fixture::connect(&link, session.activation, by).unwrap();
+                assert!(published.withdraw(Some(edge), by).is_err());
+                assert!(published.get().is_ok());
+                assert!(
+                    dispatch(f.store(), &session, &mut link, &mut journal, by, Some(edge)).is_err()
+                );
+                assert!(!journal.confirmed);
+                // A request that passed the first check before withdrawal must
+                // still refuse at the socket, before any packet goes out.
+                let work = journal.work.take().expect("refused before authorization");
+                let mut checked = false;
+                assert!(
+                    link.perform_guarded(session.activation, work, None, by, || {
+                        checked = true;
+                        ensure!(edge.is_live(), UNCONFIRMED);
+                        Ok(())
+                    })
+                    .is_err()
+                );
+                assert!(checked);
+                drop(link);
+                helper.join().unwrap().unwrap();
+            });
+            assert!(
+                f.store()
+                    .transact_guarded(
+                        |db| Ok(db.execute("UPDATE preparation_checkpoint SET confirmed=1", [])?),
+                        |_| hold_authority(Some(edge), by),
+                    )
+                    .is_err()
+            );
+            assert!(
+                !f.store()
+                    .read_only(|db| {
+                        Ok(db.query_row(
+                            "SELECT confirmed FROM preparation_checkpoint",
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        )?)
+                    })
+                    .unwrap()
+            );
+            assert!(Instant::now() < by);
+        })
+    }
+}
