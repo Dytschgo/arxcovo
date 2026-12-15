@@ -26,7 +26,10 @@ use super::{
     evidence::{self, AtZero, charge, verify_root},
 };
 use crate::{
-    service::Shutdown,
+    service::{
+        Shutdown,
+        linux_test_installed::peer::{OperationContext, Purpose},
+    },
     vm::{
         linux_cgroup_controls::{ControlFence, HeldCgroup},
         linux_cgroup_spawn::native::{Child as Spawned, UncertainSpawn},
@@ -70,12 +73,28 @@ impl FenceParts {
 
 /// One operation's request: cancellation, cutoff, release mode and the
 /// start fence that guards each Go `sendmsg` and `cont` poll (A1).
+///
+/// `context` is the ADR 0101 A operation context entered when the request
+/// was scoped: its original registration, generation, attempt and issuer
+/// view. A scoped context is checked at every gate (cancellation,
+/// revocation, its shared cutoff) and must be a well-formed guest operation
+/// bound to an issuer view; an enrollment-only context never authorizes
+/// guest use. C4 enters it for every guest operation.
 #[derive(Clone)]
 pub(in crate::vm) struct RequestScope {
     pub(in crate::vm) cancel: Shutdown,
     pub(in crate::vm) deadline: Instant,
     pub(in crate::vm) route: ReleaseRouteKind,
     pub(in crate::vm) start: Option<Arc<dyn WriteFence>>,
+    pub(in crate::vm) context: Option<OperationContext>,
+}
+
+/// A scoped operation context still authorizes guest use at `now`.
+fn context_open(context: Option<&OperationContext>, now: Instant) -> bool {
+    context.is_none_or(|context| {
+        let binding = context.binding();
+        binding.purpose == Purpose::Operation && binding.well_formed() && context.check(now).is_ok()
+    })
 }
 
 /// Registry shared by every fence of one custody, keyed by attempt.
@@ -209,7 +228,10 @@ impl NativeLinuxFence {
     pub(super) fn open_request(&self) -> Result<RequestScope> {
         let request = self.request().ok_or(Refusal::Cancelled)?;
         let now = self.sample()?;
-        if request.cancel.is_cancelled() || now.monotonic >= request.deadline {
+        if request.cancel.is_cancelled()
+            || now.monotonic >= request.deadline
+            || !context_open(request.context.as_ref(), Instant::now())
+        {
             return Err(Refusal::Cancelled);
         }
         Ok(request)

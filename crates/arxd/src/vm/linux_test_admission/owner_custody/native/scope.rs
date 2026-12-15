@@ -75,7 +75,11 @@ pub(super) struct KernelScopeObserver {
     anchor: (u64, FileIdentity),
     peer: UnixStream,
     authority: Box<dyn LiveAuthoritySource>,
-    pidfds: (OwnedFd, OwnedFd),
+    pidfds: (
+        OwnedFd,
+        OwnedFd,
+        Option<crate::service::linux_test_installed::peer::registered::ScopeSource>,
+    ),
     runtime: (FileIdentity, u64, PathBuf, (u32, u32)),
 }
 impl KernelScopeObserver {
@@ -84,7 +88,18 @@ impl KernelScopeObserver {
         authority: impl LiveAuthoritySource + 'static,
     ) -> Result<Self> {
         let a = Box::new(authority);
-        Self::open_with(None, &INSTALLED_ROOT_COMPONENTS, peer, a, true)
+        // ADR 0101 (c): production evidence comes only from the registered pair.
+        let source =
+            crate::service::linux_test_installed::peer::registered::ScopeSource::registered()
+                .map_err(bind)?;
+        Self::open_with(
+            None,
+            &INSTALLED_ROOT_COMPONENTS,
+            peer,
+            a,
+            true,
+            Some(source),
+        )
     }
     #[cfg(test)]
     pub(super) fn open_for_test(
@@ -93,7 +108,7 @@ impl KernelScopeObserver {
         peer: &UnixStream,
         auth: Box<dyn LiveAuthoritySource>,
     ) -> Result<Self> {
-        Self::open_with(Some(base), comps, peer, auth, false)
+        Self::open_with(Some(base), comps, peer, auth, false, None)
     }
     fn open_with(
         base: Option<(&File, &Path)>,
@@ -101,6 +116,7 @@ impl KernelScopeObserver {
         peer: &UnixStream,
         authority: Box<dyn LiveAuthoritySource>,
         req_root: bool,
+        source: Option<crate::service::linux_test_installed::peer::registered::ScopeSource>,
     ) -> Result<Self> {
         let procfs = open_dir(fs::CWD, "/proc")?;
         if fs::fstatfs(&procfs).map_err(bind)?.f_type != libc::PROC_SUPER_MAGIC {
@@ -123,6 +139,20 @@ impl KernelScopeObserver {
         let (rec, anchor) = read_enrollment_at(&cur, mnt, req_root)?;
         let peer_c = peer.try_clone().map_err(bind)?;
         verify_peer(&peer_c, rec.pids.0, rec.service_ids)?;
+        if req_root && source.is_none() {
+            return Err(Refusal::Binding);
+        }
+        if let Some(src) = &source {
+            let invocations = (rec.scope.service.id, rec.scope.actor.id);
+            src.check_record(
+                rec.pids,
+                rec.starts,
+                rec.service_ids,
+                invocations,
+                rec.scope.boot,
+            )
+            .map_err(bind)?;
+        }
         let me = u32::try_from(rustix::process::getpid().as_raw_nonzero().get()).map_err(bind)?;
         if !(me == rec.pids.1 || (!req_root && me == rec.pids.0)) || rec.pids.0 == rec.pids.1 {
             return Err(Refusal::Binding);
@@ -133,6 +163,14 @@ impl KernelScopeObserver {
             let pid = Pid::from_raw(i32::try_from(p).map_err(bind)?).ok_or(Refusal::Binding)?;
             pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(bind)
         };
+        // The service's original `SO_PEERPIDFD`; never a pidfd reopened from its PID.
+        let service = match &source {
+            Some(src) => src.service_pidfd(&peer_c).map_err(bind)?,
+            #[cfg(test)]
+            None => pfd(rec.pids.0)?,
+            #[cfg(not(test))]
+            None => return Err(Refusal::Binding),
+        };
         let obs = Self {
             base: (bf, ba, req_root, hns),
             steps,
@@ -140,7 +178,7 @@ impl KernelScopeObserver {
             anchor,
             peer: peer_c,
             authority,
-            pidfds: (pfd(rec.pids.0)?, pfd(rec.pids.1)?),
+            pidfds: (service, pfd(rec.pids.1)?, source),
             runtime: (rt_a.1, rt_a.0, path.join("runtime"), oids),
         };
         (obs.observe_live_scope(&rec)? == rec.scope)
@@ -173,12 +211,37 @@ impl ScopeObserver for KernelScopeObserver {
         (anc == self.anchor).then_some(rec).ok_or(Refusal::Binding)
     }
     fn observe_live_scope(&self, exp: &EnrolledRecord) -> Result<ScopeIdentity> {
+        let hook = crate::service::linux_test_installed::peer::registered::ScopeHook::capture();
         let _root = self.revalidate_root()?;
         verify_peer(&self.peer, exp.pids.0, exp.service_ids)?;
         let g = self.authority.current_grant()?;
         let boot = read_boot_id(&self.procfs)?;
         let (p0, p1) = (self.pidfds.0.as_fd(), self.pidfds.1.as_fd());
-        let s = observe_proc(&self.procfs, exp.pids.0, p0, exp.service_ids, exp.starts.0)?;
+        // A registered source samples the service from authenticated registration evidence and
+        // its retained original pidfd, never from cross-UID procfs.
+        let s: ProcSample = match &self.pidfds.2 {
+            Some(src) => {
+                let seen = (exp.pids.0, exp.service_ids, exp.starts.0);
+                let (pid, start, uid, gid, img, ns) =
+                    src.service(p0, seen, g.invocations).map_err(bind)?;
+                let image = FileIdentity {
+                    volume: img.0,
+                    file: u128::from(img.1).to_le_bytes(),
+                };
+                (
+                    pid,
+                    start,
+                    uid,
+                    gid,
+                    image,
+                    ns.map(|n| u128::from(n).to_le_bytes()),
+                )
+            }
+            #[cfg(test)]
+            None => observe_proc(&self.procfs, exp.pids.0, p0, exp.service_ids, exp.starts.0)?,
+            #[cfg(not(test))]
+            None => return Err(Refusal::Binding),
+        };
         let a = observe_proc(&self.procfs, exp.pids.1, p1, self.runtime.3, exp.starts.1)?;
         if s.0 == a.0 || s.5 != a.5 {
             return Err(Refusal::Binding);
@@ -189,7 +252,7 @@ impl ScopeObserver for KernelScopeObserver {
             image: x.4,
         };
         let (peer, session) = g.owner_tags;
-        Ok(ScopeIdentity {
+        let scope = ScopeIdentity {
             enrollment: g.epochs.0,
             issuer_epoch: g.epochs.1,
             service: inv(g.invocations.0, s),
@@ -208,7 +271,14 @@ impl ScopeObserver for KernelScopeObserver {
                 peer,
                 session,
             },
-        })
+        };
+        // The grant is re-read at return; the entered operation context must still hold.
+        if self.authority.current_grant()? != g {
+            return Err(Refusal::Binding);
+        }
+        hook.at_return(self.pidfds.2.as_ref(), (g.epochs.0, g.epochs.1))
+            .map_err(bind)?;
+        Ok(scope)
     }
     fn runtime_directory(&self) -> Result<PinnedRuntimeDir> {
         let (dir, _) = self.revalidate_root()?;

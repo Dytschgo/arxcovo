@@ -336,11 +336,13 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     }
 
     /// P2: binds the actor route after the existing VM store and storage writer are bound.
+    /// `stop` is the opening's original cancellation state, shared with the route's grant
+    /// responder so a stop reaches it with no relay.
     fn bind_route(
         &self,
         _: &VmController<InstalledClock>,
         _: &InstalledScope,
-        _: &std::sync::atomic::AtomicBool,
+        _: &Arc<AtomicBool>,
     ) -> Result<()> {
         Ok(())
     }

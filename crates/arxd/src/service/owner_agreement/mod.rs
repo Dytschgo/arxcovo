@@ -51,6 +51,14 @@ pub(in crate::service) use account_exchange::agreed_resolver::unavailable_for_te
 pub(in crate::service) use account_exchange::agreed_resolver::{
     AgreedResolver as ServiceResolver, installed_service_resolver, service_resolver,
 };
+/// The narrow `arxd.service` manager query of the D2-2 C3 pair (ADR 0101 (c)).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::service) use account_exchange::unit_query::{ArxdUnitQuery, ExpectedUnit, QueryRole};
 
 /// Without the native transport no owner can be agreed, so `arxd.service`
 /// refuses every Linux owner lookup on these targets.

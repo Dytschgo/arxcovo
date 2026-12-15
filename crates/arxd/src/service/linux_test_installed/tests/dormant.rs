@@ -116,7 +116,7 @@ impl InstalledTestEffects for NativeDormantEffects {
         &self,
         _: &VmController<InstalledClock>,
         _: &InstalledScope,
-        _: &std::sync::atomic::AtomicBool,
+        _: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         self.record_phase("route")
     }

@@ -1,80 +1,128 @@
-//! Service–actor authority: kernel-observed peers, forged invocations and strict parsing.
+//! Service–actor authority over a fixture registered pair: lanes authenticated before any
+//! byte, the launch ID binding, provisional P2 publication and its re-checks, the gated
+//! grant-only responder, the always-refused `issuer-ready` join, and strict parsing.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::service::linux_test_installed::{
-    clock::KernelClock, grants::RevokeAck, protocol::Scope,
+    clock::KernelClock,
+    grants::RevokeAck,
+    peer::{AUTH_REPLY, Sender},
+    protocol::Scope,
 };
-use rustix::process::{getgid, getpid, getuid};
+use rustix::process::{PidfdFlags, getgid, getpid, getuid, pidfd_open};
 use std::{
-    path::Path,
+    os::fd::{BorrowedFd, OwnedFd},
     sync::{
+        Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
     thread,
-    time::Instant,
 };
 
-const UNIT: &str = "/user.slice/arx-linux-test-actor.service";
-const REAL: [u8; 16] = [0x5a; 16];
+const LAUNCH: [u8; 16] = [0x5a; 16];
+const INVOCATION: [u8; 16] = [0x49; 16];
 const FORGED: [u8; 16] = [0xa5; 16];
+const WRITER: [u8; 16] = [10; 16];
+const LIVE: DeploymentNow = (WRITER, 1, [11; 32]);
 
-struct FixtureProbe {
-    uid: u32,
-    cgroup: &'static str,
-    /// The pid every connection after the first reports (a different process when set).
-    later_pid: Option<u32>,
-    seen: AtomicUsize,
+fn owner() -> (u32, u32) {
+    (getuid().as_raw(), getgid().as_raw())
 }
 
-fn probe(uid: u32, cgroup: &'static str) -> FixtureProbe {
-    FixtureProbe {
-        uid,
-        cgroup,
-        later_pid: None,
-        seen: AtomicUsize::new(0),
+fn me() -> Sender {
+    Sender {
+        pid: std::process::id(),
+        uid: owner().0,
+        gid: owner().1,
     }
 }
 
-impl PeerProbe for FixtureProbe {
-    fn observe(&self, _: &UnixStream) -> Result<Observed> {
-        let first = self.seen.fetch_add(1, Ordering::SeqCst) == 0;
-        let pid = if first {
-            4_242
-        } else {
-            self.later_pid.unwrap_or(4_242)
-        };
-        Ok(Observed {
-            facts: PeerFacts {
-                pid,
-                uid: self.uid,
-                gid: getgid().as_raw(),
-                start_ticks: 77,
-                cgroup: self.cgroup.to_owned(),
-            },
-            pidfd: pidfd_open(getpid(), PidfdFlags::empty())?,
-            invocation: REAL,
-            image: (1, [2; 16]),
-        })
+/// A registered pair whose birth child is this test process.
+#[derive(Clone, Default)]
+struct Fixture {
+    refuse_lane: Arc<AtomicBool>,
+    retired: Arc<AtomicBool>,
+    lanes: Arc<AtomicUsize>,
+    installation: Option<[u8; 16]>,
+    /// Manager checks so far; the pair is withdrawn from the `withdraw_from`-th on.
+    revalidations: Arc<AtomicUsize>,
+    withdraw_from: Option<usize>,
+    /// Retirement kills but reports a failure.
+    retire_fails: bool,
+    /// Sets the opening's stop state inside the `n`-th manager check, synchronously, while
+    /// that pair check is still running: no propagation sleep.
+    stop_at: Option<(usize, Arc<AtomicBool>)>,
+}
+
+struct FixturePair(Fixture);
+
+impl PairAuthority for FixturePair {
+    fn facts(&self) -> PairFacts {
+        PairFacts {
+            owner: owner(),
+            child: me(),
+            child_start: 77,
+            child_image: (1, 2),
+            launch_id: LAUNCH,
+            invocation: INVOCATION,
+            boot: [2; 16],
+            installation: self.0.installation.unwrap_or([1; 16]),
+            supervisor_pid: me().pid + 1,
+            supervisor_start: 9,
+            supervisor_image: (4, 5),
+            namespaces: [(6, 7), (6, 8), (6, 9), (6, 10)],
+        }
+    }
+
+    fn check_lane(&mut self, socket: BorrowedFd<'_>, _: Instant) -> Result<OwnedFd> {
+        self.0.lanes.fetch_add(1, Ordering::SeqCst);
+        ensure!(
+            !self.0.refuse_lane.load(Ordering::SeqCst),
+            "fixture lane refusal"
+        );
+        ensure!(
+            crate::service::linux_test_installed::peer::wire::peer_credentials(socket)? == me(),
+            "fixture peer"
+        );
+        Ok(pidfd_open(getpid(), PidfdFlags::empty())?)
+    }
+
+    fn check_pidfd(&mut self, _: BorrowedFd<'_>) -> Result<()> {
+        ensure!(!self.0.retired.load(Ordering::SeqCst), "retired pair");
+        Ok(())
+    }
+
+    fn revalidate(&mut self, _: Instant) -> Result<()> {
+        let n = self.0.revalidations.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((at, stop)) = &self.0.stop_at
+            && n == *at
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
+        ensure!(!self.0.retired.load(Ordering::SeqCst), "retired pair");
+        ensure!(
+            self.0.withdraw_from.is_none_or(|from| n < from),
+            "fixture pair withdrawn"
+        );
+        Ok(())
+    }
+
+    fn retire(&mut self) -> Result<()> {
+        self.0.retired.store(true, Ordering::SeqCst);
+        ensure!(!self.0.retire_fails, "fixture retire failure");
+        Ok(())
     }
 }
 
-fn config(owner: (u32, u32)) -> RouteConfig {
+fn config() -> RouteConfig {
     RouteConfig {
-        owner,
-        unit_cgroup: UNIT.to_owned(),
+        owner: owner(),
         installation: [1; 16],
         boot: [2; 16],
         principal: "owner".to_owned(),
-        service: RecordInvocation {
-            id: [3; 16],
-            pid: std::process::id(),
-            start_ticks: 9,
-            image: (4, [5; 16]),
-        },
-        namespaces: [[6; 16], [7; 16], [8; 16], [9; 16]],
-        writer_epoch: [10; 16],
+        writer_epoch: WRITER,
         policy_generation: 1,
         workload_policy: [11; 32],
         service_ids: (0, 0),
@@ -85,29 +133,49 @@ fn clock() -> Arc<PairedClock> {
     Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap())
 }
 
-fn route(base: &Path, probe: FixtureProbe) -> ActorRoute {
-    let owner = (getuid().as_raw(), getgid().as_raw());
+fn route(base: &Path) -> ActorRoute {
     ActorRoute::bind_in(
-        ListenerCustody::fixture(base, owner).unwrap(),
-        config(owner),
-        Arc::new(probe),
+        ListenerCustody::fixture(base, owner()).unwrap(),
+        config(),
         clock(),
     )
     .unwrap()
 }
 
-/// One actor-side connection: reads the preamble and answers `hello`, or its own `Hello`.
-fn hello(socket: &Path, replay: Option<&Frame>) -> Option<(UnixStream, Session, Frame)> {
+fn socket(base: &Path) -> std::path::PathBuf {
+    base.join("installed/service/actor.sock")
+}
+
+fn record(base: &Path) -> std::path::PathBuf {
+    base.join("installed/owner-enrollment.v1")
+}
+
+/// One actor-side connection: reads the preamble and answers with `invocation`'s `Hello`
+/// (or `replay`).
+fn hello(
+    socket: &Path,
+    invocation: [u8; 16],
+    replay: Option<&Frame>,
+) -> Option<(UnixStream, Session, Frame)> {
+    hello_scoped(socket, invocation, replay, Scope::default())
+}
+
+fn hello_scoped(
+    socket: &Path,
+    invocation: [u8; 16],
+    replay: Option<&Frame>,
+    scope: Scope,
+) -> Option<(UnixStream, Session, Frame)> {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut pre = [0; PREAMBLE];
     stream.read_exact(&mut pre).ok()?;
-    let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, REAL)).unwrap();
+    let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, invocation)).unwrap();
     let deadline = clock().sample().unwrap().release().monotonic_ms + 5_000;
     let frame = session
-        .next(Verb::Hello, Scope::default(), deadline, Vec::new())
+        .next(Verb::Hello, scope, deadline, Vec::new())
         .unwrap();
     write_frame(&mut stream, replay.unwrap_or(&frame)).unwrap();
     Some((stream, session, frame))
@@ -121,228 +189,522 @@ fn enrolled(stream: &mut UnixStream, session: &mut Session) -> Option<Vec<u8>> {
     (frame.verb == Verb::Enrolled).then_some(frame.body)
 }
 
-/// Runs one accept against a client that answers the preamble with `invocation`'s `Hello`.
-fn attempt(
-    probe: FixtureProbe,
-    invocation: [u8; 16],
-) -> (Result<ActorSession>, tempfile::TempDir, usize) {
-    let tmp = crate::service::application::tests::private_temp();
-    let route = route(tmp.path(), probe);
-    let socket = tmp.path().join("installed/service/actor.sock");
-    let (tx, rx) = mpsc::channel();
-    let client = thread::spawn(move || {
-        let mut stream = UnixStream::connect(&socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut pre = [0; PREAMBLE];
-        if stream.read_exact(&mut pre).is_err() {
-            return tx.send(0).unwrap();
-        }
-        let mut session =
-            Session::new(Role::Actor, binding_from_preamble(&pre, invocation)).unwrap();
-        let deadline = clock().sample().unwrap().release().monotonic_ms + 5_000;
-        let hello = session
-            .next(Verb::Hello, Scope::default(), deadline, Vec::new())
-            .unwrap();
-        write_frame(&mut stream, &hello).unwrap();
-        let mut rest = Vec::new();
-        let _ = stream.read_to_end(&mut rest);
-        tx.send(PREAMBLE + rest.len()).unwrap();
-    });
-    let accepted = route.accept(&AtomicBool::new(false));
-    drop(route);
-    client.join().unwrap();
-    (accepted, tmp, rx.recv().unwrap())
+/// Bytes the service sends on a connection that answers with `invocation`'s `Hello`.
+fn bytes_after_hello(socket: &Path, invocation: [u8; 16]) -> usize {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut pre = [0; PREAMBLE];
+    if stream.read_exact(&mut pre).is_err() {
+        return 0;
+    }
+    let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, invocation)).unwrap();
+    let deadline = clock().sample().unwrap().release().monotonic_ms + 5_000;
+    let hello = session
+        .next(Verb::Hello, Scope::default(), deadline, Vec::new())
+        .unwrap();
+    write_frame(&mut stream, &hello).unwrap();
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest);
+    PREAMBLE + rest.len()
+}
+
+fn accept(
+    route: &ActorRoute,
+    fixture: &Fixture,
+    deployment: &dyn Fn() -> Result<DeploymentNow>,
+) -> Result<ProvisionalSession> {
+    route.accept_registered(
+        Box::new(FixturePair(fixture.clone())),
+        deployment,
+        &Arc::default(),
+        Ok,
+    )
 }
 
 #[test]
-fn forged_actor_or_cli_invocation_mints_nothing() {
+fn a_hello_bound_to_anything_but_the_launch_id_mints_nothing() {
     if getuid().is_root() {
-        return; // verify_actor_peer refuses a root owner by design
+        return; // a root owner is never a registered actor
     }
-    let me = getuid().as_raw();
-    // A CLI process (or another invocation) sending `Hello`: the binding differs from the
-    // kernel-observed invocation, so accept refuses before any record, epoch or reply.
-    let (forged, tmp, read) = attempt(probe(me, UNIT), FORGED);
-    assert!(forged.is_err());
-    let record = tmp.path().join("installed/owner-enrollment.v1");
-    assert!(!record.exists(), "no enrollment record");
-    assert_eq!(read, PREAMBLE, "only the preamble was sent; no Enrolled");
-    // A peer outside the actor unit or with another uid gets no byte at all.
-    for probe in [probe(me, "/user.slice/other.service"), probe(me + 1, UNIT)] {
-        let (refused, tmp, read) = attempt(probe, REAL);
-        assert!(refused.is_err());
-        assert!(!tmp.path().join("installed/owner-enrollment.v1").exists());
-        assert_eq!(read, 0, "no preamble");
+    for invocation in [FORGED, INVOCATION] {
+        let tmp = crate::service::application::tests::private_temp();
+        let route = route(tmp.path());
+        let path = socket(tmp.path());
+        let client = thread::spawn(move || bytes_after_hello(&path, invocation));
+        let fixture = Fixture::default();
+        assert!(accept(&route, &fixture, &|| Ok(LIVE)).is_err());
+        drop(route);
+        assert_eq!(
+            client.join().unwrap(),
+            PREAMBLE,
+            "only the preamble, no Enrolled"
+        );
+        assert!(!record(tmp.path()).exists(), "no enrollment record");
+        assert!(
+            fixture.retired.load(Ordering::SeqCst),
+            "the pair is retired"
+        );
     }
 }
 
-/// What the enrolled actor saw: the `Enrolled` body (identical on both lanes), its `ARXAUTH1`
-/// grant reply, the control lane's first pushed grant, and its replayable request `Hello`.
-struct Enrolled {
+#[test]
+fn an_unauthenticated_lane_gets_no_byte() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let route = route(tmp.path());
+    let path = socket(tmp.path());
+    let client = thread::spawn(move || bytes_after_hello(&path, LAUNCH));
+    let fixture = Fixture::default();
+    fixture.refuse_lane.store(true, Ordering::SeqCst);
+    assert!(accept(&route, &fixture, &|| Ok(LIVE)).is_err());
+    drop(route);
+    assert_eq!(client.join().unwrap(), 0, "no preamble");
+    assert!(!record(tmp.path()).exists());
+    assert!(fixture.retired.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_pair_for_another_installation_is_refused_before_accepting() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let route = route(tmp.path());
+    let fixture = Fixture {
+        installation: Some([9; 16]),
+        ..Fixture::default()
+    };
+    let error = accept(&route, &fixture, &|| Ok(LIVE)).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "registered pair does not match the route"
+    );
+    assert_eq!(fixture.lanes.load(Ordering::SeqCst), 0);
+    assert!(fixture.retired.load(Ordering::SeqCst));
+}
+
+/// What the actor saw of one full provisional session.
+struct Seen {
     body: Vec<u8>,
     auth: Vec<u8>,
-    pushed: Vec<u8>,
+    after: usize,
     hello: Frame,
 }
 
-/// A full actor: request lane, authority channel, control lane, then one control grant.
-fn full_actor(socket: &Path) -> Enrolled {
-    let (mut stream, mut session, greeting) = hello(socket, None).unwrap();
+/// A full actor: request lane, authority channel, control lane, one `ARXAUTH1` request,
+/// then everything until the service closes the request lane.
+fn full_actor(
+    socket: &Path,
+    auth_request: [u8; 33],
+    go: &mpsc::Receiver<()>,
+    got: &mpsc::Sender<()>,
+) -> Seen {
+    let (mut stream, mut session, greeting) = hello(socket, LAUNCH, None).unwrap();
     let body = enrolled(&mut stream, &mut session).expect("Enrolled");
     let mut authority = UnixStream::connect(socket).unwrap();
     authority
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut request = [0; 33];
-    request[0] = 1;
-    request[1..17].fill(0x3c);
-    authority.write_all(&request).unwrap();
-    let mut auth = vec![0; 8 + 1 + 16 + 152];
-    let (mut control, mut lane, _) = hello(socket, None).unwrap();
+    let (mut control, mut lane, _) = hello(socket, LAUNCH, None).unwrap();
     let again = enrolled(&mut control, &mut lane).expect("control Enrolled");
     assert_eq!(
         again, body,
         "the control lane is enrolled into the same session"
     );
-    authority.read_exact(&mut auth).unwrap();
-    let grant = read_frame(&mut control).unwrap();
-    lane.accept(&grant, clock().sample().unwrap().release().monotonic_ms)
-        .unwrap();
-    assert_eq!(grant.verb, Verb::Grant);
-    let reply = lane
-        .next(Verb::Status, grant.scope, grant.deadline_mono_ms, vec![1])
-        .unwrap();
-    write_frame(&mut control, &reply).unwrap();
-    // Hold every lane until the service drops the session.
+    go.recv().unwrap();
+    // A closed channel may refuse the write; the actor then reads nothing.
+    let _ = authority.write_all(&auth_request);
+    let mut auth = Vec::new();
+    let _ = (&authority)
+        .take(u64::try_from(AUTH_REPLY).unwrap())
+        .read_to_end(&mut auth);
+    got.send(()).unwrap();
     let mut rest = Vec::new();
     let _ = stream.read_to_end(&mut rest);
-    Enrolled {
+    Seen {
         body,
         auth,
-        pushed: grant.body,
+        after: rest.len(),
         hello: greeting,
     }
 }
 
-fn enroll(base: &Path) -> (Enrolled, Vec<u8>) {
-    let route = route(base, probe(getuid().as_raw(), UNIT));
-    let socket = base.join("installed/service/actor.sock");
-    let actor = thread::spawn(move || full_actor(&socket));
-    let session = route.accept(&AtomicBool::new(false)).unwrap();
-    assert_eq!(session.actor_pid(), 4_242);
-    assert_eq!(session.invocation(), REAL);
-    session.push_grant(&[0x47; 101]).unwrap();
-    let record = std::fs::read(base.join("installed/owner-enrollment.v1")).unwrap();
-    drop(session);
+fn grant_request(verb: u8) -> [u8; 33] {
+    let mut request = [0; 33];
+    request[0] = verb;
+    request[1..17].fill(0x3c);
+    request
+}
+
+/// Runs one full provisional session and its refused join.
+fn provisional(base: &Path, auth_request: [u8; 33]) -> (Seen, Vec<u8>, Fixture) {
+    let fixture = Fixture::default();
+    let (seen, record, refused) =
+        provisional_with(base, auth_request, &fixture, &Arc::default(), || {});
+    assert!(!refused.contains("cleanup failed"), "{refused}");
+    (seen, record, fixture)
+}
+
+/// Runs one full provisional session over `fixture` inside `accept_registered`: `during`
+/// runs after publication and before the actor's grant read, then the join is refused.
+/// Returns what the actor saw, the record and the refusal with its cleanup chain.
+fn provisional_with(
+    base: &Path,
+    auth_request: [u8; 33],
+    fixture: &Fixture,
+    stop: &Arc<AtomicBool>,
+    during: impl FnOnce(),
+) -> (Seen, Vec<u8>, String) {
+    let route = route(base);
+    let path = socket(base);
+    let (tx, rx) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let actor = thread::spawn(move || full_actor(&path, auth_request, &wait, &tx));
+    let refused = route
+        .accept_registered(
+            Box::new(FixturePair(fixture.clone())),
+            &|| Ok(LIVE),
+            stop,
+            |session| {
+                assert_eq!(
+                    fixture.lanes.load(Ordering::SeqCst),
+                    3,
+                    "every lane authenticated"
+                );
+                during();
+                go.send(()).unwrap();
+                rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                session.join_issuer_ready()
+            },
+        )
+        .err()
+        .unwrap();
+    let refused = format!("{refused:#}");
+    assert!(refused.contains("C5"), "{refused}");
+    assert!(
+        fixture.retired.load(Ordering::SeqCst),
+        "join retires the pair"
+    );
+    let record = std::fs::read(record(base)).unwrap();
     drop(route);
-    (actor.join().unwrap(), record)
+    (actor.join().unwrap(), record, refused)
 }
 
 #[test]
-fn an_enrolled_actor_gets_its_record_lanes_and_authority_grant() {
+fn a_registered_actor_is_published_provisionally_and_never_joined() {
     if getuid().is_root() {
         return;
     }
     let tmp = crate::service::application::tests::private_temp();
-    let (seen, record) = enroll(tmp.path());
+    let (seen, record, _) = provisional(tmp.path(), grant_request(1));
     assert_eq!(record.len(), 364, "owner-enrollment.v1");
     let (epoch, installation, principal) = decode_enrolled(&seen.body).unwrap();
     assert!(epoch & 1 == 1 && installation == [1; 16] && principal == "owner");
+    assert_eq!(seen.auth.len(), AUTH_REPLY);
     assert_eq!(&seen.auth[..9], b"ARXAUTH1\x01");
     assert_eq!(
         &seen.auth[9..25],
         &[0x3c; 16],
-        "the reply echoes the request nonce"
+        "the reply echoes the challenge"
     );
     let payload = &seen.auth[25..];
+    assert_eq!(&payload[48..64], &INVOCATION, "the manager invocation");
     assert_eq!(
         &payload[64..80],
-        &REAL,
-        "the kernel-observed actor invocation"
+        &LAUNCH,
+        "the registered launch ID, not the invocation"
     );
+    assert_eq!(&payload[32..48], &WRITER, "the P1 writer epoch");
     assert_eq!(&payload[112..120], &1u64.to_le_bytes(), "policy generation");
     assert_eq!(&payload[120..], &[11; 32], "workload policy");
     assert_eq!(
-        seen.pushed,
-        vec![0x47; 101],
-        "the control lane carries the grant"
+        seen.after, 0,
+        "no grant, heartbeat or request after the refused join"
     );
 }
 
 #[test]
-fn an_authority_channel_from_another_process_mints_no_session() {
+fn the_responder_serves_only_exact_grant_reads() {
+    if getuid().is_root() {
+        return;
+    }
+    let mut with_argument = grant_request(1);
+    with_argument[20] = 1;
+    for request in [grant_request(2), grant_request(9), with_argument] {
+        let tmp = crate::service::application::tests::private_temp();
+        let fixture = Fixture::default();
+        let (seen, _, refused) =
+            provisional_with(tmp.path(), request, &fixture, &Arc::default(), || {});
+        assert!(seen.auth.is_empty(), "the channel closes: {:?}", request[0]);
+        assert!(
+            refused.contains("grant responder") && refused.contains("not an exact grant read"),
+            "the worker's refusal is returned: {refused}"
+        );
+    }
+}
+
+/// Fix 1/3 #1: the grant worker revalidates the live pair at receipt and again before
+/// queueing; a withdrawal at either point sends nothing and is returned by the join.
+#[test]
+fn a_pair_withdrawn_at_receipt_or_before_queueing_gets_no_grant() {
+    if getuid().is_root() {
+        return;
+    }
+    // Three publication checks, then receipt (4th) and before queueing (5th).
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture::default();
+    let (seen, _, refused) = provisional_with(
+        tmp.path(),
+        grant_request(1),
+        &fixture,
+        &Arc::default(),
+        || {},
+    );
+    assert_eq!(seen.auth.len(), AUTH_REPLY, "{refused}");
+    assert_eq!(fixture.revalidations.load(Ordering::SeqCst), 5);
+    assert!(!refused.contains("cleanup failed"), "{refused}");
+    for (from, at) in [(4, "at receipt"), (5, "before queueing")] {
+        let tmp = crate::service::application::tests::private_temp();
+        let fixture = Fixture {
+            withdraw_from: Some(from),
+            ..Fixture::default()
+        };
+        let (seen, _, refused) = provisional_with(
+            tmp.path(),
+            grant_request(1),
+            &fixture,
+            &Arc::default(),
+            || {},
+        );
+        assert!(seen.auth.is_empty(), "no grant {at}");
+        assert!(
+            refused.contains(at) && refused.contains("fixture pair withdrawn"),
+            "{at}: {refused}"
+        );
+    }
+}
+
+/// Fix 1/3 #1, Fix 3/3 R1 #1: the opening's stop reaches an idle grant worker, which ends
+/// without serving a later read. The stop is set immediately before the actor's request,
+/// with no propagation sleep: the worker shares the original stop state, and a wait woken
+/// by the request re-reads it, so the end is clean and no pair check runs.
+#[test]
+fn a_stop_while_idle_ends_the_grant_worker() {
     if getuid().is_root() {
         return;
     }
     let tmp = crate::service::application::tests::private_temp();
-    let mut other = probe(getuid().as_raw(), UNIT);
-    other.later_pid = Some(4_243);
-    let route = route(tmp.path(), other);
-    let socket = tmp.path().join("installed/service/actor.sock");
-    let actor = thread::spawn(move || {
-        let (mut stream, mut session, _) = hello(&socket, None).unwrap();
-        let body = enrolled(&mut stream, &mut session);
-        let authority = UnixStream::connect(&socket).unwrap();
-        authority
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut byte = [0; 1];
-        let refused = (&authority).read(&mut byte).map_or(true, |n| n == 0);
-        (body.is_some(), refused)
-    });
-    let accepted = route.accept(&AtomicBool::new(false));
+    let fixture = Fixture::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (seen, _, refused) =
+        provisional_with(tmp.path(), grant_request(1), &fixture, &stop, || {
+            stop.store(true, Ordering::SeqCst);
+        });
+    assert!(seen.auth.is_empty(), "no grant after the stop");
+    assert_eq!(
+        fixture.revalidations.load(Ordering::SeqCst),
+        3,
+        "only the three publication checks: the request never reached a grant check"
+    );
+    assert!(
+        !refused.contains("cleanup failed"),
+        "a clean end: {refused}"
+    );
+}
+
+/// Fix 3/3 R1 #1: a stop set *during* the grant pair check at receipt, or during the final
+/// pair check before queueing, is seen by that same boundary's stop re-read with no relay
+/// or propagation delay. The fixture sets the original stop state synchronously inside
+/// the manager check, so a copied or relayed flag would still read false and the reply
+/// would be queued; the shared state refuses it.
+#[test]
+fn a_stop_during_a_grant_pair_check_queues_no_reply() {
+    if getuid().is_root() {
+        return;
+    }
+    // Three publication checks, then receipt (4th) and the final pair check (5th).
+    for (at, point) in [(4, "at receipt"), (5, "before queueing")] {
+        let tmp = crate::service::application::tests::private_temp();
+        let stop = Arc::new(AtomicBool::new(false));
+        let fixture = Fixture {
+            stop_at: Some((at, Arc::clone(&stop))),
+            ..Fixture::default()
+        };
+        let (seen, _, refused) =
+            provisional_with(tmp.path(), grant_request(1), &fixture, &stop, || {});
+        assert!(stop.load(Ordering::SeqCst), "the hook ran ({point})");
+        assert!(seen.auth.is_empty(), "no reply queued after a stop {point}");
+        assert_eq!(
+            fixture.revalidations.load(Ordering::SeqCst),
+            at,
+            "no further pair check after the stop ({point})"
+        );
+        assert!(
+            refused.contains(point) && refused.contains("grant responder stopped"),
+            "{point}: {refused}"
+        );
+    }
+}
+
+/// Fix 1/3 #7: a failing pair retirement is returned with the refusal on every path.
+#[test]
+fn a_failing_pair_retirement_is_reported() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let route = route(tmp.path());
+    let fixture = Fixture {
+        installation: Some([9; 16]),
+        retire_fails: true,
+        ..Fixture::default()
+    };
+    let error = format!(
+        "{:#}",
+        accept(&route, &fixture, &|| Ok(LIVE)).err().unwrap()
+    );
+    assert!(
+        error.contains("does not match the route") && error.contains("fixture retire failure"),
+        "{error}"
+    );
     drop(route);
-    let (enrolled_first, refused) = actor.join().unwrap();
-    assert!(enrolled_first && refused);
-    assert!(accepted.is_err(), "no session for a second process");
+    let tmp = crate::service::application::tests::private_temp();
+    let fixture = Fixture {
+        retire_fails: true,
+        ..Fixture::default()
+    };
+    let (_, _, refused) = provisional_with(
+        tmp.path(),
+        grant_request(1),
+        &fixture,
+        &Arc::default(),
+        || {},
+    );
+    assert!(refused.contains("fixture retire failure"), "{refused}");
+}
+
+/// Fix 1/3 #5: a `Hello` carrying any scope enrolls nothing.
+#[test]
+fn a_scoped_hello_is_refused() {
+    if getuid().is_root() {
+        return;
+    }
+    let tmp = crate::service::application::tests::private_temp();
+    let route = route(tmp.path());
+    let path = socket(tmp.path());
+    let actor = thread::spawn(move || {
+        let scope = Scope {
+            attempt: 1,
+            ..Scope::default()
+        };
+        let (mut stream, mut session, _) = hello_scoped(&path, LAUNCH, None, scope)?;
+        enrolled(&mut stream, &mut session)
+    });
+    let fixture = Fixture::default();
+    let error = accept(&route, &fixture, &|| Ok(LIVE)).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("Hello carries a scope"),
+        "{error:#}"
+    );
+    drop(route);
+    assert_eq!(actor.join().unwrap(), None, "no Enrolled");
+    assert!(!record(tmp.path()).exists());
+    assert!(fixture.retired.load(Ordering::SeqCst));
 }
 
 #[test]
-fn a_restarted_service_rewrites_the_record_and_refuses_the_old_actor() {
+fn a_changed_deployment_stops_publication_at_every_point() {
+    if getuid().is_root() {
+        return;
+    }
+    // The n-th live deployment read reports another writer epoch.
+    for changed_at in 0..3 {
+        let tmp = crate::service::application::tests::private_temp();
+        let route = route(tmp.path());
+        let path = socket(tmp.path());
+        let actor = thread::spawn(move || {
+            let (mut stream, mut session, _) = hello(&path, LAUNCH, None)?;
+            let body = enrolled(&mut stream, &mut session);
+            let control = body.as_ref().and_then(|_| {
+                let _authority = UnixStream::connect(&path).ok()?;
+                let (mut control, mut lane, _) = hello(&path, LAUNCH, None)?;
+                enrolled(&mut control, &mut lane)
+            });
+            Some((body.is_some(), control.is_some()))
+        });
+        let reads = Mutex::new(0);
+        let deployment = || -> Result<DeploymentNow> {
+            let mut n = reads.lock().unwrap();
+            *n += 1;
+            Ok(if *n > changed_at {
+                ([0xfe; 16], 1, [11; 32])
+            } else {
+                LIVE
+            })
+        };
+        let fixture = Fixture::default();
+        let error = accept(&route, &fixture, &deployment).err().unwrap();
+        assert!(error.to_string().contains("writer epoch"), "{error}");
+        drop(route);
+        let (first, second) = actor.join().unwrap().unwrap_or((false, false));
+        assert!(!second, "no control Enrolled ({changed_at})");
+        assert_eq!(
+            first,
+            changed_at >= 2,
+            "request Enrolled only before the change"
+        );
+        assert_eq!(
+            record(tmp.path()).exists(),
+            changed_at >= 1,
+            "the record only after the first check"
+        );
+        assert!(fixture.retired.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn a_restarted_service_refuses_the_old_actor() {
     if getuid().is_root() {
         return;
     }
     let tmp = crate::service::application::tests::private_temp();
-    let (old, first) = enroll(tmp.path());
-    // Restart: a new route on the same root. The old actor's `Hello`, bound to the previous
-    // preamble challenge, is refused before any record is written or any byte is sent back.
-    let route = route(tmp.path(), probe(getuid().as_raw(), UNIT));
-    let socket = tmp.path().join("installed/service/actor.sock");
+    let (old, first, _) = provisional(tmp.path(), grant_request(1));
+    let route = route(tmp.path());
+    let path = socket(tmp.path());
     let replay = old.hello.clone();
     let actor = thread::spawn(move || {
-        let (mut stream, mut session, _) = hello(&socket, Some(&replay)).unwrap();
+        let (mut stream, mut session, _) = hello(&path, LAUNCH, Some(&replay)).unwrap();
         enrolled(&mut stream, &mut session)
     });
-    assert!(route.accept(&AtomicBool::new(false)).is_err());
+    assert!(accept(&route, &Fixture::default(), &|| Ok(LIVE)).is_err());
     drop(route);
     assert_eq!(
         actor.join().unwrap(),
         None,
         "the old actor gets no Enrolled"
     );
-    let unchanged = std::fs::read(tmp.path().join("installed/owner-enrollment.v1")).unwrap();
+    let unchanged = std::fs::read(record(tmp.path())).unwrap();
     assert_eq!(unchanged, first, "a refused actor rewrites nothing");
-    let (fresh, second) = enroll(tmp.path());
-    assert_ne!(
-        second, first,
-        "the restarted service enrolls a new session record"
-    );
-    assert_ne!(fresh.body[..8], old.body[..8], "a new grant epoch");
 }
 
 #[test]
 fn accept_is_bounded_when_no_actor_connects() {
     if getuid().is_root() {
-        return; // the route refuses a root owner by design
+        return;
     }
     let tmp = crate::service::application::tests::private_temp();
-    let route = route(tmp.path(), probe(getuid().as_raw(), UNIT));
+    let route = route(tmp.path());
     let t = Instant::now();
     assert!(
         route
-            .accept_verified(Duration::from_millis(200), &AtomicBool::new(false))
+            .next_connection(
+                Instant::now() + Duration::from_millis(200),
+                &AtomicBool::new(false)
+            )
             .is_err()
     );
     assert!(
@@ -350,39 +712,35 @@ fn accept_is_bounded_when_no_actor_connects() {
         "accept waited past its deadline"
     );
     assert!(ACCEPT_DEADLINE <= Duration::from_secs(30));
+    assert!(PROVISIONAL <= Duration::from_secs(10));
 }
 
 #[test]
 fn cancelled_open_retires_its_listener_without_enrolling() {
     let tmp = crate::service::application::tests::private_temp();
-    let ids = (getuid().as_raw(), getgid().as_raw());
+    let ids = owner();
     let mut custody = ListenerCustody::fixture(tmp.path(), ids).unwrap();
     let listener = custody.bind().unwrap();
     let mut route = ActorRoute {
         listener: Some(listener),
         custody,
-        cfg: config(ids),
-        probe: Arc::new(probe(ids.0, UNIT)),
+        cfg: config(),
         clock: clock(),
     };
-    let stop = AtomicBool::new(true);
-    let result = route.accept(&stop);
-    assert!(result.is_err_and(|error| error.to_string() == "TEST open cancelled"));
-    assert!(!tmp.path().join("installed/owner-enrollment.v1").exists());
+    let fixture = Fixture::default();
+    let result = route.accept_registered(
+        Box::new(FixturePair(fixture.clone())),
+        &|| Ok(LIVE),
+        &Arc::new(AtomicBool::new(true)),
+        Ok,
+    );
+    if !getuid().is_root() {
+        assert!(result.is_err_and(|error| error.to_string() == "TEST open cancelled"));
+    }
+    assert!(!record(tmp.path()).exists());
+    assert!(fixture.retired.load(Ordering::SeqCst));
     route.retire().unwrap();
-    assert!(!tmp.path().join("installed/service/actor.sock").exists());
-}
-
-#[test]
-fn procfs_facts_parse_strictly() {
-    let stat = "42 (a) b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20";
-    assert_eq!(start_ticks(stat).unwrap(), 987_654);
-    assert!(start_ticks("42 (x) S 1 2").is_err());
-    let env = b"A=1\0INVOCATION_ID=0123456789abcdef0123456789abcdef\0B=2\0";
-    assert_eq!(environ_invocation(env).unwrap()[0], 0x01);
-    assert!(environ_invocation(b"A=1\0").is_err(), "missing");
-    let twice = [&env[..], &env[..]].concat();
-    assert!(environ_invocation(&twice).is_err(), "duplicate");
+    assert!(!socket(tmp.path()).exists());
 }
 
 #[test]

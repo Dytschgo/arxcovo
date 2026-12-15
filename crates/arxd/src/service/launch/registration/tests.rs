@@ -85,6 +85,11 @@ enum Fault {
     RetireFails,
     /// An otherwise valid owner record 5 whose sender is another task: only the PID differs.
     WrongTaskFive,
+    /// Role 4 invalidates its registered link before serving it.
+    InvalidatedLink,
+    /// The supervisor writes to the retained channel after Role 4 handed its link to the
+    /// lane authority (after record 9 and the handoff census), before C5.
+    SupervisorTrafficAfterHandoff,
 }
 
 /// Another task than the birth child, with the owner's IDs.
@@ -303,9 +308,38 @@ struct ChildTask {
     clock: u64,
     nonces: u8,
     execed: bool,
+    /// The lane authority's census outcomes after handoff (post-handoff faults only).
+    log: Arc<Mutex<Vec<String>>>,
+    /// Tells the supervisor the link was handed off (post-handoff faults only).
+    handed_off: Option<Sender<()>>,
+    /// The served link's latch.
+    latched: bool,
 }
 
 impl ChildTask {
+    /// One live census of the served link, as the live lane authority runs it: the shared
+    /// post-handoff predicate over the fake channel probe (any pending record is
+    /// unsolicited; `wait` lets an injected write arrive deterministically), latched on
+    /// refusal.
+    fn served_census(&mut self, wait: u64) -> bool {
+        use std::sync::mpsc::RecvTimeoutError;
+        let rx = &self.wire.rx;
+        let probe = || {
+            Some(
+                match rx.recv_timeout(std::time::Duration::from_secs(wait)) {
+                    Ok(_) => Channel::Unsolicited,
+                    Err(RecvTimeoutError::Disconnected) => Channel::HungUp,
+                    Err(RecvTimeoutError::Timeout) => Channel::Quiet,
+                },
+            )
+        };
+        let live = role4::served_census(self.latched, probe, || true);
+        self.latched |= !live;
+        live
+    }
+    fn note(&self, entry: &str) {
+        self.log.lock().unwrap().push(entry.into());
+    }
     fn sender(&self, record: &[u8]) -> (u32, u32, u32) {
         if self.fault == Fault::RootSendsFive || !self.execed {
             (CHILD, 0, 0)
@@ -500,7 +534,25 @@ impl Actor for ChildTask {
         !unsolicited && self.check_confirm(received, f)
     }
     fn release(&mut self) {}
-    fn wait_eof(&mut self) -> bool {
+    fn serve(&mut self, link: role4::Served<u32>) -> bool {
+        // The live kernel hands every original handle to its lane authority.
+        assert_eq!((link.monitor, &link.received[..]), (40, &[61, 60][..]));
+        assert_eq!(link.confirmed.launch_id, link.activation.launch_id);
+        if let Some(handed_off) = self.handed_off.take() {
+            // The lane authority's census at handoff, then its next live census after the
+            // supervisor's post-handoff write: refused and latched there, never left for
+            // the final receive.
+            let at_handoff = self.served_census(0);
+            self.note(&format!("handoff census {at_handoff}"));
+            handed_off.send(()).unwrap();
+            let next = self.served_census(5);
+            self.note(&format!("live census {next}"));
+            let later = self.served_census(0);
+            self.note(&format!("latched census {later}"));
+            if !(at_handoff && next && later) {
+                return false;
+            }
+        }
         self.wire.rx.recv().is_err()
     }
 }
@@ -518,9 +570,29 @@ struct Run {
     sent: Vec<u8>,
 }
 
+/// Once Role 4 handed its link off, writes an unsolicited record on the retained channel.
+fn inject_after_handoff(inject: Option<Sender<Packet>>, handoff: &Receiver<()>) {
+    if let Some(inject) = inject {
+        handoff
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        inject
+            .send((vec![10; 4], (SUPERVISOR, 0, 0), Vec::new()))
+            .unwrap();
+    }
+}
+
 fn run(fault: Fault) -> Run {
     let (s, c) = Wire::pair();
     let log = Arc::new(Mutex::new(Vec::new()));
+    // The supervisor side has returned (an invalidated link must not race its last checks).
+    let (finished, supervisor_done) = std::sync::mpsc::channel::<()>();
+    // A post-handoff fault keeps a writer on the retained channel and waits for the handoff.
+    let after_handoff = fault == Fault::SupervisorTrafficAfterHandoff;
+    let inject = after_handoff.then(|| s.tx.clone());
+    let (handed_off, handoff) = channel::<()>();
+    let handed_off = after_handoff.then_some(handed_off);
+    let child_log = log.clone();
     let supervisor = Supervisor {
         wire: s,
         fault,
@@ -543,6 +615,9 @@ fn run(fault: Fault) -> Run {
             clock: 1000,
             nonces: 0,
             execed: false,
+            log: child_log,
+            handed_off,
+            latched: false,
         };
         let b1 = transition::run(&mut task);
         let role4 = if !task.execed {
@@ -569,11 +644,12 @@ fn run(fault: Fault) -> Run {
                     );
                     let (monitor, received) = link.handles().expect("retained handles");
                     assert_eq!((*monitor, received), (40, &[61, 60][..]));
-                    let ended = link.wait_eof();
-                    link.invalidate();
-                    assert!(link.evidence().is_none() && link.handles().is_none());
-                    link.cleanup();
-                    if ended { 0 } else { BODY_REFUSED }
+                    if fault == Fault::InvalidatedLink {
+                        link.invalidate();
+                        assert!(link.evidence().is_none() && link.handles().is_none());
+                        let _ = supervisor_done.recv();
+                    }
+                    if link.serve() { 0 } else { BODY_REFUSED }
                 }
                 Err(_) => BODY_REFUSED,
             })
@@ -583,12 +659,14 @@ fn run(fault: Fault) -> Run {
     let (registered, error) = match register(supervisor) {
         Ok(mut pair) => {
             let evidence = pair.evidence().ok().copied();
+            inject_after_handoff(inject, &handoff);
             // Dropping the pair (and its wire) is EOF for Role 4.
             drop(pair);
             (evidence, None)
         }
         Err(error) => (None, Some(format!("{error:#}"))),
     };
+    drop(finished);
     let (b1, role4) = child.join().unwrap();
     let (sent, log): (Vec<String>, Vec<String>) = log
         .lock()
@@ -710,6 +788,41 @@ fn supervisor_traffic_after_record_nine_invalidates_role4s_link() {
         run.role4,
         Some(BODY_REFUSED),
         "Role 4 lends nothing once its retained channel carries an unsolicited byte"
+    );
+}
+
+/// Fix 3/3 C2: the record-nine regression after handoff. Registration completed and Role 4
+/// handed its link to the lane authority over a quiet channel; the supervisor then writes
+/// an unsolicited record. The next live census refuses on the quiet-channel predicate
+/// itself (not the final receive after serving) and latches: a later census refuses too.
+#[test]
+fn supervisor_traffic_after_role4s_handoff_refuses_and_latches_the_live_census() {
+    let run = run(Fault::SupervisorTrafficAfterHandoff);
+    assert!(run.registered.is_some(), "the supervisor side registered");
+    assert_eq!(
+        run.log
+            .iter()
+            .filter(|e| e.contains("census"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "handoff census true",
+            "live census false",
+            "latched census false"
+        ],
+        "quiet at handoff, refused at the next live census, then latched"
+    );
+    assert_eq!(run.role4, Some(BODY_REFUSED));
+}
+
+#[test]
+fn an_invalidated_role4_link_serves_nothing() {
+    let run = run(Fault::InvalidatedLink);
+    assert!(run.registered.is_some(), "the supervisor side registered");
+    assert_eq!(
+        run.role4,
+        Some(BODY_REFUSED),
+        "an invalidated link lends nothing and never reaches the lane authority"
     );
 }
 

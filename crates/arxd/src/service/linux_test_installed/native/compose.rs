@@ -4,9 +4,10 @@
 
 use super::{
     super::{
-        authority::{ActorRoute, KernelProbe, RouteConfig},
+        authority::{ActorRoute, DeploymentNow, ProvisionalSession, RouteConfig, with_cleanup},
         clock::{KernelClock, PairedClock},
         grants::{self, GrantKind, GrantRegistry},
+        peer::registered::PairAuthority,
         release_store,
         runtime::InstalledTestEffects,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
@@ -31,8 +32,6 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
-    fs,
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
@@ -119,24 +118,6 @@ fn compose(layout: &Layout, stage: PrivateStage) -> Result<Arc<dyn InstalledTest
     Ok(Arc::new(effects))
 }
 
-fn ns_identity(name: &str) -> Result<[u8; 16]> {
-    let meta = fs::metadata(format!("/proc/self/ns/{name}"))?;
-    Ok(u128::from(meta.ino()).to_le_bytes())
-}
-
-/// The service's own invocation record for `owner-enrollment.v1`.
-fn service_record(invocation: [u8; 16]) -> Result<super::super::actor::RecordInvocation> {
-    let pid = std::process::id();
-    let stat = String::from_utf8(fs::read(format!("/proc/{pid}/stat"))?)?;
-    let exe = fs::metadata("/proc/self/exe")?;
-    Ok(super::super::actor::RecordInvocation {
-        id: invocation,
-        pid,
-        start_ticks: super::super::authority::start_ticks(&stat)?,
-        image: (exe.dev(), u128::from(exe.ino()).to_le_bytes()),
-    })
-}
-
 /// The stage deployment and actor slot shared by P0, P1 and P2.
 pub(super) struct StagedRoute {
     pub(super) deployment: Arc<StagedDeployment>,
@@ -181,23 +162,38 @@ impl StagedRoute {
     pub(super) fn accept(
         &self,
         effects: &NativeInstalledEffects,
-        opening_stop: &AtomicBool,
+        opening_stop: &Arc<AtomicBool>,
     ) -> Result<(SessionParts, ActorRoute)> {
         let state = effects
             .qualifier_dir
             .parent()
             .context("installation state directory")?;
-        let (mut route, boot) =
+        let (mut route, boot, pair) =
             bind_actor_route(Path::new(RUN_BASE), state, &effects.clock, || {
-                self.route_config(effects)
+                let d = self.deployment.current(None)?;
+                let pair = registered_pair(&d.launch)?;
+                Ok((self.route_config(effects)?, pair))
             })?;
-        let session = match route.accept(opening_stop) {
+        let deployment = || -> Result<DeploymentNow> {
+            let d = self.deployment.current(None)?;
+            Ok((d.writer_epoch, d.policy_generation, d.workload_policy))
+        };
+        // Provisional P2 publication over the registered pair, then the `issuer-ready`
+        // join, which C3 always refuses (C5 owns it): nothing below runs in C3. The
+        // refusal carries every cleanup outcome (responder, pair, listener).
+        let joined = route.accept_registered(
+            pair,
+            &deployment,
+            opening_stop,
+            ProvisionalSession::join_issuer_ready,
+        );
+        let session = match joined {
             Ok(session) => Arc::new(session),
             Err(error) => {
-                route
+                let listener = route
                     .retire()
-                    .context("listener cleanup incomplete after actor refusal")?;
-                return Err(error);
+                    .context("listener cleanup incomplete after actor refusal");
+                return Err(with_cleanup(error, listener));
             }
         };
         self.slot.bind(session.clone())?;
@@ -227,17 +223,9 @@ impl StagedRoute {
         let boot = witness::host_boot_id()?;
         Ok(RouteConfig {
             owner: (enrollment.uid(), enrollment.primary_gid()),
-            unit_cgroup: actor_placement(&d.launch)?,
             installation,
             boot,
             principal: enrollment.principal().to_owned(),
-            service: service_record(witness::service_invocation()?)?,
-            namespaces: [
-                ns_identity("pid")?,
-                ns_identity("user")?,
-                ns_identity("cgroup")?,
-                ns_identity("mnt")?,
-            ],
             writer_epoch: d.writer_epoch,
             policy_generation: d.policy_generation,
             workload_policy: d.workload_policy,
@@ -249,44 +237,43 @@ impl StagedRoute {
     }
 }
 
-/// The actor placement a peer must match. Stage v3 carries only the typed relative leaf,
-/// which is never a cgroup path or prefix. Placement is the held M1 leaf, spawn pidfd, birth
-/// and launch ID that the C2 launch registers; until a registration exists none qualifies,
-/// so the route refuses before binding. Production launch is already closed ahead of this.
-fn actor_placement(launch: &LaunchPins) -> Result<String> {
+/// The registered M1 pair the route accepts. Stage v3 carries only the typed relative leaf,
+/// which is never a cgroup path, prefix or peer identity. Only a completed C2 registration
+/// (held leaf, birth pidfd and launch ID) is a pair, and D2-2 C5 composes it; until then
+/// none qualifies. Production launch is already closed ahead of this.
+fn registered_pair(launch: &LaunchPins) -> Result<Box<dyn PairAuthority>> {
     ensure!(launch.coherent(), "stage launch tuple is incoherent");
     Err(anyhow!(
-        "no registered M1 actor leaf for {}",
+        "no registered M1 pair for {} until D2-2 C5",
         launch.actor_leaf.as_str()
     ))
 }
 
-/// The native route refuses a closed stock activation before looking up either
-/// the staged route configuration or listener and installation lock names.
+/// The native route refuses a closed stock activation before looking up the staged route
+/// configuration, the registered pair, or listener and installation lock names.
 fn bind_actor_route(
     base: &Path,
     state: &Path,
     clock: &Arc<PairedClock>,
-    config: impl FnOnce() -> Result<RouteConfig>,
-) -> Result<(ActorRoute, [u8; 16])> {
+    config: impl FnOnce() -> Result<(RouteConfig, Box<dyn PairAuthority>)>,
+) -> Result<(ActorRoute, [u8; 16], Box<dyn PairAuthority>)> {
     require_actor_launch()?;
-    let config = config()?;
+    let (config, mut pair) = config()?;
     let boot = config.boot;
-    let route = ActorRoute::bind(
-        base,
-        state,
-        config,
-        Arc::new(KernelProbe),
-        Arc::clone(clock),
-    )?;
-    Ok((route, boot))
+    match ActorRoute::bind(base, state, config, Arc::clone(clock)) {
+        Ok(route) => Ok((route, boot, pair)),
+        Err(error) => Err(with_cleanup(error, pair.retire())),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::service::unix::bootstrap::LaunchClosed;
-    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+    use std::{
+        fs,
+        os::unix::{fs::MetadataExt, net::UnixListener},
+    };
 
     #[test]
     fn stock_native_route_leaves_foreign_listener_intact_across_reopen() {
@@ -314,12 +301,17 @@ mod tests {
     }
 
     #[test]
-    fn stage_launch_tuple_is_never_an_actor_placement() {
+    fn stage_launch_tuple_is_never_a_registered_pair() {
         let launch = crate::service::linux_test_installed::witness::tests::launch_pins();
-        let error = actor_placement(&launch).unwrap_err().to_string();
-        assert_eq!(error, "no registered M1 actor leaf for actor/process");
+        let Err(error) = registered_pair(&launch) else {
+            panic!("a stage tuple must never compose a registered pair");
+        };
+        assert_eq!(
+            error.to_string(),
+            "no registered M1 pair for actor/process until D2-2 C5"
+        );
         let mut wrong = launch;
         wrong.launch_closure[0] ^= 1;
-        assert!(actor_placement(&wrong).is_err());
+        assert!(registered_pair(&wrong).is_err());
     }
 }

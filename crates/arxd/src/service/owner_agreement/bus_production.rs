@@ -106,6 +106,16 @@ pub(super) struct Bus {
 }
 
 impl Bus {
+    /// A bus over an already connected test socket, with no authentication.
+    #[cfg(test)]
+    pub(super) fn over_test_socket(fd: OwnedFd) -> Self {
+        Self {
+            fd,
+            client: ":1.9".into(),
+            serial: 0,
+        }
+    }
+
     pub(super) fn open(caller: Caller, until: Ns) -> Observation<Self> {
         Self::authenticate(connect(caller, until)?, until)
     }

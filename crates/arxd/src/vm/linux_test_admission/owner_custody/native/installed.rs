@@ -60,6 +60,8 @@ pub(super) struct ChildBinding {
 struct Channel {
     authority: Mutex<UnixStream>,
     request: UnixStream,
+    /// ADR 0101 A: `SO_PASSCRED`, the registered binding and per-exchange retirement.
+    link: crate::service::linux_test_installed::peer::registered::ChannelLink,
 }
 
 /// Dedicated verified authority channel to the service.
@@ -78,18 +80,33 @@ impl ServiceAuthority {
         authority.set_read_timeout(Some(DEADLINE)).map_err(deny)?;
         authority.set_write_timeout(Some(DEADLINE)).map_err(deny)?;
         same_live_peer(&authority, request)?;
+        let link = crate::service::linux_test_installed::peer::registered::ChannelLink::bind(
+            &authority, request,
+        )
+        .map_err(deny)?;
         Ok(Self(Arc::new(Channel {
             authority: Mutex::new(authority),
             request: request.try_clone().map_err(deny)?,
+            link,
         })))
     }
 
     fn exchange(&self, verb: u8, arg: Id) -> Result<[u8; PAYLOAD_LEN]> {
         let channel = &*self.0;
-        let mut socket = channel
-            .authority
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        // One absolute cutoff, captured before the mutex wait; the wait itself is bounded.
+        let pending = channel.link.begin(verb, arg).map_err(deny)?;
+        let socket = loop {
+            match channel.authority.try_lock() {
+                Ok(socket) => break socket,
+                Err(std::sync::TryLockError::WouldBlock) => pending.wait().map_err(deny)?,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    let _held = PoisonError::into_inner(poisoned);
+                    return Err(deny(pending.retire()));
+                }
+            }
+        };
+        // Declared after the guard: a failure retires the channel before the mutex unlocks.
+        let armed = pending.arm(&socket, &channel.request).map_err(deny)?;
         same_live_peer(&socket, &channel.request)?;
         let mut challenge = [0; 16];
         getrandom::fill(&mut challenge).map_err(deny)?;
@@ -97,16 +114,26 @@ impl ServiceAuthority {
         request[0] = verb;
         request[1..17].copy_from_slice(&challenge);
         request[17..].copy_from_slice(&arg);
-        socket.write_all(&request).map_err(deny)?;
+        let mut wire = armed.wire();
+        wire.write_all(&request).map_err(deny)?;
         let mut reply = [0; REPLY_LEN];
-        socket.read_exact(&mut reply).map_err(deny)?;
+        wire.read_exact(&mut reply).map_err(deny)?;
         let mut fds = [PollFd::new(&*socket, PollFlags::IN)];
         let trailing = poll(&mut fds, Some(&Timespec::default())).map_err(deny)? != 0;
         same_live_peer(&socket, &channel.request)?;
         if trailing || &reply[..8] != MAGIC || reply[8] != verb || reply[9..25] != challenge {
             return Err(Refusal::Binding);
         }
-        reply[25..].try_into().map_err(deny)
+        let payload: [u8; PAYLOAD_LEN] = reply[25..].try_into().map_err(deny)?;
+        match armed.complete(&channel.request, &payload) {
+            Ok(()) => Ok(payload),
+            Err(crate::service::linux_test_installed::peer::PayloadFault::Child) => {
+                Err(Refusal::Child)
+            }
+            Err(crate::service::linux_test_installed::peer::PayloadFault::Binding) => {
+                Err(Refusal::Binding)
+            }
+        }
     }
 
     pub(super) fn child_binding(&self, attempt: Id) -> Result<ChildBinding> {

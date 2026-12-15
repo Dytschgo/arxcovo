@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    registration::Received,
+    registration::{Channel, Received},
     role4::{self, Actor},
 };
 use crate::service::{
@@ -12,18 +12,37 @@ use crate::service::{
     launch_uapi::{self, CellKind},
     linux_test_installed::actor::check_actor_status,
 };
+use crate::service::{
+    linux_test_installed::{
+        actor::native::serve_registered,
+        peer::{
+            Latch, PeerSeen, ROSTER_MAX, Revocation, Sender, actor_task, bracketed_roster,
+            check_supervisor_peer, filter_evidence, lock_until,
+            registered::{
+                LinkAuthority, LinkFacts, MANAGER_BUDGET, manager_cutoff, publish_link, socket_live,
+            },
+            unit_cgroup,
+            wire::peer_credentials,
+        },
+    },
+    owner_agreement::{ArxdUnitQuery, ExpectedUnit, QueryRole},
+};
 use arxcovo_b1::{
     net::{self, RecvError},
     protocol::{self, Activation, BODY_REFUSED, Confirmed, Credentials, Kind, Nonce},
     transition::dropped_profile,
 };
 use rustix::{
-    fs::{self, Mode, OFlags},
+    fs::{self, AtFlags, Mode, OFlags, StatxFlags},
     io::FdFlags,
     net::{RecvFlags, sockopt},
-    process::{getgid, getpid, getppid, getuid},
+    process::{PidfdFlags, getgid, getpid, getppid, getuid, pidfd_open},
 };
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::{
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 const TEXT_MAX: u64 = 8192;
@@ -36,6 +55,34 @@ fn proc_text(path: &str) -> Option<String> {
     let mut text = String::new();
     file.take(TEXT_MAX + 1).read_to_string(&mut text).ok()?;
     (magic == PROC_SUPER_MAGIC && text.len() as u64 <= TEXT_MAX).then_some(text)
+}
+
+/// The retained registration channel as the registration census sees it, without
+/// consuming anything: `None` for a failed probe.
+fn registration_channel(socket: BorrowedFd<'_>) -> Option<Channel> {
+    match net::channel_state(socket) {
+        Ok(net::Channel::Quiet) => Some(Channel::Quiet),
+        Ok(net::Channel::Unsolicited) => Some(Channel::Unsolicited),
+        Ok(net::Channel::HungUp) => Some(Channel::HungUp),
+        Err(_) => None,
+    }
+}
+
+/// One latched live census of the served link (ADR 0101 (c), D2-2 C3): the shared
+/// post-handoff predicate ([`role4::served_census`]) over the retained registration
+/// channel, then `kernel`. Any refusal (an unsolicited byte included) trips `latch` for
+/// good, so the link never validates again.
+fn latched_census(
+    latch: &Latch,
+    socket: BorrowedFd<'_>,
+    kernel: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
+    if role4::served_census(latch.tripped(), || registration_channel(socket), kernel) {
+        Ok(())
+    } else {
+        latch.trip();
+        anyhow::bail!("actor self-census failed")
+    }
 }
 
 /// The live Role 4 kernel over the inherited registration socket.
@@ -213,7 +260,7 @@ impl Actor for Live {
     }
 
     fn census(&mut self, received: &[OwnedFd], fields: &Confirmed) -> bool {
-        matches!(net::channel_state(&self.socket), Ok(net::Channel::Quiet))
+        registration_channel(self.socket.as_fd()) == Some(Channel::Quiet)
             && self.parent_pidfd.as_ref().is_some_and(net::pidfd_live)
             && self
                 .monitor
@@ -228,15 +275,304 @@ impl Actor for Live {
         let _ = rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both);
     }
 
-    fn wait_eof(&mut self) -> bool {
-        // Registration is over: no receive deadline, and nothing but EOF is acceptable.
+    fn serve(&mut self, link: role4::Served<OwnedFd>) -> bool {
+        // Registration is over: no receive deadline on the registration channel.
         if sockopt::set_socket_timeout(&self.socket, sockopt::Timeout::Recv, None).is_err() {
             return false;
         }
-        matches!(
+        let (Some(monitor), Some(parent)) = (self.monitor.take(), self.parent_pidfd.take()) else {
+            return false;
+        };
+        let Ok(socket) = self.socket.try_clone() else {
+            return false;
+        };
+        let Ok(link) = LiveLink::open(link, socket, parent, monitor) else {
+            return false;
+        };
+        let link: Arc<dyn LinkAuthority> = Arc::new(link);
+        if publish_link(Arc::clone(&link)).is_err() {
+            return false;
+        }
+        let status = serve_registered(&link);
+        link.invalidate();
+        // The provisional session always ends refused (C5 owns `issuer-ready`); the body
+        // still waits for the supervisor to close the registration channel.
+        let ended = matches!(
             net::receive(&self.socket, Kind::MAX_LEN, 0, RecvFlags::empty()),
             Err(RecvError::Eof)
-        )
+        );
+        status == 0 && ended
+    }
+}
+
+/// The actor's registered link as its P2 lane authority (ADR 0101 (c), D2-2 C3): every
+/// original handle from records 5–9 plus a pinned manager connection. Its census reads only
+/// this process's own procfs (a bracketed task roster: every task's IDs, groups, five
+/// masks, `NoNewPrivs`, the inherited filter pinned at open and its own placement) and the
+/// no-follow `O_PATH` leaf pin; it never opens a root-only `process` or `cgroup.procs` file
+/// and never reopens a PID. The manager connection is taken under the caller's absolute
+/// cutoff and a poisoned one refuses. **Unverified on real hardware.**
+pub(crate) struct LiveLink {
+    facts: LinkFacts,
+    socket: OwnedFd,
+    /// The registered supervisor's original pidfd and its pidfs identity.
+    parent: OwnedFd,
+    parent_id: (u64, u64),
+    own: OwnedFd,
+    monitor: ExecMonitor,
+    supervisor_monitor: ExecMonitor,
+    generation: (OwnedFd, (u64, u64, u64)),
+    /// The no-follow `O_PATH` pin of this actor's own `actor/process` leaf.
+    leaf_pin: OwnedFd,
+    leaf: (u64, u64, u64),
+    control_group: String,
+    /// The inherited seccomp filter count at open (`Seccomp: 2`).
+    filters: u64,
+    unit: Mutex<ArxdUnitQuery>,
+    expected: ExpectedUnit,
+    latch: Latch,
+}
+
+/// Walks `/sys/fs/cgroup` to `path` one component at a time, `O_PATH | O_NOFOLLOW`.
+fn pin_leaf(path: &str) -> Option<OwnedFd> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = fs::open("/sys/fs/cgroup", flags, Mode::empty()).ok()?;
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        if part == "." || part == ".." {
+            return None;
+        }
+        dir = fs::openat(&dir, part, flags, Mode::empty()).ok()?;
+    }
+    Some(dir)
+}
+
+fn leaf_identity(pin: &OwnedFd) -> Option<(u64, u64, u64)> {
+    let st = fs::statx(
+        pin,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::INO | StatxFlags::MNT_ID,
+    )
+    .ok()?;
+    Some((
+        st.stx_mnt_id,
+        (u64::from(st.stx_dev_major) << 32) | u64::from(st.stx_dev_minor),
+        st.stx_ino,
+    ))
+}
+
+/// This process's own task IDs, from procfs only.
+fn task_ids() -> anyhow::Result<Vec<u32>> {
+    let directory = std::fs::File::open("/proc/self/task")?;
+    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+    let magic = fs::fstatfs(&directory)?.f_type as u64;
+    anyhow::ensure!(magic == PROC_SUPER_MAGIC, "task roster outside procfs");
+    let mut tids = Vec::new();
+    for entry in
+        std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?.take(ROSTER_MAX + 1)
+    {
+        let name = entry?.file_name();
+        tids.push(name.to_str().unwrap_or_default().parse()?);
+    }
+    Ok(tids)
+}
+
+/// One own task's procfs text, or a refusal.
+fn task_text(tid: u32, file: &str) -> anyhow::Result<String> {
+    proc_text(&format!("/proc/self/task/{tid}/{file}"))
+        .ok_or_else(|| anyhow::anyhow!("task {tid} {file}"))
+}
+
+impl LiveLink {
+    fn open(
+        link: role4::Served<OwnedFd>,
+        socket: OwnedFd,
+        parent: OwnedFd,
+        monitor: ExecMonitor,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let role4::Served {
+            received,
+            activation: a,
+            confirmed,
+            ..
+        } = link;
+        let [supervisor_monitor, object]: [OwnedFd; 2] = received
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("record 8 handles"))?;
+        let supervisor_monitor = ExecMonitor::from_received_fd(supervisor_monitor)
+            .map_err(|e| anyhow::anyhow!("supervisor monitor: {e:?}"))?;
+        let own_pid = getpid().as_raw_nonzero().get().cast_unsigned();
+        let facts = LinkFacts {
+            supervisor: Sender {
+                pid: a.supervisor_pid,
+                uid: 0,
+                gid: 0,
+            },
+            supervisor_start: a.supervisor_start,
+            supervisor_image: a.supervisor_image,
+            launch_id: a.launch_id,
+            invocation: a.invocation,
+            generation: confirmed.generation,
+            boot: a.boot,
+            installation: a.installation,
+            namespaces: a.namespaces,
+            owner: a.owner,
+            child_pid: a.child_pid,
+            child_start: confirmed.child_start,
+        };
+        anyhow::ensure!(
+            facts.coherent() && own_pid == a.child_pid,
+            "registered link facts"
+        );
+        let peer = net::peer_pidfd(&socket)?;
+        let parent_id = net::pidfd_identity(&parent)?;
+        anyhow::ensure!(
+            net::pidfd_identity(&peer)? == parent_id,
+            "registration peer task"
+        );
+        let own_cgroup = proc_text("/proc/self/cgroup").context("own cgroup")?;
+        let control_group = unit_cgroup(&own_cgroup, "actor/process").context("actor placement")?;
+        let filters = proc_text("/proc/thread-self/status")
+            .as_deref()
+            .and_then(filter_evidence)
+            .context("actor inherited filter")?;
+        let leaf_pin =
+            pin_leaf(&format!("{control_group}/actor/process")).context("actor leaf pin")?;
+        anyhow::ensure!(leaf_identity(&leaf_pin) == Some(a.leaf), "actor leaf");
+        let expected = ExpectedUnit {
+            invocation: a.invocation,
+            main_pid: a.supervisor_pid,
+            actor_pid: a.child_pid,
+            control_group: control_group.clone(),
+            revision: a.unit_definition,
+        };
+        let unit = ArxdUnitQuery::connect(QueryRole::Actor, Instant::now() + MANAGER_BUDGET)
+            .map_err(|_| anyhow::anyhow!("manager connection refused"))?;
+        let link = Self {
+            facts,
+            socket,
+            parent,
+            parent_id,
+            own: pidfd_open(getpid(), PidfdFlags::empty())?,
+            monitor,
+            supervisor_monitor,
+            generation: (object, confirmed.generation_object),
+            leaf_pin,
+            leaf: a.leaf,
+            control_group,
+            filters,
+            unit: Mutex::new(unit),
+            expected,
+            latch: Latch::default(),
+        };
+        link.revalidate(Instant::now() + MANAGER_BUDGET)?;
+        Ok(link)
+    }
+
+    /// Every own task, between two equal roster reads.
+    fn roster(&self) -> anyhow::Result<()> {
+        bracketed_roster(task_ids, |tid| {
+            actor_task(
+                &task_text(tid, "status")?,
+                &task_text(tid, "cgroup")?,
+                self.facts.owner,
+                self.filters,
+                &self.control_group,
+            )
+        })
+        .map(drop)
+    }
+
+    /// The kernel half of the live census; the latch and the quiet registration channel
+    /// (before and after these checks) belong to [`latched_census`].
+    fn kernel_census(&self) -> bool {
+        let live = |m: &ExecMonitor| matches!(m.poll_state(), MonitorState::Live);
+        self.roster().is_ok()
+            && proc_text("/proc/self/cgroup").as_deref()
+                == Some(format!("0::{}/actor/process\n", self.control_group).as_str())
+            && leaf_identity(&self.leaf_pin) == Some(self.leaf)
+            && live(&self.monitor)
+            && live(&self.supervisor_monitor)
+            && launch_uapi::check_received(
+                self.generation.0.as_fd(),
+                CellKind::Generation,
+                self.generation.1,
+            )
+            .is_ok_and(|generation| generation == self.facts.generation)
+            && net::is_unix_seqpacket(&self.socket)
+            && net::pidfd_live(&self.parent)
+    }
+}
+
+impl LinkAuthority for LiveLink {
+    fn facts(&self) -> LinkFacts {
+        self.facts
+    }
+
+    fn check_lane(&self, socket: BorrowedFd<'_>) -> anyhow::Result<OwnedFd> {
+        let checked = (|| -> anyhow::Result<OwnedFd> {
+            let pidfd = net::peer_pidfd(socket)?;
+            let seen = PeerSeen {
+                credentials: peer_credentials(socket)?,
+                pidfs: net::pidfd_identity(&pidfd)?,
+                live: net::pidfd_live(&pidfd) && socket_live(socket),
+            };
+            let own = getpid().as_raw_nonzero().get().cast_unsigned();
+            check_supervisor_peer(&seen, self.facts.supervisor, self.parent_id, own)
+                .map_err(|fault| anyhow::anyhow!("supervisor lane peer: {fault:?}"))?;
+            Ok(pidfd)
+        })();
+        if checked.is_err() {
+            self.latch.trip();
+        }
+        checked
+    }
+
+    fn check_pidfd(&self, pidfd: BorrowedFd<'_>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.latch.tripped()
+                && net::pidfd_identity(pidfd).is_ok_and(|id| id == self.parent_id)
+                && net::pidfd_live(pidfd),
+            "registered supervisor handle"
+        );
+        Ok(())
+    }
+
+    fn census(&self) -> anyhow::Result<()> {
+        latched_census(&self.latch, self.socket.as_fd(), || self.kernel_census())
+    }
+
+    fn revalidate(&self, until: Instant) -> anyhow::Result<()> {
+        self.census()?;
+        // Contention for the manager connection counts against the same absolute `until`;
+        // once it is held the absolute manager cutoff is fixed and handed to the query
+        // itself, which starts no bus call after it. A poisoned connection refuses.
+        let verified = lock_until(&self.unit, until).and_then(|mut unit| {
+            let cutoff = manager_cutoff(until)?;
+            unit.verify(
+                self.parent.as_fd(),
+                self.own.as_fd(),
+                &self.expected,
+                cutoff,
+            )
+            .map_err(|_| anyhow::anyhow!("manager refused the registered unit"))
+        });
+        if let Err(error) = verified {
+            self.latch.trip();
+            return Err(error);
+        }
+        self.census()?;
+        anyhow::ensure!(Instant::now() < until, "manager revalidation cutoff");
+        Ok(())
+    }
+
+    fn revocation(&self) -> Arc<dyn Revocation> {
+        Arc::new(self.latch.clone())
+    }
+
+    fn invalidate(&self) {
+        self.latch.trip();
     }
 }
 
@@ -316,7 +652,7 @@ mod tests {
         fn release(&mut self) {
             self.released = true;
         }
-        fn wait_eof(&mut self) -> bool {
+        fn serve(&mut self, _: role4::Served<OwnedFd>) -> bool {
             false
         }
     }
@@ -352,6 +688,72 @@ mod tests {
         });
         assert_eq!(status, BODY_REFUSED);
         println!("{MARKER}");
+    }
+
+    /// Fix 3/3 C2: after handoff every live census requires the quiet registration channel,
+    /// not merely an open one. Supervisor traffic on the retained channel refuses the next
+    /// census before the kernel checks run and latches the link: drained, the channel is
+    /// quiet again and the census still refuses without probing. Traffic arriving during
+    /// the kernel checks refuses that same census; a hangup refuses too.
+    #[test]
+    fn registration_traffic_after_handoff_refuses_and_latches_the_live_census() {
+        use rustix::net::{
+            AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recv, send, socketpair,
+        };
+        let pair = || {
+            socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap()
+        };
+        let (actor, supervisor) = pair();
+        let latch = Latch::default();
+        let kernel = std::cell::Cell::new(0);
+        let count = || {
+            kernel.set(kernel.get() + 1);
+            true
+        };
+        // The handoff census: a quiet channel and a live kernel.
+        latched_census(&latch, actor.as_fd(), count).unwrap();
+        assert_eq!(kernel.get(), 1);
+        // An unsolicited record after record 9 and the handoff: the socket is still open, so
+        // a hangup-only probe passes it.
+        send(&supervisor, &[10; 4], SendFlags::empty()).unwrap();
+        assert!(
+            socket_live(actor.as_fd()),
+            "a hangup-only probe misses the record"
+        );
+        assert_eq!(
+            registration_channel(actor.as_fd()),
+            Some(Channel::Unsolicited)
+        );
+        assert!(latched_census(&latch, actor.as_fd(), count).is_err());
+        assert!(latch.tripped(), "the refusal latches");
+        assert_eq!(kernel.get(), 1, "refused before the kernel checks");
+        // Drained, the channel is quiet again; the latched link still refuses unprobed.
+        let mut record = [0; 4];
+        recv(&actor, &mut record, RecvFlags::DONTWAIT).unwrap();
+        assert_eq!(registration_channel(actor.as_fd()), Some(Channel::Quiet));
+        assert!(latched_census(&latch, actor.as_fd(), count).is_err());
+        assert_eq!(kernel.get(), 1);
+
+        // A record that arrives while the kernel checks run refuses that same census.
+        let (actor, supervisor) = pair();
+        let latch = Latch::default();
+        let during = || send(&supervisor, &[10; 4], SendFlags::empty()).is_ok();
+        assert!(latched_census(&latch, actor.as_fd(), during).is_err());
+        assert!(latch.tripped());
+
+        // A hangup refuses and latches.
+        let (actor, supervisor) = pair();
+        let latch = Latch::default();
+        drop(supervisor);
+        assert_eq!(registration_channel(actor.as_fd()), Some(Channel::HungUp));
+        assert!(latched_census(&latch, actor.as_fd(), || true).is_err());
+        assert!(latch.tripped());
     }
 
     #[test]

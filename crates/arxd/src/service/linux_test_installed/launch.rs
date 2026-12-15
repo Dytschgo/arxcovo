@@ -20,7 +20,9 @@ use crate::{
             },
             closure::ATTESTOR_ARGV,
             controller::{self, LaunchPort, SlotKernel, Spawned},
-            eligibility::{Binding, EligibilitySink, EligibilitySource, Slot, encode},
+            eligibility::{
+                self, Binding, EligibilitySink, EligibilitySource, Slot, encode, may_hold_setpcap,
+            },
             reap::{self, Exit, Reaper},
             registration::{
                 self, CellIdentity, Channel, Point, Received, RegisteredPair, Side, Source,
@@ -28,8 +30,15 @@ use crate::{
             },
         },
         launch_uapi::{CellKind, SealedCell},
+        linux_test_installed::peer::{
+            PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
+            registered::{PairAuthority, PairFacts, manager_confirm, manager_cutoff, socket_live},
+            supervisor_pins, supervisor_task, unit_cgroup,
+            wire::peer_credentials,
+        },
+        owner_agreement::{ArxdUnitQuery, ExpectedUnit, QueryRole},
         release_manifest::Verified,
-        unix::bootstrap::LaunchSlot,
+        unix::bootstrap::{LaunchSlot, eligible_main_status, supervisor_status},
     },
     vm::{
         Id,
@@ -969,4 +978,272 @@ pub(super) fn register_launch<'c>(
     // From here the registration's own guard (accept) and refusal (register) reap the
     // child and retire both names.
     registration::register(Registration::accept(custody, listener, born)?)
+}
+
+/// This process's own task IDs, from procfs only.
+fn own_task_ids() -> Result<Vec<u32>> {
+    let directory = File::open("/proc/self/task")?;
+    ensure!(
+        fs::fstatfs(&directory)?.f_type == fs::PROC_SUPER_MAGIC,
+        "task roster outside procfs"
+    );
+    let mut tids = Vec::new();
+    for entry in std::fs::read_dir(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&directory)
+    ))?
+    .take(ROSTER_MAX + 1)
+    {
+        tids.push(entry?.file_name().to_str().context("task ID")?.parse()?);
+    }
+    Ok(tids)
+}
+
+/// The registered pair as the supervisor's P2 lane authority (ADR 0101 (c), D2-2 C3). It
+/// owns the pair and its one pinned manager connection; every lane check, revalidation and
+/// retirement goes through it. Every census is bracketed by the pair's own stable
+/// eligibility source: the held tree, the sole child in `process/cgroup.procs`, both
+/// monitors and the generation (the pair's side census), the supervisor's task roster (every
+/// task's root profile, groups, inherited filter and `supervisor` placement) and its fresh
+/// own placement. **Unverified on real hardware.**
+pub(crate) struct LivePair<'c> {
+    pair: Option<crate::service::launch::registration::RegisteredPair<Registration<'c>>>,
+    facts: PairFacts,
+    /// pidfs identity of the birth child's original spawn-time pidfd.
+    birth: (u64, u64),
+    /// The supervisor's own pidfd, for the manager's `GetUnitByPIDFD`.
+    own: OwnedFd,
+    unit: ArxdUnitQuery,
+    expected: ExpectedUnit,
+    /// The main task's supplementary groups and inherited filter count at adoption.
+    pins: (String, u64),
+}
+
+impl<'c> LivePair<'c> {
+    /// Adopts a registered pair: its authenticated facts, the supervisor's own exact
+    /// `supervisor` placement under the unit, and a pinned manager connection, then one full
+    /// manager revalidation. Any failure cleans the pair up; a cleanup failure is returned
+    /// with the refusal.
+    ///
+    /// # Errors
+    ///
+    /// Incoherent facts, an unexpected placement or a manager refusal.
+    pub(crate) fn open(
+        mut pair: crate::service::launch::registration::RegisteredPair<Registration<'c>>,
+        until: Instant,
+    ) -> Result<Self> {
+        let adopted = (|| -> Result<_> {
+            let evidence = *pair.evidence()?;
+            let a = evidence.activation;
+            let side = pair.side()?;
+            let child_image = dev_ino(side.held_arxd.as_ref().context("held arxd")?)?;
+            let birth = net::pidfd_identity(side.child.pidfd())?;
+            let facts = PairFacts {
+                owner: a.owner,
+                child: Sender {
+                    pid: a.child_pid,
+                    uid: a.owner.0,
+                    gid: a.owner.1,
+                },
+                child_start: evidence.child_start,
+                child_image,
+                launch_id: a.launch_id,
+                invocation: a.invocation,
+                boot: a.boot,
+                installation: a.installation,
+                supervisor_pid: a.supervisor_pid,
+                supervisor_start: a.supervisor_start,
+                supervisor_image: a.supervisor_image,
+                namespaces: a.namespaces,
+            };
+            ensure!(facts.coherent(), "registered pair facts");
+            let control_group = unit_cgroup(&proc_text("/proc/self/cgroup")?, "supervisor")
+                .context("supervisor placement")?;
+            let pins = supervisor_pins(&proc_text("/proc/self/status")?)
+                .context("supervisor groups and inherited filter")?;
+            let expected = ExpectedUnit {
+                invocation: a.invocation,
+                main_pid: a.supervisor_pid,
+                actor_pid: a.child_pid,
+                control_group,
+                revision: a.unit_definition,
+            };
+            let own = pidfd_open(getpid(), PidfdFlags::empty())?;
+            let unit = ArxdUnitQuery::connect(QueryRole::Supervisor, manager_cutoff(until)?)
+                .map_err(|_| anyhow::anyhow!("manager connection refused"))?;
+            Ok((facts, birth, own, unit, expected, pins))
+        })();
+        match adopted {
+            Ok((facts, birth, own, unit, expected, pins)) => {
+                let mut live = Self {
+                    pair: Some(pair),
+                    facts,
+                    birth,
+                    own,
+                    unit,
+                    expected,
+                    pins,
+                };
+                match live.revalidate(until) {
+                    Ok(()) => Ok(live),
+                    Err(error) => Err(with_cleanup(error, live.retire())),
+                }
+            }
+            Err(error) => Err(with_cleanup(error, pair.cleanup())),
+        }
+    }
+
+    /// The census bracketed by the pair's stable eligibility source: the pair's side census
+    /// (held tree, sole child, monitors, generation, quiet channel), then every supervisor
+    /// task between two equal roster reads, then the fresh own placement.
+    fn census(&mut self) -> Result<()> {
+        let Self {
+            pair,
+            expected,
+            pins,
+            ..
+        } = self;
+        let pair = pair.as_mut().context("registered pair retired")?;
+        let source = Arc::clone(pair.source()?);
+        let read: &dyn EligibilitySource = &*source;
+        let main = read.main();
+        let unit = expected.control_group.as_str();
+        let checked = eligibility::bracket(Some(read), |state| {
+            pair.side()?;
+            bracketed_roster(own_task_ids, |tid| {
+                let status = proc_text(&format!("/proc/self/task/{tid}/status"))?;
+                let profile = supervisor_status(&status)
+                    || (may_hold_setpcap(state, tid, main) && eligible_main_status(&status));
+                supervisor_task(
+                    &status,
+                    &proc_text(&format!("/proc/self/task/{tid}/cgroup"))?,
+                    profile,
+                    (pins.0.as_str(), pins.1),
+                    unit,
+                )
+            })?;
+            ensure!(
+                proc_text("/proc/self/cgroup")? == format!("0::{unit}/supervisor\n"),
+                "supervisor placement"
+            );
+            Ok(())
+        });
+        if checked.is_err() {
+            pair.invalidate();
+        }
+        checked
+    }
+
+    /// The census, then the manager for both original handles (the birth pidfd and the
+    /// supervisor's own) under the caller's absolute cutoff, then the census again. The
+    /// manager cutoff is fixed as an absolute instant before the side census that yields
+    /// the birth pidfd and is carried into the query itself ([`manager_confirm`]): a side
+    /// census that spends the budget refuses before any bus call, and no bus call starts
+    /// or waits past the cutoff. Any refusal invalidates the pair.
+    fn manager(&mut self, until: Instant) -> Result<()> {
+        self.census()?;
+        let Self {
+            pair,
+            unit,
+            own,
+            expected,
+            ..
+        } = self;
+        let pair = pair.as_mut().context("registered pair retired")?;
+        let side = &mut *pair;
+        let confirmed = manager_confirm(
+            until,
+            move || {
+                let side = side;
+                Ok(side.side()?.child.pidfd())
+            },
+            |child, cutoff| {
+                unit.verify(child, own.as_fd(), expected, cutoff)
+                    .map_err(|_| anyhow::anyhow!("manager refused the registered unit"))
+            },
+        );
+        if let Err(error) = confirmed {
+            pair.invalidate();
+            return Err(error);
+        }
+        self.census()?;
+        ensure!(Instant::now() < until, "manager revalidation cutoff");
+        Ok(())
+    }
+
+    fn invalidate(&mut self) {
+        if let Some(pair) = self.pair.as_mut() {
+            pair.invalidate();
+        }
+    }
+}
+
+/// A refusal with its cleanup outcome: a cleanup failure is attached, never dropped.
+fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!("cleanup failed: {cleanup:#}")),
+    }
+}
+
+impl PairAuthority for LivePair<'_> {
+    fn facts(&self) -> PairFacts {
+        self.facts
+    }
+
+    fn check_lane(&mut self, socket: BorrowedFd<'_>, until: Instant) -> Result<OwnedFd> {
+        let checked = (|| -> Result<OwnedFd> {
+            let credentials = peer_credentials(socket)?;
+            let pidfd = net::peer_pidfd(socket)?;
+            let seen = PeerSeen {
+                credentials,
+                pidfs: net::pidfd_identity(&pidfd)?,
+                live: net::pidfd_live(&pidfd) && socket_live(socket),
+            };
+            check_actor_peer(
+                &seen,
+                self.facts.child,
+                self.birth,
+                self.facts.supervisor_pid,
+            )
+            .map_err(|fault| anyhow::anyhow!("actor lane peer: {fault:?}"))?;
+            self.manager(until)?;
+            self.check_pidfd(pidfd.as_fd())?;
+            Ok(pidfd)
+        })();
+        if checked.is_err() {
+            self.invalidate();
+        }
+        checked
+    }
+
+    fn check_pidfd(&mut self, pidfd: BorrowedFd<'_>) -> Result<()> {
+        let held = self.pair.is_some()
+            && net::pidfd_identity(pidfd).is_ok_and(|id| id == self.birth)
+            && net::pidfd_live(pidfd);
+        if !held {
+            self.invalidate();
+            bail!("retained actor lane handle");
+        }
+        Ok(())
+    }
+
+    fn revalidate(&mut self, until: Instant) -> Result<()> {
+        self.manager(until)
+    }
+
+    fn retire(&mut self) -> Result<()> {
+        match self.pair.take() {
+            Some(pair) => pair.cleanup(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for LivePair<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.retire() {
+            eprintln!("arxd: registered pair cleanup incomplete: {error:#}");
+        }
+    }
 }

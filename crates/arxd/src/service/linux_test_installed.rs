@@ -51,6 +51,17 @@ pub(crate) mod launch;
     any(target_env = "gnu", target_env = "musl")
 ))]
 mod native;
+/// ADR 0101 (c) peer authentication and A transport of the registered pair (D2-2 C3).
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
+pub(crate) mod peer;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod protocol;
 #[cfg(any(

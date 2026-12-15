@@ -196,7 +196,7 @@ fn replies_must_answer_our_own_outstanding_requests() {
         })
         .unwrap();
     assert_eq!(
-        service.awaiting.front().map(|(seq, _)| *seq),
+        service.awaiting.front().map(|(seq, _, _)| *seq),
         Some(request.sequence)
     );
     actor.accept(&request, NOW).unwrap();
@@ -219,4 +219,37 @@ fn replies_must_answer_our_own_outstanding_requests() {
         ..exact
     };
     assert!(service.accept(&duplicate, NOW).is_err(), "duplicate");
+}
+
+/// Fix 1/3 #5: a reply carries a deadline no later than its request's and arrives before
+/// the request's own deadline; an extended deadline refuses with no state change.
+#[test]
+fn a_reply_never_outlives_its_request_deadline() {
+    let (mut service, mut actor) = pair();
+    let hello = actor
+        .next(Verb::Hello, Scope::default(), NOW + 5, vec![])
+        .unwrap();
+    service.accept(&hello, NOW).unwrap();
+    let request = service
+        .next(Verb::Challenge, Scope::default(), NOW + 5, vec![])
+        .and_then(|challenge| {
+            actor.accept(&challenge, NOW)?;
+            service.next(Verb::GuestStop, scope(), NOW + 5, vec![])
+        })
+        .unwrap();
+    actor.accept(&request, NOW).unwrap();
+    let extended = actor.next(Verb::Status, scope(), NOW + 9, vec![]).unwrap();
+    assert!(service.accept(&extended, NOW).is_err(), "extended deadline");
+    assert!(
+        service.accept(&extended, NOW + 6).is_err(),
+        "after the request's deadline"
+    );
+    assert_eq!(service.awaiting.len(), 1);
+    let exact = Frame {
+        deadline_mono_ms: NOW + 5,
+        ..extended
+    };
+    assert!(service.accept(&exact, NOW + 5).is_err(), "at the deadline");
+    service.accept(&exact, NOW + 4).unwrap();
+    assert!(service.awaiting.is_empty());
 }

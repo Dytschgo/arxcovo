@@ -40,6 +40,7 @@ use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::linux_test_installed::{
         clock::PairedClock,
+        peer::wire::PeerStream,
         protocol::{Frame, Scope, Session, Verb, read_frame, write_frame},
     },
     vm::{
@@ -123,7 +124,7 @@ pub(crate) struct ActorEnv {
 }
 
 struct Io {
-    stream: UnixStream,
+    stream: PeerStream,
     session: Session,
 }
 
@@ -139,11 +140,11 @@ pub(crate) struct ActorChannel {
 
 impl ActorChannel {
     pub(crate) fn new(
-        stream: UnixStream,
+        stream: PeerStream,
         session: Session,
         clock: Arc<PairedClock>,
     ) -> Result<Self> {
-        let watch = Arc::new(OwnedFd::from(stream.try_clone()?));
+        let watch = Arc::new(OwnedFd::from(stream.get_ref().try_clone()?));
         Ok(Self {
             io: Arc::new(Mutex::new(Io { stream, session })),
             watch,
@@ -211,10 +212,11 @@ impl ActorChannel {
             .checked_add(u64::try_from(NESTED.as_millis())?)
             .ok_or_else(|| anyhow::anyhow!("journal deadline overflow"))?;
         let request = io.session.next(Verb::Journal, scope, deadline, body)?;
-        io.stream.set_read_timeout(Some(NESTED))?;
-        lane::send_frame(&io.stream, &request, fds)?;
-        let reply = recv_frame(&mut io.stream);
-        io.stream.set_read_timeout(None)?;
+        io.stream
+            .set_until(Some(std::time::Instant::now() + NESTED));
+        let reply =
+            lane::send_frame(&io.stream, &request, fds).and_then(|()| recv_frame(&mut io.stream));
+        io.stream.set_until(None);
         let (reply, carried) = reply?;
         io.session.accept(&reply, self.now()?)?;
         ensure!(
@@ -228,6 +230,22 @@ impl ActorChannel {
 fn is_eof(e: &anyhow::Error) -> bool {
     e.downcast_ref::<io::Error>()
         .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+}
+
+/// The actor's opened issuer, before any guest custody or dispatch exists.
+pub(crate) struct OpenIssuer(Arc<InstalledIssuer>);
+
+/// Opens the actor's issuer over the request and dedicated authority sockets (D2-2 C3:
+/// split from [`ActorDispatcher::open`] so it runs inside a bounded enrollment-only
+/// operation context and before the `issuer-ready` join).
+///
+/// # Errors
+///
+/// The issuer refused.
+pub(crate) fn open_issuer(request: &UnixStream, authority: &UnixStream) -> Result<OpenIssuer> {
+    InstalledIssuer::open_installed(request, authority)
+        .map(|issuer| OpenIssuer(Arc::new(issuer)))
+        .map_err(|r| anyhow::anyhow!("actor issuer refused: {r:?}"))
 }
 
 /// Actor-side dispatcher: one per authenticated session.
@@ -244,16 +262,12 @@ impl ActorDispatcher {
     pub(crate) fn open(
         channel: ActorChannel,
         control: ControlLane,
-        request: &UnixStream,
-        authority: &UnixStream,
+        issuer: OpenIssuer,
         env: &ActorEnv,
         epoch: u64,
         runtime: &tokio::runtime::Runtime,
     ) -> Result<Self> {
-        let issuer = Arc::new(
-            InstalledIssuer::open_installed(request, authority)
-                .map_err(|r| anyhow::anyhow!("actor issuer refused: {r:?}"))?,
-        );
+        let OpenIssuer(issuer) = issuer;
         let clock = env.clock.clone();
         let effects = PublicEffects::new(epoch, move || {
             clock
