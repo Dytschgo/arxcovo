@@ -32,7 +32,10 @@ options 1A, 2A and 3A, rejecting 1B, 2B and 3B. Then, also on 2026-12-14, the ow
 extended 3A to the CLI start preflight and ordered Linux `start` before `enable`
 ([start preflight option S1](#owner-decision-2026-12-14-startpreflight-option-s1-and-start-before-enable)),
 rejecting start preflight option S2. These two labels are unrelated to the 2026-12-11
-capability options S1 and S2 above.
+capability options S1 and S2 above. On 2026-12-16 the owner approved
+[Option B03-1](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16):
+the single-use `launch.sock` is retired right after record 9, so a crash after P3 leaves
+only `actor.sock` behind.
 
 ## Decision
 
@@ -120,6 +123,9 @@ above. B1 uses a separate `SOCK_SEQPACKET` listener at
 retains only its authenticated registration connection. Include the fixed registration
 name, installation, boot, unit revision, current invocation and supervisor identity in
 the protected launch manifest. A successor never registers at its predecessor's endpoint.
+`launch.sock` is single-use: the supervisor
+[retires it right after record 9](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16),
+while `actor.sock` stays until the activation stops.
 
 Use one root-owned installation lock outside the service-cleaned subtree for all legitimate
 mutations of **both** names and their ancestry. Hold it from before lookup until cleanup
@@ -132,7 +138,8 @@ and pin retirement. Use `RuntimeDirectoryPreserve=yes`.
 For each name, after bind and before serving, the supervisor itself holds the parent, a
 no-follow `O_PATH` pin of the pathname inode and a record that binds them to the
 listener role, parent/leaf identity, basename, installation, stage, boot, unit revision
-and invocation. These in-process pins end with the activation. The listening
+and invocation. These in-process pins end with the activation, except that the
+`launch.sock` pin ends when that name is retired after record 9. The listening
 descriptions stay close-on-exec and out of the launch manifest and child fd transfers.
 *Superseded for v1 on 2026-12-14:* the earlier design registered four role-named slots
 per name with PID 1 (held parent, pathname pin, original supervisor pidfd and
@@ -144,8 +151,9 @@ with its own entry grounding. [systemd descriptor store](https://systemd.io/FILE
   listeners, then under the lock revalidate each present parent/name against its retained
   inode, type, IDs, ACL and record. Unlink only the exact held leaf and sync its parent.
   Finish before releasing the lock or reporting clean shutdown. An absent never-created
-  listener needs no cleanup. Failed comparison or sync is an incomplete cleanup. Cold
-  start and clean stop do not depend on a descriptor store.
+  listener needs no cleanup, and neither does a `launch.sock` already retired after
+  record 9. Failed comparison or sync is an incomplete cleanup. Cold start and clean stop
+  do not depend on a descriptor store.
 - **Crash restart.** After an uncleaned stop (a crash, SIGKILL or incomplete cleanup), no
   held pin survives to compare a remaining private name against. The successor never
   reclaims such a name. It is a disputed leaf below. Ordinary READY still starts
@@ -237,10 +245,11 @@ the files and publishes the preparation last. The daemon cannot mint that prepar
 If a predecessor release remains publicly enabled, its existing authorized withdrawal
 and recovery to a verified inactive preimage must finish first. An unavailable recovery
 keeps TEST closed. Under [v1 Option B](#no-listener-descriptor-store-in-v1-2026-12-14)
-a crash after P3, with both private listeners live, leaves both names behind and cannot
-yield the positive restart: TEST stays closed until `/run` clears on reboot. The positive
-restart fixture therefore crashes the predecessor at a separate **no-name crash point**,
-after READY while the selection is still inactive and before either private name is
+a crash after P3 leaves only the `actor.sock` name behind, because `launch.sock` was
+[retired after record 9](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16).
+It cannot yield the positive restart: TEST stays closed until `/run` clears on reboot.
+The positive restart fixture therefore crashes the predecessor at a separate
+**no-name crash point**, after READY while the selection is still inactive and before either private name is
 bound. The positive journey also requires verified predecessor exit. A separate negative case makes that exit evidence unavailable and requires ordinary
 READY up and TEST closed, even after explicit re-staging.
 
@@ -252,8 +261,9 @@ A spent-row readback cannot revive a run. Re-staging reopens neither a spent B1 
 nor an earlier activation. On a successor still eligible for its first launch, require
 P1, actual M1 birth/registration, issuer-ready and P3. Public selection or dispatch
 also requires its existing release gates. Only the still-pinned activation that bound a
-leaf may remove it, in its own cleanup under the
-[installation lock](#ownership-of-both-listener-names). A successor never removes a
+leaf may remove it, in its own cleanup (for `launch.sock`, including the
+[retirement after record 9](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16))
+under the [installation lock](#ownership-of-both-listener-names). A successor never removes a
 predecessor's leaf, and that cleanup grants no permission for any of these steps.
 
 ## (c) Authenticate the process in both directions
@@ -1340,6 +1350,42 @@ All installed Linux, Sentinel, KVM, `LH-07` and `LH-08` paths remain **unverifie
 hardware**. This decision grants no authority to run anything on Sentinel and no root
 authority.
 
+###### Early retirement of `launch.sock` after record 9 — Option B03-1 (2026-12-16)
+
+Dylan decided on 2026-12-16 (**Option B03-1**, Step 5 finding B03) to keep the early
+retirement of the single-use B1 listener name,
+`/run/arxcovo/installed/registration/launch.sock`.
+
+- **When.** Immediately after record 9 completes and its custody checks pass, and before
+  records 10–11 and P3, the supervisor closes the listener and retires the name under the
+  custodian's installation lock: it revalidates the leaf, unlinks it only on an exact
+  match and syncs its parents (`Side::retire_listener`, called in
+  `crates/arxd/src/service/launch/registration.rs` and implemented in
+  `crates/arxd/src/service/linux_test_installed/launch.rs`). The registered connection
+  stays open for records 10–11. A failed comparison, unlink or sync refuses the
+  registration. The test
+  `a_registered_pairs_cleanup_retires_launch_sock_and_the_next_bind_succeeds` protects
+  the retirement and a later clean bind.
+- **Crash after P3.** Only `actor.sock` remains on `/run`, not both names. On restart,
+  require ordinary READY, TEST closed and `actor.sock` unchanged (same device and inode)
+  until `/run` clears on reboot. This case never yields the positive restart.
+- **Crash before record 9.** A crash between the `launch.sock` bind and its retirement
+  after record 9 leaves `launch.sock` behind, and `actor.sock` too if already bound. On
+  restart, require ordinary READY, TEST closed and each surviving leaf unchanged (same
+  device and inode) until `/run` clears on reboot.
+- **Unchanged.** A clean stop/start still removes every active private listener name with
+  parent syncs complete: `launch.sock` after record 9 (or by failed-open cleanup if the
+  registration fails first) and `actor.sock` on clean stop. `FileDescriptorStoreMax=0` and
+  the inherited descriptor set `{0, 1, 2}` stay. The disputed-leaf tests for each private
+  name in turn (foreign same-shape inode, uncleaned stop, or crash between bind and
+  cleanup) stay required.
+
+This amends the [listener ownership rules](#ownership-of-both-listener-names) and the
+cold-start and listener-ownership rows in [Acceptance](#acceptance). The
+[Option 2 shipping gate](#step-5-shipping-credential-history-gate-option-2-2026-12-16) is
+unaffected. The installed crash and restart cases remain **unverified on real hardware**,
+and this decision grants no authority to run anything on Sentinel and no root authority.
+
 ###### D2-3 qualification record (2026-12-15)
 
 All seven items passed on **one frozen commit**, `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`
@@ -2168,9 +2214,9 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 | Credential history | Trace the legitimate sequence from service exec, both bootstrap TIDs and the first root B1 exec and static initialization through the final actor. Reject forbidden calls or arguments even when the final masks match. Qualify the exact measured image/environment. An incomplete independent trace fails. |
 | Shipping credential history before deployment | Once real shipping P0/P1 producers exist, boot the exact shipping service and launch artifacts through PID 1 with those producers. Apply the same closure audit and independent outside-guest kernel trace above, from before service exec through both child execs, final actor registration and P3. Require the ordered kernel-copied arguments, results, credential commits and exec fixups to match the approved transitions. Bind the passing record to the exact image, closure, environment and policy digests. Deployment must refuse without that matching shipping record. Present the CI-only storage fixture artifact’s passing record for the shipping bytes and require refusal. This qualification may stop at P3 before KVM. Installed guest acceptance is a separate run. *Moved out of D2-3 to the Step 5 / TEST-open gate ([2026-12-14](#d2-3-check-list-2026-12-14)). Kept, not weakened or deferred: verifier in Step 5, Sentinel trace in Step 6 ([Option 2, 2026-12-16](#step-5-shipping-credential-history-gate-option-2-2026-12-16)).* |
 | M1 stage and role ID | Drive the strict five-file reader through P0/P1, P2 registration and P3 with version 3 and the exact leaf. Refuse a retired actor-unit field, wrong or nested leaf, mixed versions, sibling task, or the inherited manager invocation offered as the actor role ID. |
-| Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash the predecessor at the no-name crash point (after READY, selection inactive, neither private name bound) and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. With verified predecessor exit, restage for the successor and repeat the positive journey with a distinct child. Repeat with predecessor exit evidence unavailable: ordinary READY is up and TEST stays closed, even after restaging. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. *In v1 the successor journey applies only when the crash left neither private name behind; a crash with both listeners live after P3 cannot yield it, and TEST stays closed until `/run` clears on reboot ([2026-12-14](#no-listener-descriptor-store-in-v1-2026-12-14)).* |
+| Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash the predecessor at the no-name crash point (after READY, selection inactive, neither private name bound) and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. With verified predecessor exit, restage for the successor and repeat the positive journey with a distinct child. Repeat with predecessor exit evidence unavailable: ordinary READY is up and TEST stays closed, even after restaging. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. *In v1 the successor journey applies only when the crash left neither private name behind. A crash after P3 leaves `actor.sock` and cannot yield it; a crash before `launch.sock` is retired after record 9 leaves that name (and `actor.sock` if already bound) and cannot yield it either. In both, TEST stays closed until `/run` clears on reboot ([2026-12-14](#no-listener-descriptor-store-in-v1-2026-12-14), [Option B03-1, 2026-12-16](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)).* |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
-| Listener ownership on stop and restart | *Amended 2026-12-14 ([no listener store in v1](#no-listener-descriptor-store-in-v1-2026-12-14)); the earlier case recovered from both verified PID 1 pin sets.* Verify `FileDescriptorStoreMax=0` and the inherited set `{0, 1, 2}`. Complete a clean stop/start with both names removed and parent syncs complete. Crash with both names live after P3. On restart require ordinary READY, TEST closed and both leaves unchanged until `/run` clears on reboot; this case never yields the positive restart. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, a name left by an uncleaned stop or a crash between bind and cleanup). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
+| Listener ownership on stop and restart | *Amended 2026-12-14 ([no listener store in v1](#no-listener-descriptor-store-in-v1-2026-12-14)); the earlier case recovered from both verified PID 1 pin sets. Amended 2026-12-16 ([Option B03-1](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)): `launch.sock` is retired after record 9.* Verify `FileDescriptorStoreMax=0` and the inherited set `{0, 1, 2}`. Complete a clean stop/start with every active private listener name removed (`launch.sock` after record 9, `actor.sock` on clean stop) and parent syncs complete. Crash after P3, which leaves only `actor.sock`. On restart require ordinary READY, TEST closed and `actor.sock` unchanged (same device and inode) until `/run` clears on reboot; this case never yields the positive restart. Crash between the `launch.sock` bind and its retirement after record 9. On restart require ordinary READY, TEST closed and each surviving leaf (`launch.sock`, and `actor.sock` if already bound) unchanged (same device and inode) until `/run` clears on reboot. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, a name left by an uncleaned stop or a crash between bind and cleanup). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
 | B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, an external loader dependency, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. *The hosted-runnable refusals are D2-3 item 5 ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
 | S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Require exactly `0xc1` for the installed service in D2-1 and exactly `0x1c1` in D2-2. Exercise production entry with matched and crossed binary/unit pairs for legacy ↔ D2-1 (same mask, different unit ABI) and D2-1 ↔ D2-2. Test upgrade and rollback, including restart after interruption in each direction. Require runtime entry for valid matches and refusal before any worker starts for a mixed pair or wrong bound. Refuse any superset of the release mask, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the D2-2 service mask. Follow the [2026-12-14 upgrade sequence](#matched-generation-upgrade-and-release-pins-2026-12-14). Required negative case: unload and reload the unit, or run `reset-failed`, so that it reports a superficially good `ActiveState=inactive` and `Result=success` pair with the activation-bound post-stop completion evidence missing. Upgrade and rollback must both refuse before uninstall or file replacement. *D2-3 item 4 ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
 | Four-namespace comparison | Compare the supervisor and B1 child before drop and assert **four actual equal pairs**, distinct pinned cgroups, one manager unit/invocation and distinct registered role IDs. Test different mount objects with identical paths, substitute each namespace handle and try a sibling in the right leaf. Each refuses. |
