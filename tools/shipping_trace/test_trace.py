@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fixture import CHILD, Guest, K, MAIN, ORD, Stub, frame, manifest, task, word
+from fixture import CHILD, Guest, K, MAIN, ORD, WORKER, Stub, frame, manifest, mm, task, word
 import record
 from rsp import RSP, Refused, connect, stop
 import symbols
@@ -70,6 +70,12 @@ def change_call(g, e, nr, *args):
     e.regs["si"] = nr
     for name, value in zip(("orig_ax", "di", "si", "dx", "r10", "r8"), (nr, *args)):
         e.memory[frame(e.tid)+g.m["offsets"]["pt_regs"][name]] = word(value)
+
+
+def filter_state(g, e, mode, address, tid=MAIN):
+    offsets = g.m["offsets"]["task_struct"]
+    e.memory[task(tid)+offsets["seccomp_mode"]] = word(mode, 4)
+    e.memory[task(tid)+offsets["seccomp_filter"]] = word(address)
 
 
 class Transport(unittest.TestCase):
@@ -254,10 +260,99 @@ class Policy(unittest.TestCase):
         g = Guest().scenario()
         event(g, "registered").memory[0x10000+128] = word(ORD, 4)
         self.refused(g, "registration")
-        for field, value in (("seccomp_mode", word(0, 4)), ("atomic_flags", word(0))):
+        for field, value in (("seccomp_mode", word(2, 4)), ("atomic_flags", word(0))):
             g = Guest().scenario()
             event(g, "do_execveat_common").memory[task(MAIN)+g.m["offsets"]["task_struct"][field]] = value
             self.refused(g, "NNP or seccomp")
+
+    def test_seccomp_must_start_disabled_and_install_before_any_birth(self):
+        g = Guest().scenario()
+        filter_state(g, event(g, "do_execveat_common"), 2, K+2)
+        self.refused(g, "initial seccomp")
+        g = Guest().scenario()
+        filter_state(g, event(g, "capset_copy"), 2, K+2)
+        self.refused(g, "live profile")
+        self.refused(Guest().scenario(install=False), "clone before seccomp")
+        g = Guest().scenario(install=False)
+        # Attempt the release edge before any clone or filter load.
+        syscall(g, 56).regs["ip"] = event(g, "handoff").regs["ip"]
+        self.refused(g, "marker before seccomp")
+
+    def test_filter_install_result_and_persistence(self):
+        for mode, address, reason in ((0, 0, "missing seccomp transition"),
+                                      (2, 0, "NNP or seccomp"), (0, K+2, "NNP or seccomp")):
+            g = Guest().scenario()
+            result = g.events[g.events.index(event(g, "seccomp_copy"))+1]
+            filter_state(g, result, mode, address)
+            self.refused(g, reason)
+        g = Guest().scenario()
+        result = g.events[g.events.index(event(g, "seccomp_copy"))+1]
+        result.memory[frame(MAIN)+g.m["offsets"]["pt_regs"]["ax"]] = word(1)
+        self.refused(g, "syscall result")
+        for mode, address in ((0, 0), (2, K+3)):
+            g = Guest().scenario()
+            filter_state(g, event(g, "handoff"), mode, address)
+            self.refused(g, "live profile")
+            g = Guest().scenario()
+            filter_state(g, event(g, "wake_up_new_task", -1), mode, address, CHILD)
+            self.refused(g, "child filter")
+            g = Guest().scenario()
+            filter_state(g, event(g, "syscall_exit", -1), mode, address, CHILD)
+            self.refused(g, "filter changed")
+
+    def test_dumpable_only_changes_at_id_and_exec_fixups(self):
+        g = Guest()
+        g.m.update(entry_dumpable=0, suid_dumpable=2)
+        g.scenario()
+        self.assertEqual(record.encode(trace_guest.Trace(Replay(g), g.m).run()), GOLDEN)
+        g = Guest().scenario()
+        change_call(g, syscall(g, 157), 157, 4, 0)
+        self.refused(g, "forbidden dumpability")
+        for nr, value, label in ((119, 1, "post-state"), (117, 2, "post-state"),
+                                 (322, 0, "post-state")):
+            g = Guest().scenario()
+            start = g.events.index(syscall(g, nr, -1))
+            result = next(e for e in g.events[start:] if e.name == "syscall_exit")
+            result.memory[mm(CHILD)+g.m["offsets"]["mm_struct"]["flags"]] = word(value)
+            self.refused(g, label)
+        g = Guest().scenario()
+        event(g, "handoff").memory[mm(MAIN)+g.m["offsets"]["mm_struct"]["flags"]] = word(0)
+        self.refused(g, "live profile")
+
+    def test_bounding_sweep_order_and_results(self):
+        for mutation, reason in (("skip", "bounding read order"), ("result", "syscall result"),
+                                 ("missing", "missing bounding read"), ("early", "bounding read order"),
+                                 ("delayed", "expected immediate bounding drop")):
+            g = Guest().scenario()
+            regs = g.m["offsets"]["pt_regs"]
+            reads = [e for e in g.events if e.name == "do_syscall_64" and e.regs["si"] == 157
+                     and e.memory[frame(CHILD)+regs["di"]] == word(23)]
+            self.assertEqual([int.from_bytes(e.memory[frame(CHILD)+regs["si"]], "little")
+                              for e in reads], [*range(8), *range(9, 41), 8])
+            at = g.events.index(reads[6 if mutation == "missing" else 0])
+            if mutation in ("skip", "missing"):
+                del g.events[at:at+2]
+            elif mutation == "result":
+                g.events[at+1].memory[frame(CHILD)+regs["ax"]] = word(1)
+            elif mutation == "delayed":
+                change_call(g, g.events[g.events.index(reads[6])+2], 157, 23, 7)
+            else:
+                change_call(g, reads[0], 157, 23, 8)
+            self.refused(g, reason)
+
+    def test_reviewed_worker_birth_and_final_roster(self):
+        g = Guest().scenario(worker=True)
+        h = trace_guest.Trace(Replay(g), symbols.validate(g.m)).run()
+        self.assertEqual(h.threads[task(WORKER)].state, h.ordinary.state)
+        self.assertEqual(record.encode(h), GOLDEN)
+        g.m["workers"] = [105]
+        self.refused(g, "unaccounted birth")
+        g = Guest().scenario()
+        g.m["workers"] = [104]
+        self.refused(g, "incomplete trace")
+        g = Guest().scenario(worker=True)
+        filter_state(g, event(g, "p3"), 0, 0, WORKER)
+        self.refused(g, "P3 roster")
 
     def test_profile_image_and_environment(self):
         g = Guest().scenario()
@@ -303,7 +398,8 @@ class Manifest(unittest.TestCase):
 
     def test_bad_pins_and_provenance(self):
         for field, value in (("provenance", "ci_fixture"), ("build_id", "0"*40),
-                             ("vmlinux", "AA"*32), ("workers", [False])):
+                             ("vmlinux", "AA"*32), ("workers", [False]),
+                             ("entry_dumpable", True), ("suid_dumpable", 3)):
             m = manifest()
             m[field] = value
             with self.assertRaises(Refused):

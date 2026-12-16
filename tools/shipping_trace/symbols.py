@@ -33,7 +33,8 @@ LAYOUT = {
     "file": dict(f_inode=8),
     "inode": dict(i_ino=8, i_sb=8, i_size=8, i_mode=2, i_uid=4, i_nlink=4),
     "super_block": dict(s_dev=4),
-    "mm_struct": dict(start_code=8, arg_start=8, arg_end=8, env_start=8, env_end=8, exe_file=8),
+    "mm_struct": dict(start_code=8, arg_start=8, arg_end=8, env_start=8, env_end=8, exe_file=8,
+                      flags=8),
     "kernel_clone_args": dict(flags=8, exit_signal=4),
 }
 OPERANDS = ("capset_copy", "seccomp_copy", "registered", "actor_pid",
@@ -58,7 +59,8 @@ def unique(pairs):
 
 def validate(m):
     exact(m, "version provenance pins build_id vmlinux symbols offsets owner workers "
-          "nnp_bit regs_offset files markers operands groups capset_pid_reg sites".split())
+          "nnp_bit regs_offset files markers operands groups capset_pid_reg sites "
+          "entry_dumpable suid_dumpable".split())
     require(m["provenance"] == "shipping" and number(m["version"], 1, 1), "manifest provenance")
     record.validate(m["pins"])
     record.hex_pin(m["build_id"], 40)
@@ -86,6 +88,8 @@ def validate(m):
     for group in m["groups"]:
         number(group, 0, 0xfffffffe)
     number(m["nnp_bit"], 0, 63)
+    number(m["entry_dumpable"], 0, 2)
+    number(m["suid_dumpable"], 0, 2)
     require(number(m["regs_offset"], 128, 65536) % 8 == 0, "pt_regs alignment")
     exact(m["files"], record.FIELDS[:2])
     for file in m["files"].values():
@@ -219,6 +223,7 @@ class Credentials:
     inheritable: int = 0
     ambient: int = 0
     securebits: int = 0
+    dumpable: int = 1  # SUID_DUMP_USER on a readable, ordinary exec
 
 
 @dataclass(frozen=True)
@@ -269,12 +274,14 @@ class Decoder:
         return self.field(task.address, "task_struct", key)
 
     def security(self, task):
+        mode = self.attr(task, "seccomp_mode")
+        address = self.attr(task, "seccomp_filter")
         require(self.attr(task, "atomic_flags") & (1 << self.m["nnp_bit"]) and
-                self.attr(task, "seccomp_mode") == 2 and self.attr(task, "seccomp_filter") >= KERNEL,
+                ((mode == 0 and address == 0) or (mode == 2 and address >= KERNEL)),
                 "NNP or seccomp")
-        return self.attr(task, "seccomp_filter")
+        return address
 
-    def credentials(self, addr):
+    def credentials(self, task, addr):
         def read(name):
             return self.field(addr, "cred", name)
         for key in ("uid", "gid"):
@@ -284,9 +291,11 @@ class Decoder:
         count = number(self.field(info, "group_info", "ngroups"), 0, 64)
         first = info + self.m["offsets"]["group_info"]["gid"]
         groups = tuple(self.uint(first + 4*i, 4) for i in range(count))
+        dumpable = self.field(self.attr(task, "mm"), "mm_struct", "flags") & 3
+        require(dumpable != 3, "invalid dumpability")
         return Credentials(read("uid"), read("gid"), groups, read("cap_effective"),
                            read("cap_permitted"), read("cap_bset"), read("cap_inheritable"),
-                           read("cap_ambient"), read("securebits"))
+                           read("cap_ambient"), read("securebits"), dumpable)
 
     def frame(self, task):
         return self.attr(task, "stack") + self.m["regs_offset"]

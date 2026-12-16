@@ -29,6 +29,31 @@ in order. The release-specific success PCs must be independently established
 from the reviewed shipping binaries. No guest event log or replay input is
 accepted by the CLI.
 
+## What the four supervisor PCs establish
+
+The manifest reviewer must map each PC to a success-only instruction in the
+measured `arxd`. A function entry shared by success and cleanup paths is
+insufficient. Review the control flow of that exact build against ADR 0101
+Option 2 and `linux_test_installed/native/compose.rs`.
+
+| PC | Required success edge | Evidence checked at that edge |
+| --- | --- | --- |
+| `handoff` | Main releases the first ordinary thread after the bootstrap barrier | Two original TIDs, supervisor filter installed, ordinary P8 drop and readback |
+| `closed` | Original main publishes irreversible launch closure | One B1 birth and main P8 removal with readback |
+| `registered` | `registered_pair` succeeded through `register_launch` and `LivePair::open` | An ordinary supervisor TID observes the PID of the original child after its two verified execs |
+| `p3` | The joined session succeeded, immediately before the shipping publication gate | Same actor PID, live tracked roster, closure, policy digests and generation |
+
+The kernel trace establishes task identity, credential history, image transitions
+and syscall results. The PCs establish that the audited supervisor reached the
+corresponding edges. P0 storage qualification and P1 writer binding are
+prerequisites of the reviewed launch path. The supervisor authenticates the
+pair, performs P2 enrollment and joins issuer-ready with P3, including the B2
+witness, attested ledger, journal, custody qualifier and refreshed admission.
+The observer does not independently rerun these protocols. Qualify only when
+the release audit establishes the real shipping producers and all these
+prerequisites on every path to the selected edges. A successful trace stops
+before TEST publication and proves no KVM execution.
+
 ## Running a qualification
 
 Use fresh, private absolute paths without symlinks. Use a short socket path.
@@ -87,6 +112,7 @@ sets and widths are in `symbols.py` (`LAYOUT`, `HOOKS`, `MARKERS`, `OPERANDS`).
 | `pins` | Full-image SHA-256 values `arxd` and `arxcovo_b1`, Stage v3 `launch_closure`, audited manager `environment`, `workload_policy`, `network_policy`, `hierarchy_policy`, and nonzero u64 `policy_generation`. The closure and environment use the exact formulas in `record.py`. |
 | `files` | Each of `arxd`, `arxcovo_b1` maps to `dev` (kernel s_dev), `ino`, `size` on the sealed guest filesystem. |
 | `owner`, `groups` | Expected nonroot [UID, GID] and the initial ordered supplementary GIDs of the root service |
+| `entry_dumpable`, `suid_dumpable` | Reviewed pre-service-exec dumpability and the guest's pinned fs.suid_dumpable value, each an integer from 0 through 2 |
 | `vmlinux`, `build_id` | ELF SHA-256 and 20-byte GNU build ID. The live ID must match the pinned ELF note. |
 | `symbols` | Each hook address plus the runtime CPU 0 `current_task` pointer slot and the first byte of the GNU note descriptor at `build_id` |
 | `offsets`, `regs_offset`, `nnp_bit` | Per-structure offsets from matching debug information, task stack base to saved pt_regs in bytes, and the no-new-privs bit of atomic_flags. Nested seccomp fields are relative to task_struct. |
@@ -113,9 +139,22 @@ supervisor locations for the u32 actor PID at `registered`, then `actor_pid`,
 four raw 32-byte closure and policy digests and u64 `policy_generation` at P3.
 Use the register names in `rsp.REGS`.
 
-Only qualify builds with all reviewed sites present and observable, readable
-kernel mappings at the user markers, active seccomp and NNP at service exec,
-and the pinned supervisor filter installed before the first ordinary clone.
+NNP must be set throughout. The main TID starts with seccomp disabled and
+a null filter through its E8 drop and readback. Before any clone it must
+install the exact 26-instruction supervisor filter with TSYNC. The observer
+checks the copied BPF, syscall success, transition to mode 2 and inheritance
+of the same filter pointer through P3.
+
+The low two bits of `mm_struct.flags` track dumpability. On the reviewed
+readable, non-set-ID images, [exec](https://github.com/torvalds/linux/blob/v6.18/fs/exec.c)
+sets SUID_DUMP_USER before commit. B1's GID and UID changes reset it to
+the pinned sysctl inside [commit_creds](https://github.com/torvalds/linux/blob/v6.18/kernel/cred.c).
+Any PR_SET_DUMPABLE call refuses. The supported kernel has cap_last_cap 40.
+B1 reads each bounding bit in order, deferring SETPCAP until last and
+dropping each remaining set bit immediately after its positive read.
+
+Only qualify builds with all reviewed sites present and observable and
+readable kernel mappings at the user markers.
 A different kernel layout, filter, launch sequence, ABI or unavailable
 observation needs independent review. The offline tests cannot establish live
 breakpoint coverage or guest timing.

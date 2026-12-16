@@ -13,6 +13,8 @@ BIRTH = (CLONE, FORK, VFORK, CLONE3)
 B1_FLAGS = 0x200001000
 THREAD_FLAGS = (0x7d0f00, 0x3d0f00)  # pthread variants, never new namespaces
 FILTER = "ffd637ed5acc84ff3b3e3214b7a58cffeb11711092fe929b1d470b2de32ab756"
+LAST_CAP = 40
+BOUND_SWEEP = tuple(i for i in range(LAST_CAP + 1) if i != 8) + (8,)
 # Reviewed non-credential syscalls of the fixed entries and ordinary runtime.
 # All others (including set*id variants, setns, unshare, ptrace and keyctl) refuse.
 PLAIN = frozenset((
@@ -58,6 +60,10 @@ class History:
     def __init__(self, manifest):
         self.pins = manifest["pins"]
         self.root = Credentials(0, 0, tuple(manifest["groups"]), FULL, FULL, FULL)
+        self.entry = replace(self.root, dumpable=manifest["entry_dumpable"])
+        self.suid_dumpable = manifest["suid_dumpable"]
+        self.sweep_index = 0
+        self.next_drop = None
         self.owner = tuple(manifest["owner"])
         self.workers = list(manifest["workers"])
         self.sites = manifest["sites"]
@@ -65,7 +71,7 @@ class History:
         self.main = self.ordinary = self.actor = None
         self.base = None
         self.handoff = self.closed = self.registered = self.p3 = False
-        self.filter = None
+        self.filter = 0
 
     def add(self, task, role, state, phase):
         require(task.start and task.tid > 1 and task.address not in self.threads
@@ -78,10 +84,10 @@ class History:
 
     def service(self, task, call, state, filter_address):
         require(not self.main and task.tid == task.tgid and call.nr in (EXEC, EXECAT)
-                and state == self.root, "service origin or initial credentials")
+                and state == self.entry, "service origin or initial credentials")
         if call.nr == EXECAT:
             held(call)
-        self.filter = filter_address
+        require(filter_address == 0, "unexpected initial seccomp filter")
         self.main = self.add(task, "main", state, "service")
         self.exec(self.main, call, 0, self.root, "initial")
 
@@ -93,6 +99,8 @@ class History:
         require(not t.pending and not t.plain and not self.p3, "lost syscall exit")
         nr, a = call.nr, call.args
         c = t.state
+        if t is self.actor and self.next_drop is not None:
+            require(nr == PRCTL and a[:2] == (24, self.next_drop), "expected immediate bounding drop")
         pending = Pending(call, [], c, t.phase)
         if nr in PLAIN:
             if (t is self.actor and t.phase in ("child", "root", "chown")
@@ -108,8 +116,9 @@ class History:
             if t.phase == "child":
                 self.exec(t, call, 1, self.root, "root")
             else:
-                require(c == Credentials(*self.owner, (), 0, 0, 0), "pre-exec profile")
-                self.exec(t, call, 2, c, "actor")
+                actor = Credentials(*self.owner, (), 0, 0, 0)
+                require(c == replace(actor, dumpable=self.suid_dumpable), "pre-exec profile")
+                self.exec(t, call, 2, actor, "actor")
             return
         if nr == CAPSET:
             require(t is self.actor or t.readback, "missing pre-drop capability readback")
@@ -137,6 +146,7 @@ class History:
             else:
                 require(a[:2] == (2, 0), "seccomp action")
         elif nr in BIRTH:
+            require(self.filter, "clone before seccomp install")
             require(nr in (CLONE, CLONE3), "unapproved fork")
             if t is self.main and t.phase == "filtered" and not self.ordinary:
                 pending.child, pending.phase = "ordinary", "waiting"
@@ -159,9 +169,11 @@ class History:
             if nr == 116 and t.phase == "nnp" and a[0] == 0:
                 pending.after, pending.phase = replace(c, groups=()), "groups"
             elif nr == 119 and t.phase == "groups" and a[:3] == (gid,) * 3:
-                pending.after, pending.phase = replace(c, gid=gid), "gids"
+                pending.after = replace(c, gid=gid, dumpable=self.suid_dumpable)
+                pending.phase = "gids"
             elif nr == 117 and t.phase == "unbound" and a[:3] == (uid,) * 3:
-                pending.after, pending.phase = replace(c, uid=uid, effective=0, permitted=0), "uids"
+                pending.after = replace(c, uid=uid, effective=0, permitted=0, dumpable=self.suid_dumpable)
+                pending.phase = "uids"
             else:
                 require(False, "ID order or argument")
             pending.steps = ["commit"]
@@ -183,6 +195,9 @@ class History:
             require(t is self.actor and t.phase in transitions, "bounding order")
             expected, pending.phase = transitions[t.phase]
             require(value == expected, "bounding bit")
+            if value:
+                require(self.next_drop == value, "missing bounding read")
+                self.next_drop = None
             pending.after = replace(c, bound=c.bound & ~(1 << value))
             pending.steps = ["commit"]
         elif option == 38:  # PR_SET_NO_NEW_PRIVS
@@ -200,9 +215,17 @@ class History:
             require(option == 23 or value == 1 and not (fourth or fifth), "ambient mutation")
             index = value if option == 23 else bit
             require(index < 64, "capability index")
-            pending.result = -22 if index > 40 else int(option == 23 and bool(c.bound & (1 << index)))
+            pending.result = -22 if index > LAST_CAP else int(option == 23 and bool(c.bound & (1 << index)))
+            if option == 23 and t is self.actor and t.phase in ("gids", "setgid", "setuid"):
+                require(self.next_drop is None and self.sweep_index < len(BOUND_SWEEP)
+                        and index == BOUND_SWEEP[self.sweep_index], "bounding read order")
+                self.sweep_index += 1
+                if pending.result == 1:
+                    self.next_drop = index
+        elif option == 4:  # PR_SET_DUMPABLE, including idempotent calls
+            require(False, "forbidden dumpability change")
         elif option in (7, 15, 16, 21, 27, 39):
-            pending.result = {21: 2, 39: 1}.get(option, 0)
+            pending.result = {21: 2 if self.filter else 0, 39: 1}.get(option, 0)
         else:
             # Includes PR_SET_SECUREBITS and PR_SET_SECCOMP. The release uses seccomp(2).
             require(False, "forbidden prctl")
@@ -213,7 +236,10 @@ class History:
         if step in ("copy", "security", "readback"):
             require(value == (p.after.effective, p.after.permitted, 0), "capability words")
         elif step == "commit":
-            require(value == p.after, "credential commit")
+            # At commit_creds entry exec has switched mm already. ID changes
+            # reset dumpability inside commit_creds, before the syscall returns.
+            expected = p.after if p.image is not None else replace(p.after, dumpable=t.state.dumpable)
+            require(value == expected, "credential commit")
         elif step == "clone":
             expected = (B1_FLAGS, 17) if p.child == "child" else (p.call.args[0], 0)
             require(value == expected, "kernel clone arguments")
@@ -248,6 +274,7 @@ class History:
         t.state, t.phase = p.after, p.phase
 
     def marker(self, t, label, actor_pid=None):
+        require(self.filter, "marker before seccomp install")
         require(not t.pending and not t.plain, "marker during syscall")
         if label == "handoff":
             require(t is self.main and t.phase == "waiting" and not self.handoff
@@ -268,7 +295,8 @@ class History:
                 self.p3 = True
 
     def finish(self):
-        require(self.handoff and self.closed and self.registered and self.p3 and not self.workers,
+        require(self.filter and self.handoff and self.closed and self.registered and self.p3
+                and not self.workers and self.sweep_index == len(BOUND_SWEEP) and self.next_drop is None,
                 "incomplete trace")
         for thread in self.threads.values():
             final = Credentials(*self.owner, (), 0, 0, 0) if thread is self.actor else replace(

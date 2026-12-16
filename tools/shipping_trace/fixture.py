@@ -10,7 +10,7 @@ from symbols import Credentials, HOOKS, KERNEL, LAYOUT, MARKERS, OPERANDS
 
 K = KERNEL + 0x1000000
 BASE = 0x400000
-MAIN, ORD, CHILD = 10, 11, 12
+MAIN, ORD, CHILD, WORKER = 10, 11, 12, 13
 ROOT = Credentials(0, 0, (0,), 449, 449, 449)
 PARENT = replace(ROOT, effective=193)
 STRIPPED = replace(PARENT, permitted=193)
@@ -38,11 +38,12 @@ def manifest():
     return dict(version=1, provenance="shipping", pins=pins, build_id="01"*20, vmlinux="02"*32,
                 symbols={key: K + i*64 for i, key in enumerate([*HOOKS, "current_task", "build_id"])},
                 offsets=offsets, owner=[1000, 1001], workers=[], nnp_bit=0, regs_offset=1024,
+                entry_dumpable=1, suid_dumpable=0,
                 files={"arxd": dict(dev=1, ino=22, size=4096),
                        "arxcovo_b1": dict(dev=1, ino=23, size=4096)},
                 markers={name: i*16 for i, name in enumerate(MARKERS)}, capset_pid_reg="ax",
                 sites={role: {str(nr): [104] for nr in calls} for role, calls in (
-                    ("main", (56, 125, 126, 317, 435)), ("ordinary", (125, 126)),
+                    ("main", (56, 125, 126, 317, 435)), ("ordinary", (56, 125, 126)),
                     ("child", (322,)), ("b1", (116, 117, 119, 126, 157, 322)),
                     ("worker", ()), ("actor", ()))},
                 operands={key: ["sp", i * 64] for i, key in enumerate(OPERANDS)}, groups=[0])
@@ -54,6 +55,10 @@ def task(tid):
 
 def frame(tid):
     return task(tid) + 0x1400
+
+
+def mm(tid):
+    return task(MAIN if tid in (ORD, WORKER) else tid) + 0x3000
 
 
 def word(value, width=8):
@@ -109,10 +114,11 @@ class Guest:
 
     def birth(self, parent, tid, state):
         self.states[tid] = state
-        self.put(task(tid), "task_struct", pid=tid, tgid=MAIN if tid == ORD else tid,
+        self.put(mm(tid), "mm_struct", flags=0x100 | state.dumpable)
+        self.put(task(tid), "task_struct", pid=tid, tgid=MAIN if tid in (ORD, WORKER) else tid,
                  start_time=100+tid, real_parent=task(parent), cred=self.cred(state),
-                 mm=task(tid)+0x3000, stack=task(tid)+0x1000, atomic_flags=1, seccomp_mode=2,
-                 seccomp_filter=K+int(self.filtered)+1)
+                 mm=mm(tid), stack=task(tid)+0x1000, atomic_flags=1,
+                 seccomp_mode=2 if self.filtered else 0, seccomp_filter=K+2 if self.filtered else 0)
         self.stop("wake_up_new_task", parent, di=task(tid))
 
     def enter(self, tid, nr, *args):
@@ -128,6 +134,7 @@ class Guest:
     def commit(self, tid, addr, state):
         self.stop("commit_creds", tid, di=addr)
         self.put(task(tid), "task_struct", cred=addr)
+        self.put(mm(tid), "mm_struct", flags=0x100 | state.dumpable)
         self.states[tid] = state
         self.leave(tid)
 
@@ -150,7 +157,7 @@ class Guest:
                  envc=env.count(b"\0"))
         self.stop("cap_bprm_creds_from_file", tid, di=K+0x7000, si=file)
         self.mem[0x3000], self.mem[0x4000] = args, env
-        self.put(task(tid)+0x3000, "mm_struct", start_code=BASE, arg_start=0x3000,
+        self.put(mm(tid), "mm_struct", flags=0x101, start_code=BASE, arg_start=0x3000,
                  arg_end=0x3000+len(args), env_start=0x4000, env_end=0x4000+len(env), exe_file=file)
         self.commit(tid, addr, state)
 
@@ -180,33 +187,39 @@ class Guest:
     def next_for(self, tid):
         return int.from_bytes(self.mem[task(tid)+self.m["offsets"]["task_struct"]["cred"]], "little")
 
-    def clone(self, tid):
-        flags = 0x7d0f00 if tid == ORD else 0x200001000
-        self.enter(MAIN, 56 if tid == ORD else 435, flags if tid == ORD else 0x9000, 88)
-        self.put(K+0xa000, "kernel_clone_args", flags=flags, exit_signal=0 if tid == ORD else 17)
-        self.stop("kernel_clone", di=K+0xa000)
-        self.birth(MAIN, tid, PARENT)
-        self.leave(MAIN, tid)
+    def clone(self, tid, parent=MAIN):
+        flags = 0x200001000 if tid == CHILD else 0x7d0f00
+        self.enter(parent, 435 if tid == CHILD else 56, 0x9000 if tid == CHILD else flags, 88)
+        self.put(K+0xa000, "kernel_clone_args", flags=flags, exit_signal=17 if tid == CHILD else 0)
+        self.stop("kernel_clone", parent, di=K+0xa000)
+        self.birth(parent, tid, self.states[parent])
+        self.leave(parent, tid)
 
     def change(self, state, nr, *args):
         self.enter(CHILD, nr, *args)
         self.commit(CHILD, self.cred(state), state)
 
-    def scenario(self):
+    def scenario(self, *, install=True, worker=False):
         self.stop("start_kernel", 0)
         self.put(task(0), "task_struct", pid=0, tgid=0, start_time=0)
         self.birth(0, 1, ROOT)
-        self.birth(1, MAIN, ROOT)
+        self.birth(1, MAIN, replace(ROOT, dumpable=self.m["entry_dumpable"]))
         self.execute(MAIN, 0, ROOT)
         self.capset(MAIN, PARENT)
-        self.enter(MAIN, 317, 1, 1)
-        self.stop("seccomp_copy")
-        self.filtered = True
-        self.put(task(MAIN), "task_struct", seccomp_filter=K+2)
-        self.leave(MAIN)
+        if install:
+            self.enter(MAIN, 317, 2, 0)  # SECCOMP_GET_ACTION_AVAIL
+            self.leave(MAIN)
+            self.enter(MAIN, 317, 1, 1)
+            self.stop("seccomp_copy")
+            self.filtered = True
+            self.put(task(MAIN), "task_struct", seccomp_mode=2, seccomp_filter=K+2)
+            self.leave(MAIN)
         self.clone(ORD)
         self.capset(ORD, STRIPPED)
         self.stop("handoff")
+        if worker:
+            self.m["workers"] = [104]
+            self.clone(WORKER, ORD)
         self.clone(CHILD)
         self.capset(MAIN, STRIPPED)
         self.stop("closed")
@@ -220,16 +233,20 @@ class Guest:
         self.leave(CHILD)
         c = replace(c, groups=())
         self.change(c, 116, 0)
-        c = replace(c, gid=1001)
+        c = replace(c, gid=1001, dumpable=self.m["suid_dumpable"])
         self.change(c, 119, 1001, 1001, 1001)
-        for bit in (6, 7, 8):
-            c = replace(c, bound=c.bound ^ (1 << bit))
-            self.change(c, 157, 24, bit)
+        for bit in [*range(8), *range(9, 41), 8]:
+            self.enter(CHILD, 157, 23, bit)
+            present = bit in (6, 7, 8)
+            self.leave(CHILD, int(present))
+            if present:
+                c = replace(c, bound=c.bound ^ (1 << bit))
+                self.change(c, 157, 24, bit)
         c = replace(c, uid=1000, effective=0, permitted=0)
         self.change(c, 117, 1000, 1000, 1000)
         self.capset(CHILD, c)
         self.change(c, 157, 47, 4)
-        self.execute(CHILD, 2, c)
+        self.execute(CHILD, 2, replace(c, dumpable=1))
         for key in OPERANDS[2:-1]:
             addr = 0x10000+self.m["operands"][key][1]
             if key in ("registered", "actor_pid"):

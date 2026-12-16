@@ -1,6 +1,7 @@
 """Outside-guest shipping qualification. Live input is exclusively the QEMU socket."""
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -50,7 +51,7 @@ class Trace:
         raise Refused("stop budget")
 
     def live(self, task):
-        return self.d.credentials(self.d.attr(task, "cred"))
+        return self.d.credentials(task, self.d.attr(task, "cred"))
 
     def origin(self, event, regs, task):
         d = self.d
@@ -120,7 +121,11 @@ class Trace:
         if event == "syscall_exit":
             self.returned(t)
             return
-        require(d.security(task) == h.filter and self.live(task) == t.state, "live profile changed")
+        expected = t.state
+        if event == "commit_creds" and p and p.image is not None:
+            # begin_new_exec has installed the new mm, but still holds the old cred.
+            expected = replace(expected, dumpable=p.after.dumpable)
+        require(d.security(task) == h.filter and self.live(task) == expected, "live profile changed")
         if event == "do_syscall_64":
             require(regs["di"] == d.frame(task), "pt_regs location")
             call = d.syscall(regs["di"])
@@ -165,7 +170,7 @@ class Trace:
             p.proposed = d.field(bprm, "linux_binprm", "cred")
         elif event == "commit_creds":
             require(p and (p.proposed is None or p.proposed == regs["di"]), "unmapped commit")
-            h.evidence(t, "commit", d.credentials(regs["di"]))
+            h.evidence(t, "commit", d.credentials(task, regs["di"]))
             p.proposed = regs["di"]
         elif event in symbols.MARKERS:
             self.marker(t, event, regs)
@@ -179,16 +184,19 @@ class Trace:
         if result >= 1 << 63:
             result -= 1 << 64
         current = d.security(task)
-        if p and p.call.nr == SECCOMP and p.phase == "filtered":
-            require(current != h.filter, "filter unchanged")
-            h.filter = current
-        require(current == h.filter, "filter changed")
+        installing = p and p.call.nr == SECCOMP and p.phase == "filtered"
+        if installing:
+            require(h.filter == 0 and current != 0, "missing seccomp transition")
+        else:
+            require(current == h.filter, "filter changed")
         if p and p.proposed is not None:
             require(d.attr(task, "cred") == p.proposed, "credential publication")
         if p and p.call.nr == CAPGET:
             d.header(p.call.args[0])
             h.evidence(t, "readback", d.caps(p.call.args[1]))
         h.returned(t, result, self.live(task))
+        if installing:
+            h.filter = current
         if p and p.image is not None:
             base = d.vectors(task, p.image)
             t.base = base
