@@ -54,9 +54,10 @@ the record. Either transfer the reviewed files, or have Step 5 record the digest
 (and `verify_entry` results) of the Sentinel build.
 
 At the base commit of this draft, Step 5 is not signed off.
-[#1021](https://github.com/Dytschgo/arxcovo/pull/1021) (ready for review, head
-`c94da46c89351b43e2e8396baaa9ac34bc63ff20` when this was written) carries the two
-ADR 0102 code gaps (capture time and seed fs-verity sealing) and is not merged.
+[#1021](https://github.com/Dytschgo/arxcovo/pull/1021), which closes the two
+ADR 0102 code gaps (capture time and seed fs-verity sealing), merged after that
+base as `df8ca7257e9b8250cdcc3dd59875f289fed91916`, so the frozen commit must
+include it.
 Several [escalations](#owner-escalations-required-before-first-card) would change
 `arxd` or its unit, so settle them **before** the freeze or Step 5 runs again.
 
@@ -350,7 +351,7 @@ with an ADR.
 > | **E4** | How the shipping service gets its P0 endpoint | No delivery path found; blocks the Option 2 trace | New ADR before any Sentinel work beyond S6-01 |
 > | **E5** | Who builds the provisioner, manager activation, observer and writer units and stage installer, and who holds the signing key | None is in this repository | Reviewed artifacts in this repository, so they can be hash-pinned |
 > | **E6** | Approve the [trace tool and method](#3-outside-guest-kernel-trace-for-the-shipping-credential-history), and confirm Sentinel may host the pinned guest | ADR 0101 requires an emulator-level observer; none exists | QEMU TCG with the gdbstub, as a new reviewed tool |
-> | **E7** | Freeze order | E1, E2 (B), E4 and #1021 change reviewed bytes; option (c) in E9 changes `.github/` | Land them before the Step 5 frozen commit |
+> | **E7** | Freeze order | E1, E2 (B) and E4 change reviewed bytes; option (c) in E9 changes `.github/` | Land them before the Step 5 frozen commit |
 > | **E8** | [Guest memory](#decision-m-guest-memory-e8) for the trace | The host cannot give ADR 0101's 32 GiB guest and keep its own use and the owner reserve | M2 if a private capacity reading shows a smaller guest fits, otherwise M1 |
 > | **E9** | [Package and upgrade path](#decision-p-package-path-e9) | Tools are missing, and no safe `pacman` step exists without a choice | (b), plus (c) if its workflow lands before the freeze |
 > | **E10** | How to retire the installed older generation | It cannot produce the completion evidence ADR 0101 requires | Amend ADR 0101 with a one-time rule: disable, stop, reboot on its own card, verify that nothing of that generation remains, then uninstall |
