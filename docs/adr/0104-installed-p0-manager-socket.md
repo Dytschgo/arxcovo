@@ -1,7 +1,7 @@
-# 0104 Installed P0 manager socket
+# 0104 Installed P0 and writer-manager sockets
 
 Status: Proposed — ready for independent Astra ADR review (authorized by Dylan
-2026-12-16 D3: E4)
+2026-12-16 D3: E4, E5 and WM-Direct)
 
 Extends [ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md) and
 [ADR 0101](0101-limited-root-service-handshake.md). Nothing in this ADR is
@@ -28,52 +28,92 @@ This follows from the code and documented options and was not tried on a host:
   code refuses, and accepted connections need a template unit;
 - `StandardInput=file:` connects a stream socket, not `SOCK_SEQPACKET`.
 
+The second channel has the same fault. The `Storage` reply forwards a connected
+writer-manager socket. A connected socket names the process that created it, not
+the process that received it, and both ends check that name:
+
+- `arxd` requires every packet's sender to equal the socket's kernel peer
+  ([`manager.rs`](../../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/manager.rs),
+  [`peer.rs`](../../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/peer.rs),
+  [`wire.rs`](../../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/wire.rs));
+- the writer manager requires its peer to be the main process of `arxd.service`
+  ([`responder.rs`](../../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/responder.rs),
+  [`systemd.rs`](../../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/responder/systemd.rs)).
+
+A socket made by a third process cannot satisfy both, so P1 is unreachable.
+
+## Owner decision
+
+Dylan decided on 2026-12-16 (D3):
+
+- **E4.** The service **connects** to a pinned root-only socket for P0 instead of
+  inheriting one.
+- **E5.** All of these are built in this repository as reviewed, hash-pinned
+  artifacts: the P0 manager and root provisioner, the writer-manager activation,
+  the observer and writer units, the five-file stage installer and
+  `recovery_key` custody. This ADR fixes only their transport, authentication and
+  replacement rules.
+- **WM-Direct.** The `Storage` reply no longer forwards a writer-manager socket.
+  `arxd` connects to the writer manager itself. This approves that change to the
+  reply's descriptor set.
+
+The stop rule of
+[ADR 0101](0101-limited-root-service-handshake.md#stop-rule-for-both-exceptions)
+still applies to anything beyond these two transports and their checks. This
+grants no authority to run anything on Sentinel and no root authority.
+
 ## Decision
 
-Dylan authorized E4 on 2026-12-16. The service **connects** to a pinned root-only
-socket instead of inheriting one. Standard input is no longer the service's P0
-endpoint. The `linux-test-quota-observer` unit keeps receiving its own on standard
-input, because the manager launches it.
+| Channel | Socket | Manager unit | `arxd` connects |
+| --- | --- | --- | --- |
+| P0 (`Storage`, `Census`) | `/run/arxcovo/installed/p0/manager.sock` | `arxcovo-p0-manager.service` | During the launch eligibility check |
+| Writer manager | `/run/arxcovo/installed/writer/manager.sock` | `arxcovo-writer-manager.service` | At P0, after a successful `Storage` reply |
+
+Standard input is no longer either service endpoint. The
+`linux-test-quota-observer` unit keeps receiving its own on standard input,
+because the P0 manager launches it.
 
 Unchanged: `arxd.service` and its single drop-in, `FileDescriptorStoreMax=0`, the
-inherited descriptor set `{0, 1, 2}`, `arx-entry` validation, the `Storage` and
-`Census` records, the guest record codec and `ARXAUTH1`. The stop rule of
-[ADR 0101](0101-limited-root-service-handshake.md#stop-rule-for-both-exceptions)
-still applies to anything beyond this transport and its checks.
-
-This grants no authority to run anything on Sentinel and no root authority.
+inherited descriptor set `{0, 1, 2}`, `arx-entry` validation, the `Storage`,
+`Census` and writer-manager message records, the guest record codec and
+`ARXAUTH1`. **Changed:** the descriptors in the `Storage` reply, as below.
 
 ### Path and listener
 
-`/run/arxcovo/installed/p0/manager.sock`
+The rules are the same for both sockets.
 
-- `p0/` is `0700 root:root`, the socket is `0600 root:root`, link count 1, and
-  neither has an extended or default ACL.
+- `p0/` and `writer/` are `0700 root:root`, each socket is `0600 root:root`, link
+  count 1, and none has an extended or default ACL.
 - `installed/` is the tree the manager already provisions as `root:root` `0755`
   ([actors](../../packaging/linux/test-private/actors.md)). It survives service
-  restarts (`RuntimeDirectoryPreserve=yes`), and `p0/` collides with none of
-  `service/`, `registration/` or `runtime/`. The manager runs first, so it creates
-  `/run/arxcovo` and `installed/` if absent, with exactly mode `0755`, which entry
-  validation checks.
+  restarts (`RuntimeDirectoryPreserve=yes`), and the two directories collide with
+  none of `service/`, `registration/` or `runtime/`. A manager that runs first
+  creates `/run/arxcovo` and `installed/` if absent, with exactly mode `0755`,
+  which entry validation checks.
 - The **manager process itself** creates, binds and listens, and sends every
   reply. No `.socket` unit: the client's kernel peer credentials name whoever
-  called `listen`, so socket activation would name PID 1.
-- The manager unit is fixed as `arxcovo-p0-manager.service`, `Type=notify`,
-  ready only after `listen`, ordered `Before=arxd.service` with a start timeout of
-  at most ten seconds and no drop-ins. `arxd.service` gains no `Wants=` or
-  `Requires=`, so a failed manager does not block it. The ordering can delay
-  service start by at most that timeout.
-- The manager owns the name. It removes only its own leaf, including a leftover
+  called `listen`, so socket activation would name PID 1. `SO_PASSCRED` is armed
+  before `listen`.
+- Each unit is `Type=notify` with `NotifyAccess=main`, ready only after `listen`,
+  ordered `Before=arxd.service` with a start timeout of at most ten seconds and no
+  drop-ins. `arxd.service` gains no `Wants=` or `Requires=`, so a failed manager
+  does not block it. The ordering can delay service start by at most those
+  timeouts.
+- A manager owns its name. It removes only its own leaf, including a leftover
   that it has proved stale under its own lock.
 
-**Who builds the manager is not decided here.** No component in this repository
-answers `Storage` and `Census`. That artifact, with the other private producers,
-needs its own owner decision before Step 6.
+The P0 manager serves one `arxd` connection at a time and accepts again only
+after that one ends, verifying each from the start. The writer manager serves one
+connection per invocation and exits when it ends. systemd restarts it, so a later
+`arxd` invocation meets a fresh process.
+
+The writer manager no longer takes its supervisor channel from standard input,
+which is `/dev/null`. Its provisioning channel is unchanged and is supplied by
+the writer-manager activation artifact.
 
 ### Connecting
 
-Once per activation, on the original main thread during the existing launch
-eligibility check, `arxd`:
+On each socket `arxd`:
 
 1. walks `/`, `/run` and `/run/arxcovo` component by component with `O_NOFOLLOW`
    and applies the existing root-ancestry checks (root owned, not group or other
@@ -85,85 +125,128 @@ eligibility check, `arxd`:
 3. connects a nonblocking `SOCK_SEQPACKET` socket through the pinned directory,
    then checks that the name still is the pinned inode;
 4. authenticates the peer, as below;
-5. keeps that one connection, close-on-exec, as P0's endpoint.
+5. keeps that one connection, close-on-exec.
 
-It sends no request and waits for no reply from the manager. All steps together
-have a budget of one second inside the existing five-second handoff deadline. A
-full backlog, a timeout or any failed check means not eligible.
+Each connect has a budget of one second. The P0 connect runs once per activation,
+on the original main thread, inside the existing five-second handoff deadline, and
+sends nothing before P0. P0 duplicates it where it used standard input and repeats
+the peer checks.
 
-P0 duplicates the retained connection where it used standard input, and repeats
-the peer checks. It never reconnects. If the manager restarts or the connection
-fails, TEST stays closed until `arxd.service` restarts. The descriptor must never
-reach B1, the actor or any other child.
+The writer connect runs inside P0's existing deadline. `arxd` then sends the
+sealed eligibility snapshot
+([`SealedCell`](0101-limited-root-service-handshake.md#activation-bound-launch-eligibility))
+on **this** connection, and uses it for all later writer-manager requests.
 
-### Peer authentication
+Neither connection is ever reopened. If a manager restarts or a connection fails,
+TEST stays closed until `arxd.service` restarts. Neither descriptor reaches B1,
+the actor or any other child.
+
+### `Storage` reply
+
+The reply carries the nine role descriptors in `ManagerDescriptors` order, the
+optional runtime directory, then the sealed bound record, **last**. That is 10
+descriptors without the runtime directory and 11 with it. It carries no socket.
+The invocation and challenge binding stay as they are.
+
+A count or a descriptor type that does not match refuses. A manager built for the
+old reply is also refused by the generation checks below.
+
+### `arxd` authenticates each manager
 
 | When | Check |
 | --- | --- |
 | Connect | `SO_PEERCRED` UID 0, GID 0 and not this process; the pidfd from `SO_PEERPIDFD`, live, with start ticks |
-| Connect | Unit by pidfd is `arxcovo-p0-manager.service`, with its invocation, `MainPID` equal to the peer, fixed fragment path, no drop-ins and the fixed single `ExecStart`; the executable at that path is root owned, not group or other writable and not set-ID |
-| Every packet | The kernel sender credentials equal the connected peer, as [`wire.rs`](../../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/wire.rs) already requires |
-| P0, stage available | SHA-256 of that installed file and the unit's capability bounding set equal stage pins |
+| Connect | Unit by pidfd is the expected manager unit, with its invocation, `MainPID` equal to the peer, fixed fragment path, no drop-ins and the fixed single `ExecStart`; the executable at that path is root owned, not group or other writable and not set-ID |
+| Connect | The [running generation](#running-generation) matches the installed file |
+| Every packet | The kernel sender credentials equal the connected peer |
+| P0, stage available | SHA-256 of the installed file, the running generation and the unit's capability bounding set equal the stage pins |
 
-The stage gains those two pins, a schema revision. If adding them needs a frozen
-line, stop.
+The stage gains those pins for both managers, a schema revision. If adding them
+needs a frozen line, stop.
 
-The digest covers the installed file, not the mapped image. `arxd` holds fewer
-capabilities than a storage manager, and the kernel's process access check then
-denies it the manager's `/proc/<pid>/exe`.
+`arxd` holds fewer capabilities than a storage manager, so the kernel's process
+access check denies it the manager's `/proc/<pid>/exe`. The file digest alone
+says nothing about a process that is already running, which is why the generation
+checks exist.
 
-The `Storage` and `Census` exchange, the nine-role descriptor set, the optional
-runtime directory, the sealed bound record and the invocation and challenge
-binding stay as they are. The sealed eligibility snapshot
-([`SealedCell`](0101-limited-root-service-handshake.md#activation-bound-launch-eligibility))
-is still sent where it is sent today, on the writer-manager socket that the
-`Storage` reply delivers.
+### Each manager authenticates `arxd`
+
+Both managers complete these **before** releasing any descriptor, answering
+`Storage` or `Census`, or acting on any writer request:
+
+| When | Check |
+| --- | --- |
+| Accept | `SO_PEERCRED` UID 0, GID 0 and not the manager; the pidfd from `SO_PEERPIDFD`, live, with start ticks |
+| Accept | Unit by pidfd is `arxd.service` with its pinned fragment and single drop-in; its `MainPID` equals the peer; its `InvocationID` equals the peer's `INVOCATION_ID` and the invocation in the request |
+| Accept | The live image is the installed `arxd` file, whose SHA-256 equals the release digest |
+| Every packet | The `SCM_CREDENTIALS` sender equals the connected peer |
+| Before each reply or action that grants a right | The pidfd is still live and `MainPID` and `InvocationID` are unchanged |
+
+A failed check closes the connection and sends nothing. A root process that is
+not the current main process of `arxd.service` gets nothing, whatever it holds.
+
+### Running generation
+
+The installed bytes and the running process can differ. Three rules bind them.
+
+1. **Stop before replace.** The stage installer stops `arxd.service` and both
+   manager units and verifies each inactive with an empty cgroup. Only then does
+   it replace any manager binary or unit, reload systemd and start them again,
+   managers first. If a stop cannot be verified, it replaces nothing.
+2. **Declared at launch.** Each manager hashes its own mapped image at start and
+   sends `STATUS=generation=<sha256>` in the same notification as `READY=1`.
+   systemd holds that text for the live invocation only.
+3. **Checked by the client.** `arxd` requires that status text to name the
+   expected digest, `NeedDaemonReload=no`, an unchanged `InvocationID` from
+   connect through P0, and a main-process start time later than the change time
+   of both the installed executable and the unit file. A missing value refuses.
+
+An old manager that survived a replacement reports the old digest and started
+before the new files, so it is refused even though the bytes on disk are correct.
+This defends against a stale manager. It does not defend against a hostile root
+process, which is outside this boundary.
 
 ### Failing closed
 
 | Condition | Result |
 | --- | --- |
-| Socket absent or disputed; wrong type, owner, mode, ACL, link count, ancestry or mount; peer check fails at connect | `launch_eligible()` is false. The launch slot closes, P8 is stripped and the ordinary service reaches `READY` with TEST closed. |
-| Digest or capability pin mismatch, or a lost or malformed exchange at P0 | P0 refuses. Launch is permanently unavailable, so the existing controller closes the slot and strips P8. TEST stays closed. |
+| P0 socket absent or disputed; wrong type, owner, mode, ACL, link count, ancestry or mount; peer or generation check fails at connect | `launch_eligible()` is false. The launch slot closes, P8 is stripped and the ordinary service reaches `READY` with TEST closed. |
+| Writer socket failing any of the same checks; stage pin mismatch; lost or malformed exchange at P0 | P0 refuses. Launch is permanently unavailable, so the existing controller closes the slot and strips P8. TEST stays closed. |
+| A manager's check of `arxd` fails | The manager closes the connection without releasing anything. TEST stays closed. |
 
-Ordinary readiness never depends on the manager. A host without it behaves as it
-does today.
-
-## Open dependency for the trace
-
-Reading the code, the writer-manager socket in the `Storage` reply appears unable
-to satisfy both of its ends. Each packet's sender must equal the socket's kernel
-peer, and
-[`responder.rs`](../../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/responder.rs)
-requires that peer to be the main process of `arxd.service`. A connected socket
-that another process created and passed to `arxd` names its creator instead. This
-was not exercised. It predates this ADR and is not solved by it.
-
-The private-producer design must resolve it before the Step 6 trace can pass P1.
-If that needs a wire or frozen-line change, it returns to the owner.
+Ordinary readiness never depends on either manager. A host without them behaves
+as it does today.
 
 ## Acceptance
 
-Hosted Linux tests, unprivileged, with injected root identity and unit facts:
+Hosted Linux tests with injected root identity and unit facts. `arxd`'s side, the
+P0 manager and the writer manager run as **distinct processes** over real
+sockets.
 
 | Case | Required result |
 | --- | --- |
-| Valid listener | Connects, authenticates, retains one close-on-exec connection and sends nothing before P0. |
-| Filesystem refusals | Missing leaf, symlink at any component, foreign owner, wrong mode, ACL, extra link, unexpected mount, non-socket, stream socket and dead listener each give not eligible, P8 cleared and `READY`. |
-| Peer refusals | Wrong UID or GID, self, dead or reused PID, wrong unit, invocation, `MainPID`, drop-in or `ExecStart`, and a foreign packet sender refuse. Stage digest and capability mismatches refuse at P0. |
+| P0 to P1 | The three processes complete P0 and then P1, with both peer checks passing on both sockets and every packet. |
+| `Storage` reply shape | 10 descriptors without runtime and 11 with it, sealed bound last, are accepted. The old shape carrying a writer socket, an extra descriptor or any socket refuses. |
+| Forwarded or pre-connected sockets | A socket pair, or a connection opened by another process, passed to `arxd`, the P0 manager or the writer manager is refused. A writer manager with a socket on standard input does not serve it. |
+| Wrong root client | A root process that is not the `arxd.service` main process, or has a wrong unit, invocation or image, or a foreign packet sender, receives no descriptor and no writer right from either manager. |
+| Stale live manager | The installed file and pins hold the correct new bytes while the old process still runs: refused. An old status digest, a start time before the files, `NeedDaemonReload=yes`, a changed invocation and a missing status each refuse on their own. |
+| Installer order | A manager that cannot be verified stopped leaves every file unchanged. |
+| Filesystem refusals | On each socket: missing leaf, symlink at any component, foreign owner, wrong mode, ACL, extra link, unexpected mount, non-socket, stream socket and dead listener. P0's give not eligible, P8 cleared and `READY`; the writer's refuse at P0. |
+| Peer refusals | Wrong UID or GID, self, dead or reused PID, wrong unit, invocation, `MainPID`, drop-in or `ExecStart` refuse. Stage digest and capability mismatches refuse at P0. |
 | Bounded | A full backlog or a silent manager cannot exceed the deadline. |
-| Containment | Entry still sees `{0, 1, 2}`. No child, including B1, inherits the connection. Loss of the connection leaves TEST closed without reconnecting. |
+| Containment | Entry still sees `{0, 1, 2}`. No child, including B1, inherits either connection. Loss of one leaves TEST closed without reconnecting. |
 
 Step 6, under [Path A](0088-homelab-agent-sudo-via-secret-cards.md) and
 **unverified on real hardware**: the
 [Option 2 shipping trace](0101-limited-root-service-handshake.md#step-5-shipping-credential-history-gate-option-2-2026-12-16)
-reaches P0 through this socket and continues through P3 with the exact shipping
-bytes, and the same service with the manager stopped reaches `READY` with TEST
-closed.
+reaches P0 and the writer manager through these sockets and continues through P3
+with the exact shipping bytes, and the same service with each manager stopped
+reaches `READY` with TEST closed.
 
 ## Consequences
 
-This changes `arxd` bytes and adds filesystem and socket calls on the main thread
-before the seccomp filter is installed. It must land before the Step 5 freeze, and
-evidence tied to a frozen commit, including the D2-3 proofs, is produced on that
-commit.
+This changes `arxd` and writer-manager bytes. It adds filesystem and socket calls
+on the main thread before the seccomp filter is installed, and a second connect at
+P0. It must land before the Step 5 freeze, and evidence tied to a frozen commit,
+including the D2-3 proofs, is produced on that commit. Replacing a manager now
+requires stopping `arxd.service`.

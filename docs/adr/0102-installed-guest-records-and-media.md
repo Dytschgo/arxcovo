@@ -42,9 +42,11 @@ Dylan decided later on 2026-12-16:
   [owner activity](0103-installed-guest-observation-publisher-and-handoff.md#owner-activity-e3)
   on a headless host.
 
-E4, how the service reaches its P0 manager, is
-[ADR 0104](0104-installed-p0-manager-socket.md). D3 grants no authority to run
-anything on Sentinel and no root authority.
+E4, E5 and WM-Direct, the private producers and how the service reaches them, are
+[ADR 0104](0104-installed-p0-manager-socket.md). Option NR-A, the source of the
+network receipt, is
+[ADR 0103](0103-installed-guest-observation-publisher-and-handoff.md#pre-reserve-network-qualification-option-nr-a).
+D3 grants no authority to run anything on Sentinel and no root authority.
 
 ## Authority and lifetime
 
