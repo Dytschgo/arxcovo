@@ -1,8 +1,10 @@
 # Sentinel Step 6 qualification runbook (draft)
 
 Status: **draft plan, not authorized and not executable yet.** Prepared against
-`main` `6d64cb27cb420ee2a0f031350438f6cedc90c8d5` (2026-12-16) by source and
-document reading only. Nothing here was run on Sentinel.
+`main` `6d64cb27cb420ee2a0f031350438f6cedc90c8d5` (2026-12-16) from source,
+documents and a non-root, read-only
+[dry run](#14-what-the-non-root-dry-run-found) on Sentinel. No card or root
+command was run there.
 
 Every installed Linux host path, KVM, Sentinel, `LH-07`, `LH-08` and every Path A
 card below is **unverified on real hardware**.
@@ -52,7 +54,8 @@ the record. Either transfer the reviewed files, or have Step 5 record the digest
 (and `verify_entry` results) of the Sentinel build.
 
 At the base commit of this draft, Step 5 is not signed off.
-[#1021](https://github.com/Dytschgo/arxcovo/pull/1021) (draft) carries the two
+[#1021](https://github.com/Dytschgo/arxcovo/pull/1021) (ready for review, head
+`c94da46c89351b43e2e8396baaa9ac34bc63ff20` when this was written) carries the two
 ADR 0102 code gaps (capture time and seed fs-verity sealing) and is not merged.
 Several [escalations](#owner-escalations-required-before-first-card) would change
 `arxd` or its unit, so settle them **before** the freeze or Step 5 runs again.
@@ -138,7 +141,7 @@ a row a card depends on blocks that card.
 | # | Check | How (read-only unless noted) | Pass |
 | --- | --- | --- | --- |
 | D1 | Identity | `id -u`, `id -g`, `id -G` | Non-root, equals the enrolled owner |
-| D2 | Release build | `python3 -I -B scripts/build-linux-release.py --out-dir <release-dir>` (writes only owner directories) | Exit 0, both entry audits pass |
+| D2 | Release build | `python3 -I -B scripts/build-linux-release.py --out-dir <release-dir> --target-dir <build-dir>`, both owner directories on disk, not the `/tmp` tmpfs | Exit 0, both entry audits pass |
 | D3 | Digests | `sha256sum` of the four release files | Equal the [Step 5 record](#11-entry-gate-step-5-pass-on-one-frozen-commit) |
 | D4 | systemd profile | Manager `Version`; `pacman -Q systemd`, `systemd-libs`, `filesystem`, one at a time | `262.1-1-arch`; `262.1-1`, `262.1-1`, `2025.10.12-1` |
 | D5 | Environment profile | `systemctl show-environment`; `/etc/locale.conf`; `sha256sum` of the `10-arch` generator; no other system environment generator | Exactly [row 2](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14), including `PATH` and `LANG` |
@@ -148,7 +151,7 @@ a row a card depends on blocks that card.
 | D9 | cgroup v2 | `findmnt /sys/fs/cgroup`; unit and ancestor `cgroup.controllers` | cgroup2 with `cpu cpuset memory pids` delegable |
 | D10 | KVM | [Login visibility](sentinel-test-vm-readiness.md#kvm-visibility-and-access). Then, only if the coordinator allows opening the device, one `KVM_GET_API_VERSION` ioctl as the owner | API `12`. This is login access, not confined child access |
 | D11 | Bus and account sources | `dbus-broker` and `systemd-userdbd` state through bus reads; `/etc/nsswitch.conf`; `stat /run/systemd/userdb/io.systemd.Multiplexer` | Both active; `passwd: files systemd`, `group: files [SUCCESS=merge] systemd` |
-| D12 | Capacity | `df` for build, state and data targets; `free -b` | Disk cap and outer reserve hold. For the [trace guest](#3-outside-guest-kernel-trace-for-the-shipping-credential-history), 32 GiB guest RAM plus emulator overhead is actually available |
+| D12 | Capacity | `df` for build, state and data targets; `free -b` | Disk cap and outer reserve hold. Host `MemAvailable` covers the 16 GiB owner reserve plus the staged guest and overhead memory. The [trace guest](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) size decided under [E8](#decision-m-guest-memory-e8) plus emulator overhead is actually available |
 | D13 | Current service | `GetUnit`, `GetUnitFileState`, [path collector](../scripts/sentinel-installed-paths.py) | Outgoing generation identified |
 | D14 | Card scripts | For each rendered script: `bash -n`, `sha256sum`, then its `--check` mode | Syntax passes; every precondition readable without root passes |
 
@@ -156,6 +159,43 @@ Each card script must have a `--check` mode that runs before the envelope, chang
 nothing, needs no root and prints one `pass`, `refuse` or `unknown` line per
 precondition. A precondition that only root can read stays `unknown` until the card
 and is checked first inside it.
+
+### 1.4 What the non-root dry run found
+
+Run on 2026-12-16 as the installing owner, with no `sudo` and no host-state
+writes. Raw readings stay owner-private, and every row must be rechecked before
+its card.
+
+**Passed:** the systemd and environment profile matches
+[row 2](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14)
+exactly; the host kernel meets the `5.18.0` floor; `/dev/kvm` answers from the
+owner login; the cgroup v2 controllers are enabled; `dbus-broker` and userdbd are
+active; `exclusive_operation` reads `none`; the trim timer is disabled.
+
+**Not run:** the release build, so there are no artifact digests or entry audits
+from Sentinel.
+
+| Gap | Finding | Handled by |
+| --- | --- | --- |
+| 1 | No `IgnorePkg` hold, and the local sync database predates newer published `systemd` releases | [Decision P](#decision-p-package-path-e9), [S6-01](#s6-01--hold-systemd-systemd-libs-filesystem) |
+| 2 | An older `arxd.service` generation is installed and active | [1.5](#15-step-6-on-this-host-is-an-upgrade), [S6-03](#s6-03--retire-the-outgoing-arxd-generation), E10 |
+| 3 | The pinned 32 GiB trace guest does not fit the host alongside its own use and the owner reserve | [Decision M](#decision-m-guest-memory-e8) |
+| 4 | Missing: QEMU x86_64 system emulator, `edk2-ovmf`, `fsverity-utils`, `quota-tools`, `musl` and the `x86_64-unknown-linux-musl` Rust target | [Decision P](#decision-p-package-path-e9), [S6-02](#s6-02--install-named-missing-packages) |
+| 5 | No dedicated ext4 TEST volume with group quota and `nodiscard`, and no `0750` outer Btrfs directory | [S6-05](#s6-05--provision-the-test-storage-volume) |
+| 6 | `/tmp` is a tmpfs too small for a release build | A disk-backed build directory (D2), or option (c) in Decision P |
+
+### 1.5 Step 6 on this host is an upgrade
+
+This is an ADR 0101
+[matched-generation upgrade](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14),
+**not a fresh install**. S6-02 and every later card assume an existing service,
+configuration and state that must be preserved or retired in order.
+
+The installed generation is older than `main`: its binary is dynamically linked,
+there is no `arx-lookup`, and its unit has no post-stop cleanup. It therefore
+cannot produce the activation-bound completion evidence that upgrade step 2
+requires, and ADR 0101 says to refuse without it. S6-03 cannot pass until Dylan
+decides E10.
 
 ## 2. The observation publisher and the other external contracts
 
@@ -310,7 +350,10 @@ with an ADR.
 > | **E4** | How the shipping service gets its P0 endpoint | No delivery path found; blocks the Option 2 trace | New ADR before any Sentinel work beyond S6-01 |
 > | **E5** | Who builds the provisioner, manager activation, observer and writer units and stage installer, and who holds the signing key | None is in this repository | Reviewed artifacts in this repository, so they can be hash-pinned |
 > | **E6** | Approve the [trace tool and method](#3-outside-guest-kernel-trace-for-the-shipping-credential-history), and confirm Sentinel may host the pinned guest | ADR 0101 requires an emulator-level observer; none exists | QEMU TCG with the gdbstub, as a new reviewed tool |
-> | **E7** | Freeze order | E1, E2 (B), E4 and #1021 change reviewed bytes | Land them before the Step 5 frozen commit |
+> | **E7** | Freeze order | E1, E2 (B), E4 and #1021 change reviewed bytes; option (c) in E9 changes `.github/` | Land them before the Step 5 frozen commit |
+> | **E8** | [Guest memory](#decision-m-guest-memory-e8) for the trace | The host cannot give ADR 0101's 32 GiB guest and keep its own use and the owner reserve | M2 if a private capacity reading shows a smaller guest fits, otherwise M1 |
+> | **E9** | [Package and upgrade path](#decision-p-package-path-e9) | Tools are missing, and no safe `pacman` step exists without a choice | (b), plus (c) if its workflow lands before the freeze |
+> | **E10** | How to retire the installed older generation | It cannot produce the completion evidence ADR 0101 requires | Amend ADR 0101 with a one-time rule: disable, stop, reboot on its own card, verify that nothing of that generation remains, then uninstall |
 
 ## 3. Outside-guest kernel trace for the shipping credential history
 
@@ -334,7 +377,8 @@ Therefore these do **not** qualify, and this runbook does not use them:
 
 ### 3.2 Method on Sentinel (proposed, E6)
 
-- **Guest:** Arch, `-smp 8 -m 32G`, Linux 6.18, matching
+- **Guest:** Arch, `-smp 8 -m 32G` (memory size subject to
+  [E8](#decision-m-guest-memory-e8)), Linux 6.18, matching
   [row 2](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14)
   exactly: `systemd 262.1-1` and `systemd-libs`, `filesystem 2025.10.12-1` with the
   audited `10-arch` generator, `LANG=en_US.UTF-8`, `dbus-broker` and userdbd as in
@@ -427,12 +471,12 @@ Order. `N` steps use no root.
 | Order | Step | Root | Blocked by |
 | --- | --- | --- | --- |
 | 1 | N-dry: [dry run](#13-non-root-dry-run-no-card-no-password) | no | Step 5 PASS |
-| 2 | S6-01 package hold | card | |
-| 3 | S6-02 missing packages (only if needed) | card | |
-| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4, E5, E6 |
-| 5 | S6-03 retire the outgoing generation | card | |
+| 2 | S6-01 package hold | card | [Decision memo](#decision-memo-package-path-and-guest-memory) answered (E8, E9) |
+| 3 | S6-02 missing packages | card | E9; under (a), Dylan's own upgrade first |
+| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4, E5, E6, E8 |
+| 5 | S6-03 retire the outgoing generation | card | E10 |
 | 6 | S6-04 install the release set and units | card | |
-| 7 | S6-05 storage layout | card | E5 |
+| 7 | S6-05 provision the TEST storage volume | card | E5 |
 | 8 | S6-06 sysfs bind-mount test | card | S6-05 |
 | 9 | S6-07 private producers and units | card | E4, E5 |
 | 10 | S6-08 observation publisher | card | E1, E2, E3 |
@@ -451,11 +495,60 @@ If `N-trace` cannot run, stop after S6-02. Installing further cannot open TEST.
 S6-03 onward changes a host that may hold other workloads. Existing static VMs,
 their backups and unrelated services are outside scope and are never touched.
 
+### Decision memo: package path and guest memory
+
+Dylan answers both decisions before S6-01 is issued. They are independent.
+
+#### Decision P: package path (E9)
+
+**The ordering risk.** The host's sync database predates newer published
+`systemd` releases, and `pacman.conf` has no `IgnorePkg`. Arch does not support
+partial upgrades, so `pacman -Sy <package>` without `-u` is not an option.
+`pacman -Syu` is Dylan's own step. A `-Syu` run with
+`IgnorePkg = systemd systemd-libs filesystem` upgrades everything else around a
+held `systemd 262.1`, so packages that use `libsystemd` may be rebuilt against a
+newer version than the one held and then fail.
+
+Every option starts with S6-01. Gap numbers are from [1.4](#14-what-the-non-root-dry-run-found).
+
+| Option | Steps | Removes | Leaves and risks |
+| --- | --- | --- | --- |
+| **(a) Upgrade the host** | S6-01; Dylan runs `pacman -Syu` himself; any reboot is its own owner step; rerun D4 to D7, D11 and D13; S6-02 | Gaps 1 and 4 (the Rust target is added without root) | Gap 6. The `libsystemd` skew above. The profile table pins no host kernel, so check the new kernel against the `5.18.0` floor and the other rows again |
+| **(b) Dated archive snapshot** | S6-01; S6-02 downloads from the [Arch Linux Archive](https://archive.archlinux.org/) snapshot matching the current sync database, without refreshing it | Gaps 1 and 4, with no partial-upgrade library skew | Gap 6. The host stays un-updated. Fails if installed packages already lag that database, or a package comes from a non-Arch repository. Not tried |
+| **(c) Build the release in CI** (with (a) or (b)) | A reviewed workflow builds and publishes the release files; transfer them and check digests | Gap 6 and the `musl` part of gap 4; installed bytes are the Step 5 reviewed bytes | Does not remove gap 1 or the runtime tools in gap 4. No such workflow exists today. Only `arxd` and `arxcovo-b1` are static musl; `arx-lookup` links the builder's glibc and must be checked on the host. The S6-06 test binary needs the same route or a host toolchain |
+
+No option here removes gaps 2, 3 or 5.
+
+**Recommendation: (b), plus (c)** if the workflow lands before the freeze. It
+keeps the audited profile and needs no upgrade or reboot. Without (c), build on
+the host in a disk-backed directory.
+
+#### Decision M: guest memory (E8)
+
+ADR 0101 [pins](adr/0101-limited-root-service-handshake.md#acceptance) an 8 vCPU,
+32 GiB guest. The host cannot supply that alongside its own use and the owner
+reserve. Its figures stay owner-private. Inside the guest the real deployment
+check needs `MemAvailable` of at least 19 GiB (16 GiB reserve plus 3 GiB staged
+demand).
+
+| Option | Meaning | Cost |
+| --- | --- | --- |
+| **M1. Keep 32 GiB, add capacity** | Add host memory, or run the trace on another owner-approved host | Hardware or a second host. Another host departs from ADR 0101's placement on Sentinel |
+| **M2. Amend ADR 0101 to a smaller guest** | A size that still leaves 19 GiB available inside the guest | ADR amendment and review. Whether the host can also keep its reserve must be measured first |
+| **M3. Keep 32 GiB on this host** | Rely on lazy allocation and swap | Unverified. Can cut into the owner reserve, provoke out-of-memory kills of other workloads and slow the run past the 10 s `PROVISIONAL` deadline |
+
+**Recommendation: M2** if a private capacity reading shows a fitting size,
+otherwise M1.
+
+Neither answer changes the installed check: at `LH-07` the host's own
+`MemAvailable` must still cover 16 GiB plus the staged guest and overhead memory.
+
 ### S6-01 — Hold `systemd`, `systemd-libs`, `filesystem`
 
 - **Purpose:** keep the audited profile ([ADR 0101](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14),
   [readiness](sentinel-test-vm-readiness.md#platform-package-and-service-state)).
-- **Preconditions:** D4, D5, D6 pass.
+- **Preconditions:** E8 and E9 answered; D4, D5, D6 pass. No `pacman` transaction
+  of any kind runs on this host before this card.
 - **Outline:**
 
   ```sh
@@ -472,14 +565,18 @@ their backups and unrelated services are outside scope and are never touched.
   profile row is needed, not a downgrade.
 - **Rollback:** `cp -a /etc/pacman.conf.arx-s6-01 /etc/pacman.conf` on its own card.
 
-### S6-02 — Install named missing packages (conditional)
+### S6-02 — Install named missing packages
 
-- **Purpose:** prerequisites found missing by the dry run (for example QEMU and the
-  build toolchain). Skip if none.
-- **Preconditions:** S6-01; exact package list and resulting transaction reviewed.
-  `pacman -Syu` goes to Dylan first and is not part of this plan.
+- **Purpose:** gap 4: the QEMU x86_64 system emulator, `edk2-ovmf`,
+  `fsverity-utils`, `quota-tools` and, unless option (c) applies, `musl`.
+- **Preconditions:** S6-01; E9; under (a), Dylan's upgrade and the rechecks are
+  done; exact package list and resulting transaction reviewed.
 - **Outline:** `pacman -S --needed --noconfirm -- <reviewed-packages>`. No `-y`,
-  no `-u`. A stale database or a dependency on a held package fails the card.
+  no `-u`. Under (b), add `--config <card-dir>/pacman-snapshot.conf`, a reviewed
+  copy that keeps the hold and signature checks and points the Arch repositories
+  at `https://archive.archlinux.org/repos/<yyyy>/<mm>/<dd>/$repo/os/$arch`. An
+  unexpected upgrade, a missing file or a dependency on a held package fails the
+  card.
 - **Evidence:** `pacman -Q` for each name; held versions unchanged; transaction
   log lines.
 - **Rollback:** `pacman -Rns --noconfirm -- <packages-added-by-this-card>` after
@@ -488,9 +585,14 @@ their backups and unrelated services are outside scope and are never touched.
 ### S6-03 — Retire the outgoing `arxd` generation
 
 - **Purpose:** [matched-generation upgrade](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14),
-  steps 1 to 3. An earlier preflight recorded a resident, enabled unit.
-- **Preconditions:** D13; `N-trace` PASS; maintenance window; owner console
-  recovery available; the service has no active work and no TEST claim.
+  steps 1 to 3, of the [older installed generation](#15-step-6-on-this-host-is-an-upgrade).
+- **Preconditions:** E10 decided and its ADR change accepted; D13; `N-trace` PASS;
+  maintenance window; owner console recovery available; the service has no active
+  work and no TEST claim.
+- **Blocked as written:** the outgoing unit has no post-stop cleanup, so the
+  completion evidence below does not exist and the card must refuse before
+  `service uninstall`. E10 replaces that line. Whether the outgoing binary's
+  `stop`, `status` and `uninstall` verbs behave as outlined is also unverified.
 - **Outline:** back up the outgoing binaries, units, drop-in, `/etc/arxcovo` and
   `/var/lib/arxcovo` into a new root-only `<backup-dir>`, record digests, then:
 
@@ -536,11 +638,18 @@ their backups and unrelated services are outside scope and are never touched.
 - **Rollback:** `service uninstall` with the incoming binary, restore
   `<backup-dir>`, then the S6-03 rollback (same order, source and target swapped).
 
-### S6-05 — Storage layout
+### S6-05 — Provision the TEST storage volume
 
-- **Purpose:** the staged storage objects from
+- **Purpose:** provision the dedicated ext4 `nodiscard` and group-quota TEST
+  volume, as an image on a pinned loop device, inside a `0750` outer Btrfs
+  directory: the staged storage objects from
   [ADR 0100 pins](adr/0100-linux-test-v1-composition-and-userspace-producers.md#private-stage-pins-step-3c-1).
-- **Preconditions:** D7, D8, D12; approved target and cap; E5 rendered.
+  This card is required on this host: its root filesystem is Btrfs mounted
+  `discard=async` and cannot serve as the TEST workspace. The `nodiscard` rules
+  apply to the ext4 workspace mount and its pinned mount unit; the card does not
+  change the root mount's options.
+- **Preconditions:** S6-02 (quota tools); D7, D8, D12; approved target and cap; E5
+  rendered.
 - **Outline (exact commands depend on E5):**
   - outer Btrfs directory: root owner, `<owner-group>`, mode `0750`, no access or
     default ACL, holding only the workspace image (`root`, `0600`) and golden image
@@ -548,6 +657,7 @@ their backups and unrelated services are outside scope and are never touched.
   - ext4 workspace on the pinned loop device, `nodiscard`, group quota with hard
     byte and inode limits; separate read-only quota view; state and asset
     directories;
+  - a pinned mount unit with `nodiscard` in `Options=`, effective on the mount;
   - refuse to format or overwrite any existing non-empty file, device or mount.
     Every target path must be absent before creation;
   - record the trim timer and job inventory without enabling anything.
@@ -630,8 +740,10 @@ their backups and unrelated services are outside scope and are never touched.
     With the endpoint present, the main TID's `CapPrm` must include bit 8
     (`0x1c1`) and every other thread's must be within `0xc1`. A main TID at `0xc1`
     means the slot degraded: `refuse`, keep the journal, do not continue;
-  - **note 2:** a partial `launch_slot` publication fails closed and has no real
-    kernel test. Record the same masks and any launch refusal;
+  - **note 2:** confirm that a partial `launch_slot` publication fails closed with
+    eligibility left `Closed`: closed-roster masks and TEST launch refused. It has
+    no real kernel test, and a healthy start does not exercise it. No safe way to
+    induce it on Sentinel is defined here, so it stays `unknown` unless observed;
   - quota observer running in the mount namespace that shows the pinned view (N1).
 - **Rollback:** `service stop` and verify post-stop as in S6-03; restore the earlier
   enable state.
@@ -708,7 +820,9 @@ Then **N-LH-07** (no root), following the
 
 Pass: the QEMU process for that create operation uses the pinned executable and
 KVM, with a guest-readiness response tied to this VM and first boot. A QMP handshake
-alone is not readiness.
+alone is not readiness. If the create fails, including a worker spawn failure
+before any staging, treat the allocation as charged and `recovering`
+([#1011 nit 4](#1011-nit-4)): record its disposition and keep storage in place.
 
 ### S6-13 — Installed candidate receipt (read-only)
 
@@ -750,8 +864,14 @@ the sampler and publisher running while the boot needs live evidence.
 | Note | Where | Pass |
 | --- | --- | --- |
 | 1. `launch_slot(..).ok()` discards the error | S6-09 | Capability mask shows eligibility; degradation is `refuse`. Add logging before the freeze if possible |
-| 2. Partial `launch_slot` publication has no kernel test | S6-09 | Fails closed; observation recorded |
+| 2. Partial `launch_slot` publication has no kernel test | S6-09 | Fails closed with eligibility `Closed`; `unknown` if not observed |
 | 3. Record tests replace the root-owned predicates | S6-11, S6-13, `N-trace` | Real `root:root 0400` custody accepted on host; a wrong owner or mode refuses in the guest |
+
+### #1011 nit 4
+
+| Note | Where | Pass |
+| --- | --- | --- |
+| A worker spawn failure sets `recovering=1` even before any staging | N-LH-07, S6-14 | Any failed create is recorded with its retained charge and `recovering` state; teardown counts it as an unresolved claim |
 
 ### #1008 N1 to N4
 
