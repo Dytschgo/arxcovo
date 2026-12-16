@@ -9,8 +9,9 @@ as `unknown`. Only a pass satisfies a required check.
 
 ## What still blocks the run
 
-Gate status in this section is as of `main` at `5420d70f4`. It is a snapshot, so
-re-check it at the commit under review.
+Gate status in this section is as of `main` at `cb138b26b`. It is a snapshot, so
+re-check it at the commit under review. Everything marked merged below ran only in
+hosted CI or in-process fixtures.
 
 - **Service state.** The D2-2 `arxd` unit pair, the hardening drop-in and the
   static `arx-lookup` unit are packaged in `packaging/linux` on `main`, and the
@@ -33,23 +34,59 @@ re-check it at the commit under review.
   QEMU TCG (`accel=tcg,thread=single`, `kvm_rw_access=no`) on a hosted runner.
   They give no installed or hardware credit. Ordinary Ubuntu and Sentinel
   logins cannot qualify the guest identity.
-- **Steps 3c-2, 3d and 3e are merged.** Step 3c-2 (B2 service witness and
+- **Steps 3c-2, 3c-3, 3d and 3e are merged.** Step 3c-2 (B2 service witness and
   readiness join) is [#998](https://github.com/Dytschgo/arxcovo/pull/998), Step
   3d (`Produce`/`Media` verbs, actor proxies and producer server) is
   [#1007](https://github.com/Dytschgo/arxcovo/pull/1007), and Step 3e (stock
   storage producers, confined quota observer and narrow stock `mount` grammar)
   is [#1008](https://github.com/Dytschgo/arxcovo/pull/1008). ADR 0100 order:
   3c-1 → 3c-2 and 3c-3 in parallel → 3d → 3e → Step 4 → Step 5 whole-path review →
-  Step 6 packaging. Step 3c-3 merged with a
-  [recorded deferral](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-5420d70f4):
-  the installed-create Tx 1 and Tx 2 production caller has not landed.
+  Step 6 packaging. The Fix 8 A1, A2 and B1 regression tests landed in
+  [#1010](https://github.com/Dytschgo/arxcovo/pull/1010) with no production
+  change; the Step 3c-3 production deferral is closed by installed-create Tx 1
+  and Tx 2 in [#1011](https://github.com/Dytschgo/arxcovo/pull/1011) and the
+  authenticated held-VM restart media reopen (`Request::Restart`, the LH-08
+  path) in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012). All three
+  ran in hosted `ubuntu-latest` CI only: #1010 ran 4,556 passed / 47 skipped,
+  #1011 ran 4,565 passed / 47 skipped, and #1012 ran 4,568 passed / 47 skipped.
+- **Step 6 external root resource provisioner contract (from #1011).** The root
+  resource provisioner sits outside this repository (no `ResourceCommand`
+  variant has an in-repo server; the in-repo manager handles `BindClone` at
+  `helper/responder.rs:261-293`). Alongside baseline provisioning, the external
+  provisioner must implement the three new commands (`BoundObserver`,
+  `RetireAdmission` and `CloneMedia`, `helper/resource.rs:76-102,145-188`),
+  supply the bound observer grant with `setup` (which the observer consumes at
+  `helper/stock/observer.rs:33-44,118-119`), and supply the sealed seed, VARS
+  and linked disk. Without baseline provisioning, manager startup
+  (`responder.rs:165-169`) and admission provisioning (`responder.rs:563-571`)
+  refuse before Tx 1 with no Tx 1 charge. With an otherwise functional
+  provisioner missing the new commands, a production create fails closed after
+  Tx 1: missing `BoundObserver` `setup` or `RetireAdmission` fails during the
+  manager's `BindClone` request, while missing only `CloneMedia` fails at the
+  subsequent media request (`session/create.rs:168-180`). The seed pin is bound
+  only by size (≤ 64 MiB), seals and content digest, so trust rests on the
+  provisioner. The frozen `packaging/linux/test-private` documents do not
+  describe these commands yet. Keep this as a Step 6 deployment note. It grants
+  no authority to run anything on Sentinel.
+- **A post-Tx 1 failure fences the writer permanently.** After Tx 1 commits,
+  any failure (bind, stage, timeout or a failed Tx 2 recheck) leaves the clone
+  `preparing` and `recovering`, and keeps the claim, the held generation and
+  the confirmed checkpoint prefix, so the `preparing` charge stays for
+  recovery. The published writer is fenced and the custody loop exits, so
+  recovery needs a daemon restart (the ADR "Fence the session" rule). Use the
+  [writer recovery tables](#when-to-stop-or-retain-a-charge) below for
+  the charge.
 - **Still open before Step 6.** Step 5 is the
   [whole-path review checklist](linux-test-step5-checklist.md) and is not ready
-  to open. It re-assesses the 3c-1 findings
+  to open. One code gate remains
+  ([the only open pre-Step-5 code gate](linux-test-step5-checklist.md#the-only-open-pre-step-5-code-gate)):
+  the D2-2 launch in place of `require_actor_launch()` with `registered_pair()`,
+  the B2 readiness join `join_issuer_ready()`, and `PUBLICATION_CLOSED` with the
+  ADR 0101 "Shipping credential history before deployment" row, awaiting an
+  owner decision. Step 5 then re-assesses the 3c-1 findings
   [A1, A2 and B1](linux-test-step5-checklist.md#3-mandatory-re-assessment-step-3c-1-fix-8-a1-a2-and-b1)
-  (B1 is the fix 8 item, not the actor attestor), joins the D2-2 launch and B2
-  readiness in place of `require_actor_launch()`, and settles `PUBLICATION_CLOSED`
-  and the shipping credential history. Step 6 carries the v5 package, the
+  (B1 is the fix 8 item, not the actor attestor; the tests exist, the
+  disposition stays with Step 5). Step 6 carries the v5 package, the
   Path A hold (`systemd`, `systemd-libs`, `filesystem`) and `LH-07`/`LH-08`.
   A Step 5 pass leaves every installed Linux host, KVM, Sentinel, LH-07 and
   LH-08 path **unverified on real hardware**.
