@@ -378,4 +378,14 @@ fn publisher_is_required_strict_and_agrees_with_the_standalone_reader() {
         }),
         "zero digest",
     );
+    for (field, invalid) in [("agents", json!(["*.service"])), ("lan", json!("10.0.2.2"))] {
+        refuses(
+            &host(|h| {
+                for section in ["assets", "guest"] {
+                    h[section]["publisher"][field].clone_from(&invalid);
+                }
+            }),
+            field,
+        );
+    }
 }
