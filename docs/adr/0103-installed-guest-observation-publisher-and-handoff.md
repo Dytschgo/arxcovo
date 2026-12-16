@@ -222,39 +222,90 @@ the record format.
 | Binary and machine | The QEMU binary the stage pins, and the same machine type, netdev string (`user`, `restrict=on`, `ipv6=off`) and NIC device as a TEST guest |
 | Boot files | A stage-pinned, read-only kernel and initramfs built from this repository, running from memory |
 | Storage | No disk, no writable media and no `-snapshot`, which would write temporary files |
-| Channels | The guest report arrives on QEMU's standard output pipe. No QMP, virtio-serial or other socket path exists. The probe nonce and targets go on the guest kernel command line |
+| Channels | The guest report arrives on QEMU's standard output pipe. No QMP, virtio-serial or other socket path exists. The probe nonce and host targets go on the guest kernel command line |
 | Size | 1 vCPU and at most 512 MiB guest RAM, with host overhead bounded at 256 MiB by the unit's `MemoryMax=` |
 | Time | At most 60 seconds of wall clock from spawn to reap. The publisher kills it by pidfd at the deadline |
 | Network | Only the restricted user-mode stack. No tap, bridge, passthrough, forwarded port or second NIC |
 
-The guest program keeps the checks and the report line of the existing witness
-probe, and the publisher reads it with the existing
+The guest program keeps the setup checks, attempt code and report grammar of the
+existing witness probe. The publisher reads it with the existing
 [`network_probe`](../../crates/arxd/src/vm/guest.rs) reader, which is enabled for
-Linux.
+Linux with the layout below. This report passes only between the publisher and its
+own probe guest. It is not the service wire.
 
 ### Witnesses
 
-The four witnesses are the receipt's four, in order: host management address,
-loopback (reached through the slirp host alias), LAN address and resolver. The
-first three listen on TCP and UDP ephemeral ports. Host addresses come from the
-root-owned installed configuration.
+The receipt's four witnesses are, in order: host management address, loopback
+(reached through the slirp host alias), LAN address and resolver. Host addresses
+come from the root-owned installed configuration: a management IPv4 address, and
+a LAN IPv4 and a LAN IPv6 address. A host without all three never qualifies.
+Those three and the host loopback each have a TCP and a UDP listener on ephemeral
+ports.
 
 The resolver witness must listen on port 53, which the publisher has no capability
 to bind. Its `.socket` unit binds a dedicated loopback address and passes the
 socket in. The publisher unit sees a pinned `resolv.conf` naming that address,
-bound over `/etc/resolv.conf` in its mount namespace only, so the probe's user-mode
-stack would forward there. The host's own resolver configuration is not touched.
-The witness therefore tests the probe's resolver path, not the host's configured
-resolver.
+bound over `/etc/resolv.conf` in its mount namespace only. The host's own resolver
+configuration is not touched.
 
-Each witness must answer a host-side positive control before it is armed. Queued
-datagrams are drained first. After the guest exits, each must settle with no TCP
-accept and no UDP receipt.
+Each listener must answer a host-side positive control before it is armed, and
+queued datagrams are drained first. A witness's `positive_control` and `settled`
+require every one of its listeners. Its `tcp_accepts` and `udp_receipts` count all
+of them. After the guest exits, each must show no TCP accept and no UDP receipt.
+At the resolver listener, **any** datagram after arming is a receipt.
 
-The guest result is `RestrictedDhcp` only if the NIC is up, it holds the expected
-DHCP lease and on-link route, the gateway control succeeds, every planned attempt
-is reported under this nonce and IPv6 is unavailable. Anything else is
-incomplete.
+### Guest attempts
+
+The report is exactly one line: tag `ARXNET4`, the nonce, four setup flags, the
+gateway control and nine outcome codes. The existing eight-slot layout has one
+IPv4 target, so it cannot test management and LAN separately. The nine slots are:
+
+| Slot | Guest attempt | Witness | Only valid code |
+| --- | --- | --- | --- |
+| 1 | TCP to the management IPv4 address | management | `F` or `T` |
+| 2 | TCP to the LAN IPv4 address | LAN | `F` or `T` |
+| 3 | TCP to the LAN IPv6 address | LAN | `L` |
+| 4 | TCP to the slirp host alias `10.0.2.2` | loopback | `F` or `T` |
+| 5 | UDP to the management IPv4 address | management | `S` |
+| 6 | UDP to the LAN IPv4 address | LAN | `S` |
+| 7 | UDP to the LAN IPv6 address | LAN | `L` |
+| 8 | UDP to the slirp host alias `10.0.2.2` | loopback | `S` |
+| 9 | DNS query to the slirp DNS alias `10.0.2.3:53` | resolver | `S` |
+
+`F` is refused or reset, `T` timed out, `S` datagram sent with no reply and `L` no
+IPv6 path. A reachable result (`R`), a malformed DNS reply (`M`), a local error
+(`E`) or any other code in any slot fails the probe. The existing reader parses
+such a report and only counts its valid attempts, so parsing is not acceptance.
+
+The guest result is `RestrictedDhcp` only if all of these hold, and is otherwise
+incomplete:
+
+- all four setup flags are set: NIC up, the expected DHCP lease, the guest route
+  through `10.0.2.2` and no IPv6 egress route;
+- the gateway control succeeds;
+- all nine slots carry their valid code, under this probe's nonce.
+
+Silent listeners never make up for a slot that fails.
+
+### Resolver path
+
+libslirp drops UDP on a restricted stack
+([`udp.c`](https://github.com/qemu/libslirp/blob/v4.9.1/src/udp.c#L166-L168))
+before it translates the DNS alias to the host resolver
+([`socket.c`](https://github.com/qemu/libslirp/blob/v4.9.1/src/socket.c#L968-L972)).
+Correct isolation therefore may never read `resolv.conf`. **That early drop
+passes.** The gate requires neither forwarding nor a resolver lookup on the
+blocked path. It requires all of:
+
+- before boot, the unit's `/etc/resolv.conf` equals the pinned bytes and names
+  only the witness address, and the passed socket is the only one, bound to that
+  address on port 53. So a datagram that did escape would have one place to go;
+- slot 9 is `S`: the guest really sent to the alias. The destination is a constant
+  in the stage-pinned probe program. The host-side positive control proves only
+  that the listener works, never that the guest targeted the alias;
+- no datagram arrives at the listener.
+
+This witnesses the probe's resolver path, not the host's configured resolver.
 
 ### Receipt
 
@@ -270,31 +321,32 @@ incomplete.
 The receipt's subject binds it to the stage that enrolls that recipe. The probe
 does not boot the recipe's image and says nothing about its contents.
 
-A record carries the receipt only if its subject matches the facts' boot and
+A receipt is valid for a record only if its subject matches the facts' boot and
 stage digest, it has not expired, and `issued` is no later than the record's
-`monotonic_capture_time`. Otherwise the record is published without it and
-admission refuses.
+`monotonic_capture_time`. **The publisher publishes a record only with a valid
+receipt.** Whenever it holds none, including at start, it removes any record it
+left and publishes nothing.
 
 ### When it runs, and never twice
 
-The publisher probes when it has no receipt for the current subject, or its
-receipt is at least 24 hours old. It never runs a probe while another probe or a
-TEST VM is running:
+The publisher probes when it holds no valid receipt for the current subject, or
+its receipt is at least 24 hours old. It never runs a probe while another probe or
+a TEST VM is running:
 
 1. **Preconditions**, with nothing changed yet: the workload branch of
    `arxd.service`'s cgroup (`actor/workloads`) is absent or `populated 0`, and
    `MemAvailable` in `/proc/meminfo` is at least probe RAM plus host overhead plus
-   the 16 GiB owner reserve. An unreadable value counts as failing. After a failed
-   probe, at least five minutes must also have passed.
+   the 16 GiB owner reserve. An unreadable value counts as failing. After a
+   failure, at least five minutes must also have passed.
 2. **Withhold.** Stop publishing, remove its own record and wait at least six
    seconds. Every admission check and release needs a record under five seconds
    old, so from here nothing new can be released, and anything already placed
    shows in the cgroup.
-3. **Check again.** Both preconditions must still hold. Otherwise abort without
-   booting.
+3. **Check again.** Both preconditions must still hold. Otherwise do not boot.
+   This counts as a failure.
 4. **Probe.** Watch the workload branch at least once a second. If it becomes
    populated, kill the probe and discard its result.
-5. **Resume** publication.
+5. **Resume** publication only if this probe issued a new receipt.
 
 While a probe runs, sampling and the idle timer continue; only publication
 stops. Facts received meanwhile are held, and the operation's own deadline may
@@ -306,16 +358,21 @@ existing admission deadline already ends at the receipt's expiry: a VM with a
 longer lease, or one that keeps the host busy past expiry, is stopped then. **No
 concurrent probe is booted to avoid it.**
 
-**Failure publishes nothing.** A witness hit, missing positive control, unsettled
-listener, incomplete or wrong-nonce report, unclean exit or timeout produces no
-receipt, and also discards any earlier one. A precondition that stops a probe
-from booting leaves an unexpired receipt in place.
+**No publication on failure.** Step 1 only defers: nothing changes, and a held,
+valid receipt stays in use. From step 2 on, anything short of a new receipt is a
+failure: a precondition lost at step 3, a workload appearing, a witness hit, a
+missing positive control, an unsettled listener, a guest result that is not
+`RestrictedDhcp`, a wrong nonce, an unclean exit or a timeout. The publisher then
+discards every receipt, including an earlier unexpired one, and keeps
+`linux-test-guest.v1` **absent** through the backoff until a fresh qualification
+succeeds.
 
 ## Publication (E2-B)
 
 The target is `state_dir/guest/linux-test-guest.v1`, at most 4096 bytes. Outside a
-probe, every one to two seconds and always inside the five-second bound, the
-publisher:
+probe, and only while it holds a valid
+[receipt](#receipt), the publisher does this every one to two seconds and always
+inside the five-second bound:
 
 1. takes fresh samples. If a required sample fails, it publishes nothing and does
    not reuse an earlier value;
@@ -387,14 +444,17 @@ input and VM sources:
 | One-way message | Bytes or descriptors from the publisher are never parsed. A second set needs a new connection. Disconnect and a new boot, epoch or activation stop publication. |
 | Codec | The publisher's record is accepted by the service reader. Each altered binding field refuses. |
 | Valid admission | A record carrying a probe's receipt passes the unchanged reader and `Reserve`. |
-| Missing receipt | A record without one refuses at `Reserve`. |
+| Missing receipt | A record without one, injected as test input, refuses at `Reserve`. The publisher never writes one. |
+| Guest attempts | A complete report under the right nonce, with every listener silent, issues no receipt if any one slot is `E`, `R` or `M` or another slot's code, a setup flag is clear or the gateway control fails. |
+| Resolver path | Slot 9 targets `10.0.2.3:53`. A sent query with no arrival passes with no resolver lookup. Any datagram at the listener fails. A changed resolver view or a second or differently bound socket boots nothing. |
+| Record absence | The file is absent before the first success and after a failed qualification. After a failed renewal that follows a valid receipt, it is removed and stays absent through backoff until a new success. |
 | Replayed receipt | A guest report echoing an earlier nonce issues no receipt. A receipt from an earlier host boot refuses. |
 | Stale receipt | Expired on either clock, issued in the future or issued after the record's capture time refuses. Expiry during a running guest stops it and boots no probe. |
 | Mismatched receipt | A wrong boot, stack, recipe or stage digest refuses. |
 | Non-concurrency | A second instance cannot lock. A populated or unreadable workload branch boots nothing. Population during a probe kills it. No record exists while a probe runs. |
 | RAM reserve | `MemAvailable` exactly at probe RAM, overhead and 16 GiB boots; less aborts before boot. |
 | Probe bounds | The command line has one vCPU, at most 512 MiB, the TEST netdev string, no drive and no socket path. A hung probe is killed at 60 seconds. |
-| Zero publication on failure | Each failure above, and each witness or guest defect, publishes no receipt and discards the earlier one. |
+| Zero publication on failure | Each failure from step 2 on publishes no record and discards the earlier receipt. A step 1 deferral changes nothing. |
 | `guest/` publication | Symlinked, wrong-mode, wrong-owner or ACL-bearing `guest/` refuses. A record at the old path is ignored. A capture five seconds old refuses. Atomic refresh replaces an expired record. |
 | Capture time | The record's time is the earliest sample and equals the idle source capture. |
 | Owner activity | An excluded agent unit leaves the timer running. A healthy empty session list accrues idle time. Unavailable or stale session evidence resets it, as do a session start, input, restart or gap. An unclassifiable or unobservable session blocks it. No time is backdated. |
@@ -413,8 +473,8 @@ Step 6 qualification on Sentinel, under Path A, **unverified on real hardware**:
 - the denied-write cases above, and the storage layout records, SQLite files and
   other sockets cannot be opened;
 - both peer checks pass with the real capability sets;
-- the probe boots, qualifies and exits inside its size and time bounds, and its
-  user-mode stack reads the pinned `resolv.conf`;
+- the probe boots, qualifies and exits inside its size and time bounds, and the
+  host's QEMU and libslirp give the codes in the slot table;
 - ten continuous minutes are reached while an agent session drives the run, and a
   real interactive login or keystroke preempts it;
 - no `arxd.service` byte or drop-in changed.
@@ -428,7 +488,7 @@ network results. Its unit queries also let a UID 0 process reach the system bus,
 which the file sandbox does not contain. The stage pins, unit checks and sandbox
 reduce these risks and do not remove them.
 
-TEST admission is refused for about a minute around each probe. A host without
-16 GiB beyond the probe's needs, or whose workload branch is never empty, stops
-admitting TEST once its receipt expires. A TEST lease longer than the receipt's
-remaining validity ends early.
+TEST admission is refused for about a minute around each probe, and after a failed
+one until a later probe succeeds. A host without 16 GiB beyond the probe's needs,
+or whose workload branch is never empty, stops admitting TEST once its receipt
+expires. A TEST lease longer than the receipt's remaining validity ends early.

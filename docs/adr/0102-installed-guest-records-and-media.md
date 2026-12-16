@@ -195,7 +195,7 @@ field and widens no record format, under the
 | 14 | `host_sample` | sampled each refresh |
 | 15 | `storage_sample` | sampled each refresh |
 | 16 | `idle_evidence` (optional) | sampled each refresh |
-| 17 | `network_receipt` (optional) | sampled each refresh |
+| 17 | `network_receipt` (optional) | held from one qualification; checked on every read |
 
 "Stable" means unchanged for one boot and activation. `hierarchy`, `peak` and
 `validity` are observed values, but the reader builds them into the binding and
@@ -205,10 +205,21 @@ byte for byte within one attempt, or that attempt refuses.
 #### Capture time
 
 The earliest actual capture time MUST survive final authorization and watchdog
-expiry. `monotonic_capture_time` is the earliest capture of any sample in the
+expiry. `monotonic_capture_time` is the earliest capture of any live sample in the
 record. When `idle_evidence` is present, its `source_capture` MUST carry that
 same instant. No reader or actor may replace a source capture with a later
 time of its own.
+
+`network_receipt.issued` is not one of these captures. Admission
+([`evidence.rs`](../../crates/arxd/src/vm/linux_test_admission/native/evidence.rs),
+[`linux_test_admission.rs`](../../crates/arxd/src/vm/linux_test_admission.rs))
+leaves it out of the five-second freshness window, and both the deadline and the
+watchdog include the receipt's `expires`. An eight-day receipt therefore works with
+fresh live samples. The publisher owns the rule that `issued` is no later than
+`monotonic_capture_time`
+([ADR 0103](0103-installed-guest-observation-publisher-and-handoff.md#receipt)).
+The reader's issuance check in `installed/files.rs` covers the binding validity,
+not the receipt.
 
 The wire carries no capture time for the host and storage samples. It does
 carry the idle source capture, which the actor includes in the earliest
