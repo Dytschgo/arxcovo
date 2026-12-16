@@ -1142,6 +1142,35 @@ fn idle_source_requires_continuity_and_inclusive_duration() {
 }
 
 #[test]
+fn delayed_installed_observation_expires_at_capture_for_release_and_watchdog() {
+    let fixture = Fixture::new();
+    let now = fixture.now;
+    let sampled = now.monotonic - Duration::from_millis(4900);
+    let mut state = fixture.fence.state();
+    let mut idle = state.snapshot.idle.unwrap();
+    idle.continuous_from -= Duration::from_secs(5);
+    let bounded = idle.bounded_by(sampled);
+    assert_eq!(bounded.source_capture.monotonic, sampled);
+    assert_eq!(
+        bounded.bounded_by(now.monotonic).source_capture.monotonic,
+        sampled
+    );
+    state.snapshot.idle = Some(bounded);
+    state.snapshot.stamp = bounded.source_capture;
+    drop(state);
+    let mut attempt = fixture.reserve().unwrap().0;
+    let permit = attempt.check(Check::Exec).unwrap().permit;
+    let expiry = sampled + FRESHNESS + Duration::from_nanos(1);
+    assert_eq!(permit.watchdog().monotonic, expiry);
+    assert!(permit.check(now).is_ok());
+    let expired = ClockReading {
+        monotonic: expiry,
+        ..now
+    };
+    assert_eq!(permit.authorize(expired).err(), Some(Refusal::Freshness));
+}
+
+#[test]
 fn capture_age_and_utc_use_independent_clocks_and_source_timestamps() {
     for (stamp, outcome) in [
         (0_i64, None),

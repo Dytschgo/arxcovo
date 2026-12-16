@@ -946,6 +946,13 @@ pub(in crate::vm) struct Idle {
 }
 
 impl Idle {
+    /// The existing idle stamp also bounds the age of the whole observation.
+    /// Never move an earlier activity sample forward to the file capture.
+    pub(in crate::vm) fn bounded_by(mut self, sampled: Instant) -> Self {
+        self.source_capture.monotonic = self.source_capture.monotonic.min(sampled);
+        self
+    }
+
     fn follows(self, earlier: Self) -> bool {
         self.continuous_from == earlier.continuous_from
             && self.source_capture.monotonic >= earlier.source_capture.monotonic
