@@ -2,11 +2,10 @@
 //! deployment-bound placement and the supervisor side of the nine-record registration over
 //! the root-only `launch.sock`.
 //!
-//! The production gate stays closed (`unix::bootstrap::require_actor_launch` refuses and
-//! `Entry::launch_eligible` is constant `false`), so production never reaches this module's
-//! slot or registration; only a `#[cfg(test)]` entry can open the slot. Every kernel path
-//! here is **unverified on real hardware**.
+//! The original main owns the only writable slot. **Unverified on real hardware**.
 #![forbid(unsafe_code)]
+
+pub(crate) mod observer;
 
 use super::filesystem::ListenerCustody;
 use crate::{
@@ -34,6 +33,7 @@ use crate::{
         linux_test_installed::peer::{
             Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
             generation::{self, GenerationWriter},
+            lock_until,
             registered::{
                 MANAGER_BUDGET, PairAuthority, PairFacts, PhaseTwo, manager_confirm,
                 manager_cutoff, socket_live,
@@ -68,7 +68,7 @@ use std::{
     fs::File,
     io::Read,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -86,16 +86,33 @@ const NAMESPACES: [&str; 4] = ["pid", "user", "cgroup", "mnt"];
 /// The main TID's exec monitor, armed before the first ordinary clone of an eligible
 /// activation. Its duplicate is record 8's first descriptor.
 static MAIN_MONITOR: OnceLock<ExecMonitor> = OnceLock::new();
-/// The published port of an eligible activation's slot. `None` in every production
-/// activation.
+/// The published port of an eligible activation's slot.
 static PORT: OnceLock<LaunchPort<Placement, Child>> = OnceLock::new();
 /// The eligible activation's read-only snapshot source, bound to its activation. Every
 /// registration holds this very source.
 static SOURCE: OnceLock<Arc<Snapshot>> = OnceLock::new();
 
-/// The installed slot's port, if this activation is eligible. Production: always `None`.
+/// The installed slot's port, if this activation is eligible.
 pub(crate) fn installed_launch_port() -> Option<&'static LaunchPort<Placement, Child>> {
-    PORT.get()
+    PORT.get().filter(|_| {
+        eligibility::bracket(eligibility_source(), |state| {
+            Ok(state == eligibility::State::Eligible)
+        })
+        .unwrap_or(false)
+    })
+}
+
+/// In-process observers receive only the read interface of the registration source.
+pub(crate) fn eligibility_source() -> Option<&'static dyn EligibilitySource> {
+    SOURCE.get().map(|s| s.as_ref() as &dyn EligibilitySource)
+}
+
+/// Export a new read-only description, never the controller's writable description.
+fn eligibility_reader() -> Result<Option<(OwnedFd, Binding)>> {
+    SOURCE
+        .get()
+        .map(|s| Ok((s.cell.open_read_only()?, s.binding)))
+        .transpose()
 }
 
 /// Arms the main TID's monitor. `false` on any denial; readiness never waits on perf.
@@ -110,6 +127,30 @@ struct Snapshot {
     main: u32,
     pidfd: OwnedFd,
     binding: Binding,
+    release: Verified,
+    environment: Option<Digest>,
+}
+
+/// The release checked before ordinary startup and the environment row
+/// observed on the original main thread. Unknown evidence never qualifies.
+pub(super) fn shipping_profile() -> Result<(Verified, Digest)> {
+    let source = SOURCE.get().context("missing launch source")?;
+    ensure!(
+        source.main_live()
+            && source.binding.invocation == invocation()?
+            && source.binding.boot == boot_id()?
+            && source.binding.unit_revision == unit_revision()?,
+        "activation binding changed"
+    );
+    eligibility::bracket(Some(source.as_ref()), |state| {
+        ensure!(state == eligibility::State::Closed, "launch still open");
+        let environment = source.environment.context("missing manager profile")?;
+        ensure!(
+            super::shipping_record::environment() == Some(environment),
+            "manager profile changed"
+        );
+        Ok((source.release, environment))
+    })
 }
 
 impl EligibilitySink for Arc<Snapshot> {
@@ -127,7 +168,7 @@ impl EligibilitySource for Snapshot {
         self.main
     }
     fn main_live(&self) -> bool {
-        net::pidfd_live(&self.pidfd)
+        net::pidfd_live(&self.pidfd) && own_start_ticks().ok() == Some(self.binding.main_start)
     }
     fn binding(&self) -> Option<Binding> {
         Some(self.binding)
@@ -176,7 +217,7 @@ fn unit_revision() -> Result<Digest> {
 /// # Errors
 ///
 /// The snapshot or slot cannot be created, or a port was already published.
-pub(crate) fn launch_slot(main: rustix::process::Pid) -> Result<LaunchSlot> {
+pub(crate) fn launch_slot(main: rustix::process::Pid, release: Verified) -> Result<LaunchSlot> {
     let initial = encode(crate::service::launch::eligibility::Snapshot {
         revision: 1,
         state: crate::service::launch::eligibility::State::Closed,
@@ -185,6 +226,8 @@ pub(crate) fn launch_slot(main: rustix::process::Pid) -> Result<LaunchSlot> {
     // The original main TID is the process's first task, so its start is the process's.
     ensure!(main == getpid(), "launch slot off the original main TID");
     let snapshot = Arc::new(Snapshot {
+        release,
+        environment: super::shipping_record::environment(),
         cell: Arc::new(SealedCell::create(CellKind::Eligibility, initial)?),
         main: main.as_raw_nonzero().get().cast_unsigned(),
         pidfd: pidfd_open(main, PidfdFlags::NONBLOCK)?,
@@ -224,6 +267,38 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
+    /// Resolve the service cgroup already grounded at entry. The fixed
+    /// supervisor leaf and the post-birth manager check must agree.
+    pub(super) fn installed(pins: LaunchPins, installation: Id, owner: (u32, u32)) -> Result<Self> {
+        use crate::service::release_manifest::{self, Binary};
+        let release = release_manifest::verify_running_arxd()?;
+        ensure!(
+            release == SOURCE.get().context("missing launch source")?.release
+                && pins.matches_release(&release.manifest),
+            "release launch pins"
+        );
+        let directory = fs::openat2(
+            fs::CWD,
+            release_manifest::LIBEXEC,
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            fs::ResolveFlags::NO_SYMLINKS,
+        )?;
+        let b1 = fs::openat2(
+            &directory,
+            Binary::B1.name(),
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
+            Mode::empty(),
+            fs::ResolveFlags::BENEATH | fs::ResolveFlags::NO_XDEV | fs::ResolveFlags::NO_SYMLINKS,
+        )?;
+        let unit = unit_cgroup(&proc_text("/proc/self/cgroup")?, "supervisor")
+            .and_then(|path| actor_leaf::UnitCgroup::parse(&path))
+            .context("service cgroup")?;
+        let leaf = actor_leaf::prepare(&KernelTree, &unit, owner)
+            .map_err(|r| anyhow::anyhow!("actor leaf: {r:?}"))?;
+        Self::seal(leaf, b1.into(), pins, release, installation, owner)
+    }
+
     /// Seals a placement after checking the held B1 image against `pins` (length, SHA-256,
     /// fs-verity), the stage pins against the verified release, and the leaf as unborn.
     ///
@@ -406,7 +481,7 @@ impl SlotKernel for MainSlot {
     }
 
     fn verify_roster(&mut self) -> Result<()> {
-        crate::service::unix::bootstrap::verify_closed_roster()
+        crate::service::unix::bootstrap::verify_stripped_roster()
     }
 
     fn drain(
@@ -510,8 +585,8 @@ enum Custody {
 /// listener custodian (its installation lock and both name pins). It becomes the
 /// [`RegisteredPair`](crate::service::launch::registration::RegisteredPair)'s side, so the
 /// pair's cleanup retires `launch.sock` under that lock on success and refusal alike.
-pub(crate) struct Registration<'c> {
-    custody: &'c mut ListenerCustody,
+pub(crate) struct Registration {
+    custody: Arc<Mutex<ListenerCustody>>,
     connection: OwnedFd,
     /// Closed throughout Phase 1, then shared with the pair's watch and Phase 2 reader.
     window: Arc<Window>,
@@ -539,8 +614,9 @@ struct Accepted {
 }
 
 /// Retires both listener names under the custodian's lock; neither failure is swallowed.
-/// The callers have closed their listening descriptions first.
-fn retire_listeners(custody: &mut ListenerCustody) -> Result<()> {
+/// The registration listener is closed. The route closes its description on retirement.
+fn retire_listeners(custody: &Mutex<ListenerCustody>) -> Result<()> {
+    let mut custody = lock_until(custody, Instant::now() + DRAIN_WINDOW)?;
     let registration = custody
         .retire_registration()
         .context("launch.sock retirement");
@@ -548,7 +624,7 @@ fn retire_listeners(custody: &mut ListenerCustody) -> Result<()> {
     reap::join([registration, leaf])
 }
 
-impl<'c> Registration<'c> {
+impl Registration {
     /// Accepts the one registration connection for `born` on the held `launch.sock`
     /// listener: the peer is the birth child (`SO_PEERCRED` root and its PID,
     /// `SO_PEERPIDFD` the same task as the birth pidfd).
@@ -562,7 +638,7 @@ impl<'c> Registration<'c> {
     /// No such connection before the deadline, or any peer or metadata failure; the subtree
     /// is killed, its reap required and both listener names retired, and any cleanup
     /// failure is attached.
-    fn accept(custody: &'c mut ListenerCustody, listener: OwnedFd, born: Born) -> Result<Self> {
+    fn accept(custody: Arc<Mutex<ListenerCustody>>, listener: OwnedFd, born: Born) -> Result<Self> {
         let controller::Claimed {
             placement,
             mut child,
@@ -614,7 +690,7 @@ impl<'c> Registration<'c> {
         let accepted = reap::settle(accepted, || {
             drop(listener.take());
             let reaped = reap_held(placement.leaf.tree(), Owed::Born(&mut child));
-            reap::join([reaped, retire_listeners(&mut *custody)])
+            reap::join([reaped, retire_listeners(&custody)])
         })?;
         Ok(Self {
             custody,
@@ -730,7 +806,7 @@ fn registration_channel(
     Ok(window.channel(connection)?)
 }
 
-impl Side for Registration<'_> {
+impl Side for Registration {
     type Fd = OwnedFd;
 
     fn birth_launch_id(&self) -> [u8; 16] {
@@ -754,7 +830,7 @@ impl Side for Registration<'_> {
     /// registered pair leaves no name behind, so the next activation can bind again.
     fn retire_listener(&mut self) -> Result<()> {
         self.listener = None;
-        self.custody.retire_registration()
+        lock_until(&self.custody, Instant::now() + DRAIN_WINDOW)?.retire_registration()
     }
 
     fn receive(&mut self, kind: Kind) -> Result<Received<OwnedFd>> {
@@ -974,7 +1050,7 @@ impl Side for Registration<'_> {
         });
         self.actor_monitor = None;
         self.held_arxd = None;
-        reap::join([retired, retire_listeners(&mut *self.custody)])
+        reap::join([retired, retire_listeners(&self.custody)])
     }
 }
 
@@ -987,15 +1063,15 @@ impl Side for Registration<'_> {
 ///
 /// # Errors
 ///
-/// The activation is not eligible (production: always), the claim refused, or any
+/// The activation is not eligible, the claim refused, or any
 /// registration failure, with any cleanup or retirement failure attached.
-pub(super) fn register_launch<'c>(
-    custody: &'c mut ListenerCustody,
+pub(super) fn register_launch(
+    custody: Arc<Mutex<ListenerCustody>>,
     placement: Placement,
-) -> Result<RegisteredPair<Registration<'c>>> {
+) -> Result<RegisteredPair<Registration>> {
     crate::service::unix::bootstrap::require_actor_launch()?;
     let port = installed_launch_port().context("the launch slot is closed")?;
-    let listener = custody.bind_registration()?;
+    let listener = lock_until(&custody, Instant::now() + DRAIN_WINDOW)?.bind_registration()?;
     let born = match port.launch(placement) {
         controller::Reply::Born(born) => born,
         controller::Reply::Refused(refused) => {
@@ -1004,7 +1080,7 @@ pub(super) fn register_launch<'c>(
                 Ok(()) => anyhow::anyhow!("launch slot refused"),
                 Err(cleanup) => anyhow::anyhow!("launch slot refused; cleanup failed: {cleanup:#}"),
             };
-            return Err(reap::refusal(error, retire_listeners(&mut *custody)));
+            return Err(reap::refusal(error, retire_listeners(&custody)));
         }
     };
     // From here the registration's own guard (accept) and refusal (register) reap the
@@ -1038,8 +1114,8 @@ fn own_task_ids() -> Result<Vec<u32>> {
 /// monitors and the generation (the pair's side census), the supervisor's task roster (every
 /// task's root profile, groups, inherited filter and `supervisor` placement) and its fresh
 /// own placement. **Unverified on real hardware.**
-pub(crate) struct LivePair<'c> {
-    pair: Option<crate::service::launch::registration::RegisteredPair<Registration<'c>>>,
+pub(crate) struct LivePair {
+    pair: Option<crate::service::launch::registration::RegisteredPair<Registration>>,
     facts: PairFacts,
     /// pidfs identity of the birth child's original spawn-time pidfd.
     birth: (u64, u64),
@@ -1056,7 +1132,7 @@ pub(crate) struct LivePair<'c> {
     phase_two: bool,
 }
 
-impl<'c> LivePair<'c> {
+impl LivePair {
     /// Adopts a registered pair: its authenticated facts, the supervisor's own exact
     /// `supervisor` placement under the unit, and a pinned manager connection, then one full
     /// manager revalidation. Any failure cleans the pair up; a cleanup failure is returned
@@ -1066,7 +1142,7 @@ impl<'c> LivePair<'c> {
     ///
     /// Incoherent facts, an unexpected placement or a manager refusal.
     pub(crate) fn open(
-        mut pair: crate::service::launch::registration::RegisteredPair<Registration<'c>>,
+        mut pair: crate::service::launch::registration::RegisteredPair<Registration>,
         until: Instant,
     ) -> Result<Self> {
         let adopted = (|| -> Result<_> {
@@ -1149,7 +1225,7 @@ impl<'c> LivePair<'c> {
         let unit = expected.control_group.as_str();
         let checked = eligibility::bracket(Some(read), |state| {
             pair.side()?;
-            bracketed_roster(own_task_ids, |tid| {
+            let tids = bracketed_roster(own_task_ids, |tid| {
                 let status = proc_text(&format!("/proc/self/task/{tid}/status"))?;
                 let profile = supervisor_status(&status)
                     || (may_hold_setpcap(state, tid, main) && eligible_main_status(&status));
@@ -1161,6 +1237,7 @@ impl<'c> LivePair<'c> {
                     unit,
                 )
             })?;
+            ensure!(tids.contains(&main), "missing pinned supervisor main");
             ensure!(
                 proc_text("/proc/self/cgroup")? == format!("0::{unit}/supervisor\n"),
                 "supervisor placement"
@@ -1251,7 +1328,7 @@ impl<'c> LivePair<'c> {
 
     fn pair(
         &mut self,
-    ) -> Result<&mut crate::service::launch::registration::RegisteredPair<Registration<'c>>> {
+    ) -> Result<&mut crate::service::launch::registration::RegisteredPair<Registration>> {
         self.pair.as_mut().context("registered pair retired")
     }
 
@@ -1307,7 +1384,7 @@ fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
     }
 }
 
-impl PairAuthority for LivePair<'_> {
+impl PairAuthority for LivePair {
     fn facts(&self) -> PairFacts {
         self.facts
     }
@@ -1434,7 +1511,7 @@ impl PairAuthority for LivePair<'_> {
     }
 }
 
-impl Drop for LivePair<'_> {
+impl Drop for LivePair {
     fn drop(&mut self) {
         if let Err(error) = self.retire() {
             eprintln!("arxd: registered pair cleanup incomplete: {error:#}");

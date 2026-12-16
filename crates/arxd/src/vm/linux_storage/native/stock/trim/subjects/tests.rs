@@ -195,3 +195,30 @@ fn setpcap_permitted_only_on_original_eligible_main_never_effective() {
         &SERVICE_STATUS.replace("00000000000001c1", "00000000000000c1")
     ));
 }
+
+#[test]
+fn trim_rechecks_the_slot_around_both_thread_samples() {
+    let main = std::process::id();
+    let cell = eligibility::Cell::new(main);
+    let mut slot = eligibility::Slot::open(&cell, true).unwrap();
+    let permitted =
+        SERVICE_STATUS.replace("CapPrm:\t0000000000000000", "CapPrm:\t0000000000000100");
+    let inspect = |tid| {
+        bracket(Some(&cell), |state, pinned| {
+            supervisor_status(state, pinned, tid, &permitted)
+                .then_some(())
+                .ok_or(UNKNOWN)
+        })
+    };
+    inspect(main).unwrap();
+    assert!(inspect(main + 1).is_err());
+    assert!(
+        bracket(Some(&cell), |_, _| {
+            slot.begin().unwrap();
+            slot.close().unwrap();
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(inspect(main).is_err());
+}

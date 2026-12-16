@@ -1,6 +1,6 @@
 //! D2-2 C3 portable rules: latches, cutoffs, scoped operation contexts, `ARXAUTH1`
 //! framing and payloads, the per-lane role tables, placement and thread census, and the
-//! always-refused `issuer-ready` join.
+//! post-acknowledgement `issuer-ready` join.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -622,11 +622,33 @@ fn an_operation_must_carry_its_issuer_view_and_enrollment_none() {
     assert_eq!(grant_view(&grant), VIEW);
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
 #[test]
-fn the_actor_never_reaches_dispatch_while_publication_is_closed() {
-    let refused = join_issuer_ready().unwrap_err().to_string();
-    assert_eq!(
-        refused,
-        crate::service::launch::issuer_ready::PUBLICATION_CLOSED
-    );
+fn post_ack_retirement_wins_over_queued_traffic_and_success_preserves_the_frame() {
+    use std::{
+        io::{Read, Write},
+        os::{fd::AsFd, unix::net::UnixStream},
+    };
+    for lost in 0..=3 {
+        let (mut request, mut tx) = UnixStream::pair().unwrap();
+        let (control, control_tx) = UnixStream::pair().unwrap();
+        let (authority, auth_tx) = UnixStream::pair().unwrap();
+        tx.write_all(b"first").unwrap();
+        let peers = [tx, control_tx, auth_tx];
+        if let Some(socket) = peers.get(lost) {
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        let result = join_issuer_ready(request.as_fd(), control.as_fd(), authority.as_fd());
+        assert_eq!(result.is_ok(), lost == 3);
+        if result.is_ok() {
+            let mut bytes = [0; 5];
+            request.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"first");
+        }
+    }
 }

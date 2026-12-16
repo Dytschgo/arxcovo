@@ -105,7 +105,7 @@ impl TrimPolicy for StockTrimPolicy {
         verify_unit()?;
         manager.require_disabled(&TRIM_UNITS)?;
         subjects::bracket(
-            crate::service::launch::eligibility::stock(),
+            crate::service::linux_test_installed::launch::eligibility_source(),
             |state, main| {
                 let subjects = self.subjects.require_confined(state, main)?;
                 let scheduled = manager.trim_snapshot(&live.path)?;

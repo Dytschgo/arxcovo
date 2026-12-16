@@ -122,7 +122,7 @@ pub(super) fn qualify(
     sockopt::set_socket_passcred(listener, true)?;
     let (socket, peer) = accept_enrolled(listener, by, |socket| {
         sockopt::set_socket_passcred(socket, true)?;
-        LivePeer::authenticate(socket, &enrollment, owner, Some(scope.gid))
+        LivePeer::authenticate(socket, &enrollment, owner, Some(scope.gid), None)
     })?;
     require_cgroup(&cgroup, &enrollment.cgroup)?;
     let request = wire::Qualification {

@@ -16,9 +16,7 @@
 //! read-only source, so registration and every eligible observer agree on one
 //! authenticated snapshot of one activation.
 //!
-//! A production activation is never eligible: it publishes nothing, the absent source
-//! reads as `Closed`, and every census applies the strict closed predicate. [`stock`] is
-//! that absent source, named for the storage censuses that must keep it.
+//! Activations without a launch slot use the strict closed predicate.
 
 #![forbid(unsafe_code)]
 
@@ -83,7 +81,8 @@ pub(crate) trait EligibilitySink {
 }
 
 /// The activation a published slot belongs to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
     /// The manager's service invocation (`INVOCATION_ID`), 16 nonzero bytes.
     pub(crate) invocation: [u8; 16],
@@ -118,12 +117,7 @@ pub(crate) trait EligibilitySource {
     fn binding(&self) -> Option<Binding>;
 }
 
-/// The source of every stock census: none. Valid **only** because a stock activation is
-/// proven never eligible (`Entry::launch_eligible` is constant `false`, the production
-/// launch gate refuses and no stock entry publishes a slot); a census against it applies the
-/// strict closed predicate, so no thread may hold `CAP_SETPCAP`. The storage helper's
-/// censuses and its frozen wire keep this; an eligible activation's own observers use its
-/// published source instead.
+/// No slot was published. Never substitute this for unreadable published evidence.
 pub(crate) const fn stock() -> Option<&'static dyn EligibilitySource> {
     None
 }
@@ -258,7 +252,7 @@ pub(crate) fn bracket<T>(
     let Some(source) = source else {
         return census(State::Closed);
     };
-    let read = || -> Result<(Snapshot, Binding)> {
+    let read = || -> Result<(Snapshot, Binding, u32)> {
         let snapshot = source
             .word()
             .and_then(decode)
@@ -271,7 +265,9 @@ pub(crate) fn bracket<T>(
             snapshot.state != State::InTransition && source.main_live(),
             "eligibility in transition or main lost"
         );
-        Ok((snapshot, binding))
+        let main = source.main();
+        ensure!(main != 0, "eligibility main missing");
+        Ok((snapshot, binding, main))
     };
     let before = read()?;
     let result = census(before.0.state)?;

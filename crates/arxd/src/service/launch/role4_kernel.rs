@@ -292,8 +292,7 @@ impl Actor for Live {
         }
         let status = serve_registered(&link);
         link.invalidate();
-        // The provisional session always ends refused (C5 owns `issuer-ready`); the body
-        // still waits for the supervisor to close the registration channel.
+        // Session shutdown ends with the supervisor closing the registration channel.
         let ended = matches!(
             net::receive(&self.socket, Kind::MAX_LEN, 0, RecvFlags::empty()),
             Err(RecvError::Eof)

@@ -31,9 +31,9 @@ impl Profile {
     )]
     #[inline(never)]
     pub(crate) fn of_version(version: &[u8]) -> Result<Profile, Refuse> {
-        if eq(version, b"259.5-0ubuntu3") {
+        if eq(version, crate::pins::UBUNTU_VERSION) {
             Ok(Profile::Ubuntu2595)
-        } else if eq(version, b"262.1-1-arch") {
+        } else if eq(version, crate::pins::ARCH_VERSION) {
             Ok(Profile::Arch2621)
         } else {
             Err(Refuse::ManagerVersion)
@@ -78,8 +78,8 @@ impl Profile {
     #[inline(never)]
     pub(crate) fn manager_lang(self) -> &'static [u8] {
         match self {
-            Profile::Ubuntu2595 => b"LANG=C.UTF-8",
-            Profile::Arch2621 => b"LANG=en_US.UTF-8",
+            Profile::Ubuntu2595 => crate::pins::UBUNTU_LANG,
+            Profile::Arch2621 => crate::pins::ARCH_LANG,
         }
     }
 
@@ -91,8 +91,8 @@ impl Profile {
     #[inline(never)]
     pub(crate) fn manager_path(self) -> &'static [u8] {
         match self {
-            Profile::Ubuntu2595 => b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
-            Profile::Arch2621 => b"PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
+            Profile::Ubuntu2595 => crate::pins::UBUNTU_PATH,
+            Profile::Arch2621 => crate::pins::ARCH_PATH,
         }
     }
 }

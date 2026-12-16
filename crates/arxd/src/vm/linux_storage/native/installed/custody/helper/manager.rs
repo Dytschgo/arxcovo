@@ -271,6 +271,17 @@ pub(super) fn bootstrap_address(scope: Id) -> Result<SocketAddrUnix> {
     Ok(SocketAddrUnix::new_abstract_name(name.as_bytes())?)
 }
 
+/// First packet on the authenticated manager port, before writer requests.
+pub(super) fn send_eligibility(socket: &impl AsFd, by: Instant) -> Result<()> {
+    let (record, reader) = crate::service::linux_test_installed::launch::observer::export()?;
+    send_record(
+        socket,
+        &record,
+        reader.as_ref().map(AsFd::as_fd).as_slice(),
+        by,
+    )
+}
+
 pub(super) fn send_record<T: Serialize>(
     socket: &impl AsFd,
     record: &T,

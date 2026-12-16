@@ -799,7 +799,7 @@ fn cancelled_open_retires_its_listener_without_enrolling() {
     let listener = custody.bind().unwrap();
     let mut route = ActorRoute {
         listener: Some(listener),
-        custody,
+        custody: Arc::new(Mutex::new(custody)),
         cfg: config(),
         clock: clock(),
     };

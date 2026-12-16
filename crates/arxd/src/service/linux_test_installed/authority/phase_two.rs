@@ -64,8 +64,7 @@ impl SupervisorSide for Bridge<'_, '_> {
     fn recheck(&mut self, cutoff_ms: u64) -> Result<()> {
         let until = self.session.cutoff(cutoff_ms)?;
         self.session.live(until)?;
-        self.route
-            .custody
+        super::lock_until(&self.route.custody, until)?
             .verify_enrollment(&self.session.enrollment)?;
         let pair = self
             .session
@@ -342,7 +341,7 @@ impl ActorRoute {
         stop: &AtomicBool,
         until: Instant,
     ) -> Result<()> {
-        self.custody.verify_enrollment(&p.enrollment)?;
+        super::lock_until(&self.custody, until)?.verify_enrollment(&p.enrollment)?;
         let pair = p.pair.as_ref().context("registered pair retired")?;
         let valid = self.still_valid(pair, deployment, stop, until);
         ensure!(Instant::now() < until, "issuer-ready cutoff");
@@ -364,7 +363,7 @@ impl ActorRoute {
         let control = p.control.take().context("control lane retired")?;
         let published = Published {
             peer: request.peer_fd()?,
-            root: self.custody.installed_root()?,
+            root: super::lock_until(&self.custody, until)?.installed_root()?,
             pin: p.enrollment.pin()?,
             record: p.enrollment.bytes(),
             enrolled: p.enrolled.clone(),

@@ -113,13 +113,14 @@ impl TrimSubjects {
         self.require_processes(|others| {
             require_proc(service.as_fd())?;
             let stat = fs::fstat(&service).map_err(|_| UNKNOWN)?;
-            let service = (
-                (stat.st_dev, stat.st_ino),
-                cgroup.clone(),
-                require_threads(service.as_fd(), Some(&cgroup), |tid, status| {
-                    supervisor_status(state, main, tid, status)
-                })?,
-            );
+            let threads = require_threads(service.as_fd(), Some(&cgroup), |tid, status| {
+                supervisor_status(state, main, tid, status)
+            })?;
+            let main_name = CString::new(std::process::id().to_string()).map_err(|_| UNKNOWN)?;
+            if !threads.0.contains_key(&main_name) {
+                return Err(UNKNOWN);
+            }
+            let service = ((stat.st_dev, stat.st_ino), cgroup.clone(), threads);
             let mut snapshot = BTreeMap::new();
             for process in others {
                 let fd = process.process.as_fd();
@@ -158,8 +159,7 @@ fn supervisor_status(state: State, main: u32, tid: u32, status: &str) -> bool {
             && bootstrap::eligible_main_status(status))
 }
 
-/// Stock activation remains permanently closed until the launch join. An
-/// eligible activation must supply the authenticated slot for the whole bracket.
+/// An eligible activation supplies its authenticated slot for the whole bracket.
 pub(super) fn bracket<T>(
     source: Option<&dyn EligibilitySource>,
     read: impl FnOnce(State, u32) -> Result<T, NativeRefusal>,

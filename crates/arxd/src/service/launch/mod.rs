@@ -1,11 +1,4 @@
-//! ADR 0101 M1 fixed child launch: dormant D2-2 PR C1 packaging.
-//!
-//! This module holds only the parts that need no launch authority: the canonical launch
-//! closure, the typed deployment tuple the private stage carries, and the M1 cgroup
-//! custody. Nothing here spawns, registers, binds a listener or opens TEST. The production
-//! launch gate (`unix::bootstrap::require_actor_launch`) stays closed and the stock P0
-//! refusal stays ahead of both listeners. The controller, B1 and Role 4 bodies, registration
-//! and exec monitors belong to C2.
+//! ADR 0101 M1 launch closure, placement, controller and registration.
 #![forbid(unsafe_code)]
 
 pub(crate) mod actor_leaf;

@@ -108,6 +108,13 @@ struct Bound {
 }
 
 impl HostStorageProducers {
+    /// Before the first clone, require the actual private root provisioning
+    /// endpoint and invocation. This consumes no packet or stage. P0 still
+    /// authenticates the endpoint again and verifies every role and pin.
+    pub(crate) fn launch_capable() -> bool {
+        Activation::open().is_ok()
+    }
+
     pub(crate) fn stock(
         profile: &ProfilePins,
         pins: &StageCustodyPins,
@@ -135,12 +142,14 @@ impl HostStorageProducers {
         };
         let record = descriptors.pop().ok_or(UNCONFIRMED)?;
         let writer_manager = descriptors.pop().ok_or(UNCONFIRMED)?;
-        manager::root_peer(&writer_manager)?;
         let bound: Bound = serde_json::from_slice(&sealed_bytes(&record, 16_384)?)?;
         ensure!(
             bound.authority_revision == pins.authority_revision && bound.boot == profile.boot,
             UNCONFIRMED
         );
+        let manager_peer = manager::root_peer(&writer_manager)?;
+        manager::send_eligibility(&writer_manager, by)?;
+        manager_peer.check()?;
         let provisioning = LiveProvisioning {
             boot: bound.boot,
             hard_bound: Some(HardBound {

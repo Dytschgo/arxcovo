@@ -111,6 +111,10 @@ impl StagedDeployment {
         &self.storage
     }
 
+    pub(super) fn stage_directory(&self) -> Result<&std::path::Path> {
+        self.layout.config().parent().context("config parent")
+    }
+
     pub(crate) fn stage(&self) -> &PrivateStage {
         &self.stage
     }

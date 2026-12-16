@@ -53,7 +53,7 @@ fn identity(file: &File) -> Result<Identity> {
     })
 }
 
-fn same_name(parent: &File, name: &str, held: &File) -> Result<()> {
+pub(super) fn same_name(parent: &File, name: &str, held: &File) -> Result<()> {
     let named = open(parent, name, PIN)?;
     let held_id = identity(held)?;
     ensure!(
@@ -130,7 +130,7 @@ fn require_root_ancestor(file: &File) -> Result<()> {
     require_ungranted_dir(file)
 }
 
-fn root_ancestry(path: &Path) -> Result<Vec<File>> {
+pub(super) fn root_ancestry(path: &Path) -> Result<Vec<File>> {
     ensure!(path.is_absolute(), "protected path is not absolute");
     let root: File = fs::open("/", DIR | NO_FOLLOW, Mode::empty())?.into();
     require_root_ancestor(&root)?;
@@ -236,7 +236,7 @@ pub(crate) fn record_acl(owner: u32) -> [u8; 44] {
     Acl::Record.entries(owner)
 }
 
-fn verify_ancestry(path: &Path, held: &[File]) -> Result<()> {
+pub(super) fn verify_ancestry(path: &Path, held: &[File]) -> Result<()> {
     let named = root_ancestry(path)?;
     ensure!(
         held.len() == named.len(),

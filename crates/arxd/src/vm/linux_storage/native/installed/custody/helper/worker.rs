@@ -45,6 +45,7 @@ pub(super) struct Bootstrap {
     pub(super) owner: (u32, u32),
     pub(super) scope: ScopeRecord,
     pub(super) supervisor: PeerRecord,
+    pub(super) eligibility: crate::service::linux_test_installed::launch::observer::Record,
     pub(super) workspace: (u64, (u32, u32), u64),
     pub(super) anchor: String,
     pub(super) runtime: Option<RuntimePin>,
@@ -86,11 +87,11 @@ fn run() -> Result<()> {
     connect(&startup, &manager::bootstrap_address(selected)?)?;
     let manager = manager::root_peer(&startup)?;
     let by = Instant::now() + STARTUP;
-    let (boot, mut fds): (Bootstrap, _) = manager::receive_record(&startup, &manager, 5, by)?;
+    let (boot, mut fds): (Bootstrap, _) = manager::receive_record(&startup, &manager, 6, by)?;
     let scope: ClaimScope = boot.scope.into();
     let invocation = std::env::var("INVOCATION_ID")?;
     ensure!(
-        boot.version == 1
+        boot.version == 2
             && owner == boot.owner
             && scope.id == selected
             && scope_gid == scope.gid
@@ -98,6 +99,9 @@ fn run() -> Result<()> {
             && invocation == hex::encode(boot.helper),
         UNCONFIRMED
     );
+    let eligibility = boot
+        .eligibility
+        .receive(&mut fds, 4 + usize::from(boot.runtime.is_some()))?;
     let runtime = match boot.runtime {
         Some(pin) => {
             let fd = fds.pop().ok_or(UNCONFIRMED)?;
@@ -135,7 +139,7 @@ fn run() -> Result<()> {
     )?;
     sockopt::set_socket_passcred(&socket, true)?;
     connect(&socket, &manager::address(boot.challenge)?)?;
-    let service = LivePeer::authenticate(&socket, &supervisor, (0, 0), None)?;
+    let service = LivePeer::authenticate(&socket, &supervisor, (0, 0), None, eligibility.as_ref())?;
     manager.check()?;
     let qualification = wire::Qualification {
         supervisor: supervisor.invocation,
