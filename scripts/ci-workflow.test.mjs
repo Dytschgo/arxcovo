@@ -489,6 +489,9 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --locked --release --package arxcovo-b1 --target x86_64-unknown-linux-musl
 b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
 python3 -I -B tools/ci/entry_verify/verify_entry.py "$b1" --allow-gate-write-symbol ARX_ENTRY_ROLE_GATE --gated-symbol arx_b1_role3_entry --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3
+digest="$(sha256sum < "$b1")"
+bytes="$(stat -c %s -- "$b1")"
+printf 'PASS release arxcovo-b1 ELF64 x86-64 static PIE SHA-256 %s bytes=%s\\n' "\${digest%% *}" "$bytes"
 python3 -I -B - "$b1" <<'PY'
 import subprocess, sys
 image, abi = sys.argv[1], "--unit-abi=d2-2"
@@ -523,15 +526,20 @@ test('the Linux Rust job builds the static B1 attestor, audits its entry with th
   const head = "      - name: Build, audit and smoke-test the static B1 attestor entry\n        if: runner.os == 'Linux'\n";
   const build = '          cargo build --locked --release --package arxcovo-b1 --target x86_64-unknown-linux-musl\n';
   const gate = ' --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3\n';
+  const digest = '          digest="$(sha256sum < "$b1")"\n';
+  const size = '          bytes="$(stat -c %s -- "$b1")"\n';
   const accepted = '          cases = ((["arxcovo-b1", abi], {}, 7),';
   const strict = '          set -euo pipefail\n';
-  for (const needle of [head, build, gate, accepted, strict]) assert.ok(workflow.includes(needle), needle);
+  for (const needle of [head, build, gate, digest, size, accepted, strict]) assert.ok(workflow.includes(needle), needle);
   for (const mutated of [
     workflow.replace(head, head.replace("runner.os == 'Linux'", "runner.os == 'macOS'")),
     workflow.replace(build, build.replace('--locked ', '')),
     workflow.replace(build, build.replace(' --release', '')),
     workflow.replace(gate, ' --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:4\n'),
     workflow.replace(gate, '\n'),
+    workflow.replace(digest, ''),
+    workflow.replace(size, ''),
+    workflow.replace('"${digest%% *}" "$bytes"', '"unknown" "$bytes"'),
     workflow.replace(accepted, '          cases = ((["arxcovo-b1", abi], {}, 3),'),
     workflow.replace(accepted, '          cases = ((["arxcovo-b1", abi], {}, 0),'),
     workflow.replace(strict, ''),
@@ -876,6 +884,9 @@ test('Rust retains every native, Python and package validation with exact comman
           cargo build --locked --release --package arxcovo-b1 --target x86_64-unknown-linux-musl
           b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
           python3 -I -B tools/ci/entry_verify/verify_entry.py "$b1" --allow-gate-write-symbol ARX_ENTRY_ROLE_GATE --gated-symbol arx_b1_role3_entry --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3
+          digest="$(sha256sum < "$b1")"
+          bytes="$(stat -c %s -- "$b1")"
+          printf 'PASS release arxcovo-b1 ELF64 x86-64 static PIE SHA-256 %s bytes=%s\\n' "\${digest%% *}" "$bytes"
           python3 -I -B - "$b1" <<'PY'
           import subprocess, sys
           image, abi = sys.argv[1], "--unit-abi=d2-2"
