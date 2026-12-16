@@ -35,7 +35,9 @@ rejecting start preflight option S2. These two labels are unrelated to the 2026-
 capability options S1 and S2 above. On 2026-12-16 the owner approved
 [Option B03-1](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16):
 the single-use `launch.sock` is retired right after record 9, so a crash after P3 leaves
-only `actor.sock` behind.
+only `actor.sock` behind. Also on 2026-12-16 the owner approved
+[D2 Option 2-A](#sentinel-guest-sizing--option-2-a-2026-12-16): the Sentinel guests are
+pinned at 4 vCPU / 8 GiB, replacing 8 vCPU / 32 GiB.
 
 ## Decision
 
@@ -1386,6 +1388,33 @@ cold-start and listener-ownership rows in [Acceptance](#acceptance). The
 unaffected. The installed crash and restart cases remain **unverified on real hardware**,
 and this decision grants no authority to run anything on Sentinel and no root authority.
 
+###### Sentinel guest sizing — Option 2-A (2026-12-16)
+
+Dylan decided on 2026-12-16 (**D2, Option 2-A**) that the Sentinel shipping-trace and
+qualification Arch guest and the `LH-07`/`LH-08` test VM use **4 vCPU / 8 GiB**, to fit
+Sentinel's host memory while preserving the owner reserve. This replaces the earlier
+8 vCPU / 32 GiB pin in [Acceptance](#acceptance). It is unrelated to the
+[Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16).
+
+- **Unchanged.** Linux 6.18, `systemd 262.1-1-arch`, `filesystem 2025.10.12-1`,
+  `LANG=en_US.UTF-8`, the closed
+  [two-profile systemd table](#two-profile-systemd-table-2026-12-14), the two builds in
+  separate boots, the outside-guest QEMU trace, the Option 2 shipping credential-history
+  gate, the [Path A](0088-homelab-agent-sudo-via-secret-cards.md) rules and the owner's
+  RAM and CPU reserve.
+- **Unresolved capacity assertion.** The real deployment check subtracts its 16 GiB owner
+  reserve from the `MemAvailable` it reads inside the guest
+  (`crates/arxd/src/service/linux_test_installed/native/deployment.rs`). An 8 GiB guest
+  therefore has no spare RAM. The [Acceptance](#acceptance) requirement of at least 3 GiB
+  after that subtraction cannot pass, and checks that need spare RAM, such as VM create
+  and start admission, refuse. The CPU requirement still passes, with exactly 2 CPUs after
+  halving. This decision does not waive, lower, stub or override the RAM requirement. Rows
+  that depend on it stay unpassed until the owner decides how to resolve the conflict.
+
+All installed Linux, Sentinel, KVM, `LH-07` and `LH-08` paths remain **unverified on real
+hardware**. This decision grants no authority to run anything on Sentinel and no root
+authority.
+
 ###### D2-3 qualification record (2026-12-15)
 
 All seven items passed on **one frozen commit**, `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`
@@ -2109,8 +2138,10 @@ option C above.* The rows below no longer run on a GitHub-hosted larger runner, 
 provisioning is no longer a dependency. The guest, build and capacity requirements below
 stay binding for the deferred Linux hardware qualification on Sentinel. The originally
 specified host was a GitHub-hosted Ubuntu 24.04 x64 larger runner (16 vCPU / 64 GB) with
-QEMU system emulation; stock `ubuntu-24.04` is too small for this guest. Pin the Arch guest to **8 vCPU and 32 GiB RAM**
-(`-smp 8 -m 32G`) and Linux 6.18. *Amended 2026-12-14:* the earlier pin named systemd v258
+QEMU system emulation; stock `ubuntu-24.04` was too small for the guest as then sized. Pin
+the Arch guest to **4 vCPU and 8 GiB RAM** (`-smp 4 -m 8G`) and Linux 6.18
+([Option 2-A, 2026-12-16](#sentinel-guest-sizing--option-2-a-2026-12-16)).
+*Amended 2026-12-14:* the earlier pin named systemd v258
 as PID 1, which matches no row of the closed
 [two-profile systemd table](#two-profile-systemd-table-2026-12-14). The guest's own PID 1
 must match row 2 exactly: Arch `systemd 262.1-1` (with its matching `systemd-libs`) reporting Manager
@@ -2126,6 +2157,8 @@ to 2 vCPU, 2 GiB guest RAM and 1 GiB overhead. In the Arch guest record actual
 `available_parallelism` and `MemAvailable`; assert the real deployment check sees
 at least 2 CPUs after halving and at least 3 GiB after subtracting 16 GiB. Fail on
 lower effective capacity. Do not stub or override `native/deployment.rs:138–168`.
+*Open since 2026-12-16:* the 8 GiB guest cannot meet the RAM half of this requirement
+([unresolved capacity assertion](#sentinel-guest-sizing--option-2-a-2026-12-16)).
 [GitHub larger-runner specifications](https://docs.github.com/en/actions/reference/runners/larger-runners)
 
 Run the generated M1 service profile, cgroup v2, real UIDs and shared-GID negative
