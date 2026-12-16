@@ -285,10 +285,20 @@ fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode
     let groups = exactly(&initial, "Groups:").context("missing service supplementary groups")?;
     // The sealed `DONTFORK` snapshot and the slot exist before the first clone.
     let slot = if eligible {
-        Some(entry.launch_slot(main, verified)?)
+        entry.launch_slot(main, verified).ok()
     } else {
         None
     };
+    // A failed TEST slot must not gate ordinary startup. As with a monitor
+    // denial, prove the main TID is closed before cloning any worker.
+    if eligible && slot.is_none() {
+        strip_setpcap(bound, || entry.profile(), |expected| entry.set(expected))?;
+        eligible = false;
+        ensure!(
+            main_status(&entry.status(main)?, bound, false),
+            "main thread credentials after launch slot failure"
+        );
+    }
     let (serve, finish) = match slot {
         Some(LaunchSlot { serve, finish }) => (Some(serve), Some(finish)),
         None => (None, None),

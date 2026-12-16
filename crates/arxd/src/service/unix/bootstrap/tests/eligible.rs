@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 struct Seam {
     main: Pid,
     deny_monitor: bool,
+    fail_slot: bool,
     events: Arc<Mutex<(Vec<String>, Option<Pid>)>>,
     written: Arc<Mutex<Vec<(Pid, CapabilitySets)>>>,
 }
@@ -17,6 +18,7 @@ impl Seam {
         Self {
             main: gettid(),
             deny_monitor,
+            fail_slot: false,
             events: Arc::default(),
             written: Arc::default(),
         }
@@ -82,6 +84,9 @@ impl Entry for Seam {
     }
     fn status(&self, tid: Pid) -> Result<String> {
         let sets = self.sets(tid);
+        if self.fail_slot && tid == self.main && !sets.permitted.contains(CapabilitySet::SETPCAP) {
+            self.record("closed status");
+        }
         Ok(CLOSED_STATUS
             .replace(
                 "CapPrm:\t00000000000000c1",
@@ -92,7 +97,8 @@ impl Entry for Seam {
                 &format!("CapEff:\t{:016x}", sets.effective.bits()),
             ))
     }
-    fn enter(&self, _: Rights, _: Verified) -> ExitCode {
+    fn enter(&self, rights: Rights, _: Verified) -> ExitCode {
+        assert_eq!(rights, Rights::Standard);
         self.record("enter");
         ExitCode::Clean
     }
@@ -106,6 +112,7 @@ impl Entry for Seam {
     fn launch_slot(&self, main: Pid, _: Verified) -> Result<LaunchSlot> {
         self.record("slot");
         assert_eq!(self.roster()?, [main], "the slot exists before any clone");
+        ensure!(!self.fail_slot, "synthetic slot failure");
         let (done, ended) = sync_channel(1);
         let me = self.clone();
         Ok(LaunchSlot {
@@ -162,6 +169,30 @@ fn a_perf_denial_strips_p8_before_the_clone_and_builds_no_slot() {
             "main:arm",
             "main:set Ec1 Pc1",
             "worker:set Ec1 Pc1",
+            "worker:enter",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_launch_slot_proves_closed_before_ordinary_entry() {
+    let mut entry = Seam::new(false);
+    entry.fail_slot = true;
+    assert_eq!(
+        handoff(SERVICE_MASK, verified(), entry.clone()).unwrap(),
+        ExitCode::Clean
+    );
+    assert_eq!(
+        entry.events(),
+        [
+            "main:set Ec1 P1c1",
+            "main:seccomp",
+            "main:arm",
+            "main:slot",
+            "main:set Ec1 Pc1",
+            "main:closed status",
+            "worker:set Ec1 Pc1",
+            "main:closed status",
             "worker:enter",
         ]
     );

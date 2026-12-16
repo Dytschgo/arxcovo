@@ -368,7 +368,7 @@ pub(crate) mod native {
             ActorPhase, ActorSide, ActorView, Bound, Channel, Credentials, RoleId, birth_id,
         },
         service::linux_test_installed::{
-            authority::decode_enrolled,
+            authority::{PROVISIONAL, decode_enrolled},
             clock::{KernelClock, PairedClock},
             peer::{
                 EXCHANGE_LIMIT, OperationContext, join_issuer_ready,
@@ -638,7 +638,13 @@ pub(crate) mod native {
             gid: facts.supervisor.gid,
         };
         phase.answer(&mut ready, supervisor)?;
-        join_issuer_ready(stream.as_fd(), control.as_fd(), authority.as_fd())?;
+        join_issuer_ready(
+            stream.as_fd(),
+            control.as_fd(),
+            authority.as_fd(),
+            link.revocation().as_ref(),
+            Instant::now() + PROVISIONAL,
+        )?;
         link.revalidate(Instant::now() + IO_DEADLINE)?;
         link.check_pidfd(authority_peer.as_fd())?;
         let issuer = ready.issuer.take().context("issuer not open")?;

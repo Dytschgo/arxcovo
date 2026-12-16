@@ -156,6 +156,20 @@ pub(super) fn fresh(_: &[u8; 32]) -> bool {
     false
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+impl ConfigFixture {
+    pub(in crate::service) fn private_stage(&self) -> super::super::PrivateStage {
+        stage(self, &set(None, |_, _| {}));
+        let parsed = read(self, &fresh).unwrap().unwrap();
+        flock(self.parent.as_fd(), libc::LOCK_UN).unwrap();
+        super::super::PrivateStage(parsed)
+    }
+}
+
 #[test]
 fn stage_reads_one_coherent_generation() {
     let pair = ConfigFixture::new();
