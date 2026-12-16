@@ -1,8 +1,9 @@
 # Installed Linux TEST stage manifest schema (private package source)
 
-Status: **schema, not a staged set.** The protected private U installer writes
-the real files; the daemon never writes `/etc`. The reader and its strict
-validation are `service/native/linux_test_selection/stage.rs`. Every row is
+The private Linux x86-64 package entry `arxd linux-test-stage-install`
+writes a v4 set. Ordinary daemon startup never stages files. The reader lives
+in `service/native/linux_test_selection/stage.rs` and the installer in
+`stage/install.rs`. Sentinel, live systemd and installed Linux paths remain
 **unverified on real hardware**.
 
 ## Stage set
@@ -29,26 +30,89 @@ Hashes are lowercase, nonzero hex. A `Pin` is `{length, sha256}`.
 
 Each file binds the next by length and digest. A partial set refuses, and an
 absent set is "no stage". Startup with an inactive selection reads no private
-stage. The host, release and preparation records all require version 3
-together (ADR 0101 M1). A mixed set, or any version-1 or version-2 record,
-refuses; the installer must stage the whole set again.
+stage. Host, release and preparation must all have version 4. A mixed set
+or a record from any earlier version refuses.
 
-The private U installer publishes the set under the same parent's exclusive
-writer lock, using this order:
+## Private installer contract
 
-1. private temporaries;
-2. rights check;
-3. sync;
-4. checked renames;
-5. parent sync;
-6. readback;
-7. the preparation, published last.
+The entry takes no arguments or path overrides. It requires real and effective
+UID and GID zero and verifies the installed running image and all three
+`release.sha256` entries. It measures the existing
+`/usr/local/libexec/arxcovo/arxd` and never replaces a binary. Sentinel root
+operations remain under Path A.
+
+The package provides `/etc/arxcovo/linux-test-input` beside the inventory.
+Both directories must already be root:root `0700`, with no access or default
+POSIX ACL. Use the five names above inside the input directory, with the
+same file protections and byte limit as the outputs. Supply candidate and
+distribution verbatim. For each of the other three JSON objects, supply
+all fields **except** the following installer-owned fields. Including one
+of them, even with a null value, fails validation.
+
+| Input | Fields filled by the installer |
+| --- | --- |
+| Host | `distribution`, `assets.launch_closure`, `assets.p0_manager`, `assets.writer_manager`, `guest.publisher` |
+| Release | `candidate`, `host`, `expected_elf`, `recovery_key`, `public_preimage` |
+| Preparation | `release`, `candidate_sha256`, `nonce`, `invocation`, `boot`, `public_preimage` |
+
+### Stop before replace and publish last
+
+1. The package must first stop `arxd.service`, `arxcovo-p0-manager.service`
+   and `arxcovo-writer-manager.service`. The installer requires all three
+   units loaded, inactive and dead with a successful result, no queued job
+   and zero main and control PIDs. It checks each fixed cgroup under the
+   verified cgroup v2 `system.slice`. An existing group must have empty
+   `cgroup.procs` and `populated 0` in `cgroup.events`, covering descendants.
+   Only an absent final group under the verified slice counts as removed.
+   Failure to establish any stop or emptiness condition leaves every file
+   unchanged.
+2. With exclusive locks on the input and config directories, validate the
+   chain, inactive public preimage, old targets and recovery custody before
+   mutation. Remove and sync away any previous preparation first.
+3. Install the two manager units, `arxcovo.slice`,
+   `arxcovo-writer-provision.socket` and `arxcovo-writer-provision@.service`
+   in root:root `0755` `/etc/systemd/system`. The socket keeps `Accept=yes`
+   and its matching per-connection provisioner. For each workload and
+   designated probe scope, render `arxcovo-linux-test-quota-observer-{scope}.service`,
+   `arxcovo-linux-test-quota-observer-bound-{scope}.service` and
+   `arxcovo-linux-test-writer-{scope}.service`. Use the 32 lowercase hex
+   digits of the scope id, the owner UID and GID and that scope's claim GID.
+   Set `ARXCOVO_OBSERVER_SCOPE` in both observer units and `ARXCOVO_WRITER_SCOPE`
+   in the writer unit to those same 32 hex digits. All three use `arxcovo.slice`.
+   Verify the length and SHA-256 of each
+   installed `0644` unit against the embedded package or rendered bytes.
+4. Keep the input lock and release the config lock for daemon startup.
+   Reload systemd and start both managers before starting `arxd.service`.
+   Reacquire the exclusive config lock and recheck directories, units,
+   custody, inventory and inactive selection. Bind the preparation to the
+   new running service invocation, current boot and a fresh random nonce.
+5. Under that parent lock publish candidate, distribution, host and release
+   in order. For every file create an exclusive no-follow temporary, check
+   ownership, mode, link count and ACL, write and fsync, check the names,
+   rename atomically, sync the parent and read back. Compare all four files
+   again and recheck the invocation before publishing preparation last by
+   the same protocol. A failure after withdrawal and before that rename
+   leaves no usable preparation. Retrying requires the stopped state again.
+
+### Recovery custody
+
+The installer creates a 32-byte random Ed25519 seed once at
+`/etc/arxcovo/linux-test-recovery.seed`, outside the stage set. It requires
+a root:root single-link regular file, mode `0400`, no access ACL and exact
+length. The installer never overwrites this file and zeroizes seed buffers
+on drop. An existing release requires a matching stored key. Missing,
+mismatched, zero or malformed custody refuses. Only the lowercase hex of the
+32-byte raw public key enters the release. The recovery owner signs the
+domain-separated exact payload used by `ReadbackRequest::verify`.
+No private key belongs in a template, command line, log or deployment record.
+
+## Output records
 
 ### `linux-test-release.json`
 
 | Field | Rule |
 | --- | --- |
-| `version` | `3` |
+| `version` | `4` |
 | `transaction`, `deployment` | 16-byte ids |
 | `candidate`, `host` | `Pin` of those files |
 | `expected_elf` | SHA-256 of the measured non-test `arxd` ELF; also the Role 4 image of `assets.launch_closure` |
@@ -63,7 +127,7 @@ writer lock, using this order:
 
 | Field | Rule |
 | --- | --- |
-| `version`, `purpose` | `3`, `"prepare"` |
+| `version`, `purpose` | `4`, `"prepare"` |
 | `transaction`, `deployment` | equal the release's |
 | `release` | `Pin` of the release file |
 | `candidate_sha256` | the candidate file digest |
@@ -77,7 +141,7 @@ writer lock, using this order:
 
 | Field | Rule |
 | --- | --- |
-| `version`, `deployment`, `host`, `enrollment_generation` | `3`, ids, nonzero generation |
+| `version`, `deployment`, `host`, `enrollment_generation` | `4`, ids, nonzero generation |
 | `distribution` | `Pin` of the distribution file |
 | `identities.owner_uid`, `identities.owner_gid` | nonzero; equal the candidate's |
 | `identities.service_unit` | `"arxd.service"` |
@@ -85,6 +149,9 @@ writer lock, using this order:
 | `identities.roles` | exactly `qualifier, guest, storage, observer, watchdog`, each once |
 | `assets.{qemu,seabios,ovmf_code,bootstrap,b1_attestor}` | `{length > 0, sha256, verity_sha256}`; `b1_attestor` is the static `arxcovo-b1` image |
 | `assets.{qualifier_closure,guest_closure}` | 32-byte hex |
+| `assets.p0_manager` | `ManagerPin` with `sha256` equal to the measured release ELF and numeric `capability_bounding_set` 524293 (`0x80005`, CAP_CHOWN, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) |
+| `assets.writer_manager` | `ManagerPin` with the same ELF `sha256` and numeric `capability_bounding_set` 524292 (`0x80004`, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) |
+| `assets.publisher`, `guest.publisher` | The identical strict `PublisherPin` below. The installer copies the supplied assets pin into the standalone publisher's guest view |
 | `assets.launch_closure` | the canonical launch closure below over `assets.b1_attestor.sha256` and the release's `expected_elf` |
 | `golden.recipe` | 32-byte hex |
 | `golden.template`, `golden.generation` | 16-byte ids |
@@ -95,6 +162,26 @@ writer lock, using this order:
 | `storage_profile`, `workload` | the staged role, quota and workload pins in the stage profile schema |
 | `custody`, `guest` | required v2 objects defined in [ADR 0100's private-stage pins](../../../docs/adr/0100-linux-test-v1-composition-and-userspace-producers.md#private-stage-pins-step-3c-1) |
 | `policy.{workload,network,hierarchy}` | 32-byte hex |
+
+### PublisherPin
+
+`PrivateStage::publisher_pins()` returns the same type as the standalone
+guest publisher's `guest_config::Pins`. Both views are mandatory and must
+compare equal. All fourteen fields are required. Unknown fields refuse.
+
+| Fields | Rule |
+| --- | --- |
+| `binary`, `service`, `socket`, `kernel`, `initramfs`, `resolver` | Six nonzero lowercase SHA-256 hex strings for the publisher executable, service, socket, probe boot files and resolver view |
+| `agents` | Up to 32 exact service or scope unit names of at most 128 bytes |
+| `cpus` | Nonempty CPU selection string up to 256 bytes |
+| `tasks`, `inodes`, `external_overhead` | Unsigned 64-bit values. Tasks and inodes must be positive |
+| `management`, `lan`, `lan6` | Distinct management and LAN IPv4 witnesses outside the guest subnet, and a native IPv6 LAN witness, subject to the publisher address checks |
+
+The reviewed private package supplies these pins. The standalone publisher
+checks the deployed images and units. Its binary stays outside the three-entry
+release manifest.
+
+### Storage provisioning
 
 Provision the enrolled outer Btrfs directory with root as owner, the installing
 owner’s primary group as group, and mode `0750`. Its only entries are the two

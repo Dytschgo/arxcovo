@@ -7,6 +7,7 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Guest {
+    pub(super) publisher: super::PublisherPin,
     asset_anchor: PinnedDirectory,
     leaves: Leaves,
     launcher_argv: Vec<String>,
@@ -33,7 +34,8 @@ struct NetworkNamespace {
 
 impl Guest {
     pub(super) fn coherent(&self) -> bool {
-        self.asset_anchor.coherent()
+        self.publisher.valid()
+            && self.asset_anchor.coherent()
             && [
                 &self.leaves.qemu,
                 &self.leaves.seabios,
@@ -68,7 +70,7 @@ impl super::super::PrivateStage {
             paths::ArtifactPin,
         };
         let guest = &self.0.host_pins.guest;
-        let a = self.0.host_pins.assets;
+        let a = &self.0.host_pins.assets;
         let pins = self.custody_pins();
         let (anchor, runtime) = (self.storage_roles().1, self.storage_roles().2);
         let (vcpus, ram, overhead, ..) = self.workload();
