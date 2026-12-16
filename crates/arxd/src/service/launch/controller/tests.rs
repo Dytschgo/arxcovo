@@ -175,7 +175,7 @@ fn stopping_test_closes_the_eligible_slot_before_ordinary_return() {
             let selection = Arc::new(InstalledLinuxSelection::default());
             let mut entry = InstalledControlEntry::new(
                 selection.clone(),
-                Default::default(),
+                std::path::PathBuf::new(),
                 Arc::new(|_, _, _| None),
                 Arc::new(|_| None),
             );
