@@ -373,7 +373,7 @@ impl Setup {
         Ok(plan)
     }
 
-    fn outbox(&self, op: Id) -> Result<OutboxRecord> {
+    pub(in crate::vm) fn outbox(&self, op: Id) -> Result<OutboxRecord> {
         let rows = self.ctrl.installed_pending_outbox(&self.scope)?;
         Ok(*rows.iter().find(|r| r.operation_id == op).expect("row"))
     }
@@ -390,7 +390,12 @@ impl Setup {
         })
     }
 
-    fn admit_run(&self, action: Action, vm_id: Id, key: u8) -> Result<InstalledRunPlan> {
+    pub(in crate::vm) fn admit_run(
+        &self,
+        action: Action,
+        vm_id: Id,
+        key: u8,
+    ) -> Result<InstalledRunPlan> {
         let (c, sc, req) = (&self.ctrl, &self.scope, self.run_req(action, vm_id, key));
         let admit = || c.installed_admit_start_stop(sc, &req, |_| Ok(()));
         let InstalledRunAdmission::Fresh(plan) = admit()?.expect("admit") else {
@@ -466,7 +471,7 @@ impl Setup {
     }
 }
 
-fn settle(
+pub(in crate::vm) fn settle(
     vm_id: Id,
     plan: &InstalledRunPlan,
     kind: OutboxKind,

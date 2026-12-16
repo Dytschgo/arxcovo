@@ -11,6 +11,7 @@ mod operations;
 mod pair;
 mod peer;
 mod resource;
+mod restart;
 pub(super) use resource::Prepared;
 mod responder;
 mod stock;

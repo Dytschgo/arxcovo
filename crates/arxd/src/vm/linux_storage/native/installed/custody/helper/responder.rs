@@ -587,8 +587,8 @@ impl Broker<'_> {
         let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
         // A refused transaction may leave an unconsumed setup bundle.
         drop(active.prepared.take());
-        // This protocol grants no writable media reference to the supervisor.
-        // The installed KillMode and the kernel cgroup proof cover helper-local FDs.
+        // The cgroup proof covers helper-local FDs. Supervisor restart media
+        // stays under storage admission until the epoch transaction finishes.
         let current = unit(&active.unit, by)?;
         ensure!(
             current.pid.is_none()

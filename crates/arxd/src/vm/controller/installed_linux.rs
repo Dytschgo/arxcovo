@@ -870,6 +870,19 @@ impl<C: Clock> VmController<C> {
                 })
                 .transpose()
         })?;
+        // Exclude writer turnover, disposal and guest reservation through the
+        // last transferred descriptor's close, including on rollback. This is
+        // a separate, nonblocking admission gate, never the SQLite mutex.
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        ))]
+        let _restart_admission = restart
+            .as_ref()
+            .map(|_| self.store.storage_admission())
+            .transpose()?;
         let checkpoint = restart
             .map(|(committed, prior)| {
                 let proof = checkpoint_restart(&committed, prior)?;

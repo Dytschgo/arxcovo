@@ -113,6 +113,65 @@ impl<'a> NativeSession<'a> {
         Ok(())
     }
 
+    pub(super) fn perform_frame(
+        &mut self,
+        active: &Activation,
+        scope: ClaimScope,
+        work: Work,
+        descriptors: Vec<OwnedFd>,
+        by: Instant,
+    ) -> Result<(Reply, Option<[File; 2]>)> {
+        if let Effect::RestartMedia { seed } = work.effect {
+            self.validate(active, scope, &work, descriptors.len())?;
+            let owner = work.owner.ok_or(UNCONFIRMED)?;
+            let readback = work.prepared.ok_or(UNCONFIRMED)?;
+            ensure!(
+                self.staged.is_none()
+                    && owner.boot.is_some()
+                    && matches!(readback.phase, PreparationPhase::Complete)
+                    && readback
+                        .members
+                        .last()
+                        .is_some_and(|m| m.0 == readback.target),
+                UNCONFIRMED
+            );
+            self.writer
+                .verify_release_owner(work.allocation, scope, owner)?;
+            let files = Preparation {
+                writer: &self.writer,
+                allocation: work.allocation,
+                scope,
+            }
+            .restart_media(&readback.members, seed)?;
+            self.writer
+                .verify_release_owner(work.allocation, scope, owner)?;
+            return Ok((Reply::Media, Some(files)));
+        }
+        self.perform(*active, scope, work, descriptors, by)
+            .map(|reply| (reply, None))
+    }
+
+    fn validate(
+        &self,
+        active: &Activation,
+        scope: ClaimScope,
+        work: &Work,
+        count: usize,
+    ) -> Result<()> {
+        work.effect.check(*active)?;
+        ensure!(
+            active.epoch == self.epoch.number
+                && (active.lease, active.generation) == (self.pin.lease, self.pin.generation)
+                && self.pin.assignment.scope == scope
+                && self.pin.assignment.allocation == work.assignment()?
+                && self.facts == work.grant
+                && count == usize::from(work.effect.takes_input()),
+            UNCONFIRMED
+        );
+        self.writer.check(self.epoch.binding)?;
+        Ok(())
+    }
+
     pub(super) fn perform(
         &mut self,
         active: Activation,
@@ -121,17 +180,7 @@ impl<'a> NativeSession<'a> {
         mut descriptors: Vec<OwnedFd>,
         by: Instant,
     ) -> Result<Reply> {
-        work.effect.check(active)?;
-        ensure!(
-            active.epoch == self.epoch.number
-                && (active.lease, active.generation) == (self.pin.lease, self.pin.generation)
-                && self.pin.assignment.scope == scope
-                && self.pin.assignment.allocation == work.assignment()?
-                && self.facts == work.grant
-                && descriptors.len() == usize::from(work.effect.takes_input()),
-            UNCONFIRMED
-        );
-        self.writer.check(self.epoch.binding)?;
+        self.validate(&active, scope, &work, descriptors.len())?;
         if let Effect::InspectProbe {
             check: super::effect_wire::ProbeCheck::Admission { bytes, objects },
         } = work.effect

@@ -37,6 +37,7 @@ use crate::{
     store::vm::{
         VmStore,
         installed_linux::{InstalledScope, PreparedCloneCustody},
+        linux_committed::proof::CommittedClone,
     },
     vm::{
         HostObservation, Id, InstalledCreatePlan, Resources,
@@ -309,8 +310,16 @@ impl InstalledStorageCustody {
             .map_err(|_| UNCONFIRMED)?
     }
 
-    pub(crate) fn open_restart_media(&self) -> Result<(File, File)> {
-        self.request(Request::Restart).map(|never| match never {})
+    /// The controller holds storage admission across this call and the epoch commit.
+    pub(crate) fn open_restart_media(&self, committed: &CommittedClone) -> Result<(File, File)> {
+        let writer = &self.bound.get().ok_or(UNCONFIRMED)?.writer;
+        ensure!(writer.bootstrap_identity().is_some(), UNCONFIRMED);
+        let binding = writer.get()?;
+        let files = self
+            .request(|done| Request::Restart(Box::new(committed.clone()), binding, done))
+            .map_err(|_| UNCONFIRMED)?;
+        ensure!(writer.get()? == binding, UNCONFIRMED);
+        Ok(files)
     }
 
     fn request<T>(

@@ -217,7 +217,7 @@ pub(super) fn serve_effects(
                 ensure!(roles.check()? == context.qualification.anchor, UNCONFIRMED);
                 let _frame =
                     journal.begin(context.activation, request.sequence, &request.body, by)?;
-                native.perform(context.activation, roles.scope, request.body, fds, by)
+                native.perform_frame(&context.activation, roles.scope, request.body, fds, by)
             },
         )? {
             return Ok(());
@@ -233,23 +233,42 @@ pub(super) fn serve_frames(
     startup_deadline: Instant,
     mut perform: impl FnMut(Record<Work>, Vec<OwnedFd>, Instant) -> Result<Reply>,
 ) -> Result<()> {
+    serve_transfers(
+        socket,
+        service,
+        &context,
+        startup_deadline,
+        |record, descriptors, by| perform(record, descriptors, by).map(|reply| (reply, None)),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn serve_transfers(
+    socket: &OwnedFd,
+    service: &LivePeer,
+    context: &Context<'_>,
+    startup_deadline: Instant,
+    mut perform: impl FnMut(Record<Work>, Vec<OwnedFd>, Instant) -> Result<Completion>,
+) -> Result<()> {
     service.check()?;
     wire::send_packet(socket, &context.ready()?, startup_deadline)?;
     let mut sequence = Sequence::qualified();
     loop {
         service.wait_for_request(socket)?;
-        if !frame(socket, service, &context, &mut sequence, &mut perform)? {
+        if !frame(socket, service, context, &mut sequence, &mut perform)? {
             return Ok(());
         }
     }
 }
+
+type Completion = (Reply, Option<[std::fs::File; 2]>);
 
 fn frame(
     socket: &OwnedFd,
     service: &LivePeer,
     context: &Context<'_>,
     sequence: &mut Sequence,
-    perform: impl FnOnce(Record<Work>, Vec<OwnedFd>, Instant) -> Result<Reply>,
+    perform: impl FnOnce(Record<Work>, Vec<OwnedFd>, Instant) -> Result<Completion>,
 ) -> Result<bool> {
     let by = Instant::now() + STARTUP;
     let mut byte = [0; 1];
@@ -267,13 +286,30 @@ fn frame(
     );
     request.body.effect.check(context.activation)?;
     let (sequence, operation, deadline) = (request.sequence, request.operation, request.deadline);
-    let result = perform(request, fds, op_by);
-    let reply = Record {
-        sequence,
+    let (body, media) = perform(request, fds, op_by).unwrap_or((Reply::Refused, None));
+    let mut reply = Record {
         operation,
+        sequence,
         deadline,
-        body: result.unwrap_or(Reply::Refused),
+        body,
     };
+    if let Some(files) = media {
+        ensure!(
+            operation == effect_wire::RESTART && body == Reply::Media,
+            UNCONFIRMED
+        );
+        service.check()?;
+        wire::send_rights(
+            socket,
+            &context.encode(&reply, true)?,
+            &files.each_ref().map(AsFd::as_fd),
+            op_by,
+        )?;
+        // Complete is a separate authenticated receipt, emitted only after
+        // both helper copies and the operation-local readback are gone.
+        drop(files);
+        reply.body = Reply::Complete;
+    }
     service.check()?;
     wire::send_packet(socket, &context.encode(&reply, true)?, op_by)?;
     // Keep the native lease across a successful completion transaction.

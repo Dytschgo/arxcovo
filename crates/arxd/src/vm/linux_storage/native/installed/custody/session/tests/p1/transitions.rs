@@ -126,7 +126,6 @@ fn probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment() {
         assert_eq!(published.bootstrap_identity(), Some(initial.identity));
         restore_held(store);
         request_preparation(requests, store, allocation);
-        refuse_restart(requests);
         assert_eq!(published.get().unwrap().epoch.number, initial_epoch + 1);
         assert_eq!(published.bootstrap_identity(), Some(initial.identity));
     });
@@ -265,17 +264,6 @@ fn queue_preparation(
         })
         .unwrap();
     reply.blocking_recv().unwrap().unwrap_err()
-}
-
-fn refuse_restart(requests: &mpsc::SyncSender<Call>) {
-    let (done, reply) = mpsc::sync_channel(1);
-    requests
-        .send(Call {
-            by: deadline(),
-            request: Request::Restart(done),
-        })
-        .unwrap();
-    assert!(reply.recv_timeout(Duration::from_secs(4)).unwrap().is_err());
 }
 
 fn hide_held(store: &VmStore) {
