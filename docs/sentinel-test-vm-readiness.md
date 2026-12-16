@@ -393,15 +393,22 @@ pass. Record these as separate fields and leave each `unknown` until observed:
 and Tx 2 merged in [#1011](https://github.com/Dytschgo/arxcovo/pull/1011) and the
 restart media reopen in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012)
 (see [Batch 73](PROGRESS.md#docs-batch-73--main-cb138b26b-2026-12-16)), both
-tested only in hosted CI and **unverified on real hardware**. The private root
-resource provisioner that the Step 6 package must supply sits outside this
-repository. It must serve the `BindClone`, `CloneMedia` and bound-observer
-resource commands, accept the observer manifest's `setup` field and provide the
-sealed seed, VARS and linked disk. Until it exists, a production create stops
-after Tx 1 and fails closed. A failure after Tx 1 fences the writer
-permanently: the clone stays `preparing` and `recovering` with its charge,
-claim and confirmed checkpoints preserved, and only a daemon restart ends the
-fence. Record both as separate `unknown` fields in the Sentinel evidence pass.
+tested only in hosted CI and **unverified on real hardware**. The private root resource provisioner that the Step 6 package must supply sits
+outside this repository (the in-repo manager handles `BindClone` at
+`helper/responder.rs:261-293`). Alongside baseline provisioning, the external
+provisioner must serve the three new resource commands (`BoundObserver`,
+`RetireAdmission` and `CloneMedia`, `helper/resource.rs:76-102,145-188`),
+supply the bound observer grant with `setup` (which the observer consumes at
+`helper/stock/observer.rs:33-44,118-119`), and supply the sealed seed, VARS and
+linked disk. Without baseline provisioning, manager startup
+(`responder.rs:165-169`) and admission provisioning (`responder.rs:563-571`)
+refuse before Tx 1 with no Tx 1 charge. With an otherwise functional provisioner
+missing the new commands, a production create fails closed after Tx 1 (during
+`BindClone` if `BoundObserver` `setup` or `RetireAdmission` is missing, or at
+`CloneMedia` in `session/create.rs:168-180`). A failure after Tx 1 fences the
+writer permanently: the clone stays `preparing` and `recovering` with its
+charge, claim and confirmed checkpoints preserved, and only a daemon restart
+ends the fence. Record both as separate `unknown` fields in the Sentinel evidence pass.
 This note is documentation only. It grants no Sentinel or root authority, and
 every root step stays on Path A.
 

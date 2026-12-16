@@ -41,25 +41,33 @@ hosted CI or in-process fixtures.
   storage producers, confined quota observer and narrow stock `mount` grammar)
   is [#1008](https://github.com/Dytschgo/arxcovo/pull/1008). ADR 0100 order:
   3c-1 → 3c-2 and 3c-3 in parallel → 3d → 3e → Step 4 → Step 5 whole-path review →
-  Step 6 packaging. The Step 3c-3 production deferral is closed: installed-create
-  Tx 1 and Tx 2 landed in [#1011](https://github.com/Dytschgo/arxcovo/pull/1011)
-  and the authenticated held-VM restart media reopen (`Request::Restart`, the
-  LH-08 path) in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012). The Fix 8
-  A1, A2 and B1 regression tests are
-  [#1010](https://github.com/Dytschgo/arxcovo/pull/1010), with no production
-  change. All three ran in hosted `ubuntu-latest` CI only (4,556, 4,565 and
-  4,568 passed with 47 skipped, respectively).
-- **Step 6 external root resource provisioner contract (from #1011).** The
-  installed-create path stops at the manager's `BindClone` request after Tx 1
-  until a root resource provisioner outside this repository exists. That
-  provisioner must implement the `BoundObserver`, `RetireAdmission` and
-  `CloneMedia` resource commands, emit observer manifests that carry the
-  `setup` grant field, and serve the sealed seed, VARS and linked disk. The
-  seed pin is bound only by size (≤ 64 MiB), seals and content digest, so
-  trust rests on the provisioner. No in-repo server exists for these
-  commands, and the frozen `packaging/linux/test-private` documents do not
-  describe them yet. Keep this as a Step 6 deployment note. It grants no
-  authority to run anything on Sentinel.
+  Step 6 packaging. The Fix 8 A1, A2 and B1 regression tests landed in
+  [#1010](https://github.com/Dytschgo/arxcovo/pull/1010) with no production
+  change; the Step 3c-3 production deferral is closed by installed-create Tx 1
+  and Tx 2 in [#1011](https://github.com/Dytschgo/arxcovo/pull/1011) and the
+  authenticated held-VM restart media reopen (`Request::Restart`, the LH-08
+  path) in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012). All three
+  ran in hosted `ubuntu-latest` CI only: #1010 ran 4,556 passed / 47 skipped,
+  #1011 ran 4,565 passed / 47 skipped, and #1012 ran 4,568 passed / 47 skipped.
+- **Step 6 external root resource provisioner contract (from #1011).** The root
+  resource provisioner sits outside this repository (no `ResourceCommand`
+  variant has an in-repo server; the in-repo manager handles `BindClone` at
+  `helper/responder.rs:261-293`). Alongside baseline provisioning, the external
+  provisioner must implement the three new commands (`BoundObserver`,
+  `RetireAdmission` and `CloneMedia`, `helper/resource.rs:76-102,145-188`),
+  supply the bound observer grant with `setup` (which the observer consumes at
+  `helper/stock/observer.rs:33-44,118-119`), and supply the sealed seed, VARS
+  and linked disk. Without baseline provisioning, manager startup
+  (`responder.rs:165-169`) and admission provisioning (`responder.rs:563-571`)
+  refuse before Tx 1 with no Tx 1 charge. With an otherwise functional
+  provisioner missing the new commands, a production create fails closed after
+  Tx 1: missing `BoundObserver` `setup` or `RetireAdmission` fails during the
+  manager's `BindClone` request, while missing only `CloneMedia` fails at the
+  subsequent media request (`session/create.rs:168-180`). The seed pin is bound
+  only by size (≤ 64 MiB), seals and content digest, so trust rests on the
+  provisioner. The frozen `packaging/linux/test-private` documents do not
+  describe these commands yet. Keep this as a Step 6 deployment note. It grants
+  no authority to run anything on Sentinel.
 - **A post-Tx 1 failure fences the writer permanently.** After Tx 1 commits,
   any failure (bind, stage, timeout or a failed Tx 2 recheck) leaves the clone
   `preparing` and `recovering`, and keeps the claim, the held generation and
