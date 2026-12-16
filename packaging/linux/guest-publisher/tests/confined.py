@@ -40,6 +40,18 @@ for parent in (*masked, *readonly):
 for parent in (*readonly, "/proc", "/sys", "/sys/fs/cgroup"):
     if not os.statvfs(parent).f_flag & os.ST_RDONLY:
         raise RuntimeError(f"writable mount: {parent}")
+# Read the same CPU masks and cgroup v2 field the publisher consumes.
+# This disposable runner has the publisher unit but no installed TEST VM.
+for mask in ("possible", "online"):
+    path = Path("/sys/devices/system/cpu") / mask
+    with path.open("rb") as source:
+        if not source.read(4096).strip():
+            raise RuntimeError(f"empty CPU mask: {path}")
+events = Path("/sys/fs/cgroup/system.slice/arxcovo-guest-publisher.service/cgroup.events")
+with events.open("rb") as source:
+    if b"populated 1" not in source.read(4096).splitlines():
+        raise RuntimeError(f"missing publisher population: {events}")
+
 if os.statvfs(guest).f_flag & os.ST_RDONLY:
     raise RuntimeError(f"publication mount is read-only: {guest}")
 

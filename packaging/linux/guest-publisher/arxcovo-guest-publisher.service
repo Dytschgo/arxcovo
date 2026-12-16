@@ -44,8 +44,12 @@ DeviceAllow=char-input r
 InaccessiblePaths=/tmp /var/tmp /dev/shm /dev/mqueue -/etc/ssl/private -/etc/ssh -/etc/shadow -/etc/gshadow
 # Give the API filesystems and the parents of the private views explicit
 # read-only mounts. Keep the inaccessible children masked inside those mounts.
-ReadOnlyPaths=/ /proc /sys /sys/fs/cgroup /dev /run /etc /var/lib /usr/lib/arxcovo/test-assets
+ReadOnlyPaths=/ /proc /dev /run /etc /var/lib /usr/lib/arxcovo/test-assets
 BindReadOnlyPaths=/dev /run:/run:norbind /etc /var/lib
+# Mount sysfs independently of the root filesystem. Bring back only the
+# cgroup v2 mount so the publisher can read workload population changes.
+ReadOnlyPaths=/sys /sys/fs/cgroup
+BindReadOnlyPaths=/sys:/sys:norbind /sys/fs/cgroup:/sys/fs/cgroup:norbind
 TemporaryFileSystem=/var/lib/arxcovo:ro,mode=0555,nosuid,nodev,noexec
 TemporaryFileSystem=/etc/arxcovo:ro,mode=0555,nosuid,nodev,noexec
 TemporaryFileSystem=/run/arxcovo:ro,mode=0555,nosuid,nodev,noexec
