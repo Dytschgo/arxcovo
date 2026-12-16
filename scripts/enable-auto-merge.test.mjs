@@ -11,7 +11,6 @@ const enableMerge = ['pr', 'merge', '1', '--repo', input.repository, '--auto', '
 const requiredChecks = [
   { context: 'verify (ubuntu-latest)', app_id: 15368 },
   { context: 'verify (windows-latest)', app_id: 15368 },
-  { context: 'verify (macos-latest)', app_id: 15368 },
   { context: 'agent-review', app_id: null },
 ];
 const budgetCheck = { context: 'ci-time-budget', app_id: 15368 };
@@ -61,14 +60,14 @@ function fixture({
   return { calls, run };
 }
 
-test('the protection template requires the four advisory-period contexts and their app bindings', () => {
+test('strict main protection requires only Ubuntu and Windows verification plus agent-review with their app bindings', () => {
   assert.deepEqual(protectionProfile.required_status_checks, {
     strict: true,
     checks: requiredChecks.map(check => ({ ...check, app_id: check.app_id ?? -1 })),
   });
 });
 
-test('the four required checks allow an eligible PR to request exact-head auto-merge', () => {
+test('an eligible PR can request exact-head auto-merge without a macOS check', () => {
   const { calls, run } = fixture();
   assert.equal(enableAutoMerge(input, run), 'enabled');
   assert.deepEqual(calls, [readPull, readProtection, enableMerge]);
