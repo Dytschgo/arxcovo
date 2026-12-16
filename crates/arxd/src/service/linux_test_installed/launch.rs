@@ -92,6 +92,12 @@ static PORT: OnceLock<LaunchPort<Placement, Child>> = OnceLock::new();
 /// registration holds this very source.
 static SOURCE: OnceLock<Arc<Snapshot>> = OnceLock::new();
 
+/// Serialize stop with a racing claim even while eligibility is in transition.
+/// A missing port is ordinary service. A failed close stays fatal on the main TID.
+pub(super) fn close_launch_slot() -> bool {
+    PORT.get().is_none_or(LaunchPort::close)
+}
+
 /// The installed slot's port, if this activation is eligible.
 pub(crate) fn installed_launch_port() -> Option<&'static LaunchPort<Placement, Child>> {
     PORT.get().filter(|_| {

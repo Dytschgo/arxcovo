@@ -38,6 +38,25 @@ pub(crate) struct InstalledControlEntry {
     slot: Arc<LazySlot<InstalledTestRuntime>>,
     staged_peer: StagePin,
     lazy_effects: StagedEffects,
+    close_launch: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+use super::launch::close_launch_slot;
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+)))]
+fn close_launch_slot() -> bool {
+    true
 }
 
 impl InstalledControlEntry {
@@ -54,7 +73,16 @@ impl InstalledControlEntry {
             slot: Arc::default(),
             staged_peer,
             lazy_effects,
+            close_launch: Box::new(close_launch_slot),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_launch_port<P: Send + 'static, C: Send + 'static>(
+        &mut self,
+        port: crate::service::launch::controller::LaunchPort<P, C>,
+    ) {
+        self.close_launch = Box::new(move || port.close());
     }
 
     pub(crate) fn current_runtime(&self) -> Option<Arc<InstalledTestRuntime>> {
@@ -99,17 +127,24 @@ impl InstalledControlEntry {
     /// §4.4): no runtime opens, `ARXQ` refuses before `ACK`, and the selection drops its
     /// enrollment so listeners keep only the ordinary surface.
     pub(crate) fn close_test(&self) -> Result<()> {
-        self.stopped.store(true, Ordering::SeqCst);
-        self.slot.stop();
-        self.selection.replace(None)
+        let closed = self.stop_test();
+        self.selection.replace(None)?;
+        anyhow::ensure!(closed, "TEST launch slot did not close");
+        Ok(())
     }
 
     /// Stop the registered runtime before closing the selection. When there is no
     /// runtime, the slot's stop flag prevents an in-flight open from admitting work.
     pub(crate) fn stop_accepting(&self) {
+        // The main controller retains any close failure as a terminal Layout exit.
+        let _ = self.stop_test();
+        self.selection.close();
+    }
+
+    fn stop_test(&self) -> bool {
         self.stopped.store(true, Ordering::SeqCst);
         self.slot.stop();
-        self.selection.close();
+        (self.close_launch)()
     }
 
     /// Drain whichever runtime was registered (eagerly at startup or lazily via `ARXQ`),
