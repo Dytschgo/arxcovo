@@ -1,8 +1,9 @@
 # 0102 Installed Linux TEST guest records and media
 
-Status: Proposed, ready for independent Astra ADR review and acceptance
-(amended 2026-12-16 per Dylan's Option 1, Modified Path 2). Acceptance takes
-effect only when that review passes. It is not accepted before then.
+Status: **Accepted (2026-12-16, per Dylan Option 1 & Codex Astra R2 PASS `#1020`,
+amended 2026-12-16 for Dylan E2 Option B)**. The R2 review covered the text merged in
+#1020. The [E2 amendment](#owner-decision-d3-2026-12-16) is reviewed with the change
+that adds it.
 
 Proposed for Step 5 B02, 2026-12-16. Extends ADR 0100. Installed Linux host
 paths, observer integration, fs-verity on Sentinel filesystems, KVM, `LH-07`
@@ -15,7 +16,8 @@ Dylan decided on 2026-12-16:
 - The `linux-test-guest.v1` observation publisher is an explicit **Step 6
   external host dependency**. It covers ten minutes of continuous owner
   inactivity, cgroup outstanding-demand accounting and Linux network probe
-  receipts. Its [contract](#publisher-contract) is part of this ADR.
+  receipts. Its [contract](#publisher-contract) is part of this ADR. *Who provides
+  it was superseded by [D3](#owner-decision-d3-2026-12-16).*
 - **B02-B.** The [in-repo confined writer](#seed-fs-verity) seals the seed
   with fs-verity. Nothing outside it changes the seed after the copy.
 - The Step 6 runbook has a [gate](#step-6-runbook-gate): it names who provides
@@ -26,6 +28,23 @@ authority. The
 [Option 2 shipping credential-history gate](0101-limited-root-service-handshake.md#step-5-shipping-credential-history-gate-option-2-2026-12-16)
 and the [Path A](0088-homelab-agent-sudo-via-secret-cards.md) rules are
 unchanged.
+
+## Owner decision: D3 (2026-12-16)
+
+Dylan decided later on 2026-12-16:
+
+- **E1.** The publisher is a reviewed artifact in this repository, and `arxd` gets
+  an authenticated read-only export of its boot facts.
+  [ADR 0103](0103-installed-guest-observation-publisher-and-handoff.md) defines both.
+- **E2, Option B.** The record moves into a dedicated root-owned
+  [`guest/` subdirectory](#a-trusted-publisher-identity) of the state directory.
+- **E3.** ADR 0103 defines
+  [owner activity](0103-installed-guest-observation-publisher-and-handoff.md#owner-activity-e3)
+  on a headless host.
+
+E4, how the service reaches its P0 manager, is
+[ADR 0104](0104-installed-p0-manager-socket.md). D3 grants no authority to run
+anything on Sentinel and no root authority.
 
 ## Authority and lifetime
 
@@ -47,16 +66,21 @@ uses a nonblocking connection attempt to avoid reversing lock order.
 ## External observations
 
 The stage, database and writer cannot attest owner activity, current cgroup
-accounting or completed network probes on their own. An external publisher
-writes them to one record, `linux-test-guest.v1`, in the stage-pinned state
-directory. The service only reads it. The actor cannot select a path or replace
-any of these values in a request.
+accounting or completed network probes on their own. A publisher outside the
+service writes them to one record, `linux-test-guest.v1`, in the `guest/`
+subdirectory of the stage-pinned state directory
+(`state_dir/guest/linux-test-guest.v1`). The service only reads it. The actor
+cannot select a path or replace any of these values in a request.
 
-This repository has no installed writer for the record and no surface that
-exports the private facts the writer must echo. Both are Step 6 dependencies.
-The integration test supplies observations and measurements only in its
-fixture. No shipping, child, networking or KVM qualification follows from the
-tests.
+The publisher and the surface that exports the private facts it echoes are
+designed in [ADR 0103](0103-installed-guest-observation-publisher-and-handoff.md)
+and **not implemented**. The integration test supplies observations and
+measurements only in its fixture. No shipping, child, networking or KVM
+qualification follows from the tests.
+
+**Open code gap.** The Step 5 reader still reads
+`state_dir/linux-test-guest.v1`. The `guest/` reader path lands in Wave 2,
+before the final Step 5 freeze.
 
 ## Publisher contract
 
@@ -64,20 +88,34 @@ tests.
 
 The publisher is a root-owned host observer: UID 0 and GID 0, separate from
 the unprivileged owner-role actor and from the workload cgroups, running
-outside the guest and outside actor control. The Step 6 Sentinel runbook MUST
-name the exact service unit or reviewed artifact.
+outside the guest and outside actor control. ADR 0103 names the artifact and
+unit, and the Step 6 Sentinel runbook MUST name the exact installed bytes.
 
 The observer MUST NOT be granted unrestricted access to protected service
 state: SQLite journals, authority sockets or private keys. UID 0 alone does
-not enforce this, so the runbook MUST state the confinement that does.
+not enforce this.
 
-The pinned state directory is itself protected state, and replacement under
-(e) needs create and rename rights in it. Ordinary file modes and a writable
-directory grant cannot limit those rights to the record's names. The runbook
-MUST therefore state the mechanism that limits publication to the temporary
-file and `linux-test-guest.v1`, for example a minimal reviewed publishing step
-separated from sampling. Without such a mechanism, Step 6 stops and returns to
-the owner.
+The state directory also holds the storage layout records that recovery reads,
+and replacement under (e) needs create and rename rights in the record's
+directory. The record therefore has its own directory, `guest/`, which MUST be:
+
+- a directory directly inside the stage-pinned state directory;
+- mode `0700`, owner `root:root`, with no extended or default ACL;
+- on the same filesystem and mount as the state directory. It is **not** a
+  separate mount, because the reader refuses cross-mount resolution
+  (`RESOLVE_NO_XDEV`).
+
+The installer creates it before the publisher starts.
+
+**What the kernel enforces.** The mode keeps every non-root process out. It does
+not confine a UID 0 publisher, which also owns the state directory. The
+publisher's unit MUST therefore see `guest/` as its only path into the state
+directory, through its own
+[mount namespace](0103-installed-guest-observation-publisher-and-handoff.md#confinement).
+The kernel then gives the publisher's atomic temporary and rename writes no way
+to reach the storage layout records. The bind mount exists only in the
+publisher's namespace, so the reader still sees one mount. If the Step 6 host
+cannot apply this confinement, Step 6 stops and returns to the owner.
 
 ### (b) Authenticated source of private boot and writer facts
 
@@ -89,6 +127,9 @@ The publisher MUST obtain them from one of:
 - an authenticated, read-only, root-custody surface exported by the
   supervisor; or
 - an authenticated stage and activation handoff defined for Step 6.
+
+ADR 0103 selects the first, as its
+[export socket](0103-installed-guest-observation-publisher-and-handoff.md#supervisor-boot-fact-export).
 
 Both sources MUST authenticate the producer and handoff to the publisher for
 the current stage, activation, selected boot and writer epoch, including all
@@ -116,19 +157,21 @@ MUST refresh faster than that: periodically, at an interval of at most one to
 two seconds, or on demand immediately before Start or Stop admission. Either
 way the five-second window is the hard bound. Running checks read the record
 too, so publication continues for as long as the boot needs live evidence. An
-on-demand design that cannot do that is not sufficient.
+on-demand design that cannot do that is not sufficient. ADR 0103 selects the
+periodic form.
 
 Across refreshes the publisher tracks ten minutes of continuous owner
 inactivity and the current outstanding cgroup demand across reservations. Any
 activity, restart or observation gap restarts the continuity interval. It
-never claims time it did not observe.
+never claims time it did not observe. ADR 0103 defines
+[what counts as activity](0103-installed-guest-observation-publisher-and-handoff.md#owner-activity-e3).
 
 ### (d) Fields, order and stability
 
 The record is at most 4096 bytes in the existing guest record codec:
 little-endian integers, one-byte option tags and no trailing bytes. Times use
 the host `CLOCK_MONOTONIC` that the service reads. This amendment adds no
-field and widens no wire format, under the
+field and widens no record format, under the
 [ADR 0101 stop rule](0101-limited-root-service-handshake.md#stop-rule-for-both-exceptions)
 (lines 2061–2069).
 
@@ -169,50 +212,54 @@ The wire carries no capture time for the host and storage samples. It does
 carry the idle source capture, which the actor includes in the earliest
 capture and watchdog deadline.
 
-**Open code gap.** The Step 5 code does not yet enforce this requirement for
-host and storage samples. It reads the record separately for successive
-samples and stamps the host snapshot with its own clock. Those samples can
-come from an older record than the carried idle capture. Close this within the
-existing wire before TEST opens. If that is not possible, return to the owner
-under the stop rule.
+**B02-A landed** in [#1021](https://github.com/Dytschgo/arxcovo/pull/1021)
+(`df8ca7257`), with no wire widening. The idle source capture is bounded by the
+record's `monotonic_capture_time`. Admission reads idle evidence first and
+stamps the host and storage snapshot with that instant instead of its own
+clock. The installed producer refuses a capture earlier than one it has already
+accepted. This is covered by hosted tests only.
 
 ### (e) Replacement
 
 For each publication the publisher MUST:
 
-1. write the complete payload to a temporary file in the same root-owned,
-   stage-pinned state directory;
+1. write the complete payload to a temporary file in `guest/`;
 2. set mode `0400`, owner `root:root`, link count 1, and no extended or default
    ACL;
 3. `fsync` the file;
-4. atomically `rename` it over `linux-test-guest.v1`;
-5. `fsync` the parent directory.
+4. atomically `rename` it over `guest/linux-test-guest.v1`;
+5. `fsync` `guest/`.
 
 It never truncates or partly rewrites the published file.
 
-The reader opens beneath the pinned directory with `openat2`, without symlink
-or cross-mount traversal. It requires a regular file, mode `0400`, the service
-UID (0), link count 1, at most 4096 bytes, and a parent owned by that UID and
-not group- or other-writable. It refuses a read during which the name was
-replaced. The current reader does **not** check the group or ACLs. Those remain
-publisher obligations.
+The reader opens `guest` beneath the pinned state directory with `openat2`,
+without symlink or cross-mount traversal. It requires a directory owned by the
+service UID and GID (0), mode exactly `0700`, with no access or default ACL. It
+then opens the record beneath `guest/` the same way. It requires a regular
+file, mode `0400`, the service UID and GID, link count 1, no access ACL and at
+most 4096 bytes. It refuses a read during which the name was replaced. It never
+falls back to `state_dir/linux-test-guest.v1`. The state directory keeps the
+existing pinned-identity and not-group- or other-writable checks.
+
+**Open code gap (Wave 2, before the final Step 5 freeze).** The current reader
+opens the record directly in the state directory and checks neither group nor
+ACLs. The `guest/` path and those checks are **not implemented**.
 
 ### (f) Fail-closed handling
 
 Each of these MUST refuse binding and release, with no dependent media:
 
-- a missing record;
+- a missing record or `guest/` directory;
+- a `guest/` directory with the wrong type, owner, group, mode, ACL or mount;
 - a capture that is stale, measured from the earliest actual capture (five
   seconds or older);
 - a truncated, oversized or malformed record;
-- the wrong owner, group, mode or link count;
+- the wrong owner, group, mode, ACL or link count;
 - mismatched binding fields;
 - an unauthenticated observation.
 
 Authentication here is root-only write custody plus the binding match. The
-record carries no signature. As (e) states, the current reader cannot detect a
-wrong group or ACL, so it does not yet meet that part of the refusal list on
-its own.
+record carries no signature.
 
 A missing optional `idle_evidence` or `network_receipt` closes that individual
 check. Current admission checks require both, so neither absence permits a
@@ -232,27 +279,29 @@ writable descriptor and seals through a read-only one before removing the
 write mode
 ([kernel documentation](https://docs.kernel.org/filesystems/fsverity.html)).
 
-Identity, byte pin, `FS_IOC_MEASURE_VERITY` and storage usage are then
-revalidated. No external process changes the seed after the copy. The publisher
-only echoes the measurement.
-
-**Not implemented.** The current preparation copy does not enable verity, so it
-does not establish the measurement. If sealing needs a frozen line, a wider
-privilege or a wire change, the ADR 0101 stop rule applies.
+**B02-B landed** in [#1021](https://github.com/Dytschgo/arxcovo/pull/1021)
+(`df8ca7257`, [`seed.rs`](../../crates/arxd/src/vm/linux_storage/native/effects/prepare_create/seed.rs)).
+The writer checks identity, size, byte pin and `FS_IOC_MEASURE_VERITY` against a
+digest derived from the source before it checkpoints the leaf. A failure removes
+only its own uncheckpointed leaf. No external process changes the seed after the
+copy. The publisher only echoes the measurement. Real fs-verity on Sentinel
+filesystems is **unverified on real hardware**. If sealing needs a frozen line,
+a wider privilege or a wire change, the ADR 0101 stop rule applies.
 
 ## Step 6 runbook gate
 
 Before first boot, the Step 6 runbook MUST concretely state:
 
-- **who** provides the `linux-test-guest.v1` publisher on Sentinel: a separate
-  reviewed artifact in this repository or a named existing host tool;
-- **how**: its install steps, and every Path A one-use secret card they need;
+- **who** provides the `linux-test-guest.v1` publisher on Sentinel: the ADR 0103
+  artifact, at a pinned digest;
+- **how**: its install steps, including `guest/`, and every Path A one-use
+  secret card they need;
 - the source of the facts in (b), and the confinement and publication mechanism
   in (a).
 
-An unspecified "external" dependency at first boot does not pass this gate. If
-the publisher needs a new subsystem, or an ADR beyond 0102, escalate to Dylan
-first.
+An unspecified "external" dependency at first boot does not pass this gate. The
+new subsystem was escalated to Dylan and approved as E1. A further subsystem or
+ADR needs a new escalation.
 
 ## Storage
 
