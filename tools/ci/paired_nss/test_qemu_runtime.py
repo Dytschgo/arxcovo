@@ -51,7 +51,7 @@ class Contract(unittest.TestCase):
 
     def test_runner_and_privilege_drift(self):
         runner = dict(RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Linux", RUNNER_ARCH="X64",
-                      ImageOS="ubuntu26", ImageVersion="20261129.15.1")
+                      ImageOS="ubuntu26", ImageVersion="20261214.36.1")
         release = dict(ID="ubuntu", VERSION_ID="26.04", VERSION="26.04.1 LTS (Resolute Raccoon)")
         with (patch.dict(os.environ, runner), patch.object(q.sys, "platform", "linux"),
               patch.object(os, "uname", return_value=SimpleNamespace(machine="x86_64"), create=True),
@@ -59,7 +59,17 @@ class Contract(unittest.TestCase):
               patch.object(os, "getresgid", return_value=(2, 2, 2), create=True),
               patch.object(os, "getgroups", return_value=[2], create=True),
               patch.object(q.platform, "freedesktop_os_release", return_value=release)):
-            q._host("/work")
+            versions = {"20261129.15.1", "20261214.36.1"}
+            self.assertEqual(q.IMAGE_VERSIONS, versions)
+            for version in versions:
+                with self.subTest(version=version), patch.dict(os.environ, ImageVersion=version):
+                    q._host("/work")
+            for version in ("20261215.1.1", "20261214.36.1 ", ""):
+                with self.subTest(version=version), patch.dict(os.environ, ImageVersion=version):
+                    self.assertRaises(ValueError, q._host, "/work")
+            with patch.dict(os.environ):
+                del os.environ["ImageVersion"]
+                self.assertRaises(ValueError, q._host, "/work")
             for key in runner:
                 with self.subTest(key=key), patch.dict(os.environ, {key: "drift"}):
                     self.assertRaises(ValueError, q._host, "/work")

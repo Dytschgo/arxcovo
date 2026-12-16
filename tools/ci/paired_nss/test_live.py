@@ -104,9 +104,9 @@ class Dispatch(unittest.TestCase):
     def test_only_reviewed_measurement_matches_units_and_executables(self):
         expected = {name: pin(data) for name, data in live.guest_units.units().items()}
         expected[BIN + "candidate"] = (
-            268997264, "ecdb4d2b2fb4174eab5eab69341b5c6a2c193486c64045b6fae4c1a53f80d59b")
+            280006544, "bc82ea09d27861142c12612805add9c7e989aadab54fc6114e3f9fa4a082c58c")
         expected[BIN + "gnu"] = (
-            272869344, "9a0313afe0c1c6ccc0a83ba58961700c6f4412075453d13bf29923cc293d7c04")
+            284064160, "eaf3521a5abd7b00c25664a7440637824bd3dccf98a5ac69bd736f5befbb1b21")
         self.assertEqual(stage._ROLE_PINS, expected)
         for role in (BIN + "candidate", BIN + "gnu"):
             self.assertLessEqual(expected[role][0], stage.base_stage.MAX_ROLE)
@@ -121,7 +121,7 @@ class Live(unittest.TestCase):
         self.end = self.start + 780_000_000_000
         self.enterContext(patch.dict(os.environ, ENV | {
             "ARX_HOSTED_START_NS": str(self.start), "RUNNER_TEMP": str(self.parent),
-            "ImageVersion": "20261129.15.1",
+            "ImageVersion": "20261214.36.1",
         }, clear=True))
         self.stdout = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.stderr = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
@@ -187,6 +187,7 @@ class Live(unittest.TestCase):
             ("actions/workflows/linux-paired-nss-live.yml/runs?event=workflow_dispatch&head_sha="
              + SHA + "&per_page=2", self.end), ("git/ref/heads/main", self.end)] * 2)
         log = self.stdout.getvalue()
+        self.assertIn(" image=20261214.36.1 ", log)
         self.assertIn("accel=tcg,thread=single kvm_rw_access=no", log)
         self.assertIn("PASS test-linked", log)
         self.assertIn(boots.CONTROL.decode().strip(), log)
@@ -195,6 +196,11 @@ class Live(unittest.TestCase):
         self.assertIn(stage.qemu_runtime.LOCK_SHA256, log)
         self.assertEqual(log.count("sealed "), 5)
         self.assertEqual(log.count("verified test-linked "), 6)
+
+    def test_live_evidence_identifies_previous_runner_during_rollout(self):
+        with patch.dict(os.environ, ImageVersion="20261129.15.1"):
+            self.assertEqual(self.invoke(), 0)
+        self.assertIn(" image=20261129.15.1 ", self.stdout.getvalue())
 
     def test_control_hints_remain_advisory_and_bounded_on_transport_failure(self):
         console = boots._Console()

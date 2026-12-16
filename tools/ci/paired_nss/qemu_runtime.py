@@ -26,6 +26,7 @@ import time
 LOCK_SHA256 = "f732ec3897fbc19997d23c263b0cf0ef6f3d935406d1798987d5d39b98e85289"
 PROGRAMS = ("ld-linux-x86-64.so.2", "qemu-system-x86_64")
 DIRECTORIES = ("lib", "modules", "share")
+IMAGE_VERSIONS = frozenset({"20261129.15.1", "20261214.36.1"})
 
 
 def _require(ok):
@@ -68,8 +69,9 @@ def _host(work):
     _require(info["ID"] == "ubuntu" and info["VERSION_ID"] == "26.04"
              and info["VERSION"].startswith("26.04.1 LTS "))
     expected = {"RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Linux",
-                "RUNNER_ARCH": "X64", "ImageOS": "ubuntu26", "ImageVersion": "20261129.15.1"}
+                "RUNNER_ARCH": "X64", "ImageOS": "ubuntu26"}
     _require(all(os.environ.get(k) == v for k, v in expected.items()))
+    _require(os.environ.get("ImageVersion") in IMAGE_VERSIONS)
 
 
 def _owned(info, mode):
