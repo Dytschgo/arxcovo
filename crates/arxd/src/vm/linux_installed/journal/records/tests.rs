@@ -132,7 +132,7 @@ impl media::DisposalCustody for Media {
     fn dispose(&self, offline: &OfflineTestVm, _: Instant) -> Result<bool> {
         self.disposals.fetch_add(1, Ordering::SeqCst);
         let mut result = Err(Refusal::Storage);
-        with_offline_fixture(&mut |storage, claim, now| {
+        with_offline_fixture(|storage, claim, now| {
             result = storage
                 .dispose_offline(*offline, claim, now)
                 .map(|release| release.vm() == offline.vm())

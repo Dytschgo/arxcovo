@@ -81,8 +81,9 @@ impl InstalledTestRuntime {
         );
         effects.bind_route(&controller, &scope, stop)?;
         let actor_registry = effects.grant_registry();
-        if let Some(grants) = &actor_registry {
-            release.grants = Arc::clone(grants);
+        let bind_actor = actor_registry.is_some();
+        if let Some(grants) = actor_registry {
+            release.grants = grants;
         }
         let release = Arc::new(release);
         if let Some(clock) = effects.paired_clock() {
@@ -132,22 +133,28 @@ impl InstalledTestRuntime {
             resume,
             startup_reaps: Mutex::default(),
         });
-        if let Some(registry) = actor_registry {
-            registry
+        instance.finish_open(bind_actor, pre_unresolved)?;
+        Ok(instance)
+    }
+
+    fn finish_open(self: &Arc<Self>, bind_actor: bool, pre_unresolved: bool) -> Result<()> {
+        if bind_actor {
+            self.release
+                .grants
                 .runtime
-                .set(Arc::downgrade(&instance))
+                .set(Arc::downgrade(self))
                 .map_err(|_| anyhow::anyhow!("guest runtime already bound"))?;
         }
-        let (unresolved, reap) = instance.reconcile_startup()?;
-        *instance
+        let (unresolved, reap) = self.reconcile_startup()?;
+        *self
             .startup_reaps
             .lock()
             .map_err(|_| anyhow::anyhow!("startup recovery queue unavailable"))? = reap;
         if unresolved || pre_unresolved {
             // Spawn-free: a latched inverse is scheduled by `start_background` after registration.
-            instance.latch_unresolved();
+            self.latch_unresolved();
         }
-        Ok(instance)
+        Ok(())
     }
 }
 
