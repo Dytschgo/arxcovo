@@ -57,6 +57,36 @@ const RUN_BASE: &str = "/run/arxcovo";
 /// in progress on this thread; outside a guarded transfer it refuses.
 struct ArmedIssuer;
 
+struct GuestRelease(std::sync::Weak<std::sync::Mutex<Option<SessionParts>>>);
+
+impl LiveAuthorization for GuestRelease {
+    fn authorize(&self, until: Instant, apply: &mut dyn FnMut()) -> bool {
+        self.authorize_guest(until, None, apply)
+    }
+
+    fn authorize_guest(
+        &self,
+        until: Instant,
+        grant: Option<([u8; 16], u8, &[u8])>,
+        apply: &mut dyn FnMut(),
+    ) -> bool {
+        let Some(session) = self.0.upgrade() else {
+            return false;
+        };
+        let Some(registry) = session.lock().ok().and_then(|parts| {
+            let (_, registry, stop) = parts.as_ref()?;
+            (!stop.load(Ordering::SeqCst)).then(|| registry.clone())
+        }) else {
+            return false;
+        };
+        registry
+            .runtime
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|runtime| runtime.authorize_guest(until, grant, apply))
+    }
+}
+
 impl GrantIssuer for ArmedIssuer {
     fn issue(&self, boot: &BootIdentity, kind: u8, by_mono_ms: u64) -> Option<[u8; 101]> {
         let kind = GrantKind::guest(kind)?;
@@ -178,6 +208,7 @@ impl StagedRoute {
         &self,
         effects: &NativeInstalledEffects,
         controller: &VmController<InstalledClock>,
+        scope: &super::InstalledScope,
         opening_stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         let state = effects
@@ -204,6 +235,11 @@ impl StagedRoute {
             effects,
             controller,
             custody: Arc::clone(self.deployment.custody()),
+            guest: crate::vm::linux_installed::GuestInputs {
+                scope: scope.clone(),
+                clock: effects.clock.clone(),
+                profile: self.deployment.stage().guest_profile(),
+            },
             live,
             boot,
         };
@@ -285,6 +321,7 @@ struct P3Inputs<'a> {
     controller: &'a VmController<InstalledClock>,
     custody: Arc<crate::vm::linux_storage::native::installed::InstalledStorageCustody>,
     live: Arc<dyn LiveAuthorization>,
+    guest: crate::vm::linux_installed::GuestInputs,
     boot: [u8; 16],
 }
 
@@ -300,6 +337,8 @@ impl P3Inputs<'_> {
             self.controller.share_native_store(),
             &self.custody,
             self.live,
+            Arc::new(GuestRelease(Arc::downgrade(&self.effects.session))),
+            self.guest,
         )?;
         let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
         let journal = guest_journal_server(session.invocation(), self.boot, Some(ledger), leaves);

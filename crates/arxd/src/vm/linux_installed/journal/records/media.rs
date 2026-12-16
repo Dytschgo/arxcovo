@@ -10,7 +10,7 @@ use super::{
 use crate::{
     mcp::vm::linux_test_run::{OfflineTestVm, ReleaseDisposition},
     vm::{
-        linux_storage::native::guest::{GuestDisposalClaim, GuestStorage},
+        linux_storage::native::installed::InstalledStorageCustody,
         linux_test_admission::{
             HeldImmutable, VerityRole,
             native::{GuestMedia, GuestMediaSource},
@@ -102,7 +102,7 @@ impl Role {
     }
 }
 
-fn offline_key(offline: &OfflineTestVm) -> Result<Vec<u8>> {
+pub(super) fn offline_key(offline: &OfflineTestVm) -> Result<Vec<u8>> {
     let mut out = Body::tagged(Role::Dispose as u8);
     offline.vm().put(&mut out)?;
     let release = offline.release().map(|r| {
@@ -120,12 +120,14 @@ fn offline_key(offline: &OfflineTestVm) -> Result<Vec<u8>> {
 /// Storage supplies the writer and the original claim locally, never a bool
 /// from the actor. The callback must complete synchronously inside both gates.
 pub(super) trait DisposalCustody: Send + Sync {
-    fn with_offline(
-        &self,
-        offline: &OfflineTestVm,
-        cutoff: std::time::Instant,
-        apply: &mut dyn FnMut(&GuestStorage<'_, '_>, GuestDisposalClaim, i64),
-    ) -> Result<()>;
+    fn dispose(&self, offline: &OfflineTestVm, cutoff: std::time::Instant) -> Result<bool>;
+}
+
+impl DisposalCustody for InstalledStorageCustody {
+    fn dispose(&self, offline: &OfflineTestVm, cutoff: std::time::Instant) -> Result<bool> {
+        self.dispose_guest(*offline, cutoff)
+            .map_err(|_| Refusal::Storage)
+    }
 }
 
 impl Server<'_> {
@@ -134,22 +136,12 @@ impl Server<'_> {
         // evidence or a disposal claim from the actor's request.
         require(Role::parse(tag)? == Role::Dispose && args == &offline_key(offline)?[1..])?;
         let custody = self.sources.disposal.as_ref().ok_or(Refusal::GateClosed)?;
-        let mut outcome: Option<Result<bool>> = None;
-        custody.with_offline(offline, self.served.cutoff, &mut |storage, claim, now| {
-            if outcome.is_none() {
-                outcome = Some((|| {
-                    require(self.ledger.auth()? == self.auth)?;
-                    self.ledger.journal.records(&self.auth, None)?;
-                    self.served.check()?;
-                    let release = storage
-                        .dispose_offline(*offline, claim, now)
-                        .map_err(|_| Refusal::Storage)?;
-                    Ok(release.vm() == offline.vm())
-                })());
-            }
-        })?;
+        require(self.ledger.auth()? == self.auth)?;
+        self.ledger.journal.records(&self.auth, None)?;
+        self.served.check()?;
+        let settled = custody.dispose(offline, self.served.cutoff)?;
         let mut out = Body::tagged(tag);
-        outcome.ok_or(BAD)??.put(&mut out)?;
+        settled.put(&mut out)?;
         Ok((out.finish(), vec![]))
     }
 
@@ -169,7 +161,7 @@ impl Server<'_> {
             }
             Role::Birth | Role::Golden => {
                 require(role == Role::birth(b))?;
-                let m = media.birth_media(b)?;
+                let m = media.birth_media_until(b, self.served.cutoff)?;
                 let mut files = vec![m.qemu, m.code, m.seed, m.disk, m.vars];
                 files.extend(m.golden);
                 files

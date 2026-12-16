@@ -264,3 +264,51 @@ impl InstalledStorageCustody {
         custody
     }
 }
+
+impl InstalledStorageCustody {
+    // Only the helper side of the installed queue is replaced. Each request
+    // increments its counter before replying so withdrawals are observable.
+    pub(in crate::vm) fn guest_fixture(
+        store: Arc<VmStore>,
+        files: [std::fs::File; 3],
+        calls: Arc<[std::sync::atomic::AtomicUsize; 2]>,
+    ) -> Self {
+        use super::super::Request;
+        use std::sync::atomic::Ordering;
+        let custody = unbound();
+        let writer = PublishedWriter::bootstrapped(binding(10, 1), live()).unwrap();
+        let (requests, queue) = mpsc::sync_channel::<Call>(1);
+        assert!(
+            custody
+                .bound
+                .set(Bound {
+                    writer,
+                    store,
+                    requests
+                })
+                .is_ok()
+        );
+        std::thread::spawn(move || {
+            while let Ok(call) = queue.recv() {
+                match call.request {
+                    Request::Birth(_, _, _, begin, done) => {
+                        if begin.send(()).is_err() {
+                            continue;
+                        }
+                        calls[0].fetch_add(1, Ordering::SeqCst);
+                        done.send(Ok(files.each_ref().map(|f| f.try_clone().unwrap())))
+                            .unwrap();
+                    }
+                    Request::Dispose(_, _, begin, done) => {
+                        if begin.send(()).is_ok() {
+                            calls[1].fetch_add(1, Ordering::SeqCst);
+                            done.send(Ok((true, true))).unwrap();
+                        }
+                    }
+                    _ => panic!("unexpected guest worker request"),
+                }
+            }
+        });
+        custody
+    }
+}

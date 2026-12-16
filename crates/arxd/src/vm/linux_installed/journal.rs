@@ -13,6 +13,7 @@
 mod records;
 mod wire;
 pub(super) use records::RecordsProxy;
+pub(crate) use records::{GuestInputs, GuestProfile};
 
 use super::{
     ActorChannel, JournalServer,
@@ -283,8 +284,6 @@ pub(crate) struct ServiceLedger {
     scope: InstalledOwnerScope,
     grants: Arc<dyn WriterGrants>,
     live: Arc<dyn LiveAuthorization>,
-    // Absent until storage supplies both protected records and a release-serialized
-    // effect boundary. The generation authorization alone cannot authorize disposal.
     sources: records::Sources,
 }
 
@@ -299,6 +298,15 @@ pub(in crate::vm) trait WriterGrants: Send + Sync {
 pub(crate) trait LiveAuthorization: Send + Sync {
     /// Runs `apply` once if live before `until`; `false` if it did not run.
     fn authorize(&self, until: Instant, apply: &mut dyn FnMut()) -> bool;
+
+    fn authorize_guest(
+        &self,
+        until: Instant,
+        _grant: Option<(Id, u8, &[u8])>,
+        apply: &mut dyn FnMut(),
+    ) -> bool {
+        self.authorize(until, apply)
+    }
 }
 
 impl LiveAuthorization
@@ -347,8 +355,10 @@ impl ServiceLedger {
     pub(crate) fn attested(
         session: &crate::service::linux_test_installed::ActorSession,
         store: Arc<VmStore>,
-        custody: &InstalledStorageCustody,
+        custody: &Arc<InstalledStorageCustody>,
         live: Arc<dyn LiveAuthorization>,
+        release: Arc<dyn LiveAuthorization>,
+        inputs: GuestInputs,
     ) -> anyhow::Result<Self> {
         let scope = InstalledOwnerScope::attest_accepted(session)
             .map_err(|refusal| anyhow::anyhow!("B2 service witness refused: {refusal:?}"))?;
@@ -357,16 +367,33 @@ impl ServiceLedger {
             epoch != [0; 16] && custody.writer_epoch_id() == Some(epoch),
             "missing or mismatched P1 writer epoch"
         );
+        anyhow::ensure!(custody.owns_store(&store), "P1 store mismatch");
         let grants = custody.writer_grants()?;
+        let sources = records::Sources::installed(
+            session.enrolled()?,
+            scope,
+            store.clone(),
+            grants.clone(),
+            custody.clone(),
+            release,
+            inputs,
+        )?;
         let journal: Arc<LocalGuestJournal> = Arc::new(
             LocalGuestJournal::new(store)
                 .map_err(|refusal| anyhow::anyhow!("guest journal: {refusal:?}"))?,
         );
-        Ok(Self::with_grants(journal, &scope, grants, live))
+        Ok(Self {
+            journal,
+            scope,
+            grants,
+            live,
+            sources,
+        })
     }
 
     /// A ledger over `journal` whose authority is `scope` with the writer `grants`' current
     /// grant at each use.
+    #[cfg(test)]
     pub(in crate::vm) fn with_grants(
         journal: Arc<LocalGuestJournal>,
         scope: &InstalledOwnerScope,
@@ -612,6 +639,7 @@ impl GuestJournalServer {
         if !served.names(&r.query.boot) {
             return Err(Refusal::Binding);
         }
+        self.ledger.sources.verify_reservation(&r)?;
         self.remember(&r.query);
         served.check()?;
         if !self.leaves.leaf_matches(&leaf, r.leaf) {

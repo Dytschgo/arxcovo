@@ -16,7 +16,7 @@ use crate::{
     vm::{
         ClockReading, Id, VmPolicy,
         linux_installed::{ActorRpc, JournalServer, LeafRegistry, ServiceLedger},
-        linux_storage::native::guest::{GuestDisposalClaim, GuestStorage, with_offline_fixture},
+        linux_storage::native::guest::with_offline_fixture,
         linux_test_admission::{
             Cpus, HeldImmutable, HostSample, Idle, Stamp, StorageGrowth, StorageSample, VerityRole,
             native::{
@@ -129,15 +129,16 @@ impl GuestMediaSource for Media {
     }
 }
 impl media::DisposalCustody for Media {
-    fn with_offline(
-        &self,
-        _: &OfflineTestVm,
-        _: Instant,
-        apply: &mut dyn FnMut(&GuestStorage<'_, '_>, GuestDisposalClaim, i64),
-    ) -> Result<()> {
+    fn dispose(&self, offline: &OfflineTestVm, _: Instant) -> Result<bool> {
         self.disposals.fetch_add(1, Ordering::SeqCst);
-        with_offline_fixture(apply);
-        Ok(())
+        let mut result = Err(Refusal::Storage);
+        with_offline_fixture(&mut |storage, claim, now| {
+            result = storage
+                .dispose_offline(*offline, claim, now)
+                .map(|release| release.vm() == offline.vm())
+                .map_err(|_| Refusal::Storage);
+        });
+        result
     }
 }
 
@@ -701,7 +702,6 @@ fn a_matching_manifest_does_not_authorize_a_socket_directory_or_writable_launche
 }
 
 /// Substitute the runtime's real held release for the media fixture's independent gate.
-/// Production currently supplies no media adapter and therefore refuses even earlier.
 struct RuntimeRelease {
     runtime: Arc<InstalledTestRuntime>,
     peer: IntakeBinding,
@@ -739,11 +739,10 @@ impl InstalledTestRuntime {
         let changes = || rig.store.read_only(|db| Ok(db.total_changes())).unwrap();
         let before = changes();
         rig.exercise(&rig.server, &rig.start(), |proxy| {
-            // Produce is a read under the *generation* fence. It cannot transfer
-            // rights, reserve an attempt, or authorize a Media operation.
-            assert!(proxy.writer().is_ok());
-            assert!(proxy.reservation(b).is_ok());
-            assert!(proxy.storage(b).is_ok());
+            // Withdrawal also seals read-only records, even with a live generation.
+            assert!(proxy.writer().is_err());
+            assert!(proxy.reservation(b).is_err());
+            assert!(proxy.storage(b).is_err());
             for role in [VerityRole::Executable, VerityRole::UefiCode] {
                 assert!(proxy.held_immutable(b, role).is_err());
             }

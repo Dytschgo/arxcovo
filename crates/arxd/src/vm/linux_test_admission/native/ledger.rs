@@ -51,7 +51,16 @@ JOIN vm_instances v ON v.id=a.vm AND v.principal=a.principal
 JOIN vm_generations g ON g.id=a.held_generation AND g.vm_id=v.id AND g.static_id IS NULL AND g.active=1
 JOIN vm_operations o ON o.operation_id=r.operation AND o.activity_id=r.activity AND o.vm=v.id AND o.principal=a.principal
 JOIN activity act ON act.id=o.activity_id AND act.vm=v.id AND act.principal=a.principal
-WHERE a.operation=?1 AND a.vm=?2 AND a.generation=?3 AND a.principal=?4 AND s.anchor=?5
+WHERE a.operation=?1 AND a.vm=?2 AND a.generation=?3 AND a.principal=?4
+  AND ((a.operation=?12 AND s.anchor=?5
+        AND NOT EXISTS(SELECT 1 FROM installed_linux_vms WHERE vm_id=a.vm))
+    OR (s.id=?12 AND EXISTS(SELECT 1 FROM installed_linux_vms i
+          JOIN installed_linux_operations io ON io.operation_id=r.operation
+           AND io.vm_id=i.vm_id AND io.owner_id=i.owner_id AND io.enrollment_id=i.enrollment_id
+           AND io.principal=i.principal AND io.live_key=r.operation
+          WHERE i.vm_id=a.vm AND i.generation=a.generation AND i.owner_id=?5 AND i.principal=a.principal
+           AND i.claim_scope=a.scope_id AND i.create_operation=a.operation AND i.create_activity_id=a.activity_id
+           AND i.template_id=c.template AND i.golden_generation=c.golden)))
   AND a.state='prepared' AND a.recovering=0
   AND o.action=3 AND o.status=0 AND o.binding_kind='vm' AND o.subject_id=v.id
   AND act.action=3 AND act.status=0
@@ -123,7 +132,7 @@ impl<'a> GuestLedger<'a> {
 
     /// Evidence calls after journal initialization do not need a schema write.
     /// Even calls without a query verify the current writer binding and epoch.
-    pub(super) fn read_records(
+    pub(in crate::vm) fn read_records(
         store: &VmStore,
         auth: &LedgerAuthority,
         query: Option<&ReplayQuery>,
@@ -279,6 +288,7 @@ fn verify_foreign_origin(db: &Connection, req: &ReserveAttempt) -> Result<()> {
         r.boot,
         r.worker,
         r.transport,
+        q.boot.vm.claim,
     ];
     let n: i64 = db
         .query_row(ORIGIN_SQL, p, |row| row.get(0))

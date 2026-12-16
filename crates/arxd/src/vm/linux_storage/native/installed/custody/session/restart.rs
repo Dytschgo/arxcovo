@@ -37,7 +37,7 @@ use std::{
 #[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     pub(super) grant: GrantRecord,
-    owner: ReleaseOwner,
+    owner: Option<ReleaseOwner>,
     members: [(Checkpoint, Id); 5],
     backing: PathBuf,
 }
@@ -64,7 +64,7 @@ impl Custody<'_> {
             },
             allocation: session.target.allocation.ok_or(UNCONFIRMED)?,
             grant: before.grant.facts,
-            owner: Some(before.owner),
+            owner: Some(before.owner.ok_or(UNCONFIRMED)?),
             prepared: Some(PreparedReadback {
                 phase: PreparationPhase::Complete,
                 target: before.members[4].0,
@@ -96,10 +96,76 @@ impl Custody<'_> {
         result
     }
 
+    pub(super) fn birth(
+        &mut self,
+        session: &Session,
+        binding: WriterBinding,
+        committed: &CommittedClone,
+        boot: crate::store::vm::linux_test::BootEpoch,
+        by: Instant,
+    ) -> Result<[File; 3]> {
+        ensure!(
+            binding == session.binding
+                && session.activation.epoch == binding.epoch.number
+                && session.activation.previous_boot.is_none()
+                && session.activation.cleanup.is_none(),
+            UNCONFIRMED
+        );
+        let _admission = self.store.storage_admission()?;
+        let before = self.media_snapshot(session, committed, Some(boot), by)?;
+        let work = Work {
+            effect: Effect::BirthMedia {
+                seed: committed.seed,
+            },
+            allocation: session.target.allocation.ok_or(UNCONFIRMED)?,
+            grant: before.grant.facts,
+            owner: None,
+            prepared: Some(PreparedReadback {
+                phase: PreparationPhase::Complete,
+                target: before.members[4].0,
+                members: before.members.to_vec(),
+            }),
+        };
+        let [disk, vars, seed] = self.slot.current_mut()?.birth_media(
+            session.target.scope,
+            &session.activation,
+            work,
+            by,
+        )?;
+        let result = (|| {
+            let files = [disk, vars];
+            before.check_files(committed, &files)?;
+            ensure!(
+                before.members[2].0 == Checkpoint::Leaf(PreparationLeaf::Seed, identity(&seed)?)
+                    && fs::fcntl_getfl(&seed)? & OFlags::ACCMODE == OFlags::RDONLY
+                    && self.media_snapshot(session, committed, Some(boot), by)? == before,
+                UNCONFIRMED
+            );
+            self.slot.current()?.check()?;
+            ensure!(Instant::now() < by, UNCONFIRMED);
+            let [disk, vars] = files;
+            Ok([disk, vars, seed])
+        })();
+        if result.is_err() {
+            self.slot.current_mut()?.fence();
+        }
+        result
+    }
+
     pub(super) fn restart_snapshot(
         &self,
         session: &Session,
         committed: &CommittedClone,
+        by: Instant,
+    ) -> Result<Snapshot> {
+        self.media_snapshot(session, committed, None, by)
+    }
+
+    fn media_snapshot(
+        &self,
+        session: &Session,
+        committed: &CommittedClone,
+        birth: Option<crate::store::vm::linux_test::BootEpoch>,
         by: Instant,
     ) -> Result<Snapshot> {
         let (scope, clock) = self.installed.ok_or(UNCONFIRMED)?;
@@ -124,7 +190,9 @@ impl Custody<'_> {
         );
         let journal = SupervisorJournal(self.store);
         self.store.read_only(|db| {
-            no_open_attempt(db)?;
+            if birth.is_none() {
+                no_open_attempt(db)?;
+            }
             let vm = load_scoped_vm(db, scope, committed.vm)?.ok_or(UNCONFIRMED)?;
             let grant = active_grant(&journal, db, session)?;
             let held = load_claim(db, allocation, binding.journal)?;
@@ -151,37 +219,71 @@ impl Custody<'_> {
                         == grant.pin.generation.checked_add(1).ok_or(UNCONFIRMED)?,
                 UNCONFIRMED
             );
-            // released() decodes the guest ledger and requires the exact
-            // preparation, epoch, worker, transport and closure evidence.
-            let release = journal.released(StorageTx::within(db), session.activation.lease)?;
-            let owner = release.owner.ok_or(UNCONFIRMED)?;
-            ensure!(
-                matches!(owner.route, ReleaseRoute::Stop | ReleaseRoute::Recovery),
-                UNCONFIRMED
-            );
-            let prior = owner.boot.ok_or(UNCONFIRMED)?;
-            committed.restart_charge(db, prior, now)?;
-            ensure!(
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM linux_test_guest_attempt_v1 g
+            let owner = if let Some(run) = birth {
+                use crate::store::vm::linux_test::current_boot_with_release;
+                ensure!(
+                    current_boot_with_release(db, committed.scope)? == Some((run, None))
+                        && CommittedClone::read(
+                            db,
+                            &scope.principal,
+                            committed.vm,
+                            allocation.generation,
+                            allocation.operation,
+                            now
+                        )?
+                        .as_ref()
+                            == Some(committed)
+                        && db.query_row(
+                            "SELECT count(*) FROM linux_test_guest_attempt_v1
+                        WHERE active_slot=1 AND vm_id=?1 AND generation=?2 AND principal=?3
+                        AND operation_id=?4 AND boot_id=?5 AND phase=0 AND revision=1
+                        AND sticky_charge=0 AND foreign_present=0",
+                            rusqlite::params![
+                                committed.vm,
+                                allocation.generation,
+                                scope.principal,
+                                run.request.operation,
+                                run.request.boot
+                            ],
+                            |r| r.get::<_, i64>(0)
+                        )? == 1,
+                    UNCONFIRMED
+                );
+                None
+            } else {
+                // released() decodes the guest ledger and requires the exact
+                // preparation, epoch, worker, transport and closure evidence.
+                let release = journal.released(StorageTx::within(db), session.activation.lease)?;
+                let owner = release.owner.ok_or(UNCONFIRMED)?;
+                ensure!(
+                    matches!(owner.route, ReleaseRoute::Stop | ReleaseRoute::Recovery),
+                    UNCONFIRMED
+                );
+                let prior = owner.boot.ok_or(UNCONFIRMED)?;
+                committed.restart_charge(db, prior, now)?;
+                ensure!(
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM linux_test_guest_attempt_v1 g
                  JOIN activity a ON a.id=?1 AND a.vm=g.vm_id
                  WHERE g.vm_id=?2 AND g.generation=?3 AND g.principal=?4
                    AND g.operation_id=?5 AND g.boot_id=?6 AND g.active_slot IS NULL
                    AND g.phase=?7)",
-                    rusqlite::params![
-                        owner.activity,
-                        committed.vm,
-                        allocation.generation,
-                        scope.principal,
-                        prior.request.operation,
-                        prior.request.boot,
-                        crate::vm::linux_test_admission::native::AttemptPhase::SettledReleased
-                            as u8
-                    ],
-                    |row| row.get::<_, bool>(0),
-                )?,
-                UNCONFIRMED
-            );
+                        rusqlite::params![
+                            owner.activity,
+                            committed.vm,
+                            allocation.generation,
+                            scope.principal,
+                            prior.request.operation,
+                            prior.request.boot,
+                            crate::vm::linux_test_admission::native::AttemptPhase::SettledReleased
+                                as u8
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?,
+                    UNCONFIRMED
+                );
+                Some(owner)
+            };
             let (golden, evidence) = committed.golden_pair(db)?;
             ensure!(
                 evidence.map(|e| e.pin) == self.enrollment.golden_pins,

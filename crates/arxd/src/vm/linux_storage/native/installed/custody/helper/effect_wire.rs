@@ -28,6 +28,7 @@ use std::{
 
 const HEADER: usize = 208;
 pub(super) const RESTART: u8 = 13;
+pub(super) const BIRTH: u8 = 14;
 const TAG: &[u8; 8] = b"ARXWFX01";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -137,6 +138,9 @@ pub(in crate::vm::linux_storage) enum Effect {
         sha256: [u8; 32],
     },
     FinishPrepared,
+    BirthMedia {
+        seed: crate::vm::paths::ArtifactPin,
+    },
     RestartMedia {
         seed: crate::vm::paths::ArtifactPin,
     },
@@ -184,6 +188,7 @@ impl Effect {
             Self::CreatePreparedLeaf { .. } => 11,
             Self::FinishPrepared => 12,
             Self::RestartMedia { .. } => RESTART,
+            Self::BirthMedia { .. } => BIRTH,
         }
     }
 
@@ -217,7 +222,7 @@ impl Effect {
             UNCONFIRMED
         );
         match self {
-            Self::RestartMedia { seed } => {
+            Self::RestartMedia { seed } | Self::BirthMedia { seed } => {
                 ensure!(
                     (1..=64 * 1024 * 1024).contains(&seed.size) && seed.sha256 != [0; 32],
                     UNCONFIRMED
@@ -408,7 +413,7 @@ impl Context<'_> {
     ) -> Result<[u8; HEADER]> {
         self.activation.validate()?;
         ensure!(
-            sequence > 1 && (1..=13).contains(&operation) && len <= wire::MAX_BODY,
+            sequence > 1 && (1..=BIRTH).contains(&operation) && len <= wire::MAX_BODY,
             UNCONFIRMED
         );
         let mut head = [0; HEADER];

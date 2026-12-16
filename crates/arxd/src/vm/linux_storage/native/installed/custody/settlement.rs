@@ -33,6 +33,26 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use std::{path::Path, time::Instant};
 
+/// The outer guest reply can only confirm a completed sweep. It cannot
+/// cause a second storage effect after the nested authorization has ended.
+pub(super) fn confirmed(
+    store: &VmStore,
+    scope: &InstalledScope,
+    offline: OfflineTestVm,
+    binding: super::session::WriterBinding,
+) -> Result<bool> {
+    store.read_only(|db| {
+        binding.check(db)?;
+        Ok(StoreCleanup {
+            store,
+            scope,
+            offline,
+        }
+        .lookup(db, binding.journal)?
+        .is_some_and(|(candidate, _)| candidate.settled))
+    })
+}
+
 pub(super) fn settle(
     store: &VmStore,
     session: &Session,

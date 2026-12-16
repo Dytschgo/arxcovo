@@ -216,6 +216,9 @@ pub(crate) struct GrantRegistry {
     epoch: u64,
     state: AtomicU8,
     inner: Mutex<Inner>,
+    // Bound only after the runtime owns this exact published registry. The
+    // journal cannot keep a retired runtime (or its release) alive.
+    pub(super) runtime: std::sync::OnceLock<std::sync::Weak<super::runtime::InstalledTestRuntime>>,
 }
 
 impl GrantRegistry {
@@ -224,6 +227,7 @@ impl GrantRegistry {
             epoch,
             state: AtomicU8::new(0),
             inner: Mutex::default(),
+            runtime: std::sync::OnceLock::new(),
         })
     }
 
@@ -320,6 +324,47 @@ impl GrantRegistry {
         inner.live.insert(grant_id, grant);
         inner.caps.insert(grant_id, cap);
         Some(grant)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(super) fn guest_admitted(
+        &self,
+        boot: [u8; 16],
+        kind: u8,
+        wire: &[u8],
+        digest: [u8; 32],
+        now: u64,
+    ) -> bool {
+        let Some(kind) = GrantKind::guest(kind) else {
+            return false;
+        };
+        let Some(id) = wire.get(4..20).and_then(|v| <[u8; 16]>::try_from(v).ok()) else {
+            return false;
+        };
+        let Some(expiry) = wire
+            .get(93..)
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+            .map(u64::from_le_bytes)
+        else {
+            return false;
+        };
+        let inner = self.inner();
+        inner.live.get(&id).is_some_and(|g| {
+            // Heartbeats can advance only the deadline of the original token.
+            g.boot == boot
+                && g.operation == boot
+                && g.kind == kind
+                && g.activation_digest == digest
+                && (1..=g.deadline_mono_ms).contains(&expiry)
+                && wire[..93] == g.wire()[..93]
+                && self.matches(&inner, g, now)
+                && !self.closing()
+        })
     }
 
     /// Service-side liveness of exactly this grant at `now`: the registered entry must name

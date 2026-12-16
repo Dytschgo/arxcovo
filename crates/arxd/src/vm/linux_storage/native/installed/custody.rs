@@ -322,6 +322,70 @@ impl InstalledStorageCustody {
         Ok(files)
     }
 
+    pub(in crate::vm) fn guest_files(
+        &self,
+        committed: CommittedClone,
+        boot: crate::store::vm::linux_test::BootEpoch,
+        by: Instant,
+    ) -> Result<[File; 3]> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        let binding = bound.writer.get()?;
+        let files = self.guest_request(by, |begin, done| {
+            Request::Birth(Box::new(committed), binding, boot, begin, done)
+        })?;
+        ensure!(
+            bound.writer.get()? == binding && Instant::now() < by,
+            UNCONFIRMED
+        );
+        Ok(files)
+    }
+
+    pub(in crate::vm) fn owns_store(&self, store: &Arc<VmStore>) -> bool {
+        self.bound
+            .get()
+            .is_some_and(|bound| Arc::ptr_eq(&bound.store, store))
+    }
+
+    /// Keep the caller's generation and release guards until the worker has
+    /// finished, even if the request deadline expires during the sweep.
+    pub(in crate::vm) fn dispose_guest(
+        &self,
+        offline: OfflineTestVm,
+        cutoff: Instant,
+    ) -> Result<bool> {
+        let binding = self.bound.get().ok_or(UNCONFIRMED)?.writer.get()?;
+        let (gone, settled) = self.guest_request(cutoff, |begin, done| {
+            Request::Dispose(offline, binding, begin, done)
+        })?;
+        Ok(gone && settled)
+    }
+
+    // A queued request cannot execute unless the receiver rendezvous succeeds.
+    // Once accepted the worker owns the deadline. Drain it before releasing
+    // either authorization, including on a missed reply deadline.
+    fn guest_request<T>(
+        &self,
+        cutoff: Instant,
+        make: impl FnOnce(mpsc::SyncSender<()>, mpsc::SyncSender<Result<T>>) -> Request,
+    ) -> Result<T> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        let by = cutoff.min(Instant::now() + TIMEOUT);
+        ensure!(Instant::now() < by, UNCONFIRMED);
+        let (begin, accepted) = mpsc::sync_channel(0);
+        let (done, reply) = mpsc::sync_channel(1);
+        let request = make(begin, done);
+        bound
+            .requests
+            .try_send(Call { by, request })
+            .map_err(|_| UNCONFIRMED)?;
+        accepted
+            .recv_timeout(by.saturating_duration_since(Instant::now()))
+            .map_err(|_| UNCONFIRMED)?;
+        let result = reply.recv().map_err(|_| UNCONFIRMED)??;
+        ensure!(Instant::now() < by, UNCONFIRMED);
+        Ok(result)
+    }
+
     fn request<T>(
         &self,
         request: impl FnOnce(mpsc::SyncSender<Result<T>>) -> Request,
@@ -350,7 +414,12 @@ impl StorageSettlement for Settlement {
     fn settled(&self, offline: &OfflineTestVm) -> (bool, bool) {
         self.0
             .upgrade()
-            .and_then(|custody| custody.request(|done| Request::Settle(*offline, done)).ok())
+            .and_then(|custody| {
+                custody
+                    .request(|done| Request::Receipt(*offline, done))
+                    .ok()
+                    .map(|yes| (yes, yes))
+            })
             .unwrap_or((false, false))
     }
 }

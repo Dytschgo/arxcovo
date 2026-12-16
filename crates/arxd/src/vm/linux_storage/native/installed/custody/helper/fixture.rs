@@ -74,7 +74,7 @@ impl Writer {
     pub(in super::super) fn serve_restart(
         self,
         by: Instant,
-        mut open: impl FnMut(Work) -> Result<[File; 2]>,
+        mut open: impl FnMut(Work) -> Result<Vec<File>>,
     ) -> Result<()> {
         wire::respond(&self.socket, &self.client, &self.qualification, by, || {
             Ok(())

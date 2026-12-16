@@ -263,14 +263,18 @@ pub(crate) struct Setup {
 
 impl Setup {
     pub(crate) fn open() -> Result<Self> {
+        Self::open_for("alice", 1000, 1000)
+    }
+
+    pub(in crate::vm) fn open_for(principal: &str, uid: u32, gid: u32) -> Result<Self> {
         let (dir, clock) = (private_temp(), FakeClock(Arc::new(AtomicI64::new(T0))));
         let ctrl = VmController::open(dir.path(), VmPolicy::default(), clock.clone())?;
         let (tpl, ggen) = ([0x10; 16], [0x20; 16]);
         ctrl.installed_seed_template(tpl, ggen, "ubuntu-test", [0x33; 32])?;
         let scope = ctrl.installed_ensure_enrollment(&EnrollmentInput {
-            principal: "alice",
-            uid: 1000,
-            gid: 1000,
+            principal,
+            uid,
+            gid,
             credential_incarnation: 1,
             template_id: tpl,
             golden_generation: ggen,
@@ -350,6 +354,17 @@ impl Setup {
         key: u8,
         writer: StorageWriterCustody,
     ) -> Result<InstalledCreatePlan> {
+        self.publish_with_members(vm_id, claim_id, key, writer, |_| {})
+    }
+
+    pub(in crate::vm) fn publish_with_members(
+        &self,
+        vm_id: Id,
+        claim_id: Id,
+        key: u8,
+        writer: StorageWriterCustody,
+        prepare: impl FnOnce(&mut PreparedCloneCustody),
+    ) -> Result<InstalledCreatePlan> {
         let (c, sc) = (&self.ctrl, &self.scope);
         let req = self.request(vm_id, key);
         let storage = fixture_storage(writer, claim_id, key, 2001);
@@ -357,7 +372,8 @@ impl Setup {
         let InstalledCreateAdmission::Fresh(plan) = admit()?.expect("admit") else {
             anyhow::bail!("fresh create");
         };
-        let cust = prepared_custody(key.wrapping_add(10));
+        let mut cust = prepared_custody(key.wrapping_add(10));
+        prepare(&mut cust);
         let (st, _) = c
             .installed_publish_create_guarded(sc, &plan, &cust, &storage, |_| Ok(()))?
             .expect("pub");
@@ -408,7 +424,7 @@ impl Setup {
         Ok(plan)
     }
 
-    fn rec_first(&self, plan: &InstalledRunPlan, boot: Id) -> Result<BootIntent> {
+    pub(in crate::vm) fn rec_first(&self, plan: &InstalledRunPlan, boot: Id) -> Result<BootIntent> {
         let (c, sc, no_restart) = (&self.ctrl, &self.scope, |_: &_, _| anyhow::bail!("r"));
         let r = c.installed_record_boot_epoch(sc, plan, boot, no_restart, |_| Ok(()))?;
         Ok(r.expect("intent"))

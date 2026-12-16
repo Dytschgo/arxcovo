@@ -80,8 +80,9 @@ impl InstalledTestRuntime {
             "TEST open cancelled"
         );
         effects.bind_route(&controller, &scope, stop)?;
-        if let Some(grants) = effects.grant_registry() {
-            release.grants = grants;
+        let actor_registry = effects.grant_registry();
+        if let Some(grants) = &actor_registry {
+            release.grants = Arc::clone(grants);
         }
         let release = Arc::new(release);
         if let Some(clock) = effects.paired_clock() {
@@ -131,6 +132,12 @@ impl InstalledTestRuntime {
             resume,
             startup_reaps: Mutex::default(),
         });
+        if let Some(registry) = actor_registry {
+            registry
+                .runtime
+                .set(Arc::downgrade(&instance))
+                .map_err(|_| anyhow::anyhow!("guest runtime already bound"))?;
+        }
         let (unresolved, reap) = instance.reconcile_startup()?;
         *instance
             .startup_reaps
@@ -141,5 +148,71 @@ impl InstalledTestRuntime {
             instance.latch_unresolved();
         }
         Ok(instance)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+impl InstalledTestRuntime {
+    /// The guest service already authenticated its peer at P2. Rebind the installed
+    /// identity to the current strict selection, then hold both release locks for
+    /// the synchronous nested effect. Start/Stop must also name the original grant.
+    pub(in crate::service::linux_test_installed) fn authorize_guest(
+        self: &Arc<Self>,
+        until: std::time::Instant,
+        grant: Option<([u8; 16], u8, &[u8])>,
+        apply: &mut dyn FnMut(),
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        let sc = &self.scope;
+        let Ok(binding) = self
+            .selection
+            .read()
+            .authenticate(Some((sc.uid, sc.gid)), &sc.principal)
+        else {
+            return false;
+        };
+        if self.stopped.load(Ordering::SeqCst) || std::time::Instant::now() >= until {
+            return false;
+        }
+        let Ok(Ok(held)) = self.with_witness_connection(None, |db| {
+            self.release
+                .check_and_hold_live(&self.selection, &binding, None, |snap| {
+                    self.sample_live(snap, db)
+                })
+        }) else {
+            return false;
+        };
+        let Some(now) = super::mono_ms(&*self.effects) else {
+            return false;
+        };
+        let remaining = until.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero()
+            || self.stopped.load(Ordering::SeqCst)
+            || !self.enrollment_in_scope(held.enrollment())
+            || self.release.grants.closing()
+            || remaining
+                >= std::time::Duration::from_millis(
+                    held.receipts_expire_mono_ms(u64::MAX).saturating_sub(now),
+                )
+            || grant.is_some_and(|(boot, kind, wire)| {
+                !self.release.grants.guest_admitted(
+                    boot,
+                    kind,
+                    wire,
+                    held.proof.activation_digest,
+                    now,
+                )
+            })
+        {
+            return false;
+        }
+        crate::store::vm::VmStore::without_waiting(apply);
+        drop(held);
+        true
     }
 }
