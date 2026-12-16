@@ -32,8 +32,8 @@ pub(crate) use guest::{ActorBackendProxy, GrantIssuer, StorageSettlement};
 pub(crate) use guest::{UnissuedGrants, UnsettledStorage};
 pub(in crate::vm) use journal::WriterGrants;
 pub(crate) use journal::{
-    GuestInputs, GuestProfile, LedgerView, LiveAuthorization, ServiceLedger,
-    open_server as guest_journal_server,
+    Export, GuestInputs, GuestProfile, LedgerView, LiveAuthorization, ServiceLedger,
+    open_server as guest_journal_server, run_publisher,
 };
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
 pub(crate) use lane::{ControlLane, recv_frame, send_frame};
@@ -53,6 +53,8 @@ use crate::{
     },
 };
 use anyhow::{Result, bail, ensure};
+#[cfg(test)]
+pub(in crate::vm) use journal::issue_probe_receipt;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     collections::HashMap,

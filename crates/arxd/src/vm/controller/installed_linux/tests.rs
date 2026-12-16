@@ -252,6 +252,62 @@ fn prepared_custody(tag: u8) -> PreparedCloneCustody {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[test]
+fn first_create_and_start_consume_logind_idle_before_any_boot_record() -> Result<()> {
+    let setup = Setup::open()?;
+    let (controller, scope) = (&setup.ctrl, &setup.scope);
+    let record = setup.dir.path().join("guest/linux-test-guest.v1");
+    assert!(!record.exists());
+    let [idle, ..] = crate::service::guest_bus::pre_boot_readings();
+    let host = HostObservation {
+        owner_idle: idle,
+        logical_cpus: Some(32),
+        available_ram: Some(22 * GIB),
+        capacity: Some(Capacity {
+            managed_bytes: 20 * GIB,
+            free_bytes: 170 * GIB,
+        }),
+    };
+    let vm = [0x31; 16];
+    let (mut create, storage) = setup.new_req(vm, [0x32; 16], 11, 2001);
+    create.host = host;
+    let InstalledCreateAdmission::Fresh(plan) = controller
+        .installed_admit_create(scope, &create, &storage, |_| Ok(()))?
+        .expect("admission")
+    else {
+        anyhow::bail!("expected a fresh create")
+    };
+    assert_eq!(storage.reserves.load(Ordering::SeqCst), 1);
+    let prepared = prepared_custody(21);
+    let (status, _) = controller
+        .installed_publish_create_guarded(scope, &plan, &prepared, &storage, |_| Ok(()))?
+        .expect("publish");
+    assert_eq!(status, Status::Succeeded);
+    controller.installed_mark_enrolling(vm)?;
+    controller.installed_mark_outbox(
+        scope,
+        &setup.outbox(plan.operation.id)?,
+        OutboxState::Settled,
+    )?;
+    let mut start = setup.run_req(Action::Start, vm, 12);
+    start.host = host;
+    let InstalledRunAdmission::Fresh(run) = controller
+        .installed_admit_start_stop(scope, &start, |_| Ok(()))?
+        .expect("start")
+    else {
+        anyhow::bail!("expected a fresh start")
+    };
+    assert!(!record.exists());
+    setup.rec_first(&run, [0x33; 16])?;
+    Ok(())
+}
+
 /// Installed controller fixture shared with the release-gate concurrency tests.
 pub(crate) struct Setup {
     dir: tempfile::TempDir,

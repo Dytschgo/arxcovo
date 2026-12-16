@@ -200,7 +200,7 @@ impl InstalledStorageCustody {
     pub(crate) fn observation(
         &self,
         db: Option<&Connection>,
-    ) -> Result<([u8; 32], [u8; 32], Option<u64>)> {
+    ) -> Result<([u8; 32], [u8; 32], Option<crate::vm::Capacity>)> {
         let by = Instant::now() + TIMEOUT;
         if let Some(bound) = self.bound.get() {
             let binding = bound.writer.observed()?;
@@ -216,7 +216,7 @@ impl InstalledStorageCustody {
         if sample.endpoint != self.endpoint || Instant::now() >= by {
             return Err(UNCONFIRMED.into());
         }
-        Ok((sample.mount, sample.endpoint, sample.free))
+        Ok((sample.mount, sample.endpoint, sample.capacity))
     }
 
     /// P3 only (ADR 0100 Step 3c-2): the cell that always holds the current writer

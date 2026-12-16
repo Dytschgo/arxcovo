@@ -1445,6 +1445,43 @@ fn network_plan_refuses_extra_channels_devices_and_options() {
     fixture.fence.state().assert_effects(1, 1, 0);
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[test]
+fn pre_reserve_linux_report_is_accepted_and_expiry_preempts_running() {
+    let mut fixture = Fixture::new();
+    let old = fixture.fence.state().snapshot.network.unwrap();
+    let nonce = [4; 16];
+    let report = format!("ARXNET4 {} 1111 1 FTLFSSLSS\n", hex::encode(nonce));
+    let receipt = crate::vm::linux_installed::issue_probe_receipt(
+        old.subject,
+        old.issued,
+        nonce,
+        report.as_bytes(),
+        old.witnesses,
+    )
+    .unwrap();
+    fixture.fence.state().snapshot.network = Some(receipt);
+    let mut session = fixture.start();
+    LinuxTest::resume(&mut session).unwrap();
+    fixture
+        .fence
+        .state()
+        .snapshot
+        .network
+        .as_mut()
+        .unwrap()
+        .expires
+        .utc_ms = NOW_UTC;
+    assert_eq!(LinuxTest::ready(&mut session), Err(Refusal::Network));
+    assert_eq!(LinuxTest::release(&mut session), Ok(Disposition::Dirty));
+    assert_eq!(fixture.fence.state().stopped, 1);
+}
+
 #[test]
 fn network_receipt_requires_positive_controls_and_guest_attempts() {
     let mutations: &[fn(&mut NetworkReceipt)] = &[

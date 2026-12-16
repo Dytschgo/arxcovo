@@ -2,7 +2,12 @@
 //! request argument is a comparison value after the current run is read.
 #![forbid(unsafe_code)]
 
+mod export;
+mod facts;
 mod files;
+mod publisher;
+pub(crate) use export::Export;
+pub(crate) use publisher::run_publisher;
 #[cfg(test)]
 mod tests;
 use super::super::WriterGrants;
@@ -42,9 +47,12 @@ use crate::{
         qemu_distribution::EnrolledLinuxDistribution,
     },
 };
+#[cfg(test)]
+pub(in crate::vm) use publisher::issue_probe_receipt;
 use std::{ffi::CString, fs::File, path::PathBuf, sync::Arc};
 
 pub(crate) struct GuestInputs {
+    pub(crate) export: Option<Arc<Export>>,
     pub(crate) scope: InstalledScope,
     pub(crate) clock: Arc<PairedClock>,
     pub(crate) profile: GuestProfile,
@@ -75,7 +83,7 @@ pub(crate) struct GuestProfile {
 }
 
 #[derive(Clone)]
-struct Installed {
+pub(super) struct Installed {
     installation: Id,
     scope: InstalledOwnerScope,
     store: Arc<VmStore>,
@@ -117,16 +125,18 @@ impl Sources {
                 && (owner.uid, owner.primary_gid) == (inputs.scope.uid, inputs.scope.gid),
             "guest enrollment differs from the accepted service peer"
         );
+        let installed = Arc::new(Installed {
+            installation: enrolled.0,
+            scope,
+            store,
+            grants,
+            custody: custody.clone(),
+            inputs: Arc::new(inputs),
+            last_capture: Arc::default(),
+        });
         Ok(Self {
-            records: Arc::new(Installed {
-                installation: enrolled.0,
-                scope,
-                store,
-                grants,
-                custody: custody.clone(),
-                inputs: Arc::new(inputs),
-                last_capture: Arc::default(),
-            }),
+            selected: Some(installed.clone()),
+            records: installed,
             release: Some(release),
             disposal: Some(custody),
         })

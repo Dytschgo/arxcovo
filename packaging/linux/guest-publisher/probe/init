@@ -1,0 +1,8 @@
+#!/bin/busybox sh
+set -eu
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/bin/busybox mount -t devtmpfs dev /dev
+export PATH=/bin:/usr/bin
+/usr/bin/python3 -IB /probe.py || :
+exec /bin/busybox poweroff -f

@@ -122,7 +122,7 @@ pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(crate) use witness::host_boot_id;
+pub(crate) use witness::{host_boot_id, service_invocation};
 /// The joined session and its published-record ACL for the B2 service witness (ADR 0100
 /// Decision 3); the module, its fields and `assemble` stay private.
 #[cfg(all(

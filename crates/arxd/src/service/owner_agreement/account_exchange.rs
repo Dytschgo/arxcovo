@@ -106,7 +106,17 @@ pub(super) mod qualification_production;
 ))]
 #[path = "userdb_varlink.rs"]
 pub(super) mod userdb_varlink;
-// ADR 0101 D2-2 C3: the narrow `arxd.service` pair query (bus properties only).
+// Reuse the bounded production bus for read-only logind and unit properties.
+#[cfg(all(
+    feature = "full",
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "guest_bus.rs"]
+pub(crate) mod guest_bus;
+// ADR 0101 D2-2 C3: the narrow service pair query (bus properties only).
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

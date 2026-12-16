@@ -13,7 +13,7 @@
 mod records;
 mod wire;
 pub(super) use records::RecordsProxy;
-pub(crate) use records::{GuestInputs, GuestProfile};
+pub(crate) use records::{Export, GuestInputs, GuestProfile, run_publisher};
 
 use super::{
     ActorChannel, JournalServer,
@@ -39,6 +39,8 @@ use crate::{
         },
     },
 };
+#[cfg(test)]
+pub(in crate::vm) use records::issue_probe_receipt;
 use std::{
     collections::HashMap,
     fs::File,

@@ -301,6 +301,7 @@ impl Rig {
         let local = Arc::new(LocalGuestJournal::new(store.clone()).unwrap());
         let mut ledger = ServiceLedger::authorized(local, Box::new(auth), generation.clone());
         ledger.sources = Sources {
+            selected: None,
             records: records.clone(),
             release: Some(release.clone()),
             disposal: Some(records.media.clone()),

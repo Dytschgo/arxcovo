@@ -18,9 +18,7 @@ use crate::{
         installed_linux_tests::Setup,
         linux_installed::{LeafRegistry, ServiceLedger},
         linux_test_admission::{
-            Cpus, Stamp, StorageGrowth, TimePair,
-            native::GuestJournal,
-            network::{GuestNetwork, Listener},
+            Cpus, Stamp, StorageGrowth, TimePair, native::GuestJournal, network::Listener,
             owner_custody::transfer_tests::fixture,
         },
         qemu_distribution::test_linux_distribution,
@@ -96,6 +94,7 @@ impl GuestInputs {
             )
         });
         Self {
+            export: None,
             scope: setup.scope.clone(),
             clock: Arc::new(PairedClock::open(Box::new(Clock)).unwrap()),
             profile: GuestProfile {
@@ -247,24 +246,24 @@ fn observations(
         monitor: [9; 16],
         guest: [8; 16],
     };
-    let network = NetworkReceipt {
-        subject: NetworkSubject {
+    let report = format!("ARXNET4 {} 1111 1 FTLFSSLSS\n", hex::encode([1; 16]));
+    let network = super::issue_probe_receipt(
+        NetworkSubject {
             host_boot: id.boot,
             stack: [4; 32],
             recipe: [3; 32],
         },
         issued,
-        expires: end,
-        challenge: [1; 16],
-        completed_challenge: [1; 16],
-        witnesses: [Listener {
+        [1; 16],
+        report.as_bytes(),
+        [Listener {
             positive_control: true,
             tcp_accepts: 0,
             udp_receipts: 0,
             settled: true,
         }; 4],
-        guest: GuestNetwork::RestrictedDhcp,
-    };
+    )
+    .unwrap();
     // A current observation with no continuous idle interval must still refuse.
     let idle = Idle {
         owner: q.owner,
@@ -272,34 +271,39 @@ fn observations(
         source: [2; 16],
         continuous_from: issued.monotonic,
         source_capture: Stamp {
-            monotonic: issued.monotonic,
+            monotonic: sampled,
             utc_ms: Some(issued.utc_ms),
         },
     };
-    let mut body = Body::tagged(1);
-    macro_rules! put {
-        ($($v:expr),+)=>{ $(($v).put(&mut body).unwrap();)+ };
-    }
-    put!(
-        [6u8; 32],
-        id,
-        auth.storage_writer,
-        q,
+    let facts = facts::Facts {
+        stage: [6; 32],
+        scope: id,
+        writer: auth.storage_writer,
+        query: q.clone(),
         boot,
-        sampled,
-        h,
+        hierarchy: h,
         peak,
         validity,
         endpoints,
-        [2u8; 16],
-        [7u8; 32],
-        host,
-        storage,
-        Some(idle),
-        Some(network)
-    );
+        source: [2; 16],
+        seed: [7; 32],
+    };
+    let mut packet = facts.packet(id.service.id).unwrap();
+    let decode = |packet: &[u8]| facts::Facts::decode(packet, id.service.id, id.boot, [6; 32]);
+    let echoed = decode(&packet).unwrap();
+    for offset in [0, 1, 17, 33] {
+        packet[offset] ^= 1;
+        assert!(decode(&packet).is_err());
+        packet[offset] ^= 1;
+    }
+    packet.push(0);
+    assert!(decode(&packet).is_err());
+    let bytes = echoed.record(&host, storage, idle, network).unwrap();
+    let path = path.join("guest");
+    fs::create_dir_all(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let file = path.join("observation.tmp");
-    fs::write(&file, body.finish()).unwrap();
+    fs::write(&file, bytes).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
     fs::rename(file, path.join("linux-test-guest.v1")).unwrap();
 }
@@ -502,7 +506,7 @@ impl ServiceLedger {
             assert_eq!(calls.each_ref().map(|c| c.load(Ordering::SeqCst)), [1, 1]);
             gate.0.store(false, Ordering::SeqCst);
         }
-        fs::remove_file(path.join("linux-test-guest.v1")).unwrap();
+        fs::remove_file(path.join("guest/linux-test-guest.v1")).unwrap();
         assert_eq!(serve(&server, &start, Verb::Media, media_key), None);
     }
 }

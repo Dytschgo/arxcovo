@@ -344,6 +344,9 @@ impl InstalledTestEffects for NativeInstalledEffects {
     }
 
     fn retire_route(&self) -> Result<()> {
+        if let Some(route) = &self.route {
+            route.deployment.export.close();
+        }
         let mut listener = self
             .listener
             .lock()

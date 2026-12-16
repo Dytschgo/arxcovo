@@ -6,6 +6,14 @@
 mod account_codec;
 mod account_exchange;
 #[cfg(all(
+    feature = "full",
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use account_exchange::guest_bus;
+#[cfg(all(
     test,
     target_os = "linux",
     target_arch = "x86_64",

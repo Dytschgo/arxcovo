@@ -1,0 +1,10 @@
+[package]
+name = "arxcovo-guest-publisher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64", any(target_env = "gnu", target_env = "musl")))'.dependencies]
+arxd = { path = "../arxd" }
+listenfd = "=1.0.2"

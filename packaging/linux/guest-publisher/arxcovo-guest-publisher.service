@@ -1,0 +1,71 @@
+[Unit]
+Description=Arxcovo installed TEST guest observations
+Requires=arxcovo-guest-publisher.socket
+After=arxcovo-guest-publisher.socket systemd-logind.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/arxcovo/arxcovo-guest-publisher
+User=root
+Group=root
+StandardInput=null
+StandardOutput=null
+StandardError=null
+Sockets=arxcovo-guest-publisher.socket
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=5
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateMounts=yes
+# Keep later writable host submounts out of this namespace.
+MountFlags=private
+PrivateTmp=no
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @module @chown @setuid @reboot @swap @raw-io @debug @obsolete capset setgroups setfsuid setfsgid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=char-input r
+InaccessiblePaths=/tmp /var/tmp /dev/shm /dev/mqueue -/etc/ssl/private -/etc/ssh -/etc/shadow -/etc/gshadow
+# Give the API filesystems and the parents of the private views explicit
+# read-only mounts. Keep the inaccessible children masked inside those mounts.
+ReadOnlyPaths=/ /proc /dev /run /etc /var/lib /usr/lib/arxcovo/test-assets
+BindReadOnlyPaths=/dev /run:/run:norbind /etc /var/lib
+# Mount sysfs independently of the root filesystem. Bring back only the
+# cgroup v2 mount so the publisher can read workload population changes.
+ReadOnlyPaths=/sys /sys/fs/cgroup
+BindReadOnlyPaths=/sys:/sys:norbind /sys/fs/cgroup:/sys/fs/cgroup:norbind
+TemporaryFileSystem=/var/lib/arxcovo:ro,mode=0555,nosuid,nodev,noexec
+TemporaryFileSystem=/etc/arxcovo:ro,mode=0555,nosuid,nodev,noexec
+TemporaryFileSystem=/run/arxcovo:ro,mode=0555,nosuid,nodev,noexec
+TemporaryFileSystem=/srv:ro,mode=0555,nosuid,nodev,noexec
+# Only the guest directory may carry writes back to the host. Never import
+# submounts beneath either the publication or the export directory.
+BindPaths=/var/lib/arxcovo/guest:/var/lib/arxcovo/guest:norbind
+ReadWritePaths=/var/lib/arxcovo/guest
+BindReadOnlyPaths=/run/arxcovo/installed/guest-export:/run/arxcovo/installed/guest-export:norbind
+BindReadOnlyPaths=/etc/arxcovo/linux-test-candidate.json /etc/arxcovo/linux-test-distribution.json /etc/arxcovo/linux-test-host.json /etc/arxcovo/linux-test-release.json /etc/arxcovo/linux-test-preparation.json
+BindReadOnlyPaths=/etc/arxcovo/guest-resolv.conf:/etc/resolv.conf
+BindReadOnlyPaths=/srv/test/guest-observe /srv/outer/guest-observe
+MemoryMax=768M
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

@@ -352,6 +352,7 @@ pub(super) struct ListenerCustody {
     leaf: Option<File>,
     /// The registration directory and `launch.sock` pin, held under the same lock.
     registration: Option<(File, File)>,
+    export: Option<(File, File)>,
     ids: (u32, u32),
     owner: u32,
     origin_mode: Option<u32>,
@@ -468,6 +469,7 @@ impl ListenerCustody {
             parent,
             leaf: None,
             registration: None,
+            export: None,
             ids,
             owner: owner.0,
             origin_mode: None,
@@ -539,18 +541,35 @@ impl ListenerCustody {
     /// `SO_PASSCRED` before `listen` and a backlog of one. A preexisting leaf is never
     /// reclaimed: `bind` fails on it.
     pub(super) fn bind_registration(&mut self) -> Result<std::os::fd::OwnedFd> {
+        self.bind_private(REGISTRATION, LAUNCH_SOCKET, false)
+    }
+
+    pub(super) fn bind_export(&mut self) -> Result<std::os::fd::OwnedFd> {
+        self.bind_private("guest-export", "facts.sock", true)
+    }
+
+    fn bind_private(
+        &mut self,
+        folder: &str,
+        name: &str,
+        facts: bool,
+    ) -> Result<std::os::fd::OwnedFd> {
         use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
         self.verify_parent()?;
         ensure!(
-            self.registration.is_none(),
+            if facts {
+                self.export.is_none()
+            } else {
+                self.registration.is_none()
+            },
             "registration listener already bound"
         );
-        match fs::mkdirat(&self.installed, REGISTRATION, Mode::RWXU) {
+        match fs::mkdirat(&self.installed, folder, Mode::RWXU) {
             Ok(()) | Err(Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
-        let directory = open(&self.installed, REGISTRATION, DIR)?;
-        same_name(&self.installed, REGISTRATION, &directory)?;
+        let directory = open(&self.installed, folder, DIR)?;
+        same_name(&self.installed, folder, &directory)?;
         require_type(&directory, FileType::Directory, self.ids, 0o700)?;
         require_ungranted_dir(&directory)?;
         let socket = net::socket_with(
@@ -560,10 +579,10 @@ impl ListenerCustody {
             None,
         )?;
         sockopt::set_socket_passcred(&socket, true)?;
-        let path = proc_name(&directory).join(LAUNCH_SOCKET);
+        let path = proc_name(&directory).join(name);
         net::bind(&socket, &SocketAddrUnix::new(path.as_path())?)?;
-        let pin = open(&directory, LAUNCH_SOCKET, PIN)?;
-        same_name(&directory, LAUNCH_SOCKET, &pin)?;
+        let pin = open(&directory, name, PIN)?;
+        same_name(&directory, name, &pin)?;
         let held = (|| {
             fs::chmod(proc_name(&pin), Mode::from_raw_mode(0o600))?;
             require_type(&pin, FileType::Socket, self.ids, 0o600)?;
@@ -571,7 +590,7 @@ impl ListenerCustody {
                 || fs::getxattr_query(proc_name(&pin), ACCESS),
                 "registration socket ACL",
             )?;
-            same_name(&directory, LAUNCH_SOCKET, &pin)?;
+            same_name(&directory, name, &pin)?;
             directory.sync_all()?;
             self.installed.sync_all()?;
             ensure!(
@@ -585,9 +604,9 @@ impl ListenerCustody {
             // Roll back only the exact leaf this call bound; a failed comparison, unlink or
             // parent sync is an incomplete rollback and travels with the error.
             drop(socket);
-            let rollback = same_name(&directory, LAUNCH_SOCKET, &pin).and_then(|()| {
+            let rollback = same_name(&directory, name, &pin).and_then(|()| {
                 retire_steps(
-                    || unlink(&directory, LAUNCH_SOCKET),
+                    || unlink(&directory, name),
                     [&|| sync(&directory, "registration directory"), &|| {
                         sync(&self.installed, "installed directory")
                     }],
@@ -598,7 +617,11 @@ impl ListenerCustody {
                 Err(rollback) => error.context(format!("rollback failed: {rollback:#}")),
             });
         }
-        self.registration = Some((directory, pin));
+        if facts {
+            self.export = Some((directory, pin));
+        } else {
+            self.registration = Some((directory, pin));
+        }
         Ok(socket)
     }
 
@@ -609,31 +632,45 @@ impl ListenerCustody {
     /// the pins are kept, so every later retirement refuses too. The caller closes its
     /// listening description first. Idempotent once retired.
     pub(super) fn retire_registration(&mut self) -> Result<()> {
-        let Some((directory, pin)) = self.registration.as_ref() else {
+        self.retire_private(REGISTRATION, LAUNCH_SOCKET, false)
+    }
+
+    fn retire_private(&mut self, folder: &str, name: &str, facts: bool) -> Result<()> {
+        let held = if facts {
+            &self.export
+        } else {
+            &self.registration
+        };
+        let Some((directory, pin)) = held.as_ref() else {
             return Ok(());
         };
         self.verify_parent()?;
-        same_name(&self.installed, REGISTRATION, directory)?;
+        same_name(&self.installed, folder, directory)?;
         require_type(directory, FileType::Directory, self.ids, 0o700)?;
         require_ungranted_dir(directory)?;
-        same_name(directory, LAUNCH_SOCKET, pin)?;
+        same_name(directory, name, pin)?;
         require_type(pin, FileType::Socket, self.ids, 0o600)?;
         require_absent(
             || fs::getxattr_query(proc_name(pin), ACCESS),
             "registration socket ACL",
         )?;
         retire_steps(
-            || unlink(directory, LAUNCH_SOCKET),
+            || unlink(directory, name),
             [&|| sync(directory, "registration directory"), &|| {
                 sync(&self.installed, "installed directory")
             }],
         )?;
-        self.registration.take();
+        if facts {
+            self.export.take();
+        } else {
+            self.registration.take();
+        }
         Ok(())
     }
 
     /// The caller closes its listening description before cleanup.
     pub(super) fn retire_leaf(&mut self) -> Result<()> {
+        self.retire_private("guest-export", "facts.sock", true)?;
         let Some(pin) = self.leaf.as_ref() else {
             return Ok(());
         };
@@ -895,6 +932,27 @@ mod tests {
         assert_eq!(identities(), original);
         assert!(restarted.bind().is_err());
         assert_eq!(identities(), original);
+    }
+
+    #[test]
+    fn facts_name_is_exclusive_and_removed_by_clean_retirement() {
+        use rustix::net::{SocketType, sockopt};
+        let base = tempfile::tempdir().unwrap();
+        let mut custody = with_custody(base.path());
+        let dir = base.path().join("installed/guest-export");
+        let leaf = dir.join("facts.sock");
+        assert!(!leaf.exists());
+        let fd = custody.bind_export().unwrap();
+        assert_eq!(sockopt::socket_type(&fd).unwrap(), SocketType::SEQPACKET);
+        assert!(sockopt::socket_passcred(&fd).unwrap());
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(std::fs::metadata(&leaf).unwrap().mode() & 0o7777, 0o600);
+        drop(fd);
+        custody.retire_leaf().unwrap();
+        assert!(!leaf.exists());
+        std::fs::write(&leaf, b"foreign").unwrap();
+        assert!(custody.bind_export().is_err());
+        assert_eq!(std::fs::read(&leaf).unwrap(), b"foreign");
     }
 
     #[test]

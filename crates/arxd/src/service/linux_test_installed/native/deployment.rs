@@ -25,8 +25,6 @@ use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, sync::Arc};
 
-/// Owner RAM reserve kept outside every TEST admission.
-const OWNER_RESERVE_RAM: u64 = 16 << 30;
 const MEMINFO_MAX: u64 = 64 << 10;
 const PUBLIC_MAX: u64 = 16_384;
 
@@ -88,6 +86,8 @@ fn sealed_golden(
 
 /// Deployment facts of one authenticated stage generation and its held storage.
 pub(crate) struct StagedDeployment {
+    pub(super) export: Arc<crate::vm::linux_installed::Export>,
+    activity: crate::service::guest_bus::Activity,
     stage: PrivateStage,
     storage: Arc<InstalledStorageCustody>,
     layout: Layout,
@@ -101,6 +101,13 @@ impl StagedDeployment {
     ) -> Result<Self> {
         layout.config().parent().context("config parent")?;
         Ok(Self {
+            export: Arc::new(crate::vm::linux_installed::Export::new(
+                stage.publisher_pins().clone(),
+            )?),
+            activity: crate::service::guest_bus::Activity::service(
+                stage.candidate().uid(),
+                &stage.publisher_pins().agents,
+            )?,
             stage,
             storage: Arc::new(storage),
             layout: layout.clone(),
@@ -135,45 +142,33 @@ impl StagedDeployment {
         (resources, claim)
     }
 
-    /// Live host observation minus the owner reserve; any unreadable input is `None`.
+    /// Pre-boot E3 has no selected guest yet. Only the shared logind
+    /// sampler can establish inactivity here. Reserve still checks the record.
     pub(crate) fn host_observation(&self) -> HostObservation {
-        let (resources, _) = self.workload();
         let cpus = std::thread::available_parallelism()
             .ok()
             .and_then(|n| u32::try_from(n.get()).ok());
         let ram = mem_available().ok();
-        let quota = self.stage.storage().0;
-        let free = self
+        let capacity = self
             .storage
             .observation(None)
             .ok()
-            .and_then(|(_, _, free)| free);
-        observe(resources, cpus, ram, free, quota)
+            .and_then(|(_, _, cap)| cap);
+        observe(self.activity.idle(), cpus, ram, capacity)
     }
 }
 
-/// Applies the owner reserve to raw live readings.
 fn observe(
-    want: Resources,
-    cpus: Option<u32>,
-    ram: Option<u64>,
-    free: Option<u64>,
-    quota: u64,
+    owner_idle: Option<bool>,
+    logical_cpus: Option<u32>,
+    available_ram: Option<u64>,
+    capacity: Option<Capacity>,
 ) -> HostObservation {
-    let spare_cpus = cpus.map(|n| n / 2);
-    let spare_ram = ram.map(|r| r.saturating_sub(OWNER_RESERVE_RAM));
-    let need = want.guest_ram.saturating_add(want.overhead_ram);
-    let reserve_intact = spare_cpus
-        .zip(spare_ram)
-        .map(|(c, r)| c >= want.vcpus && r >= need);
     HostObservation {
-        owner_idle: reserve_intact,
-        logical_cpus: spare_cpus,
-        available_ram: spare_ram,
-        capacity: free.map(|free_bytes| Capacity {
-            free_bytes: free_bytes.min(quota),
-            managed_bytes: quota,
-        }),
+        owner_idle,
+        logical_cpus,
+        available_ram,
+        capacity,
     }
 }
 

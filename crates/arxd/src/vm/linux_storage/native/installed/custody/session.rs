@@ -68,7 +68,7 @@ use std::time::Duration;
 
 pub(super) struct Observation {
     pub(super) mount: [u8; 32],
-    pub(super) free: Option<u64>,
+    pub(super) capacity: Option<crate::vm::Capacity>,
     pub(super) endpoint: [u8; 32],
 }
 

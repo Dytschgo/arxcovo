@@ -7,7 +7,7 @@ mod codec;
 mod installed;
 mod media;
 mod proxy;
-pub(crate) use installed::{GuestInputs, GuestProfile};
+pub(crate) use installed::{Export, GuestInputs, GuestProfile, run_publisher};
 mod values;
 
 use super::{GuestJournalServer, LiveAuthorization, Served};
@@ -23,6 +23,8 @@ use crate::{
     },
 };
 use codec::{BAD, Body, Wire, exact, require};
+#[cfg(test)]
+pub(in crate::vm) use installed::issue_probe_receipt;
 pub(in crate::vm::linux_installed) use proxy::RecordsProxy;
 use std::{os::fd::OwnedFd, sync::Arc, time::Instant};
 use values::digest;
@@ -32,6 +34,7 @@ type Answer = (Vec<u8>, Vec<OwnedFd>);
 /// The installed storage composition must supply both or remain closed. Producers
 /// read protected records. Only disposal may mutate storage, under both fences.
 pub(super) struct Sources {
+    selected: Option<Arc<installed::Installed>>,
     records: Arc<dyn GuestProducers>,
     release: Option<Arc<dyn LiveAuthorization>>,
     disposal: Option<Arc<dyn media::DisposalCustody>>,
@@ -41,6 +44,7 @@ pub(super) struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         Self {
+            selected: None,
             records: Arc::new(crate::vm::linux_test_admission::native::UnavailableGuestProducers),
             release: None,
             disposal: None,
@@ -211,6 +215,9 @@ impl Server<'_> {
         apply: impl FnOnce(&Binding) -> Result<Answer>,
     ) -> Result<Answer> {
         let before = self.ledger.journal.records(&self.auth, Some(q))?;
+        if let Some(selected) = &self.sources.selected {
+            selected.handoff(q, self.served.cutoff)?;
+        }
         let b = self.sources.records.binding(q)?;
         let id = self.auth.scope.identity();
         require(

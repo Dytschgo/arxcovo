@@ -47,6 +47,21 @@ pub(crate) mod linux_cgroup_spawn;
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(crate) mod linux_installed;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[doc(hidden)]
+#[must_use]
+pub fn guest_publisher_main(resolver: &std::net::UdpSocket) -> std::process::ExitCode {
+    match linux_installed::run_publisher(resolver) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(dead_code, reason = "the Linux VM worker is not wired yet")]
 pub(crate) mod linux_kvm;
