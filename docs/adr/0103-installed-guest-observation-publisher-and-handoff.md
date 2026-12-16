@@ -131,12 +131,14 @@ stops Step 6.
   refused or failed publication never binds it. A bind failure keeps TEST closed
   and leaves ordinary service readiness alone.
 
-This is a third private name. A clean stop or failed open removes it. After an
-uncleaned stop it stays, is disputed, and keeps TEST closed until `/run` clears on
+This is a third private name. A clean stop or failed open removes it, if bound. After
+an uncleaned stop it stays, is disputed, and keeps TEST closed until `/run` clears on
 reboot. So the ADR 0101
 [crash-after-P3 case](0101-limited-root-service-handshake.md#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)
-leaves `actor.sock` **and** `facts.sock`. ADR 0101 records this cross-reference in
-that section.
+has two phases: a crash after P3 but *before* `facts.sock` is bound leaves only
+`actor.sock`, and a crash *after* that bind leaves both `actor.sock` and `facts.sock`.
+A clean stop removes `actor.sock` and, when bound, `facts.sock`. ADR 0101 records
+this cross-reference in that section.
 
 The socket is not a path into service authority. No SQLite handle, writable
 descriptor, authority socket or key is exposed through it.
