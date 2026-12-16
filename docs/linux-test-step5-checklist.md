@@ -61,8 +61,22 @@ evidence.
 ### The only open pre-Step-5 code gate
 
 At `cb138b26b` all four items still refuse. They are one gate: Step 3e's production
-join and ADR 0101's publication rule. Nothing in #1009 to #1012 touched them. Awaiting
-an owner decision via the babysitter. Do not treat it as started.
+join and ADR 0101's publication rule. Nothing in #1009 to #1012 touched them.
+
+**Owner decision 2026-12-16
+([Option 2: keep the check](adr/0101-limited-root-service-handshake.md#step-5-shipping-credential-history-gate-option-2-2026-12-16)).**
+
+- **Step 5 builds it.** Wire `require_actor_launch()`, `registered_pair()` and
+  `join_issuer_ready()`, and add the fail-closed deployment-side shipping-record pin
+  verifier. The record is bound to the exact image, closure, environment and policy
+  digests. Missing, mismatched and CI-only fixture records are refused.
+- **TEST stays closed** until the Step 6 Sentinel shipping trace produces a matching
+  shipping record under Path A one-use secret cards. The Step 6 runbook plans them card
+  by card, and Dylan authorizes each one.
+
+The decision is not an implementation. The table below still describes `cb138b26b`, the
+row stays **Open** until the code and tests land, and nothing here grants Sentinel or
+root authority.
 
 | Item | Where at `cb138b26b` | State |
 | --- | --- | --- |
@@ -327,7 +341,9 @@ and [(b)](adr/0101-limited-root-service-handshake.md#b-service-listener-and-priv
   and both pre-Step-3e boundaries above it, has either executed CI evidence or an
   explicit "deferred to Linux hardware qualification, unverified on real hardware".
 - [ ] The CI-only storage fixture is absent from shipping bytes, and its records cannot
-  qualify them.
+  qualify them. Executed tests of the
+  [shipping-record pin verifier](#the-only-open-pre-step-5-code-gate) show that it
+  refuses a missing record, a mismatched record and a CI-only fixture record.
 - [ ] Every ADR 0100 step row and 3c-3 amendment check maps to a named executed test or
   an open gap.
 - [ ] `verify` passes on all three operating systems and `agent-review` is green.
