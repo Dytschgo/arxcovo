@@ -434,6 +434,10 @@ the maintenance scope. Keep TEST publishing off.
 
 ## Recovery and later authorization
 
+The [Step 6 qualification runbook](sentinel-step6-runbook.md) drafts the
+card-by-card plan and lists the owner decisions it still needs. It authorizes
+nothing.
+
 Before proposing an update, identify a known-good rollback target with a
 previously verified build, matching unit and hardening drop-in, compatible
 configuration and state, and prior evidence that the standalone service
