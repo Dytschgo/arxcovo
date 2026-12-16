@@ -6,7 +6,8 @@ use crate::{
     },
     service::{
         linux_test_installed::{
-            InstalledTestEffects, Preparation, PublicPreimage, qualification_provenance,
+            GrantRegistry, InstalledTestEffects, Preparation, PublicPreimage,
+            qualification_provenance,
             release::{
                 LH02_SECCOMP_DIGEST, LiveWitnesses, QualificationRun, ReceiptKey, ReceiptRecord,
             },
@@ -68,6 +69,7 @@ const TEMPLATE_ID: Id = [0x31; 16];
 const GOLDEN_GEN: Id = [0x32; 16];
 const RECIPE_ID: &str = "03030303030303030303030303030303";
 const RECIPE_DIGEST: [u8; 32] = [0x33; 32];
+type WriterWitness = Box<dyn Fn(&rusqlite::Connection) -> bool + Send + Sync>;
 type ArmedBarrier = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
 fn hex16(byte: u8) -> NonzeroHex<16> {
@@ -80,6 +82,7 @@ fn hex32(byte: u8) -> NonzeroHex<32> {
 
 #[derive(Default)]
 struct LiveCounters {
+    turnover_witness: std::sync::OnceLock<WriterWitness>,
     clones: AtomicU64,
     qualifies: AtomicU64,
     starts: AtomicU64,
@@ -328,6 +331,7 @@ struct ControlledEffects {
     _media_tmp: Arc<tempfile::TempDir>,
     next_scope_gid: Arc<AtomicU32>,
     seed_template: bool,
+    guest_grants: Option<Arc<GrantRegistry>>,
     paired_clock: Option<Arc<crate::service::linux_test_installed::clock::PairedClock>>,
 }
 
@@ -385,6 +389,7 @@ impl ControlledEffects {
             _media_tmp: Arc::new(media_tmp),
             next_scope_gid: Arc::new(AtomicU32::new(100)),
             seed_template: true,
+            guest_grants: None,
             paired_clock: None,
         }
     }
@@ -490,6 +495,10 @@ impl ControlledEffects {
 }
 
 impl InstalledTestEffects for ControlledEffects {
+    fn grant_registry(&self) -> Option<Arc<GrantRegistry>> {
+        self.guest_grants.clone()
+    }
+
     fn paired_clock(&self) -> Option<&crate::service::linux_test_installed::clock::PairedClock> {
         self.paired_clock.as_deref()
     }
@@ -517,6 +526,9 @@ impl InstalledTestEffects for ControlledEffects {
         let mut witnesses = self.witnesses();
         if self.uses_writer_snapshot() {
             witnesses.custody_intact &= db.is_some_and(|db| {
+                if let Some(witness) = self.counters.turnover_witness.get() {
+                    return witness(db);
+                }
                 db.query_row(
                     "SELECT epoch FROM linux_test_writer_v1 WHERE singleton=1",
                     [],

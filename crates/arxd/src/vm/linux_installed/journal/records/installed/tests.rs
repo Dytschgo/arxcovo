@@ -54,7 +54,7 @@ impl ClockSource for Clock {
     }
 }
 
-fn directory(path: &Path) -> DirectoryPins {
+pub(super) fn directory(path: &Path) -> DirectoryPins {
     let dir = File::open(path).unwrap();
     let st =
         crate::unix_ffi::storage::statx(dir.as_fd(), libc::STATX_MNT_ID_UNIQUE | libc::STATX_INO)
@@ -183,7 +183,15 @@ fn publish(setup: &Setup, path: &Path) -> (BootIdentity, BootEpoch, [File; 3]) {
     (boot, intent.tentative, [disk, vars, seed])
 }
 
-fn observations(path: &Path, ledger: &ServiceLedger, q: &ReplayQuery, boot: BootEpoch) {
+fn observations(
+    path: &Path,
+    ledger: &ServiceLedger,
+    q: &ReplayQuery,
+    boot: BootEpoch,
+    issued_at: Instant,
+    sampled: Instant,
+    available: u64,
+) {
     let auth = ledger.auth().unwrap();
     let id = auth.scope.identity();
     let mut h = fixture().binding.hierarchy;
@@ -201,7 +209,7 @@ fn observations(path: &Path, ledger: &ServiceLedger, q: &ReplayQuery, boot: Boot
         inodes: 10,
     };
     let issued = TimePair {
-        monotonic: Instant::now(),
+        monotonic: issued_at,
         utc_ms: i64::try_from(NOW).unwrap(),
     };
     let end = TimePair {
@@ -220,7 +228,7 @@ fn observations(path: &Path, ledger: &ServiceLedger, q: &ReplayQuery, boot: Boot
         online: cpus.clone(),
         owner_eligible: cpus,
         child_affinity: None,
-        mem_available_kib: 1234,
+        mem_available_kib: available,
         page_size: 4096,
         outstanding_host_bytes: 0,
         materialized_host_bytes: 0,
@@ -278,7 +286,7 @@ fn observations(path: &Path, ledger: &ServiceLedger, q: &ReplayQuery, boot: Boot
         auth.storage_writer,
         q,
         boot,
-        issued.monotonic,
+        sampled,
         h,
         peak,
         validity,
@@ -290,9 +298,10 @@ fn observations(path: &Path, ledger: &ServiceLedger, q: &ReplayQuery, boot: Boot
         Some(idle),
         Some(network)
     );
-    let file = path.join("linux-test-guest.v1");
+    let file = path.join("observation.tmp");
     fs::write(&file, body.finish()).unwrap();
-    fs::set_permissions(file, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::rename(file, path.join("linux-test-guest.v1")).unwrap();
 }
 
 #[derive(Default)]
@@ -384,8 +393,19 @@ impl ServiceLedger {
         let (owner, subject, _) = records.subject(&boot).unwrap();
         let q = records.query(owner, &subject).unwrap();
         assert!(records.binding(&q).is_err());
-        observations(path, &ledger, &q, epoch);
+        let first = Instant::now() - Duration::from_millis(100);
+        let publish =
+            |sampled, available| observations(path, &ledger, &q, epoch, first, sampled, available);
+        publish(first, 1234);
         let binding = records.binding(&q).unwrap();
+        assert_eq!(records.host(&binding).unwrap().mem_available_kib, 1234);
+        let next = Instant::now();
+        publish(next, 5678);
+        assert_eq!(records.host(&binding).unwrap().mem_available_kib, 5678);
+        publish(first, 1234);
+        assert!(records.storage(&binding).is_err());
+        assert!(records.host(&binding).is_err());
+        publish(next, 5678);
         let mut crossed = records.reservation(&binding).unwrap();
         ledger.sources.verify_reservation(&crossed).unwrap();
         crossed.charge.tasks += 1;

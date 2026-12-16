@@ -118,6 +118,7 @@ impl GuestProfile {
 }
 
 pub(super) struct Observed {
+    pub(super) sampled: Instant,
     pub(super) hierarchy: Hierarchy,
     pub(super) peak: Peak,
     pub(super) validity: Validity,
@@ -130,42 +131,50 @@ pub(super) struct Observed {
     pub(super) network: Option<NetworkReceipt>,
 }
 
+fn read_observation(state: &DirectoryPins) -> Result<Vec<u8>> {
+    let root = directory(state)?;
+    let parent = fs::fstat(&root).map_err(|_| BAD)?;
+    let file = leaf(&root, "linux-test-guest.v1")?;
+    let stat = fs::fstat(&file).map_err(|_| BAD)?;
+    let uid = rustix::process::getuid().as_raw();
+    require(
+        parent.st_uid == uid
+            && parent.st_mode & 0o022 == 0
+            && stat.st_uid == uid
+            && stat.st_mode & 0o7777 == 0o400
+            && stat.st_size > 0,
+    )?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(u64::try_from(LIMIT + 1).map_err(|_| BAD)?)
+        .read_to_end(&mut bytes)
+        .map_err(|_| BAD)?;
+    let after = fs::fstat(&file).map_err(|_| BAD)?;
+    let named =
+        fs::statat(&root, "linux-test-guest.v1", fs::AtFlags::SYMLINK_NOFOLLOW).map_err(|_| BAD)?;
+    require(
+        bytes.len() <= LIMIT
+            && i64::try_from(bytes.len()).ok() == Some(stat.st_size)
+            && (stat.st_ctime, stat.st_ctime_nsec, stat.st_size)
+                == (after.st_ctime, after.st_ctime_nsec, after.st_size)
+            && (named.st_dev, named.st_ino, named.st_nlink) == (stat.st_dev, stat.st_ino, 1),
+    )?;
+    Ok(bytes)
+}
+
+fn fresh(sampled: Instant, now: Instant) -> bool {
+    now.checked_duration_since(sampled)
+        .is_some_and(|age| age < Duration::from_secs(5))
+}
+
 impl Installed {
     /// Live observer data cannot be inferred from a policy hash, free RAM
     /// or the lack of a guest. Missing or stale observations refuse.
     pub(super) fn observe(&self, run: &Run) -> Result<Observed> {
         let p = &self.inputs.profile;
-        let root = directory(&p.state)?;
-        let parent = fs::fstat(&root).map_err(|_| BAD)?;
-        let file = leaf(&root, "linux-test-guest.v1")?;
-        let stat = fs::fstat(&file).map_err(|_| BAD)?;
-        let uid = rustix::process::getuid().as_raw();
-        // Production runs under the separate supervisor identity. The accepted
-        // peer subprocess test runs both ends as the unprivileged test user.
         #[cfg(not(test))]
-        require(uid != self.scope.identity().owner.uid)?;
-        require(
-            parent.st_uid == uid
-                && parent.st_mode & 0o022 == 0
-                && stat.st_uid == uid
-                && stat.st_mode & 0o7777 == 0o400
-                && stat.st_size > 0,
-        )?;
-        let mut bytes = Vec::new();
-        (&file)
-            .take(u64::try_from(LIMIT + 1).map_err(|_| BAD)?)
-            .read_to_end(&mut bytes)
-            .map_err(|_| BAD)?;
-        let after = fs::fstat(&file).map_err(|_| BAD)?;
-        let named = fs::statat(&root, "linux-test-guest.v1", fs::AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|_| BAD)?;
-        require(
-            bytes.len() <= LIMIT
-                && i64::try_from(bytes.len()).ok() == Some(stat.st_size)
-                && (stat.st_ctime, stat.st_ctime_nsec, stat.st_size)
-                    == (after.st_ctime, after.st_ctime_nsec, after.st_size)
-                && (named.st_dev, named.st_ino, named.st_nlink) == (stat.st_dev, stat.st_ino, 1),
-        )?;
+        require(rustix::process::getuid().as_raw() != self.scope.identity().owner.uid)?;
+        let bytes = read_observation(&p.state)?;
         let mut data = bytes.as_slice();
         require(
             read::<u8>(&mut data)? == 1
@@ -177,6 +186,7 @@ impl Installed {
         )?;
         let sampled: Instant = read(&mut data)?;
         let facts = Observed {
+            sampled,
             hierarchy: read(&mut data)?,
             peak: read(&mut data)?,
             validity: read(&mut data)?,
@@ -192,10 +202,7 @@ impl Installed {
         let peak = &facts.peak;
         require(
             data.is_empty()
-                && now
-                    .monotonic
-                    .checked_duration_since(sampled)
-                    .is_some_and(|age| age < Duration::from_secs(5))
+                && fresh(sampled, now.monotonic)
                 && facts.validity.issued.monotonic <= sampled
                 && facts.validity.issued.utc_ms <= now.utc_ms
                 && facts.validity.claim.utc_ms <= run.expires
@@ -220,6 +227,59 @@ impl Installed {
                     == Some(p.workload.2)
                 && Some(peak.disk_bytes) == run.clone.disk.total(),
         )?;
+        // The actor reads Idle before Host and Storage. No subsequent read,
+        // including a replacement between those RPCs, may predate that bound.
+        let mut last = self.last_capture.lock().map_err(|_| BAD)?;
+        require(last.is_none_or(|previous| sampled >= previous))?;
+        *last = Some(sampled);
         Ok(facts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::codec::{Body, Wire, exact};
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn atomic_refresh_replaces_expired_observation_and_rejects_bad_leaves() {
+        let dir = crate::service::application::tests::private_temp();
+        let state = super::super::tests::directory(dir.path());
+        let leaf = dir.path().join("linux-test-guest.v1");
+        let next = dir.path().join("next");
+        let replace = |bytes: &[u8]| {
+            std::fs::write(&next, bytes).unwrap();
+            std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o400)).unwrap();
+            std::fs::rename(&next, &leaf).unwrap();
+        };
+        let encode = |sampled: Instant| {
+            let mut body = Body::tagged(1);
+            sampled.put(&mut body).unwrap();
+            body.finish()
+        };
+        let read_at = |now| -> Result<Instant> {
+            let bytes = read_observation(&state)?;
+            let (version, sampled) = exact::<(u8, Instant)>(&bytes)?;
+            require(version == 1 && fresh(sampled, now))?;
+            Ok(sampled)
+        };
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        replace(&encode(start));
+        assert_eq!(read_at(start).unwrap(), start);
+        assert!(read_at(later).is_err());
+        replace(&encode(later));
+        assert_eq!(read_at(later).unwrap(), later);
+        replace(&encode(start));
+        assert!(read_at(later).is_err());
+        replace(&[1, 2]);
+        assert!(read_at(later).is_err());
+        let other = dir.path().join("other");
+        std::fs::write(&other, encode(later)).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o400)).unwrap();
+        symlink(other, &next).unwrap();
+        std::fs::rename(next, leaf).unwrap();
+        assert!(read_at(later).is_err());
     }
 }

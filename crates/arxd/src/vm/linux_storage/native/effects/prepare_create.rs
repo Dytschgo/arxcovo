@@ -5,11 +5,15 @@ use super::{
     Allocation, Checkpoint, ClaimScope, NativeWriter, PreparationLeaf, PreparationPhase,
     PreparedStorage, UNCONFIRMED, open_prepared_slot, prepared_leaf_name, prepared_slot_name,
 };
+use crate::vm::paths::ArtifactPin;
 use crate::vm::{
     Id, linux_storage::clone::writer::StorageEffects, template::linux_prepare::recovery::identity,
 };
 use anyhow::{Result, ensure};
+mod seed;
 use rustix::fs::{self, Mode, OFlags};
+#[cfg(test)]
+pub(in crate::vm::linux_storage) use seed::SeedIo;
 use std::{fs::File, os::fd::AsFd, os::unix::fs::FileExt, time::Instant};
 
 pub(in crate::vm::linux_storage) struct Preparation<'a, 'b> {
@@ -59,8 +63,9 @@ impl Preparation<'_, '_> {
         members: &[(Checkpoint, Id)],
         role: PreparationLeaf,
         source: &File,
-        length: u64,
+        input: ArtifactPin,
         by: Instant,
+        #[cfg(test)] io: Option<SeedIo>,
     ) -> Result<(Checkpoint, Id)> {
         ensure!(members.len() == 2 + role_index(role), UNCONFIRMED);
         let slot = self.slot(members, PreparationPhase::InProgress)?;
@@ -72,16 +77,63 @@ impl Preparation<'_, '_> {
             Mode::RUSR | Mode::WUSR,
         )?;
         let file = File::from(fd);
-        transfer(source, &file, length, by)?;
-        let mode = if role == PreparationLeaf::Seed {
-            Mode::RUSR
-        } else {
-            Mode::RUSR | Mode::WUSR
-        };
-        fs::fchmod(&file, mode)?;
+        if role == PreparationLeaf::Seed {
+            let name = prepared_leaf_name(role);
+            let pin = pin_leaf(&slot, name, 0o600)?;
+            ensure!(identity(&pin)? == identity(&file)?, UNCONFIRMED);
+            let result = (|| {
+                let expected = seed::expected(source, input.size, by)?;
+                transfer(source, &file, input.size, by)?;
+                file.sync_all()?;
+                // The O_PATH pin prevents reuse across the last writable close.
+                drop(file);
+                let reader = reopen(&pin, &self.writer.proc_fds, OFlags::RDONLY)?;
+                ensure!(identity(&reader)? == identity(&pin)?, UNCONFIRMED);
+                super::require_named(slot.as_fd(), name, &reader)?;
+                seed::seal(
+                    &reader,
+                    &slot,
+                    input,
+                    expected,
+                    by,
+                    #[cfg(test)]
+                    io,
+                )?;
+                ensure!(identity(&reader)? == identity(&pin)?, UNCONFIRMED);
+                super::require_named(slot.as_fd(), name, &reader)?;
+                self.confirm_leaf(&reader, role, members, by)
+            })();
+            if result.is_err() {
+                // Only roll back our uncheckpointed inode under the same fence.
+                self.writer.check_scope(self.allocation, self.scope)?;
+                let anchor = self.writer.checked_anchor(self.scope)?;
+                super::require_named(
+                    anchor,
+                    &prepared_slot_name(self.allocation.generation),
+                    &slot,
+                )?;
+                super::require_named(slot.as_fd(), name, &pin)?;
+                ensure!(fs::fstat(&pin)?.st_nlink == 1, UNCONFIRMED);
+                fs::unlinkat(&slot, name, fs::AtFlags::empty())?;
+                slot.sync_all()?;
+            }
+            return result;
+        }
+        transfer(source, &file, input.size, by)?;
+        fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
         file.sync_all()?;
         slot.sync_all()?;
-        let created = self.checkpoint(&file, |id| Checkpoint::Leaf(role, id))?;
+        self.confirm_leaf(&file, role, members, by)
+    }
+
+    fn confirm_leaf(
+        &self,
+        file: &File,
+        role: PreparationLeaf,
+        members: &[(Checkpoint, Id)],
+        by: Instant,
+    ) -> Result<(Checkpoint, Id)> {
+        let created = self.checkpoint(file, |id| Checkpoint::Leaf(role, id))?;
         let mut expected = members.to_vec();
         expected.push(created);
         self.slot(&expected, PreparationPhase::InProgress)?;
@@ -106,7 +158,7 @@ impl Preparation<'_, '_> {
         let phase = PreparationPhase::Complete;
         let slot = self.slot(members, phase)?;
         let name = prepared_leaf_name(PreparationLeaf::Seed);
-        let pin = pin_leaf(&slot, name)?;
+        let pin = pin_leaf(&slot, name, 0o400)?;
         let file = File::from(fs::openat(
             &slot,
             name,
@@ -156,7 +208,7 @@ impl Preparation<'_, '_> {
         )?;
         let open = |role, member: (Checkpoint, Id)| -> Result<File> {
             let name = prepared_leaf_name(role);
-            let pin = pin_leaf(&directory, name)?;
+            let pin = pin_leaf(&directory, name, 0o600)?;
             let stat = fs::fstat(&pin)?;
             ensure!(
                 self.writer
@@ -164,7 +216,7 @@ impl Preparation<'_, '_> {
                     && member.0 == Checkpoint::Leaf(role, identity(&pin)?),
                 UNCONFIRMED
             );
-            let file = reopen(&pin, &self.writer.proc_fds)?;
+            let file = reopen(&pin, &self.writer.proc_fds, OFlags::RDWR)?;
             self.writer
                 .require_prepared_file(&file, self.scope, member, phase)?;
             super::require_named(directory.as_fd(), name, &file)?;
@@ -236,7 +288,7 @@ impl Preparation<'_, '_> {
 /// Pin before requesting write access so a substituted special file is never
 /// opened for I/O. Only the numeric FD under the writer's held proc directory
 /// is followed, never a link in the workspace.
-fn pin_leaf(parent: &File, name: &std::ffi::CStr) -> Result<File> {
+fn pin_leaf(parent: &File, name: &std::ffi::CStr, mode: u32) -> Result<File> {
     use rustix::fs::ResolveFlags;
     let pin = fs::openat2(
         parent,
@@ -249,18 +301,18 @@ fn pin_leaf(parent: &File, name: &std::ffi::CStr) -> Result<File> {
     ensure!(
         fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::RegularFile
             && stat.st_nlink == 1
-            && stat.st_mode & 0o7777 == 0o600,
+            && stat.st_mode & 0o7777 == mode,
         UNCONFIRMED
     );
     Ok(File::from(pin))
 }
 
-fn reopen(pin: &File, proc_fds: &impl AsFd) -> Result<File> {
+fn reopen(pin: &File, proc_fds: &impl AsFd, access: OFlags) -> Result<File> {
     use std::os::fd::AsRawFd;
     Ok(File::from(fs::openat(
         proc_fds,
         pin.as_raw_fd().to_string(),
-        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        access | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )?))
 }

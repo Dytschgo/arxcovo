@@ -19,8 +19,8 @@ use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
 use super::super::{
     Binding, BootSubject, ChannelCustody, Channels, Check, Child, ClockReading, Cpus, Disposition,
     EndpointBinding, FileIdentity, GuestAck, HeldImmutable, HostSample, Id, Idle, Owner,
-    PausedProof, Refusal, Result, Rights, ScopeRole, Sharing, Snapshot, Stamp, StorageSample,
-    TimePair, VerityRole,
+    PausedProof, Refusal, Result, Rights, ScopeRole, Sharing, Snapshot, StorageSample, TimePair,
+    VerityRole,
     network::NetworkReceipt,
     owner_custody::{
         AttemptKey, ChildClosureReceipt, EndpointObservationStage as Stage, EndpointRetirement,
@@ -205,7 +205,7 @@ fn operation_valid(operation: Option<&OperationContext>) -> Result<()> {
 }
 
 /// Assembles one stage snapshot: a freshly re-derived binding that must
-/// equal the held one, then producer samples stamped by the fence clock.
+/// equal the held one, then producer samples bounded by their source capture.
 pub(super) fn snapshot(
     producers: &dyn GuestProducers,
     query: &ReplayQuery,
@@ -219,12 +219,15 @@ pub(super) fn snapshot(
     if binding != *bound {
         return Err(Refusal::Binding);
     }
+    // Installed producers reject capture rollback. Read the shared lower
+    // bound first so even a refresh between Host and Storage cannot extend
+    // the older observation's lifetime. Receipt time is only a clock check.
+    let idle = producers.idle(&binding)?;
     let mut host = producers.host(&binding)?;
-    let sampled = clock()?;
-    let stamp = Stamp {
-        monotonic: sampled.monotonic,
-        utc_ms: Some(sampled.utc_ms),
-    };
+    let stamp = idle.source_capture;
+    if stamp.monotonic > clock()?.monotonic {
+        return Err(Refusal::Freshness);
+    }
     let child = match held.child {
         Some((identity, rights)) => {
             let probe = producers.child(&binding, identity)?;
@@ -259,7 +262,7 @@ pub(super) fn snapshot(
     };
     operation_valid(held.operation.as_ref())?;
     Ok(Snapshot {
-        idle: Some(producers.idle(&binding)?),
+        idle: Some(idle),
         storage: producers.storage(&binding)?,
         network: Some(producers.network(&binding)?),
         descriptors: binding.plan.descriptors.clone(),
