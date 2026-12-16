@@ -50,10 +50,13 @@ pub(crate) struct GuestInputs {
     pub(crate) profile: GuestProfile,
 }
 
+#[cfg(test)]
+pub(crate) type SeedMeasure = fn(&File) -> Option<[u8; 32]>;
+
 /// Immutable values projected from the authenticated private stage.
 pub(crate) struct GuestProfile {
     #[cfg(test)]
-    pub(crate) test_measure: Option<fn(&File) -> Option<[u8; 32]>>,
+    pub(crate) test_measure: Option<SeedMeasure>,
     pub(crate) stage: [u8; 32],
     pub(crate) state: DirectoryPins,
     pub(crate) asset_root: DirectoryPins,
