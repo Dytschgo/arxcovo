@@ -14,6 +14,8 @@ Post-v1 improvement work runs as the ratchet: small measured PRs, each kept only
 8. Cloudflare exposure beyond the v1 tunnel publishing of ADR 0058.
 9. Signing and public release.
 
+Persistent Linux VM storage and the QEMU pin (items 1 and 3): the Arch Linux Archive `2026-10-22` `qemu-system-x86 11.1.2-1` build ([#1027](https://github.com/Dytschgo/arxcovo/pull/1027)) is accepted for disposable Linux TEST VMs only. It predates the upstream `11.1.3` fix for block read-modify-write corruption ([`7e6a8d069ff627ca8cfe6392b9ffdee2ee7ef2aa`](https://github.com/qemu/qemu/commit/7e6a8d069ff627ca8cfe6392b9ffdee2ee7ef2aa)). Reassess the QEMU pin before enabling persistent Linux VM storage.
+
 Native read-only `arxd service preflight` is post-v1. It reuses `arxd`'s native `layout`, `native_unix`, `native_macos`, `owner_unix`, and `cluster_install` checks, with zero reimplementation drift. Closed PR #414 exhausted its builder budget at `3/3`. The independent diagnosis `D:/Temp/arx-pr414-diag/diagnosis.md` (SHA-256 `756619ab…`) showed that an external Python reimplementation does not converge. Delegated oversight did not approve an advisory Python preflight. After that decline, the manual read-only pre-onboarding checklist for [docs/host-onboarding.md](host-onboarding.md) merged in PR #419 (`004ac237`). The runbook section is [Pre-onboarding read-only checklist](host-onboarding.md#pre-onboarding-read-only-checklist). Real Linux systemd and macOS launchd onboarding stay **unverified on real hardware**.
 
 ## Known issues / later release

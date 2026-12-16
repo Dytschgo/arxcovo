@@ -5,7 +5,7 @@ amended 2026-12-16 for Dylan E2 Option B)**. The R2 review covered the text merg
 #1020. The [E2 amendment](#owner-decision-d3-2026-12-16) is reviewed with the change
 that adds it.
 
-Proposed for Step 5 B02, 2026-12-16. Extends ADR 0100. Installed Linux host
+Written for Step 5 B02, 2026-12-16. Extends ADR 0100. Installed Linux host
 paths, observer integration, fs-verity on Sentinel filesystems, KVM, `LH-07`
 and `LH-08` remain **unverified on real hardware**.
 
@@ -76,13 +76,11 @@ cannot select a path or replace any of these values in a request.
 
 The publisher and the surface that exports the private facts it echoes are
 designed in [ADR 0103](0103-installed-guest-observation-publisher-and-handoff.md)
-and **not implemented**. The integration test supplies observations and
-measurements only in its fixture. No shipping, child, networking or KVM
-qualification follows from the tests.
-
-**Open code gap.** The Step 5 reader still reads
-`state_dir/linux-test-guest.v1`. The `guest/` reader path lands in Wave 2,
-before the final Step 5 freeze.
+and implemented in [#1030](https://github.com/Dytschgo/arxcovo/pull/1030),
+together with the `guest/` reader path. The integration test supplies
+observations and measurements only in its fixture. No shipping, child,
+networking or KVM qualification follows from the tests; installed behavior is
+**unverified on real hardware**.
 
 ## Publisher contract
 
@@ -254,9 +252,10 @@ most 4096 bytes. It refuses a read during which the name was replaced. It never
 falls back to `state_dir/linux-test-guest.v1`. The state directory keeps the
 existing pinned-identity and not-group- or other-writable checks.
 
-**Open code gap (Wave 2, before the final Step 5 freeze).** The current reader
-opens the record directly in the state directory and checks neither group nor
-ACLs. The `guest/` path and those checks are **not implemented**.
+**Code gap closed** in [#1030](https://github.com/Dytschgo/arxcovo/pull/1030): the
+[reader](../../crates/arxd/src/vm/linux_installed/journal/records/installed/files.rs)
+now opens the record through `guest/`. Installed behavior is **unverified on real
+hardware**.
 
 ### (f) Fail-closed handling
 

@@ -1,11 +1,15 @@
 # 0103 Installed guest observation publisher and supervisor fact handoff
 
-Status: Proposed — ready for independent Astra ADR review (authorized by Dylan
-2026-12-16 D3: E1, E2-B, E3 and Option NR-A)
+Status: **Accepted** (2026-12-16, per Dylan D3: E1, E2-B, E3 and Option NR-A;
+independent Codex Astra ADR review PASS
+[`#1024`](https://github.com/Dytschgo/arxcovo/pull/1024)). Implemented in
+[`#1030`](https://github.com/Dytschgo/arxcovo/pull/1030), with the stage pins written
+by the [`#1033`](https://github.com/Dytschgo/arxcovo/pull/1033) installer. It includes
+the [E3-PreBoot-A note](#pre-boot-sampling-e3-preboot-a).
 
-Extends [ADR 0102](0102-installed-guest-records-and-media.md). Nothing in this ADR
-is implemented. Every installed Linux, Sentinel, KVM, `LH-07` and `LH-08` behavior
-described here is **unverified on real hardware**.
+Extends [ADR 0102](0102-installed-guest-records-and-media.md). Every installed Linux,
+Sentinel, KVM, live probe boot, `systemd`/`systemd-logind`, cgroup2, `LH-07` and
+`LH-08` behavior described here is **unverified on real hardware**.
 
 ## Context
 
@@ -131,8 +135,8 @@ This is a third private name. A clean stop or failed open removes it. After an
 uncleaned stop it stays, is disputed, and keeps TEST closed until `/run` clears on
 reboot. So the ADR 0101
 [crash-after-P3 case](0101-limited-root-service-handshake.md#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)
-leaves `actor.sock` **and** `facts.sock` once this is implemented. ADR 0101 needs
-that cross-reference in the change that lands the endpoint.
+leaves `actor.sock` **and** `facts.sock`. ADR 0101 records this cross-reference in
+that section.
 
 The socket is not a path into service authority. No SQLite handle, writable
 descriptor, authority socket or key is exposed through it.
@@ -431,6 +435,26 @@ exports what was typed.
 This does not weaken preemption for a real interactive user. Input restarts the
 timer at the next refresh, the new start no longer matches the earlier evidence,
 and the existing checks refuse. Resource reserves for the owner are unchanged.
+
+### Pre-boot sampling (E3-PreBoot-A)
+
+Owner-approved note, 2026-12-16. No guest record exists before a boot is selected, so
+`arxd` samples E3 itself for `qualification`, `Create` and `Start`, before `BootEpoch`
+selection. It uses exactly the same shared, read-only `systemd-logind` module as the
+publisher,
+[`guest_bus.rs`](../../crates/arxd/src/service/owner_agreement/guest_bus.rs):
+
+- only interactive owner sessions and input count, and agent units are excluded;
+- an unavailable or unclassifiable source fails closed to `None`;
+- it adds no privilege, D-Bus policy or polkit rule.
+
+This covers pre-boot admission only. After selection, `linux_test_admission` still
+requires the full `linux-test-guest.v1` publisher record, unchanged.
+
+As merged, the module reads no input devices: it relies on logind session state and
+idle hints. Whether input is observable on the target, including short-lived sessions
+and terminal activity, is **unverified on real hardware** and needs target
+qualification.
 
 ## Acceptance
 

@@ -1,3 +1,56 @@
+## Docs Batch 74 — main `166139c8e` (2026-12-17)
+
+**Wave 1 and Wave 2 are complete: 14 PRs, #1022 to #1035, merged.** Last merged PR: [#1030](https://github.com/Dytschgo/arxcovo/pull/1030) (`166139c8ecc0ae08c64df0106849a8cc442efa1b`). Step 5 whole-path review is **not opened and not signed off**, no commit is frozen and nothing has run on Sentinel. `known_issue_weight` stays `72`. Between Batch 73 and this wave, #1013 to #1021 also merged (Step 5 gate wiring, its fixes and ADR decisions); they are not itemized here.
+
+**Hardware honesty:** Sentinel, KVM, fs-verity, cgroup2, `systemd`/`systemd-logind`, the live probe boot, the installed service, P0 and writer-manager paths, `LH-07` and `LH-08` are all **unverified on real hardware**. Hosted CI and reviews give no installed-hardware credit.
+
+### Merged PRs (merge order)
+
+Reviews are independent, in separate threads. Reviewers ran at `high` effort. Builder effort is given only where the PR record states it. "PASS" is the final `agent-review` result; earlier FAIL rounds are listed.
+
+| PR | Merge | Content | Builder | Reviewer and outcome | `agent-review` |
+| --- | --- | --- | --- | --- | --- |
+| [#1026](https://github.com/Dytschgo/arxcovo/pull/1026) | `2a2163a66` | D1(c) CI Linux release packaging workflow | Codex `gpt-6.3-astra` | Claude `claude-opus-5-5`: PASS | `61784297195` |
+| [#1035](https://github.com/Dytschgo/arxcovo/pull/1035) | `5b423cfc2` | macOS CI on `main` pushes only; protection profile | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5`: PASS | `61794596464` |
+| [#1022](https://github.com/Dytschgo/arxcovo/pull/1022) | `c91b72374` | Step 6 Sentinel Path A runbook | Claude `claude-sonnet-5-5` | Codex `gpt-6.3-astra`: changes required, then FAIL (2), then PASS | `61796077711` |
+| [#1023](https://github.com/Dytschgo/arxcovo/pull/1023) | `281b8ecf7` | ADR 0101: D2 guest sizing and E10 | Claude `claude-sonnet-5-5` | Codex `gpt-6.3-astra`: PASS | `61797581410` |
+| [#1024](https://github.com/Dytschgo/arxcovo/pull/1024) | `1f696e079` | ADR 0102 amendment, ADRs 0103 and 0104 | Claude `claude-sonnet-5-5` | Codex `gpt-6.3-astra`: two FAIL rounds, then PASS | `61799072317` |
+| [#1034](https://github.com/Dytschgo/arxcovo/pull/1034) | `7ec5a50c2` | C16 rootfs image capacity raised to 1536 MiB | Codex `gpt-6.3-astra` | Claude `claude-opus-5-5`: PASS | `61800254636` |
+| [#1027](https://github.com/Dytschgo/arxcovo/pull/1027) | `7c2e4305b` | Arch `2026-10-22` `qemu-system-x86 11.1.2-1` pin | Claude `claude-opus-5-5` | Codex `gpt-6.3-astra`: PASS | `61802047717` |
+| [#1025](https://github.com/Dytschgo/arxcovo/pull/1025) | `889864600` | E6 outside-guest shipping trace observer | Codex `gpt-6.3-astra` | Claude `claude-opus-5-5`: FAIL (1), then PASS | `61803577391` |
+| [#1029](https://github.com/Dytschgo/arxcovo/pull/1029) | `2e30292a2` | Lane D6: `ActorCgroup` for the `actor/workloads` layout, `O_PATH` walks | Claude `claude-opus-5-5` | Codex `gpt-6.3-astra`: FAIL (1), then PASS | `61805218693` |
+| [#1032](https://github.com/Dytschgo/arxcovo/pull/1032) | `0be100a42` | Narrow pre-freeze `owner_custody` `O_PATH` fix ([record](adr/0101-limited-root-service-handshake.md#pre-freeze-owner_custody-o_path-exception-pr-1032-2026-12-16)) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5`: PASS | `61812734657` |
+| [#1028](https://github.com/Dytschgo/arxcovo/pull/1028) | `88e07fc76` | Lane D1: ADR 0104 P0 and WM-Direct sockets, stage v4 | Codex `gpt-6.3-astra` | Claude `claude-opus-5-5`: PASS | `61814330074` |
+| [#1031](https://github.com/Dytschgo/arxcovo/pull/1031) | `f32e3b91e` | Lane D3-A: E5 producers, filesystem handoff sockets, units | Codex `gpt-6.3-astra` | Claude `claude-opus-5-5`: FAIL (2), then PASS | `61815918689` |
+| [#1033](https://github.com/Dytschgo/arxcovo/pull/1033) | `8dfe45a98` | Lane D3-B: E5 stage v4 installer, `PublisherPin`, `recovery_key` | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5`: PASS | `61817404063` |
+| [#1030](https://github.com/Dytschgo/arxcovo/pull/1030) | `166139c8e` | Lane D2: guest publisher, NR-A probe, E3 and E3-PreBoot-A, E11 fixes | Codex `gpt-6.3-astra` | Claude `claude-opus-5-5`: FAIL (1), PASS, merge-resolution FAIL (1, test only), delta PASS | `61820594521` |
+
+Preliminary non-gate checks by `grok-4.7` were side work and gave no `agent-review`.
+
+**Main CI:** CI run [`49930300209`](https://github.com/Dytschgo/arxcovo/actions/runs/49930300209) on `166139c8e` was still `queued` at 2026-12-16T23:27Z, so **no green main is claimed for the last merge**. The push Ratchet run [`49930300156`](https://github.com/Dytschgo/arxcovo/actions/runs/49930300156) on it succeeded. CI run [`49920705604`](https://github.com/Dytschgo/arxcovo/actions/runs/49920705604) on `f32e3b91e` (#1031) succeeded.
+
+### Owner decisions recorded in this batch
+
+- **E11-A:** 16 GiB owner reserve kept; live TEST VM 4 vCPU / 4 GiB; trace guest 4 vCPU / 8 GiB ([ADR 0101](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)).
+- **E10-Backup:** separate backup and relocate card, then reboot, then D2-2 ([ADR 0101](adr/0101-limited-root-service-handshake.md#legacy-retirement-backup--e10-backup-2026-12-16), [runbook](sentinel-step6-runbook.md#s6-03--retire-the-legacy-generation-e10)).
+- **E3-PreBoot-A:** pre-boot owner activity from the shared logind module ([ADR 0103](adr/0103-installed-guest-observation-publisher-and-handoff.md#pre-boot-sampling-e3-preboot-a)).
+- **macOS on main only,** with the live protection readback ([CI administration](ci-administration.md#macos-runs-on-main-only)).
+- **QEMU `11.1.2-1`** for disposable Linux TEST VMs only; reassess before persistent storage ([ROADMAP](ROADMAP.md)).
+
+### Live-run and authorization accounting
+
+- **Shared auto-continue cap:** 2 of 3 used, **1 remaining**.
+- **Dylan's one-off Step 5 grant:** **2 of 2 remaining**, for one Proof 2 and one Proof 3 on the final frozen commit.
+- Earlier allowances (D2-3 2-run and the 2026-12-15 Option 1 grant) stay fully used ([Batch 71](#docs-batch-71--main-a4cc2b8ca-2026-12-15)).
+- No QEMU live proof has been dispatched since `a4cc2b8ca`. The only later `workflow_dispatch` in the recent run list is Linux static SQLite [`49795582561`](https://github.com/Dytschgo/arxcovo/actions/runs/49795582561) on `e737c934f`.
+
+### Next step
+
+1. **Proof 2 role pin refresh.** Draft [#1036](https://github.com/Dytschgo/arxcovo/pull/1036) (head `0941545ae`, a trigger commit only; pins unchanged) is open. At 2026-12-16T23:27Z `paired-roles` was still running and `paired-inputs` had **failed** ([run `49930836412`](https://github.com/Dytschgo/arxcovo/actions/runs/49930836412)): the hosted runner image was `20261214.36.1`, while [`qemu_runtime.py`](../tools/ci/paired_nss/qemu_runtime.py) line 72 pins `20261129.15.1`. The Proof 2 live run is expected to refuse the same way until that pin matches; this was not tried. Resolve it before spending the grant.
+2. **One Step 5 freeze.**
+3. **Proofs 1, 2 and 3 in parallel with the dual-family Step 5 whole-path review** ([checklist](linux-test-step5-checklist.md)).
+4. **Step 6:** Sentinel [Path A runbook](sentinel-step6-runbook.md), one card at a time. **Unverified on real hardware.**
+
 ## Docs Batch 73 — main `cb138b26b` (2026-12-16)
 
 **Four PRs merged since Batch 72: the Step 4 operator documents (#1009), the Fix 8 A1/A2/B1 re-assessment tests (#1010), the production installed-create Tx 1 and Tx 2 custody (#1011) and the authenticated held-VM restart media reopen for LH-08 (#1012).** Every pre-Step-5 code row of the [checklist](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-cb138b26b) is now `Done` except one: the D2-2 launch in place of `require_actor_launch()` (with `registered_pair()`), the B2 readiness join `join_issuer_ready()`, and `PUBLICATION_CLOSED` with the ADR 0101 "Shipping credential history before deployment" row. All four are untouched at `cb138b26b` and refuse. Step 5 whole-path review is **not opened and not signed off**. Last merged PR: [#1012](https://github.com/Dytschgo/arxcovo/pull/1012) (`cb138b26b7755989f129f99ee6b8f3b7beda0143`, tree `739c5a9e395f4588e847214ffb9da2998f16a0d3`). `known_issue_weight` stays `72` (no `docs/ROADMAP.md` change).

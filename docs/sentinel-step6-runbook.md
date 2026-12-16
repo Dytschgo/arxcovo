@@ -13,9 +13,20 @@ This document grants **no authority** to run anything on Sentinel. Each root car
 needs Dylan to type `Authorized` for that one card, in the exact Sentinel execution
 thread.
 
-**The plan cannot run end to end today.** Several components are decided but not
-built, ADR amendments are pending and one source finding is open. Read
-[Owner decisions and open items](#owner-decisions-and-open-items) first.
+**The plan cannot run yet.** Step 5 has not passed on a frozen commit, and no card
+script exists. Read [Owner decisions and open items](#owner-decisions-and-open-items)
+first.
+
+**Updated 2026-12-17.** Code for the E1 to E6 artifacts merged after this draft's base
+([#1025](https://github.com/Dytschgo/arxcovo/pull/1025),
+[#1028](https://github.com/Dytschgo/arxcovo/pull/1028),
+[#1030](https://github.com/Dytschgo/arxcovo/pull/1030),
+[#1031](https://github.com/Dytschgo/arxcovo/pull/1031),
+[#1033](https://github.com/Dytschgo/arxcovo/pull/1033)). Where a section below says
+"not yet built" or "does not exist yet", it describes the base commit. Card commands
+have not been re-rendered against the merged artifacts. None of them has run on
+Sentinel, and all remain **unverified on real hardware**. E11-A and E10-Backup are
+folded in below.
 
 Related: [readiness runbook (LH-06)](sentinel-test-vm-readiness.md),
 [operator evidence](linux-test-operator-evidence.md),
@@ -174,7 +185,7 @@ a row a card depends on blocks that card.
 | D9 | cgroup v2 | `findmnt /sys/fs/cgroup`; unit and ancestor `cgroup.controllers` | cgroup2 with `cpu cpuset memory pids` delegable |
 | D10 | KVM | [Login visibility](sentinel-test-vm-readiness.md#kvm-visibility-and-access). Then, only if the coordinator allows opening the device, one `KVM_GET_API_VERSION` ioctl as the owner | API `12`. This is login access, not confined child access |
 | D11 | Bus and account sources | `dbus-broker` and `systemd-userdbd` state through bus reads; `/etc/nsswitch.conf`; `stat /run/systemd/userdb/io.systemd.Multiplexer` | Both active; `passwd: files systemd`, `group: files [SUCCESS=merge] systemd` |
-| D12 | Capacity | `df` for state and data targets; `free -b`; `nproc` | Disk cap and outer reserve hold. Host `MemAvailable` and CPUs satisfy the compiled checks for the [8 GiB, 4 vCPU TEST VM](#decision-m-guest-memory-e8) (see E11). The 8 GiB trace guest plus emulator overhead is actually available |
+| D12 | Capacity | `df` for state and data targets; `free -b`; `nproc` | Disk cap and outer reserve hold. **Before the card sequence starts:** `MemAvailable >= 4 GiB + host and VM overhead + 16 GiB` for the [4 vCPU, 4 GiB TEST VM](#decision-m-guest-memory-e8), else **abort**. At least 8 logical CPUs (one halving). The 8 GiB trace guest plus emulator overhead is actually available |
 | D13 | Current service | `GetUnit`, `GetUnitFileState`, [path collector](../scripts/sentinel-installed-paths.py) | Outgoing generation identified |
 | D14 | Card scripts | For each rendered script: `bash -n`, `sha256sum`, then its `--check` mode | Syntax passes; every precondition readable without root passes |
 
@@ -218,9 +229,9 @@ The installed generation is older than `main`: its binary is dynamically linked,
 there is no `arx-lookup`, and its unit has no post-stop cleanup. It therefore
 cannot produce the activation-bound completion evidence that upgrade step 2
 requires. On 2026-12-16 Dylan approved a narrow one-time exception for this one
-legacy pre-D2-2 install (E10). It applies to nothing else. How to clear the
-legacy unit and how to roll back are **not approved** (E12), so
-[S6-03](#s6-03--retire-the-legacy-generation-e10) may not stop anything yet.
+legacy pre-D2-2 install (E10). It applies to nothing else. How to back up, clear
+and roll back the legacy files is settled by
+[E10-Backup](#s6-03--retire-the-legacy-generation-e10).
 
 ## 2. The observation publisher and the other external contracts
 
@@ -242,8 +253,7 @@ asks for all of:
 - (f) fail-closed handling.
 
 ADR 0102 is recorded as accepted by the
-[#1020 R2 review](https://github.com/Dytschgo/arxcovo/pull/1020); its status line
-still reads Proposed.
+[#1020 R2 review](https://github.com/Dytschgo/arxcovo/pull/1020).
 
 ### 2.2 Can an existing stock Arch tool provide it? No
 
@@ -389,7 +399,8 @@ exists yet.
 
 ### Owner decisions and open items
 
-> Dylan decided D1 to D4 and E10 on 2026-12-16. **A decision authorizes no card.**
+> Dylan decided D1 to D4, E10, E10-Backup and E11-A on 2026-12-16. **A decision
+> authorizes no card.**
 > D3 requires every E1 to E6 artifact to be in-repo, reviewed and hash-pinned.
 >
 > | # | Item | Status | Outcome |
@@ -401,11 +412,11 @@ exists yet.
 > | **E5** | Private components | Decided (D3) | Provisioner, writer-manager activation, observer and writer units, stage installer and `recovery_key` custody, all in-repo, reviewed and hash-pinned |
 > | **E6** | [Trace tool](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | Decided (D3) | QEMU TCG with a gdbstub observer: in-repo, reviewed, SHA-256 verified before each trace |
 > | **E7** | Freeze order | Decided (D4) | Order A: hold the Proof 2 pin refresh and the one-off Proof 2 and 3 runs until every `arxd`-touching piece lands, then freeze once |
-> | **E8** | [Guest size](#decision-m-guest-memory-e8) | Decided (D2) | Option 2-A: 4 vCPU and 8 GiB for the trace and qualification guest and for the `LH-07`/`LH-08` TEST VM. ADR 0101 amendment needed |
+> | **E8** | [Guest size](#decision-m-guest-memory-e8) | Decided (D2, amended by E11-A) | 4 vCPU and 8 GiB for the trace guest, which stops at P3 before TEST opens; 4 vCPU and **4 GiB** for the `LH-07`/`LH-08` TEST VM. Recorded in [ADR 0101](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16) |
 > | **E9** | [Package path](#decision-p-package-path-e9) | Decided (D1) | Options (b) and (c) |
-> | **E10** | [Legacy generation](#s6-03--retire-the-legacy-generation-e10) | Approved | One-time exception for this install only: record, stop and disable, reboot, install D2-2. ADR 0101 amendment in [#1023](https://github.com/Dytschgo/arxcovo/pull/1023) |
-> | **E11** | The 16 GiB reserve and the CPU halving are applied twice | **Open**, source finding | Recommendation: fix in `arxd` before the freeze. See [Decision M](#decision-m-guest-memory-e8) |
-> | **E12** | [Installer conflict and legacy rollback](#approval-gate-before-s6-03a-e12) | **Open**, needed before S6-03a | Proposals: verified copies taken before the stop, and a separate card that removes the legacy unit |
+> | **E10** | [Legacy generation](#s6-03--retire-the-legacy-generation-e10) | Approved | One-time exception for this install only: record, stop and disable, back up and relocate (E10-Backup), reboot, install D2-2. ADR 0101 amendment in [#1023](https://github.com/Dytschgo/arxcovo/pull/1023) |
+> | **E11** | The 16 GiB reserve and the CPU halving were applied twice | Decided (E11-A), fixed in [#1030](https://github.com/Dytschgo/arxcovo/pull/1030) | The 16 GiB owner reserve stays; TEST VM 4 vCPU / 4 GiB; pre-card `MemAvailable` check. See [Decision M](#decision-m-guest-memory-e8) |
+> | **E12** | [Installer conflict and legacy rollback](#inventory-backup-and-rollback-e10-backup) | Decided (E10-Backup) | A separate card moves the legacy unit, colliding drop-ins and binary into a root-owned backup; rollback restores those exact files |
 
 ## 3. Outside-guest kernel trace for the shipping credential history
 
@@ -429,8 +440,8 @@ Therefore these do **not** qualify, and this runbook does not use them:
 
 ### 3.2 Method on Sentinel (approved in D3, not yet built)
 
-- **Guest:** Arch, `-smp 4 -m 8G` ([D2](#decision-m-guest-memory-e8); ADR 0101
-  still pins 8 vCPU and 32 GiB until amended), Linux 6.18, matching
+- **Guest:** Arch, `-smp 4 -m 8G` ([D2](#decision-m-guest-memory-e8)), Linux 6.18,
+  matching
   [row 2](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14)
   exactly: `systemd 262.1-1` and `systemd-libs`, `filesystem 2025.10.12-1` with the
   audited `10-arch` generator, `LANG=en_US.UTF-8`, `dbus-broker` and userdbd as in
@@ -496,8 +507,9 @@ it cannot be prepared before the service runs.
 8. Confirm: no grant registry, heartbeat, actor slot bind, TEST publication,
    dispatch or guest VM. The run may stop here, before KVM.
 
-By source reading, the path to P3 does not read `linux-test-guest.v1`. Whether it
-needs a passing capacity check (E11) is not established. Neither has been
+By source reading, the path to P3 does not read `linux-test-guest.v1`. Under
+[E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
+this run stops at P3 before TEST opens, so it admits no VM. Neither has been
 executed. Record the time from issuer-ready to P3 completion against the 10 s
 `PROVISIONAL` join deadline; emulation and breakpoints may exceed it, which is a
 finding to report, not something to patch in the guest. If any extra pre-P3 mode
@@ -553,12 +565,12 @@ Order. `N` steps use no root.
 | 1 | N-dry: [dry run](#13-non-root-dry-run-no-card-no-password) | no | Step 5 PASS |
 | 2 | S6-01 package hold | card | |
 | 3 | S6-02 four pinned packages | card | Package files fetched and pinned |
-| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4 to E6 built; observer digest verified; ADR 0101 guest size amendment; E11 |
+| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4 to E6 artifacts in the guest image; observer digest verified |
 | 5 | N-legacy inventory | no | |
-| 6 | S6-03a stop and disable the legacy service | card | **E12 approved**, E10 ADR amendment, N-trace PASS |
-| 7 | S6-03b **reboot Sentinel** | card | S6-03a |
-| 8 | S6-03c clear the legacy unit (proposed) | card | S6-03b; E12 |
-| 9 | S6-04 install the release set and units | card | Legacy unit cleared by the E12 step |
+| 6 | S6-03a stop and disable the legacy service | card | N-legacy, N-trace PASS |
+| 7 | S6-03b back up and relocate the legacy files | card | S6-03a |
+| 8 | S6-03c **reboot Sentinel** | card | S6-03b |
+| 9 | S6-04 install the release set and units | card | S6-03b backup verified; S6-03c |
 | 10 | S6-05 provision the TEST storage volume | card | E5 built |
 | 11 | S6-06 sysfs bind-mount test | card | S6-05 |
 | 12 | S6-07 private producers and units | card | E4, E5 built |
@@ -568,7 +580,7 @@ Order. `N` steps use no root.
 | 16 | N-closed: qualify on host, expect refusal at the gate | no | |
 | 17 | S6-11 install the shipping record | card | N-trace PASS, N-closed |
 | 18 | S6-12 restart and restage | card | |
-| 19 | N-LH-07: qualify, activate, first boot | no | E11 |
+| 19 | N-LH-07: qualify, activate, first boot | no | 4 GiB TEST VM; D12 memory check |
 | 20 | S6-13 installed receipt | card | |
 | 21 | N-LH-08: held-VM restart and cleanup | no | |
 | 22 | S6-14 teardown and retained custody | card | |
@@ -609,30 +621,31 @@ not been tried.
 
 #### Decision M: guest memory (E8)
 
-**Decided (D2): Option 2-A**, 4 vCPU and 8 GiB for the trace and qualification
-guest and for the `LH-07`/`LH-08` TEST VM.
+**Decided (D2, Option 2-A), amended by
+[E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16):**
 
-Two consequences are not resolved by the decision:
+| Guest | Size | Stops at |
+| --- | --- | --- |
+| Outside-guest shipping trace (and qualification) guest | 4 vCPU / 8 GiB | The trace stops at P3, before TEST opens |
+| Live `LH-07`/`LH-08` TEST VM | 4 vCPU / **4 GiB** | Installed acceptance |
 
-1. ADR 0101's [acceptance row](adr/0101-limited-root-service-handshake.md#acceptance)
-   pins 8 vCPU and 32 GiB and requires the guest's deployment check to see at
-   least 2 CPUs after halving and 3 GiB after subtracting 16 GiB. An 8 GiB guest
-   cannot meet the second. The row needs amending.
-2. **E11, by source reading, not executed.** The installed deployment check halves
-   the CPU count and subtracts 16 GiB from `MemAvailable`
-   ([`deployment.rs`](../crates/arxd/src/service/linux_test_installed/native/deployment.rs)).
-   Admission then applies [`VmPolicy::default()`](../crates/arxd/src/vm/policy.rs)
-   to that reduced reading, halving the CPUs and reserving 16 GiB again. As
-   compiled, a VM needs `MemAvailable` of at least its guest and overhead memory
-   plus **32 GiB**, and four times its vCPU count in host CPUs. Inside a 4 vCPU,
-   8 GiB guest nothing above 1 vCPU and no memory demand can be admitted. On
-   Sentinel the private dry-run reading does not admit an 8 GiB TEST VM, so
-   `LH-07` cannot pass as compiled.
+The 16 GiB owner RAM reserve stays intact everywhere.
 
-Fixing E11 alone may not be enough: with one reserve, an 8 GiB TEST VM still
-needs 16 GiB plus 8 GiB plus its overhead available, and the private dry-run
-reading did not reach that. Dylan should decide E11 and this capacity before the
-freeze.
+**Pre-card check (no root).** Before requesting the first card, verify
+`MemAvailable >= 4 GiB + host and VM overhead + 16 GiB`. If unmet, **abort** and do
+not start the card sequence.
+
+**E11 is fixed** in [#1030](https://github.com/Dytschgo/arxcovo/pull/1030): one 16 GiB
+reserve and one CPU halving, applied only by admission
+([`VmPolicy`](../crates/arxd/src/vm/policy.rs));
+`Capacity.managed_bytes` is actual used bytes, not the quota; and `owner_idle` comes
+from the real E3 signal
+([`deployment.rs`](../crates/arxd/src/service/linux_test_installed/native/deployment.rs)).
+
+ADR 0101's [acceptance row](adr/0101-limited-root-service-handshake.md#acceptance) still
+asks the 8 GiB qualification guest for 3 GiB after subtracting 16 GiB. It cannot meet
+that, so rows needing VM admission inside that guest stay unpassed. All of this is
+**unverified on real hardware**.
 
 ### S6-01 — Hold `systemd`, `systemd-libs`, `filesystem`
 
@@ -698,54 +711,42 @@ A narrow, one-time exception to ADR 0101
 [upgrade step 2](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14),
 approved by Dylan on 2026-12-16 for **this one legacy pre-D2-2 install only**. It
 is not a general bypass: every other upgrade and rollback keeps the
-matched-generation rule. The ADR 0101 amendment is
-[#1023](https://github.com/Dytschgo/arxcovo/pull/1023). No card here opens until
-it is accepted, and this text changes first if the two differ.
+matched-generation rule. The ADR 0101 amendment merged in
+[#1023](https://github.com/Dytschgo/arxcovo/pull/1023). If this text and
+[ADR 0101](adr/0101-limited-root-service-handshake.md#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16)
+differ, no card opens until this text is changed.
 
-**Approved:** record what exists, stop and disable, reboot, install D2-2. Each
-root step is its own Path A card with Dylan typing `Authorized`. **No card deletes
-persistent state, databases or logs.**
+**Approved (E10, extended by
+[E10-Backup](adr/0101-limited-root-service-handshake.md#legacy-retirement-backup--e10-backup-2026-12-16)):**
+inventory without root, stop and disable, back up and relocate, reboot, install D2-2.
+Each root step is its own Path A card with Dylan typing `Authorized`. **No card deletes
+persistent state, databases or logs.** Every step here is **unverified on real
+hardware**.
 
-#### Approval gate before S6-03a (E12)
+#### Inventory, backup and rollback (E10-Backup)
 
-Disabling leaves the legacy unit file in place. The D2-2 installer refuses a unit
-or drop-in whose bytes differ from its own
+Disabling leaves the legacy unit file in place. The D2-2 installer refuses a unit or
+drop-in whose bytes differ from its own
 ([`owner_unix.rs`](../crates/arxd/src/service/owner_unix.rs), lines 655 to 677 and
-953 to 963), so S6-04 would refuse. It also uses the same unit name and installed
-paths, so installing it overwrites the legacy binaries that a rollback needs.
-[#1023](https://github.com/Dytschgo/arxcovo/pull/1023) records both as open.
-
-The following are **proposals, not approved**. Dylan must approve them, or others,
-**before the legacy service is stopped**:
-
-- **Recoverable copies.** Without root, copy the legacy unit, drop-in (if any) and
-  binaries into an owner-private `<legacy-copy-dir>` before the stop. Verify each
-  copy's SHA-256 against the N-legacy inventory. A restore card copies them into a
-  root-owned directory and verifies them again before use.
-- **State copy.** After the stop, a separate card copies, never moves,
-  `/etc/arxcovo` and `/var/lib/arxcovo` into a new root-only `<backup-dir>` and
-  records digests.
-- **Clearing the conflict.** S6-03c below, or a card that removes only the
-  inventoried legacy unit and drop-in after checking their recorded SHA-256, then
-  reloads systemd.
-- **Restore.** A separate card puts the verified legacy files back.
-
-S6-03a stays closed until **all** of these hold: the approval is recorded; the
-legacy unit, drop-in and binaries are recoverable and verified against the
-inventory; and the chosen way to clear the conflict is confirmed to preserve
-persistent state, databases and logs, by reading the legacy source or rehearsing
-the recorded legacy bytes in a disposable guest. The behavior of the legacy
-binary's verbs is unverified.
+953 to 963), and it installs to the same unit name and paths. S6-03b therefore moves
+the legacy unit, any colliding drop-ins and the legacy binary out of the way into a
+timestamped, root-owned backup directory, with exact paths and SHA-256 recorded before
+and after. Persistent state, the database and logs stay where they are, untouched.
 
 **N-legacy (no root), before anything stops:** record path, size and SHA-256 of
 every readable legacy object (binaries, unit files, drop-ins, enablement links),
 plus `ActiveState` and `UnitFileState`. Root-only objects are recorded by S6-03a.
 
+**Rollback (own card):** restore the exact backed-up files to their recorded paths
+after checking their SHA-256, then `systemctl daemon-reload` and
+`systemctl enable --now <legacy-unit-name>`. If a D2-2 generation is installed, remove
+it first with the S6-04 rollback. Whether the legacy binary can open the persistent
+state after a D2-2 service has run is not established.
+
 #### S6-03a — Stop and disable the legacy service
 
-- **Preconditions:** the [E12 gate](#approval-gate-before-s6-03a-e12); N-legacy;
-  `N-trace` PASS; maintenance window; owner console recovery available; no active
-  work and no TEST claim.
+- **Preconditions:** N-legacy; `N-trace` PASS; maintenance window; owner console
+  recovery available; no active work and no TEST claim.
 - **Outline:**
 
   ```sh
@@ -765,44 +766,52 @@ plus `ActiveState` and `UnitFileState`. Root-only objects are recorded by S6-03a
 - **Rollback (own card):** re-enable the legacy unit with its own
   `arxd service start`, which starts and then enables it.
 
-#### S6-03b — Reboot Sentinel
+#### S6-03b — Back up and relocate the legacy files
+
+- **Preconditions:** S6-03a evidence reviewed; unit inactive and disabled. The card
+  names every file to move, from the inventories.
+- **Outline:**
+
+  ```sh
+  b=<backup-dir>/legacy-$(date -u +%Y%m%dT%H%M%SZ)
+  [ ! -e "$b" ]
+  install -d -o root -g root -m 0700 "$b"
+  files="<legacy-unit-file> <colliding-drop-in-files> /usr/local/libexec/arxcovo/arxd"
+  for f in $files; do [ -f "$f" ]; [ ! -L "$f" ]; done
+  sha256sum -- $files | tee "$b/SHA256SUMS.before"   # must equal the inventory
+  echo "<inventory-sums-sha256>  $b/SHA256SUMS.before" | sha256sum -c --quiet
+  for f in $files; do install -d -m 0700 "$b$(dirname "$f")"; mv -n -- "$f" "$b$f"; [ ! -e "$f" ]; done
+  for f in $files; do sha256sum -- "$b$f"; done | tee "$b/SHA256SUMS.after"
+  systemctl daemon-reload
+  ```
+
+- **Evidence:** backup path; every original and backup path; matching SHA-256 before
+  and after; persistent state, database and logs unchanged against the stopped
+  inventory.
+- **Rollback:** the [E10-Backup rollback](#inventory-backup-and-rollback-e10-backup).
+
+#### S6-03c — Reboot Sentinel
 
 **This card reboots Sentinel.** Every workload and session on the host is
 interrupted. The reboot clears `/run`.
 
-- **Preconditions:** S6-03a evidence reviewed; Dylan confirms that every workload
+- **Preconditions:** S6-03b evidence reviewed; Dylan confirms that every workload
   on the host may be interrupted (agents do not stop or reconfigure existing
   VMs); console access is available if boot needs input, such as a disk unlock.
-- **Outline:** `shutdown -r +1 'Step 6 S6-03b reboot'`, so the card can finish
+- **Outline:** `shutdown -r +1 'Step 6 S6-03c reboot'`, so the card can finish
   its sudo checks before the host goes down.
-- **Evidence:** then without root: a new boot ID; unit disabled and inactive; no
-  `arxd` process; no `/run/arxcovo`; state directories present. Rerun D4 to D11.
-- **Rollback:** a reboot cannot be undone. The legacy unit can be re-enabled with
-  the S6-03a rollback.
-
-#### S6-03c — Clear the legacy unit (proposed, needs E12)
-
-**Not approved.** This card exists only if Dylan approves it under
-[E12](#approval-gate-before-s6-03a-e12) before S6-03a.
-
-- **Purpose:** let the D2-2 installer accept the host.
-- **Preconditions:** S6-03b and its checks; the recoverable copies still match the
-  inventory.
-- **Outline:** record both unit states, run the legacy
-  `/usr/local/libexec/arxcovo/arxd service uninstall`, record them again, and
-  compare persistent state with the stopped inventory. If the verb refuses, stop
-  and return to Dylan.
-- **Evidence:** legacy unit and drop-in absent; persistent state, databases and
-  logs unchanged.
-- **Rollback (own card):** the approved restore of the verified legacy files, then
-  restore the recorded enable and active states.
+- **Evidence:** then without root: a new boot ID; legacy unit absent; no `arxd`
+  process; no `/run/arxcovo`; state directories present. Rerun D4 to D11.
+- **Rollback:** a reboot cannot be undone. The legacy unit can be restored with the
+  [E10-Backup rollback](#inventory-backup-and-rollback-e10-backup).
 
 ### S6-04 — Install the release set, units and drop-in
 
 - **Purpose:** install the four reviewed files and the units (upgrade steps 4 and 5,
   without start).
-- **Preconditions:** the legacy unit is cleared by the step approved under
-  [E12](#approval-gate-before-s6-03a-e12) (or a verified absent install); S6-02; D3.
+- **Preconditions:** the legacy files are moved by
+  [S6-03b](#s6-03b--back-up-and-relocate-the-legacy-files) and the reboot is done
+  (or a verified absent install); S6-02; D3.
 - **Outline:**
 
   ```sh
@@ -835,9 +844,8 @@ interrupted. The reboot clears `/run`.
   and drop-in digests equal the frozen commit; `arx-lookup` is locked with no
   sudo; `ActiveState` and `UnitFileState` before and after (target: inactive,
   disabled until S6-09); no second drop-in.
-- **Rollback:** `service uninstall` with the incoming binary, then the legacy
-  restore approved under [E12](#approval-gate-before-s6-03a-e12) and the recorded
-  enable and active states.
+- **Rollback:** `service uninstall` with the incoming binary, then the
+  [E10-Backup rollback](#inventory-backup-and-rollback-e10-backup).
 
 ### S6-05 — Provision the TEST storage volume
 
@@ -1027,7 +1035,8 @@ Then **N-LH-07** (no root), following the
    the signed record.
 2. Ten minutes of owner inactivity as defined by E3.
 3. From Claude Code on the installed local MCP route, compare the TEST tool set and
-   create a fresh Ubuntu TEST VM.
+   create a fresh Ubuntu TEST VM of 4 vCPU and 4 GiB
+   ([E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)).
 
 Pass: the QEMU process for that create operation uses the pinned executable and
 KVM, with a guest-readiness response tied to this VM and first boot. A QMP handshake
