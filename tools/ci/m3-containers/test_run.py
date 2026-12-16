@@ -194,7 +194,7 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(limits["tree / 'fixture/arxd'"], "BINARY_BYTES")
         self.assertEqual(limits["tree / 'fixture/c16-anchor'"], "BINARY_BYTES")
         pins = fixture.load_pins()["rootfs"]
-        self.assertEqual((pins["bytes"], pins["data_bytes"]), (1024*fixture.MIB, 256*fixture.MIB))
+        self.assertEqual((pins["bytes"], pins["data_bytes"]), (1536*fixture.MIB, 256*fixture.MIB))
 
     def test_stream_copy_and_short_or_surplus_input(self):
         end = fixture.time.monotonic() + 1

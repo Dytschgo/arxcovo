@@ -93,6 +93,48 @@ pub const ARCH_LINUX_X86_64_KVM: LinuxDistributionPin = LinuxDistributionPin {
     qmp_version: [11, 1, 4],
 };
 
+/// Arch Linux Archive snapshot `2026-10-22` `qemu-system-x86 11.1.2-1`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub const ARCH_LINUX_X86_64_KVM_11_1_2: LinuxDistributionPin = LinuxDistributionPin {
+    distribution: "qemu-11.1.2-1-arch-linux-x86_64",
+    package: "qemu-system-x86",
+    package_release: "11.1.2-1",
+    machine: "pc-q35-11.1",
+    accelerator: "kvm",
+    qmp_version: [11, 1, 2],
+};
+
+/// Reviewed bytes of `qemu-system-x86-11.1.2-1-x86_64.pkg.tar.zst` from the
+/// Arch Linux Archive `2026-10-22` snapshot. Enrollment review evidence only:
+/// the enrolled receipt digest and held asset custody remain the runtime
+/// authority.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub const ARCH_LINUX_X86_64_KVM_11_1_2_PACKAGE: ArtifactPin = ArtifactPin {
+    size: 6_805_790,
+    sha256: hex32("4207178fd53c7cb134d2d11639b873fdd3f8cc5d06aec67816d842a549752a1e"),
+};
+
+/// Reviewed `usr/bin/qemu-system-x86_64` extracted from
+/// [`ARCH_LINUX_X86_64_KVM_11_1_2_PACKAGE`].
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub const ARCH_LINUX_X86_64_KVM_11_1_2_SYSTEM: ArtifactPin = ArtifactPin {
+    size: 28_944_632,
+    sha256: hex32("a2250f5e2b3b07c754473c0817df1cccf6c3c2443fc616dc474c4c311fa6ef1c"),
+};
+
+/// The exact enrolled Linux distributions. Nothing outside this list is
+/// accepted, including other Arch package releases of the same upstream.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+const ENROLLED_LINUX: [LinuxDistributionPin; 2] =
+    [ARCH_LINUX_X86_64_KVM, ARCH_LINUX_X86_64_KVM_11_1_2];
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn enrolled_linux(distribution: &str) -> Option<LinuxDistributionPin> {
+    ENROLLED_LINUX
+        .into_iter()
+        .find(|pin| pin.distribution == distribution)
+}
+
 /// A profile selected by matching the owner-enrolled distribution receipt.
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,7 +143,7 @@ pub struct EnrolledLinuxDistribution(LinuxDistributionPin);
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 impl EnrolledLinuxDistribution {
     /// The authenticated service has already matched its enrolled receipt. Only
-    /// the exact supported profile may be returned to its installed actor.
+    /// an exact supported profile may be returned to its installed actor.
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
@@ -111,8 +153,7 @@ impl EnrolledLinuxDistribution {
     pub(in crate::vm) fn from_service_profile(
         profile: &super::linux_installed::ServiceProfile,
     ) -> Option<Self> {
-        (profile.name() == ARCH_LINUX_X86_64_KVM.distribution)
-            .then_some(Self(ARCH_LINUX_X86_64_KVM))
+        enrolled_linux(profile.name()).map(Self)
     }
 
     /// Match the complete receipt to the size and digest from trusted
@@ -137,9 +178,8 @@ impl EnrolledLinuxDistribution {
             return None;
         }
         let actual: Receipt<'_> = serde_json::from_slice(receipt).ok()?;
-        let pin = ARCH_LINUX_X86_64_KVM;
-        (actual.distribution == pin.distribution
-            && actual.package == pin.package
+        let pin = enrolled_linux(actual.distribution)?;
+        (actual.package == pin.package
             && actual.package_release == pin.package_release
             && actual.machine == pin.machine
             && actual.accelerator == pin.accelerator)
@@ -424,6 +464,143 @@ mod tests {
                 "a matching byte pin must still reject {field}={wrong}",
             );
         }
+    }
+
+    fn linux_receipt(release: &str) -> Vec<u8> {
+        let mut receipt: serde_json::Value = serde_json::from_slice(LINUX_RECEIPT).unwrap();
+        receipt["distribution"] = format!("qemu-{release}-arch-linux-x86_64").into();
+        receipt["package_release"] = release.into();
+        serde_json::to_vec(&receipt).unwrap()
+    }
+
+    fn enrolled_pin(bytes: &[u8]) -> Option<LinuxDistributionPin> {
+        EnrolledLinuxDistribution::from_receipt(Some(bytes_pin(bytes)), bytes)
+            .map(EnrolledLinuxDistribution::pin)
+    }
+
+    #[test]
+    fn linux_allowlist_is_exactly_the_two_reviewed_arch_releases() {
+        assert_eq!(
+            ENROLLED_LINUX,
+            [ARCH_LINUX_X86_64_KVM, ARCH_LINUX_X86_64_KVM_11_1_2]
+        );
+        assert_eq!(
+            ARCH_LINUX_X86_64_KVM_11_1_2,
+            LinuxDistributionPin {
+                distribution: "qemu-11.1.2-1-arch-linux-x86_64",
+                package: "qemu-system-x86",
+                package_release: "11.1.2-1",
+                machine: "pc-q35-11.1",
+                accelerator: "kvm",
+                qmp_version: [11, 1, 2],
+            }
+        );
+        assert_eq!(ARCH_LINUX_X86_64_KVM.qmp_version, [11, 1, 4]);
+        for pin in ENROLLED_LINUX {
+            assert_eq!(enrolled_linux(pin.distribution), Some(pin));
+            // Release strings and Windows identifiers never select a Linux profile.
+            assert_eq!(distribution_pin(pin.distribution), None);
+            assert_eq!(enrolled_linux(pin.package_release), None);
+        }
+        for refused in [
+            "qemu-11.1.2-2-arch-linux-x86_64",
+            "qemu-11.1.3-1-arch-linux-x86_64",
+            "qemu-11.1.4-2-arch-linux-x86_64",
+            "qemu-11.1.5-1-arch-linux-x86_64",
+            "qemu-11.1.2-1-arch-linux-x86_64 ",
+            "QEMU-11.1.2-1-arch-linux-x86_64",
+            STOCK_ID,
+            WITNESSED_ID,
+            "",
+        ] {
+            assert_eq!(enrolled_linux(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn arch_11_1_2_archive_bytes_are_pinned_exactly() {
+        assert_eq!(
+            ARCH_LINUX_X86_64_KVM_11_1_2_PACKAGE,
+            ArtifactPin {
+                size: 6_805_790,
+                sha256: hex32("4207178fd53c7cb134d2d11639b873fdd3f8cc5d06aec67816d842a549752a1e"),
+            }
+        );
+        assert_eq!(
+            ARCH_LINUX_X86_64_KVM_11_1_2_SYSTEM,
+            ArtifactPin {
+                size: 28_944_632,
+                sha256: hex32("a2250f5e2b3b07c754473c0817df1cccf6c3c2443fc616dc474c4c311fa6ef1c"),
+            }
+        );
+        assert_ne!(
+            ARCH_LINUX_X86_64_KVM_11_1_2_PACKAGE,
+            ARCH_LINUX_X86_64_KVM_11_1_2_SYSTEM
+        );
+        // The archive pins are review evidence, never an enrollment receipt.
+        for pin in [
+            ARCH_LINUX_X86_64_KVM_11_1_2_PACKAGE,
+            ARCH_LINUX_X86_64_KVM_11_1_2_SYSTEM,
+        ] {
+            assert_eq!(
+                EnrolledLinuxDistribution::from_receipt(Some(pin), &linux_receipt("11.1.2-1")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn linux_receipt_selects_each_reviewed_release_by_its_own_fields() {
+        assert_eq!(
+            enrolled_pin(&linux_receipt("11.1.4-1")),
+            Some(ARCH_LINUX_X86_64_KVM)
+        );
+        assert_eq!(
+            enrolled_pin(&linux_receipt("11.1.2-1")),
+            Some(ARCH_LINUX_X86_64_KVM_11_1_2)
+        );
+        for release in ["11.1.2-2", "11.1.3-1", "11.1.4-2", "11.1.5-1", "11.1.2"] {
+            assert_eq!(enrolled_pin(&linux_receipt(release)), None, "{release}");
+        }
+
+        // Mixed fields: one reviewed distribution with the other's release refuses.
+        for (distribution, release) in [
+            ("qemu-11.1.2-1-arch-linux-x86_64", "11.1.4-1"),
+            ("qemu-11.1.4-1-arch-linux-x86_64", "11.1.2-1"),
+        ] {
+            let mut receipt: serde_json::Value = serde_json::from_slice(LINUX_RECEIPT).unwrap();
+            receipt["distribution"] = distribution.into();
+            receipt["package_release"] = release.into();
+            let bytes = serde_json::to_vec(&receipt).unwrap();
+            assert_eq!(enrolled_pin(&bytes), None, "{distribution} with {release}");
+        }
+
+        // Every other reviewed field still binds for the 11.1.2-1 profile.
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&linux_receipt("11.1.2-1")).unwrap();
+        for (field, wrong) in [
+            ("distribution", "qemu-11.1.2-2-arch-linux-x86_64"),
+            ("package", "qemu-system-aarch64"),
+            ("package_release", "11.1.2-2"),
+            ("machine", "pc-q35-11.0"),
+            ("accelerator", "tcg"),
+        ] {
+            let mut changed = receipt.clone();
+            changed[field] = serde_json::Value::from(wrong);
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            assert_eq!(enrolled_pin(&bytes), None, "{field}={wrong}");
+        }
+
+        // The approved digest still binds the 11.1.2-1 receipt bytes.
+        let bytes = linux_receipt("11.1.2-1");
+        assert_eq!(
+            EnrolledLinuxDistribution::from_receipt(
+                Some(bytes_pin(&linux_receipt("11.1.4-1"))),
+                &bytes
+            ),
+            None
+        );
+        assert_eq!(EnrolledLinuxDistribution::from_receipt(None, &bytes), None);
     }
 
     #[test]
