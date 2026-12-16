@@ -1,7 +1,8 @@
 # ADR 0100 Step 5 whole-path review: inventory and checklist
 
-Prepared against main `5420d70f4` (refreshed from `3473f9958` in the Step 4 PR).
-**Step 5 is not ready to open.** Several gates in section 2 are open or pending.
+Prepared against main `cb138b26b` (refreshed from `5420d70f4` in Docs Batch 73).
+**Step 5 is not ready to open.** One code gate in section 2 is still open: the D2-2
+launch and B2 readiness join, `PUBLICATION_CLOSED` and the shipping credential history.
 Statuses, line numbers and "absent" findings describe that commit unless a row says
 otherwise, so re-check them at the commit under review.
 
@@ -33,10 +34,13 @@ restart recovery.
   security review from a different model family than its builder.
 - Open the Step 5 change as a draft PR first, so hosted Linux CI runs before review.
 
-## 2. Pre-entry gate matrix (status at `5420d70f4`)
+## 2. Pre-entry gate matrix (status at `cb138b26b`)
 
 Open Step 5 only when every row is `Done` at one frozen commit. Rows marked
-**Open** or **Pending** block that.
+**Open** or **Pending** block that. At `cb138b26b` exactly one gate is open: the
+[Step 3e launch and publication row](#the-only-open-pre-step-5-code-gate) below.
+Every `Done` status is hosted CI, fixture or review evidence only, never hardware
+evidence.
 
 | Gate | Status | Evidence on main | Still needed |
 | --- | --- | --- | --- |
@@ -45,17 +49,33 @@ Open Step 5 only when every row is `Done` at one frozen commit. Rows marked
 | Proof 3: ELF entry | Done | Live pass [run 49608068776](https://github.com/Dytschgo/arxcovo/actions/runs/49608068776) on `a4cc2b8ca`, both shipping boots in one job. Built on [#956](https://github.com/Dytschgo/arxcovo/pull/956), [#957](https://github.com/Dytschgo/arxcovo/pull/957), [#964](https://github.com/Dytschgo/arxcovo/pull/964), [#970](https://github.com/Dytschgo/arxcovo/pull/970) and [#973](https://github.com/Dytschgo/arxcovo/pull/973) | Nothing for the gate. It ran on the pinned guest under software emulation and gives no installed or hardware credit. Installed paths are **unverified on real hardware** |
 | D2-1 (`0xc1`) | Done | [#880](https://github.com/Dytschgo/arxcovo/pull/880). TEST closed | Nothing |
 | D2-2 (`0x1c1`) | Done | Packaged [`arxd.service`](../packaging/linux/arxd.service) (`--unit-abi=d2-2`, `Delegate=cpu cpuset memory pids`), [`arx-lookup.service`](../packaging/linux/arx-lookup.service) and the [drop-in](../packaging/linux/50-arxcovo-standard-rights.conf). PRs [#991](https://github.com/Dytschgo/arxcovo/pull/991), [#992](https://github.com/Dytschgo/arxcovo/pull/992), [#993](https://github.com/Dytschgo/arxcovo/pull/993), [#994](https://github.com/Dytschgo/arxcovo/pull/994), [#996](https://github.com/Dytschgo/arxcovo/pull/996) and [#998](https://github.com/Dytschgo/arxcovo/pull/998) ([Batch 70](PROGRESS.md#docs-batch-70--main-9a728f3f4-2026-12-15) and [Batch 71](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15)) | Nothing for the gate. Hosted CI and QEMU TCG evidence only: **unverified on real hardware** |
-| D2-3 | Done, 7 of 7 items | [#1006](https://github.com/Dytschgo/arxcovo/pull/1006) records D2-3 on the frozen commit `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317` ([Batch 71](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15)) | Nothing for the gate. The frozen commit is older than `5420d70f4`, so Step 5 must re-run the checks that apply at its own frozen commit. |
-| Step 3c-1 | Done, with three open P3 items | [#873](https://github.com/Dytschgo/arxcovo/pull/873) | Section 3: A1, A2 and B1 re-assessment is **pending in Step 5** |
-| Step 3c-3 | Merged with a deferral still open | [#875](https://github.com/Dytschgo/arxcovo/pull/875) (V23, journal, offline settlement), recovery tests [#892](https://github.com/Dytschgo/arxcovo/pull/892) | **Open.** Installed-create transactions 1 and 2 have no production caller at `5420d70f4`: [`journal.rs:127`](../crates/arxd/src/vm/linux_storage/native/installed/custody/journal.rs#L127) still reads "Installed-create Tx 1 adds the production caller" and gates `bind` behind `#[cfg(test)]`, and neither #1007 nor #1008 changed that. Show where each lands, or record the accepted deferral. |
+| D2-3 | Done, 7 of 7 items | [#1006](https://github.com/Dytschgo/arxcovo/pull/1006) records D2-3 on the frozen commit `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317` ([Batch 71](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15)) | Nothing for the gate. The frozen commit is older than `cb138b26b`, so Step 5 must re-run the checks that apply at its own frozen commit. |
+| Step 3c-1 | Done, with the Section 3 test closure landed | [#873](https://github.com/Dytschgo/arxcovo/pull/873); A1, A2 and B1 test closure in [#1010](https://github.com/Dytschgo/arxcovo/pull/1010) (`67709c5a3`, Claude `claude-opus-5-5` high cross-family R1 and merge-update PASS, zero production code change) | Section 3 records the executed tests. The final A1, A2 and B1 dispositions (`fixed` or `accepted again`) are **pending in Step 5** and belong to the whole-path reviewers. |
+| Step 3c-3 | Done: deferral closed | [#875](https://github.com/Dytschgo/arxcovo/pull/875) (V23, journal, offline settlement), recovery tests [#892](https://github.com/Dytschgo/arxcovo/pull/892). Installed-create Tx 1 and Tx 2: [#1011](https://github.com/Dytschgo/arxcovo/pull/1011) (`f22970070`): `NoStorageAdmission` replaced, `#[cfg(test)]` removed from [`SupervisorJournal::bind`](../crates/arxd/src/vm/linux_storage/native/installed/custody/journal.rs#L127), unlocked ARXQ pair bind and ack, Tx 2 bound-grant, epoch and checkpoint recheck. LH-08 `open_restart_media` and `Request::Restart` custody: [#1012](https://github.com/Dytschgo/arxcovo/pull/1012) (`cb138b26b`). Claude `claude-opus-5-5` high cross-family R1 PASS on both | Nothing for the gate. Re-check at the review commit. **Step 6 carries the external root resource provisioner contract** ([#1011](https://github.com/Dytschgo/arxcovo/pull/1011) review nit 1): `BindClone`, `CloneMedia` and the observer `setup` field have no in-repo server, so a production create stops after Tx 1 and fails closed into `preparing` plus `recovering` until it exists. A post-Tx 1 failure fences the writer permanently and needs a daemon restart (nit 3). Hosted CI only: **unverified on real hardware**. |
 | V24 private LH-03 reservation | Done | [#881](https://github.com/Dytschgo/arxcovo/pull/881) | Nothing |
 | Step 3c-2 (B2) | Done | [#998](https://github.com/Dytschgo/arxcovo/pull/998) (`b11fed5ee`): `attest_accepted`, `owner_custody/service.rs` and the caller census in [`test_linux_owner_custody.py`](../tools/ci/authority-fence/test_linux_owner_custody.py). Separate Claude `claude-opus-5-5` high security review R2 and R3 PASS | Re-run the authority-fence suite and the caller census at the review commit (Section 4) |
-| Step 3d (actor proxies and server) | Done | [#1007](https://github.com/Dytschgo/arxcovo/pull/1007) (`f2799b610`): `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server, M1 `ActorCgroup::open` placement. Claude `claude-opus-5-5` high cross-family review R1, R2 and the merge-update PASS | Step 5 confirms that #1007 meets the Step 3d acceptance requirement for authenticated, drained restart-media handles ([owner decision 2026-12-10](PROGRESS.md#owner-decisions-recorded-2026-12-10)); this refresh did not re-check it. Every installed-actor path remains **unverified on real hardware** |
-| Step 3e (stock-Arch producers) | Done in code, TEST still closed | [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) (`5420d70f4`): `StockAllocatorIssuer`, `StockGroupQuota` with the confined `GroupQuotaObserver` and the `ext4_mount` quota view exception, `StockTrimPolicy` with the narrow `/usr/bin/mount` and `/bin/mount` grammar, and `HostStorageProducers::stock()` and `stock_writer()` wiring. [`provisioning.rs`](../crates/arxd/src/vm/linux_storage/native/provisioning.rs) is blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7`, the exact approved blob. Claude `claude-opus-5-5` high R1 PASS | **Remaining for Step 5:** [`require_actor_launch()`](../crates/arxd/src/service/linux_test_installed/launch.rs#L996) still refuses; `registered_pair()` and `join_issuer_ready()` are not yet the production join; and `PUBLICATION_CLOSED` ([`compose.rs`](../crates/arxd/src/service/linux_test_installed/native/compose.rs#L305)) keeps TEST publication closed until the shipping credential-history and deployment checks exist. Review nits N1 to N4 go to Sentinel: see [the readiness runbook](sentinel-test-vm-readiness.md#effective-limits-data-mount-and-workload-separation). |
-| Step 4 operator documents | Done when this PR merges | [Readiness runbook](sentinel-test-vm-readiness.md), [operator evidence](linux-test-operator-evidence.md), [path collector](../scripts/sentinel-installed-paths.py), and [ADR 0099](adr/0099-installing-owner-linux-test-custody.md) now **Accepted** (Step 4) | Re-check these at the Step 5 commit. They carry no authority to run anything on Sentinel. |
+| Step 3d (actor proxies and server) | Done | [#1007](https://github.com/Dytschgo/arxcovo/pull/1007) (`f2799b610`): `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server, M1 `ActorCgroup::open` placement. Claude `claude-opus-5-5` high cross-family review R1, R2 and the merge-update PASS. The authenticated held-VM restart-media reopen landed afterwards in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012) (`cb138b26b`) | Step 5 confirms that #1007 and #1012 together meet the Step 3d acceptance requirement for authenticated, drained restart-media handles ([owner decision 2026-12-10](PROGRESS.md#owner-decisions-recorded-2026-12-10)); this refresh did not re-check it. Every installed-actor path remains **unverified on real hardware** |
+| Step 3e (stock-Arch producers) | Done in code, **Open: launch and publication gate** (the only open pre-Step-5 code gate) | [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) (`5420d70f4`): `StockAllocatorIssuer`, `StockGroupQuota` with the confined `GroupQuotaObserver` and the `ext4_mount` quota view exception, `StockTrimPolicy` with the narrow `/usr/bin/mount` and `/bin/mount` grammar, and `HostStorageProducers::stock()` and `stock_writer()` wiring. [`provisioning.rs`](../crates/arxd/src/vm/linux_storage/native/provisioning.rs) is blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7`, the exact approved blob. Claude `claude-opus-5-5` high R1 PASS | **Remaining for Step 5:** see [the only open code gate](#the-only-open-pre-step-5-code-gate) below. Review nits N1 to N4 go to Sentinel: see [the readiness runbook](sentinel-test-vm-readiness.md#effective-limits-data-mount-and-workload-separation). |
+| Step 4 operator documents | Done | [#1009](https://github.com/Dytschgo/arxcovo/pull/1009) (`e8fdd0cc6`, independent Codex `gpt-6.3-astra` high R1 FAIL then R2 PASS): [readiness runbook](sentinel-test-vm-readiness.md), [operator evidence](linux-test-operator-evidence.md), [path collector](../scripts/sentinel-installed-paths.py), and [ADR 0099](adr/0099-installing-owner-linux-test-custody.md) **Accepted** (Step 4) | Re-check these at the Step 5 commit. They carry no authority to run anything on Sentinel. |
+
+### The only open pre-Step-5 code gate
+
+At `cb138b26b` all four items still refuse. They are one gate: Step 3e's production
+join and ADR 0101's publication rule. Nothing in #1009 to #1012 touched them. Awaiting
+an owner decision via the babysitter. Do not treat it as started.
+
+| Item | Where at `cb138b26b` | State |
+| --- | --- | --- |
+| D2-2 launch in place of `require_actor_launch()` | [`launch.rs:996`](../crates/arxd/src/service/linux_test_installed/launch.rs#L996) calls `unix::bootstrap::require_actor_launch()?` | Refuses |
+| `registered_pair()` | [`compose.rs:414`](../crates/arxd/src/service/linux_test_installed/native/compose.rs#L414) | Returns "no registered M1 pair for ... until Step 3e" |
+| B2 readiness join `join_issuer_ready()` | [`peer.rs:690`](../crates/arxd/src/service/linux_test_installed/peer.rs#L690) | Bails with `PUBLICATION_CLOSED` |
+| `PUBLICATION_CLOSED` | const at [`issuer_ready.rs:68`](../crates/arxd/src/service/launch/issuer_ready.rs#L68), applied by `publication_gate()` ([`compose.rs:308`](../crates/arxd/src/service/linux_test_installed/native/compose.rs#L308)) | Keeps TEST publication closed |
+| ADR 0101 "Shipping credential history before deployment" | [acceptance row](adr/0101-limited-root-service-handshake.md#acceptance), moved to the Step 5 / TEST-open gate by the [2026-12-14 D2-3 amendment](adr/0101-limited-root-service-handshake.md#d2-3-check-list-2026-12-14) | Not yet qualified |
+
+No other pre-entry row is open. Step 5 is still **not signed off** (Section 5).
 
 Dispositions for these [ROADMAP](ROADMAP.md#known-issues--later-release) entries
-(line numbers are as of `5420d70f4`):
+(line numbers are as of `cb138b26b`; `docs/ROADMAP.md` is unchanged since `5420d70f4`):
 
 - **Line 44, ADR 0101 Arch-guest rows:** deferred to Linux hardware under option C
   (owner 2026-12-11). Step 5 lists them as "deferred to Linux hardware
@@ -76,18 +96,19 @@ accepted all three on 2026-12-11. Here B1 is the fix 8 item, not the ADR 0101 ac
 attestor. ROADMAP line numbers come from the recording commit `432abaa55`. Each
 `release.rs` range has since moved down by 8 lines.
 
-| Item | Recorded range → range at `3473f9958` (not re-measured at `5420d70f4`) | Questions to answer | Existing tests and the gap to close |
+| Item | Recorded range → range at `cb138b26b` (`release.rs` is byte-identical to `3473f9958`; the `runtime.rs` anchors are re-measured) | Questions to answer | Existing tests and the gap to close |
 | --- | --- | --- | --- |
-| **A1**: clock withdrawal skipped before shutdown | 564–569 → [572–577](../crates/arxd/src/service/linux_test_installed/release.rs#L572-L577). Hook: [`open.rs`](../crates/arxd/src/service/linux_test_installed/runtime/open.rs#L92-L104). Shutdown: [`stop_accepting`](../crates/arxd/src/service/linux_test_installed/runtime.rs#L1125) | If either `try_lock` fails, is admission still sealed by the grant close and `closed` flag? Can any checkpoint commit between the skip and shutdown? Can shutdown cancel the only observer and still report the selection closed? | [`clock_failure_waits_for_admitted_checkpoint_before_closing_release`](../crates/arxd/src/service/linux_test_installed/runtime/clock_fence.rs#L120) covers an admitted checkpoint. No test found that makes `try_lock` skip, shuts down and reopens. |
-| **A2**: failed inverse write is not retried by the observer | 567–569 → [575–577](../crates/arxd/src/service/linux_test_installed/release.rs#L575-L577). 393–400 → [401–408](../crates/arxd/src/service/linux_test_installed/release.rs#L401-L408). 694–699 → [702–707](../crates/arxd/src/service/linux_test_installed/release.rs#L702-L707) | With the durable row still `active` and no pending row, is every admission path refused for the rest of the service lifetime? What do the in-memory pending value and [`poll_release_health`](../crates/arxd/src/service/linux_test_installed/runtime.rs#L706) do? Does a successor refuse until the inverse completes? | [`inverse_write_failure_reopens_pending_until_drain_and_readback`](../crates/arxd/src/service/linux_test_installed/release/tests.rs#L332) covers the revoke path. No test found for a failed witness-loss inverse write followed by reopen. |
-| **B1**: poisoned lock can leave the selection visibly selected | 933–940 → [941–948](../crates/arxd/src/service/linux_test_installed/release.rs#L941-L948). 518–528 → [526–536](../crates/arxd/src/service/linux_test_installed/release.rs#L526-L536) | Does every consumer of the visible selection pass through a gate that refuses after poison? What can a caller still read or dispatch? Do not claim selection closure for this case. | [`panicking_revoke`](../crates/arxd/src/service/linux_test_installed/release/tests/revoke_priority.rs#L246) covers waiting holders. No test found for poison blocking observer cleanup, then reopen. |
+| **A1**: clock withdrawal skipped before shutdown | 564–569 → [572–577](../crates/arxd/src/service/linux_test_installed/release.rs#L572-L577). Hook: [`open.rs`](../crates/arxd/src/service/linux_test_installed/runtime/open.rs#L92-L104). Shutdown: [`stop_accepting`](../crates/arxd/src/service/linux_test_installed/runtime.rs#L1142) | If either `try_lock` fails, is admission still sealed by the grant close and `closed` flag? Can any checkpoint commit between the skip and shutdown? Can shutdown cancel the only observer and still report the selection closed? | [`clock_failure_waits_for_admitted_checkpoint_before_closing_release`](../crates/arxd/src/service/linux_test_installed/runtime/clock_fence.rs#L120) covers an admitted checkpoint. **Closed by [#1010](https://github.com/Dytschgo/arxcovo/pull/1010):** `fix8_a1_clock_skip_then_shutdown_recovers_on_reopen` (Section 3.1). |
+| **A2**: failed inverse write is not retried by the observer | 567–569 → [575–577](../crates/arxd/src/service/linux_test_installed/release.rs#L575-L577). 393–400 → [401–408](../crates/arxd/src/service/linux_test_installed/release.rs#L401-L408). 694–699 → [702–707](../crates/arxd/src/service/linux_test_installed/release.rs#L702-L707) | With the durable row still `active` and no pending row, is every admission path refused for the rest of the service lifetime? What do the in-memory pending value and [`poll_release_health`](../crates/arxd/src/service/linux_test_installed/runtime.rs#L723) do? Does a successor refuse until the inverse completes? | [`inverse_write_failure_reopens_pending_until_drain_and_readback`](../crates/arxd/src/service/linux_test_installed/release/tests.rs#L332) covers the revoke path. **Closed by [#1010](https://github.com/Dytschgo/arxcovo/pull/1010):** `fix8_a2_failed_witness_inverse_stays_fenced_until_reopen` (Section 3.1). |
+| **B1**: poisoned lock can leave the selection visibly selected | 933–940 → [941–948](../crates/arxd/src/service/linux_test_installed/release.rs#L941-L948). 518–528 → [526–536](../crates/arxd/src/service/linux_test_installed/release.rs#L526-L536) | Does every consumer of the visible selection pass through a gate that refuses after poison? What can a caller still read or dispatch? Do not claim selection closure for this case. | [`panicking_revoke`](../crates/arxd/src/service/linux_test_installed/release/tests/revoke_priority.rs#L246) covers waiting holders. **Closed by [#1010](https://github.com/Dytschgo/arxcovo/pull/1010):** `fix8_b1_poison_preserves_visible_selection_but_refuses_dispatch_until_reopen` (Section 3.1). |
 
 For all three, confirm two properties at the review commit:
 
 1. **No post-closure commit.** Start from the
    [withdrawal tests](../crates/arxd/src/service/linux_test_installed/release/tests/revoke_priority/withdrawal.rs)
-   (passive, foreground and unresolved custody), then cover the gaps above. Repeat for
-   every commit and effect edge added by 3d and 3e.
+   (passive, foreground and unresolved custody), then re-check the closure in
+   [3.1](#31-test-closure-landed-in-1010-disposition-still-step-5s). Repeat for
+   every commit and effect edge added by 3d, 3e, #1011 and #1012.
 2. **Startup reconciliation.** [`ReleaseGate::open`](../crates/arxd/src/service/linux_test_installed/release.rs#L425)
    turns an `active` row without a pending row into a
    [`startup_recovery` obligation](../crates/arxd/src/service/linux_test_installed/release.rs#L1064-L1076)
@@ -96,6 +117,46 @@ For all three, confirm two properties at the review commit:
 
 Record each item as fixed, or as accepted again with its rationale. A post-closure
 commit or a missed reconciliation blocks Step 5.
+
+### 3.1 Test closure landed in #1010 (disposition still Step 5's)
+
+[#1010](https://github.com/Dytschgo/arxcovo/pull/1010) (`67709c5a3`) added the three
+regression tests below in
+[`reassessment.rs`](../crates/arxd/src/service/application/tests/local_intake/installed_vm/withdrawal_order/reassessment.rs).
+Each keeps the original unexpired grants and strict peer across the failure, shuts the
+runtime down, reopens the same three journals under a new service invocation and runs
+the `startup_recovery` proof: TEST stays closed through an unresolved live phase, a
+failed restore, a wrong preimage and an untracked readback, and a fresh reservation
+succeeds only after drain, restoration and readback. The storage-probe and
+records-fencing helpers compile only for Linux x86_64 (`gnu` or `musl`), so the edge
+coverage ran only on hosted `ubuntu-latest`. All three tests **executed** there
+([job `152950279931`](https://github.com/Dytschgo/arxcovo/actions/runs/49658472171/job/152950279931)
+on `31b1226b9`: 4,556 passed, 47 skipped; the merge-update head `5c8667661` reports the
+same summary in [run `49661907362`](https://github.com/Dytschgo/arxcovo/actions/runs/49661907362)).
+The 47 skipped tests did not run and include the `#[ignore]` sysfs fixture.
+
+| Item | Executed test | What it shows |
+| --- | --- | --- |
+| A1 | `fix8_a1_clock_skip_then_shutdown_recovers_on_reopen` (both lock variants: a held release hold, or the held selection writer) | The `try_lock` skip is forced and proved (selection still `permits_public`, no in-memory pending). Admission is still sealed by the grant close and `closed` flag: no checkpoint commits, and the 3d and 3e probes and every MCP call refuse. The journal stays `active` with no pending row through drain, then `startup_recovery` closes it on reopen. |
+| A2 | `fix8_a2_failed_witness_inverse_stays_fenced_until_reopen` | A trigger aborts only the `witness_loss` pending insert. Two `poll_release_health` retries restore but cannot complete, so the row stays `active` and everything stays refused until shutdown and reopen run `startup_recovery`. |
+| B1 | `fix8_b1_poison_preserves_visible_selection_but_refuses_dispatch_until_reopen` (both lock variants) | The writer stays poisoned, `selection.is_closed()` stays false and `permits_public` stays true after two polls. The test makes no selection-closure claim. Every consumer, admission path and 3d or 3e edge still refuses; reopen then recovers. |
+
+3d and 3e edge coverage in the same tests: `assert_records_fenced` (released
+`held_immutable`, `birth_media` and `launcher` refuse while generation-only reads still
+succeed, then every verb refuses and `total_changes` is unchanged) and
+`arm_storage_probe` (after withdrawal, `PublishedWriter::withdraw` and `dispatch` refuse,
+the `perform_guarded` recheck refuses before any packet and the guarded `confirmed=1`
+update refuses).
+
+[#1010](https://github.com/Dytschgo/arxcovo/pull/1010) changed no production behavior
+(its `crates/arxd/src` edits are all `#[cfg(test)]`). The review nits were that
+`RuntimeRelease` has no live positive control through the runtime adapter, that A1's "no
+observer yield" assertion relies on current-thread scheduling, and that the
+`assert_dispatch_closed` doc comment overstates its replay. They are not blockers.
+**The final A1, A2 and B1 dispositions (`fixed` or `accepted again`) and the Section 5
+fields stay `unknown` until the Step 5 whole-path reviewers record them.** The tests are
+in-process fixtures, so the real helpers, KVM and Sentinel paths remain
+**unverified on real hardware**.
 
 ## 4. Whole-path security, freeze and fence audit
 
@@ -125,14 +186,35 @@ commit or a missed reconciliation blocks Step 5.
     $s/owner_authority.rs $s/provisioning.rs
   ```
 
-  It was empty at `3473f9958`. At `5420d70f4` it is not: `native.rs`,
-  `native/installed.rs`, `native/scope.rs` and `provisioning.rs` differ (B2 and
-  Step 3e). Only the rows of the
+  It was empty at `3473f9958`. At `cb138b26b` it is not: `native.rs`,
+  `native/installed.rs`, `native/scope.rs` and `provisioning.rs` differ (4 files,
+  +145/−23, B2 and Step 3e). The set is identical at `5420d70f4`, so #1009 to #1012
+  did not touch any frozen path (`git diff --stat 5420d70f4 cb138b26b` over the same
+  paths is empty). Only the rows of the
   [ADR 0101 exception](adr/0101-limited-root-service-handshake.md#exact-exception-to-the-freeze)
-  may differ, so Step 5 maps every hunk to a row. `provisioning.rs` is blob
-  `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7` at `5420d70f4`, the required
-  post-3e blob. `owner_custody.rs` and the new
-  `owner_custody/service.rs` are not frozen. Review them with B2.
+  may differ, so Step 5 re-maps every hunk to a row at its own frozen commit. Mapping
+  at `cb138b26b` (`git diff -U0` hunk positions are base-file lines, mechanically read
+  from `git diff 1f1289745be9060d2bfbfe4ccf9d79963344b4ab..cb138b26b7755989f129f99ee6b8f3b7beda0143`):
+
+  | Changed file | Hunks (base line) | ADR 0101 exception row |
+  | --- | --- | --- |
+  | `native.rs` | 148 (insert before the row's first line), 151, 153, 160 | `InstalledIssuer::child` 149–160 (A): the use-time `ChildUse::begin` bracket, the guarded registry lock and the `complete` check at return. The `InstalledIssuer::open_installed` 68–69 row has **no hunk** (permitted, unused). |
+  | `native/installed.rs` | 62 | `Channel` 60–63 (A): the `link` field. |
+  | `native/installed.rs` | 80, 83 | `ServiceAuthority::connect` 72–85 (A): `ChannelLink::bind`. |
+  | `native/installed.rs` | 89, 100, 102, 109 | `ServiceAuthority::exchange` 87–110 (A): `begin`, bounded `try_lock` wait, `arm`, `wire`, `complete`. |
+  | `native/scope.rs` | 78 | `KernelScopeObserver::pidfds` 78: the protected `ScopeSource`. |
+  | `native/scope.rs` | 87 | `open_installed` 82–88: `ScopeSource::registered()`. |
+  | `native/scope.rs` | 96 | `open_for_test` 96 only: passes `None`. |
+  | `native/scope.rs` | 103, 125, 135, 143 | `open_with` 98–104, 124–125, 132–145: the `source` parameter, `check_record`, the original service pidfd. |
+  | `native/scope.rs` | 175, 181, 192, 211 | `observe_live_scope` 175–212: `ScopeHook::capture`, the registered-source service sample, and the grant re-read and `at_return` check. |
+  | `provisioning.rs` | 34, 82–91, before 383 | [Step 3e quota view exception](adr/0101-limited-root-service-handshake.md#step-3e-quota-view-exception-2026-12-12): `pub(super) mod mounts`, the single mount-info read with the pinned quota view, and the extracted `pub(super) fn mountinfo()`. Blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7`, the required post-3e blob. |
+
+  Step 5 still has to verify, at its own commit, that no hunk falls outside these rows
+  and that the stop-rule lines (for example `native/installed.rs:239–269` and the
+  credential checks at `provisioning.rs` base lines 354–366) are byte-identical; the
+  last hunks above touch base lines 211 in `scope.rs`, 109 in `installed.rs` and 160 in
+  `native.rs`. `owner_custody.rs` and the new `owner_custody/service.rs` are not frozen.
+  Review them with B2.
 - [ ] Independent product/code review and a separate cross-family security review of
   B2, and the recorded helper and IPC security review of 3c-1.
 

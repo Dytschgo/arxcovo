@@ -388,6 +388,23 @@ pass. Record these as separate fields and leave each `unknown` until observed:
   and re-observes it at both ends of the bracket, so a privileged operator could
   still start it (nit N2). Record that unit state as observed.
 
+**Step 6 root resource provisioner contract (from
+[#1011](https://github.com/Dytschgo/arxcovo/pull/1011)).** Installed-create Tx 1
+and Tx 2 merged in [#1011](https://github.com/Dytschgo/arxcovo/pull/1011) and the
+restart media reopen in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012)
+(see [Batch 73](PROGRESS.md#docs-batch-73--main-cb138b26b-2026-12-16)), both
+tested only in hosted CI and **unverified on real hardware**. The private root
+resource provisioner that the Step 6 package must supply sits outside this
+repository. It must serve the `BindClone`, `CloneMedia` and bound-observer
+resource commands, accept the observer manifest's `setup` field and provide the
+sealed seed, VARS and linked disk. Until it exists, a production create stops
+after Tx 1 and fails closed. A failure after Tx 1 fences the writer
+permanently: the clone stays `preparing` and `recovering` with its charge,
+claim and confirmed checkpoints preserved, and only a daemon restart ends the
+fence. Record both as separate `unknown` fields in the Sentinel evidence pass.
+This note is documentation only. It grants no Sentinel or root authority, and
+every root step stays on Path A.
+
 Compare storage, service and runtime custody with the owner's known layout.
 Require separate TEST roots and claims, a read-only golden, and private runtime
 paths. An unresolved bind alias, shared writable path, foreign service
