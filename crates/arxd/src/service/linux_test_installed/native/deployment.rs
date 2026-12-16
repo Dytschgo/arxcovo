@@ -102,11 +102,11 @@ impl StagedDeployment {
         layout.config().parent().context("config parent")?;
         Ok(Self {
             export: Arc::new(crate::vm::linux_installed::Export::new(
-                stage.publisher().clone(),
+                stage.publisher_pins().clone(),
             )?),
             activity: crate::service::guest_bus::Activity::service(
                 stage.candidate().uid(),
-                &stage.publisher().agents,
+                &stage.publisher_pins().agents,
             )?,
             stage,
             storage: Arc::new(storage),

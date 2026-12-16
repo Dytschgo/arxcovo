@@ -388,7 +388,7 @@ fn require_read_only(fd: BorrowedFd<'_>) -> Result<(), Closed> {
     Ok(())
 }
 
-fn check_directory(fd: BorrowedFd<'_>, pin: &DirectoryPins) -> Result<(), Closed> {
+pub(super) fn check_directory(fd: BorrowedFd<'_>, pin: &DirectoryPins) -> Result<(), Closed> {
     require_read_only(fd)?;
     if directory_identity(fd).ok() != Some(directory(pin)) {
         return Err(Closed::Roles);
@@ -412,7 +412,11 @@ fn qualified_mounts(
         && golden.contains(Flags::RDONLY | Flags::NODEV | Flags::NOSUID | Flags::NOEXEC)
 }
 
-fn check_backing(fd: OwnedFd, pin: &BackingPins, mount: u64) -> Result<(CString, OwnedFd), Closed> {
+pub(super) fn check_backing(
+    fd: OwnedFd,
+    pin: &BackingPins,
+    mount: u64,
+) -> Result<(CString, OwnedFd), Closed> {
     let leaf = CString::new(pin.leaf.as_str()).map_err(|_| Closed::Profile)?;
     if !super::super::one_component(&leaf) {
         return Err(Closed::Profile);
@@ -429,7 +433,7 @@ fn check_backing(fd: OwnedFd, pin: &BackingPins, mount: u64) -> Result<(CString,
     Ok((leaf, fd))
 }
 
-fn check_loop(
+pub(super) fn check_loop(
     fd: BorrowedFd<'_>,
     pins: &StageCustodyPins,
     backing: BorrowedFd<'_>,

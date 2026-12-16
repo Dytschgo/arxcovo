@@ -559,7 +559,8 @@ pub(crate) mod cluster_build;
 /// first argument is `linux-test-actor` is claimed and stays reserved: exactly
 /// `["linux-test-actor"]` refuses with `Some(6)` since M1 retired the separate actor unit
 /// (ADR 0101; the actor is now Role 4's fixed child), and any other such argv (for example
-/// `["linux-test-actor", "--x"]`) returns `Some(2)`, the usage exit. The manager-confined
+/// `["linux-test-actor", "--x"]`) returns `Some(2)`, the usage exit. The stage installer
+/// requires the exact private argv and root custody. The manager-confined
 /// writer helper and quota observer each require their exact private argv
 /// and a protected activation channel.
 /// The exact `["--linux-test-bootstrap"]` argv selects the
@@ -576,9 +577,11 @@ pub(crate) mod cluster_build;
 #[cfg(feature = "full")]
 pub fn linux_test_private_entry(args: &[std::ffi::OsString]) -> Option<i32> {
     use crate::vm::linux_storage::native::installed::{
-        manager_entry, observer_entry, writer_entry,
+        manager_entry, observer_entry, p0_entry, writer_entry,
     };
-    if let Some(status) = manager_entry(args)
+    if let Some(status) = native::linux_test_selection::install_entry(args)
+        .or_else(|| p0_entry(args))
+        .or_else(|| manager_entry(args))
         .or_else(|| writer_entry(args))
         .or_else(|| observer_entry(args))
     {

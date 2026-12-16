@@ -3,11 +3,13 @@
 #![forbid(unsafe_code)]
 
 use super::super::peer;
+mod producer;
 use super::{Activation, Id, Role, TIMEOUT, UNCONFIRMED, sealed_bytes};
 use crate::vm::linux_storage::native::stock::trim::subjects::{TrimRole, TrimSubject};
 use anyhow::{Result, ensure};
+pub(in super::super) use producer::Roster;
 use rustix::fs::{self, Mode, OFlags, ResolveFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -25,9 +27,9 @@ const BENEATH: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_XDEV)
     .union(ResolveFlags::NO_SYMLINKS);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Census {
+pub(in super::super) struct Census {
     groups: Vec<String>,
     processes: Vec<Process>,
 }
@@ -35,7 +37,7 @@ struct Census {
 /// The protected manager attests the executable and unit invocation at
 /// each challenge. A DAC-restricted supervisor cannot open other users'
 /// /proc/PID/exe or environ. Locally join to start time and kernel membership.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Process {
     pid: u32,
@@ -121,9 +123,19 @@ fn observe_bound(
 
 fn join(
     enrolled: Vec<Process>,
+    pids: BTreeMap<u32, String>,
+    invocation: Id,
+    owner: (u32, u32),
+) -> Result<Vec<TrimSubject>> {
+    join_for(enrolled, pids, invocation, owner, std::process::id())
+}
+
+fn join_for(
+    enrolled: Vec<Process>,
     mut pids: BTreeMap<u32, String>,
     invocation: Id,
     owner: (u32, u32),
+    main: u32,
 ) -> Result<Vec<TrimSubject>> {
     ensure!(enrolled.len() == pids.len(), UNCONFIRMED);
     let mut others = Vec::new();
@@ -152,22 +164,19 @@ fn join(
         let Some(role) = pin.role else {
             ensure!(
                 !supervisor
-                    && pin.pid == std::process::id()
+                    && pin.pid == main
                     && pin.invocation == invocation
                     && pin.owner == (0, 0)
                     && pin.claim_group.is_none()
                     && pin.cgroup.ends_with("/arxd.service/supervisor"),
                 UNCONFIRMED
             );
-            let exe = fs::stat("/proc/self/exe")?;
+            let exe = fs::stat(format!("/proc/{main}/exe"))?;
             ensure!(pin.executable == (exe.st_dev, exe.st_ino), UNCONFIRMED);
             supervisor = true;
             continue;
         };
-        ensure!(
-            pin.pid != std::process::id() && pin.invocation != invocation,
-            UNCONFIRMED
-        );
+        ensure!(pin.pid != main && pin.invocation != invocation, UNCONFIRMED);
         if role == TrimRole::Actor {
             ensure!(
                 pin.owner == owner && pin.cgroup.ends_with("/arxd.service/actor/process"),
@@ -282,6 +291,26 @@ impl Inventory {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn fixture(pid: u32, invocation: Id) -> Result<std::os::fd::OwnedFd> {
+    let path = "/system.slice/arxd.service/supervisor";
+    let exe = fs::stat(format!("/proc/{pid}/exe"))?;
+    Census {
+        groups: vec!["/system.slice/arxd.service".into(), path.into()],
+        processes: vec![Process {
+            pid,
+            start_ticks: peer::start_ticks(&format!("/proc/{pid}"))?,
+            cgroup: path.into(),
+            invocation,
+            executable: (exe.st_dev, exe.st_ino),
+            role: None,
+            owner: (0, 0),
+            claim_group: None,
+        }],
+    }
+    .seal()
 }
 
 #[cfg(test)]

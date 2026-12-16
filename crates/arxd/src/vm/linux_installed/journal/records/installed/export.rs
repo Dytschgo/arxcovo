@@ -7,7 +7,7 @@ use crate::{
         guest_config::Pins,
     },
     vm::{
-        linux_cgroup_controls::{directory_key, open_component},
+        linux_cgroup_controls::{TRAVERSE, directory_key, open_component},
         linux_test_admission::{Cpus, Scope, ScopeRole, Sharing, TimePair},
     },
 };
@@ -105,8 +105,12 @@ fn hierarchy(
     scope: crate::vm::linux_test_admission::owner_custody::ScopeIdentity,
     boot: Id,
 ) -> Result<Hierarchy> {
-    let mut held = File::open("/sys/fs/cgroup").map_err(|_| BAD)?;
+    let held = File::open("/sys/fs/cgroup").map_err(|_| BAD)?;
     require(fs::fstatfs(&held).map_err(|_| BAD)?.f_type == libc::CGROUP2_SUPER_MAGIC)?;
+    walk_hierarchy(held, scope.boot, scope.cgroup_namespace, boot)
+}
+
+fn walk_hierarchy(mut held: File, host_boot: Id, namespace: Id, boot: Id) -> Result<Hierarchy> {
     let (mut parent, mount) = directory_key(&held).map_err(|_| BAD)?;
     let mut scopes = vec![Scope {
         directory: parent,
@@ -121,7 +125,8 @@ fn hierarchy(
         ("workloads", ScopeRole::Delegation, Sharing::VmOnly),
         (hex::encode(boot).as_str(), ScopeRole::Leaf, Sharing::VmOnly),
     ] {
-        held = open_component(&held, name, OFlags::RDONLY | OFlags::DIRECTORY).map_err(|_| BAD)?;
+        // The actor directory is search-only. Only the identity of each hop is needed.
+        held = open_component(&held, name, TRAVERSE).map_err(|_| BAD)?;
         let (directory, actual) = directory_key(&held).map_err(|_| BAD)?;
         require(actual == mount)?;
         scopes.push(Scope {
@@ -133,11 +138,36 @@ fn hierarchy(
         parent = directory;
     }
     Hierarchy::from_held_path(
-        scope.boot,
-        scope.cgroup_namespace,
+        host_boot,
+        namespace,
         u128::from(mount).to_le_bytes(),
         scopes,
     )
+}
+
+#[test]
+fn export_walks_search_only_actor_and_requires_the_selected_leaf() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let actor = root.path().join("system.slice/arxd.service/actor");
+    let workloads = actor.join("workloads");
+    let boot = [3_u8; 16];
+    let leaf = workloads.join(hex::encode(boot));
+    std::fs::create_dir_all(&leaf).unwrap();
+    symlink(&leaf, workloads.join(hex::encode([4_u8; 16]))).unwrap();
+    let walk = |id| walk_hierarchy(File::open(root.path()).unwrap(), [1; 16], [2; 16], id);
+    std::fs::set_permissions(&actor, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let selected = walk(boot);
+    let linked = walk([4; 16]);
+    let missing = walk([5; 16]);
+    std::fs::set_permissions(&actor, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let expected = directory_key(&File::open(leaf).unwrap()).unwrap().0;
+    assert_eq!(
+        selected.unwrap().scopes().last().unwrap().directory,
+        expected
+    );
+    assert!(linked.is_err());
+    assert!(missing.is_err());
 }
 
 fn one_way(socket: &OwnedFd) -> Result<()> {

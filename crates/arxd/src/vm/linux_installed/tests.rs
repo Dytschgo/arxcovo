@@ -423,3 +423,26 @@ fn truncated_head_and_invalid_length_close_every_received_right() {
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 }
+
+#[test]
+fn the_service_profile_selects_only_an_exact_enrolled_arch_release() {
+    use crate::vm::qemu_distribution::{
+        ARCH_LINUX_X86_64_KVM, ARCH_LINUX_X86_64_KVM_11_1_2, EnrolledLinuxDistribution,
+    };
+    let select = |name: &str| {
+        EnrolledLinuxDistribution::from_service_profile(&ServiceProfile(name.to_owned()))
+            .map(EnrolledLinuxDistribution::pin)
+    };
+    for pin in [ARCH_LINUX_X86_64_KVM, ARCH_LINUX_X86_64_KVM_11_1_2] {
+        assert_eq!(select(pin.distribution), Some(pin));
+    }
+    for name in [
+        "qemu-11.1.2-2-arch-linux-x86_64",
+        "qemu-11.1.3-1-arch-linux-x86_64",
+        "qemu-11.1.4-2-arch-linux-x86_64",
+        "11.1.2-1",
+        "",
+    ] {
+        assert_eq!(select(name), None, "{name:?}");
+    }
+}

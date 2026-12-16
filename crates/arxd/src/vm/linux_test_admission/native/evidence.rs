@@ -39,7 +39,7 @@ use crate::{
     vm::{
         VmPolicy,
         linux_bootstrap::channel::SendGo,
-        linux_cgroup_controls::{HeldCgroup, directory_key, open_component},
+        linux_cgroup_controls::{HeldCgroup, TRAVERSE, directory_key, open_component},
         linux_cgroup_spawn::native::CgroupLeaf,
         qemu_distribution::EnrolledLinuxDistribution,
     },
@@ -497,9 +497,11 @@ pub(super) fn verify_root(
     if held.hierarchy() != &b.hierarchy {
         return Err(HIER);
     }
+    // Ancestors such as the root-owned `0711` `actor` are search-only for the installed actor;
+    // the leaf parent is only an `*at`/`statx`/`fstatfs` anchor, so every hop is path-only.
     let mut parent = c.root;
     for (n, ..) in parents {
-        parent = open_component(&parent, n, DIR_FLAGS).map_err(|_| HIER)?;
+        parent = open_component(&parent, n, TRAVERSE).map_err(|_| HIER)?;
     }
     let leaf = GuestLeaf::open(parent, name, b.hierarchy.leaf()?)?;
     let path = walk.iter().fold(String::new(), |p, (n, ..)| p + "/" + n);

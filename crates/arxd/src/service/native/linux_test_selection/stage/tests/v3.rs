@@ -1,4 +1,4 @@
-//! Stage v3 (ADR 0101 M1): one version across host, release and preparation, the fixed
+//! Stage v4 (ADR 0104): one version across host, release and preparation, the fixed
 //! relative actor leaf, the full B1 asset pin and the canonical launch closure.
 #![forbid(unsafe_code)]
 
@@ -29,11 +29,11 @@ fn refuses(files: &[Vec<u8>; 5], what: &str) {
 }
 
 #[test]
-fn stage_v3_is_the_only_version_and_refuses_every_mixed_or_legacy_triple() {
-    assert_eq!(VERSION, 3);
+fn stage_v4_is_the_only_version_and_refuses_every_mixed_or_legacy_triple() {
+    assert_eq!(VERSION, 4);
     let names = ["host", "release", "preparation"];
-    // Every nonempty subset of the three records held back at v2 (or v1), and v4.
-    for old in [1_u8, 2, 4] {
+    // Every nonempty subset of the three records held back at an earlier or unknown version.
+    for old in [1_u8, 2, 3, 5] {
         for mask in 1..8_u8 {
             let files = set(None, |name, record| {
                 let i = names.iter().position(|n| *n == name);
@@ -67,7 +67,7 @@ fn stage_v3_is_the_only_version_and_refuses_every_mixed_or_legacy_triple() {
 }
 
 #[test]
-fn stage_v3_refuses_the_retired_actor_unit() {
+fn stage_v4_refuses_the_retired_actor_unit() {
     refuses(
         &host(|h| h["identities"]["actor_unit"] = "arxcovo-linux-test-actor.service".into()),
         "actor unit beside the leaf",
@@ -83,7 +83,7 @@ fn stage_v3_refuses_the_retired_actor_unit() {
 }
 
 #[test]
-fn stage_v3_refuses_any_other_actor_leaf() {
+fn stage_v4_refuses_any_other_actor_leaf() {
     for leaf in [
         json!(""),
         json!("/actor/process"),
@@ -123,7 +123,7 @@ fn stage_v3_refuses_any_other_actor_leaf() {
 }
 
 #[test]
-fn stage_v3_refuses_a_missing_or_partial_b1_attestor() {
+fn stage_v4_refuses_a_missing_or_partial_b1_attestor() {
     let cases: [(&str, Option<&[u8]>, Edit); 8] = [
         ("missing", None, |n, v| {
             if n == "host" {
@@ -177,7 +177,7 @@ fn stage_v3_refuses_a_missing_or_partial_b1_attestor() {
 }
 
 #[test]
-fn stage_v3_refuses_a_substituted_or_malformed_launch_closure() {
+fn stage_v4_refuses_a_substituted_or_malformed_launch_closure() {
     let cases: [(&str, Option<&[u8]>, Edit); 9] = [
         ("missing", None, |n, v| {
             if n == "host" {
@@ -233,7 +233,7 @@ fn stage_v3_refuses_a_substituted_or_malformed_launch_closure() {
 }
 
 #[test]
-fn stage_v3_recomputed_pins_for_new_images_are_accepted() {
+fn stage_v4_recomputed_pins_for_new_images_are_accepted() {
     // A coherent restage for other images: B1, its closure and the release ELF together.
     let pair = ConfigFixture::new();
     stage(
@@ -242,6 +242,9 @@ fn stage_v3_recomputed_pins_for_new_images_are_accepted() {
             "host" => {
                 record["assets"]["b1_attestor"]["sha256"] = hx(0x5b, 32).into();
                 record["assets"]["launch_closure"] = closure_hex(0x5b, 0x5e).into();
+                for manager in ["p0_manager", "writer_manager"] {
+                    record["assets"][manager]["sha256"] = hx(0x5e, 32).into();
+                }
             }
             "release" => record["expected_elf"] = hx(0x5e, 32).into(),
             _ => {}
@@ -255,7 +258,32 @@ fn stage_v3_recomputed_pins_for_new_images_are_accepted() {
 }
 
 #[test]
-fn stage_v3_carries_the_typed_launch_tuple() {
+fn manager_pins_are_required_and_name_the_release_image() {
+    for name in ["p0_manager", "writer_manager"] {
+        refuses(
+            &host(|h| {
+                h["assets"].as_object_mut().unwrap().remove(name);
+            }),
+            name,
+        );
+        refuses(
+            &host(|h| h["assets"][name]["sha256"] = hx(1, 32).into()),
+            name,
+        );
+        refuses(
+            &host(|h| {
+                h["assets"][name]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("capability_bounding_set");
+            }),
+            name,
+        );
+    }
+}
+
+#[test]
+fn stage_v4_carries_the_typed_launch_tuple() {
     use super::super::super::PrivateStage;
 
     let pair = ConfigFixture::new();
@@ -304,11 +332,50 @@ fn padded_host(len: usize) -> [Vec<u8>; 5] {
 }
 
 #[test]
-fn stage_v3_host_record_keeps_the_16_kib_bound() {
+fn stage_v4_host_record_keeps_the_16_kib_bound() {
     assert_eq!(NAMES.len(), 5);
     let pair = ConfigFixture::new();
     stage(&pair, &padded_host(16_384));
     assert!(read(&pair, &fresh).unwrap().is_some());
     stage(&pair, &padded_host(16_385));
     assert_eq!(read(&pair, &fresh).err(), Some(Error::Config));
+}
+
+#[test]
+fn publisher_is_required_strict_and_agrees_with_the_standalone_reader() {
+    for section in ["assets", "guest"] {
+        refuses(
+            &host(|h| {
+                h[section].as_object_mut().unwrap().remove("publisher");
+            }),
+            section,
+        );
+        for field in super::v2::publisher().as_object().unwrap().keys() {
+            refuses(
+                &host(|h| {
+                    h[section]["publisher"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(field);
+                }),
+                field,
+            );
+        }
+        refuses(
+            &host(|h| h[section]["publisher"]["path"] = "other".into()),
+            "unknown",
+        );
+        refuses(
+            &host(|h| h[section]["publisher"]["kernel"] = hx(9, 32).into()),
+            "split pins",
+        );
+    }
+    refuses(
+        &host(|h| {
+            for section in ["assets", "guest"] {
+                h[section]["publisher"]["binary"] = hx(0, 32).into();
+            }
+        }),
+        "zero digest",
+    );
 }

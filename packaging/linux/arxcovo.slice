@@ -1,0 +1,5 @@
+[Unit]
+Description=Arxcovo confined TEST storage workers
+
+[Slice]
+MemoryAccounting=yes

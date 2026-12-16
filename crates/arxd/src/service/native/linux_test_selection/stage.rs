@@ -5,9 +5,10 @@
 //! `linux-test-{candidate,distribution,host,release,preparation}.json`. Each leaf is a regular
 //! single-link 0600 file bounded to 16,384 bytes plus one overflow probe and verified again
 //! after parsing. Schemas are strict: unknown fields, duplicate keys and trailing data refuse.
-//! Host, release and preparation are version 3 together (ADR 0101 M1): the host record names
+//! Host, release and preparation are version 4 together (ADR 0104): the host record names
 //! the fixed relative `actor_leaf`, the full `arxcovo-b1` asset pin and the canonical launch
-//! closure over that image and the release's `arxd` ELF; the retired `actor_unit` refuses.
+//! closure over that image and the release's `arxd` ELF. Each manager has an image digest
+//! and a separate capability bounding set. The retired `actor_unit` refuses.
 //! Every file binds the next by length and digest, the release and preparation pin the exact
 //! inactive public preimage (absent, or disabled bytes), the preparation names the current
 //! manager invocation and boot, and a consumed nonce never stages again. The host record pins
@@ -24,6 +25,13 @@
 mod custody;
 #[path = "stage/guest.rs"]
 mod guest;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "stage/install.rs"]
+pub(in crate::service) mod install;
 #[path = "stage/profile.rs"]
 mod profile;
 #[cfg(test)]
@@ -58,7 +66,7 @@ const NAMES: [&CStr; 5] = [
     c"linux-test-release.json",
     c"linux-test-preparation.json",
 ];
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 /// A lowercase, exact-length, nonzero hex identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,8 +151,31 @@ pub(super) struct Identities {
     pub(super) roles: Vec<Role>,
 }
 
-/// Pinned qualifier, guest, bootstrap and B1 assets plus the exec and launch closures.
+/// Both managers use the installed `arxd` with distinct commands and unit bounds.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ManagerPin {
+    sha256: Hex<32>,
+    capability_bounding_set: u64,
+}
+
+impl ManagerPin {
+    fn values(self) -> ([u8; 32], u64) {
+        (self.sha256.0, self.capability_bounding_set)
+    }
+}
+
+/// D2's standalone publisher consumes the same strict pins under guest.publisher.
+use crate::service::guest_config::Pins as PublisherPin;
+
+impl super::PrivateStage {
+    pub(in crate::service) fn publisher_pins(&self) -> &PublisherPin {
+        &self.0.host_pins.assets.publisher
+    }
+}
+
+/// Pinned qualifier, guest, bootstrap and B1 assets plus the exec and launch closures.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Assets {
     pub(super) qemu: AssetPin,
@@ -156,6 +187,9 @@ pub(super) struct Assets {
     pub(super) guest_closure: Hex<32>,
     /// The canonical M1 launch closure (`service::launch::closure`).
     pub(super) launch_closure: Hex<32>,
+    pub(super) p0_manager: ManagerPin,
+    pub(super) writer_manager: ManagerPin,
+    pub(super) publisher: PublisherPin,
 }
 
 /// The sealed LH-04 golden: recipe, template, golden and media generations, media digests.
@@ -211,7 +245,7 @@ impl HostPins {
         let mut roles = ids.roles.clone();
         roles.sort_unstable();
         roles.dedup();
-        let a = self.assets;
+        let a = &self.assets;
         let st = self.storage;
         ids.owner_uid != 0
             && ids.owner_gid != 0
@@ -229,6 +263,7 @@ impl HostPins {
             && self.golden.disk_sha256 != self.golden.vars_sha256
             && self.custody.coherent(&self.profile, st, ids.owner_gid)
             && self.guest.coherent()
+            && self.guest.publisher == a.publisher
             && st.coherent()
             && self.workload.coherent(st)
             && self
@@ -491,6 +526,8 @@ fn parse_stage<R: Resolver>(
         policy: host_record.policy,
     };
     let coherent = [host_record.version, release_record.version, prep.version] == [VERSION; 3]
+        && host_pins.assets.p0_manager.sha256 == release_record.expected_elf
+        && host_pins.assets.writer_manager.sha256 == release_record.expected_elf
         && matches!(prep.purpose, Purpose::Prepare)
         && host_record.enrollment_generation != 0
         && host_pins.coherent(&candidate_enrollment)

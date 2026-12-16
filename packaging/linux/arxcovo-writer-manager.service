@@ -1,0 +1,20 @@
+[Unit]
+Description=Arxcovo installed TEST writer manager
+Before=arxd.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-writer-manager
+TimeoutStartSec=10s
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
+UMask=0077
+Restart=always
+RestartSec=1s
+
+[Install]
+WantedBy=multi-user.target

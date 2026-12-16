@@ -45,11 +45,15 @@ pub(super) fn custody() -> Value {
     })
 }
 
+pub(super) fn publisher() -> Value {
+    json!({"binary":hx(1,32),"service":hx(2,32),"socket":hx(3,32),"kernel":hx(4,32),
+            "initramfs":hx(5,32),"resolver":hx(6,32),"agents":["owner-agent.service"],
+            "cpus":"0-1","tasks":64,"inodes":10,"external_overhead":134217728,"management":"192.168.20.2","lan":"192.168.30.2","lan6":"fd00::2"})
+}
+
 pub(super) fn guest() -> Value {
     json!({
-        "publisher":{"binary":hx(1,32),"service":hx(2,32),"socket":hx(3,32),"kernel":hx(4,32),
-            "initramfs":hx(5,32),"resolver":hx(6,32),"agents":["owner-agent.service"],
-            "cpus":"0-1","tasks":64,"inodes":10,"external_overhead":134217728,"management":"192.168.20.2","lan":"192.168.30.2","lan6":"fd00::2"},
+        "publisher": publisher(),
         "asset_anchor": {"path": "/usr/lib/arxcovo/test-assets",
             "directory": {"mount": 30, "device_major": 8, "device_minor": 1, "inode": 125}},
         "leaves": {"qemu": "qemu-system-x86_64", "seabios": "bios.bin",
@@ -89,10 +93,6 @@ fn stage_v2_refuses_missing_invalid_and_unknown_pins() {
     for (parent, key, value) in [
         ("", "custody", None),
         ("", "guest", None),
-        ("/guest", "publisher", None),
-        ("/guest/publisher", "agents", Some(json!(["*.service"]))),
-        ("/guest/publisher", "binary", Some(json!(hx(0, 32)))),
-        ("/guest/publisher", "lan", Some(json!("10.0.2.2"))),
         ("/golden", "disk_length", None),
         ("/golden", "vars_length", Some(json!(0))),
         ("/golden", "disk_length", Some(json!((96_u64 << 30) + 1))),
@@ -250,6 +250,9 @@ pub(super) fn assert_pins(got: &Stage) {
                 qualifier_closure,
                 guest_closure,
                 launch_closure,
+                p0_manager,
+                writer_manager,
+                publisher,
             },
         golden,
         storage:
@@ -307,6 +310,9 @@ pub(super) fn assert_pins(got: &Stage) {
         (qualifier_closure.0, guest_closure.0),
         ([0xa9; 32], [0xaa; 32])
     );
+    assert!(publisher.valid());
+    assert_eq!(p0_manager.values(), ([ARXD; 32], 16));
+    assert_eq!(writer_manager.values(), ([ARXD; 32], 32));
     assert_eq!(hex::encode(launch_closure.0), closure_hex(B1, ARXD));
     assert_golden(golden);
     assert_eq!(

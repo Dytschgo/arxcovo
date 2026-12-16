@@ -16,6 +16,8 @@ pub(crate) fn test_custody_pins(workspace_path: PathBuf, outer_path: PathBuf) ->
         incarnation: [5; 16],
     };
     StageCustodyPins {
+        p0_manager: ([1; 32], 16),
+        writer_manager: ([1; 32], 32),
         workspace_path,
         outer_path,
         authority_revision: [6; 16],

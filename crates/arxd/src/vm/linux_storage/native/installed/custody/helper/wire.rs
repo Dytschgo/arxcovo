@@ -184,7 +184,7 @@ pub(super) fn send_rights(
     send_rights_guarded(socket, body, fds, by, || Ok(()))
 }
 
-fn send_rights_guarded(
+pub(super) fn send_rights_guarded(
     socket: &impl AsFd,
     body: &[u8],
     fds: &[BorrowedFd<'_>],

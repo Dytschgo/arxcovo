@@ -10,7 +10,7 @@ use crate::vm::linux_storage::{
     },
 };
 
-fn setup() -> Setup {
+pub(in super::super) fn setup() -> Setup {
     let a = assignment();
     let e = a.enrollment;
     let s = a.scope;

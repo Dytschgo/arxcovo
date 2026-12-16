@@ -115,7 +115,18 @@ pub(crate) fn writer_manager_systemctl(
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         });
-    if !(writer || (matches!(job, WriterManagerJob::Observe) && unit == "arxd.service")) {
+    let observer = unit
+        .strip_prefix("arxcovo-linux-test-quota-observer-")
+        .and_then(|name| name.strip_suffix(".service"))
+        .map(|name| name.strip_prefix("bound-").unwrap_or(name))
+        .is_some_and(|scope| {
+            scope.len() == 32
+                && scope
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    if !(writer || observer || (matches!(job, WriterManagerJob::Observe) && unit == "arxd.service"))
+    {
         return Err(Error::Manager);
     }
     let (args, lock): (&[&str], _) = match job {
@@ -127,6 +138,49 @@ pub(crate) fn writer_manager_systemctl(
         WriterManagerJob::Stop => (&["--system", "stop", "--", unit], None),
     };
     imp::writer_manager_systemctl(args, lock, by)
+}
+
+/// Fixed E5 jobs share the bounded, environment-cleared systemctl runner.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(super) enum StageJob {
+    Observe(&'static str),
+    Reload,
+    StartManagers,
+    StartDaemon,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+impl StageJob {
+    pub(super) fn run(self) -> Result<Vec<u8>, Error> {
+        const P0: &str = "arxcovo-p0-manager.service";
+        const WRITER: &str = "arxcovo-writer-manager.service";
+        const DAEMON: &str = "arxd.service";
+        const FIELDS: &str = "--property=Id,LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ControlGroup,Slice,Job,InvocationID";
+        let args: &[&str] = match self {
+            Self::Observe(name @ (DAEMON | P0 | WRITER)) => {
+                &["--system", "show", "--all", FIELDS, "--", name]
+            }
+            Self::Observe(_) => return Err(Error::Manager),
+            Self::Reload => &["--system", "--no-ask-password", "daemon-reload"],
+            Self::StartManagers => &["--system", "--no-ask-password", "start", "--", P0, WRITER],
+            Self::StartDaemon => &["--system", "--no-ask-password", "start", "--", DAEMON],
+        };
+        imp::writer_manager_systemctl(
+            args,
+            None,
+            std::time::Instant::now() + std::time::Duration::from_secs(35),
+        )
+    }
 }
 
 #[cfg(any(unix, test))]

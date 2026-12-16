@@ -156,8 +156,12 @@ fn compose(layout: &Layout, stage: PrivateStage) -> Result<Arc<dyn InstalledTest
     crate::service::unix::bootstrap::verify_closed_roster()?;
     let pins = profile_pins(&stage)?;
     let (_, anchor, runtime) = stage.storage_roles();
-    let storage = qualify_storage((&pins, stage.custody_pins()), (anchor, runtime))
-        .map_err(|closed| anyhow!("installed storage custody closed: {closed:?}"))?;
+    let storage =
+        qualify_storage((&pins, stage.custody_pins()), (anchor, runtime)).map_err(|closed| {
+            // A failed P0 permanently spends this invocation's launch slot.
+            let _ = launch::close_launch_slot();
+            anyhow!("installed storage custody closed: {closed:?}")
+        })?;
     let deployment = Arc::new(StagedDeployment::new(layout, stage, storage)?);
     let effects = NativeInstalledEffects::open(layout, enrollment, deployment)?;
     Ok(Arc::new(effects))

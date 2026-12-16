@@ -17,7 +17,7 @@ use std::{
 
 use crate::vm::{
     VmPolicy,
-    linux_cgroup_controls::{ControlFence, HeldCgroup, directory_key, open_component},
+    linux_cgroup_controls::{ControlFence, HeldCgroup, TRAVERSE, directory_key, open_component},
     linux_cgroup_spawn::native::CgroupLeaf,
     linux_kvm_worker::{DirectoryKey, Error, LeafKey, LeafKind, Limits, Scope, component},
     linux_test_admission::{Hierarchy, HostSample, Peak, ResourceCheck, ScopeRole, Sharing},
@@ -271,8 +271,10 @@ pub(super) fn parent_with(
     let root_key = key(root)?;
     let mut seen = vec![root_key];
     let mut directory = root.try_clone().map_err(|_| Error::Stale)?;
+    // Path-only hops: the root-owned `actor` is search-only (`0711`) for the installed actor.
+    // The returned delegated parent anchors `mkdirat`, `unlinkat`, `statx` and leaf opens only.
     for (name, _, _) in components {
-        directory = open_dir(&directory, name).map_err(|_| Error::Stale)?;
+        directory = open_component(&directory, name, TRAVERSE).map_err(|_| Error::Stale)?;
         let current = key(&directory)?;
         if current.mount != root_key.mount
             || current.device != root_key.device
@@ -288,6 +290,7 @@ pub(super) fn parent_with(
     Ok(directory)
 }
 
+/// Opens an owner-created attempt leaf readable: its descriptor reads controls and members.
 pub(super) fn open_dir(parent: &File, name: &str) -> rustix::io::Result<File> {
     open_component(parent, name, OFlags::RDONLY | OFlags::DIRECTORY)
 }
@@ -794,6 +797,71 @@ mod tests {
                 .unwrap()
                 .next()
                 .is_none()
+        );
+    }
+
+    /// ADR 0101 D2-2 handover modes as the non-root actor sees them: root keeps `actor`
+    /// search-only (`0711`) and `actor/process` inaccessible; the walk stays path-only.
+    #[test]
+    fn parent_walk_crosses_a_search_only_actor_and_still_refuses_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        struct Restore(Vec<std::path::PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let mode = std::fs::Permissions::from_mode(0o700);
+                    let _ = std::fs::set_permissions(path, mode);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("system.slice/arxd.service");
+        let actor = unit.join("actor");
+        std::fs::create_dir_all(actor.join("process")).unwrap();
+        std::fs::create_dir_all(actor.join("workloads")).unwrap();
+        symlink(&actor, unit.join("linked")).unwrap();
+        let root_fd = File::open(dir.path()).unwrap();
+        let workloads = key(&File::open(actor.join("workloads")).unwrap()).unwrap();
+        let modes = [(actor.clone(), 0o111), (actor.join("process"), 0o000)];
+        let _restore = Restore(modes.iter().map(|(path, _)| path.clone()).collect());
+        for (path, mode) in &modes {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        let mut scope = Scope {
+            host: [1; 16],
+            boot: [2; 16],
+            policy_generation: 1,
+            unit: "arxd.service".into(),
+            invocation: [3; 16],
+            delegation: "system.slice/arxd.service/actor/workloads".into(),
+            parent: workloads,
+            cgroup_namespace: 40,
+            pid_namespace: 50,
+            owner: crate::vm::linux_kvm_worker::Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+            owner_provenance: Some([4; 32]),
+        };
+        if !rustix::process::geteuid().is_root() {
+            let held_unit = File::open(&unit).unwrap();
+            assert_eq!(open_dir(&held_unit, "actor").unwrap_err(), Errno::ACCESS);
+        }
+        let parent = parent_with(&root_fd, &scope, || Ok(())).unwrap();
+        assert_eq!(key(&parent).unwrap(), workloads);
+        let name = "lh02-0123456789abcdef0123456789abcdef";
+        create(&parent, name).unwrap();
+        let leaf = open_dir(&parent, name).unwrap();
+        assert_ne!(key(&leaf).unwrap(), workloads);
+        remove(&parent, name).unwrap();
+        assert_eq!(open_dir(&parent, name).unwrap_err(), Errno::NOENT);
+
+        scope.delegation = "system.slice/arxd.service/linked/workloads".into();
+        assert_eq!(
+            parent_with(&root_fd, &scope, || Ok(())).unwrap_err(),
+            Error::Stale
         );
     }
 }

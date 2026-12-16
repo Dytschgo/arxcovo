@@ -18,7 +18,7 @@ mod os;
 #[cfg(target_os = "linux")]
 #[path = "native/linux_test_selection.rs"]
 #[cfg(feature = "full")]
-mod linux_test_selection;
+pub(super) mod linux_test_selection;
 #[cfg(target_os = "linux")]
 #[cfg(feature = "full")]
 pub(crate) mod ordinary;

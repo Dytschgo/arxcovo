@@ -22,7 +22,7 @@ use rustix::{
     fs,
     net::{AddressFamily, SocketType, sockopt},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     os::{fd::AsFd, unix::net::UnixDatagram},
@@ -30,21 +30,25 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Grant {
-    observer: Id,
-    ticket: Ticket,
-    profile: ProfilePins,
-    allocation: Option<Allocation>,
-    view: DirectoryPins,
-    socket: (u64, u64),
+pub(in super::super) struct Grant {
+    pub(in super::super) observer: Id,
+    pub(in super::super) ticket: Ticket,
+    pub(in super::super) profile: ProfilePins,
+    pub(in super::super) allocation: Option<Allocation>,
+    pub(in super::super) view: DirectoryPins,
+    pub(in super::super) socket: (u64, u64),
     #[serde(default)]
-    setup: Option<super::super::pair::Setup>,
+    pub(in super::super) setup: Option<super::super::pair::Setup>,
 }
 
 impl Grant {
-    fn pin(&self, invocation: Id, credentials: ((u32, u32), u32)) -> Result<LeasePin> {
+    pub(in super::super) fn pin(
+        &self,
+        invocation: Id,
+        credentials: ((u32, u32), u32),
+    ) -> Result<LeasePin> {
         let profile = StorageProfile::from_pins(&self.profile).map_err(|_| UNCONFIRMED)?;
         let ticket = self.ticket;
         ticket.activation.validate()?;
@@ -88,7 +92,7 @@ pub(crate) fn observer_entry(args: &[OsString]) -> Option<i32> {
 
 fn run() -> Result<()> {
     let credentials = current_writer()?;
-    let control = Activation::open()?;
+    let control = Activation::observer()?;
     let by = Instant::now() + TIMEOUT;
     let [manifest, view, key, socket] = control.request(Role::QuotaObserver, by)?;
     let grant: Grant = serde_json::from_slice(&sealed_bytes(&manifest, 16384)?)?;
@@ -125,7 +129,18 @@ fn run() -> Result<()> {
         )?;
         manager::send_record(&control.socket, &ack, &[], by)?;
     } else {
+        let (live_objects, charged_bytes) =
+            crate::unix_ffi::storage::read_group_quota(view.as_fd(), credentials.1)?;
         manager::send_record(&control.socket, &grant.ticket, &[], by)?;
+        manager::send_record(
+            &control.socket,
+            &crate::vm::linux_storage::clone::writer::ClaimAllocation {
+                live_objects,
+                charged_bytes,
+            },
+            &[],
+            by,
+        )?;
     }
     drop(secret);
     loop {

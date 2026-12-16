@@ -1,0 +1,20 @@
+# Render as arxcovo-linux-test-writer-{scope}.service using 32 lowercase hex digits.
+[Unit]
+Description=Arxcovo TEST scope writer
+
+[Service]
+Type=exec
+Slice=arxcovo.slice
+User=@OWNER_UID@
+Group=@OWNER_GID@
+SupplementaryGroups=@CLAIM_GID@
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+UMask=0077
+Environment=ARXCOVO_WRITER_SCOPE=@SCOPE@
+ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-writer-helper
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+KillMode=control-group
+Restart=no

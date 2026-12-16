@@ -7,6 +7,8 @@ use std::path::PathBuf;
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StageCustodyPins {
+    pub(crate) p0_manager: ([u8; 32], u64),
+    pub(crate) writer_manager: ([u8; 32], u64),
     pub(crate) workspace_path: PathBuf,
     pub(crate) outer_path: PathBuf,
     pub(crate) authority_revision: Id,
