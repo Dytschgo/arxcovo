@@ -97,6 +97,14 @@ fn session(clock: &Arc<PairedClock>) -> (Arc<ActorSession<'static>>, Actor, Acto
     )
 }
 
+impl ActorSession<'static> {
+    pub(in crate::service::linux_test_installed) fn with_test_lanes(run: impl FnOnce(Arc<Self>)) {
+        let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+        let (service, _request, _control) = session(&clock);
+        run(service);
+    }
+}
+
 fn grant(registry: &GrantRegistry, clock: &PairedClock) -> EffectGrant {
     let now = clock.sample().unwrap().release().monotonic_ms;
     let req = GrantRequest {
