@@ -90,7 +90,17 @@ fn roles(runtime: bool) -> Result<Vec<OwnedFd>> {
             .into(),
         );
     }
-    fds.push(sealed(b"bound")?);
+    let mut profile = super::super::super::pair::tests::setup().profile;
+    profile.invocation = INVOCATION;
+    let pins = crate::vm::linux_storage::native::installed::test_custody_pins(
+        "/work".into(),
+        "/outer".into(),
+    );
+    fds.push(super::super::Bound::seal(
+        &profile,
+        &pins,
+        vec!["/system.slice/arxd.service".into()],
+    )?);
     Ok(fds)
 }
 
@@ -491,7 +501,7 @@ fn manager_process() -> Result<()> {
     }
     client.serve_p0(|role, _, _| match role {
         Role::Storage => roles(mode == "runtime"),
-        Role::Census => Ok(vec![sealed(b"census")?]),
+        Role::Census => Ok(vec![super::super::census::fixture(main, INVOCATION)?]),
         Role::QuotaObserver => Err(UNCONFIRMED.into()),
     })
 }
@@ -545,12 +555,15 @@ fn distinct_managers_storage_census_and_direct_writer_claim() -> Result<()> {
         };
         let (fds, bound) = activation.storage(runtime, by())?;
         assert_eq!(fds.len(), 9 + usize::from(runtime));
-        assert_eq!(sealed_bytes(&bound, 64)?, b"bound");
+        let bound: super::super::Bound = serde_json::from_slice(&sealed_bytes(&bound, 16_384)?)?;
+        assert_eq!(bound.bytes, 4096);
+        assert_eq!(bound.census_roots, ["/system.slice/arxd.service"]);
         let w = direct(base, Endpoint::Writer, &writer)?;
         let (record, fd) = observer::fixture(INVOCATION)?;
         manager::send_record(&w.socket, &record, &[fd.as_fd()], by())?;
         let [census] = activation.request(Role::Census, by())?;
-        assert_eq!(sealed_bytes(&census, 64)?, b"census");
+        let record: serde_json::Value = serde_json::from_slice(&sealed_bytes(&census, 64 * 1024)?)?;
+        assert_eq!(record["processes"][0]["pid"], std::process::id());
         let handoff = manager::Handoff::default();
         handoff.remember(&w.socket, INVOCATION, w.peer)?;
         let port = handoff.take(w.socket, INVOCATION)?;
@@ -621,4 +634,80 @@ fn a_second_connection_to_the_same_process_cannot_replace_the_p0_writer_socket()
     assert!(handoff.take(other, INVOCATION).is_err());
     assert!(handoff.take(socket, INVOCATION).is_err());
     Ok(())
+}
+
+#[test]
+fn p0_refuses_duplicate_storage_and_malformed_requests() -> Result<()> {
+    for duplicate in [false, true] {
+        let (socket, remote) = pair()?;
+        let peer = LivePeer::pin(sockopt::socket_peercred(&socket)?)?;
+        let client = Client {
+            socket,
+            start: ticks(&peer)?,
+            peer,
+            invocation: INVOCATION,
+            refused: std::cell::Cell::new(false),
+            injected: Some(facts(Unit::Supervisor, std::process::id())),
+        };
+        let remote_peer = LivePeer::pin(sockopt::socket_peercred(&remote)?)?;
+        send_storage(&remote)?;
+        if duplicate {
+            send_storage(&remote)?;
+        } else {
+            wire::send_rights(&remote, b"{bad}", &[], by())?;
+        }
+        let mut calls = 0;
+        assert!(
+            client
+                .serve_p0(|_, _, _| {
+                    calls += 1;
+                    roles(false)
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 1);
+        manager::receive::<Request, 10>(&remote, &remote_peer, by())?;
+        assert!(manager::receive::<Request, 0>(&remote, &remote_peer, by()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn shipped_manager_argv_and_capability_pins_match_the_direct_channel() {
+    const P0: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packaging/linux/arxcovo-p0-manager.service"
+    ));
+    const WRITER: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packaging/linux/arxcovo-writer-manager.service"
+    ));
+    for (endpoint, text) in [(Endpoint::P0, P0), (Endpoint::Writer, WRITER)] {
+        let unit = Unit::Manager(endpoint);
+        let fields = |key: &str| {
+            text.lines()
+                .filter_map(|line| line.strip_prefix(key))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields("ExecStart="), [unit.argv().join(" ")]);
+        assert_eq!(fields("Type="), ["notify"]);
+        assert_eq!(fields("NotifyAccess="), ["main"]);
+        assert_eq!(fields("Before="), ["arxd.service"]);
+        assert_eq!(fields("TimeoutStartSec="), ["10s"]);
+        assert_eq!(
+            fields("CapabilityBoundingSet="),
+            ["CAP_DAC_READ_SEARCH CAP_SYS_PTRACE"]
+        );
+        let mut running = facts(unit, 42);
+        running.capabilities = (1 << 2) | (1 << 19);
+        running
+            .generation(&IMAGE, 102, Some((IMAGE.digest, 0x80004)))
+            .unwrap();
+        assert!(
+            running
+                .generation(&IMAGE, 102, Some((IMAGE.digest, 0x80006)))
+                .is_err()
+        );
+        assert!(unit.drop_ins().is_empty());
+    }
 }

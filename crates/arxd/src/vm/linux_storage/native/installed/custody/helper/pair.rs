@@ -40,8 +40,8 @@ pub(super) struct Bound {
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Setup {
-    bound: Bound,
-    profile: ProfilePins,
+    pub(super) bound: Bound,
+    pub(super) profile: ProfilePins,
     client: (u64, u64),
     server: (u64, u64),
     digest: [u8; 32],
@@ -64,6 +64,23 @@ fn identity(fd: &impl AsFd) -> Result<(u64, u64)> {
 }
 
 impl Setup {
+    pub(super) fn new(
+        bound: Bound,
+        profile: ProfilePins,
+        ends: (&UnixDatagram, &UnixDatagram),
+        digest: [u8; 32],
+        by: Instant,
+    ) -> Result<Self> {
+        Ok(Self {
+            bound,
+            profile,
+            client: identity(ends.0)?,
+            server: identity(ends.1)?,
+            digest,
+            deadline: effect_wire::deadline(by)?,
+        })
+    }
+
     pub(super) fn observer(
         self,
         ticket: &Ticket,
@@ -89,7 +106,7 @@ impl Setup {
     }
 }
 
-fn key() -> Result<(OwnedFd, [u8; 32])> {
+pub(super) fn key() -> Result<(OwnedFd, [u8; 32])> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *bytes).map_err(|_| UNCONFIRMED)?;
     ensure!(*bytes != [0; 32], UNCONFIRMED);
@@ -130,14 +147,7 @@ pub(super) fn install(
 ) -> Result<()> {
     let (client, server) = UnixDatagram::pair()?;
     let (sealed, digest) = key()?;
-    let setup = Setup {
-        bound: *bound,
-        profile: *profile,
-        client: identity(&client)?,
-        server: identity(&server)?,
-        digest,
-        deadline: effect_wire::deadline(by)?,
-    };
+    let setup = Setup::new(*bound, *profile, (&client, &server), digest, by)?;
     let observer = resource.observer(&setup, [server.as_fd(), sealed.as_fd()], by)?;
     drop(server);
     peer.check()?;
@@ -200,4 +210,4 @@ pub(super) fn receive(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

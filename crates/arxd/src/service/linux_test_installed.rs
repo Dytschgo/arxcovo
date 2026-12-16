@@ -113,7 +113,7 @@ pub(crate) use dormant::NativeDormantEffects;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(crate) use native::{open_native_effects, open_staged_effects, stage_peer};
+pub(crate) use native::{open_native_effects, open_staged_effects, provisioning_stage, stage_peer};
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};
 /// The joined session and its published-record ACL for the B2 service witness (ADR 0100

@@ -49,7 +49,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod systemd;
+pub(super) mod systemd;
 use systemd::{SERVICE_UNIT, installed_executable, request_stop, stop, unit};
 
 const ENTRY: &str = "linux-test-writer-manager";
@@ -61,21 +61,21 @@ const COMMAND: Duration = Duration::from_secs(5);
 /// private units. Neither custody nor the installing-owner helper edits it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(super) struct Manifest {
     version: u8,
-    owner: (u32, u32),
-    workspace: PathBuf,
-    workspace_pin: (u64, (u32, u32), u64),
-    scopes: Vec<EnrolledScope>,
+    pub(super) owner: (u32, u32),
+    pub(super) workspace: PathBuf,
+    pub(super) workspace_pin: (u64, (u32, u32), u64),
+    pub(super) scopes: Vec<EnrolledScope>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EnrolledScope {
-    claim: ScopeRecord,
-    unit: String,
-    anchor: String,
-    runtime: Option<super::worker::RuntimePin>,
+pub(super) struct EnrolledScope {
+    pub(super) claim: ScopeRecord,
+    pub(super) unit: String,
+    pub(super) anchor: String,
+    pub(super) runtime: Option<super::worker::RuntimePin>,
 }
 
 impl EnrolledScope {
@@ -159,8 +159,19 @@ pub(crate) fn manager_entry(args: &[OsString]) -> Option<i32> {
     })
 }
 
-fn require_null(control: &impl AsFd) -> Result<()> {
+pub(super) fn require_null(control: &impl AsFd, provision: &impl AsFd) -> Result<()> {
     let st = fs::fstat(control)?;
+    if FileType::from_raw_mode(st.st_mode) == FileType::Socket {
+        let other = fs::fstat(provision)?;
+        ensure!(
+            (st.st_dev, st.st_ino) == (other.st_dev, other.st_ino)
+                && arxcovo_b1::net::is_unix_seqpacket(control)
+                && !sockopt::socket_acceptconn(control)?
+                && rustix::net::getpeername(control)?.is_some(),
+            UNCONFIRMED
+        );
+        return Ok(());
+    }
     ensure!(
         FileType::from_raw_mode(st.st_mode) == FileType::CharacterDevice
             && (fs::major(st.st_rdev), fs::minor(st.st_rdev)) == (1, 3),
@@ -171,16 +182,15 @@ fn require_null(control: &impl AsFd) -> Result<()> {
 
 fn run() -> Result<()> {
     crate::service::owner_unix::require_owner()?;
-    // The writer-manager activation supplies only the provisioning channel.
-    require_null(&std::io::stdin())?;
-    let provisioning = std::io::stdout();
-    let provisioning = provisioning.as_fd();
-    rustix::io::fcntl_setfd(provisioning, rustix::io::FdFlags::CLOEXEC)?;
-    let resource = ResourcePort::from_activation(provisioning)?;
-    let (manifest, exclusive) = manifest()?;
+    require_null(&std::io::stdin(), &std::io::stdout())?;
+    let activation = super::provision::activation::Writer::listen()?;
+    let (manifest, exclusive) = manifest(true)?;
     let executable = installed_executable()?;
     let server = Server::ready(Endpoint::Writer)?;
     let client = server.accept()?;
+    let provisioning = activation.receive(Instant::now() + COMMAND)?;
+    let resource = ResourcePort::from_activation(provisioning.as_fd())?;
+    super::stock::channel::verify_provisioner(&provisioning, Instant::now() + COMMAND)?;
     let (record, mut fds): (observer::Record, _) =
         manager::receive_record(&client.socket, &client.peer, 1, Instant::now() + COMMAND)?;
     let eligibility = record.receive(&mut fds, 0)?;
@@ -189,6 +199,13 @@ fn run() -> Result<()> {
     let (supervisor_record, supervisor_image) =
         service.process(&client.peer, &executable, None, eligibility.as_ref())?;
     client.check(supervisor_record.invocation, Instant::now() + COMMAND)?;
+    let reader = eligibility.as_ref().ok_or(UNCONFIRMED)?;
+    client.grant(
+        &provisioning,
+        &reader.record(),
+        &[reader.descriptor()],
+        Instant::now() + COMMAND,
+    )?;
     let workspace = resolve_directory(&manifest.workspace, true).map_err(|_| UNCONFIRMED)?;
     super::worker::require_private(&workspace, manifest.owner)?;
     let live = directory_identity(workspace.as_fd()).map_err(|_| UNCONFIRMED)?;
@@ -743,7 +760,7 @@ fn respond(
     )
 }
 
-fn manifest() -> Result<(Manifest, File)> {
+pub(super) fn manifest(exclusive: bool) -> Result<(Manifest, File)> {
     let parent = resolve_directory(Path::new(MANIFEST_PARENT), true).map_err(|_| UNCONFIRMED)?;
     let stat = fs::fstat(&parent)?;
     ensure!(stat.st_uid == 0 && stat.st_mode & 0o022 == 0, UNCONFIRMED);
@@ -764,7 +781,9 @@ fn manifest() -> Result<(Manifest, File)> {
             ) == (0, 0, 0o400, 1),
         UNCONFIRMED
     );
-    fs::flock(&fd, FlockOperation::NonBlockingLockExclusive)?;
+    if exclusive {
+        fs::flock(&fd, FlockOperation::NonBlockingLockExclusive)?;
+    }
     let file = File::from(fd);
     let mut bytes = Vec::new();
     (&file).take(16_385).read_to_end(&mut bytes)?;
@@ -793,13 +812,27 @@ fn manifest() -> Result<(Manifest, File)> {
 #[cfg(test)]
 #[test]
 fn writer_manager_refuses_a_supervisor_socket_on_stdin() {
-    let (socket, _) = rustix::net::socketpair(
+    let (socket, other) = rustix::net::socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
         SocketFlags::CLOEXEC,
         None,
     )
     .unwrap();
-    assert!(require_null(&socket).is_err());
-    require_null(&File::open("/dev/null").unwrap()).unwrap();
+    assert!(require_null(&socket, &other).is_err());
+    require_null(&File::open("/dev/null").unwrap(), &other).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn activation_accepts_only_a_duplicate_of_the_connected_provision_socket() -> Result<()> {
+    let (socket, other) = rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    require_null(&socket.try_clone()?, &socket)?;
+    assert!(require_null(&other, &socket).is_err());
+    Ok(())
 }

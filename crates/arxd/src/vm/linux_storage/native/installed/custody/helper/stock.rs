@@ -2,10 +2,10 @@
 //! separately confined observer. No path lookup in the owner's workspace.
 #![forbid(unsafe_code)]
 
-mod census;
+pub(super) mod census;
 pub(super) mod channel;
 use channel::{Connection, Endpoint};
-mod observer;
+pub(super) mod observer;
 pub(crate) use observer::observer_entry;
 
 use super::{
@@ -47,13 +47,13 @@ struct Activation {
     invocation: Id,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    version: u8,
-    role: Role,
-    invocation: Id,
-    challenge: Id,
+pub(super) struct Request {
+    pub(super) version: u8,
+    pub(super) role: Role,
+    pub(super) invocation: Id,
+    pub(super) challenge: Id,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -150,7 +150,7 @@ impl Activation {
 
 // Reject the legacy writer socket even when its count aliases the new
 // runtime shape. The full identity checks still run in Held::open.
-fn check_roles(descriptors: &[OwnedFd], runtime: bool) -> Result<()> {
+pub(super) fn check_roles(descriptors: &[OwnedFd], runtime: bool) -> Result<()> {
     use rustix::fs::{self, FileType};
     ensure!(descriptors.len() == 9 + usize::from(runtime), UNCONFIRMED);
     for (index, fd) in descriptors.iter().enumerate() {
@@ -169,9 +169,9 @@ fn check_roles(descriptors: &[OwnedFd], runtime: bool) -> Result<()> {
 
 /// Independently provisioned boot and hard bound, in a sealed read-only record.
 /// The original custody checks compare the entire result with the private stage.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Bound {
+pub(super) struct Bound {
     boot: Id,
     revision: Id,
     workspace: DirectoryIdentity,
@@ -181,6 +181,30 @@ struct Bound {
     bytes: u64,
     authority_revision: Id,
     census_roots: Vec<String>,
+}
+
+impl Bound {
+    pub(super) fn seal(
+        profile: &ProfilePins,
+        pins: &StageCustodyPins,
+        census_roots: Vec<String>,
+    ) -> Result<OwnedFd> {
+        let checked = StorageProfile::from_pins(profile).map_err(|_| UNCONFIRMED)?;
+        super::provision::seal_record(
+            &Self {
+                boot: profile.boot,
+                revision: pins.hard_bound_revision,
+                workspace: checked.enrollment.workspace,
+                outer: checked.enrollment.outer,
+                workspace_uuid: profile.ext4_uuid,
+                outer_metadata_floor: NonZeroU64::new(profile.metadata_floor).ok_or(UNCONFIRMED)?,
+                bytes: pins.hard_bound_bytes,
+                authority_revision: pins.authority_revision,
+                census_roots,
+            },
+            16_384,
+        )
+    }
 }
 
 impl HostStorageProducers {

@@ -1,0 +1,13 @@
+[Unit]
+Description=Arxcovo private writer provisioning channel
+
+[Socket]
+ListenSequentialPacket=/run/arxcovo-provision/writer.sock
+Accept=yes
+DirectoryMode=0700
+SocketMode=0600
+SocketUser=root
+SocketGroup=root
+PassCredentials=yes
+MaxConnections=1
+RemoveOnStop=yes

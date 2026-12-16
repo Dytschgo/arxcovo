@@ -80,7 +80,7 @@ pub(crate) struct ManagerStorageRoles {
     pub(in crate::vm::linux_storage) provisioning: LiveProvisioning,
 }
 
-pub(crate) use helper::{manager_entry, observer_entry, writer_entry};
+pub(crate) use helper::{manager_entry, observer_entry, p0_entry, writer_entry};
 
 pub(crate) struct InstalledStorageCustody {
     #[cfg(test)]

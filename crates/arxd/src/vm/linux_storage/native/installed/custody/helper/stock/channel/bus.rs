@@ -170,6 +170,14 @@ fn definition(unit: Unit, fragment: &Value, drop_ins: &Value, exec: &[u8]) -> bo
         && exec_matches(exec, unit.argv())
 }
 
+pub(super) fn main_pid(unit: Unit, by: Instant) -> Result<rustix::process::Pid> {
+    let Value::U32(pid) = Bus::open(by)?.property(&unit.object(), SERVICE_INTERFACE, "MainPID")?
+    else {
+        return Err(UNCONFIRMED.into());
+    };
+    rustix::process::Pid::from_raw(i32::try_from(pid)?).ok_or_else(|| UNCONFIRMED.into())
+}
+
 pub(super) fn observe(pidfd: &OwnedFd, expected: Unit, by: Instant) -> Result<Facts> {
     let mut bus = Bus::open(by)?;
     let first = bus.unit(pidfd)?;

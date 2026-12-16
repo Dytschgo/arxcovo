@@ -10,6 +10,8 @@ pub(super) mod media;
 mod operations;
 mod pair;
 mod peer;
+mod provision;
+pub(crate) use provision::p0_entry;
 mod resource;
 mod restart;
 pub(super) use resource::Prepared;

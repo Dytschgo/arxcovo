@@ -1,0 +1,21 @@
+[Unit]
+Description=Arxcovo installed TEST storage manager
+Requires=arxcovo-writer-provision.socket arxcovo.slice
+After=arxcovo-writer-provision.socket arxcovo.slice
+Before=arxd.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-p0-manager
+TimeoutStartSec=10s
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
+UMask=0077
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

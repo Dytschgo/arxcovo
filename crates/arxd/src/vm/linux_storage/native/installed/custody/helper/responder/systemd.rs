@@ -23,7 +23,7 @@ use std::{fs::File, os::fd::OwnedFd, path::Path, time::Instant};
 const EXECUTABLE: &str = "/usr/local/libexec/arxcovo/arxd";
 pub(super) const SERVICE_UNIT: &str = "arxd.service";
 
-pub(super) fn installed_executable() -> Result<OwnedFd> {
+pub(in super::super) fn installed_executable() -> Result<OwnedFd> {
     let parent = resolve_directory(Path::new("/usr/local/libexec/arxcovo"), true)
         .map_err(|_| UNCONFIRMED)?;
     let meta = fs::fstat(&parent)?;
@@ -50,10 +50,10 @@ fn same_image(a: &fs::Stat, b: &fs::Stat) -> bool {
         && b.st_mode & 0o6022 == 0
 }
 
-pub(super) struct Unit {
+pub(in super::super) struct Unit {
     active: String,
-    pub(super) pid: Option<Pid>,
-    pub(super) invocation: Id,
+    pub(in super::super) pid: Option<Pid>,
+    pub(in super::super) invocation: Id,
     cgroup: String,
     pub(super) job: Option<u32>,
     supervisor: bool,
@@ -73,22 +73,22 @@ impl Unit {
         }
     }
 
-    pub(super) fn inactive(&self) -> bool {
+    pub(in super::super) fn inactive(&self) -> bool {
         self.active == "inactive" && self.drained()
     }
 
-    pub(super) fn failed(&self) -> bool {
+    pub(in super::super) fn failed(&self) -> bool {
         self.active == "failed"
     }
 
-    pub(super) fn failed_drained(&self, authenticated: Id) -> bool {
+    pub(in super::super) fn failed_drained(&self, authenticated: Id) -> bool {
         self.failed()
             && self.drained()
             && authenticated != [0; 16]
             && self.invocation == authenticated
     }
 
-    fn drained(&self) -> bool {
+    pub(in super::super) fn drained(&self) -> bool {
         self.pid.is_none() && self.cgroup.is_empty() && self.job.is_none()
     }
 
@@ -100,7 +100,7 @@ impl Unit {
         matches!(self.active.as_str(), "active" | "failed" | "inactive")
     }
 
-    pub(super) fn open_cgroup(&self) -> Result<OwnedFd> {
+    pub(in super::super) fn open_cgroup(&self) -> Result<OwnedFd> {
         ensure!(peer::valid_unit(&self.cgroup), UNCONFIRMED);
         let path = format!("/sys/fs/cgroup{}", self.cgroup);
         let fd = resolve_directory(Path::new(&path), true).map_err(|_| UNCONFIRMED)?;
@@ -108,7 +108,7 @@ impl Unit {
         Ok(fd)
     }
 
-    pub(super) fn process(
+    pub(in super::super) fn process(
         &self,
         peer: &LivePeer,
         exe: &OwnedFd,
@@ -143,7 +143,7 @@ impl Unit {
     }
 }
 
-pub(super) fn unit(name: &str, by: Instant) -> Result<Unit> {
+pub(in super::super) fn unit(name: &str, by: Instant) -> Result<Unit> {
     let output = writer_manager_systemctl(WriterManagerJob::Observe, name, by)?;
     parse_unit(&output, name)
 }
@@ -205,7 +205,7 @@ fn parse_unit(bytes: &[u8], name: &str) -> Result<Unit> {
     })
 }
 
-pub(super) fn stop(name: &str, by: Instant) -> Result<()> {
+pub(in super::super) fn stop(name: &str, by: Instant) -> Result<()> {
     request_stop(name, by)?;
     let stopped = unit(name, by)?;
     ensure!(

@@ -270,6 +270,40 @@ impl Connection {
     }
 }
 
+/// Authenticate P0 again on the provisioning leg before forwarding the
+/// supervisor's read-only eligibility descriptor.
+pub(in super::super) fn verify_provisioner(socket: &OwnedFd, by: Instant) -> Result<()> {
+    let peer = connected(socket, (0, 0))?;
+    let unit = Unit::Manager(Endpoint::P0);
+    let facts = bus::observe(&peer.pidfd, unit, by)?;
+    facts.verify(unit, &peer, facts.invocation)?;
+    facts.generation(
+        &installed(EXE, by)?,
+        installed(&unit.fragment(), by)?.changed,
+        None,
+    )
+}
+
+/// PID 1 accepts the private provisioning socket. The packet sender must
+/// instead be the fixed, live writer manager verified against the stage.
+pub(in super::super) fn writer_peer(pin: Pin, by: Instant) -> Result<LivePeer> {
+    let unit = Unit::Manager(Endpoint::Writer);
+    let pid = bus::main_pid(unit, by)?;
+    let peer = LivePeer::pin(rustix::net::UCred {
+        pid,
+        uid: rustix::process::Uid::ROOT,
+        gid: rustix::process::Gid::ROOT,
+    })?;
+    let facts = bus::observe(&peer.pidfd, unit, by)?;
+    facts.verify(unit, &peer, facts.invocation)?;
+    facts.generation(
+        &installed(EXE, by)?,
+        installed(&unit.fragment(), by)?.changed,
+        Some(pin),
+    )?;
+    Ok(peer)
+}
+
 /// The E5 process owns both listen and accept. No inherited supervisor fd.
 pub(in super::super) struct Server {
     listener: path::Listener,
@@ -339,10 +373,6 @@ pub(in super::super) struct Client {
 impl Client {
     /// D3 supplies the role descriptors, never the transport or authentication.
     /// Consume this client before the caller accepts the next P0 connection.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "P0 provisioning enters through the E5 daemon")
-    )]
     pub(in super::super) fn serve_p0(
         self,
         mut provision: impl FnMut(Role, Id, Instant) -> Result<Vec<OwnedFd>>,

@@ -23,7 +23,7 @@ const MAX_PROCESSES: usize = 64;
 const MAX_THREADS: usize = 256;
 const MAX_STATUS: u64 = 16 * 1024;
 const DIR: OFlags = OFlags::DIRECTORY;
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::vm::linux_storage::native) enum TrimRole {
     Actor,
@@ -83,6 +83,7 @@ pub(super) struct SubjectSnapshot {
 }
 
 pub(super) struct TrimSubjects {
+    pub(super) supervisor: Option<u32>,
     others: Box<dyn Fn() -> Result<Vec<TrimSubject>, NativeRefusal> + Send + Sync>,
 }
 
@@ -91,6 +92,7 @@ impl TrimSubjects {
         others: impl Fn() -> Result<Vec<TrimSubject>, NativeRefusal> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            supervisor: None,
             others: Box::new(others),
         }
     }
@@ -100,12 +102,17 @@ impl TrimSubjects {
         state: State,
         main: u32,
     ) -> Result<SubjectSnapshot, NativeRefusal> {
-        let cgroup = kernel_text("/proc/thread-self/cgroup", libc::PROC_SUPER_MAGIC, 4096)?;
+        let pid = self.supervisor.unwrap_or_else(std::process::id);
+        let source = self.supervisor.map_or_else(
+            || "/proc/thread-self/cgroup".into(),
+            |p| format!("/proc/{p}/cgroup"),
+        );
+        let cgroup = kernel_text(&source, libc::PROC_SUPER_MAGIC, 4096)?;
         if !cgroup.ends_with("/arxd.service/supervisor\n") {
             return Err(UNKNOWN);
         }
         let service = fs::open(
-            format!("/proc/{}", std::process::id()),
+            format!("/proc/{pid}"),
             DIR | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )
@@ -116,7 +123,7 @@ impl TrimSubjects {
             let threads = require_threads(service.as_fd(), Some(&cgroup), |tid, status| {
                 supervisor_status(state, main, tid, status)
             })?;
-            let main_name = CString::new(std::process::id().to_string()).map_err(|_| UNKNOWN)?;
+            let main_name = CString::new(pid.to_string()).map_err(|_| UNKNOWN)?;
             if !threads.0.contains_key(&main_name) {
                 return Err(UNKNOWN);
             }
