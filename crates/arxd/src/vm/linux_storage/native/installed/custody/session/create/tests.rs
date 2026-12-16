@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod restart;
+mod withdrawal;
 
 use super::super::super::journal::tests::candidate;
 use super::super::{
@@ -202,7 +203,11 @@ fn unbound_or_disconnected_custody_cannot_issue_a_create_session() -> Result<()>
     for epoch in [None, Some(1)] {
         let custody =
             super::super::super::InstalledStorageCustody::ledger_fixture(store.clone(), epoch);
-        assert!(custody.create_session(&request).is_err());
+        assert!(
+            custody
+                .create_session(&request, CreateAuthority::Fixture)
+                .is_err()
+        );
         assert!(store.storage_admission().is_ok());
     }
     Ok(())
@@ -429,7 +434,12 @@ fn exercise(fault: &str) -> Result<()> {
         |_| Ok(()),
         || Ok(link),
     )?;
-    let admission = custody.admit(&mut session, input(&store, &request), deadline())?;
+    let admission = custody.admit(
+        &mut session,
+        input(&store, &request),
+        &CreateAuthority::Fixture,
+        deadline(),
+    )?;
     assert!(store.storage_admission().is_err());
     let admit = || {
         setup

@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     mcp::vm::linux_test_run::OfflineTestVm,
-    service::linux_test_installed::runtime::{CloneGrant, CloneGrantEdge},
+    service::linux_test_installed::runtime::{CloneGrant, CloneGrantEdge, CreateAuthority},
     store::vm::{
         VmStore, installed_linux::PreparedCloneCustody, linux_committed::proof::CommittedClone,
     },
@@ -41,6 +41,7 @@ pub(in super::super) enum Request {
     Probe(u64, u64, SyncSender<Result<()>>),
     Admit(
         Box<super::create::Input>,
+        CreateAuthority,
         SyncSender<Result<Arc<super::create::Admission>>>,
     ),
     Qualify(Box<QualificationRequest>, SyncSender<Result<()>>),
@@ -99,8 +100,8 @@ impl Custody<'_> {
                         });
                         let _ = done.try_send(result);
                     }
-                    Request::Admit(input, done) => {
-                        let result = self.admit(&mut session, *input, call.by);
+                    Request::Admit(input, authority, done) => {
+                        let result = self.admit(&mut session, *input, &authority, call.by);
                         if let Ok(selected) = &result {
                             admission = Arc::downgrade(selected);
                         }

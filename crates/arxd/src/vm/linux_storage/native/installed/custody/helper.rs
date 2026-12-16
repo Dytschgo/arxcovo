@@ -175,6 +175,7 @@ pub(super) struct WriterLink {
     failed: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct WriterHealth {
     peer: Arc<LivePeer>,
     manager: Arc<LivePeer>,
@@ -208,6 +209,10 @@ impl CheckedInput {
 }
 
 impl WriterHealth {
+    pub(super) fn check_manager(&self) -> Result<()> {
+        self.manager.check()
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         self.peer.check()?;
         self.manager.check()
