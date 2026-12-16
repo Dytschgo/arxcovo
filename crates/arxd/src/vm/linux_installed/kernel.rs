@@ -14,7 +14,7 @@
 
 use crate::vm::{
     Id,
-    linux_cgroup_controls::{directory_key, open_component},
+    linux_cgroup_controls::{TRAVERSE, directory_key, open_component},
     linux_test_admission::{
         Cpus, Refusal, Result as AdmitResult, ScopeRole, Sharing, TimePair,
         native::{CgroupRootCandidate, ChildProbe, GuestWatchdog},
@@ -137,6 +137,9 @@ impl ActorCgroup {
     /// `own` is the actor's `/proc/self/cgroup` text: exactly one unified
     /// `0::/…/<unit>.service/actor/process` line. The actor's own leaf must exist beside the
     /// delegated `actor/workloads` parent; both are walked from the held root without links.
+    /// Root keeps `actor` search-only (`0711`) and `actor/process` inaccessible (`0700`) to the
+    /// actor, so those hops are path-only; `actor/workloads` is the owner's and is enumerated,
+    /// so it alone is opened readable.
     pub(in crate::vm) fn with_root(root: File, own: &str, namespace: u64) -> io::Result<Self> {
         let mut lines = own.lines();
         let (Some(line), None) = (lines.next(), lines.next()) else {
@@ -159,10 +162,10 @@ impl ActorCgroup {
         }
         let mut unit = root.try_clone()?;
         for name in &components {
-            unit = open_component(&unit, name, DIR)?;
+            unit = open_component(&unit, name, TRAVERSE)?;
         }
-        let actor = open_component(&unit, ACTOR, DIR)?;
-        open_component(&actor, PROCESS, DIR)?;
+        let actor = open_component(&unit, ACTOR, TRAVERSE)?;
+        open_component(&actor, PROCESS, TRAVERSE)?;
         let parent = open_component(&actor, WORKLOADS, DIR)?;
         components.extend([ACTOR.to_owned(), WORKLOADS.to_owned()]);
         Ok(Self {

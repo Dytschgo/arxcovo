@@ -12,7 +12,7 @@ use crate::{
 };
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command},
     time::Duration,
@@ -60,8 +60,42 @@ fn held_identity(file: &File) -> (u64, Id) {
     (st.st_dev, u128::from(st.st_ino).to_le_bytes())
 }
 
-/// Walks a candidate like `HeldCgroup::open` (no-follow, beneath-only, one scope per
-/// component under a `HostRoot`) and builds the hierarchy `verify_root` compares with the
+/// Root-style modes on the stand-in tree, restored to owner access on drop (in the order
+/// given, outer first) so the temporary directory can be removed.
+struct Modes(Vec<PathBuf>);
+
+impl Modes {
+    fn set(modes: &[(PathBuf, u32)]) -> Self {
+        for (path, mode) in modes {
+            fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        Self(modes.iter().map(|(path, _)| path.clone()).collect())
+    }
+}
+
+impl Drop for Modes {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+/// D2-2 handover modes as the non-root actor sees them: `actor` search-only, `actor/process`
+/// inaccessible, `actor/workloads` and the leaf the owner's.
+fn handover(root: &Path, leaf: Option<&Path>) -> Modes {
+    let unit = root.join(UNIT);
+    let mut modes = vec![
+        (unit.join("actor"), 0o111),
+        (unit.join("actor/process"), 0o000),
+        (unit.join("actor/workloads"), 0o700),
+    ];
+    modes.extend(leaf.map(|leaf| (leaf.to_path_buf(), 0o700)));
+    Modes::set(&modes)
+}
+
+/// Walks a candidate like `HeldCgroup::open` (path-only, no-follow, beneath-only, one scope
+/// per component under a `HostRoot`) and builds the hierarchy `verify_root` compares with the
 /// binding. Only the cgroup2 `f_type` check is skipped on the stand-in tree.
 fn walked_hierarchy(candidate: &CgroupRootCandidate) -> AdmitResult<Hierarchy> {
     let mut held = candidate.root.try_clone().unwrap();
@@ -73,7 +107,7 @@ fn walked_hierarchy(candidate: &CgroupRootCandidate) -> AdmitResult<Hierarchy> {
         sharing: Sharing::Owner,
     }];
     for (name, role, sharing) in &candidate.path {
-        held = open_component(&held, name, DIR).map_err(|_| Refusal::Hierarchy)?;
+        held = open_component(&held, name, TRAVERSE).map_err(|_| Refusal::Hierarchy)?;
         let (identity, actual) = directory_key(&held).map_err(|_| Refusal::Hierarchy)?;
         assert_eq!(actual, mount, "the walk never crosses a mount");
         let parent = scopes.last().map(|s| s.directory);
@@ -274,6 +308,65 @@ fn the_root_candidate_refuses_a_missing_or_replaced_leaf() {
     assert_ne!(identity(&leaf_path), leaf);
     assert!(held.root_candidate(leaf).is_err(), "replaced leaf");
     assert!(held.root_candidate(identity(&leaf_path)).is_ok());
+}
+
+#[test]
+fn a_search_only_actor_and_inaccessible_process_are_walked_by_path() {
+    let root = tree();
+    let leaf_path = workloads(root.path()).join(LEAF);
+    fs::create_dir(&leaf_path).unwrap();
+    let leaf = identity(&leaf_path);
+    let _modes = handover(root.path(), Some(&leaf_path));
+    if !rustix::process::geteuid().is_root() {
+        // The pre-fix readable hop is refused by the kernel; only search remains.
+        let unit = File::open(root.path().join(UNIT)).unwrap();
+        assert_eq!(
+            open_component(&unit, ACTOR, DIR).unwrap_err(),
+            rustix::io::Errno::ACCESS
+        );
+        let actor = open_component(&unit, ACTOR, TRAVERSE).unwrap();
+        assert_eq!(
+            open_component(&actor, PROCESS, DIR).unwrap_err(),
+            rustix::io::Errno::ACCESS
+        );
+    }
+    let held = cgroup(root.path(), OWN, 77).unwrap();
+    assert_eq!(held.unit(), "arxd.service");
+    assert_eq!(held.delegation(), WORKLOADS_PATH);
+    assert_eq!(held_identity(&held.find_leaf(leaf).unwrap()), leaf);
+    let candidate = held.root_candidate(leaf).unwrap();
+    let hierarchy = walked_hierarchy(&candidate).unwrap();
+    let last = hierarchy.scopes().last().unwrap();
+    assert_eq!((last.directory.volume, last.directory.file), leaf);
+}
+
+#[test]
+fn a_search_only_actor_still_refuses_links_and_wrong_types() {
+    for (what, replace) in [
+        ("linked process", "link"),
+        ("file process", "file"),
+        ("linked workloads", "workloads"),
+    ] {
+        let root = tree();
+        let actor = root.path().join(UNIT).join("actor");
+        let process = actor.join(PROCESS);
+        match replace {
+            "link" => {
+                fs::remove_dir(&process).unwrap();
+                symlink(actor.join(WORKLOADS), &process).unwrap();
+            }
+            "file" => {
+                fs::remove_dir(&process).unwrap();
+                fs::write(&process, b"").unwrap();
+            }
+            _ => {
+                fs::rename(actor.join(WORKLOADS), actor.join("real")).unwrap();
+                symlink(actor.join("real"), actor.join(WORKLOADS)).unwrap();
+            }
+        }
+        let _modes = Modes::set(&[(actor, 0o111)]);
+        assert!(cgroup(root.path(), OWN, 77).is_err(), "{what}");
+    }
 }
 
 #[test]

@@ -128,3 +128,112 @@ fn rebound_leaf_and_unproved_writer_refuse_before_write() {
         b"7"
     );
 }
+
+/// Restores owner access on drop (outer first) so the temporary tree can be removed.
+struct Restore(Vec<std::path::PathBuf>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for path in &self.0 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+#[test]
+fn path_only_walks_cross_search_only_and_inaccessible_ancestors() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path();
+    let actor = base.join("unit/actor");
+    let leaf_path = actor.join("workloads/leaf");
+    std::fs::create_dir_all(&leaf_path).unwrap();
+    std::fs::create_dir(actor.join("process")).unwrap();
+    std::fs::write(actor.join("pids.max"), b"8").unwrap();
+    std::fs::write(leaf_path.join("pids.max"), b"7").unwrap();
+    symlink("workloads", actor.join("link")).unwrap();
+    let modes = [(actor.clone(), 0o111), (actor.join("process"), 0o000)];
+    let _restore = Restore(modes.iter().map(|(path, _)| path.clone()).collect());
+    for (path, mode) in &modes {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    let root = File::open(base).unwrap();
+    let unit = open_component(&root, "unit", TRAVERSE).unwrap();
+    // `openat2` refuses `O_PATH` with `O_NONBLOCK`, so the traversal flags must omit it.
+    assert_eq!(
+        fs::openat2(
+            &unit,
+            "actor",
+            TRAVERSE | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::BENEATH,
+        )
+        .unwrap_err(),
+        Errno::INVAL
+    );
+    let held_actor = open_component(&unit, "actor", TRAVERSE).unwrap();
+    let process = open_component(&held_actor, "process", TRAVERSE).unwrap();
+    assert_ne!(
+        directory_key(&process).unwrap(),
+        directory_key(&held_actor).unwrap()
+    );
+    if !rustix::process::geteuid().is_root() {
+        assert_eq!(
+            open_component(&unit, "actor", OFlags::RDONLY | OFlags::DIRECTORY).unwrap_err(),
+            Errno::ACCESS
+        );
+    }
+    assert!(matches!(
+        open_component(&held_actor, "link", TRAVERSE),
+        Err(Errno::LOOP | Errno::NOTDIR)
+    ));
+    assert_eq!(
+        open_component(&held_actor, "pids.max", TRAVERSE).unwrap_err(),
+        Errno::NOTDIR
+    );
+
+    let path = [
+        ("unit", ScopeRole::InstalledUnit, Sharing::VmOnly),
+        ("actor", ScopeRole::Delegation, Sharing::VmOnly),
+        ("workloads", ScopeRole::Delegation, Sharing::VmOnly),
+        ("leaf", ScopeRole::Leaf, Sharing::VmOnly),
+    ];
+    let mut held = HeldCgroup::walk(
+        root.try_clone().unwrap(),
+        [1; 16],
+        [2; 16],
+        &path,
+        Writer(true),
+    )
+    .unwrap();
+    held.verify_path().unwrap();
+    let scopes = held.hierarchy().scopes().to_vec();
+    let (actor_key, leaf_key) = (scopes[2].directory, scopes[4].directory);
+    assert_eq!(
+        leaf_key,
+        directory_key(&File::open(&leaf_path).unwrap()).unwrap().0
+    );
+    let mut text = String::new();
+    held.read(actor_key, Control::PidsMax)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(
+        text, "8",
+        "controls open relative to a search-only ancestor"
+    );
+    held.write_leaf(leaf_key, Control::PidsMax, "9").unwrap();
+    assert_eq!(std::fs::read(leaf_path.join("pids.max")).unwrap(), b"9");
+
+    let linked = [
+        ("unit", ScopeRole::InstalledUnit, Sharing::VmOnly),
+        ("actor", ScopeRole::Delegation, Sharing::VmOnly),
+        ("link", ScopeRole::Delegation, Sharing::VmOnly),
+        ("leaf", ScopeRole::Leaf, Sharing::VmOnly),
+    ];
+    assert!(matches!(
+        HeldCgroup::walk(root, [1; 16], [2; 16], &linked, Writer(true)),
+        Err(Refusal::Hierarchy)
+    ));
+}
