@@ -1,19 +1,20 @@
 //! Actor-local kernel observation for the installed guest custody and paused qualifier (F-3 §2
 //! "Bind resource, actor, scope/child/asset observations … and pre-armed independent watchdog").
 //!
-//! Layout: the manager starts the actor in a child cgroup of its installed `.service` unit
-//! (`…/<unit>.service/<actor>`). Under cgroup v2's no-internal-process rule that unit directory
-//! is the delegated leaf parent; every attempt leaf is a sibling of the actor's own cgroup. The
-//! parent is walked component by component from the held cgroup2 root with no-follow,
-//! beneath-only `openat2`, and a leaf is only ever found by its reserved `(device, inode)`
-//! identity, never by name or pid alone. Child facts are read from the original parent's view
+//! Layout (ADR 0101 D2-2, `service::launch::actor_leaf`): the supervisor places the actor in
+//! `…/<unit>.service/actor/process` and hands the owner `…/<unit>.service/actor/workloads` as
+//! the delegated leaf parent; every attempt leaf is a child of `actor/workloads`, never a
+//! sibling of the actor's own cgroup. The actor's leaf and the delegated parent are walked
+//! component by component from the held cgroup2 root with no-follow, beneath-only `openat2`,
+//! and a leaf is only ever found by its reserved `(device, inode)` identity, never by name or
+//! pid alone. Child facts are read from the original parent's view
 //! of its own unreaped child (pid plus start time, re-read around every observation). Every
 //! path here is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use crate::vm::{
     Id,
-    linux_cgroup_controls::{directory_key, open_component},
+    linux_cgroup_controls::{TRAVERSE, directory_key, open_component},
     linux_test_admission::{
         Cpus, Refusal, Result as AdmitResult, ScopeRole, Sharing, TimePair,
         native::{CgroupRootCandidate, ChildProbe, GuestWatchdog},
@@ -39,6 +40,10 @@ const DEPTH_MAX: usize = 32;
 /// KVM device has observed exactly this API.
 const REQUIRED_KVM_API: u32 = 12;
 const DENY: Refusal = Refusal::Child;
+/// The actor's own cgroup and the delegated workload parent beneath the installed unit.
+const ACTOR: &str = "actor";
+const PROCESS: &str = "process";
+const WORKLOADS: &str = "workloads";
 
 fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidData)
@@ -103,12 +108,13 @@ fn valid_component(name: &str) -> bool {
 pub(in crate::vm) struct ActorCgroup {
     root: File,
     parent: File,
+    /// `[slice…, <unit>.service, actor, workloads]`: the delegated parent's path.
     components: Vec<String>,
     namespace: u64,
 }
 
 impl ActorCgroup {
-    /// Holds `/sys/fs/cgroup` (cgroup2 only) and walks to the parent of the actor's own cgroup.
+    /// Holds `/sys/fs/cgroup` (cgroup2 only) and walks to the delegated workload parent.
     pub(in crate::vm) fn open() -> io::Result<Self> {
         let root = File::from(rfs::open(
             "/sys/fs/cgroup",
@@ -128,7 +134,12 @@ impl ActorCgroup {
         Self::with_root(root, &own, namespace)
     }
 
-    /// `own` is the actor's `/proc/self/cgroup` text: one unified `0::/…/<unit>.service/<x>`.
+    /// `own` is the actor's `/proc/self/cgroup` text: exactly one unified
+    /// `0::/…/<unit>.service/actor/process` line. The actor's own leaf must exist beside the
+    /// delegated `actor/workloads` parent; both are walked from the held root without links.
+    /// Root keeps `actor` search-only (`0711`) and `actor/process` inaccessible (`0700`) to the
+    /// actor, so those hops are path-only; `actor/workloads` is the owner's and is enumerated,
+    /// so it alone is opened readable.
     pub(in crate::vm) fn with_root(root: File, own: &str, namespace: u64) -> io::Result<Self> {
         let mut lines = own.lines();
         let (Some(line), None) = (lines.next(), lines.next()) else {
@@ -136,19 +147,27 @@ impl ActorCgroup {
         };
         let path = line.strip_prefix("0::/").ok_or_else(invalid)?;
         let mut components: Vec<String> = path.split('/').map(str::to_owned).collect();
-        components.pop();
-        let unit_ok = components.last().is_some_and(|u| u.ends_with(".service"));
-        if !unit_ok
-            || components.len() > DEPTH_MAX
+        let tail_ok = components.pop().as_deref() == Some(PROCESS)
+            && components.pop().as_deref() == Some(ACTOR);
+        let unit_ok = components
+            .last()
+            .is_some_and(|u| u.len() > ".service".len() && u.ends_with(".service"));
+        if !tail_ok
+            || !unit_ok
+            || components.len() + 2 > DEPTH_MAX
             || namespace == 0
             || !components.iter().all(|c| valid_component(c))
         {
             return Err(invalid());
         }
-        let mut parent = root.try_clone()?;
+        let mut unit = root.try_clone()?;
         for name in &components {
-            parent = open_component(&parent, name, DIR)?;
+            unit = open_component(&unit, name, TRAVERSE)?;
         }
+        let actor = open_component(&unit, ACTOR, TRAVERSE)?;
+        open_component(&actor, PROCESS, TRAVERSE)?;
+        let parent = open_component(&actor, WORKLOADS, DIR)?;
+        components.extend([ACTOR.to_owned(), WORKLOADS.to_owned()]);
         Ok(Self {
             root,
             parent,
@@ -161,12 +180,17 @@ impl ActorCgroup {
         &self.parent
     }
 
-    /// The installed `.service` unit component.
+    /// The installed `.service` unit component (above `actor/workloads`).
     pub(in crate::vm) fn unit(&self) -> &str {
-        self.components.last().map_or("", String::as_str)
+        self.components
+            .len()
+            .checked_sub(3)
+            .and_then(|i| self.components.get(i))
+            .map_or("", String::as_str)
     }
 
-    /// The delegated parent path relative to the cgroup2 root.
+    /// The delegated parent path (`…/<unit>.service/actor/workloads`) relative to the cgroup2
+    /// root.
     pub(in crate::vm) fn delegation(&self) -> String {
         self.components.join("/")
     }
@@ -175,22 +199,28 @@ impl ActorCgroup {
         self.namespace
     }
 
-    /// The root and path the guest fence re-walks with its own descriptors.
-    pub(in crate::vm) fn root_candidate(&self) -> io::Result<CgroupRootCandidate> {
-        let last = self.components.len().saturating_sub(1);
-        let path = self
+    /// The root and path the guest fence re-walks with its own descriptors, ending at the
+    /// attempt leaf whose reserved identity is exactly `leaf`. Roles and sharing match the
+    /// paused qualifier's delegation walk: slices `(Slice, Owner)`, the unit
+    /// `(InstalledUnit, VmOnly)`, `actor` and `workloads` `(Delegation, VmOnly)`, and the leaf
+    /// `(Leaf, VmOnly)`.
+    pub(in crate::vm) fn root_candidate(&self, leaf: (u64, Id)) -> io::Result<CgroupRootCandidate> {
+        let unit = self.components.len().checked_sub(3).ok_or_else(invalid)?;
+        let (leaf_name, _) = self.locate_leaf(leaf)?;
+        let mut path: Vec<_> = self
             .components
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                let role = if i == last {
-                    (ScopeRole::InstalledUnit, Sharing::VmOnly)
-                } else {
-                    (ScopeRole::Slice, Sharing::Owner)
+                let (role, sharing) = match i.cmp(&unit) {
+                    std::cmp::Ordering::Less => (ScopeRole::Slice, Sharing::Owner),
+                    std::cmp::Ordering::Equal => (ScopeRole::InstalledUnit, Sharing::VmOnly),
+                    std::cmp::Ordering::Greater => (ScopeRole::Delegation, Sharing::VmOnly),
                 };
-                (name.clone(), role.0, role.1)
+                (name.clone(), role, sharing)
             })
             .collect();
+        path.push((leaf_name, ScopeRole::Leaf, Sharing::VmOnly));
         Ok(CgroupRootCandidate {
             root: self.root.try_clone()?,
             namespace: u128::from(self.namespace).to_le_bytes(),
@@ -200,6 +230,11 @@ impl ActorCgroup {
 
     /// The child directory of the delegated parent whose identity is exactly `identity`.
     pub(in crate::vm) fn find_leaf(&self, identity: (u64, Id)) -> io::Result<File> {
+        self.locate_leaf(identity).map(|(_, leaf)| leaf)
+    }
+
+    /// The name and held directory of the delegated parent's child with exactly `identity`.
+    fn locate_leaf(&self, identity: (u64, Id)) -> io::Result<(String, File)> {
         let mut dir = Dir::read_from(&self.parent)?;
         for entry in dir.by_ref().take(ENTRIES_MAX) {
             let entry = entry?;
@@ -216,7 +251,7 @@ impl ActorCgroup {
             let leaf = open_component(&self.parent, name, DIR)?;
             let (held, _) = directory_key(&leaf)?;
             return if (held.volume, held.file) == identity {
-                Ok(leaf)
+                Ok((name.to_owned(), leaf))
             } else {
                 Err(invalid())
             };
