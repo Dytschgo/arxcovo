@@ -137,51 +137,60 @@ struct Evidence {
     active: bool,
 }
 
-fn session(
-    bus: &mut Bus,
+fn sessions(
+    rows: &[u8],
+    uid: u32,
     owner: &str,
+    agents: &[String],
+    mut get: impl FnMut(&str, &str) -> Observation<Vec<u8>>,
+) -> Observation<Evidence> {
+    let mut out = Evidence {
+        source: owner.to_owned(),
+        ..Evidence::default()
+    };
+    for path in paths(rows, uid)? {
+        session(path, agents, &mut out, |name| get(path, name))?;
+    }
+    Ok(out)
+}
+
+fn session(
     path: &str,
-    until: u64,
     agents: &[String],
     out: &mut Evidence,
+    mut get: impl FnMut(&str) -> Observation<Vec<u8>>,
 ) -> Observation<()> {
-    let mut get = |name| {
-        property(
-            bus,
-            owner,
-            path,
-            "org.freedesktop.login1.Session",
-            name,
-            until,
-        )
-    };
     let string = |b: Vec<u8>| -> Observation<String> {
         Ok(wire::single_string(b.strip_prefix(&[1, b's', 0, 0]).ok_or(Missing)?)?.to_owned())
     };
-    let scope = string(get("Scope")?)?;
-    if excluded(&scope, agents) {
-        return Ok(());
+    // Service units are not interactive logins. A PAM Service name is
+    // not a systemd unit identity and must never exempt a real terminal.
+    let class = string(get("Class")?)?;
+    match class.as_str() {
+        "user" => {}
+        "background" | "background-light" | "manager" | "manager-early" | "service" | "greeter"
+        | "lock-screen" | "none" => return Ok(()),
+        _ => return Err(Missing),
     }
     let kind = string(get("Type")?)?;
+    match kind.as_str() {
+        "tty" | "wayland" | "x11" | "mir" => {}
+        "unspecified" | "service" => return Ok(()),
+        _ => return Err(Missing),
+    }
+    let scope = string(get("Scope")?)?;
+    require(scope.ends_with(".scope"))?;
+    if agents.contains(&scope) {
+        return Ok(());
+    }
     let remote = get("Remote")?;
-    let tty = string(get("TTY")?)?;
     let local = remote == wire::variant_bool(false);
     require(local || remote == wire::variant_bool(true))?;
-    // A non-terminal remote background login is not interactive. Unknown
-    // sessions, or a terminal without an observable idle transition, block.
-    if tty.is_empty() && kind == "unspecified" {
-        let class = string(get("Class")?)?;
-        if !local
-            || matches!(
-                class.as_str(),
-                "manager" | "manager-early" | "background" | "background-light"
-            )
-        {
-            return Ok(());
-        }
-    }
-    let observable =
-        (!tty.is_empty() && kind == "tty") || (local && matches!(kind.as_str(), "wayland" | "x11"));
+    let observable = if kind == "tty" {
+        !string(get("TTY")?)?.is_empty()
+    } else {
+        local
+    };
     if !observable || get("IdleHint")? != wire::variant_bool(true) {
         out.active = true;
         return Ok(());
@@ -198,10 +207,6 @@ fn session(
     require(value != 0 && value <= Monotonic.now()? / 1000)?;
     out.sessions.push((path.to_owned(), value));
     Ok(())
-}
-
-fn excluded(scope: &str, agents: &[String]) -> bool {
-    !scope.is_empty() && agents.iter().any(|name| name == scope)
 }
 
 fn query(uid: u32, agents: &[String]) -> Observation<Evidence> {
@@ -224,13 +229,16 @@ fn query(uid: u32, agents: &[String]) -> Observation<Evidence> {
         )
     };
     let first = list(&mut bus)?;
-    let mut out = Evidence {
-        source: owner.clone(),
-        ..Evidence::default()
-    };
-    for path in paths(&first, uid)? {
-        session(&mut bus, &owner, path, until, agents, &mut out)?;
-    }
+    let out = sessions(&first, uid, &owner, agents, |path, name| {
+        property(
+            &mut bus,
+            &owner,
+            path,
+            "org.freedesktop.login1.Session",
+            name,
+            until,
+        )
+    })?;
     require(first == list(&mut bus)? && login_owner(&mut bus, until)? == owner)?;
     bus.quiet(until)?;
     Ok(out)
@@ -332,16 +340,50 @@ impl Activity {
 }
 
 #[cfg(test)]
+fn login_row(uid: u32) -> Vec<u8> {
+    // ListSessions a(susso), including array and struct alignment.
+    let mut row = vec![0; 8];
+    wire::string(&mut row, "1");
+    row.resize(row.len().next_multiple_of(4), 0);
+    row.extend(uid.to_le_bytes());
+    wire::string(&mut row, "owner");
+    wire::string(&mut row, "seat0");
+    wire::string(&mut row, "/org/freedesktop/login1/session/_31");
+    let size = u32::try_from(row.len() - 8).unwrap();
+    row[..4].copy_from_slice(&size.to_le_bytes());
+    row
+}
+
+#[cfg(test)]
+fn sample(rows: &[u8], class: &str, kind: &str, tty: &str, idle: bool) -> Observation<Evidence> {
+    let agents = [String::from("owner-agent.service")];
+    sessions(rows, 1000, ":1.21", &agents, |path, key| {
+        assert_eq!(path, "/org/freedesktop/login1/session/_31");
+        Ok(match key {
+            "Class" => wire::variant_string(class),
+            "Type" => wire::variant_string(kind),
+            "Scope" => wire::variant_string("session-1.scope"),
+            "Remote" => wire::variant_bool(tty.starts_with("pts/")),
+            "TTY" => wire::variant_string(tty),
+            "IdleHint" => wire::variant_bool(idle),
+            "IdleSinceHintMonotonic" => {
+                let mut stamp = vec![1, b't', 0, 0, 0, 0, 0, 0];
+                stamp.extend(1u64.to_le_bytes());
+                stamp
+            }
+            _ => return Err(Missing),
+        })
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn pre_boot_readings() -> [Option<bool>; 4] {
     let origin = Instant::now();
     let end = origin + TICK * 600;
     let activity = Activity(Arc::default());
-    let agents = vec![String::from("owner-agent.service")];
+    let row = login_row(1000);
     for i in 0..=600 {
-        let observed = Evidence {
-            active: !excluded("owner-agent.service", &agents),
-            ..Evidence::default()
-        };
+        let observed = sample(&row, "background", "unspecified", "", false).unwrap();
         activity
             .0
             .lock()
@@ -352,13 +394,15 @@ pub(crate) fn pre_boot_readings() -> [Option<bool>; 4] {
     let stale = activity.idle_at(end + TICK * 2);
     activity.0.lock().unwrap().update(
         end + TICK * 3,
-        Some(Evidence {
-            active: true,
-            ..Evidence::default()
-        }),
+        sample(&row, "user", "tty", "pts/1", false).ok(),
     );
     let active = activity.idle_at(end + TICK * 3);
-    activity.0.lock().unwrap().update(end + TICK * 4, None);
+    let unavailable = sessions(&row, 1000, ":1.21", &[], |_, _| Err(Missing));
+    activity
+        .0
+        .lock()
+        .unwrap()
+        .update(end + TICK * 4, unavailable.ok());
     [idle, stale, active, activity.idle_at(end + TICK * 4)]
 }
 
@@ -366,16 +410,48 @@ pub(crate) fn pre_boot_readings() -> [Option<bool>; 4] {
 mod tests {
     use super::*;
     #[test]
+    fn class_and_type_distinguish_owner_logins_from_agent_services() {
+        let row = login_row(1000);
+        for (class, kind) in [
+            ("service", "tty"),
+            ("background", "tty"),
+            ("manager", "unspecified"),
+            ("user", "unspecified"),
+            ("user", "service"),
+        ] {
+            let evidence = sample(&row, class, kind, "pts/7", false).unwrap();
+            assert!(!evidence.active && evidence.sessions.is_empty());
+        }
+        for (kind, tty) in [
+            ("tty", "tty1"),
+            ("tty", "pts/1"),
+            ("wayland", ""),
+            ("mir", ""),
+            ("x11", ""),
+        ] {
+            assert!(sample(&row, "user", kind, tty, false).unwrap().active);
+            let idle = sample(&row, "user", kind, tty, true).unwrap();
+            assert!(!idle.active && idle.sessions.len() == 1);
+        }
+        assert!(
+            !sample(&login_row(1001), "user", "tty", "tty1", false)
+                .unwrap()
+                .active
+        );
+        assert!(sample(&row, "user", "tty", "", true).unwrap().active);
+        assert!(sample(&row, "user", "unknown", "", true).is_err());
+        assert!(sample(&row, "", "tty", "tty1", false).is_err());
+        assert_eq!(pre_boot_readings(), [Some(true), None, Some(false), None]);
+    }
+
+    #[test]
     fn empty_is_healthy_but_loss_gap_or_input_restarts_continuity() {
         let now = Instant::now();
         let mut timer = Timer::default();
-        let agents = vec!["owner-agent.service".to_owned()];
-        assert!(excluded("owner-agent.service", &agents));
-        assert!(!excluded("other-owner-agent.service", &agents));
-        assert!(paths(&[0; 8], 1000).unwrap().is_empty());
-        assert!(paths(&[0; 7], 1000).is_err());
+        assert!(sample(&[0; 7], "user", "tty", "tty1", false).is_err());
         for i in 0..=600 {
-            timer.update(now + TICK * i, Some(Evidence::default()));
+            let empty = sample(&[0; 8], "user", "tty", "tty1", false).unwrap();
+            timer.update(now + TICK * i, Some(empty));
         }
         let end = now + TICK * 600;
         assert_eq!(timer.reading(end), Some((now, end)));

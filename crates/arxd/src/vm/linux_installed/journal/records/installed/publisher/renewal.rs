@@ -57,7 +57,7 @@ pub(super) struct Renewal {
 }
 
 #[derive(PartialEq, Eq, Debug)]
-pub(super) enum Step {
+enum Step {
     Hold,
     Withdraw,
     Probe,
@@ -65,7 +65,34 @@ pub(super) enum Step {
 }
 
 impl Renewal {
-    pub(super) fn tick(&mut self, now: TimePair, subject: NetworkSubject, ready: bool) -> Step {
+    /// Return true only after the record is withdrawn and the drain is complete.
+    pub(super) fn update(
+        &mut self,
+        dir: &Directory,
+        now: TimePair,
+        subject: NetworkSubject,
+        ready: bool,
+        refresh: impl FnOnce(&Self) -> Option<()>,
+    ) -> anyhow::Result<bool> {
+        match self.tick(now, subject, ready) {
+            Step::Serve => {
+                // A missing connection, fact set or fresh sample stops refresh.
+                // Keep the last capture unchanged so the reader ages it out.
+                let _ = refresh(self);
+            }
+            Step::Withdraw => {
+                dir.remove()?;
+                self.withdrawn(Instant::now());
+            }
+            Step::Hold => dir.remove()?,
+            Step::Probe => {
+                dir.remove()?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn tick(&mut self, now: TimePair, subject: NetworkSubject, ready: bool) -> Step {
         if let Some(end) = self.drain {
             if now.monotonic < end {
                 return Step::Hold;
@@ -92,7 +119,7 @@ impl Renewal {
             Step::Hold
         }
     }
-    pub(super) fn withdrawn(&mut self, at: Instant) {
+    fn withdrawn(&mut self, at: Instant) {
         self.drain = Some(at + DRAIN);
     }
     pub(super) fn complete(
@@ -194,6 +221,69 @@ mod tests {
         ));
         assert!(!valid(r, subject(), TimePair { utc_ms: -1, ..now }));
     }
+    #[test]
+    fn disconnect_preserves_capture_but_failed_renewal_withholds_through_backoff() {
+        use super::super::super::files::fresh;
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ids = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        let dir = Directory::lock(path, ids).unwrap();
+        let leaf = path.join("linux-test-guest.v1");
+        let capture = Instant::now();
+        let time = |seconds| pair(capture, seconds);
+        let mut state = Renewal::default();
+        let receipt = issue(
+            subject(),
+            time(0),
+            [7; 16],
+            report().as_bytes(),
+            listeners(),
+        );
+        state.complete(time(0), subject(), receipt);
+        assert!(
+            !state
+                .update(&dir, time(0), subject(), true, |_| {
+                    dir.replace(b"last capture", ids, || true).ok()
+                })
+                .unwrap()
+        );
+        for second in [1, 4, 5] {
+            assert!(
+                !state
+                    .update(&dir, time(second), subject(), true, |_| None)
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(&leaf).unwrap(), b"last capture");
+            assert_eq!(fresh(capture, time(second).monotonic), second < 5);
+        }
+        let blocked = |_: &Renewal| -> Option<()> { panic!("must not publish while withdrawn") };
+        assert!(
+            !state
+                .update(&dir, time(86400), subject(), true, blocked)
+                .unwrap()
+        );
+        assert!(!leaf.exists());
+        // Advance the drain with the same synthetic clock as the receipt.
+        state.withdrawn(time(86400).monotonic);
+        assert!(
+            state
+                .update(&dir, time(86406), subject(), true, blocked)
+                .unwrap()
+        );
+        state.complete(time(86406), subject(), None);
+        assert!(
+            !state
+                .update(&dir, time(86705), subject(), true, blocked)
+                .unwrap()
+        );
+        assert!(!leaf.exists());
+    }
+
     #[test]
     fn renewal_deferral_preserves_but_post_withdrawal_failure_cannot_resurrect() {
         let at = Instant::now();

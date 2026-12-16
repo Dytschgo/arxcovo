@@ -192,7 +192,7 @@ fn read_observation(state: &DirectoryPins) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn fresh(sampled: Instant, now: Instant) -> bool {
+pub(super) fn fresh(sampled: Instant, now: Instant) -> bool {
     now.checked_duration_since(sampled)
         .is_some_and(|age| age < Duration::from_secs(5))
 }

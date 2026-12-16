@@ -9,7 +9,6 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use std::{
     io::{ErrorKind, Read},
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket},
-    os::fd::AsFd,
     process::{Command, Stdio},
 };
 
@@ -120,22 +119,24 @@ struct Witnesses {
     resolver: UdpSocket,
 }
 
-fn resolver_valid(count: usize, addr: std::net::SocketAddr) -> bool {
-    count == 1 && addr.to_string() == DNS
+fn resolver_valid(addr: std::net::SocketAddr) -> bool {
+    addr.to_string() == DNS
+}
+
+pub(super) fn check_resolver(socket: &UdpSocket) -> anyhow::Result<()> {
+    ensure!(
+        resolver_valid(socket.local_addr()?)
+            && rustix::net::sockopt::socket_type(socket)? == rustix::net::SocketType::DGRAM
+            && rustix::io::fcntl_getfd(socket)?.contains(rustix::io::FdFlags::CLOEXEC)
+    );
+    Ok(())
 }
 
 impl Witnesses {
-    fn arm(stage: &Stage, nonce: Id) -> anyhow::Result<Self> {
-        // StandardInput=socket gives the service exactly one descriptor on stdin.
-        // Never pass that descriptor on to the child.
-        let resolver = UdpSocket::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-        let extras = std::env::var("LISTEN_FDS").map_or(Ok(0usize), |s| s.parse())?;
-        ensure!(
-            resolver_valid(
-                extras.checked_add(1).context("listener count")?,
-                resolver.local_addr()?
-            ) && rustix::net::sockopt::socket_type(&resolver)? == rustix::net::SocketType::DGRAM
-        );
+    fn arm(stage: &Stage, nonce: Id, listener: &UdpSocket) -> anyhow::Result<Self> {
+        // The original stays open across renewals. Neither descriptor survives exec.
+        let resolver = listener.try_clone()?;
+        check_resolver(&resolver)?;
         arm(&resolver, nonce)?;
         let p = &stage.pins;
         Ok(Self {
@@ -262,13 +263,17 @@ fn launch(argv: &[String]) -> anyhow::Result<Vec<u8>> {
     }
 }
 
-pub(super) fn qualify(stage: &Stage, clock: &PairedClock) -> anyhow::Result<NetworkReceipt> {
+pub(super) fn qualify(
+    stage: &Stage,
+    clock: &PairedClock,
+    listener: &UdpSocket,
+) -> anyhow::Result<NetworkReceipt> {
     let issued = now(clock)?;
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("challenge"))?;
     ensure!(nonce != [0; 16]);
     stage.verify_probe()?;
-    let witnesses = Witnesses::arm(stage, nonce)?;
+    let witnesses = Witnesses::arm(stage, nonce, listener)?;
     let args = arguments(nonce, &witnesses.targets(stage)?);
     ensure!(ready());
     let report = launch(&args)?;
@@ -310,9 +315,10 @@ mod tests {
     }
     #[test]
     fn any_resolver_datagram_fails_even_if_empty() {
-        let addr = DNS.parse().unwrap();
-        assert!(resolver_valid(1, addr));
-        assert!(!resolver_valid(2, addr) && !resolver_valid(1, "127.0.0.1:53".parse().unwrap()));
+        assert!(resolver_valid("127.0.0.55:53".parse().unwrap()));
+        for bad in ["127.0.0.1:53", "127.0.0.55:54", "0.0.0.0:53", "[::1]:53"] {
+            assert!(!resolver_valid(bad.parse().unwrap()));
+        }
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         arm(&s, [3; 16]).unwrap();
         assert!(silent(&s));

@@ -56,8 +56,8 @@ pub(crate) mod linux_installed;
 ))]
 #[doc(hidden)]
 #[must_use]
-pub fn guest_publisher_main() -> std::process::ExitCode {
-    match linux_installed::run_publisher() {
+pub fn guest_publisher_main(resolver: &std::net::UdpSocket) -> std::process::ExitCode {
+    match linux_installed::run_publisher(resolver) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => std::process::ExitCode::FAILURE,
     }

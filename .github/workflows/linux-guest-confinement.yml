@@ -22,7 +22,21 @@ jobs:
           toolchain: 1.95.0
       - name: Build the unmodified outside reader
         run: |
-          cargo test --locked -p arxd --lib --no-run --message-format=json > "$RUNNER_TEMP/artifacts"
-          binary=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="arxd" and .executable!=null) | .executable' "$RUNNER_TEMP/artifacts")
-          test -x "$binary"
-          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash packaging/linux/guest-publisher/tests/systemd.sh "$binary"
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/reader-artifacts.jsonl"
+          cargo test --locked -p arxd --lib --no-run --message-format=json-render-diagnostics > "$artifacts"
+          jq -r 'select(.reason == "compiler-artifact" and .target.name == "arxd"
+              and .profile.test == true and (.target.kind | index("lib"))
+              and .executable != null) | .executable' "$artifacts" > "$RUNNER_TEMP/readers"
+          mapfile -t readers < "$RUNNER_TEMP/readers"
+          if (( ${#readers[@]} != 1 )) || [[ ! -x ${readers[0]} ]]; then
+            echo "::error::Expected one executable arxd library test binary. Found ${#readers[@]} candidates"
+            jq -c 'select(.reason == "compiler-artifact" and .executable != null)
+                | {target: .target.name, kind: .target.kind, test: .profile.test, executable}' "$artifacts"
+            exit 1
+          fi
+          echo "Using outside reader ${readers[0]}"
+          echo "READER_BINARY=${readers[0]}" >> "$GITHUB_ENV"
+      - name: Check systemd confinement and read the completed replacement
+        run: |
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash packaging/linux/guest-publisher/tests/systemd.sh "$READER_BINARY"

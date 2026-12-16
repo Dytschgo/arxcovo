@@ -20,9 +20,9 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use publication::Directory;
+use renewal::Renewal;
 #[cfg(test)]
 pub(in crate::vm) use renewal::issue as issue_probe_receipt;
-use renewal::{Renewal, Step};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{self, Mode, OFlags, ResolveFlags},
@@ -233,13 +233,14 @@ impl Connection {
     }
 }
 
-pub(crate) fn run_publisher() -> anyhow::Result<()> {
+pub(crate) fn run_publisher(resolver: &std::net::UdpSocket) -> anyhow::Result<()> {
     ensure!(
         std::env::args_os().len() == 1
             && rustix::process::geteuid().as_raw() == 0
             && rustix::process::getegid().as_raw() == 0
     );
     let dir = Directory::lock(Path::new(TARGET), ROOT)?;
+    probe::check_resolver(resolver)?;
     let stage = Stage::load()?;
     stage.verify_unit()?;
     let clock = PairedClock::open(Box::new(KernelClock))?;
@@ -262,26 +263,12 @@ pub(crate) fn run_publisher() -> anyhow::Result<()> {
             link = None;
         }
         let instant = now(&clock)?;
-        match renewal.tick(instant, stage.subject, probe::ready()) {
-            Step::Withdraw => {
-                dir.remove()?;
-                renewal.withdrawn(Instant::now());
-            }
-            Step::Hold => dir.remove()?,
-            Step::Probe => {
-                dir.remove()?;
-                let result = probe::qualify(&stage, &clock).ok();
-                renewal.complete(now(&clock)?, stage.subject, result);
-            }
-            Step::Serve => {
-                if link
-                    .as_ref()
-                    .and_then(|c| c.refresh(&stage, &dir, &clock, &activity, &renewal))
-                    .is_none()
-                {
-                    dir.remove()?;
-                }
-            }
+        if renewal.update(&dir, instant, stage.subject, probe::ready(), |state| {
+            link.as_ref()?
+                .refresh(&stage, &dir, &clock, &activity, state)
+        })? {
+            let result = probe::qualify(&stage, &clock, resolver).ok();
+            renewal.complete(now(&clock)?, stage.subject, result);
         }
         std::thread::sleep(Duration::from_secs(1).saturating_sub(started.elapsed()));
     }
