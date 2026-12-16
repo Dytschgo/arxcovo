@@ -1,4 +1,4 @@
-//! Guest journal route (alignment §4.7): the actor's `GuestJournal` proxy and the service's
+//! Guest journal route (alignment Ã‚Â§4.7): the actor's `GuestJournal` proxy and the service's
 //! journal server. Calls cross as typed data only; the service validates every query again and
 //! applies it with its **own** `LedgerAuthority`, ignoring the actor's. `MarkClosed` never
 //! crosses: the actor sends a bounded closure report, and the service seals it with
@@ -13,7 +13,7 @@
 mod records;
 mod wire;
 pub(super) use records::RecordsProxy;
-pub(crate) use records::{GuestInputs, GuestProfile};
+pub(crate) use records::{Export, GuestInputs, GuestProfile, run_publisher};
 
 use super::{
     ActorChannel, JournalServer,
@@ -39,6 +39,8 @@ use crate::{
         },
     },
 };
+#[cfg(test)]
+pub(in crate::vm) use records::issue_probe_receipt;
 use std::{
     collections::HashMap,
     fs::File,

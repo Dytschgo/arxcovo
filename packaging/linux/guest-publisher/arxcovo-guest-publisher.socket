@@ -1,0 +1,8 @@
+[Unit]
+Description=Arxcovo private DNS witness
+
+[Socket]
+ListenDatagram=127.0.0.55:53
+Service=arxcovo-guest-publisher.service
+Accept=no
+ReusePort=no

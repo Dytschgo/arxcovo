@@ -4,34 +4,79 @@ use super::*;
 use crate::vm::linux_storage::native::installed::live_pins;
 use std::{os::fd::AsFd, path::Path};
 
-const WANT: Resources = Resources {
-    vcpus: 2,
-    guest_ram: 2 << 30,
-    overhead_ram: 256 << 20,
-};
-
 #[test]
-fn host_observation_keeps_the_owner_reserve() {
-    let gib = 1_u64 << 30;
-    let ok = observe(WANT, Some(8), Some(32 * gib), Some(100 * gib), 10 * gib);
-    assert_eq!(ok.owner_idle, Some(true));
-    assert_eq!(ok.logical_cpus, Some(4));
-    assert_eq!(ok.available_ram, Some(16 * gib));
-    let cap = ok.capacity.unwrap();
-    assert_eq!((cap.free_bytes, cap.managed_bytes), (10 * gib, 10 * gib));
-    // The reserve cannot fund the guest: not idle for TEST.
-    let tight = observe(WANT, Some(8), Some(17 * gib), Some(gib), 10 * gib);
-    assert_eq!(tight.owner_idle, Some(false));
-    assert_eq!(tight.capacity.unwrap().free_bytes, gib);
-    // Half the CPUs stay with the owner.
-    assert_eq!(
-        observe(WANT, Some(3), Some(64 * gib), None, gib).owner_idle,
-        Some(false)
-    );
-    // Unreadable inputs are unknown, never a stand-in value.
-    let unknown = observe(WANT, None, None, None, gib);
-    assert!(unknown.owner_idle.is_none() && unknown.logical_cpus.is_none());
-    assert!(unknown.available_ram.is_none() && unknown.capacity.is_none());
+fn pre_boot_needs_no_guest_record_and_reserves_once() {
+    use crate::vm::{Refusal, VmPolicy};
+    let policy = VmPolicy::default();
+    let resources = Resources {
+        vcpus: 4,
+        guest_ram: 4 << 30,
+        overhead_ram: 256 << 20,
+    };
+    let host = |idle| {
+        observe(
+            idle,
+            Some(32),
+            Some(22 << 30),
+            Some(Capacity {
+                managed_bytes: 20 << 30,
+                free_bytes: 170 << 30,
+            }),
+        )
+    };
+    let [agent_only, stale, active, unavailable] = crate::service::guest_bus::pre_boot_readings();
+    let idle = host(agent_only);
+    assert_eq!(idle.logical_cpus, Some(32));
+    assert_eq!(idle.available_ram, Some(22 << 30));
+    let capacity = policy.host(idle, resources).unwrap();
+    assert_eq!(policy.disk_cap, 200 << 30);
+    policy.disk(capacity, 8 << 30, 16 << 30).unwrap();
+    assert!(policy.disk(capacity, 180 << 30, 1).is_err());
+    assert!(matches!(
+        policy.host(
+            idle,
+            Resources {
+                guest_ram: 8 << 30,
+                ..resources
+            }
+        ),
+        Err(Refusal::Ram)
+    ));
+    assert!(matches!(
+        policy.host(host(active), resources),
+        Err(Refusal::OwnerActive)
+    ));
+    for unknown in [stale, unavailable] {
+        assert!(matches!(
+            policy.host(host(unknown), resources),
+            Err(Refusal::UnknownHost)
+        ));
+    }
+    assert!(matches!(
+        policy.host(
+            HostObservation {
+                capacity: None,
+                ..idle
+            },
+            resources
+        ),
+        Err(Refusal::UnknownHost)
+    ));
+    let single = HostObservation {
+        logical_cpus: Some(8),
+        ..idle
+    };
+    policy.host(single, resources).unwrap();
+    assert!(matches!(
+        policy.host(
+            HostObservation {
+                logical_cpus: Some(7),
+                ..idle
+            },
+            resources
+        ),
+        Err(Refusal::Cpu)
+    ));
 }
 
 #[test]

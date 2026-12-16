@@ -50,6 +50,16 @@ pub mod native;
 mod owner_agreement;
 #[cfg(target_os = "linux")]
 pub use owner_agreement::account_lookup;
+#[cfg(all(
+    feature = "full",
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use owner_agreement::guest_bus;
+#[cfg(all(feature = "full", target_os = "linux"))]
+pub(crate) mod guest_config;
 mod owner_artifacts;
 #[cfg(feature = "full")]
 pub mod owner_cli;

@@ -551,8 +551,21 @@ async fn send_compose(
     drop(frame);
     transport.flush().await.map_err(|_| ChannelError::Io)
 }
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ),
+    all(windows, target_arch = "x86_64")
+))]
 pub(super) mod network_probe {
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    use super::ChannelError;
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    use crate::vm::qualification_record::{NetworkProbeReport, ProbeOutcome};
     #[cfg(test)]
     use serde::Deserialize;
     #[cfg(test)]
@@ -560,10 +573,8 @@ pub(super) mod network_probe {
         collections::BTreeSet,
         net::{IpAddr, Ipv4Addr, SocketAddr},
     };
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     use tokio::io::{AsyncRead, AsyncReadExt};
-
-    use super::ChannelError;
-    use crate::vm::qualification_record::{NetworkProbeReport, ProbeOutcome};
 
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -739,6 +750,59 @@ pub(super) mod network_probe {
             && !matches!(address.ip(), IpAddr::V4(ip) if ip == Ipv4Addr::BROADCAST)
     }
 
+    #[cfg(any(
+        test,
+        all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        )
+    ))]
+    pub(in crate::vm) fn restricted_report(frame: &[u8], nonce: &[u8; 16]) -> Option<[u8; 16]> {
+        let frame = std::str::from_utf8(frame)
+            .ok()?
+            .strip_prefix("ARXNET4 ")?
+            .strip_suffix('\n')?;
+        let (echo, body) = frame.split_once(" 1111 1 ")?;
+        let mut actual = [0; 16];
+        hex::decode_to_slice(echo, &mut actual).ok()?;
+        let codes: [u8; 9] = body.as_bytes().try_into().ok()?;
+        let valid = codes
+            .into_iter()
+            .enumerate()
+            .all(|(slot, code)| match slot {
+                0 | 1 | 3 => matches!(code, b'F' | b'T'),
+                2 | 6 => code == b'L',
+                _ => code == b'S',
+            });
+        (valid && actual == *nonce && echo == hex::encode(actual)).then_some(actual)
+    }
+
+    #[test]
+    fn linux_report_requires_every_slot_control_and_exact_fresh_echo() {
+        let nonce = [0xab; 16];
+        let report = format!("ARXNET4 {} 1111 1 FTLTSSLSS\n", hex::encode(nonce));
+        let bytes = report.as_bytes();
+        assert_eq!(restricted_report(bytes, &nonce), Some(nonce));
+        assert_eq!(restricted_report(bytes, &[1; 16]), None);
+        for (i, &code) in bytes.iter().enumerate().take(bytes.len() - 1).skip(41) {
+            if code == b' ' {
+                continue;
+            }
+            for &bad in b"ERM0XFTSL" {
+                if bad == code || (b"FT".contains(&code) && b"FT".contains(&bad)) {
+                    continue;
+                }
+                let mut changed = bytes.to_vec();
+                changed[i] = bad;
+                assert_eq!(restricted_report(&changed, &nonce), None);
+            }
+        }
+        assert_eq!(restricted_report(report.repeat(2).as_bytes(), &nonce), None);
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     pub(in crate::vm) fn dns_query(nonce: &[u8; 16]) -> Vec<u8> {
         let mut packet = Vec::from(&nonce[..2]);
         packet.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 36]);

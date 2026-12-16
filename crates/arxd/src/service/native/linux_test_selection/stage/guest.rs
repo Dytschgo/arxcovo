@@ -7,6 +7,7 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Guest {
+    publisher: crate::service::guest_config::Pins,
     asset_anchor: PinnedDirectory,
     leaves: Leaves,
     launcher_argv: Vec<String>,
@@ -33,7 +34,8 @@ struct NetworkNamespace {
 
 impl Guest {
     pub(super) fn coherent(&self) -> bool {
-        self.asset_anchor.coherent()
+        self.publisher.valid()
+            && self.asset_anchor.coherent()
             && [
                 &self.leaves.qemu,
                 &self.leaves.seabios,
@@ -62,6 +64,9 @@ impl Guest {
     any(target_env = "gnu", target_env = "musl")
 ))]
 impl super::super::PrivateStage {
+    pub(in crate::service) fn publisher(&self) -> &crate::service::guest_config::Pins {
+        &self.0.host_pins.guest.publisher
+    }
     pub(in crate::service) fn guest_profile(&self) -> crate::vm::linux_installed::GuestProfile {
         use crate::vm::{
             linux_installed::GuestProfile, linux_storage::native::installed::DirectoryPins,

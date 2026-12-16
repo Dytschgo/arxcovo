@@ -1,0 +1,57 @@
+[Unit]
+Description=Arxcovo installed TEST guest observations
+Requires=arxcovo-guest-publisher.socket
+After=arxcovo-guest-publisher.socket systemd-logind.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/arxcovo/arxcovo-guest-publisher
+User=root
+Group=root
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+Sockets=arxcovo-guest-publisher.socket
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=5
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateMounts=yes
+PrivateTmp=no
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @module @chown @setuid @reboot @swap @raw-io @debug @obsolete capset setgroups setfsuid setfsgid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=char-input r
+InaccessiblePaths=/tmp /var/tmp /dev/shm /dev/mqueue -/etc/ssl/private -/etc/ssh -/etc/shadow -/etc/gshadow
+ReadOnlyPaths=/dev /run /sys/fs/cgroup /usr/lib/arxcovo/test-assets
+TemporaryFileSystem=/var/lib/arxcovo:ro /etc/arxcovo:ro /run/arxcovo:ro /srv:ro
+BindPaths=/var/lib/arxcovo/guest
+ReadWritePaths=/var/lib/arxcovo/guest
+BindReadOnlyPaths=/run/arxcovo/installed/guest-export
+BindReadOnlyPaths=/etc/arxcovo/linux-test-candidate.json /etc/arxcovo/linux-test-distribution.json /etc/arxcovo/linux-test-host.json /etc/arxcovo/linux-test-release.json /etc/arxcovo/linux-test-preparation.json
+BindReadOnlyPaths=/etc/arxcovo/guest-resolv.conf:/etc/resolv.conf
+BindReadOnlyPaths=/srv/test/guest-observe /srv/outer/guest-observe
+MemoryMax=768M
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

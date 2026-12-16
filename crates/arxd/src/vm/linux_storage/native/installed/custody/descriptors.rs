@@ -318,6 +318,30 @@ impl Held {
     }
 }
 
+fn volume_capacity(
+    blocks: u64,
+    free: u64,
+    available: u64,
+    size: u64,
+) -> Option<crate::vm::Capacity> {
+    if size == 0 || available > free {
+        return None;
+    }
+    Some(crate::vm::Capacity {
+        managed_bytes: blocks.checked_sub(free)?.checked_mul(size)?,
+        free_bytes: available.checked_mul(size)?,
+    })
+}
+
+#[test]
+fn volume_counts_allocated_and_usable_blocks_separately() {
+    let cap = volume_capacity(200, 180, 170, 1 << 30).unwrap();
+    assert_eq!((cap.managed_bytes, cap.free_bytes), (20 << 30, 170 << 30));
+    assert!(volume_capacity(200, 201, 1, 1).is_none());
+    assert!(volume_capacity(200, 1, 2, 1).is_none());
+    assert!(volume_capacity(u64::MAX, 1, 1, 4096).is_none());
+}
+
 impl ObservedRoles {
     pub(super) fn observe(&self) -> Result<Observation> {
         let workspace = &self.workspace;
@@ -335,12 +359,13 @@ impl ObservedRoles {
             .chain_update(fs::fstatfs(workspace)?.f_type.to_le_bytes())
             .finalize()
             .into();
-        let free = fs::fstatvfs(workspace)
-            .ok()
-            .and_then(|v| v.f_bavail.checked_mul(v.f_frsize));
+        let capacity = fs::fstatvfs(workspace).ok().and_then(|v| {
+            // Reserved but unallocated blocks are neither used nor available.
+            volume_capacity(v.f_blocks, v.f_bfree, v.f_bavail, v.f_frsize)
+        });
         Ok(Observation {
             mount,
-            free,
+            capacity,
             endpoint: endpoint(view, enrollment.workspace_incarnation, enrollment.ext4_uuid),
         })
     }

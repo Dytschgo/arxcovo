@@ -116,6 +116,13 @@ pub(crate) use dormant::NativeDormantEffects;
 pub(crate) use native::{open_native_effects, open_staged_effects, stage_peer};
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use witness::{host_boot_id, service_invocation};
 /// The joined session and its published-record ACL for the B2 service witness (ADR 0100
 /// Decision 3); the module, its fields and `assemble` stay private.
 #[cfg(all(

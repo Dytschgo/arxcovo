@@ -236,6 +236,7 @@ impl StagedRoute {
             controller,
             custody: Arc::clone(self.deployment.custody()),
             guest: crate::vm::linux_installed::GuestInputs {
+                export: Some(self.deployment.export.clone()),
                 scope: scope.clone(),
                 clock: effects.clock.clone(),
                 profile: self.deployment.stage().guest_profile(),
@@ -259,6 +260,7 @@ impl StagedRoute {
             },
         );
         let joined = joined.map_err(|error| with_cleanup(error, route.retire()))?;
+        let custody = route.listener_custody();
         publish(
             effects,
             &self.slot,
@@ -271,7 +273,14 @@ impl StagedRoute {
                 Ok(())
             },
             heartbeat,
-        )
+        )?;
+        // Only the completely published P3 generation can own this third name.
+        // A refused bind leaves TEST without a usable evidence source.
+        let socket = custody
+            .lock()
+            .map_err(|_| anyhow!("listener custody"))?
+            .bind_export()?;
+        self.deployment.export.open(socket)
     }
 
     fn route_config(&self, effects: &NativeInstalledEffects) -> Result<RouteConfig> {

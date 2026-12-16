@@ -1,4 +1,4 @@
-//! Installed Linux TEST actor route (F-3 §2, alignment §2): the service-side proxies and the
+//! Installed Linux TEST actor route (F-3 Ã‚Â§2, alignment Ã‚Â§2): the service-side proxies and the
 //! actor-side request dispatcher over the authenticated private `SOCK_STREAM` session.
 //!
 //! The service owns the release, qualifier and guest journals; the manager-started owner actor
@@ -32,8 +32,8 @@ pub(crate) use guest::{ActorBackendProxy, GrantIssuer, StorageSettlement};
 pub(crate) use guest::{UnissuedGrants, UnsettledStorage};
 pub(in crate::vm) use journal::WriterGrants;
 pub(crate) use journal::{
-    GuestInputs, GuestProfile, LedgerView, LiveAuthorization, ServiceLedger,
-    open_server as guest_journal_server,
+    Export, GuestInputs, GuestProfile, LedgerView, LiveAuthorization, ServiceLedger,
+    open_server as guest_journal_server, run_publisher,
 };
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
 pub(crate) use lane::{ControlLane, recv_frame, send_frame};
@@ -53,6 +53,8 @@ use crate::{
     },
 };
 use anyhow::{Result, bail, ensure};
+#[cfg(test)]
+pub(in crate::vm) use journal::issue_probe_receipt;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     collections::HashMap,

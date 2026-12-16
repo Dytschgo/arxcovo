@@ -90,6 +90,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "arxcovo-guest-publisher"
+version = "0.1.0"
+dependencies = [
+ "arxd",
+]
+
+[[package]]
 name = "arxd"
 version = "0.1.0"
 dependencies = [
