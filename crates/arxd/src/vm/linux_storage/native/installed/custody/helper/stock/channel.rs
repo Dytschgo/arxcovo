@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bus;
-mod path;
+pub(in super::super) mod path;
 #[cfg(test)]
 mod tests;
 

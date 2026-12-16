@@ -694,14 +694,15 @@ fn shipped_manager_argv_and_capability_pins_match_the_direct_channel() {
         assert_eq!(fields("NotifyAccess="), ["main"]);
         assert_eq!(fields("Before="), ["arxd.service"]);
         assert_eq!(fields("TimeoutStartSec="), ["10s"]);
-        assert_eq!(
-            fields("CapabilityBoundingSet="),
-            ["CAP_DAC_READ_SEARCH CAP_SYS_PTRACE"]
-        );
+        let (caps, mask) = match endpoint {
+            Endpoint::P0 => ("CAP_CHOWN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE", 0x80005),
+            Endpoint::Writer => ("CAP_DAC_READ_SEARCH CAP_SYS_PTRACE", 0x80004),
+        };
+        assert_eq!(fields("CapabilityBoundingSet="), [caps]);
         let mut running = facts(unit, 42);
-        running.capabilities = (1 << 2) | (1 << 19);
+        running.capabilities = (1 << 2) | (1 << 19) | u64::from(endpoint == Endpoint::P0);
         running
-            .generation(&IMAGE, 102, Some((IMAGE.digest, 0x80004)))
+            .generation(&IMAGE, 102, Some((IMAGE.digest, mask)))
             .unwrap();
         assert!(
             running

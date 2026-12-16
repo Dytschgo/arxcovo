@@ -15,6 +15,7 @@ SupplementaryGroups=@CLAIM_GID@
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 UMask=0077
+Environment=ARXCOVO_OBSERVER_SCOPE=@SCOPE@
 # The activation entry execs linux-test-quota-observer with P0's socketpair on stdin.
 ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-observer-activation
 StandardInput=null

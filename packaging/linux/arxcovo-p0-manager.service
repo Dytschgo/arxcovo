@@ -12,7 +12,8 @@ TimeoutStartSec=10s
 StandardInput=null
 StandardOutput=null
 StandardError=journal
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+# P0 assigns the enrolled group to each root-owned observer directory and socket.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
 NoNewPrivileges=yes
 UMask=0077
 Restart=on-failure

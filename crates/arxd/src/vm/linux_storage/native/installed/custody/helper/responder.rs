@@ -190,7 +190,6 @@ fn run() -> Result<()> {
     let client = server.accept()?;
     let provisioning = activation.receive(Instant::now() + COMMAND)?;
     let resource = ResourcePort::from_activation(provisioning.as_fd())?;
-    super::stock::channel::verify_provisioner(&provisioning, Instant::now() + COMMAND)?;
     let (record, mut fds): (observer::Record, _) =
         manager::receive_record(&client.socket, &client.peer, 1, Instant::now() + COMMAND)?;
     let eligibility = record.receive(&mut fds, 0)?;

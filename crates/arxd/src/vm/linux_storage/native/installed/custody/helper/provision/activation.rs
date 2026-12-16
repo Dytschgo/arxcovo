@@ -3,11 +3,16 @@
 //! packets, to the fixed writer manager authenticated on the direct channel.
 #![forbid(unsafe_code)]
 
-use super::super::wire;
+#[cfg(test)]
+mod tests;
+
+use super::stock::channel::{
+    self,
+    path::{Listener, Target, Tree},
+};
 use super::{Id, LivePeer, TIMEOUT, UNCONFIRMED, manager, responder};
 use anyhow::{Result, ensure};
 use rustix::{
-    event::PollFlags,
     fs::{self, FileType, Mode, OFlags, ResolveFlags},
     net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt},
     process::Pid,
@@ -19,12 +24,10 @@ use std::{
         unix::process::CommandExt,
     },
     process::{Command, Stdio},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const FLAGS: SocketFlags = SocketFlags::CLOEXEC.union(SocketFlags::NONBLOCK);
-const WRITER: &[u8] = b"arxcovo-writer-provision-v1";
-const OBSERVER: &[u8] = b"arxcovo-observer-provision-v1";
 
 fn socket() -> Result<OwnedFd> {
     let fd = net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, FLAGS, None)?;
@@ -91,20 +94,6 @@ pub(super) fn connect(by: Instant) -> Result<OwnedFd> {
     Ok(fd)
 }
 
-fn listen(name: &[u8]) -> Result<OwnedFd> {
-    let listener = socket()?;
-    net::bind(&listener, &SocketAddrUnix::new_abstract_name(name)?)?;
-    net::listen(&listener, 4)?;
-    Ok(listener)
-}
-
-fn root(name: &[u8]) -> Result<(OwnedFd, LivePeer)> {
-    let fd = socket()?;
-    net::connect(&fd, &SocketAddrUnix::new_abstract_name(name)?)?;
-    let peer = manager::root_peer(&fd)?;
-    Ok((fd, peer))
-}
-
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Transfer {
@@ -113,7 +102,7 @@ struct Transfer {
 
 pub(in super::super) enum Writer {
     Inherited(OwnedFd),
-    Listener(OwnedFd),
+    Listener(Listener),
 }
 
 impl Writer {
@@ -128,23 +117,36 @@ impl Writer {
             }
             return Ok(Self::Inherited(fd));
         }
-        Ok(Self::Listener(listen(WRITER)?))
+        Ok(Self::Listener(Tree::installed()?.listen(Target::Relay)?))
     }
 
     pub(in super::super) fn receive(self, by: Instant) -> Result<OwnedFd> {
-        let listener = match self {
-            Self::Inherited(fd) => return Ok(fd),
-            Self::Listener(listener) => listener,
-        };
-        wire::wait(&listener, PollFlags::IN, by)?;
-        let fd = net::accept_with(&listener, FLAGS)?;
-        let peer = manager::root_peer(&fd)?;
-        let (hello, [activation]): (Transfer, _) = manager::receive(&fd, &peer, by)?;
-        ensure!(hello.challenge != [0; 16], UNCONFIRMED);
-        manager::root_peer(&activation)?;
-        manager::send_record(&fd, &hello, &[], by)?;
-        Ok(activation)
+        match self {
+            Self::Inherited(fd) => {
+                channel::verify_provisioner(&fd, by)?;
+                Ok(fd)
+            }
+            Self::Listener(listener) => receive_relay(&listener, by, channel::verify_provisioner),
+        }
     }
+}
+
+fn receive_relay(
+    listener: &Listener,
+    by: Instant,
+    verify: impl Fn(&OwnedFd, Instant) -> Result<()>,
+) -> Result<OwnedFd> {
+    let (_, activation) = listener.accept_verified(by, |fd| {
+        let peer = listener.root_peer(fd)?;
+        // A silent relay must not consume the entire admission window.
+        let hello_by = by.min(Instant::now() + Duration::from_millis(250));
+        let (hello, [activation]): (Transfer, _) = manager::receive(fd, &peer, hello_by)?;
+        ensure!(hello.challenge != [0; 16], UNCONFIRMED);
+        verify(&activation, by)?;
+        manager::send_record(fd, &hello, &[], by)?;
+        Ok(activation)
+    })?;
+    Ok(activation)
 }
 
 pub(super) fn forward() -> Result<()> {
@@ -153,7 +155,12 @@ pub(super) fn forward() -> Result<()> {
     let input = std::io::stdin();
     responder::require_null(&input, &std::io::stdout())?;
     manager::root_peer(&input)?;
-    let (socket, peer) = root(WRITER)?;
+    forward_fd(&Tree::installed()?, &input, by)
+}
+
+fn forward_fd(tree: &Tree, input: &impl AsFd, by: Instant) -> Result<()> {
+    let socket = tree.connect(Target::Relay, by)?;
+    let peer = tree.root_peer(&socket)?;
     let hello = Transfer {
         challenge: manager::challenge()?,
     };
@@ -163,23 +170,35 @@ pub(super) fn forward() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn observer_listener() -> Result<OwnedFd> {
-    listen(OBSERVER)
+pub(super) fn observer_listener(scope: Id, gid: u32) -> Result<Listener> {
+    ensure!(gid != 0, UNCONFIRMED);
+    Tree::installed()?.listen(Target::Observer { scope, gid })
+}
+
+fn same_process(peer: &LivePeer, expected: &LivePeer) -> Result<()> {
+    use arxcovo_b1::net::pidfd_identity;
+    ensure!(
+        peer.credentials == expected.credentials
+            && pidfd_identity(&peer.pidfd)? == pidfd_identity(&expected.pidfd)?,
+        UNCONFIRMED
+    );
+    expected.check()
 }
 
 pub(super) fn deliver(
-    listener: &OwnedFd,
+    listener: &Listener,
     peer: &LivePeer,
     end: &OwnedFd,
     by: Instant,
+    verify_unit: impl Fn() -> Result<()>,
 ) -> Result<()> {
-    wire::wait(listener, PollFlags::IN, by)?;
-    let fd = net::accept_with(listener, FLAGS)?;
-    ensure!(
-        sockopt::socket_peercred(&fd)? == peer.credentials,
-        UNCONFIRMED
-    );
-    peer.check()?;
+    let (fd, ()) = listener.accept_verified(by, |fd| {
+        let credentials = sockopt::socket_peercred(fd)?;
+        ensure!(credentials == peer.credentials, UNCONFIRMED);
+        same_process(&LivePeer::from_socket(fd, credentials)?, peer)?;
+        verify_unit()?;
+        peer.check()
+    })?;
     manager::send_record(
         &fd,
         &Transfer {
@@ -190,17 +209,24 @@ pub(super) fn deliver(
     )
 }
 
+fn observer_input(tree: &Tree, scope: Id, gid: u32, by: Instant) -> Result<OwnedFd> {
+    let socket = tree.connect(Target::Observer { scope, gid }, by)?;
+    let peer = tree.root_peer(&socket)?;
+    let (hello, [stdin]): (Transfer, _) = manager::receive(&socket, &peer, by)?;
+    ensure!(hello.challenge != [0; 16], UNCONFIRMED);
+    same_process(&tree.root_peer(&stdin)?, &peer)?;
+    Ok(stdin)
+}
+
 /// Exec preserves the enrolled unit's MainPID, groups, capability bounds
 /// and invocation. Only the P0-created socketpair end becomes stdin.
 pub(super) fn observer_stdin() -> Result<()> {
-    super::super::peer::current_writer()?;
-    let (socket, peer) = root(OBSERVER)?;
-    let (hello, [stdin]): (Transfer, _) =
-        manager::receive(&socket, &peer, Instant::now() + TIMEOUT)?;
-    ensure!(
-        hello.challenge != [0; 16] && manager::root_peer(&stdin)?.credentials == peer.credentials,
-        UNCONFIRMED
-    );
+    let ((_, gid), _) = super::super::peer::current_writer()?;
+    let value = std::env::var("ARXCOVO_OBSERVER_SCOPE")?;
+    let mut scope = [0; 16];
+    hex::decode_to_slice(&value, &mut scope)?;
+    ensure!(value == hex::encode(scope), UNCONFIRMED);
+    let stdin = observer_input(&Tree::installed()?, scope, gid, Instant::now() + TIMEOUT)?;
     Err(Command::new("/usr/local/libexec/arxcovo/arxd")
         .arg("linux-test-quota-observer")
         .stdin(Stdio::from(stdin))

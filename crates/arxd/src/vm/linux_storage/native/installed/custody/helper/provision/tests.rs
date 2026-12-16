@@ -371,6 +371,7 @@ fn packaged_activation_and_scope_templates_are_confined() {
             assert!(unit.lines().any(|line| line == field));
         }
     }
+    assert!(OBSERVER.contains("Environment=ARXCOVO_OBSERVER_SCOPE=@SCOPE@"));
     assert!(WRITER.contains("Environment=ARXCOVO_WRITER_SCOPE=@SCOPE@"));
     assert!(
         OBSERVER

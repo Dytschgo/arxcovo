@@ -34,7 +34,7 @@ impl Observer {
     pub(super) fn start(storage: &Storage, grant: &mut Grant, by: Instant) -> Result<Self> {
         let profile = grant.profile;
         let name = observer_name(profile.scope.0, grant.setup.is_some());
-        let listener = activation::observer_listener()?;
+        let listener = activation::observer_listener(profile.scope.0, profile.owner.1)?;
         let lock = File::from(
             super::resolve_directory(std::path::Path::new("/run/arxcovo-provision"), true)
                 .map_err(|_| UNCONFIRMED)?,
@@ -46,19 +46,19 @@ impl Observer {
         grant.observer = running.invocation;
         let process = super::resources::owner_peer(running.pid.ok_or(UNCONFIRMED)?, profile.owner)?;
         let creds = (profile.owner, profile.scope.1);
-        running.process(
-            &process,
-            &systemd::installed_executable()?,
-            Some(creds),
-            None,
-        )?;
+        let executable = systemd::installed_executable()?;
         grant.pin(running.invocation, creds)?;
         ensure!(
             grant.ticket.supervisor == storage.profile.invocation,
             UNCONFIRMED
         );
         let (control, end) = activation::pair()?;
-        activation::deliver(&listener, &process, &end, by)?;
+        activation::deliver(&listener, &process, &end, by, || {
+            let current = systemd::unit(&name, by)?;
+            ensure!(current.invocation == running.invocation, UNCONFIRMED);
+            current.process(&process, &executable, Some(creds), None)?;
+            Ok(())
+        })?;
         Ok(Self {
             control,
             process,
