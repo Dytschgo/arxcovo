@@ -73,7 +73,7 @@ impl Ticket {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-enum ResourceCommand {
+pub(super) enum ResourceCommand {
     BoundObserver {
         setup: Box<super::pair::Setup>,
     },
@@ -101,22 +101,22 @@ enum ResourceCommand {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Revoked {
-    ticket: Ticket,
-    observer_drained: bool,
-    references_closed: bool,
+pub(super) struct Revoked {
+    pub(super) ticket: Ticket,
+    pub(super) observer_drained: bool,
+    pub(super) references_closed: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Reconciled {
-    supervisor: Id,
-    challenge: Id,
-    previous_leases_revoked: bool,
-    observers_drained: bool,
-    references_closed: bool,
+pub(super) struct Reconciled {
+    pub(super) supervisor: Id,
+    pub(super) challenge: Id,
+    pub(super) previous_leases_revoked: bool,
+    pub(super) observers_drained: bool,
+    pub(super) references_closed: bool,
 }
 
 pub(super) struct ResourcePort<'a> {
@@ -124,12 +124,12 @@ pub(super) struct ResourcePort<'a> {
     peer: LivePeer,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RoleReply {
-    supervisor: Id,
-    scope: Id,
-    challenge: Id,
+pub(super) struct RoleReply {
+    pub(super) supervisor: Id,
+    pub(super) scope: Id,
+    pub(super) challenge: Id,
 }
 
 impl<'a> ResourcePort<'a> {
@@ -299,19 +299,18 @@ impl<'a> ResourcePort<'a> {
 
 pub(super) const ROLE_COUNT: usize = 5;
 
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ScopedProfile {
-    version: u8,
-    ticket: Ticket,
-    profile: ProfilePins,
-    allocation: Option<Allocation>,
-    facts: GrantFacts,
-    volume_socket: (u64, u64),
-    quota_socket: (u64, u64),
-    metadata_margin_bytes: u64,
-    quota_key_sha256: [u8; 32],
+pub(super) struct ScopedProfile {
+    pub(super) version: u8,
+    pub(super) ticket: Ticket,
+    pub(super) profile: ProfilePins,
+    pub(super) allocation: Option<Allocation>,
+    pub(super) facts: GrantFacts,
+    pub(super) volume_socket: (u64, u64),
+    pub(super) quota_socket: (u64, u64),
+    pub(super) metadata_margin_bytes: u64,
+    pub(super) quota_key_sha256: [u8; 32],
 }
 
 /// Only the outer directory identity, separate observation and quota
@@ -327,7 +326,7 @@ pub(super) struct ScopedResources {
     local: ScopedProfile,
 }
 
-fn fd_identity(fd: &impl AsFd) -> Result<(u64, u64)> {
+pub(super) fn fd_identity(fd: &impl AsFd) -> Result<(u64, u64)> {
     let stat = fs::fstat(fd)?;
     Ok((stat.st_dev, stat.st_ino))
 }
@@ -447,19 +446,19 @@ fn reopen_enrolled_outer(
     Ok(reopened)
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Observe {
-    ticket: Ticket,
-    nonce: Id,
+pub(super) struct Observe {
+    pub(super) ticket: Ticket,
+    pub(super) nonce: Id,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Sample {
-    ticket: Ticket,
-    nonce: Id,
-    facts: VolumeFacts,
+pub(super) struct Sample {
+    pub(super) ticket: Ticket,
+    pub(super) nonce: Id,
+    pub(super) facts: VolumeFacts,
 }
 
 struct ScopedVolume<'a> {

@@ -472,7 +472,7 @@ pub(crate) use custody::{
     BackingPins, DirectoryPins, HostStorageProducers, InstalledStorageCustody, OuterPins,
     ProbePins, StageCustodyPins, TrimPins,
 };
-pub(crate) use custody::{manager_entry, observer_entry, writer_entry};
+pub(crate) use custody::{manager_entry, observer_entry, p0_entry, writer_entry};
 use roles::HeldRoles;
 pub(crate) use roles::ProfilePins;
 #[cfg(test)]

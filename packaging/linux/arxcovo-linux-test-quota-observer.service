@@ -1,0 +1,25 @@
+# Render one admission and one bound unit per enrolled scope.
+# arxcovo-linux-test-quota-observer-{scope}.service
+# arxcovo-linux-test-quota-observer-bound-{scope}.service
+[Unit]
+Description=Arxcovo TEST claim quota observer
+BindsTo=arxcovo-p0-manager.service
+After=arxcovo-p0-manager.service
+
+[Service]
+Type=exec
+Slice=arxcovo.slice
+User=@OWNER_UID@
+Group=@OWNER_GID@
+SupplementaryGroups=@CLAIM_GID@
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+UMask=0077
+Environment=ARXCOVO_OBSERVER_SCOPE=@SCOPE@
+# The activation entry execs linux-test-quota-observer with P0's socketpair on stdin.
+ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-observer-activation
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+KillMode=control-group
+Restart=no

@@ -4,6 +4,11 @@
 pub(in crate::vm::linux_storage::native) mod subjects;
 mod systemd;
 
+use crate::service::{
+    launch::eligibility::EligibilitySource, linux_test_installed::launch::observer::Reader,
+};
+use std::sync::Arc;
+
 use self::{
     subjects::{TrimSubject, TrimSubjects},
     systemd::Manager,
@@ -48,9 +53,21 @@ pub(in crate::vm::linux_storage::native) struct StockTrimPolicy {
     quota_view: OwnedFd,
     quota_pin: QuotaViewPin,
     subjects: TrimSubjects,
+    remote: Option<Arc<Reader>>,
 }
 
 impl StockTrimPolicy {
+    /// P0 samples on behalf of the authenticated supervisor. Keep the
+    /// same read-only eligibility cell across the entire observation.
+    pub(in crate::vm::linux_storage::native) fn for_supervisor(
+        mut self,
+        reader: Arc<Reader>,
+    ) -> Self {
+        self.subjects.supervisor = Some(reader.main());
+        self.remote = Some(reader);
+        self
+    }
+
     /// The custody inventory supplies the held proc directories for the live
     /// actor, storage workers and every workload. At P0 it supplies only the
     /// roles started so far. The service checks its own threads independently.
@@ -82,6 +99,7 @@ impl StockTrimPolicy {
             quota_view,
             quota_pin,
             subjects: TrimSubjects::new(subjects),
+            remote: None,
         })
     }
 }
@@ -104,19 +122,27 @@ impl TrimPolicy for StockTrimPolicy {
         };
         verify_unit()?;
         manager.require_disabled(&TRIM_UNITS)?;
-        subjects::bracket(
-            crate::service::linux_test_installed::launch::eligibility_source(),
-            |state, main| {
-                let subjects = self.subjects.require_confined(state, main)?;
-                let scheduled = manager.trim_snapshot(&live.path)?;
-                if scheduled != manager.trim_snapshot(&live.path)?
-                    || subjects != self.subjects.require_confined(state, main)?
-                {
-                    return Err(UNKNOWN);
-                }
-                Ok(())
-            },
-        )?;
+        let inspect = |state, main| {
+            let subjects = self.subjects.require_confined(state, main)?;
+            let scheduled = manager.trim_snapshot(&live.path)?;
+            if scheduled != manager.trim_snapshot(&live.path)?
+                || subjects != self.subjects.require_confined(state, main)?
+            {
+                return Err(UNKNOWN);
+            }
+            Ok(())
+        };
+        if let Some(reader) = &self.remote {
+            crate::service::launch::eligibility::bracket(Some(reader.as_ref()), |state| {
+                Ok(inspect(state, reader.main()))
+            })
+            .map_err(|_| UNKNOWN)??;
+        } else {
+            subjects::bracket(
+                crate::service::linux_test_installed::launch::eligibility_source(),
+                inspect,
+            )?;
+        }
         manager.require_disabled(&TRIM_UNITS)?;
         verify_unit()?;
         let again = ext4_mount(

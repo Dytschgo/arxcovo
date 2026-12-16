@@ -81,7 +81,7 @@ fn facts() -> GrantFacts {
     }
 }
 
-fn live() -> VolumeFacts {
+pub(in crate::vm::linux_storage) fn live() -> VolumeFacts {
     let enrollment = assignment().enrollment;
     VolumeFacts {
         workspace: enrollment.workspace,

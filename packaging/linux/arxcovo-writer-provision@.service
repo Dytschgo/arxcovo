@@ -1,0 +1,12 @@
+[Unit]
+Description=Pass a private activation descriptor to the fixed Arxcovo writer manager
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-writer-provision
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RuntimeMaxSec=10s

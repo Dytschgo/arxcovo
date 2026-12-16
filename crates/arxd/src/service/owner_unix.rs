@@ -115,7 +115,18 @@ pub(crate) fn writer_manager_systemctl(
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         });
-    if !(writer || (matches!(job, WriterManagerJob::Observe) && unit == "arxd.service")) {
+    let observer = unit
+        .strip_prefix("arxcovo-linux-test-quota-observer-")
+        .and_then(|name| name.strip_suffix(".service"))
+        .map(|name| name.strip_prefix("bound-").unwrap_or(name))
+        .is_some_and(|scope| {
+            scope.len() == 32
+                && scope
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    if !(writer || observer || (matches!(job, WriterManagerJob::Observe) && unit == "arxd.service"))
+    {
         return Err(Error::Manager);
     }
     let (args, lock): (&[&str], _) = match job {

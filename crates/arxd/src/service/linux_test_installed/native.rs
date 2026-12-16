@@ -8,6 +8,43 @@ mod compose;
 use compose::StagedRoute;
 mod deployment;
 
+type ProvisioningStage = (
+    crate::vm::linux_storage::native::installed::ProfilePins,
+    crate::vm::linux_storage::native::installed::StageCustodyPins,
+    String,
+    Option<String>,
+    crate::vm::linux_installed::GuestProfile,
+);
+
+/// The root manager reads the locked generation independently, only after
+/// authenticating the supervisor. Its own systemd invocation is different.
+pub(crate) fn provisioning_stage(invocation: Id) -> anyhow::Result<ProvisioningStage> {
+    use crate::service::{
+        layout::Layout,
+        native::{NativeResolver, read_private_stage},
+    };
+    let layout = Layout::system()?;
+    let release = layout.state().join("linux-test");
+    let stage = read_private_stage(
+        &layout,
+        &NativeResolver,
+        invocation,
+        witness::host_boot_id()?,
+        &|nonce| super::release_store::preparation_spent(&release, nonce),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("no private stage"))?;
+    let mut profile = deployment::profile_pins(&stage)?;
+    profile.invocation = invocation;
+    let (_, anchor, runtime) = stage.storage_roles();
+    Ok((
+        profile,
+        stage.custody_pins(),
+        anchor.into(),
+        runtime.map(str::to_owned),
+        stage.guest_profile(),
+    ))
+}
+
 pub(crate) use compose::{open_native_effects, open_staged_effects, stage_peer};
 
 use super::{
