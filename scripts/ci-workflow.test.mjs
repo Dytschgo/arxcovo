@@ -10,11 +10,13 @@ import yaml from 'js-yaml';
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const playwrightConfig = readFileSync(new URL('../playwright.config.ts', import.meta.url), 'utf8');
 const jobs = Object.fromEntries([...workflow.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
-const matrix = '    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, windows-latest, macos-latest]\n';
-const rustMatrix = matrix.replace('os: [ubuntu-latest, windows-latest, macos-latest]\n', `os: [ubuntu-latest, macos-latest]
+const ci = yaml.load(workflow, { schema: yaml.CORE_SCHEMA });
+const matrixHeader = '    strategy:\n      fail-fast: false\n      matrix:\n        os: ';
+const matrix = `${matrixHeader}${ci.jobs.ui.strategy.matrix.os}\n`;
+const rustMatrix = `${matrixHeader}${ci.jobs.rust.strategy.matrix.os}
         include:
           - os: windows-latest
-`);
+`;
 const rustName = "${{ matrix.os }}${{ matrix.os == 'windows-latest' && ', checks' || '' }}";
 const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
 const gate = `$rust = '\${{ needs.rust.result }}'
@@ -127,6 +129,19 @@ function assertParsedHostedC14Quarantine(workflowText) {
   const named = Object.values(doc.jobs).flatMap(job => job.steps ?? []).filter(step => step?.name === hostedC14Parsed.name);
   assert.equal(named.length, 1);
 }
+
+test('only pushes to main expand macOS workers and verification, never PRs or manual runs', () => {
+  assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
+  for (const id of ['rust', 'ui', 'verify']) {
+    const { os, include } = ci.jobs[id].strategy.matrix;
+    const match = os.match(/^\$\{\{ fromJSON\(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' && '([^']+)' \|\| '([^']+)'\) \}\}$/);
+    assert.ok(match, `${id} must select its OS list before matrix expansion`);
+    const base = id === 'rust' ? ['ubuntu-latest'] : ['ubuntu-latest', 'windows-latest'];
+    assert.deepEqual(JSON.parse(match[1]), [...base, 'macos-latest'], `${id} push to main`);
+    assert.deepEqual(JSON.parse(match[2]), base, `${id} pull_request, workflow_dispatch or non-main ref`);
+    assert.deepEqual(include, id === 'rust' ? [{ os: 'windows-latest' }] : undefined);
+  }
+});
 
 test('CI runs the independent workers in parallel and requires all Windows build and test jobs', () => {
   assert.deepEqual(workflow.split('\n').filter(line => /^\S/.test(line)), ['name: CI', 'on:', 'concurrency:', 'permissions:', 'jobs:']);

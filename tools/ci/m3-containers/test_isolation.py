@@ -1579,7 +1579,7 @@ class Cleanup(unittest.TestCase):
                                           readlink=lambda p: "mke2fs")
         self.assertEqual(canonical_mkfs, "/usr/sbin/mke2fs")
 
-        for vol_name, size in (("root", 1024 * MIB), ("a", 256 * MIB)):
+        for vol_name, size in (("root", 1536 * MIB), ("a", 256 * MIB)):
             with self.subTest(volume=vol_name):
                 resources = isolation.Resources(
                     {"repo": "org/repo", "head": "a"*40, "run": "1", "attempt": "1"},
