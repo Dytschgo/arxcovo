@@ -5,7 +5,8 @@ use crate::vm::{
     paths::ArtifactPin,
     qemu_args::{MACHINE, QEMU_VERSION},
     qemu_distribution::{
-        ARCH_LINUX_X86_64_KVM, STOCK, WITNESSED, distribution_pin, verify_payload,
+        ARCH_LINUX_X86_64_KVM, ARCH_LINUX_X86_64_KVM_11_1_2, STOCK, WITNESSED, distribution_pin,
+        verify_payload,
     },
     runtime::{InstallerBudget, InstallerRecipe},
 };
@@ -192,6 +193,69 @@ async fn every_handshake_entry_point_uses_its_exact_version() {
             .map(drop),
             linux
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_enrolled_arch_release_negotiates_only_its_own_qmp_version() {
+    let cancel = Shutdown::default();
+    let cutoff = Instant::now() + SETUP;
+    let ubuntu = InstallerBudget::start(InstallerRecipe::Ubuntu)
+        .stage(InstallerPhase::UbuntuInstall, SETUP)
+        .unwrap();
+    let older = std::str::from_utf8(RECEIPT)
+        .unwrap()
+        .replace("11.1.4-1", "11.1.2-1");
+    let older = older.as_bytes();
+    let older = EnrolledLinuxDistribution::from_receipt(Some(bytes_pin(older)), older).unwrap();
+    assert_eq!(older.pin(), ARCH_LINUX_X86_64_KVM_11_1_2);
+    assert_eq!(older.pin().qmp_version, [11, 1, 2]);
+    assert_eq!(older.pin().machine, MACHINE);
+
+    for (distribution, accepted) in [(enrolled(), [11, 1, 4]), (older, [11, 1, 2])] {
+        for version in [[11, 1, 2], [11, 1, 3], [11, 1, 4], [11, 1, 5]] {
+            let expected = if version == accepted {
+                Ok(())
+            } else {
+                Err(ChannelError::Invalid)
+            };
+            let hello = greeting(version, "", &[]);
+            let transcript = format!("{hello}{CAPABILITIES_REPLY}");
+            let input = transcript.as_bytes();
+            assert_eq!(
+                Qmp::handshake_with_distribution(input, sink(), &cancel, distribution)
+                    .await
+                    .map(drop),
+                expected,
+                "{version:?} against {accepted:?}",
+            );
+            assert_eq!(
+                Qmp::handshake_prelaunch_with_distribution(
+                    input,
+                    sink(),
+                    &cancel,
+                    cutoff,
+                    distribution
+                )
+                .await
+                .map(drop),
+                expected,
+                "{version:?} against {accepted:?}",
+            );
+            assert_eq!(
+                Qmp::installer_handshake_with_distribution(
+                    input,
+                    sink(),
+                    &cancel,
+                    ubuntu,
+                    distribution
+                )
+                .await
+                .map(drop),
+                expected,
+                "{version:?} against {accepted:?}",
+            );
+        }
     }
 }
 
