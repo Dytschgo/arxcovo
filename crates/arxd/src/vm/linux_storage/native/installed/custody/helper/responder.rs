@@ -10,6 +10,7 @@ use super::{
     peer::LivePeer,
     require_empty,
     resource::{ResourcePort, Ticket},
+    stock::channel::{Client, Endpoint, Server},
     wire,
     worker::Bootstrap,
 };
@@ -158,25 +159,36 @@ pub(crate) fn manager_entry(args: &[OsString]) -> Option<i32> {
     })
 }
 
+fn require_null(control: &impl AsFd) -> Result<()> {
+    let st = fs::fstat(control)?;
+    ensure!(
+        FileType::from_raw_mode(st.st_mode) == FileType::CharacterDevice
+            && (fs::major(st.st_rdev), fs::minor(st.st_rdev)) == (1, 3),
+        UNCONFIRMED
+    );
+    Ok(())
+}
+
 fn run() -> Result<()> {
     crate::service::owner_unix::require_owner()?;
-    let control = std::io::stdin();
-    let control = control.as_fd();
-    rustix::io::fcntl_setfd(control, rustix::io::FdFlags::CLOEXEC)?;
+    // The writer-manager activation supplies only the provisioning channel.
+    require_null(&std::io::stdin())?;
     let provisioning = std::io::stdout();
     let provisioning = provisioning.as_fd();
     rustix::io::fcntl_setfd(provisioning, rustix::io::FdFlags::CLOEXEC)?;
     let resource = ResourcePort::from_activation(provisioning)?;
-    let supervisor = manager::root_peer(&control)?;
-    let (record, mut fds): (observer::Record, _) =
-        manager::receive_record(&control, &supervisor, 1, Instant::now() + COMMAND)?;
-    let eligibility = record.receive(&mut fds, 0)?;
-    ensure!(fds.is_empty(), UNCONFIRMED);
     let (manifest, exclusive) = manifest()?;
     let executable = installed_executable()?;
+    let server = Server::ready(Endpoint::Writer)?;
+    let client = server.accept()?;
+    let (record, mut fds): (observer::Record, _) =
+        manager::receive_record(&client.socket, &client.peer, 1, Instant::now() + COMMAND)?;
+    let eligibility = record.receive(&mut fds, 0)?;
+    ensure!(fds.is_empty() && eligibility.is_some(), UNCONFIRMED);
     let service = unit(SERVICE_UNIT, Instant::now() + COMMAND)?;
     let (supervisor_record, supervisor_image) =
-        service.process(&supervisor, &executable, None, eligibility.as_ref())?;
+        service.process(&client.peer, &executable, None, eligibility.as_ref())?;
+    client.check(supervisor_record.invocation, Instant::now() + COMMAND)?;
     let workspace = resolve_directory(&manifest.workspace, true).map_err(|_| UNCONFIRMED)?;
     super::worker::require_private(&workspace, manifest.owner)?;
     let live = directory_identity(workspace.as_fd()).map_err(|_| UNCONFIRMED)?;
@@ -197,7 +209,7 @@ fn run() -> Result<()> {
         swept: false,
         resource,
     };
-    let result = broker.serve(&control, &supervisor);
+    let result = broker.serve(&client);
     let cleanup = broker.close();
     result.and(cleanup)
 }
@@ -232,7 +244,9 @@ struct Active {
 }
 
 impl Broker<'_> {
-    fn serve(&mut self, socket: &impl AsFd, supervisor: &LivePeer) -> Result<()> {
+    fn serve(&mut self, client: &Client) -> Result<()> {
+        let socket = &client.socket;
+        let supervisor = &client.peer;
         let mut next = 1u64;
         loop {
             supervisor.wait_for_request(socket)?;
@@ -252,6 +266,17 @@ impl Broker<'_> {
             ensure!(sequence == next, UNCONFIRMED);
             next = next.checked_add(1).ok_or(UNCONFIRMED)?;
             let by = Instant::now() + effect_wire::remaining(deadline)?;
+            let request_id = match &message {
+                Request::BindClone { ticket, .. } | Request::CloneMedia { ticket, .. } => {
+                    ticket.supervisor
+                }
+                Request::ClaimScope { supervisor, .. }
+                | Request::Activate { supervisor, .. }
+                | Request::Deactivate { supervisor, .. }
+                | Request::Prepare { supervisor, .. }
+                | Request::Bind { supervisor, .. } => *supervisor,
+            };
+            client.check(request_id, by)?;
             let reply_to = (sequence, deadline);
             match message {
                 Request::ClaimScope { supervisor, index } => {
@@ -264,7 +289,7 @@ impl Broker<'_> {
                         .scopes
                         .get(usize::from(index))
                         .map(|s| s.claim);
-                    respond(socket, reply_to, claim, &[], by)?;
+                    respond(client, reply_to, claim, &[], by)?;
                 }
                 Request::BindClone { ticket, allocation } => {
                     let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
@@ -284,7 +309,7 @@ impl Broker<'_> {
                         by,
                     )?;
                     active.bound = Some(bound);
-                    respond(socket, reply_to, bound, &[], by)?;
+                    respond(client, reply_to, bound, &[], by)?;
                 }
                 Request::CloneMedia { ticket, allocation } => {
                     let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
@@ -293,7 +318,7 @@ impl Broker<'_> {
                     active.peer.check()?;
                     let (manifest, files) = self.resource.media(&bound, by)?;
                     respond(
-                        socket,
+                        client,
                         reply_to,
                         manifest,
                         &files.each_ref().map(AsFd::as_fd),
@@ -316,9 +341,9 @@ impl Broker<'_> {
                         );
                     }
                     let scope = scope.into();
-                    match self.start(challenge, scope, recovery, sweep, by) {
+                    match self.start(client, challenge, scope, recovery, sweep, by) {
                         Ok((launch, descriptors)) => respond(
-                            socket,
+                            client,
                             reply_to,
                             LaunchReply::Started {
                                 launch: Box::new(launch),
@@ -327,7 +352,7 @@ impl Broker<'_> {
                             by,
                         )?,
                         Err(_) if self.starting.is_none() => respond(
-                            socket,
+                            client,
                             reply_to,
                             LaunchReply::NotSubmitted {
                                 challenge,
@@ -365,7 +390,7 @@ impl Broker<'_> {
                         writer_references_closed: true,
                         observer_drained: true,
                     };
-                    respond(socket, reply_to, reply, &[], by)?;
+                    respond(client, reply_to, reply, &[], by)?;
                 }
                 Request::Prepare {
                     supervisor,
@@ -382,7 +407,7 @@ impl Broker<'_> {
                         activation,
                     };
                     let prepared = self.prepare(ticket, allocation, by)?;
-                    respond(socket, reply_to, prepared, &[], by)?;
+                    respond(client, reply_to, prepared, &[], by)?;
                 }
                 Request::Bind {
                     supervisor,
@@ -397,8 +422,8 @@ impl Broker<'_> {
                         scope,
                         activation,
                     };
-                    self.bind(ticket, by)?;
-                    respond(socket, reply_to, ticket, &[], by)?;
+                    self.bind(client, ticket, by)?;
+                    respond(client, reply_to, ticket, &[], by)?;
                 }
             }
         }
@@ -406,6 +431,7 @@ impl Broker<'_> {
 
     fn start(
         &mut self,
+        client: &Client,
         challenge: Id,
         scope: ClaimScope,
         activation: Option<effect_wire::Activation>,
@@ -453,6 +479,7 @@ impl Broker<'_> {
         )?;
         bind(&listener, &manager::bootstrap_address(scope.id)?)?;
         listen(&listener, 8)?;
+        client.check(self.supervisor.invocation, by)?;
         self.starting = Some(enrolled.unit.clone());
         writer_manager_systemctl(WriterManagerJob::Start(&self.exclusive), &enrolled.unit, by)?;
         let running = unit(&enrolled.unit, by)?;
@@ -492,7 +519,7 @@ impl Broker<'_> {
         .chain(runtime.iter().map(AsFd::as_fd))
         .chain(self.eligibility.iter().map(observer::Reader::descriptor))
         .collect::<Vec<_>>();
-        manager::send_record(&startup, &record, &inputs, by)?;
+        client.grant(&startup, &record, &inputs, by)?;
         let descriptors = [
             anchor,
             cgroup.try_clone()?,
@@ -587,12 +614,12 @@ impl Broker<'_> {
         Ok(prepared)
     }
 
-    fn bind(&mut self, ticket: Ticket, by: Instant) -> Result<()> {
+    fn bind(&mut self, client: &Client, ticket: Ticket, by: Instant) -> Result<()> {
         let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
         ensure!(active.ticket == Some(ticket), UNCONFIRMED);
         let descriptors = active.prepared.take().ok_or(UNCONFIRMED)?;
         active.peer.check()?;
-        manager::send_record(&active.provisioning, &ticket, &descriptors.rights(), by)?;
+        client.grant(&active.provisioning, &ticket, &descriptors.rights(), by)?;
         active.peer.check()
     }
 
@@ -698,14 +725,14 @@ fn wait_sweep(by: Instant) -> Result<()> {
 }
 
 fn respond(
-    socket: &impl AsFd,
+    client: &Client,
     (sequence, deadline): (u64, u64),
     message: impl Serialize,
     descriptors: &[BorrowedFd<'_>],
     by: Instant,
 ) -> Result<()> {
-    manager::send_record(
-        socket,
+    client.grant(
+        &client.socket,
         &Control {
             sequence,
             deadline,
@@ -761,4 +788,18 @@ fn manifest() -> Result<(Manifest, File)> {
         );
     }
     Ok((manifest, file))
+}
+
+#[cfg(test)]
+#[test]
+fn writer_manager_refuses_a_supervisor_socket_on_stdin() {
+    let (socket, _) = rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    assert!(require_null(&socket).is_err());
+    require_null(&File::open("/dev/null").unwrap()).unwrap();
 }

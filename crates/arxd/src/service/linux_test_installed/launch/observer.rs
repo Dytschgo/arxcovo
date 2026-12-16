@@ -136,6 +136,30 @@ impl EligibilitySource for Reader {
     }
 }
 
+/// Real sealed cell with a test unit revision, for the cross-process manager test.
+#[cfg(test)]
+pub(crate) fn fixture(invocation: [u8; 16]) -> Result<(Record, OwnedFd)> {
+    let word = eligibility::encode(eligibility::Snapshot {
+        revision: 1,
+        state: eligibility::State::Eligible,
+    })
+    .context("snapshot")?;
+    let cell = launch_uapi::SealedCell::create(CellKind::Eligibility, word)?;
+    Ok((
+        Record::Published {
+            main: std::process::id(),
+            binding: Binding {
+                invocation,
+                boot: boot_id()?,
+                unit_revision: [3; 32],
+                main_start: super::own_start_ticks()?,
+            },
+            identity: cell.identity()?,
+        },
+        cell.open_read_only()?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

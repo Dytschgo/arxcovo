@@ -88,7 +88,7 @@ pub(crate) fn observer_entry(args: &[OsString]) -> Option<i32> {
 
 fn run() -> Result<()> {
     let credentials = current_writer()?;
-    let control = Activation::open()?;
+    let control = Activation::observer()?;
     let by = Instant::now() + TIMEOUT;
     let [manifest, view, key, socket] = control.request(Role::QuotaObserver, by)?;
     let grant: Grant = serde_json::from_slice(&sealed_bytes(&manifest, 16384)?)?;

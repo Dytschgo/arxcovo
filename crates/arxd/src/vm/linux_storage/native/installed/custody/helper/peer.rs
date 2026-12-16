@@ -30,7 +30,7 @@ pub(super) struct ProcessImage {
 
 pub(super) struct LivePeer {
     pub(super) credentials: UCred,
-    pidfd: OwnedFd,
+    pub(super) pidfd: OwnedFd,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -141,6 +141,20 @@ impl LivePeer {
         ensure!(expected == observed, UNCONFIRMED);
         live.check()?;
         Ok(live)
+    }
+
+    /// Keep the kernel handle from connect, even if the numeric PID is reused.
+    pub(super) fn from_socket(socket: &impl AsFd, credentials: UCred) -> Result<Self> {
+        use arxcovo_b1::net;
+        let pidfd = net::peer_pidfd(socket)?;
+        let named = pidfd_open(credentials.pid, PidfdFlags::NONBLOCK)?;
+        ensure!(
+            net::pidfd_identity(&pidfd)? == net::pidfd_identity(&named)?,
+            UNCONFIRMED
+        );
+        let peer = Self { credentials, pidfd };
+        peer.check()?;
+        Ok(peer)
     }
 
     pub(super) fn pin(credentials: UCred) -> Result<Self> {
