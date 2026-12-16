@@ -243,6 +243,8 @@ pub(super) fn assert_pins(got: &Stage) {
                 qualifier_closure,
                 guest_closure,
                 launch_closure,
+                p0_manager,
+                writer_manager,
             },
         golden,
         storage:
@@ -300,6 +302,8 @@ pub(super) fn assert_pins(got: &Stage) {
         (qualifier_closure.0, guest_closure.0),
         ([0xa9; 32], [0xaa; 32])
     );
+    assert_eq!(p0_manager.values(), ([ARXD; 32], 16));
+    assert_eq!(writer_manager.values(), ([ARXD; 32], 32));
     assert_eq!(hex::encode(launch_closure.0), closure_hex(B1, ARXD));
     assert_golden(golden);
     assert_eq!(

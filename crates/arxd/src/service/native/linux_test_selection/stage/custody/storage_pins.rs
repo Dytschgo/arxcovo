@@ -20,6 +20,8 @@ impl PrivateStage {
             incarnation: b.incarnation.0,
         };
         StageCustodyPins {
+            p0_manager: self.0.host_pins.assets.p0_manager.values(),
+            writer_manager: self.0.host_pins.assets.writer_manager.values(),
             workspace_path: self.candidate().paths().0.into(),
             outer_path: self.storage_roles().0.into(),
             authority_revision: p.authority_revision.0,

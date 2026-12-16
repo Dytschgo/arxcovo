@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod census;
+pub(super) mod channel;
+use channel::{Connection, Endpoint};
 mod observer;
 pub(crate) use observer::observer_entry;
 
@@ -29,12 +31,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     num::NonZeroU64,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Each private unit gets a connected root manager endpoint on standard input.
+// Empty after the sole P0 attempt, including on failure. Never reconnect.
+static LAUNCH: OnceLock<Mutex<Option<(Connection, Id)>>> = OnceLock::new();
+
 /// Bind every response to the live kernel peer, unit invocation and a fresh nonce.
 struct Activation {
     socket: OwnedFd,
@@ -53,27 +58,79 @@ struct Request {
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Role {
+pub(super) enum Role {
     Storage,
     Census,
     QuotaObserver,
 }
 
 impl Activation {
-    fn open() -> Result<Self> {
-        let stdin = std::io::stdin();
-        let fd = stdin.as_fd();
-        let peer = manager::root_peer(&fd)?;
-        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
-        let socket = fd.try_clone_to_owned()?;
+    fn invocation() -> Result<Id> {
         let mut invocation = [0; 16];
         hex::decode_to_slice(std::env::var("INVOCATION_ID")?, &mut invocation)?;
         ensure!(invocation != [0; 16], UNCONFIRMED);
+        Ok(invocation)
+    }
+
+    fn open() -> Result<(Connection, Id)> {
+        ensure!(
+            rustix::thread::gettid() == rustix::process::getpid(),
+            UNCONFIRMED
+        );
+        let invocation = Self::invocation()?;
+        let connection = Connection::open(Endpoint::P0, None, Instant::now() + TIMEOUT)?;
+        Ok((connection, invocation))
+    }
+
+    fn resume(pins: &StageCustodyPins, by: Instant) -> Result<Self> {
+        let (connection, invocation) = LAUNCH
+            .get()
+            .ok_or(UNCONFIRMED)?
+            .lock()
+            .map_err(|_| UNCONFIRMED)?
+            .take()
+            .ok_or(UNCONFIRMED)?;
+        ensure!(
+            crate::service::linux_test_installed::launch::installed_launch_port().is_some(),
+            UNCONFIRMED
+        );
+        let (socket, peer) = connection.resume(pins.p0_manager, by)?;
         Ok(Self {
             socket,
             peer,
             invocation,
         })
+    }
+
+    // Only the quota observer receives a connected endpoint on stdin.
+    fn observer() -> Result<Self> {
+        let stdin = std::io::stdin();
+        let fd = stdin.as_fd();
+        let peer = manager::root_peer(&fd)?;
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
+        let socket = fd.try_clone_to_owned()?;
+        let invocation = Self::invocation()?;
+        Ok(Self {
+            socket,
+            peer,
+            invocation,
+        })
+    }
+
+    fn storage(&self, runtime: bool, by: Instant) -> Result<(Vec<OwnedFd>, OwnedFd)> {
+        let mut descriptors: Vec<_> = if runtime {
+            self.request::<11>(Role::Storage, by)?.into()
+        } else {
+            self.request::<10>(Role::Storage, by)?.into()
+        };
+        let record = descriptors.pop().ok_or(UNCONFIRMED)?;
+        ensure!(
+            descriptors.iter().all(|fd| rustix::fs::fstat(fd)
+                .is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode)
+                    != rustix::fs::FileType::Socket)),
+            UNCONFIRMED
+        );
+        Ok((descriptors, record))
     }
 
     fn request<const N: usize>(&self, role: Role, by: Instant) -> Result<[OwnedFd; N]> {
@@ -89,6 +146,25 @@ impl Activation {
         ensure!(echo == request, UNCONFIRMED);
         Ok(rights)
     }
+}
+
+// Reject the legacy writer socket even when its count aliases the new
+// runtime shape. The full identity checks still run in Held::open.
+fn check_roles(descriptors: &[OwnedFd], runtime: bool) -> Result<()> {
+    use rustix::fs::{self, FileType};
+    ensure!(descriptors.len() == 9 + usize::from(runtime), UNCONFIRMED);
+    for (index, fd) in descriptors.iter().enumerate() {
+        let expected = match index {
+            4 | 5 => FileType::RegularFile,
+            7 => FileType::BlockDevice,
+            _ => FileType::Directory,
+        };
+        ensure!(
+            FileType::from_raw_mode(fs::fstat(fd)?.st_mode) == expected,
+            UNCONFIRMED
+        );
+    }
+    Ok(())
 }
 
 /// Independently provisioned boot and hard bound, in a sealed read-only record.
@@ -112,7 +188,13 @@ impl HostStorageProducers {
     /// endpoint and invocation. This consumes no packet or stage. P0 still
     /// authenticates the endpoint again and verifies every role and pin.
     pub(crate) fn launch_capable() -> bool {
-        Activation::open().is_ok()
+        let mut eligible = false;
+        LAUNCH.get_or_init(|| {
+            let connection = Activation::open().ok();
+            eligible = connection.is_some();
+            Mutex::new(connection)
+        });
+        eligible
     }
 
     pub(crate) fn stock(
@@ -120,36 +202,32 @@ impl HostStorageProducers {
         pins: &StageCustodyPins,
         runtime: bool,
     ) -> Option<(ManagerStorageRoles, Self)> {
-        let activation = Activation::open().ok()?;
-        Self::import(activation, profile, pins, runtime).ok()
+        Self::import(profile, pins, runtime).ok()
     }
 
     fn import(
-        activation: Activation,
         profile: &ProfilePins,
         pins: &StageCustodyPins,
         runtime: bool,
     ) -> Result<(ManagerStorageRoles, Self)> {
         let by = Instant::now() + TIMEOUT;
+        let activation = Activation::resume(pins, by)?;
         let checked = StorageProfile::from_pins(profile).map_err(|_| UNCONFIRMED)?;
         ensure!(activation.invocation == profile.invocation, UNCONFIRMED);
-        // Nine roles in ManagerDescriptors order, optional runtime, writer
-        // manager, then the independently provisioned sealed bound.
-        let mut descriptors: Vec<OwnedFd> = if runtime {
-            activation.request::<12>(Role::Storage, by)?.into()
-        } else {
-            activation.request::<11>(Role::Storage, by)?.into()
-        };
-        let record = descriptors.pop().ok_or(UNCONFIRMED)?;
-        let writer_manager = descriptors.pop().ok_or(UNCONFIRMED)?;
+        let (descriptors, record) = activation.storage(runtime, by)?;
+        check_roles(&descriptors, runtime)?;
         let bound: Bound = serde_json::from_slice(&sealed_bytes(&record, 16_384)?)?;
         ensure!(
-            bound.authority_revision == pins.authority_revision && bound.boot == profile.boot,
+            bound.authority_revision == pins.authority_revision
+                && bound.boot == profile.boot
+                && bound.revision == pins.hard_bound_revision
+                && bound.bytes == pins.hard_bound_bytes,
             UNCONFIRMED
         );
-        let manager_peer = manager::root_peer(&writer_manager)?;
-        manager::send_eligibility(&writer_manager, by)?;
-        manager_peer.check()?;
+        let writer = Connection::open(Endpoint::Writer, Some(pins.writer_manager), by)?;
+        manager::send_eligibility(&writer.socket, writer.peer, activation.invocation, by)?;
+        activation.peer.check()?;
+        let writer_manager = writer.socket;
         let provisioning = LiveProvisioning {
             boot: bound.boot,
             hard_bound: Some(HardBound {
@@ -177,7 +255,12 @@ impl HostStorageProducers {
             pins.authority_revision,
             descriptors[8].try_clone()?,
             quota_pin,
-            move || census::observe(&activation, &roots, owner).map_err(|_| UNKNOWN),
+            move || {
+                census::observe(&activation, &roots, owner).map_err(|_| {
+                    let _ = rustix::net::shutdown(&activation.socket, rustix::net::Shutdown::Both);
+                    UNKNOWN
+                })
+            },
         )
         .map_err(|_| UNCONFIRMED)?;
         ensure!(Instant::now() < by, UNCONFIRMED);

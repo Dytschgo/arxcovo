@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::Cell,
     os::fd::{AsFd, OwnedFd},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -271,15 +271,68 @@ pub(super) fn bootstrap_address(scope: Id) -> Result<SocketAddrUnix> {
     Ok(SocketAddrUnix::new_abstract_name(name.as_bytes())?)
 }
 
+/// The custody facade carries only an OwnedFd across P0/P1. Keep the
+/// original pidfd and kernel socket cookie here for the single handoff.
+static DIRECT: Handoff = Handoff(Mutex::new(None));
+
+#[derive(Default)]
+pub(super) struct Handoff(Mutex<Option<(u64, Id, peer::LivePeer)>>);
+
+impl Handoff {
+    pub(super) fn remember(
+        &self,
+        socket: &OwnedFd,
+        invocation: Id,
+        peer: peer::LivePeer,
+    ) -> Result<()> {
+        peer.check()?;
+        let mut slot = self.0.lock().map_err(|_| UNCONFIRMED)?;
+        ensure!(
+            slot.is_none()
+                && invocation != [0; 16]
+                && sockopt::socket_peercred(socket)? == peer.credentials,
+            UNCONFIRMED
+        );
+        *slot = Some((sockopt::socket_cookie(socket)?, invocation, peer));
+        Ok(())
+    }
+
+    pub(super) fn take(&self, socket: OwnedFd, invocation: Id) -> Result<ManagerPort> {
+        let (cookie, bound, peer) = self
+            .0
+            .lock()
+            .map_err(|_| UNCONFIRMED)?
+            .take()
+            .ok_or(UNCONFIRMED)?;
+        ensure!(
+            bound == invocation
+                && sockopt::socket_cookie(&socket)? == cookie
+                && sockopt::socket_peercred(&socket)? == peer.credentials,
+            UNCONFIRMED
+        );
+        peer.check()?;
+        Ok(ManagerPort {
+            socket,
+            peer: Arc::new(peer),
+            invocation,
+            failed: Cell::new(false),
+            sequence: Cell::new(0),
+        })
+    }
+}
+
 /// First packet on the authenticated manager port, before writer requests.
-pub(super) fn send_eligibility(socket: &impl AsFd, by: Instant) -> Result<()> {
+pub(super) fn send_eligibility(
+    socket: &OwnedFd,
+    peer: peer::LivePeer,
+    invocation: Id,
+    by: Instant,
+) -> Result<()> {
     let (record, reader) = crate::service::linux_test_installed::launch::observer::export()?;
-    send_record(
-        socket,
-        &record,
-        reader.as_ref().map(AsFd::as_fd).as_slice(),
-        by,
-    )
+    let reader = reader.ok_or(UNCONFIRMED)?;
+    peer.check()?;
+    send_record(socket, &record, &[reader.as_fd()], by)?;
+    DIRECT.remember(socket, invocation, peer)
 }
 
 pub(super) fn send_record<T: Serialize>(
@@ -295,15 +348,7 @@ pub(super) fn send_record<T: Serialize>(
 
 impl ManagerPort {
     pub(in crate::vm::linux_storage) fn new(socket: OwnedFd, invocation: Id) -> Result<Self> {
-        ensure!(invocation != [0; 16], UNCONFIRMED);
-        let peer = root_peer(&socket)?;
-        Ok(Self {
-            socket,
-            peer: Arc::new(peer),
-            invocation,
-            failed: Cell::new(false),
-            sequence: Cell::new(0),
-        })
+        DIRECT.take(socket, invocation)
     }
 
     fn call<T: DeserializeOwned, const N: usize>(
