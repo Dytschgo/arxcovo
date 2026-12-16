@@ -81,13 +81,16 @@ hosted CI or in-process fixtures.
   to open. One code gate remains
   ([the only open pre-Step-5 code gate](linux-test-step5-checklist.md#the-only-open-pre-step-5-code-gate)):
   the D2-2 launch in place of `require_actor_launch()` with `registered_pair()`,
-  the B2 readiness join `join_issuer_ready()`, and `PUBLICATION_CLOSED` with the
-  ADR 0101 "Shipping credential history before deployment" row, awaiting an
-  owner decision. Step 5 then re-assesses the 3c-1 findings
+  the B2 readiness join `join_issuer_ready()`, and the deployment-side shipping
+  credential-history pin verifier in place of unconditional `PUBLICATION_CLOSED`
+  (owner decision 2026-12-16, Option 2: keep the check; wire the verifier and
+  launch/join in Step 5, and produce the shipping trace on Sentinel under Path A
+  in Step 6 before TEST opens). Step 5 then re-assesses the 3c-1 findings
   [A1, A2 and B1](linux-test-step5-checklist.md#3-mandatory-re-assessment-step-3c-1-fix-8-a1-a2-and-b1)
   (B1 is the fix 8 item, not the actor attestor; the tests exist, the
   disposition stays with Step 5). Step 6 carries the v5 package, the
-  Path A hold (`systemd`, `systemd-libs`, `filesystem`) and `LH-07`/`LH-08`.
+  Path A hold (`systemd`, `systemd-libs`, `filesystem`), the Sentinel shipping
+  trace before TEST opens, and `LH-07`/`LH-08`.
   A Step 5 pass leaves every installed Linux host, KVM, Sentinel, LH-07 and
   LH-08 path **unverified on real hardware**.
 - **Stock storage producers landed in #1008 and are unexercised on hardware.**
