@@ -21,14 +21,27 @@ def diagnostic(kind, value, trace):
 
 
 sys.excepthook = diagnostic
-for parent in ["/", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue", "/dev",
-               "/run", "/etc", "/var/lib", root, "/run/arxcovo/installed/guest-export"]:
+masked = ("/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue")
+readonly = ("/", "/dev", "/run", "/etc", "/var", "/var/lib", root,
+            "/etc/arxcovo", "/run/arxcovo", "/run/arxcovo/installed",
+            "/run/arxcovo/installed/guest-export", "/usr/lib/arxcovo/test-assets",
+            "/srv", "/srv/test/guest-observe", "/srv/outer/guest-observe")
+for parent in (*masked, *readonly):
+    path = Path(parent) / "arxcovo-denied"
     try:
-        with (Path(parent) / "arxcovo-denied").open("xb"):
-            raise RuntimeError("write escaped")
+        with path.open("xb"):
+            raise RuntimeError(f"write escaped: {path}")
     except OSError as error:
         if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
             raise
+
+# A DAC refusal alone does not establish a read-only mount. Check the
+# namespace seen by this process, including the procfs and sysfs views.
+for parent in (*readonly, "/proc", "/sys", "/sys/fs/cgroup"):
+    if not os.statvfs(parent).f_flag & os.ST_RDONLY:
+        raise RuntimeError(f"writable mount: {parent}")
+if os.statvfs(guest).f_flag & os.ST_RDONLY:
+    raise RuntimeError(f"publication mount is read-only: {guest}")
 
 for name in ["layout", "journal.sqlite", "key", "/run/arxcovo/installed/service/actor.sock"]:
     if (root / name).exists():

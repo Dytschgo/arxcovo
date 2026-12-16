@@ -22,6 +22,8 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
 PrivateMounts=yes
+# Keep later writable host submounts out of this namespace.
+MountFlags=private
 PrivateTmp=no
 ProtectSystem=strict
 ProtectHome=yes
@@ -40,11 +42,19 @@ DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
 DeviceAllow=char-input r
 InaccessiblePaths=/tmp /var/tmp /dev/shm /dev/mqueue -/etc/ssl/private -/etc/ssh -/etc/shadow -/etc/gshadow
-ReadOnlyPaths=/dev /run /sys/fs/cgroup /usr/lib/arxcovo/test-assets
-TemporaryFileSystem=/var/lib/arxcovo:ro /etc/arxcovo:ro /run/arxcovo:ro /srv:ro
-BindPaths=/var/lib/arxcovo/guest
+# Give the API filesystems and the parents of the private views explicit
+# read-only mounts. Keep the inaccessible children masked inside those mounts.
+ReadOnlyPaths=/ /proc /sys /sys/fs/cgroup /dev /run /etc /var/lib /usr/lib/arxcovo/test-assets
+BindReadOnlyPaths=/dev /run:/run:norbind /etc /var/lib
+TemporaryFileSystem=/var/lib/arxcovo:ro,mode=0555,nosuid,nodev,noexec
+TemporaryFileSystem=/etc/arxcovo:ro,mode=0555,nosuid,nodev,noexec
+TemporaryFileSystem=/run/arxcovo:ro,mode=0555,nosuid,nodev,noexec
+TemporaryFileSystem=/srv:ro,mode=0555,nosuid,nodev,noexec
+# Only the guest directory may carry writes back to the host. Never import
+# submounts beneath either the publication or the export directory.
+BindPaths=/var/lib/arxcovo/guest:/var/lib/arxcovo/guest:norbind
 ReadWritePaths=/var/lib/arxcovo/guest
-BindReadOnlyPaths=/run/arxcovo/installed/guest-export
+BindReadOnlyPaths=/run/arxcovo/installed/guest-export:/run/arxcovo/installed/guest-export:norbind
 BindReadOnlyPaths=/etc/arxcovo/linux-test-candidate.json /etc/arxcovo/linux-test-distribution.json /etc/arxcovo/linux-test-host.json /etc/arxcovo/linux-test-release.json /etc/arxcovo/linux-test-preparation.json
 BindReadOnlyPaths=/etc/arxcovo/guest-resolv.conf:/etc/resolv.conf
 BindReadOnlyPaths=/srv/test/guest-observe /srv/outer/guest-observe
