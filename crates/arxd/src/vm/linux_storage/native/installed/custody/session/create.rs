@@ -4,6 +4,7 @@
 mod stage;
 #[cfg(test)]
 mod tests;
+pub(super) mod turnover;
 use super::{
     super::journal::GrantRecord,
     Allocation, ClaimScope, CloneGrantSource, Custody, PublishedWriter, Selection, Session,
@@ -12,6 +13,7 @@ use super::{
     no_open_attempt,
 };
 use crate::{
+    service::linux_test_installed::runtime::CreateAuthority,
     store::vm::{
         VmStore,
         installed_linux::{
@@ -68,6 +70,7 @@ impl Custody<'_> {
         &mut self,
         session: &mut Session,
         input: Input,
+        authority: &CreateAuthority,
         by: Instant,
     ) -> Result<Arc<Admission>> {
         let gate = self.store.storage_admission()?;
@@ -87,6 +90,8 @@ impl Custody<'_> {
         })?;
         let mut selected = None;
         for index in 0..16 {
+            // Discovery can block. Never carry the release locks into it.
+            drop(authority.hold(None, by)?);
             let Some(scope) = self.manager.claim_scope(index, by)? else {
                 break;
             };
@@ -104,8 +109,9 @@ impl Custody<'_> {
             allocation: None,
         };
         if session.target != target || self.slot.is_vacant() {
-            self.published.withdraw(None, by)?;
-            *session = self.activate(target, None, Selection::Admission, by, None)?;
+            let turnover =
+                turnover::Turnover::withdraw(self.published, session.binding, authority, by)?;
+            *session = self.activate(target, None, Selection::Admission(&turnover), by, None)?;
         }
         let grant = self
             .store
@@ -129,10 +135,15 @@ impl Custody<'_> {
             owner: None,
             prepared: None,
         };
+        // Reused writers bypass turnover. Fence their probe too, including the
+        // final socket send after waiting for writability. No SQLite lock spans IPC.
+        let _held = authority.hold(None, by)?;
         ensure!(
             self.slot
                 .current_mut()?
-                .perform(session.activation, work, None, by)?
+                .perform_guarded(session.activation, work, None, by, || {
+                    authority.check_open(by)
+                })?
                 == Reply::Complete,
             UNCONFIRMED
         );
