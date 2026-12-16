@@ -643,12 +643,64 @@ fn post_ack_retirement_wins_over_queued_traffic_and_success_preserves_the_frame(
         if let Some(socket) = peers.get(lost) {
             socket.shutdown(std::net::Shutdown::Both).unwrap();
         }
-        let result = join_issuer_ready(request.as_fd(), control.as_fd(), authority.as_fd());
+        let result = join_issuer_ready(
+            request.as_fd(),
+            control.as_fd(),
+            authority.as_fd(),
+            &Latch::default(),
+            later(),
+        );
         assert_eq!(result.is_ok(), lost == 3);
         if result.is_ok() {
             let mut bytes = [0; 5];
             request.read_exact(&mut bytes).unwrap();
             assert_eq!(&bytes, b"first");
         }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[test]
+fn post_ack_silent_supervisor_expires_and_revocation_wins_even_with_data() {
+    use std::{io::Write, os::fd::AsFd, os::unix::net::UnixStream};
+
+    struct RevokeAfterFirstRead(AtomicBool);
+    impl Revocation for RevokeAfterFirstRead {
+        fn revoked(&self) -> bool {
+            self.0.swap(true, Ordering::SeqCst)
+        }
+    }
+
+    let (request, mut tx) = UnixStream::pair().unwrap();
+    let (control, _control_tx) = UnixStream::pair().unwrap();
+    let (authority, _auth_tx) = UnixStream::pair().unwrap();
+    let refusal = |revocation: &dyn Revocation, until| {
+        join_issuer_ready(
+            request.as_fd(),
+            control.as_fd(),
+            authority.as_fd(),
+            revocation,
+            until,
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let until = Instant::now() + Duration::from_millis(10);
+    assert_eq!(
+        refusal(&Latch::default(), until),
+        "issuer-ready join expired"
+    );
+    assert!(Instant::now() >= until);
+    for queued in [false, true] {
+        if queued {
+            tx.write_all(b"first").unwrap();
+        }
+        let revoked = RevokeAfterFirstRead(AtomicBool::new(false));
+        assert_eq!(refusal(&revoked, later()), "issuer-ready link revoked");
     }
 }

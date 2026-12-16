@@ -679,7 +679,8 @@ pub(crate) fn supervisor_pins(status: &str) -> Option<(String, u64)> {
 
 /// Wait without consuming a byte or starting a worker. Only the supervisor
 /// can send the first normal frame, after publication. A failed P3 or shipping
-/// check shuts down the lanes. Hangup wins even with queued data.
+/// check shuts down the lanes. Hangup, revocation and expiry win even with
+/// queued data. The generation has no pollable fd, so sample it between waits.
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -690,17 +691,27 @@ pub(crate) fn join_issuer_ready(
     request: std::os::fd::BorrowedFd<'_>,
     control: std::os::fd::BorrowedFd<'_>,
     authority: std::os::fd::BorrowedFd<'_>,
+    revocation: &dyn Revocation,
+    until: Instant,
 ) -> anyhow::Result<()> {
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let remaining = || -> anyhow::Result<Duration> {
+        anyhow::ensure!(!revocation.revoked(), "issuer-ready link revoked");
+        let left = until.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!left.is_zero(), "issuer-ready join expired");
+        Ok(left)
+    };
     let mut lanes = [request, control, authority]
         .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN | PollFlags::RDHUP));
     loop {
-        match poll(&mut lanes, None) {
+        let slice = Timespec::try_from(remaining()?.min(Duration::from_millis(100)))?;
+        match poll(&mut lanes, Some(&slice)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
             Ok(_) => break,
-            Err(rustix::io::Errno::INTR) => {}
             Err(error) => return Err(error.into()),
         }
     }
+    remaining()?;
     anyhow::ensure!(
         lanes[2].revents().is_empty()
             && lanes[..2]

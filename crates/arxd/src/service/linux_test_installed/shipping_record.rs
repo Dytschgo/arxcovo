@@ -3,13 +3,15 @@
 //! Its digest binds the contents, not the author. No service path writes this file.
 //!
 //! v1 JSON uses exact-width lowercase hex. The record hash is SHA-256 of DOMAIN,
-//! then raw arxd, B1, closure, environment and workload digests in order, then
+//! then raw arxd, B1, closure, environment, workload, network and hierarchy digests, then
 //! the generation as u64 big endian. The domain fixes version and provenance.
 #![forbid(unsafe_code)]
 
 use super::{filesystem, launch};
 use crate::service::{
-    launch::LaunchPins, owner_cli::linux_test::NonzeroHex, release_manifest::Digest,
+    native::PrivateStage,
+    owner_cli::linux_test::NonzeroHex,
+    release_manifest::{Digest, Verified},
 };
 use anyhow::{Context, Result, ensure};
 use arx_entry::pins;
@@ -51,6 +53,8 @@ struct Pins {
     launch_closure: NonzeroHex<32>,
     environment: NonzeroHex<32>,
     workload_policy: NonzeroHex<32>,
+    network_policy: NonzeroHex<32>,
+    hierarchy_policy: NonzeroHex<32>,
     policy_generation: u64,
 }
 
@@ -64,6 +68,8 @@ impl Pins {
             &self.launch_closure,
             &self.environment,
             &self.workload_policy,
+            &self.network_policy,
+            &self.hierarchy_policy,
         ] {
             hash.update(field.as_bytes());
         }
@@ -98,13 +104,28 @@ pub(super) fn environment() -> Option<Digest> {
     )
 }
 
-pub(super) fn verify(
+pub(super) fn verify_installed(directory: &Path, stage: &PrivateStage) -> Result<()> {
+    verify(
+        directory,
+        stage,
+        launch::shipping_profile()?,
+        filesystem::root_ancestry,
+        read,
+        filesystem::verify_ancestry,
+    )
+}
+
+// Tests replace only the installed activation and root-owned filesystem observations.
+fn verify(
     directory: &Path,
-    pins: LaunchPins,
-    policy: Digest,
-    generation: u64,
+    stage: &PrivateStage,
+    (release, environment): (Verified, Digest),
+    ancestry: impl FnOnce(&Path) -> Result<Vec<File>>,
+    read_record: impl FnOnce(&File) -> Result<Vec<u8>>,
+    recheck: impl FnOnce(&Path, &[File]) -> Result<()>,
 ) -> Result<()> {
-    let (release, environment) = launch::shipping_profile()?;
+    let pins = stage.launch();
+    let (workload, network, hierarchy) = stage.policy();
     ensure!(
         pins.matches_release(&release.manifest),
         "shipping release mismatch"
@@ -115,15 +136,17 @@ pub(super) fn verify(
         arxcovo_b1: field(release.manifest.b1)?,
         launch_closure: field(pins.launch_closure)?,
         environment: field(environment)?,
-        workload_policy: field(policy)?,
-        policy_generation: generation,
+        workload_policy: field(workload)?,
+        network_policy: field(network)?,
+        hierarchy_policy: field(hierarchy)?,
+        policy_generation: stage.host().1,
     };
-    let ancestry = filesystem::root_ancestry(directory)?;
+    let ancestry = ancestry(directory)?;
     let parent = ancestry.last().context("stage directory")?;
     fs::flock(parent, fs::FlockOperation::NonBlockingLockShared)?;
-    let bytes = read(parent)?;
+    let bytes = read_record(parent)?;
     publication_gate(&bytes, &expected)?;
-    filesystem::verify_ancestry(directory, &ancestry)
+    recheck(directory, &ancestry)
 }
 
 fn publication_gate(bytes: &[u8], expected: &Pins) -> Result<()> {
@@ -149,18 +172,21 @@ fn trusted(uid: u32, gid: u32, mode: u32) -> bool {
     (uid, gid) == (0, 0) && matches!(mode & 0o7777, 0o400 | 0o440)
 }
 
-fn stamp(meta: &Metadata) -> Result<(u64, i64, i64)> {
-    ensure!(
-        meta.is_file()
-            && meta.nlink() == 1
-            && trusted(meta.uid(), meta.gid(), meta.mode())
-            && (1..=MAX).contains(&meta.len()),
-        "shipping file metadata"
-    );
-    Ok((meta.len(), meta.ctime(), meta.ctime_nsec()))
+pub(super) fn read(parent: &File) -> Result<Vec<u8>> {
+    read_checked(parent, trusted)
 }
 
-pub(super) fn read(parent: &File) -> Result<Vec<u8>> {
+fn read_checked(parent: &File, protected: impl Fn(u32, u32, u32) -> bool) -> Result<Vec<u8>> {
+    let stamp = |meta: &Metadata| -> Result<_> {
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && protected(meta.uid(), meta.gid(), meta.mode())
+                && (1..=MAX).contains(&meta.len()),
+            "shipping file metadata"
+        );
+        Ok((meta.len(), meta.ctime(), meta.ctime_nsec()))
+    };
     let file = File::from(fs::openat2(
         parent,
         NAME,
@@ -185,17 +211,21 @@ mod tests {
     use serde_json::{Value, json};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    // The stage v3 fixture, encoded independently of the verifier's field mapping.
     fn pins() -> Pins {
-        let launch = crate::service::linux_test_installed::witness::tests::launch_pins();
+        let (arxd, b1) = ([0xe4; 32], [0xab; 32]);
+        let closure = crate::service::launch::closure::launch_closure(&b1, &arxd);
         Pins {
-            arxd: NonzeroHex::from_bytes(launch.arxd).unwrap(),
-            arxcovo_b1: NonzeroHex::from_bytes(launch.b1_attestor.sha256).unwrap(),
-            launch_closure: NonzeroHex::from_bytes(launch.launch_closure).unwrap(),
+            arxd: NonzeroHex::from_bytes(arxd).unwrap(),
+            arxcovo_b1: NonzeroHex::from_bytes(b1).unwrap(),
+            launch_closure: NonzeroHex::from_bytes(closure).unwrap(),
             environment: NonzeroHex::from_bytes(
                 profile(b"en_US.UTF-8", b"/usr/local/sbin:/usr/local/bin:/usr/bin").unwrap(),
             )
             .unwrap(),
-            workload_policy: NonzeroHex::from_bytes([5; 32]).unwrap(),
+            workload_policy: NonzeroHex::from_bytes([0xc1; 32]).unwrap(),
+            network_policy: NonzeroHex::from_bytes([0xc2; 32]).unwrap(),
+            hierarchy_policy: NonzeroHex::from_bytes([0xc3; 32]).unwrap(),
             policy_generation: 7,
         }
     }
@@ -211,7 +241,7 @@ mod tests {
             |value: &Value| publication_gate(&serde_json::to_vec(value).unwrap(), &expected);
         check(&record(&expected)).unwrap();
         // Recompute a valid digest for each distinct, wrong deployment.
-        for index in 0..6 {
+        for index in 0..8 {
             let mut other = expected.clone();
             let wrong = NonzeroHex::from_bytes([0xed; 32]).unwrap();
             match index {
@@ -220,20 +250,17 @@ mod tests {
                 2 => other.launch_closure = wrong,
                 3 => other.environment = wrong,
                 4 => other.workload_policy = wrong,
+                5 => other.network_policy = wrong,
+                6 => other.hierarchy_policy = wrong,
                 _ => other.policy_generation += 1,
             }
+            assert_ne!(other.digest(), expected.digest(), "unbound pin {index}");
             assert!(check(&record(&other)).is_err(), "pin {index}");
         }
         for (key, value) in [
             ("version", json!(2)),
             ("provenance", json!("ci_fixture")),
             ("fixture", json!(true)),
-            (
-                "digest",
-                json!(hex::encode(Sha256::digest(
-                    b"arxcovo CI fixture credential history v1"
-                ))),
-            ),
         ] {
             let mut wrong = record(&expected);
             wrong[key] = value;
@@ -242,10 +269,98 @@ mod tests {
         let mut extra = record(&expected);
         extra["pins"]["unknown"] = json!(1);
         assert!(check(&extra).is_err());
+        for key in ["network_policy", "hierarchy_policy"] {
+            for invalid in ["00".repeat(32), "AB".repeat(32), "ab".repeat(31)] {
+                let mut wrong = record(&expected);
+                wrong["pins"][key] = json!(invalid);
+                assert!(serde_json::from_value::<Record>(wrong).is_err(), "{key}");
+            }
+        }
         assert!(publication_gate(b"{bad", &expected).is_err());
         let mut bytes = serde_json::to_vec(&record(&expected)).unwrap();
         bytes.resize(16_385, b' ');
         assert!(publication_gate(&bytes, &expected).is_err());
+    }
+
+    #[test]
+    fn verify_binds_the_private_stage_and_refuses_swaps_and_the_ci_domain() {
+        use crate::service::{native::LinuxTestConfigFixture, release_manifest::Manifest};
+
+        let fixture = LinuxTestConfigFixture::new();
+        let stage = fixture.private_stage();
+        let directory = fixture.layout.config().parent().unwrap();
+        let path = directory.join(NAME);
+        let expected = pins();
+        let release = Verified {
+            manifest: Manifest {
+                arxd: *expected.arxd.as_bytes(),
+                b1: *expected.arxcovo_b1.as_bytes(),
+                lookup: [0x10; 32],
+            },
+            release: [0x11; 32],
+        };
+        let check = || {
+            verify(
+                directory,
+                &stage,
+                (release, *expected.environment.as_bytes()),
+                |dir| Ok(vec![File::open(dir)?]),
+                |parent| {
+                    let owner = parent.metadata()?;
+                    read_checked(parent, |uid, gid, mode| {
+                        (uid, gid) == (owner.uid(), owner.gid()) && mode & 0o7777 == 0o400
+                    })
+                },
+                |dir, held| {
+                    let named = dir.metadata()?;
+                    let pinned = held[0].metadata()?;
+                    ensure!((named.dev(), named.ino()) == (pinned.dev(), pinned.ino()));
+                    Ok(())
+                },
+            )
+        };
+        let write = |value: &Value| {
+            let temp = directory.join("next");
+            std::fs::write(&temp, serde_json::to_vec(value).unwrap()).unwrap();
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o400)).unwrap();
+            std::fs::rename(temp, &path).unwrap();
+        };
+        assert!(check().is_err());
+        write(&record(&expected));
+        check().unwrap();
+        let writer = File::open(directory).unwrap();
+        fs::flock(&writer, fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(check().is_err());
+        drop(writer);
+
+        let mut swapped = expected.clone();
+        std::mem::swap(&mut swapped.arxd, &mut swapped.arxcovo_b1);
+        write(&record(&swapped));
+        assert_eq!(check().unwrap_err().to_string(), "shipping pins");
+        let mut swapped = expected.clone();
+        std::mem::swap(&mut swapped.network_policy, &mut swapped.hierarchy_policy);
+        write(&record(&swapped));
+        assert_eq!(check().unwrap_err().to_string(), "shipping pins");
+
+        // Independent v1 encoding. Keep provenance and all pins identical.
+        let digest = |domain: &[u8]| {
+            Sha256::new_with_prefix(domain)
+                .chain_update(release.manifest.arxd)
+                .chain_update(release.manifest.b1)
+                .chain_update(stage.launch().launch_closure)
+                .chain_update(expected.environment.as_bytes())
+                .chain_update([0xc1; 32])
+                .chain_update([0xc2; 32])
+                .chain_update([0xc3; 32])
+                .chain_update(7_u64.to_be_bytes())
+                .finalize()
+        };
+        let mut ci = record(&expected);
+        assert_eq!(ci["digest"], hex::encode(digest(DOMAIN)));
+        let ci_domain = b"arxcovo CI fixture credential history v1\0";
+        ci["digest"] = json!(hex::encode(digest(ci_domain)));
+        write(&ci);
+        assert_eq!(check().unwrap_err().to_string(), "shipping pins");
     }
 
     #[test]

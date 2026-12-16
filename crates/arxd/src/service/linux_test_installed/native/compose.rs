@@ -311,14 +311,8 @@ impl P3Inputs<'_> {
 /// Spend the shipping proof only after a successful P3, before creating
 /// even the grant registry. All errors take the joined-session cleanup path.
 fn publication_gate(deployment: &StagedDeployment) -> Result<()> {
-    let stage = deployment.stage();
-    shipping_record::verify(
-        deployment.stage_directory()?,
-        stage.launch(),
-        stage.policy().0,
-        stage.host().1,
-    )
-    .context(PUBLICATION_CLOSED)
+    shipping_record::verify_installed(deployment.stage_directory()?, deployment.stage())
+        .context(PUBLICATION_CLOSED)
 }
 
 impl P3 {
