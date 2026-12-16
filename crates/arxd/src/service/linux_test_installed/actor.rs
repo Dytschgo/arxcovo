@@ -424,7 +424,7 @@ pub(crate) mod native {
 
     /// The retained actor body. Role 4 enters it only after B1 registration confirmed the
     /// fresh launch ID and published `link` (D2-2 PR C2/C3). After its `issuer-ready`
-    /// acknowledgement the actor still refuses while TEST publication is closed.
+    /// acknowledgement the actor waits for the first published lane traffic.
     pub(crate) fn serve_registered(link: &Arc<dyn LinkAuthority>) -> i32 {
         let Ok(_owner) = own_status().and_then(|s| check_actor_status(&s)) else {
             return EXIT_REFUSED;
@@ -554,7 +554,7 @@ pub(crate) mod native {
     /// connect, the manager included, before any byte, with its original peer pidfd
     /// retained; the control lane must be enrolled into the same session), opens the issuer
     /// under a bounded enrollment-only context, answers `issuer-ready` (records 10–11, C5)
-    /// and refuses while TEST publication is closed, before starting dispatch, guest
+    /// and waits for publication before starting dispatch, guest
     /// custody, the qualifier host or the control reader.
     pub(super) fn serve_on(
         link: &dyn LinkAuthority,
@@ -638,7 +638,9 @@ pub(crate) mod native {
             gid: facts.supervisor.gid,
         };
         phase.answer(&mut ready, supervisor)?;
-        join_issuer_ready()?;
+        join_issuer_ready(stream.as_fd(), control.as_fd(), authority.as_fd())?;
+        link.revalidate(Instant::now() + IO_DEADLINE)?;
+        link.check_pidfd(authority_peer.as_fd())?;
         let issuer = ready.issuer.take().context("issuer not open")?;
         let owner = (
             rustix::process::getuid().as_raw(),

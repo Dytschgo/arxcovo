@@ -103,7 +103,7 @@ impl Entry for Seam {
         self.record("arm");
         !self.deny_monitor
     }
-    fn launch_slot(&self, main: Pid) -> Result<LaunchSlot> {
+    fn launch_slot(&self, main: Pid, _: Verified) -> Result<LaunchSlot> {
         self.record("slot");
         assert_eq!(self.roster()?, [main], "the slot exists before any clone");
         let (done, ended) = sync_channel(1);
@@ -168,9 +168,14 @@ fn a_perf_denial_strips_p8_before_the_clone_and_builds_no_slot() {
 }
 
 #[test]
-fn production_entries_are_never_eligible() {
-    // No environment, argument or feature reaches this: it is the trait's constant.
+fn a_test_process_without_private_activation_has_no_production_slot() {
     assert!(!Kernel.launch_eligible());
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    assert_eq!(require_actor_launch(), Err(LaunchClosed));
 }
 
 #[test]

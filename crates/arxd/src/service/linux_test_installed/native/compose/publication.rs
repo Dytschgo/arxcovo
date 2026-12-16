@@ -220,7 +220,9 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
             joined,
             || {
                 if fault == PUBLICATION_CLOSED {
-                    publication_gate()
+                    shipping_record::read(&std::fs::File::open(tmp.path())?)
+                        .map(drop)
+                        .context(PUBLICATION_CLOSED)
                 } else {
                     Ok(())
                 }

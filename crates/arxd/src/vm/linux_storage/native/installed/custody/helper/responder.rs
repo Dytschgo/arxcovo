@@ -13,6 +13,7 @@ use super::{
     wire,
     worker::Bootstrap,
 };
+use crate::service::linux_test_installed::launch::observer;
 use crate::{
     service::owner_unix::{WriterManagerJob, writer_manager_systemctl},
     vm::{
@@ -167,10 +168,15 @@ fn run() -> Result<()> {
     rustix::io::fcntl_setfd(provisioning, rustix::io::FdFlags::CLOEXEC)?;
     let resource = ResourcePort::from_activation(provisioning)?;
     let supervisor = manager::root_peer(&control)?;
+    let (record, mut fds): (observer::Record, _) =
+        manager::receive_record(&control, &supervisor, 1, Instant::now() + COMMAND)?;
+    let eligibility = record.receive(&mut fds, 0)?;
+    ensure!(fds.is_empty(), UNCONFIRMED);
     let (manifest, exclusive) = manifest()?;
     let executable = installed_executable()?;
     let service = unit(SERVICE_UNIT, Instant::now() + COMMAND)?;
-    let (supervisor_record, supervisor_image) = service.process(&supervisor, &executable, None)?;
+    let (supervisor_record, supervisor_image) =
+        service.process(&supervisor, &executable, None, eligibility.as_ref())?;
     let workspace = resolve_directory(&manifest.workspace, true).map_err(|_| UNCONFIRMED)?;
     super::worker::require_private(&workspace, manifest.owner)?;
     let live = directory_identity(workspace.as_fd()).map_err(|_| UNCONFIRMED)?;
@@ -185,6 +191,7 @@ fn run() -> Result<()> {
         workspace,
         supervisor: supervisor_record,
         supervisor_image,
+        eligibility,
         active: None,
         starting: None,
         swept: false,
@@ -202,6 +209,7 @@ struct Broker<'a> {
     workspace: OwnedFd,
     supervisor: PeerRecord,
     supervisor_image: OwnedFd,
+    eligibility: Option<observer::Reader>,
     active: Option<Active>,
     starting: Option<String>,
     swept: bool,
@@ -453,12 +461,16 @@ impl Broker<'_> {
             ensure!(running.pid == Some(credentials.pid), UNCONFIRMED);
             let process = LivePeer::pin(credentials)?;
             let (boot, image) =
-                running.process(&process, &self.executable, Some((owner, scope.gid)))?;
+                running.process(&process, &self.executable, Some((owner, scope.gid)), None)?;
             Ok((process, boot, image))
         })?;
         let cgroup = running.open_cgroup()?;
         let record = Bootstrap {
-            version: 1,
+            version: 2,
+            eligibility: self
+                .eligibility
+                .as_ref()
+                .map_or(observer::Record::Closed {}, observer::Reader::record),
             challenge,
             helper: boot.invocation,
             supervisor: self.supervisor.clone(),
@@ -478,6 +490,7 @@ impl Broker<'_> {
         ]
         .into_iter()
         .chain(runtime.iter().map(AsFd::as_fd))
+        .chain(self.eligibility.iter().map(observer::Reader::descriptor))
         .collect::<Vec<_>>();
         manager::send_record(&startup, &record, &inputs, by)?;
         let descriptors = [

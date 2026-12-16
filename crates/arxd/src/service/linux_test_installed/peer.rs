@@ -24,9 +24,7 @@
 //! - [`check_actor_peer`] / [`check_supervisor_peer`] are the per-lane role tables.
 //! - [`grant_request`], [`auth_reply`] and [`payload_fault`] fix the `ARXAUTH1` framing
 //!   (33-byte request, 177-byte reply). The child verb stays closed in production.
-//! - [`join_issuer_ready`] always refuses: after C5's `issuer-ready` acknowledgement the
-//!   supervisor's PR D join needs its `attest_accepted` witness, and TEST publication stays
-//!   independently closed.
+//! - The actor waits for ordinary lane traffic after acknowledging issuer readiness.
 //!
 //! The Linux kernel paths (credential-aware streams, the registered pair and link, the
 //! manager query and the self-censuses) live in the `wire` and `registered` children. Every
@@ -679,14 +677,39 @@ pub(crate) fn supervisor_pins(status: &str) -> Option<(String, u64)> {
     ))
 }
 
-/// The actor's side of the closed join: after its `issuer-ready` acknowledgement (C5,
-/// records 10–11) the supervisor joins it with its B2 service witness (PR D), but TEST
-/// publication stays independently closed, so the actor never reaches dispatch, guest or
-/// control workers, the grants registry, the heartbeat or the journal.
-///
-/// # Errors
-///
-/// Always.
-pub(crate) fn join_issuer_ready() -> anyhow::Result<()> {
-    anyhow::bail!(crate::service::launch::issuer_ready::PUBLICATION_CLOSED)
+/// Wait without consuming a byte or starting a worker. Only the supervisor
+/// can send the first normal frame, after publication. A failed P3 or shipping
+/// check shuts down the lanes. Hangup wins even with queued data.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) fn join_issuer_ready(
+    request: std::os::fd::BorrowedFd<'_>,
+    control: std::os::fd::BorrowedFd<'_>,
+    authority: std::os::fd::BorrowedFd<'_>,
+) -> anyhow::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let mut lanes = [request, control, authority]
+        .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN | PollFlags::RDHUP));
+    loop {
+        match poll(&mut lanes, None) {
+            Ok(_) => break,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::ensure!(
+        lanes[2].revents().is_empty()
+            && lanes[..2]
+                .iter()
+                .all(|lane| (lane.revents() - PollFlags::IN).is_empty())
+            && lanes[..2]
+                .iter()
+                .any(|lane| lane.revents().contains(PollFlags::IN)),
+        "supervisor retired before actor dispatch"
+    );
+    Ok(())
 }

@@ -32,17 +32,13 @@ mod dormant;
 mod filesystem;
 #[cfg(any(test, target_os = "linux"))]
 mod inverse;
-/// ADR 0101 M1 launch glue (D2-2 C2): unreachable while the production gate stays closed.
+/// ADR 0101 M1 launch glue (D2-2 C2).
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-#[allow(
-    dead_code,
-    reason = "reached only through the closed C2 launch gate; no production caller exists"
-)]
 pub(crate) mod launch;
 #[cfg(all(
     target_os = "linux",
@@ -89,6 +85,13 @@ pub(crate) mod runtime;
     any(target_env = "gnu", target_env = "musl")
 ))]
 mod session;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod shipping_record;
 #[cfg(any(test, target_os = "linux"))]
 mod slot;
 #[cfg(all(

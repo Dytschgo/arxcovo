@@ -53,6 +53,27 @@ pub(super) fn observe(
     roots: &[String],
     owner: (u32, u32),
 ) -> Result<Vec<TrimSubject>> {
+    use crate::service::{launch::eligibility, linux_test_installed::launch};
+    let source = launch::eligibility_source();
+    eligibility::bracket(source, |_| {
+        if let Some(source) = source {
+            ensure!(
+                source.main() == std::process::id()
+                    && source
+                        .binding()
+                        .is_some_and(|b| b.invocation == activation.invocation),
+                UNCONFIRMED
+            );
+        }
+        observe_bound(activation, roots, owner)
+    })
+}
+
+fn observe_bound(
+    activation: &Activation,
+    roots: &[String],
+    owner: (u32, u32),
+) -> Result<Vec<TrimSubject>> {
     let by = Instant::now() + TIMEOUT;
     let [manifest] = activation.request(Role::Census, by)?;
     let Census {

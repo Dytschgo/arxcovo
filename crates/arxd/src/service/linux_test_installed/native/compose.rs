@@ -2,9 +2,8 @@
 //! authenticated actor, and the dual-proof join (D2-2 PR D) spends the issuer-ready proof
 //! with P3: the B2 service witness, the attested ledger and journal server, the custody
 //! qualifier and a refreshed admission witness, all before any slot, qualifier, grant
-//! registry, heartbeat, route journal or session publication. Production launch stays
-//! closed by `require_actor_launch()` first, and TEST publication stays independently
-//! closed ([`PUBLICATION_CLOSED`]). Linux paths are **unverified on real hardware**.
+//! registry, heartbeat, route journal or session publication. The shipping record gates
+//! publication after P3. Linux paths are **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -15,9 +14,11 @@ use super::{
         },
         clock::{KernelClock, PairedClock},
         grants::{self, GrantKind, GrantRegistry},
+        launch::{self, LivePair, Placement},
         peer::registered::PairAuthority,
         release_store,
         runtime::InstalledTestEffects,
+        shipping_record,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
     ActorSession, InstalledClock, LiveWitnesses, NativeInstalledEffects, QualifierCustody,
@@ -47,6 +48,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 const RUN_BASE: &str = "/run/arxcovo";
@@ -185,8 +187,7 @@ impl StagedRoute {
         let (mut route, boot, mut pair) =
             bind_actor_route(Path::new(RUN_BASE), state, &effects.clock, || {
                 let d = self.deployment.current(None)?;
-                let pair = registered_pair(&d.launch)?;
-                Ok((self.route_config(effects)?, pair))
+                Ok((self.route_config(effects)?, d.launch))
             })?;
         let deployment = || -> Result<DeploymentNow> {
             let d = self.deployment.current(None)?;
@@ -227,7 +228,12 @@ impl StagedRoute {
             &self.slot,
             route,
             joined,
-            publication_gate,
+            || {
+                ensure!(!opening_stop.load(Ordering::SeqCst), "opening stopped");
+                publication_gate(&self.deployment)?;
+                ensure!(!opening_stop.load(Ordering::SeqCst), "opening stopped");
+                Ok(())
+            },
             heartbeat,
         )
     }
@@ -302,10 +308,17 @@ impl P3Inputs<'_> {
     }
 }
 
-/// TEST publication stays closed, independently of the production launch gate, until the
-/// Step 5 shipping credential-history and deployment checks exist.
-fn publication_gate() -> Result<()> {
-    Err(anyhow!(PUBLICATION_CLOSED))
+/// Spend the shipping proof only after a successful P3, before creating
+/// even the grant registry. All errors take the joined-session cleanup path.
+fn publication_gate(deployment: &StagedDeployment) -> Result<()> {
+    let stage = deployment.stage();
+    shipping_record::verify(
+        deployment.stage_directory()?,
+        stage.launch(),
+        stage.policy().0,
+        stage.host().1,
+    )
+    .context(PUBLICATION_CLOSED)
 }
 
 impl P3 {
@@ -407,33 +420,41 @@ fn commit(
     })
 }
 
-/// The registered M1 pair the route accepts. Stage v3 carries only the typed relative leaf,
-/// which is never a cgroup path, prefix or peer identity. Only a completed C2 registration
-/// (held leaf, birth pidfd and launch ID) is a pair; none qualifies until Step 3e replaces
-/// the closed launch gate. Production launch is already closed ahead of this.
-fn registered_pair(launch: &LaunchPins) -> Result<Box<dyn PairAuthority>> {
-    ensure!(launch.coherent(), "stage launch tuple is incoherent");
-    Err(anyhow!(
-        "no registered M1 pair for {} until Step 3e",
-        launch.actor_leaf.as_str()
-    ))
+/// Stage pins are inputs only. Only a registered, manager-revalidated pair
+/// with a live loss watch may implement the route authority.
+fn registered_pair(
+    pins: LaunchPins,
+    prepare: impl FnOnce() -> Result<(ActorRoute, Placement)>,
+) -> Result<(ActorRoute, Box<dyn PairAuthority>)> {
+    ensure!(pins.coherent(), "stage launch tuple is incoherent");
+    require_actor_launch()?;
+    let (mut route, placement) = prepare()?;
+    let result = launch::register_launch(route.listener_custody(), placement).and_then(|pair| {
+        LivePair::open(pair, Instant::now() + super::super::authority::IO_DEADLINE)
+    });
+    match result {
+        Ok(pair) => Ok((route, Box::new(pair))),
+        Err(error) => Err(with_cleanup(error, route.retire())),
+    }
 }
 
-/// The native route refuses a closed stock activation before looking up the staged route
-/// configuration, the registered pair, or listener and installation lock names.
-fn bind_actor_route<'c>(
+fn bind_actor_route(
     base: &Path,
     state: &Path,
     clock: &Arc<PairedClock>,
-    config: impl FnOnce() -> Result<(RouteConfig, Box<dyn PairAuthority + 'c>)>,
-) -> Result<(ActorRoute, [u8; 16], Box<dyn PairAuthority + 'c>)> {
+    config: impl FnOnce() -> Result<(RouteConfig, LaunchPins)>,
+) -> Result<(ActorRoute, [u8; 16], Box<dyn PairAuthority>)> {
     require_actor_launch()?;
-    let (config, mut pair) = config()?;
+    let (config, pins) = config()?;
     let boot = config.boot;
-    match ActorRoute::bind(base, state, config, Arc::clone(clock)) {
-        Ok(route) => Ok((route, boot, pair)),
-        Err(error) => Err(with_cleanup(error, pair.retire())),
-    }
+    let (route, pair) = registered_pair(pins, || {
+        let (installation, owner) = (config.installation, config.owner);
+        let mut route = ActorRoute::bind(base, state, config, Arc::clone(clock))?;
+        let placement = Placement::installed(pins, installation, owner)
+            .map_err(|error| with_cleanup(error, route.retire()))?;
+        Ok((route, placement))
+    })?;
+    Ok((route, boot, pair))
 }
 
 #[cfg(test)]
@@ -473,16 +494,13 @@ mod tests {
     #[test]
     fn stage_launch_tuple_is_never_a_registered_pair() {
         let launch = crate::service::linux_test_installed::witness::tests::launch_pins();
-        let Err(error) = registered_pair(&launch) else {
+        let Err(error) = registered_pair(launch, || panic!("no launch slot")) else {
             panic!("a stage tuple must never compose a registered pair");
         };
-        assert_eq!(
-            error.to_string(),
-            "no registered M1 pair for actor/process until Step 3e"
-        );
+        assert_eq!(error.downcast_ref::<LaunchClosed>(), Some(&LaunchClosed));
         let mut wrong = launch;
         wrong.launch_closure[0] ^= 1;
-        assert!(registered_pair(&wrong).is_err());
+        assert!(registered_pair(wrong, || panic!("incoherent pins")).is_err());
     }
 }
 

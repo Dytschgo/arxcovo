@@ -31,7 +31,7 @@ use std::{
 pub(crate) const ORDINARY_MASK: u64 = 0xc1;
 /// The D2-2 installed standard bound (ADR 0101 S1): the ordinary set plus
 /// `CAP_SETPCAP`, which only the original main TID may hold, and only until
-/// it closes the launch slot before the first ordinary clone.
+/// it closes the one launch slot.
 const SERVICE_MASK: u64 = ORDINARY_MASK | CapabilitySet::SETPCAP.bits();
 const LAUNCH_BOUND: u64 = SERVICE_MASK | CapabilitySet::SETPCAP.bits();
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,8 +77,7 @@ pub(super) trait Entry: Clone + Send + 'static {
         Ok(channel.send(())?)
     }
     /// ADR 0101 S1: whether this activation may keep P8 on its original main TID and serve
-    /// the one launch slot. Constant `false` for every production entry: no environment,
-    /// argument or feature opens it. Only `#[cfg(test)]` entries override it.
+    /// the one launch slot. Entries must opt in explicitly.
     fn launch_eligible(&self) -> bool {
         false
     }
@@ -91,7 +90,7 @@ pub(super) trait Entry: Clone + Send + 'static {
     /// TID before the first clone and publishes the launch port. Returns the main TID's slot
     /// loop and the ordinary thread's completion signal (a drop guard, independent of any
     /// port clone).
-    fn launch_slot(&self, _main: Pid) -> Result<LaunchSlot> {
+    fn launch_slot(&self, _main: Pid, _release: Verified) -> Result<LaunchSlot> {
         anyhow::bail!("this activation has no launch slot")
     }
     /// The runtime boundary: the activation receipt, Tokio and the
@@ -154,8 +153,17 @@ impl Entry for Kernel {
         run_ordinary(rights, release)
     }
 
-    // `launch_eligible` keeps the trait's constant `false`: production never reaches the
-    // two methods below. They are the real kernel steps a test-seam activation would take.
+    // Only a private activation with the installed P0 provisioning port can
+    // ever launch. Do not require a stage or wait for a manager response here.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    fn launch_eligible(&self) -> bool {
+        crate::vm::linux_storage::native::installed::HostStorageProducers::launch_capable()
+    }
+
     #[cfg(all(
         target_arch = "x86_64",
         target_pointer_width = "64",
@@ -170,8 +178,8 @@ impl Entry for Kernel {
         target_pointer_width = "64",
         any(target_env = "gnu", target_env = "musl")
     ))]
-    fn launch_slot(&self, main: Pid) -> Result<LaunchSlot> {
-        crate::service::linux_test_installed::launch::launch_slot(main)
+    fn launch_slot(&self, main: Pid, release: Verified) -> Result<LaunchSlot> {
+        crate::service::linux_test_installed::launch::launch_slot(main, release)
     }
 }
 
@@ -277,7 +285,7 @@ fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode
     let groups = exactly(&initial, "Groups:").context("missing service supplementary groups")?;
     // The sealed `DONTFORK` snapshot and the slot exist before the first clone.
     let slot = if eligible {
-        Some(entry.launch_slot(main)?)
+        Some(entry.launch_slot(main, verified)?)
     } else {
         None
     };
@@ -406,7 +414,7 @@ fn roster(limit: usize) -> Result<Vec<Pid>> {
     Ok(tids)
 }
 
-/// Stock activation closes the launch slot before ordinary startup.
+/// No live, eligible slot exists for this activation.
 #[cfg(all(
     target_arch = "x86_64",
     target_pointer_width = "64",
@@ -439,7 +447,9 @@ impl std::error::Error for LaunchClosed {}
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(crate) fn require_actor_launch() -> std::result::Result<(), LaunchClosed> {
-    Err(LaunchClosed)
+    crate::service::linux_test_installed::launch::installed_launch_port()
+        .map(|_| ())
+        .ok_or(LaunchClosed)
 }
 
 /// Closes an eligible launch slot on the original main TID (ADR 0101 S1): removes P8 from
@@ -455,13 +465,42 @@ pub(crate) fn close_main_slot() -> Result<()> {
     strip_setpcap(Kernel::BOUND, read_profile, set_own_capabilities)
 }
 
-/// P0 is restricted to the closed stock activation until a verified B1 producer exists.
+/// P0 samples the complete roster under the controller's published revision.
 #[cfg(all(
     target_arch = "x86_64",
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(crate) fn verify_closed_roster() -> Result<()> {
+    use crate::service::{launch::eligibility, linux_test_installed::launch};
+    let source = launch::eligibility_source();
+    eligibility::bracket(source, |state| {
+        ensure!(
+            source.is_none_or(|s| s.main() == std::process::id()),
+            "wrong main"
+        );
+        verify_service_roster(state == eligibility::State::Eligible)
+    })
+}
+
+/// Only the controller uses this during InTransition, after stripping P8, before
+/// it may publish Closed. Observers must always use the stable bracket above.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::service) fn verify_stripped_roster() -> Result<()> {
+    ensure!(gettid() == getpid(), "slot readback off the main thread");
+    verify_service_roster(false)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+fn verify_service_roster(eligible: bool) -> Result<()> {
     let tids = roster(64)?;
     ensure!(tids.contains(&getpid()), "missing service main thread");
     let main = status(getpid())?;
@@ -469,8 +508,9 @@ pub(crate) fn verify_closed_roster() -> Result<()> {
     for &tid in &tids {
         let thread = status(tid)?;
         ensure!(
-            supervisor_status(&thread) && exactly(&thread, "Groups:") == Some(group),
-            "closed service profile"
+            main_status(&thread, SERVICE_MASK, eligible && tid == getpid())
+                && exactly(&thread, "Groups:") == Some(group),
+            "service roster profile"
         );
     }
     ensure!(roster(64)? == tids, "service thread roster changed");

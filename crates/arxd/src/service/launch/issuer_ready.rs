@@ -36,9 +36,7 @@
 //! provisional state, and a failed cleanup is reported with the refusal. The proof grants
 //! nothing by itself: the supervisor's join (PR D) spends it only together with the B2
 //! service witness of the same provisional session and generation
-//! ([`IssuerReadyProof::check`], [`spend`]), and TEST publication stays independently
-//! closed ([`PUBLICATION_CLOSED`]), so neither side reaches dispatch, workers, grants, the
-//! heartbeat or the journal in production.
+//! ([`IssuerReadyProof::check`], [`spend`]). Deployment then checks the shipping record.
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -62,11 +60,14 @@ pub(crate) const MAX_LEN: usize = READY_LEN;
 
 const READY_DOMAIN: &[u8] = b"arxcovo issuer-ready v1 record 11";
 
-/// The refusal of TEST publication after a join: it stays closed, independently of the
-/// production launch gate, until the Step 5 shipping credential-history and deployment
-/// checks exist (ADR 0101 "Launch ownership").
-pub(crate) const PUBLICATION_CLOSED: &str = "TEST publication stays closed until the Step 5 \
-     shipping credential-history and deployment gate";
+/// Deployment refusal after the dual-proof join.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) const PUBLICATION_CLOSED: &str = "shipping credential history refused";
 
 /// One role: its registration ID (manager invocation or launch ID) and process birth.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -20,9 +20,6 @@
 //! but never makes the activation clean again. `Close` and `Cancel` close the slot the same
 //! way without spawning; the ordinary thread's return, observed through a drop guard that
 //! does not depend on any port clone, ends the loop.
-//!
-//! The production gate stays closed: only a `#[cfg(test)]` seam makes an activation
-//! eligible, so production never reaches this loop.
 #![forbid(unsafe_code)]
 
 use super::{

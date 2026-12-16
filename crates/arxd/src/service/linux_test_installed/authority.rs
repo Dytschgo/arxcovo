@@ -34,7 +34,7 @@
 //! provisional session and generation. The join ([`ActorRoute::join`], D2-2 PR D) spends
 //! that proof only together with the B2 service witness taken over the same assembled
 //! session, before any slot, grant, route, heartbeat or dispatch publication; any failure
-//! retires everything. TEST publication itself stays closed (Step 5). Every kernel, manager
+//! retires everything. The shipping record gates publication. Every kernel, manager
 //! and ACL path is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
@@ -199,7 +199,7 @@ fn pair_record(cfg: &RouteConfig, f: &PairFacts) -> Result<EnrollmentRecord> {
 /// The bound owner-only actor listener under the installed root.
 pub(crate) struct ActorRoute {
     listener: Option<UnixListener>,
-    custody: ListenerCustody,
+    custody: Arc<Mutex<ListenerCustody>>,
     cfg: RouteConfig,
     clock: Arc<PairedClock>,
 }
@@ -236,15 +236,21 @@ impl ActorRoute {
         };
         Ok(Self {
             listener: Some(listener),
-            custody,
+            custody: Arc::new(Mutex::new(custody)),
             cfg,
             clock,
         })
     }
 
+    /// Registration and the route retain the same installation lock. Neither
+    /// holds the mutex across peer I/O or when acquiring the pair lock.
+    pub(super) fn listener_custody(&self) -> Arc<Mutex<ListenerCustody>> {
+        Arc::clone(&self.custody)
+    }
+
     pub(crate) fn retire(&mut self) -> Result<()> {
         drop(self.listener.take());
-        self.custody.retire_leaf()
+        lock_until(&self.custody, Instant::now() + IO_DEADLINE)?.retire_leaf()
     }
 
     fn now(&self) -> Result<u64> {
@@ -385,7 +391,7 @@ impl ActorRoute {
         let record = pair_record(&self.cfg, &facts)?;
         let encoded = record.encode()?;
         self.still_valid(pair, deployment, stop, until)?;
-        let enrollment = self.custody.publish(&encoded)?;
+        let enrollment = lock_until(&self.custody, until)?.publish(&encoded)?;
         self.still_valid(pair, deployment, stop, until)?;
         let epoch = u64::from_le_bytes(random16()?[..8].try_into()?) | 1;
         let mut body = epoch.to_le_bytes().to_vec();
@@ -404,7 +410,7 @@ impl ActorRoute {
         let mut control = self.accept_lane(pair, lanes, stop)?;
         let (mut lane, hello) = self.greet(&mut control, facts.launch_id)?;
         let again = lane.next(Verb::Enrolled, hello.scope, hello.deadline_mono_ms, body)?;
-        self.custody.verify_enrollment(&enrollment)?;
+        lock_until(&self.custody, until)?.verify_enrollment(&enrollment)?;
         self.still_valid(pair, deployment, stop, until)?;
         let source = GrantSource {
             pair: Arc::clone(pair),

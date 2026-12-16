@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 
 use super::{PeerEnrollment, manager::PeerRecord};
-use crate::service::launch::eligibility::{self, EligibilitySource};
+use crate::service::{
+    launch::eligibility::{self, EligibilitySource},
+    linux_test_installed::launch::observer::Reader,
+};
 use crate::vm::linux_storage::native::{installed::UNCONFIRMED, provisioning::kernel_text};
 use anyhow::{Result, ensure};
 use rustix::{
@@ -47,6 +50,7 @@ impl LivePeer {
         &self,
         record: &PeerRecord,
         writer: Option<((u32, u32), u32)>,
+        reader: Option<&Reader>,
     ) -> Result<()> {
         let (owner, scope) = writer.map_or(((0, 0), None), |(owner, gid)| (owner, Some(gid)));
         ensure!(
@@ -57,14 +61,19 @@ impl LivePeer {
         );
         let base = format!("/proc/{}", record.pid);
         self.check()?;
-        // Stock storage census: `eligibility::stock()` (`None`) is valid only because this
-        // activation is proven never eligible; see `require_task_roster`.
+        let source = supervisor_source(
+            reader,
+            self.credentials,
+            record.invocation,
+            record.start_ticks,
+            scope,
+        )?;
         require_task_roster(
             &base,
             &format!("0::{}\n", record.cgroup),
             owner,
             scope,
-            eligibility::stock(),
+            source,
         )?;
         ensure!(start_ticks(&base)? == record.start_ticks, UNCONFIRMED);
         self.check()
@@ -75,6 +84,7 @@ impl LivePeer {
         pins: &PeerEnrollment,
         owner: (u32, u32),
         scope_gid: Option<u32>,
+        reader: Option<&Reader>,
     ) -> Result<Self> {
         let credentials = sockopt::socket_peercred(socket)?;
         ensure!(
@@ -108,8 +118,14 @@ impl LivePeer {
                 && enrolled.st_mode & 0o6022 == 0,
             UNCONFIRMED
         );
-        // Stock storage census, as above: never eligible, so `stock()` (`None`) is exact.
-        require_task_roster(&base, &cgroup, owner, scope_gid, eligibility::stock())?;
+        let source = supervisor_source(
+            reader,
+            credentials,
+            pins.invocation,
+            pins.start_ticks,
+            scope_gid,
+        )?;
+        require_task_roster(&base, &cgroup, owner, scope_gid, source)?;
         let expected = Binding {
             start_ticks: pins.start_ticks,
             cgroup: &cgroup,
@@ -182,12 +198,25 @@ impl LivePeer {
     }
 }
 
-/// The peer's thread census. A supervisor census reads its eligibility snapshot through
-/// `eligibility`: `None` is a strict `Closed` census, and with a source every thread is
-/// counted between two equal stable reads while the pinned main lives, where only the pinned
-/// main TID of an `Eligible` slot may show `CAP_SETPCAP` permitted (ADR 0101 S1). The
-/// storage helper passes [`eligibility::stock`] (`None`), which is valid only for a proven
-/// never-eligible stock activation; its wire and descriptor slots are unchanged.
+fn supervisor_source(
+    reader: Option<&Reader>,
+    credentials: UCred,
+    invocation: [u8; 16],
+    start: u64,
+    scope: Option<u32>,
+) -> Result<Option<&dyn EligibilitySource>> {
+    let Some(reader) = reader else {
+        return Ok(eligibility::stock());
+    };
+    ensure!(
+        scope.is_none() && credential_ids(credentials, (0, 0)),
+        UNCONFIRMED
+    );
+    reader.authenticate(credentials.pid, invocation, start)?;
+    Ok(Some(reader))
+}
+
+/// Only the authenticated supervisor's pinned main can hold P8.
 fn require_task_roster(
     base: &str,
     cgroup: &str,
@@ -195,12 +224,27 @@ fn require_task_roster(
     scope_gid: Option<u32>,
     eligibility: Option<&dyn EligibilitySource>,
 ) -> Result<()> {
+    check_roster(base, cgroup, owner, scope_gid, eligibility, proc_text)
+}
+
+fn check_roster(
+    base: &str,
+    cgroup: &str,
+    owner: (u32, u32),
+    scope_gid: Option<u32>,
+    eligibility: Option<&dyn EligibilitySource>,
+    read: impl Fn(&str) -> Result<String>,
+) -> Result<()> {
     eligibility::bracket(eligibility, |state| {
         let main = eligibility.map_or(0, EligibilitySource::main);
         let threads = thread_ids(base)?;
+        ensure!(
+            eligibility.is_none() || threads.contains(&main),
+            UNCONFIRMED
+        );
         for thread in &threads {
             let path = format!("{base}/task/{thread}");
-            let status = proc_text(&format!("{path}/status"))?;
+            let status = read(&format!("{path}/status"))?;
             ensure!(
                 scope_gid.map_or_else(
                     || {
@@ -209,7 +253,7 @@ fn require_task_roster(
                                 && crate::service::unix::bootstrap::eligible_main_status(&status))
                     },
                     |gid| writer_credentials(&status, owner, gid),
-                ) && proc_text(&format!("{path}/cgroup"))? == cgroup,
+                ) && read(&format!("{path}/cgroup"))? == cgroup,
                 UNCONFIRMED
             );
         }
@@ -348,6 +392,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn supervisor_roster_needs_the_pinned_eligible_main_and_stable_revision() {
+        use eligibility::{Cell, EligibilitySink, Slot, Snapshot, State, encode};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_str().unwrap();
+        for tid in [17, 18] {
+            std::fs::create_dir_all(tmp.path().join(format!("task/{tid}"))).unwrap();
+        }
+        let cell = Cell::new(17);
+        let mut slot = Slot::open(&cell, true).unwrap();
+        let inspect = |elevated: u32, change: bool| {
+            check_roster(base, "group", (0, 0), None, Some(&cell), |path| {
+                if path.ends_with("cgroup") {
+                    if change {
+                        cell.commit(
+                            encode(Snapshot {
+                                revision: 2,
+                                state: State::Eligible,
+                            })
+                            .unwrap(),
+                        )?;
+                    }
+                    return Ok("group".into());
+                }
+                let mask = if path.ends_with(&format!("/{elevated}/status")) {
+                    "01c1"
+                } else {
+                    "00c1"
+                };
+                Ok(format!(
+                    "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nNoNewPrivs:\t1\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\nCapBnd:\t00000000000001c1\nCapPrm:\t000000000000{mask}\nCapEff:\t0000000000000041\n"
+                ))
+            })
+        };
+        inspect(17, false).unwrap();
+        assert!(inspect(18, false).is_err());
+        assert!(inspect(17, true).is_err());
+        slot.begin().unwrap();
+        assert!(inspect(0, false).is_err());
+        slot.close().unwrap();
+        assert!(inspect(17, false).is_err());
+        inspect(0, false).unwrap();
+    }
+
+    #[test]
     fn uid_gid_and_each_launch_binding_field_must_match() {
         use rustix::process::{Gid, Pid, Uid};
         let cred = UCred {
@@ -417,7 +505,7 @@ mod tests {
             process: None,
         };
         let owner = (getuid().as_raw(), getgid().as_raw());
-        assert!(LivePeer::authenticate(&server, &enrollment, owner, Some(1600)).is_err());
+        assert!(LivePeer::authenticate(&server, &enrollment, owner, Some(1600), None).is_err());
     }
 
     #[test]

@@ -113,6 +113,7 @@ impl Unit {
         peer: &LivePeer,
         exe: &OwnedFd,
         writer: Option<((u32, u32), u32)>,
+        eligibility: Option<&crate::service::linux_test_installed::launch::observer::Reader>,
     ) -> Result<(PeerRecord, OwnedFd)> {
         let cgroup = self.process_cgroup()?;
         ensure!(
@@ -137,7 +138,7 @@ impl Unit {
                 && before == peer::start_ticks(&base)?,
             UNCONFIRMED
         );
-        peer.validate_record(&process, writer)?;
+        peer.validate_record(&process, writer, eligibility)?;
         Ok((process, image))
     }
 }

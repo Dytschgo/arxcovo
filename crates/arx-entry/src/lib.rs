@@ -92,6 +92,14 @@ pub enum Token {
 }
 /// Compiled pins of the Proof 3 entry (ADR 0101).
 pub mod pins {
+    // The two audited Manager Version and sorted Environment rows, also used by deployment.
+    pub const UBUNTU_VERSION: &[u8] = b"259.5-0ubuntu3";
+    pub const UBUNTU_LANG: &[u8] = b"LANG=C.UTF-8";
+    pub const UBUNTU_PATH: &[u8] = b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin";
+    pub const ARCH_VERSION: &[u8] = b"262.1-1-arch";
+    pub const ARCH_LANG: &[u8] = b"LANG=en_US.UTF-8";
+    pub const ARCH_PATH: &[u8] = b"PATH=/usr/local/sbin:/usr/local/bin:/usr/bin";
+
     /// The release's compiled unit ABI tag (`crates/arxd/src/service/owner_cli.rs`).
     pub const UNIT_ABI_FLAG: &[u8] = b"--unit-abi=d2-2";
     /// `argv[0]` of Roles 1 and 2, as `packaging/linux/arxd.service` runs it.
