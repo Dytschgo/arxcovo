@@ -1308,6 +1308,38 @@ diagnosis (mock D-Bus and systemd, zero root operations):
 - **Option A is superseded and void.** Its Proof 2 carry-forward from `94a58b866` no longer
   applies because PR #1004 changed `crates/`. Both proofs run fresh on the frozen commit.
 
+###### Step 5 shipping credential-history gate: Option 2 (2026-12-16)
+
+Dylan decided on 2026-12-16 (**Option 2: keep the check**). The "Shipping credential
+history before deployment" [acceptance row](#acceptance) is neither weakened nor deferred.
+
+- **Step 5 (code and tests).** Add the deployment-side shipping-record pin verifier.
+  Deployment refuses, failing closed, unless a matching protected shipping record exists
+  that is bound to the exact **image, closure, environment and policy digests**. It also
+  refuses any **CI-only fixture record**. Tests cover the missing, mismatched and
+  fixture-record refusals. Wiring `require_actor_launch()`, `registered_pair()` and
+  `join_issuer_ready()` proceeds in Step 5. TEST stays effectively closed until a valid
+  shipping record exists.
+- **Step 6 (Sentinel trace before TEST opens).** Produce the shipping trace on Sentinel:
+  boot the exact shipping service and launch artifacts through PID 1 with real shipping
+  P0/P1 producers, and trace the kernel from outside the guest through P3, as the
+  acceptance row requires. Every root operation goes through an explicit
+  [Path A](0088-homelab-agent-sudo-via-secret-cards.md) one-use secret card that Dylan
+  authorizes (`"Authorized"`), planned card by card in the Step 6 runbook.
+- **Trace before record (design note).** The shipping-record pin verifier gates TEST
+  publication right after P3, in `publication_gate()` (`native/compose.rs`), before
+  actor-slot binding, heartbeat, listener publication or TEST admission. Booting the
+  exact shipping service without a shipping record therefore runs PID 1 → entry → P0 →
+  P1 → B1 → P2 → `issuer-ready` → P3 and then deterministically refuses TEST publication.
+  No separate non-deploying binary or CLI mode is needed, so none can drift from the
+  shipping bytes. If implementation shows that any further non-deploying state is needed
+  before P3, stop and bring that design to the owner first. This is the intended Step 5
+  behaviour; the sequence has not been executed.
+
+All installed Linux, Sentinel, KVM, `LH-07` and `LH-08` paths remain **unverified on real
+hardware**. This decision grants no authority to run anything on Sentinel and no root
+authority.
+
 ###### D2-3 qualification record (2026-12-15)
 
 All seven items passed on **one frozen commit**, `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`
@@ -2134,7 +2166,7 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 | Ordinary bootstrap | For eager startup and lazy open, pause the first ordinary TID before its drop/readback. Require no Tokio runtime, worker clone, callback, input or READY. Resume and verify the first serving and later worker profiles and the eligible main TID. Timeout or a bootstrap retaining P8 fails startup. |
 | Launch eligibility | Test never-eligible startup, eligible staged wait, claim racing close, terminal spawn failure and successful birth. After closure, a correct main TID with B=0x1c1, E within 0xc1 and only P8 in excess must refuse at the role observers. With P8 removed on every TID and the same B, require success. Refuse changed revisions and a second launch. |
 | Credential history | Trace the legitimate sequence from service exec, both bootstrap TIDs and the first root B1 exec and static initialization through the final actor. Reject forbidden calls or arguments even when the final masks match. Qualify the exact measured image/environment. An incomplete independent trace fails. |
-| Shipping credential history before deployment | Once real shipping P0/P1 producers exist, boot the exact shipping service and launch artifacts through PID 1 with those producers. Apply the same closure audit and independent outside-guest kernel trace above, from before service exec through both child execs, final actor registration and P3. Require the ordered kernel-copied arguments, results, credential commits and exec fixups to match the approved transitions. Bind the passing record to the exact image, closure, environment and policy digests. Deployment must refuse without that matching shipping record. Present the CI-only storage fixture artifact’s passing record for the shipping bytes and require refusal. This qualification may stop at P3 before KVM. Installed guest acceptance is a separate run. *Moved out of D2-3 to the Step 5 / TEST-open gate ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
+| Shipping credential history before deployment | Once real shipping P0/P1 producers exist, boot the exact shipping service and launch artifacts through PID 1 with those producers. Apply the same closure audit and independent outside-guest kernel trace above, from before service exec through both child execs, final actor registration and P3. Require the ordered kernel-copied arguments, results, credential commits and exec fixups to match the approved transitions. Bind the passing record to the exact image, closure, environment and policy digests. Deployment must refuse without that matching shipping record. Present the CI-only storage fixture artifact’s passing record for the shipping bytes and require refusal. This qualification may stop at P3 before KVM. Installed guest acceptance is a separate run. *Moved out of D2-3 to the Step 5 / TEST-open gate ([2026-12-14](#d2-3-check-list-2026-12-14)). Kept, not weakened or deferred: verifier in Step 5, Sentinel trace in Step 6 ([Option 2, 2026-12-16](#step-5-shipping-credential-history-gate-option-2-2026-12-16)).* |
 | M1 stage and role ID | Drive the strict five-file reader through P0/P1, P2 registration and P3 with version 3 and the exact leaf. Refuse a retired actor-unit field, wrong or nested leaf, mixed versions, sibling task, or the inherited manager invocation offered as the actor role ID. |
 | Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash the predecessor at the no-name crash point (after READY, selection inactive, neither private name bound) and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. With verified predecessor exit, restage for the successor and repeat the positive journey with a distinct child. Repeat with predecessor exit evidence unavailable: ordinary READY is up and TEST stays closed, even after restaging. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. *In v1 the successor journey applies only when the crash left neither private name behind; a crash with both listeners live after P3 cannot yield it, and TEST stays closed until `/run` clears on reboot ([2026-12-14](#no-listener-descriptor-store-in-v1-2026-12-14)).* |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
