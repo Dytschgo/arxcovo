@@ -340,3 +340,42 @@ fn stage_v4_host_record_keeps_the_16_kib_bound() {
     stage(&pair, &padded_host(16_385));
     assert_eq!(read(&pair, &fresh).err(), Some(Error::Config));
 }
+
+#[test]
+fn publisher_is_required_strict_and_agrees_with_the_standalone_reader() {
+    for section in ["assets", "guest"] {
+        refuses(
+            &host(|h| {
+                h[section].as_object_mut().unwrap().remove("publisher");
+            }),
+            section,
+        );
+        for field in super::v2::publisher().as_object().unwrap().keys() {
+            refuses(
+                &host(|h| {
+                    h[section]["publisher"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(field);
+                }),
+                field,
+            );
+        }
+        refuses(
+            &host(|h| h[section]["publisher"]["path"] = "other".into()),
+            "unknown",
+        );
+        refuses(
+            &host(|h| h[section]["publisher"]["kernel"] = hx(9, 32).into()),
+            "split pins",
+        );
+    }
+    refuses(
+        &host(|h| {
+            for section in ["assets", "guest"] {
+                h[section]["publisher"]["binary"] = hx(0, 32).into();
+            }
+        }),
+        "zero digest",
+    );
+}

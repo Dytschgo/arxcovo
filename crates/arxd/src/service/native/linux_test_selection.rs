@@ -280,6 +280,12 @@ fn read_public_at(
 // resolved (F-3f); ordinary startup never calls it.
 #[path = "linux_test_selection/stage.rs"]
 mod stage;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::service) use stage::install::install_entry;
 
 /// One authenticated, immutable private stage generation. The service pins its digest on the
 /// control exchange at `ACK` and composes the installed effects from these pins only.
@@ -362,7 +368,7 @@ impl PrivateStage {
     /// part of it; they travel separately in [`Self::launch`] (`LaunchPins`).
     pub(in crate::service) fn asset_generation(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
-        let a = self.0.host_pins.assets;
+        let a = &self.0.host_pins.assets;
         let mut h = Sha256::new_with_prefix(b"arxcovo/linux-test/asset-generation/v1\0");
         for pin in [a.qemu, a.seabios, a.ovmf_code, a.bootstrap] {
             h.update(pin.length.to_le_bytes());

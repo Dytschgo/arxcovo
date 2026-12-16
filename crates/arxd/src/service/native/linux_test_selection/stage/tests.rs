@@ -100,6 +100,7 @@ fn set_for_release(
                 "bootstrap": asset(0xa7), "b1_attestor": asset(B1),
                 "qualifier_closure": hx(0xa9, 32), "guest_closure": hx(0xaa, 32),
                 "launch_closure": closure_hex(B1, ARXD),
+                "publisher": v2::publisher(),
                 "p0_manager": {"sha256": hx(ARXD, 32), "capability_bounding_set": 16},
                 "writer_manager": {"sha256": hx(ARXD, 32), "capability_bounding_set": 32}},
             "golden": {"recipe": hx(0xb1, 32), "template": hx(0xb2, 16),

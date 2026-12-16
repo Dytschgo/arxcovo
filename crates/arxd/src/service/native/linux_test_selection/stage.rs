@@ -25,6 +25,13 @@
 mod custody;
 #[path = "stage/guest.rs"]
 mod guest;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "stage/install.rs"]
+pub(in crate::service) mod install;
 #[path = "stage/profile.rs"]
 mod profile;
 #[cfg(test)]
@@ -158,8 +165,17 @@ impl ManagerPin {
     }
 }
 
+/// D2's standalone publisher consumes the same strict pins under guest.publisher.
+use crate::service::guest_config::Pins as PublisherPin;
+
+impl super::PrivateStage {
+    pub(in crate::service) fn publisher_pins(&self) -> &PublisherPin {
+        &self.0.host_pins.assets.publisher
+    }
+}
+
 /// Pinned qualifier, guest, bootstrap and B1 assets plus the exec and launch closures.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Assets {
     pub(super) qemu: AssetPin,
@@ -173,6 +189,7 @@ pub(super) struct Assets {
     pub(super) launch_closure: Hex<32>,
     pub(super) p0_manager: ManagerPin,
     pub(super) writer_manager: ManagerPin,
+    pub(super) publisher: PublisherPin,
 }
 
 /// The sealed LH-04 golden: recipe, template, golden and media generations, media digests.
@@ -228,7 +245,7 @@ impl HostPins {
         let mut roles = ids.roles.clone();
         roles.sort_unstable();
         roles.dedup();
-        let a = self.assets;
+        let a = &self.assets;
         let st = self.storage;
         ids.owner_uid != 0
             && ids.owner_gid != 0
@@ -246,6 +263,7 @@ impl HostPins {
             && self.golden.disk_sha256 != self.golden.vars_sha256
             && self.custody.coherent(&self.profile, st, ids.owner_gid)
             && self.guest.coherent()
+            && self.guest.publisher == a.publisher
             && st.coherent()
             && self.workload.coherent(st)
             && self
@@ -508,8 +526,8 @@ fn parse_stage<R: Resolver>(
         policy: host_record.policy,
     };
     let coherent = [host_record.version, release_record.version, prep.version] == [VERSION; 3]
-        && host_record.assets.p0_manager.sha256 == release_record.expected_elf
-        && host_record.assets.writer_manager.sha256 == release_record.expected_elf
+        && host_pins.assets.p0_manager.sha256 == release_record.expected_elf
+        && host_pins.assets.writer_manager.sha256 == release_record.expected_elf
         && matches!(prep.purpose, Purpose::Prepare)
         && host_record.enrollment_generation != 0
         && host_pins.coherent(&candidate_enrollment)
