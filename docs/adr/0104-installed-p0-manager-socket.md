@@ -211,10 +211,17 @@ not the current main process of `arxd.service` gets nothing, whatever it holds.
 
 The installed bytes and the running process can differ. Three rules bind them.
 
-1. **Stop before replace.** The stage installer stops `arxd.service` and both
-   manager units and verifies each inactive with an empty cgroup. Only then does
-   it replace any manager binary or unit, reload systemd and start them again,
-   managers first. If a stop cannot be verified, it replaces nothing.
+1. **Stop before replace.** The package, or a separately authorized
+   [Path A](0088-homelab-agent-sudo-via-secret-cards.md) step, first stops
+   `arxd.service`, `arxcovo-p0-manager.service` and
+   `arxcovo-writer-manager.service`. No manager binary or unit is replaced
+   before that. The stage v4 installer
+   ([`install.rs`](../../crates/arxd/src/service/native/linux_test_selection/stage/install.rs),
+   [stage manifest](../../packaging/linux/test-private/stage-manifest.md)) does
+   not stop them. Before any write it verifies all three inactive and dead with
+   empty cgroups, and fails closed, changing nothing, if one is active or cannot
+   be verified. It then installs its units, reloads systemd, starts the managers
+   and then `arxd.service`, and binds the stage to that new invocation.
 2. **Declared at launch.** Each manager hashes its own mapped image at start and
    sends `STATUS=generation=<sha256>` in the same notification as `READY=1`.
    systemd holds that text for the live invocation only.
@@ -227,15 +234,6 @@ An old manager that survived a replacement reports the old digest and started
 before the new files, so it is refused even though the bytes on disk are correct.
 This defends against a stale manager. It does not defend against a hostile root
 process, which is outside this boundary.
-
-**Implementation note on rule 1 ([#1033](https://github.com/Dytschgo/arxcovo/pull/1033)).**
-The stage installer does not stop units. Before writing any stage file it *verifies*
-that `arxd.service`, `arxcovo-p0-manager.service` and
-`arxcovo-writer-manager.service` are inactive, dead and have empty cgroups, and it
-fails closed if any is running. The stop itself belongs to the package or its
-[Path A](0088-homelab-agent-sudo-via-secret-cards.md) card
-([stage manifest](../../packaging/linux/test-private/stage-manifest.md)). The
-installer still reloads systemd and starts the managers before `arxd.service`.
 
 ### Failing closed
 

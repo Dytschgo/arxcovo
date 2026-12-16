@@ -185,7 +185,7 @@ a row a card depends on blocks that card.
 | D9 | cgroup v2 | `findmnt /sys/fs/cgroup`; unit and ancestor `cgroup.controllers` | cgroup2 with `cpu cpuset memory pids` delegable |
 | D10 | KVM | [Login visibility](sentinel-test-vm-readiness.md#kvm-visibility-and-access). Then, only if the coordinator allows opening the device, one `KVM_GET_API_VERSION` ioctl as the owner | API `12`. This is login access, not confined child access |
 | D11 | Bus and account sources | `dbus-broker` and `systemd-userdbd` state through bus reads; `/etc/nsswitch.conf`; `stat /run/systemd/userdb/io.systemd.Multiplexer` | Both active; `passwd: files systemd`, `group: files [SUCCESS=merge] systemd` |
-| D12 | Capacity | `df` for state and data targets; `free -b`; `nproc` | Disk cap and outer reserve hold. **Before the card sequence starts:** `MemAvailable >= 4 GiB + host and VM overhead + 16 GiB` for the [4 vCPU, 4 GiB TEST VM](#decision-m-guest-memory-e8), else **abort**. At least 8 logical CPUs (one halving). The 8 GiB trace guest plus emulator overhead is actually available |
+| D12 | Capacity | `df` for state and data targets; `free -b`; `nproc` | Disk cap and outer reserve hold. **Before the card sequence starts:** `MemAvailable >= 4 GiB + host and VM overhead + 16 GiB` for the [4 vCPU, 4 GiB TEST VM](#decision-m-guest-memory-e8), else **abort**. At least 8 logical CPUs (one halving). This row does not cover the trace guest: `N-trace` has its own [fresh memory check](#33-run) |
 | D13 | Current service | `GetUnit`, `GetUnitFileState`, [path collector](../scripts/sentinel-installed-paths.py) | Outgoing generation identified |
 | D14 | Card scripts | For each rendered script: `bash -n`, `sha256sum`, then its `--check` mode | Syntax passes; every precondition readable without root passes |
 
@@ -491,13 +491,32 @@ it cannot be prepared before the service runs.
    echo "<observer-sha256>  <observer>" | sha256sum -c --strict
    ```
 
-   A mismatch stops the run. Then start QEMU paused, attach that observer, and
+   A mismatch stops the run. Then, **immediately before starting QEMU**, take a
+   fresh host reading without root. Require
+   `MemAvailable >= 8 GiB + trace emulator overhead + 16 GiB owner reserve`, and
+   **abort** if the value cannot be read or is too low:
+
+   ```sh
+   need_kib=$(( (8 + 16) * 1024 * 1024 + <trace-emulator-overhead-kib> ))
+   avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+   [ -n "$avail_kib" ] && [ "$avail_kib" -ge "$need_kib" ] || { echo refuse; exit 75; }
+   ```
+
+   The trace runs outside TEST admission, so
+   [`VmPolicy`](../crates/arxd/src/vm/policy.rs) cannot enforce the host reserve
+   for it; this check is the only guard. Fix the overhead figure before the run and
+   record it with the reading. The trace guest and the TEST VM run one after the
+   other, never at the same time. Repeat the check before every trace run,
+   including each [negative case](#34-negative-cases-separate-runs-modified-non-shipping-bytes).
+   Then start QEMU paused, attach that observer, and
    let the guest boot. It runs before PID 1 launches `arxd.service`.
 3. Repeat `fsverity measure` on the installed B1. If it fails or differs, stop:
    the run claims nothing about P3.
 4. Start `arxd.service` through PID 1 and wait for ordinary READY, TEST closed.
 5. **Now** publish the fresh stage, bound to this boot, this invocation and a new
-   nonce.
+   nonce. *Steps 4 and 5 are superseded for the stage v4 installer, pending final
+   card rendering: see
+   [superseded start order](#superseded-start-order-in-s6-09-s6-10-and-s6-12).*
 6. Qualify the **same activation** as the guest owner
    (`arxd service linux-test qualify`), with `shipping-credential-history.v1`
    absent. A restart or reboot voids the run.
@@ -565,7 +584,7 @@ Order. `N` steps use no root.
 | 1 | N-dry: [dry run](#13-non-root-dry-run-no-card-no-password) | no | Step 5 PASS |
 | 2 | S6-01 package hold | card | |
 | 3 | S6-02 four pinned packages | card | Package files fetched and pinned |
-| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4 to E6 artifacts in the guest image; observer digest verified |
+| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4 to E6 artifacts in the guest image; observer digest verified; [fresh memory check](#33-run): 8 GiB + emulator overhead + 16 GiB, else abort |
 | 5 | N-legacy inventory | no | |
 | 6 | S6-03a stop and disable the legacy service | card | N-legacy, N-trace PASS |
 | 7 | S6-03b back up and relocate the legacy files | card | S6-03a |
@@ -575,11 +594,11 @@ Order. `N` steps use no root.
 | 11 | S6-06 sysfs bind-mount test | card | S6-05 |
 | 12 | S6-07 private producers and units | card | E4, E5 built |
 | 13 | S6-08 observation publisher | card | E1 to E3 built |
-| 14 | S6-09 start and verify the service | card | |
-| 15 | S6-10 publish the stage (no record) | card | E5 built |
+| 14 | S6-09 start and verify the service | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
+| 15 | S6-10 publish the stage (no record) | card | E5 built; [order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
 | 16 | N-closed: qualify on host, expect refusal at the gate | no | |
 | 17 | S6-11 install the shipping record | card | N-trace PASS, N-closed |
-| 18 | S6-12 restart and restage | card | |
+| 18 | S6-12 restart and restage | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
 | 19 | N-LH-07: qualify, activate, first boot | no | 4 GiB TEST VM; D12 memory check |
 | 20 | S6-13 installed receipt | card | |
 | 21 | N-LH-08: held-VM restart and cleanup | no | |
@@ -931,6 +950,21 @@ interrupted. The reboot clears `/run`.
 - **Rollback:** stop, disable and remove the two units and the binary,
   `daemon-reload`. Absent publisher means the service refuses release.
 
+### Superseded start order in S6-09, S6-10 and S6-12
+
+**The draft order in S6-09, S6-10 and S6-12 is superseded pending final card
+rendering.** Those drafts start `arxd` first and then install or restage. The stage v4
+installer ([ADR 0104 rule 1](adr/0104-installed-p0-manager-socket.md#running-generation))
+requires `arxd.service`, `arxcovo-p0-manager.service` and
+`arxcovo-writer-manager.service` to be stopped. It verifies all three inactive and dead
+with empty cgroups before any write, fails closed if one is active, then reloads systemd,
+starts the managers and then `arxd`, and binds the new invocation.
+
+So every stage v4 installation or restaging, including any stage restore in S6-14,
+needs a **Path A stop of all three services first**, with the usual evidence and recorded
+[service state](#service-state-adr-0093). Do not render or run these cards from the draft
+order. Unverified on real hardware.
+
 ### S6-09 — Start the service and verify the loaded unit
 
 - **Purpose:** ordinary READY with TEST closed. Start and stop stay on Path A
@@ -963,6 +997,8 @@ interrupted. The reboot clears `/run`.
 
 ### S6-10 — Publish the stage set without a shipping record
 
+- **Superseded order:** a Path A stop of all three services comes before the installer
+  ([see above](#superseded-start-order-in-s6-09-s6-10-and-s6-12)).
 - **Purpose:** a coherent v3 stage for the running invocation and boot.
 - **Preconditions:** S6-09; reviewed stage inputs with real pins (no fixture
   values); TEST VM enrollment done; no file at
@@ -1009,6 +1045,9 @@ is a finding; changing the constant is a code change and a new freeze.
 
 ### S6-12 — Restart and restage
 
+- **Superseded order:** do not `service start` before restaging. Stop all three
+  services under Path A, then run the installer, which starts them
+  ([see above](#superseded-start-order-in-s6-09-s6-10-and-s6-12)).
 - **Purpose:** the S6-10 activation spent its launch slot and nonce. A
   [successor-bound stage](adr/0101-limited-root-service-handshake.md#restart-requires-a-successor-bound-stage)
   is required.
