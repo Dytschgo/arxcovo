@@ -3,9 +3,9 @@
 from dataclasses import dataclass, replace
 
 from rsp import require
-from symbols import Call, Credentials, Task
+from symbols import Call, Credentials, LAST_CAP, SERVICE_BOUND, Task
 
-FULL, ORDINARY, TRANSITION = 0x1c1, 0xc1, 0x1c0
+FULL, ORDINARY, TRANSITION = SERVICE_BOUND, 0xc1, 0x1c0
 CAPGET, CAPSET, PRCTL, SECCOMP = 125, 126, 157, 317
 CLONE, FORK, VFORK, CLONE3 = 56, 57, 58, 435
 EXEC, EXECAT = 59, 322
@@ -13,7 +13,6 @@ BIRTH = (CLONE, FORK, VFORK, CLONE3)
 B1_FLAGS = 0x200001000
 THREAD_FLAGS = (0x7d0f00, 0x3d0f00)  # pthread variants, never new namespaces
 FILTER = "ffd637ed5acc84ff3b3e3214b7a58cffeb11711092fe929b1d470b2de32ab756"
-LAST_CAP = 40
 BOUND_SWEEP = tuple(i for i in range(LAST_CAP + 1) if i != 8) + (8,)
 # Reviewed non-credential syscalls of the fixed entries and ordinary runtime.
 # All others (including set*id variants, setns, unshare, ptrace and keyctl) refuse.
@@ -60,7 +59,10 @@ class History:
     def __init__(self, manifest):
         self.pins = manifest["pins"]
         self.root = Credentials(0, 0, tuple(manifest["groups"]), FULL, FULL, FULL)
-        self.entry = replace(self.root, dumpable=manifest["entry_dumpable"])
+        # systemd has narrowed B here. Only the exec commit narrows E and P.
+        self.entry = replace(self.root, effective=manifest["entry_effective"],
+                             permitted=manifest["entry_permitted"],
+                             dumpable=manifest["entry_dumpable"])
         self.suid_dumpable = manifest["suid_dumpable"]
         self.sweep_index = 0
         self.next_drop = None

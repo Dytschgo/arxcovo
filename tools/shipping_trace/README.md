@@ -112,6 +112,7 @@ sets and widths are in `symbols.py` (`LAYOUT`, `HOOKS`, `MARKERS`, `OPERANDS`).
 | `pins` | Full-image SHA-256 values `arxd` and `arxcovo_b1`, Stage v3 `launch_closure`, audited manager `environment`, `workload_policy`, `network_policy`, `hierarchy_policy`, and nonzero u64 `policy_generation`. The closure and environment use the exact formulas in `record.py`. |
 | `files` | Each of `arxd`, `arxcovo_b1` maps to `dev` (kernel s_dev), `ino`, `size` on the sealed guest filesystem. |
 | `owner`, `groups` | Expected nonroot [UID, GID] and the initial ordered supplementary GIDs of the root service |
+| `entry_effective`, `entry_permitted` | Exact reviewed pre-exec masks as decimal integers. Only bits 0–40 are valid. Effective must be a subset of permitted, and permitted must contain `0x1c1` under NNP. |
 | `entry_dumpable`, `suid_dumpable` | Reviewed pre-service-exec dumpability and the guest's pinned fs.suid_dumpable value, each an integer from 0 through 2 |
 | `vmlinux`, `build_id` | ELF SHA-256 and 20-byte GNU build ID. The live ID must match the pinned ELF note. |
 | `symbols` | Each hook address plus the runtime CPU 0 `current_task` pointer slot and the first byte of the GNU note descriptor at `build_id` |
@@ -123,8 +124,10 @@ sets and widths are in `symbols.py` (`LAYOUT`, `HOOKS`, `MARKERS`, `OPERANDS`).
 
 Review symbol addresses and any compiler-specific instruction sites in the
 pinned disassembly. Use function entries at the named System V ABI functions.
-`syscall_exit` must cover every native syscall return with the saved ax final,
-including successful exec. `int80` and `fast32` cover the compat entries.
+Place `syscall_exit` exclusively on the `do_syscall_64` return path with the
+saved ax final, including successful exec. Avoid `syscall_exit_to_user_mode`
+because [ret_from_fork](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/process.c)
+also reaches it. `int80` and `fast32` cover the compat entries.
 `capset_target` is after the kernel reads the target PID. `capset_copy` is
 after the complete v3 copy and **before** kernel masking. The separate
 [security_capset](https://github.com/torvalds/linux/blob/v6.18/security/security.c)
@@ -138,6 +141,14 @@ for every remaining element. Use kernel locations for the raw two-word
 supervisor locations for the u32 actor PID at `registered`, then `actor_pid`,
 four raw 32-byte closure and policy digests and u64 `policy_generation` at P3.
 Use the register names in `rsp.REGS`.
+
+Immediately before service exec, [systemd](https://github.com/systemd/systemd/blob/v259/src/core/exec-invoke.c)
+has [narrowed the bounding set](https://github.com/systemd/systemd/blob/v259/src/basic/capability-util.c)
+to `0x1c1`. Effective and permitted must still match the reviewed PID 1 pair,
+for example `2199023255551` (`0x1ffffffffff`) each for the full set. At both
+the exec credential commit and syscall return, effective, permitted and
+bounding must each be exactly `0x1c1`. Inheritable, ambient and securebits
+remain zero on both sides of exec.
 
 NNP must be set throughout. The main TID starts with seccomp disabled and
 a null filter through its E8 drop and readback. Before any clone it must

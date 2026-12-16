@@ -13,6 +13,8 @@ from rsp import REGS, require
 
 KERNEL = 0xffff800000000000
 USER_END = 1 << 47
+LAST_CAP = 40
+SERVICE_BOUND = 0x1c1
 HOOKS = ("start_kernel wake_up_new_task do_execveat_common do_syscall_64 syscall_exit "
          "int80 fast32 do_exit capset_target capset_copy security_capset cap_bprm_creds_from_file "
          "commit_creds kernel_clone seccomp_copy").split()
@@ -60,7 +62,7 @@ def unique(pairs):
 def validate(m):
     exact(m, "version provenance pins build_id vmlinux symbols offsets owner workers "
           "nnp_bit regs_offset files markers operands groups capset_pid_reg sites "
-          "entry_dumpable suid_dumpable".split())
+          "entry_effective entry_permitted entry_dumpable suid_dumpable".split())
     require(m["provenance"] == "shipping" and number(m["version"], 1, 1), "manifest provenance")
     record.validate(m["pins"])
     record.hex_pin(m["build_id"], 40)
@@ -88,6 +90,11 @@ def validate(m):
     for group in m["groups"]:
         number(group, 0, 0xfffffffe)
     number(m["nnp_bit"], 0, 63)
+    mask = (1 << (LAST_CAP + 1)) - 1
+    effective = number(m["entry_effective"], 0, mask)
+    permitted = number(m["entry_permitted"], 0, mask)
+    require(effective & ~permitted == 0 and permitted & SERVICE_BOUND == SERVICE_BOUND,
+            "invalid pre-exec capability pair")
     number(m["entry_dumpable"], 0, 2)
     number(m["suid_dumpable"], 0, 2)
     require(number(m["regs_offset"], 128, 65536) % 8 == 0, "pt_regs alignment")

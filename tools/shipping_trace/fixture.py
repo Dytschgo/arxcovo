@@ -12,6 +12,8 @@ K = KERNEL + 0x1000000
 BASE = 0x400000
 MAIN, ORD, CHILD, WORKER = 10, 11, 12, 13
 ROOT = Credentials(0, 0, (0,), 449, 449, 449)
+PID1_CAPS = 0x1ffffffffff
+ENTRY = replace(ROOT, effective=PID1_CAPS, permitted=PID1_CAPS)
 PARENT = replace(ROOT, effective=193)
 STRIPPED = replace(PARENT, permitted=193)
 FILTER = bytes.fromhex("""
@@ -38,7 +40,7 @@ def manifest():
     return dict(version=1, provenance="shipping", pins=pins, build_id="01"*20, vmlinux="02"*32,
                 symbols={key: K + i*64 for i, key in enumerate([*HOOKS, "current_task", "build_id"])},
                 offsets=offsets, owner=[1000, 1001], workers=[], nnp_bit=0, regs_offset=1024,
-                entry_dumpable=1, suid_dumpable=0,
+                entry_effective=PID1_CAPS, entry_permitted=PID1_CAPS, entry_dumpable=1, suid_dumpable=0,
                 files={"arxd": dict(dev=1, ino=22, size=4096),
                        "arxcovo_b1": dict(dev=1, ino=23, size=4096)},
                 markers={name: i*16 for i, name in enumerate(MARKERS)}, capset_pid_reg="ax",
@@ -202,8 +204,8 @@ class Guest:
     def scenario(self, *, install=True, worker=False):
         self.stop("start_kernel", 0)
         self.put(task(0), "task_struct", pid=0, tgid=0, start_time=0)
-        self.birth(0, 1, ROOT)
-        self.birth(1, MAIN, replace(ROOT, dumpable=self.m["entry_dumpable"]))
+        self.birth(0, 1, replace(ENTRY, bound=PID1_CAPS))
+        self.birth(1, MAIN, replace(ENTRY, dumpable=self.m["entry_dumpable"]))
         self.execute(MAIN, 0, ROOT)
         self.capset(MAIN, PARENT)
         if install:

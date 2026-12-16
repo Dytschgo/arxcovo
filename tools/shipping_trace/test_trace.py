@@ -78,6 +78,13 @@ def filter_state(g, e, mode, address, tid=MAIN):
     e.memory[task(tid)+offsets["seccomp_filter"]] = word(address)
 
 
+def service_cred(g, e):
+    if e.name == "commit_creds":
+        return e.regs["di"]  # proposed new credentials
+    slot = task(MAIN) + g.m["offsets"]["task_struct"]["cred"]
+    return int.from_bytes(e.memory[slot], "little")
+
+
 class Transport(unittest.TestCase):
     def test_socketpair_to_exact_shipping_bytes(self):
         g = Guest().scenario()
@@ -125,6 +132,55 @@ class Transport(unittest.TestCase):
 
 
 class Policy(unittest.TestCase):
+    def test_pid1_capabilities_narrow_only_at_service_exec(self):
+        g = Guest().scenario()
+        full = (1 << 41) - 1
+        self.assertEqual((g.m["entry_effective"], g.m["entry_permitted"]), (full, full))
+        for name in ("do_execveat_common", "cap_bprm_creds_from_file", "commit_creds", "syscall_exit"):
+            e = event(g, name)
+            addr = service_cred(g, e)
+            expected = full if name in ("do_execveat_common", "cap_bprm_creds_from_file") else 0x1c1
+            for key in ("cap_effective", "cap_permitted", "cap_bset"):
+                value = e.memory[addr + g.m["offsets"]["cred"][key]]
+                self.assertEqual(value, word(0x1c1 if key == "cap_bset" else expected))
+        self.assertEqual(record.encode(trace_guest.Trace(Replay(g), symbols.validate(g.m)).run()), GOLDEN)
+
+    def test_pid1_pre_exec_masks_are_exact_pins(self):
+        # Unequal reviewed masks also work, and cannot be transposed.
+        g = Guest().scenario()
+        g.m["entry_effective"] ^= 1 << 39
+        addr = service_cred(g, event(g, "do_execveat_common")) + g.m["offsets"]["cred"]["cap_effective"]
+        for name in ("do_execveat_common", "cap_bprm_creds_from_file", "commit_creds"):
+            event(g, name).memory[addr] = word(g.m["entry_effective"])
+        self.assertEqual(record.encode(trace_guest.Trace(Replay(g), symbols.validate(g.m)).run()), GOLDEN)
+
+        for field in ("effective", "permitted"):
+            for mismatch in ("extra", "missing"):
+                with self.subTest(field=field, mismatch=mismatch):
+                    g = Guest().scenario()
+                    e = event(g, "do_execveat_common")
+                    addr = service_cred(g, e) + g.m["offsets"]["cred"]["cap_" + field]
+                    # Keep both sides within the supported capability range.
+                    if mismatch == "missing":
+                        e.memory[addr] = word(g.m["entry_" + field] ^ (1 << 39))
+                    else:
+                        g.m["entry_" + field] ^= 1 << 39
+                    if field == "permitted":
+                        g.m["entry_effective"] &= ~(1 << 39)
+                        effective = service_cred(g, e) + g.m["offsets"]["cred"]["cap_effective"]
+                        e.memory[effective] = word(g.m["entry_effective"])
+                    self.refused(g, "initial credentials")
+
+    def test_service_exec_requires_exact_commit_and_return(self):
+        for name, reason in (("commit_creds", "credential commit"), ("syscall_exit", "post-state")):
+            for key in ("cap_effective", "cap_permitted", "cap_bset"):
+                for mask in (0xc1, 0x1ffffffffff):
+                    with self.subTest(name=name, key=key, mask=mask):
+                        g = Guest().scenario()
+                        e = event(g, name)
+                        e.memory[service_cred(g, e) + g.m["offsets"]["cred"][key]] = word(mask)
+                        self.refused(g, reason)
+
     def test_pid1_held_fd_service(self):
         g = Guest().scenario()
         e = event(g, "do_execveat_common")
@@ -383,6 +439,22 @@ class Policy(unittest.TestCase):
 
 
 class Manifest(unittest.TestCase):
+    def test_required_pre_exec_capability_pair(self):
+        for field in ("entry_effective", "entry_permitted"):
+            for value in (None, False, -1, 1 << 41):
+                m = manifest()
+                if value is None:
+                    del m[field]
+                else:
+                    m[field] = value
+                with self.assertRaises(Refused):
+                    symbols.validate(m)
+        for effective, permitted in ((0x1c3, 0x1c1), (0xc1, 0xc1)):
+            m = manifest()
+            m.update(entry_effective=effective, entry_permitted=permitted)
+            with self.assertRaisesRegex(Refused, "pre-exec capability pair"):
+                symbols.validate(m)
+
     def test_required_layout(self):
         for kind, fields in symbols.LAYOUT.items():
             for key in fields:
