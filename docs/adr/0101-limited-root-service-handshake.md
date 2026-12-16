@@ -37,7 +37,10 @@ capability options S1 and S2 above. On 2026-12-16 the owner approved
 the single-use `launch.sock` is retired right after record 9, so a crash after P3 leaves
 only `actor.sock` behind. Also on 2026-12-16 the owner approved
 [D2 Option 2-A](#sentinel-guest-sizing--option-2-a-2026-12-16): the Sentinel guests are
-pinned at 4 vCPU / 8 GiB, replacing 8 vCPU / 32 GiB.
+pinned at 4 vCPU / 8 GiB, replacing 8 vCPU / 32 GiB. Also on 2026-12-16 the owner approved
+[E10](#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16): a one-time retirement of the
+single legacy pre-D2-2 installation on Sentinel, with no general bypass of the
+matched-generation upgrade rule.
 
 ## Decision
 
@@ -1415,6 +1418,41 @@ All installed Linux, Sentinel, KVM, `LH-07` and `LH-08` paths remain **unverifie
 hardware**. This decision grants no authority to run anything on Sentinel and no root
 authority.
 
+###### One-time legacy pre-D2-2 retirement — E10 (2026-12-16)
+
+Dylan approved this exception on 2026-12-16 (**E10**). It applies **only** to retiring the
+single existing legacy pre-D2-2 `arxd.service` installation on Sentinel. That unit has no
+`ExecStopPost`, so it cannot produce the activation-bound post-stop completion evidence
+that the [matched-generation upgrade](#matched-generation-upgrade-and-release-pins-2026-12-14)
+requires. This is **not** a general bypass: every other upgrade and rollback, including
+every stop or removal of a D2-2 generation, follows that rule unchanged.
+
+For this one retirement, run in order:
+
+1. Before stopping, record exactly what exists (paths, sizes and digests), without root
+   where possible.
+2. Stop and disable the legacy `arxd.service`.
+3. Reboot Sentinel to clear `/run`. This card must state plainly that it reboots Sentinel.
+4. Install D2-2.
+
+Each root step has its own [Path A](0088-homelab-agent-sudo-via-secret-cards.md) one-use
+card, and Dylan types `Authorized` for each one. Steps 2, 3 and 4 are three separate cards.
+
+**Preserve the legacy persistent state and data.** Do not delete its state directory,
+database or logs. Rollback re-enables the legacy unit.
+
+**Unresolved before the install card.** As the code stands, the D2-2 installer refuses an
+`arxd.service` file whose bytes differ from its own unit
+(`crates/arxd/src/service/owner_query.rs`), and stopping and disabling the legacy unit
+leaves its file in place. D2-2 also uses the same unit name and fixed installed paths, so
+rollback needs the legacy unit file and binaries to survive the install or be
+restorable. E10 names no step for either. This record authorizes no extra removal, move,
+copy or overwrite. The runbook must settle both, with the owner's approval for any added
+step, before anything is stopped.
+
+This exception has not been run; it is **unverified on real hardware**. Merging this record
+runs nothing and is not a card authorization.
+
 ###### D2-3 qualification record (2026-12-15)
 
 All seven items passed on **one frozen commit**, `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`
@@ -1447,7 +1485,9 @@ conflict with the pinned Role 1 and Role 2 `argv[0]`.
 
 Upgrade in this order. For rollback, repeat steps 1–5 with source and target swapped,
 so the new binary is the outgoing generation and the old binary the incoming one. The
-safety checks keep the same order.
+safety checks keep the same order. The sole exception (2026-12-16) is the
+[one-time E10 retirement](#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16) of the
+single legacy pre-D2-2 installation on Sentinel, with its own sequence and rollback.
 
 1. Stop the service with the outgoing binary.
 2. Verify a successful post-stop. The owner status query must require
