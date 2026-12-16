@@ -1145,10 +1145,13 @@ fn idle_source_requires_continuity_and_inclusive_duration() {
 fn delayed_installed_observation_expires_at_capture_for_release_and_watchdog() {
     let fixture = Fixture::new();
     let now = fixture.now;
-    let sampled = now.monotonic - Duration::from_millis(4900);
+    let sampled = now
+        .monotonic
+        .checked_sub(Duration::from_millis(4_900))
+        .unwrap();
     let mut state = fixture.fence.state();
     let mut idle = state.snapshot.idle.unwrap();
-    idle.continuous_from -= Duration::from_secs(5);
+    idle.continuous_from = sampled.checked_sub(IDLE_MIN).unwrap();
     let bounded = idle.bounded_by(sampled);
     assert_eq!(bounded.source_capture.monotonic, sampled);
     assert_eq!(
