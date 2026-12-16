@@ -177,6 +177,18 @@ test('the sharded workflow can retry capacity failures only when Windows coverag
   }
 });
 
+test('PR and manual runs without macOS jobs never trigger a capacity retry', () => {
+  for (const event of ['pull_request', 'workflow_dispatch']) {
+    const s = shardedSetup(true, 'skipped');
+    if (event === 'pull_request') s.openPull();
+    else s.run.event = event;
+    s.jobs = s.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
+    assert.equal(s.jobs.length, 10);
+    assert.equal(s.retry(), false);
+    assert.deepEqual(s.requests, [`GET ${runPath}`, `GET ${runPath}/attempts/1/jobs?per_page=100`]);
+  }
+});
+
 test('the archived workflow requires the Linux authority fence job and never retries its failure', () => {
   const fence = s => s.jobs.find(job => job.name === 'authority fence (ubuntu-latest)');
   let s = shardedSetup(true, 'skipped');
