@@ -253,7 +253,14 @@ unknown until then. All names below are relative to `/run/arxcovo/installed`.
 | `service` | Directory, root:root, `0710` | Enrolled owner has search only. No default ACL. |
 | `service/actor.sock` | Socket, root:root, `0620` | Enrolled owner has write only on the pathname inode. |
 | `runtime` | Directory, enrolled owner and primary group, `0700` | Revalidate the same protected directory on restart. |
-| `registration` and `registration/launch.sock` | Directory `0700` and socket `0600`, both root:root | No extended or default ACL. Verify the separate launch listener. |
+| `registration` and `registration/launch.sock` | Directory `0700` and socket `0600`, both root:root | No extended or default ACL. Verify the separate launch listener within the window below. |
+
+`launch.sock` is single-use. It exists only during the registration window before
+record 9 completes, and is retired right after record 9, before P3
+([ADR 0101 Option B03-1](adr/0101-limited-root-service-handshake.md#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)).
+Its absence after P3 is expected and does not verify its earlier type, mode or ACL.
+Without an observation from inside that window, leave the launch listener `unknown`.
+The `registration` directory is still checked.
 
 For the first three rows, compare the entire raw access ACL on the held object
 with ADR 0101 section (a). The group bits show the mask. The owning group and
