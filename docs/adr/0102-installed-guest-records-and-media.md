@@ -79,20 +79,31 @@ file and `linux-test-guest.v1`, for example a minimal reviewed publishing step
 separated from sampling. Without such a mechanism, Step 6 stops and returns to
 the owner.
 
-### (b) Source of private boot and writer facts
+### (b) Authenticated source of private boot and writer facts
 
 The record echoes private binding facts: stage digest, accepted scope
 identity, writer grant, replay query, boot epoch, hierarchy, peak, validity
-and endpoints. The publisher MUST obtain them from one of:
+and endpoints, along with `activity_source` and `seed_verity_measurement`.
+The publisher MUST obtain them from one of:
 
 - an authenticated, read-only, root-custody surface exported by the
   supervisor; or
-- a matched stage and activation handoff defined for Step 6.
+- an authenticated stage and activation handoff defined for Step 6.
 
-It MUST NOT take them from untrusted actor input. Neither source may expose
-the writable database or socket custody to the observer. The same source
-supplies the activity source and the seed verity measurement, so the observer
-does not open clone storage.
+Both sources MUST authenticate the producer and handoff to the publisher for
+the current stage, activation, selected boot and writer epoch, including all
+post-selection facts such as `replay_query`, `boot_epoch`, `activity_source`
+and `seed_verity_measurement`. Matching a stage alone cannot prove upstream
+provenance of later boot facts, and reader-side binding checks under §(f) do
+not substitute for upstream authentication. If that provenance cannot be
+verified for the current stage, activation, selected boot and writer epoch,
+the publisher MUST refuse publication and the service MUST refuse release.
+
+The publisher MUST NOT take any of these facts from untrusted actor input.
+Neither source may expose the writable database or socket custody to the
+observer, and supplying `activity_source` and `seed_verity_measurement`
+through the authenticated handoff ensures the observer does not open clone
+storage.
 
 Replay query, boot epoch and other boot facts exist only after the service has
 selected that boot. A handoff written only at stage time cannot supply them.
