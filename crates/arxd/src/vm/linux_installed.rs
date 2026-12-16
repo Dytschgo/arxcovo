@@ -1,4 +1,4 @@
-//! Installed Linux TEST actor route (F-3 Ã‚Â§2, alignment Ã‚Â§2): the service-side proxies and the
+//! Installed Linux TEST actor route (F-3 §2, alignment §2): the service-side proxies and the
 //! actor-side request dispatcher over the authenticated private `SOCK_STREAM` session.
 //!
 //! The service owns the release, qualifier and guest journals; the manager-started owner actor

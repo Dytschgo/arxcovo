@@ -5,10 +5,9 @@ import os
 import pathlib
 import socket
 import subprocess
-import termios
 import time
-import tty
 
+NET = pathlib.Path("/sys/class/net")
 GATEWAY = "10.0.2.2"
 RESOLVER = ("10.0.2.3", 53)
 LEASE = "10.0.2.15"
@@ -66,18 +65,80 @@ def gateway(nic):
     return "0"
 
 
-def run(nonce, targets):
-    nic, = [p.name for p in pathlib.Path("/sys/class/net").iterdir() if p.name != "lo"]
-    link = ip("link", "show", "dev", nic)
-    addr = ip("-4", "addr", "show", "dev", nic)
-    route = ip("-4", "route", "show", "default", "dev", nic).split()
-    v6 = ip("-6", "route", "show", "table", "all")
-    flags = ("UP" in link.split("<", 1)[1].split(">", 1)[0].split(","),
+def ethernet(interfaces):
+    """Select exactly one ARPHRD_ETHER device, ignoring only inert fallbacks."""
+    nic = None
+    for name, kind, inert in interfaces:
+        if kind == "1":
+            if nic is not None:
+                return None
+            nic = name
+        elif not kind.isdecimal() or not inert:
+            return None
+    return nic
+
+
+def inert_interface(device):
+    # A tunnel can have no carrier while still being administratively UP.
+    if (device / "operstate").read_text().strip() != "down":
+        return False
+    if int((device / "flags").read_text(), 16) & 1:  # IFF_UP
+        return False
+    for family in ("-4", "-6"):
+        if (ip(family, "-o", "addr", "show", "dev", device.name).strip()
+                or ip(family, "route", "show", "table", "all", "dev", device.name).strip()):
+            return False
+    return True
+
+
+def interfaces():
+    for device in NET.iterdir():
+        if device.name != "lo":
+            kind = (device / "type").read_text().strip()
+            yield device.name, kind, kind != "1" and inert_interface(device)
+
+
+def isolated_route(line, nic):
+    """Accept only kernel-local routes, never a gateway or a second device."""
+    fields = line.split()
+    kind = ""
+    if fields and fields[0] in ("local", "multicast", "unreachable"):
+        kind = fields.pop(0)
+    if (len(fields) < 3 or fields[1] != "dev" or fields.count("dev") != 1
+            or fields[2] not in ("lo", nic) or "via" in fields or "nexthop" in fields):
+        return False
+    try:
+        network = ipaddress.IPv6Network(fields[0])
+    except ValueError:
+        return False
+    if network.prefixlen == 0:
+        return False
+    if network == ipaddress.IPv6Network("::1/128"):
+        return fields[2] == "lo" and kind != "multicast"
+    if kind == "multicast":
+        return network.is_multicast
+    if kind == "unreachable" and fields[2] == "lo" and network.is_reserved:
+        return True
+    return network.is_link_local
+
+
+def setup_flags(nic, link, addr, route, v6):
+    state, closed, _ = link.partition("<")[2].partition(">")
+    flags = (closed == ">" and "UP" in state.split(","),
              LEASE + "/24" in addr.split(),
-             route[:3] == ["default", "via", GATEWAY],
-             all(line.startswith(("fe80:", "local ", "multicast ", "unreachable "))
-                 for line in v6.splitlines()))
-    setup = "".join("1" if bit else "0" for bit in flags)
+             route.split()[:3] == ["default", "via", GATEWAY],
+             all(isolated_route(line, nic) for line in v6.splitlines()))
+    return "".join("1" if bit else "0" for bit in flags)
+
+
+def run(nonce, targets):
+    nic = ethernet(interfaces())
+    if nic is None:
+        return "0000", "0", "EEEEEEEEE"
+    setup = setup_flags(nic, ip("link", "show", "dev", nic),
+                        ip("-4", "addr", "show", "dev", nic),
+                        ip("-4", "route", "show", "default", "dev", nic),
+                        ip("-6", "route", "show", "table", "all"))
     if setup != "1111":
         return setup, "0", "EEEEEEEEE"
     entries = [(str(ipaddress.ip_address(host)), int(tcp), int(udp))
@@ -96,6 +157,9 @@ def run(nonce, targets):
 
 
 if __name__ == "__main__":
+    import termios
+    import tty
+
     args = dict(s.split("=", 1) for s in pathlib.Path("/proc/cmdline").read_text().split()
                 if s.startswith("arx."))
     challenge = bytes.fromhex(args["arx.nonce"])
