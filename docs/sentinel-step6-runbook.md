@@ -218,8 +218,9 @@ The installed generation is older than `main`: its binary is dynamically linked,
 there is no `arx-lookup`, and its unit has no post-stop cleanup. It therefore
 cannot produce the activation-bound completion evidence that upgrade step 2
 requires. On 2026-12-16 Dylan approved a narrow one-time exception for this one
-legacy pre-D2-2 install (E10). It is carried out by
-[S6-03](#s6-03--retire-the-legacy-generation-e10) and applies to nothing else.
+legacy pre-D2-2 install (E10). It applies to nothing else. How to clear the
+legacy unit and how to roll back are **not approved** (E12), so
+[S6-03](#s6-03--retire-the-legacy-generation-e10) may not stop anything yet.
 
 ## 2. The observation publisher and the other external contracts
 
@@ -339,8 +340,10 @@ The in-repo code expects private counterparts that are not in this repository:
 | Stage installer | Publishes the [five-file stage set](../packaging/linux/test-private/stage-manifest.md#stage-set) | Called the "private U installer" |
 | Signing key custody | `linux-test activate` and `revoke` need records signed by the release `recovery_key` | Who holds the private key is not recorded here |
 
-D3 decides that all five are built in this repository as reviewed, hash-pinned
-artifacts, built in CI. None exists yet.
+D3 requires **every E1 to E6 artifact** to be built in this repository, reviewed
+and hash-pinned: the publisher and supervisor export, the `guest/` confinement and
+owner-activity code, the P0 socket, these five components and the trace observer.
+They are built in CI. None exists yet.
 
 Seed trust: [`media.rs`](../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/media.rs)
 checks the seed's size (at most 64 MiB), its seals and a digest that the
@@ -387,6 +390,7 @@ exists yet.
 ### Owner decisions and open items
 
 > Dylan decided D1 to D4 and E10 on 2026-12-16. **A decision authorizes no card.**
+> D3 requires every E1 to E6 artifact to be in-repo, reviewed and hash-pinned.
 >
 > | # | Item | Status | Outcome |
 > | --- | --- | --- | --- |
@@ -395,12 +399,13 @@ exists yet.
 > | **E3** | "Owner activity" | Decided (D3) | Interactive owner sessions and input only; agent units excluded |
 > | **E4** | P0 endpoint | Decided (D3) | Pinned root-only `SOCK_SEQPACKET` socket, under ADR 0104 |
 > | **E5** | Private components | Decided (D3) | Provisioner, writer-manager activation, observer and writer units, stage installer and `recovery_key` custody, all in-repo, reviewed and hash-pinned |
-> | **E6** | [Trace tool](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | Decided (D3) | QEMU TCG with a gdbstub observer |
+> | **E6** | [Trace tool](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | Decided (D3) | QEMU TCG with a gdbstub observer: in-repo, reviewed, SHA-256 verified before each trace |
 > | **E7** | Freeze order | Decided (D4) | Order A: hold the Proof 2 pin refresh and the one-off Proof 2 and 3 runs until every `arxd`-touching piece lands, then freeze once |
 > | **E8** | [Guest size](#decision-m-guest-memory-e8) | Decided (D2) | Option 2-A: 4 vCPU and 8 GiB for the trace and qualification guest and for the `LH-07`/`LH-08` TEST VM. ADR 0101 amendment needed |
 > | **E9** | [Package path](#decision-p-package-path-e9) | Decided (D1) | Options (b) and (c) |
-> | **E10** | [Legacy generation](#s6-03--retire-the-legacy-generation-e10) | Approved | One-time exception for this install only. The ADR 0101 amendment is being written |
+> | **E10** | [Legacy generation](#s6-03--retire-the-legacy-generation-e10) | Approved | One-time exception for this install only: record, stop and disable, reboot, install D2-2. ADR 0101 amendment in [#1023](https://github.com/Dytschgo/arxcovo/pull/1023) |
 > | **E11** | The 16 GiB reserve and the CPU halving are applied twice | **Open**, source finding | Recommendation: fix in `arxd` before the freeze. See [Decision M](#decision-m-guest-memory-e8) |
+> | **E12** | [Installer conflict and legacy rollback](#approval-gate-before-s6-03a-e12) | **Open**, needed before S6-03a | Proposals: verified copies taken before the stop, and a separate card that removes the legacy unit |
 
 ## 3. Outside-guest kernel trace for the shipping credential history
 
@@ -437,8 +442,9 @@ Therefore these do **not** qualify, and this runbook does not use them:
 - **Symbols:** `vmlinux` with debug information for that exact kernel build, pinned
   by build ID and SHA-256. Boot with `nokaslr`, and record the command line; no
   `locale.*` or `systemd.setenv=` arguments.
-- **Observer (new tool):** a reviewed script or program on the host side of the
-  gdbstub. All-stop breakpoints give a complete ordered record without a ring
+- **Observer (new tool):** a reviewed, in-repo script or program on the host side
+  of the gdbstub, with a pinned SHA-256 for every file of it. Verify that digest
+  before each trace and record it with the trace evidence. All-stop breakpoints give a complete ordered record without a ring
   buffer. It follows task births and both child execs, and records per original TID
   and image: syscall ABI and number, credential arguments **as copied by the
   kernel** (both capability words for `capset`), results, `prctl`, ID and group
@@ -467,8 +473,15 @@ it cannot be prepared before the service runs.
    Leave `arxd.service` disabled. Prepare the stage inputs with **the same
    workload, network and hierarchy policy digests and policy generation** as the
    planned Sentinel stage. Publish **no** stage and install **no** shipping record.
-2. **Trace first.** Start QEMU paused, attach the observer, then let the guest
-   boot. The observer runs before PID 1 launches `arxd.service`.
+2. **Trace first.** Verify the observer against its reviewed digest, without
+   root, and record the digest with the trace evidence:
+
+   ```sh
+   echo "<observer-sha256>  <observer>" | sha256sum -c --strict
+   ```
+
+   A mismatch stops the run. Then start QEMU paused, attach that observer, and
+   let the guest boot. It runs before PID 1 launches `arxd.service`.
 3. Repeat `fsverity measure` on the installed B1. If it fails or differs, stop:
    the run claims nothing about P3.
 4. Start `arxd.service` through PID 1 and wait for ordinary READY, TEST closed.
@@ -526,7 +539,8 @@ check of the trace, never by a service path.
 
 Check these against
 [`shipping_record.rs`](../crates/arxd/src/service/linux_test_installed/shipping_record.rs)
-at the frozen commit. The private trace evidence is kept with the record's SHA-256.
+at the frozen commit. The private trace evidence, including the verified observer
+digest, is kept with the record's SHA-256.
 A guest trace qualifies the measured artifacts only; it is not installed Sentinel
 or KVM evidence.
 
@@ -539,12 +553,12 @@ Order. `N` steps use no root.
 | 1 | N-dry: [dry run](#13-non-root-dry-run-no-card-no-password) | no | Step 5 PASS |
 | 2 | S6-01 package hold | card | |
 | 3 | S6-02 four pinned packages | card | Package files fetched and pinned |
-| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4 to E6 built; ADR 0101 guest size amendment; E11 |
+| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4 to E6 built; observer digest verified; ADR 0101 guest size amendment; E11 |
 | 5 | N-legacy inventory | no | |
-| 6 | S6-03a stop and disable the legacy service | card | E10 ADR amendment, N-trace PASS |
+| 6 | S6-03a stop and disable the legacy service | card | **E12 approved**, E10 ADR amendment, N-trace PASS |
 | 7 | S6-03b **reboot Sentinel** | card | S6-03a |
-| 8 | S6-03c uninstall the legacy unit | card | S6-03b |
-| 9 | S6-04 install the release set and units | card | |
+| 8 | S6-03c clear the legacy unit (proposed) | card | S6-03b; E12 |
+| 9 | S6-04 install the release set and units | card | Legacy unit cleared by the E12 step |
 | 10 | S6-05 provision the TEST storage volume | card | E5 built |
 | 11 | S6-06 sysfs bind-mount test | card | S6-05 |
 | 12 | S6-07 private producers and units | card | E4, E5 built |
@@ -684,11 +698,43 @@ A narrow, one-time exception to ADR 0101
 [upgrade step 2](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14),
 approved by Dylan on 2026-12-16 for **this one legacy pre-D2-2 install only**. It
 is not a general bypass: every other upgrade and rollback keeps the
-matched-generation rule. The ADR 0101 amendment is being written. No card here
-opens until it is accepted, and this text changes first if the two differ.
+matched-generation rule. The ADR 0101 amendment is
+[#1023](https://github.com/Dytschgo/arxcovo/pull/1023). No card here opens until
+it is accepted, and this text changes first if the two differ.
 
-Each root step is its own Path A card with Dylan typing `Authorized`. **No card
-deletes persistent state, databases or logs.** The behavior of the legacy
+**Approved:** record what exists, stop and disable, reboot, install D2-2. Each
+root step is its own Path A card with Dylan typing `Authorized`. **No card deletes
+persistent state, databases or logs.**
+
+#### Approval gate before S6-03a (E12)
+
+Disabling leaves the legacy unit file in place. The D2-2 installer refuses a unit
+or drop-in whose bytes differ from its own
+([`owner_unix.rs`](../crates/arxd/src/service/owner_unix.rs), lines 655 to 677 and
+953 to 963), so S6-04 would refuse. It also uses the same unit name and installed
+paths, so installing it overwrites the legacy binaries that a rollback needs.
+[#1023](https://github.com/Dytschgo/arxcovo/pull/1023) records both as open.
+
+The following are **proposals, not approved**. Dylan must approve them, or others,
+**before the legacy service is stopped**:
+
+- **Recoverable copies.** Without root, copy the legacy unit, drop-in (if any) and
+  binaries into an owner-private `<legacy-copy-dir>` before the stop. Verify each
+  copy's SHA-256 against the N-legacy inventory. A restore card copies them into a
+  root-owned directory and verifies them again before use.
+- **State copy.** After the stop, a separate card copies, never moves,
+  `/etc/arxcovo` and `/var/lib/arxcovo` into a new root-only `<backup-dir>` and
+  records digests.
+- **Clearing the conflict.** S6-03c below, or a card that removes only the
+  inventoried legacy unit and drop-in after checking their recorded SHA-256, then
+  reloads systemd.
+- **Restore.** A separate card puts the verified legacy files back.
+
+S6-03a stays closed until **all** of these hold: the approval is recorded; the
+legacy unit, drop-in and binaries are recoverable and verified against the
+inventory; and the chosen way to clear the conflict is confirmed to preserve
+persistent state, databases and logs, by reading the legacy source or rehearsing
+the recorded legacy bytes in a disposable guest. The behavior of the legacy
 binary's verbs is unverified.
 
 **N-legacy (no root), before anything stops:** record path, size and SHA-256 of
@@ -697,8 +743,9 @@ plus `ActiveState` and `UnitFileState`. Root-only objects are recorded by S6-03a
 
 #### S6-03a — Stop and disable the legacy service
 
-- **Preconditions:** N-legacy; `N-trace` PASS; maintenance window; owner console
-  recovery available; no active work and no TEST claim.
+- **Preconditions:** the [E12 gate](#approval-gate-before-s6-03a-e12); N-legacy;
+  `N-trace` PASS; maintenance window; owner console recovery available; no active
+  work and no TEST claim.
 - **Outline:**
 
   ```sh
@@ -713,8 +760,6 @@ plus `ActiveState` and `UnitFileState`. Root-only objects are recorded by S6-03a
   inventory
   ```
 
-  Then copy, never move, the binaries, units, drop-in, `/etc/arxcovo` and
-  `/var/lib/arxcovo` into a new root-only `<backup-dir>` and record digests.
 - **Evidence:** both inventories (the stopped one is authoritative for files a
   running service changes); `inactive` and `disabled`.
 - **Rollback (own card):** re-enable the legacy unit with its own
@@ -735,24 +780,29 @@ interrupted. The reboot clears `/run`.
 - **Rollback:** a reboot cannot be undone. The legacy unit can be re-enabled with
   the S6-03a rollback.
 
-#### S6-03c — Uninstall the legacy unit
+#### S6-03c — Clear the legacy unit (proposed, needs E12)
 
-- **Purpose:** ADR 0101 upgrade step 3.
-- **Preconditions:** S6-03b and its checks.
-- **Outline:** record both unit states, run
+**Not approved.** This card exists only if Dylan approves it under
+[E12](#approval-gate-before-s6-03a-e12) before S6-03a.
+
+- **Purpose:** let the D2-2 installer accept the host.
+- **Preconditions:** S6-03b and its checks; the recoverable copies still match the
+  inventory.
+- **Outline:** record both unit states, run the legacy
   `/usr/local/libexec/arxcovo/arxd service uninstall`, record them again, and
   compare persistent state with the stopped inventory. If the verb refuses, stop
   and return to Dylan.
-- **Evidence:** unit files absent; persistent state, databases and logs unchanged.
-- **Rollback (own card):** reinstall the legacy generation from `<backup-dir>`
-  with its own `service install`, then restore the recorded enable and active
-  states.
+- **Evidence:** legacy unit and drop-in absent; persistent state, databases and
+  logs unchanged.
+- **Rollback (own card):** the approved restore of the verified legacy files, then
+  restore the recorded enable and active states.
 
 ### S6-04 — Install the release set, units and drop-in
 
 - **Purpose:** install the four reviewed files and the units (upgrade steps 4 and 5,
   without start).
-- **Preconditions:** S6-03c (or a verified absent install); S6-02; D3.
+- **Preconditions:** the legacy unit is cleared by the step approved under
+  [E12](#approval-gate-before-s6-03a-e12) (or a verified absent install); S6-02; D3.
 - **Outline:**
 
   ```sh
@@ -785,8 +835,9 @@ interrupted. The reboot clears `/run`.
   and drop-in digests equal the frozen commit; `arx-lookup` is locked with no
   sudo; `ActiveState` and `UnitFileState` before and after (target: inactive,
   disabled until S6-09); no second drop-in.
-- **Rollback:** `service uninstall` with the incoming binary, then the S6-03c
-  rollback from `<backup-dir>`, restoring the recorded enable and active states.
+- **Rollback:** `service uninstall` with the incoming binary, then the legacy
+  restore approved under [E12](#approval-gate-before-s6-03a-e12) and the recorded
+  enable and active states.
 
 ### S6-05 — Provision the TEST storage volume
 
