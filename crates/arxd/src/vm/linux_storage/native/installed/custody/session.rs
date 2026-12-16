@@ -455,14 +455,14 @@ impl SessionManager for ManagerSession<'_> {
 }
 
 #[derive(Clone, Copy)]
-enum Selection {
+enum Selection<'a> {
     Bootstrap,
     PlannedProbe,
-    Admission,
+    Admission(&'a create::turnover::Turnover<'a>),
     Held,
 }
 
-impl Selection {
+impl Selection<'_> {
     fn check(
         self,
         db: &Connection,
@@ -483,7 +483,7 @@ impl Selection {
                     && target.scope == probe
                     && target.allocation.is_some()
             }
-            Self::Admission => {
+            Self::Admission(_) => {
                 expected.is_none()
                     && target.allocation.is_none()
                     && create::available(db, target.scope, probe)?
@@ -565,7 +565,7 @@ impl Custody<'_> {
         &mut self,
         target: Target,
         port: Option<&dyn RecoveryJournal>,
-        selection: Selection,
+        selection: Selection<'_>,
         by: Instant,
         grant: Option<&CloneGrantEdge<'_>>,
     ) -> Result<Session> {
@@ -576,7 +576,7 @@ impl Custody<'_> {
         &mut self,
         target: Target,
         port: Option<&dyn RecoveryJournal>,
-        selection: Selection,
+        selection: Selection<'_>,
         by: Instant,
         grant: Option<&CloneGrantEdge<'_>>,
         private: Option<&qualification::LiveProbe<'_>>,
@@ -585,11 +585,20 @@ impl Custody<'_> {
         let journal = self.enrollment.journal_binding();
         let probe = self.probe;
         let manager = self.manager;
+        let turnover = match selection {
+            Selection::Admission(turnover) => Some(turnover),
+            _ => None,
+        };
         let link = self.slot.select(
             self.store,
             target,
             WriterLink::check,
-            |link| manager.drain(link, by),
+            |link| {
+                let _held = turnover
+                    .map(|t| t.sample(t.prior, Some(&link.health()), |a| a.hold(None, by)))
+                    .transpose()?;
+                manager.drain(link, by)
+            },
             || match private {
                 Some(probe) => qualification::start_tracked(
                     self.store,
@@ -601,16 +610,35 @@ impl Custody<'_> {
                     by,
                 )
                 .map(|(link, _)| link),
-                None => manager.start(target, None, by),
+                None => {
+                    let _held = turnover
+                        .map(|t| t.sample(t.prior, None, |a| a.hold(None, by)))
+                        .transpose()?;
+                    manager.start(target, None, by)
+                }
             },
         )?;
         let leases = SupervisorJournal(self.store);
         let planned = planned_activation(self.store, &leases, journal, None)?;
-        let candidate = manager.prepare(link, target, planned, by)?;
+        let candidate = {
+            let _held = turnover
+                .map(|t| t.sample(t.prior, Some(&link.health()), |a| a.hold(None, by)))
+                .transpose()?;
+            manager.prepare(link, target, planned, by)?
+        };
+        let binding_for = |epoch| WriterBinding {
+            identity: epoch_digest(epoch),
+            epoch,
+            journal,
+            boot: self.enrollment.boot,
+        };
         let (epoch, activation) = self.store.transact_guarded(
             |db| {
                 link.check()?;
                 selection.check(db, journal, probe, target)?;
+                if let Some(t) = turnover {
+                    t.prior.check(db)?;
+                }
                 ensure!(Instant::now() < by, UNCONFIRMED);
                 let epoch = WriterEpoch::advance_gated_in(db, self.enrollment, false, |db| {
                     if !matches!(selection, Selection::Bootstrap) {
@@ -658,20 +686,33 @@ impl Custody<'_> {
                 );
                 Ok((epoch, active))
             },
-            |_| {
+            |db| {
+                let admission = turnover
+                    .map(|t| {
+                        let pending = binding_for(WriterEpoch {
+                            binding: self.enrollment.binding(),
+                            number: planned.epoch,
+                        });
+                        pending.check(db)?;
+                        t.sample(pending, Some(&link.health()), |a| {
+                            a.checkpoint(Some(db), by)
+                        })
+                    })
+                    .transpose()?;
                 Ok((
                     hold_authority(grant, by)?,
                     private.map(qualification::LiveProbe::hold).transpose()?,
+                    admission,
                 ))
             },
         )?;
-        manager.bind(link, activation, by)?;
-        let binding = WriterBinding {
-            identity: epoch_digest(epoch),
-            epoch,
-            journal,
-            boot: self.enrollment.boot,
-        };
+        let binding = binding_for(epoch);
+        {
+            let _held = turnover
+                .map(|t| t.sample(binding, Some(&link.health()), |a| a.hold(None, by)))
+                .transpose()?;
+            manager.bind(link, activation, by)?;
+        }
         let session = Session {
             target,
             binding,
@@ -685,6 +726,9 @@ impl Custody<'_> {
             };
             witness.stamp()?;
         }
+        let _held = turnover
+            .map(|t| t.sample(binding, Some(&link.health()), |a| a.checkpoint(None, by)))
+            .transpose()?;
         self.published.set(Some((binding, link.health())))?;
         Ok(session)
     }

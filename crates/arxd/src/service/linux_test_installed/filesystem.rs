@@ -857,6 +857,46 @@ mod tests {
         );
     }
 
+    fn socket_identity(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::FileTypeExt;
+
+        let leaf = std::fs::symlink_metadata(path).unwrap();
+        assert!(leaf.file_type().is_socket());
+        (leaf.dev(), leaf.ino())
+    }
+
+    #[test]
+    fn crash_before_record_9_preserves_both_socket_inodes_across_refused_binds() {
+        let base = tempfile::tempdir().unwrap();
+        let actor = base.path().join("installed/service/actor.sock");
+        let launch = base.path().join("installed/registration/launch.sock");
+        let mut custody = with_custody(base.path());
+        let service = custody.bind().unwrap();
+        let registration = custody.bind_registration().unwrap();
+        let identities = || (socket_identity(&actor), socket_identity(&launch));
+        let original = identities();
+
+        // Lose the installation lock while the listener is still live. Even a
+        // failed successor's cleanup must leave that listener reachable.
+        drop(custody);
+        let mut next = with_custody(base.path());
+        assert!(next.bind_registration().is_err());
+        assert_eq!(identities(), original);
+        next.retire_registration().unwrap();
+        assert_eq!(identities(), original);
+        drop(seqpacket_client(&launch));
+        drop(next);
+
+        // Simulate process exit before record 9 without retiring either name.
+        drop((registration, service));
+        assert_eq!(identities(), original);
+        let mut restarted = with_custody(base.path());
+        assert!(restarted.bind_registration().is_err());
+        assert_eq!(identities(), original);
+        assert!(restarted.bind().is_err());
+        assert_eq!(identities(), original);
+    }
+
     #[test]
     fn registration_listener_is_root_only_seqpacket_and_never_reclaims_a_leaf() {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
@@ -887,12 +927,14 @@ mod tests {
         )
         .unwrap();
         rustix::net::connect(&client, &SocketAddrUnix::new(path.as_path()).unwrap()).unwrap();
+        let original = socket_identity(&path);
         drop((client, listener));
         // A leftover leaf from a lost custody is never reclaimed.
         drop(custody);
         assert!(path.exists());
         let mut next = with_custody(base.path());
         assert!(next.bind_registration().is_err());
+        assert_eq!(socket_identity(&path), original);
         std::fs::remove_file(&path).unwrap();
         let listener = next.bind_registration().unwrap();
         drop(listener);

@@ -203,7 +203,7 @@ impl InstalledStorageCustody {
     ) -> Result<([u8; 32], [u8; 32], Option<u64>)> {
         let by = Instant::now() + TIMEOUT;
         if let Some(bound) = self.bound.get() {
-            let binding = bound.writer.get()?;
+            let binding = bound.writer.observed()?;
             if let Some(db) = db {
                 binding.check(db)?;
             } else {
@@ -286,6 +286,7 @@ impl InstalledStorageCustody {
     pub(crate) fn create_session(
         &self,
         request: &crate::vm::InstalledCreateRequest,
+        authority: crate::service::linux_test_installed::runtime::CreateAuthority,
     ) -> Result<Arc<dyn crate::store::vm::installed_linux::CreateSession>> {
         let bound = self.bound.get().ok_or(UNCONFIRMED)?;
         let input = session::create::Input {
@@ -293,7 +294,7 @@ impl InstalledStorageCustody {
             disk: request.disk,
             golden: request.golden,
         };
-        let session = self.request(|done| Request::Admit(Box::new(input), done))?;
+        let session = self.request(|done| Request::Admit(Box::new(input), authority, done))?;
         Ok(session)
     }
 

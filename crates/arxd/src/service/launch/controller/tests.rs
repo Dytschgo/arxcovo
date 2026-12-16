@@ -167,6 +167,39 @@ fn a_claim_publishes_transition_spawns_then_strips_and_closes_before_replying() 
 }
 
 #[test]
+fn stopping_test_closes_the_eligible_slot_before_ordinary_return() {
+    use crate::service::linux_test_installed::{InstalledControlEntry, InstalledLinuxSelection};
+
+    for shutdown in [false, true] {
+        let (log, replies, state, code) = run(Faults::default(), true, move |port| {
+            let selection = Arc::new(InstalledLinuxSelection::default());
+            let mut entry = InstalledControlEntry::new(
+                selection.clone(),
+                std::path::PathBuf::new(),
+                Arc::new(|_, _, _| None),
+                Arc::new(|_| None),
+            );
+            Arc::get_mut(&mut entry)
+                .unwrap()
+                .set_launch_port(port.clone());
+            if shutdown {
+                entry.stop_accepting();
+            } else {
+                entry.close_test().unwrap();
+            }
+            assert_eq!(selection.is_closed(), shutdown);
+            let reply = launch(port, 7);
+            entry.stop_accepting();
+            vec![reply]
+        });
+        assert_eq!(replies, ["refused"]);
+        assert_eq!(log, ["strip in InTransition", "roster"]);
+        assert_eq!(state, "Closed");
+        assert_eq!(code, ExitCode::Clean);
+    }
+}
+
+#[test]
 fn every_failed_or_uncertain_spawn_still_strips_closes_and_drains() {
     for (spawn, drained) in [
         (Some(0), "drain 7 None None"),

@@ -6,6 +6,7 @@
 #[cfg(test)]
 mod clock_fence;
 mod clone_grant;
+mod create_authority;
 mod delivery;
 mod drain;
 mod open;
@@ -29,6 +30,7 @@ pub(crate) use clone_grant::CloneGrants;
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(crate) use clone_grant::edge::{CheckpointGuard, CloneGrantEdge};
+pub(crate) use create_authority::CreateAuthority;
 pub(crate) use delivery::ReplyLifecycle;
 
 use super::{
@@ -256,7 +258,10 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn create_session(
         self: Arc<Self>,
         _request: &InstalledCreateRequest,
+        authority: CreateAuthority,
     ) -> Result<Arc<dyn CreateSession>> {
+        // Typed fixtures have no native supervisor to consume the queued authority.
+        let _held = authority.hold(None, Instant::now() + Duration::from_secs(5))?;
         #[cfg(test)]
         {
             let writer = self.clone();
@@ -1202,7 +1207,13 @@ impl InstalledTestRuntime {
             Err(reason) => return Ok(Err(reason)),
             Ok(None) => {}
         }
-        let storage = self.effects.clone().create_session(&req)?;
+        let authority = CreateAuthority::Live {
+            runtime: self.clone(),
+            binding: binding.clone_for_dispatch(),
+            digest: admitted_digest,
+            reply: reply.clone(),
+        };
+        let storage = self.effects.clone().create_session(&req, authority)?;
         let admission = ctl.installed_admit_create(&self.scope, &req, &*storage, gate)?;
         let plan = match admission {
             Err(reason) => return Ok(Err(reason)),

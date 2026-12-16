@@ -4,6 +4,104 @@
 use super::{reopen_edges::Driver, *};
 use crate::service::linux_test_installed::runtime::ReplyLifecycle;
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[tokio::test]
+async fn witness_loss_during_claim_scope_refuses_turnover_and_reused_writer_probe() {
+    use crate::service::linux_test_installed::{release::ReleaseDenial, runtime::CreateAuthority};
+
+    for turnover in [true, false] {
+        let dir = private_temp();
+        let driver = Driver::open(
+            dir.path(),
+            Arc::new(ControlledEffects::new(0x7d)),
+            Some(0x71),
+        )
+        .await;
+        let authority = CreateAuthority::Live {
+            runtime: driver.runtime.clone(),
+            binding: driver.binding.clone_for_dispatch(),
+            digest: driver.digest,
+            reply: Driver::reply(),
+        };
+        authority
+            .assert_withdrawn_create(turnover, || {
+                driver.fx.state.lock().unwrap().witnesses.custody_intact = false;
+                assert!(matches!(
+                    driver.runtime.check_live_release(&driver.binding),
+                    Err(ReleaseDenial::WitnessLost(digest, _)) if digest == driver.digest
+                ));
+                driver.fx.state.lock().unwrap().witnesses.custody_intact = true;
+                assert!(
+                    !driver
+                        .runtime
+                        .selection
+                        .read()
+                        .permits_public(&driver.binding)
+                );
+            })
+            .unwrap();
+        driver.close().await;
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[tokio::test]
+async fn create_checkpoint_reads_the_pending_epoch_and_rolls_back_on_reply_cancellation() {
+    use crate::service::linux_test_installed::runtime::CreateAuthority;
+
+    let dir = private_temp();
+    let effects = Arc::new(ControlledEffects::new(0x7d));
+    let driver = Driver::open(dir.path(), effects.clone(), Some(0x71)).await;
+    effects
+        .counters
+        .require_writer_snapshot
+        .store(true, Ordering::SeqCst);
+    let reply = Driver::reply();
+    let authority = CreateAuthority::Live {
+        runtime: driver.runtime.clone(),
+        binding: driver.binding.clone_for_dispatch(),
+        digest: driver.digest,
+        reply: reply.clone(),
+    };
+    let store = driver.runtime.controller.compose_store();
+    let by = std::time::Instant::now() + Duration::from_secs(5);
+    store
+        .transact_guarded(
+            |db| {
+                db.execute(
+                    "INSERT INTO linux_test_writer_v1 VALUES (1,?1,?2,?3,7)",
+                    rusqlite::params![[1u8; 32], [2u8; 16], [3u8; 32]],
+                )?;
+                Ok(())
+            },
+            |db| authority.checkpoint(Some(db), by),
+        )
+        .unwrap();
+    let refused = store.transact_guarded(
+        |db| {
+            db.execute("UPDATE linux_test_writer_v1 SET epoch=8", [])?;
+            reply.cancel();
+            Ok(())
+        },
+        |db| authority.checkpoint(Some(db), by),
+    );
+    assert!(refused.is_err());
+    assert!(std::time::Instant::now() < by);
+    // The witness requires epoch 7. Cancellation must leave the release healthy.
+    assert!(driver.runtime.check_live_release(&driver.binding).is_ok());
+    driver.close().await;
+}
+
 #[tokio::test]
 async fn active_release_reads_writer_in_the_guarded_vm_transaction() {
     let dir = private_temp();
