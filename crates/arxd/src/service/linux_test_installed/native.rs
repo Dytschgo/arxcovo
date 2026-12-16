@@ -73,7 +73,7 @@ pub(crate) struct NativeInstalledEffects {
     enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
     clock: Arc<PairedClock>,
     rpc: Arc<dyn ActorRpc>,
-    session: Mutex<Option<SessionParts>>,
+    session: Arc<Mutex<Option<SessionParts>>>,
     listener: Mutex<Option<ActorRoute>>,
     route: Option<StagedRoute>,
     golden: GoldenPins,
@@ -118,7 +118,7 @@ impl NativeInstalledEffects {
             enrollment,
             clock,
             rpc,
-            session: Mutex::new(None),
+            session: Arc::default(),
             listener: Mutex::new(None),
             route: None,
             golden,
@@ -297,11 +297,11 @@ impl InstalledTestEffects for NativeInstalledEffects {
     fn bind_route(
         &self,
         controller: &VmController<InstalledClock>,
-        _: &InstalledScope,
+        scope: &InstalledScope,
         stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         if let Some(route) = &self.route {
-            route.accept(self, controller, stop)?;
+            route.accept(self, controller, scope, stop)?;
         }
         Ok(())
     }

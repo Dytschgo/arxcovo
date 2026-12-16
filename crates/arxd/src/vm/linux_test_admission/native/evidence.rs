@@ -84,6 +84,9 @@ pub(in crate::vm) trait GuestMediaSource: Send + Sync {
     /// The original description; the fence reads it positionally from zero.
     fn held_immutable(&self, binding: &Binding, role: VerityRole) -> Result<(HeldImmutable, File)>;
     fn birth_media(&self, binding: &Binding) -> Result<GuestMedia>;
+    fn birth_media_until(&self, binding: &Binding, _: std::time::Instant) -> Result<GuestMedia> {
+        self.birth_media(binding)
+    }
     /// The enrolled bootstrap ELF and its fixed arguments.
     fn launcher(&self, binding: &Binding) -> Result<(File, Vec<CString>)>;
     /// R1's guest storage disposal after boot closure; true only once the
@@ -501,9 +504,13 @@ pub(super) fn verify_root(
 }
 
 /// Charge held by the ledger for a binding's peak demand.
-pub(super) fn charge(b: &Binding) -> Result<ResourceCharge> {
+pub(in crate::vm) fn charge(b: &Binding) -> Result<ResourceCharge> {
     let p = &b.peak;
-    let overhead = p.leaf_overhead.unwrap_or(0) + p.external_overhead.unwrap_or(0);
+    let overhead = p
+        .leaf_overhead
+        .unwrap_or(0)
+        .checked_add(p.external_overhead.unwrap_or(0))
+        .ok_or(Refusal::Ram)?;
     Ok(ResourceCharge {
         vcpus: p.vcpus,
         memory_bytes: p.guest_bytes.checked_add(overhead).ok_or(Refusal::Ram)?,

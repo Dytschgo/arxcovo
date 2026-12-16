@@ -109,7 +109,43 @@ fn apply_migrations(tx: &rusqlite::Transaction<'_>, version: u32) -> Result<()> 
     Ok(())
 }
 
+thread_local! {
+    static NO_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl VmStore {
+    /// A guest release guard orders after the VM store. A nested observation
+    /// or settlement can only try the connection, never wait for a transaction
+    /// which may itself be waiting for the guard. Also used on the custody thread.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(crate) fn without_waiting<T>(run: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_WAIT.set(self.0);
+            }
+        }
+        let _restore = Restore(NO_WAIT.replace(true));
+        run()
+    }
+
+    fn transaction_connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        if NO_WAIT.get() {
+            return self
+                .db
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("VM state busy"));
+        }
+        self.db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("VM state unavailable"))
+    }
+
     #[cfg(test)]
     pub(crate) const SCHEMA_VERSION: u32 = VM_SCHEMA_VERSION;
 
@@ -385,19 +421,13 @@ impl VmStore {
         &self,
         read: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("VM state unavailable"))?;
+        let mut db = self.transaction_connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
         read(&tx)
     }
 
     pub(crate) fn transact<T>(&self, run: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("VM state unavailable"))?;
+        let mut db = self.transaction_connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = run(&tx)?;
         tx.commit()?;
@@ -413,10 +443,7 @@ impl VmStore {
         run: impl FnOnce(&Transaction<'_>) -> Result<T>,
         commit_guard: impl FnOnce(&Connection) -> Result<G>,
     ) -> Result<T> {
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("VM state unavailable"))?;
+        let mut db = self.transaction_connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = run(&tx)?;
         let guard = commit_guard(&tx)?;

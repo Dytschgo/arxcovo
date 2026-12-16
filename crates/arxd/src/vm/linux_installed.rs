@@ -32,7 +32,8 @@ pub(crate) use guest::{ActorBackendProxy, GrantIssuer, StorageSettlement};
 pub(crate) use guest::{UnissuedGrants, UnsettledStorage};
 pub(in crate::vm) use journal::WriterGrants;
 pub(crate) use journal::{
-    LedgerView, LiveAuthorization, ServiceLedger, open_server as guest_journal_server,
+    GuestInputs, GuestProfile, LedgerView, LiveAuthorization, ServiceLedger,
+    open_server as guest_journal_server,
 };
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
 pub(crate) use lane::{ControlLane, recv_frame, send_frame};

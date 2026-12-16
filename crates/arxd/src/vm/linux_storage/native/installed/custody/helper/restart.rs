@@ -25,10 +25,34 @@ impl WriterLink {
         result
     }
 
-    fn transfer(&mut self, active: &Activation, work: Work, by: Instant) -> Result<[File; 2]> {
+    pub(in super::super) fn birth_media(
+        &mut self,
+        scope: ClaimScope,
+        active: &Activation,
+        work: Work,
+        by: Instant,
+    ) -> Result<[File; 3]> {
+        let result = if self.request.scope == scope {
+            self.transfer(active, work, by)
+        } else {
+            Err(UNCONFIRMED.into())
+        };
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn transfer<const N: usize>(
+        &mut self,
+        active: &Activation,
+        work: Work,
+        by: Instant,
+    ) -> Result<[File; N]> {
         self.check()?;
         ensure!(
-            matches!(work.effect, Effect::RestartMedia { .. }),
+            matches!(
+                (&work.effect, N),
+                (Effect::RestartMedia { .. }, 2) | (Effect::BirthMedia { .. }, 3)
+            ),
             UNCONFIRMED
         );
         work.effect.check(*active)?;
@@ -60,7 +84,7 @@ impl WriterLink {
             );
             Ok::<_, anyhow::Error>(files)
         };
-        let pair: [_; 2] = receive(Reply::Media, 2)?
+        let pair: [_; N] = receive(Reply::Media, N)?
             .try_into()
             .map_err(|_| UNCONFIRMED)?;
         receive(Reply::Complete, 0)?;

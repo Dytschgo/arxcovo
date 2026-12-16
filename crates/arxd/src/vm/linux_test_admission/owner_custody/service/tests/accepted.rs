@@ -7,7 +7,7 @@ use crate::{
     service::application::tests::private_temp,
     store::vm::VmStore,
     vm::{
-        linux_installed::{LiveAuthorization, ServiceLedger},
+        linux_installed::{GuestInputs, LiveAuthorization, ServiceLedger},
         linux_storage::native::installed::InstalledStorageCustody,
         linux_test_admission::native::tests::NOW_MS,
     },
@@ -73,8 +73,18 @@ fn ledger_requires_matching_p1(s: &ActorSession) {
     };
     assert!(!created());
     for epoch in [None, Some(0), Some(11), Some(10)] {
-        let custody = InstalledStorageCustody::ledger_fixture(store.clone(), epoch);
-        let result = ServiceLedger::attested(s, store.clone(), &custody, Arc::new(NoEffects));
+        let custody = Arc::new(InstalledStorageCustody::ledger_fixture(
+            store.clone(),
+            epoch,
+        ));
+        let result = ServiceLedger::attested(
+            s,
+            store.clone(),
+            &custody,
+            Arc::new(NoEffects),
+            Arc::new(NoEffects),
+            GuestInputs::for_peer(s, state.path()),
+        );
         let coherent = epoch == Some(10);
         assert_eq!(
             custody.grant_requests.load(Ordering::SeqCst),
@@ -172,6 +182,7 @@ fn accepted_peer_and_ledger() {
     }
     check_samples(&mut s);
     ledger_requires_matching_p1(&s);
+    ServiceLedger::exercise_installed(&s);
     rustix::net::shutdown(s.peer_fd().unwrap(), rustix::net::Shutdown::Both).unwrap();
     assert_eq!(Live::sample(&s), Err(Refusal::Binding));
 }

@@ -275,7 +275,29 @@ fn interrupted_sweep(remove_before_disconnect: bool, confirm_drain: bool) -> Res
             })?;
             result.recv_timeout(Duration::from_secs(8))?
         };
-        assert_eq!(settle()?, (false, false));
+        // An abandoned queued disposal must not even reach the sweep.
+        let send = |abandon: bool| -> Result<(bool, bool)> {
+            let (begin, accepted) = mpsc::sync_channel(0);
+            let (done, result) = mpsc::sync_channel(1);
+            queue.send(Call {
+                by: deadline(),
+                request: Request::Dispose(offline, published.get()?, begin, done),
+            })?;
+            if abandon {
+                drop(accepted);
+                assert!(matches!(
+                    result.recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+                return Ok((false, false));
+            }
+            accepted.recv_timeout(Duration::from_secs(5))?;
+            result.recv_timeout(Duration::from_secs(8))?
+        };
+        assert_eq!(send(true)?, (false, false));
+        assert_eq!(progress(store, scope_id)?, 0);
+        assert_eq!(charge()?, original_charge);
+        assert_eq!(send(false)?, (false, false));
         assert!(published.0.current.lock().unwrap().is_none());
         assert_eq!(progress(store, scope_id)?, 2);
         assert_eq!(charge()?, original_charge);
@@ -285,7 +307,13 @@ fn interrupted_sweep(remove_before_disconnect: bool, confirm_drain: bool) -> Res
         if confirm_drain {
             assert_eq!(settle()?, (true, true));
             assert_eq!(published.get()?.epoch.number, prior_epoch + 1);
-            assert_eq!(settle()?, (true, true));
+            assert_eq!(send(false)?, (true, true));
+            let (done, confirmed) = mpsc::sync_channel(1);
+            queue.send(Call {
+                by: deadline(),
+                request: Request::Receipt(offline, done),
+            })?;
+            assert!(confirmed.recv_timeout(Duration::from_secs(5))??);
             assert_eq!(receipts()?, (1, true));
             assert_eq!(charge()?, 0);
             assert_eq!(

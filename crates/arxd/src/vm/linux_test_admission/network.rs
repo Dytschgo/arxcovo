@@ -48,7 +48,7 @@ pub(in crate::vm) enum GuestNetwork {
 }
 
 impl NetworkReceipt {
-    pub(super) fn check(self, binding: &Binding, now: ClockReading) -> Result<()> {
+    pub(in crate::vm) fn check(self, binding: &Binding, now: ClockReading) -> Result<()> {
         if self.subject != binding.network
             || !valid_utc(self.issued.utc_ms)
             || !valid_utc(self.expires.utc_ms)

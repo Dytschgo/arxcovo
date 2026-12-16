@@ -95,6 +95,36 @@ impl Preparation<'_, '_> {
         Ok(())
     }
 
+    /// The sole writable pair and the read-only seed of the same complete slot.
+    /// The supervisor checks the active boot on both sides of the transfer.
+    pub(in crate::vm::linux_storage) fn birth_media(
+        &self,
+        members: &[(Checkpoint, Id)],
+        seed: crate::vm::paths::ArtifactPin,
+    ) -> Result<[File; 3]> {
+        let [disk, vars] = self.restart_media(members, seed)?;
+        let phase = PreparationPhase::Complete;
+        let slot = self.slot(members, phase)?;
+        let name = prepared_leaf_name(PreparationLeaf::Seed);
+        let pin = pin_leaf(&slot, name)?;
+        let file = File::from(fs::openat(
+            &slot,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        ensure!(
+            identity(&file)? == identity(&pin)?
+                && members[2].0 == Checkpoint::Leaf(PreparationLeaf::Seed, identity(&file)?),
+            UNCONFIRMED
+        );
+        self.writer
+            .require_prepared_file(&file, self.scope, members[2], phase)?;
+        super::require_named(slot.as_fd(), name, &file)?;
+        self.finish(members)?;
+        Ok([disk, vars, file])
+    }
+
     pub(in crate::vm::linux_storage) fn restart_media(
         &self,
         members: &[(Checkpoint, Id)],

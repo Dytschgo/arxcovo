@@ -120,7 +120,30 @@ impl<'a> NativeSession<'a> {
         work: Work,
         descriptors: Vec<OwnedFd>,
         by: Instant,
-    ) -> Result<(Reply, Option<[File; 2]>)> {
+    ) -> Result<(Reply, Option<Vec<File>>)> {
+        if let Effect::BirthMedia { seed } = work.effect {
+            self.validate(active, scope, &work, descriptors.len())?;
+            let readback = work.prepared.ok_or(UNCONFIRMED)?;
+            ensure!(
+                self.staged.is_none()
+                    && work.owner.is_none()
+                    && matches!(readback.phase, PreparationPhase::Complete)
+                    && readback
+                        .members
+                        .last()
+                        .is_some_and(|m| m.0 == readback.target),
+                UNCONFIRMED
+            );
+            self.writer.check_scope(work.allocation, scope)?;
+            let files = Preparation {
+                writer: &self.writer,
+                allocation: work.allocation,
+                scope,
+            }
+            .birth_media(&readback.members, seed)?;
+            self.writer.check_scope(work.allocation, scope)?;
+            return Ok((Reply::Media, Some(Vec::from(files))));
+        }
         if let Effect::RestartMedia { seed } = work.effect {
             self.validate(active, scope, &work, descriptors.len())?;
             let owner = work.owner.ok_or(UNCONFIRMED)?;
@@ -145,7 +168,7 @@ impl<'a> NativeSession<'a> {
             .restart_media(&readback.members, seed)?;
             self.writer
                 .verify_release_owner(work.allocation, scope, owner)?;
-            return Ok((Reply::Media, Some(files)));
+            return Ok((Reply::Media, Some(Vec::from(files))));
         }
         self.perform(*active, scope, work, descriptors, by)
             .map(|reply| (reply, None))

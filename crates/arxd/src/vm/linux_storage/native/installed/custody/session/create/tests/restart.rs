@@ -66,6 +66,7 @@ fn publish(
     session: &Session,
     files: &[File; 2],
     parent: &File,
+    seed: &File,
     pins: [ArtifactPin; 3],
 ) -> Result<CommittedClone> {
     let ctrl = &setup.ctrl;
@@ -111,11 +112,7 @@ fn publish(
             ..slot
         },
         slot,
-        seed_member: PreparationMember {
-            file: [63; 16],
-            incarnation: [63; 16],
-            ..slot
-        },
+        seed_member: member(seed, 63)?,
         disk_member,
         vars_member,
     };
@@ -154,10 +151,7 @@ fn release(setup: &Setup, session: &Session, committed: &CommittedClone) -> Resu
     req.run_epoch = prior;
     req.query.principal.clone_from(&setup.scope.principal);
     req.query.boot.boot_id = boot;
-    req.query.boot.vm.owner = session.target.scope.anchor;
-    req.query.boot.vm.vm_id = vm;
-    req.query.boot.vm.generation = committed.slots.disk.generation;
-    req.query.boot.vm.claim = committed.operation;
+    req.query.boot.vm = start.owned_vm;
     req.query.subject.vm = vm;
     req.query.subject.generation = committed.slots.disk.generation;
     req.query.subject.operation = start.operation.id;
@@ -282,7 +276,17 @@ fn prepared(
             cleanup: None,
         },
     };
-    let committed = publish(setup, request, &session, &files, &parent, inputs.pins)?;
+    let seed = copy("seed", &inputs.files[0])?;
+    fs::fchmod(&seed, fs::Mode::RUSR)?;
+    let committed = publish(
+        setup,
+        request,
+        &session,
+        &files,
+        &parent,
+        &seed,
+        inputs.pins,
+    )?;
     session.target = store
         .read_only(|db| super::super::super::held_target(db, session.binding.journal))?
         .unwrap();
@@ -369,12 +373,20 @@ fn released_clone_reopens_through_the_queue_without_holding_sqlite() -> Result<(
         let mut custody = custody;
         let peer = threads.spawn(|| {
             helper.serve_restart(deadline(), |work| {
-                assert!(matches!(work.effect, Effect::RestartMedia { .. }));
+                let mut media = vec![files[0].try_clone()?, files[1].try_clone()?];
+                match work.effect {
+                    Effect::RestartMedia { .. } => assert!(work.owner.is_some()),
+                    Effect::BirthMedia { .. } => {
+                        assert!(work.owner.is_none());
+                        media.push(File::open(dir.path().join("seed"))?);
+                    }
+                    _ => panic!("unexpected helper effect"),
+                }
                 assert_eq!(Some(work.allocation), target.allocation);
                 assert_eq!(work.prepared.unwrap().members.len(), 5);
                 assert!(store.storage_admission().is_err());
                 store.transact(|_| Ok(()))?;
-                Ok([files[0].try_clone()?, files[1].try_clone()?])
+                Ok(media)
             })
         });
         fixture::connect(&link, session.activation, deadline())?;
@@ -421,6 +433,32 @@ fn restart(
         )?
         .unwrap();
     assert_eq!(intent.tentative.epoch, 2);
+    let birth = || facade.guest_files(committed.clone(), intent.tentative, deadline());
+    assert!(birth().is_err(), "missing guest reservation");
+    let binding = facade.bound.get().unwrap().writer.get()?;
+    let auth = make_authority(binding.epoch.number, binding.epoch.binding);
+    let mut req = sample_reserve(3, &auth);
+    req.prep_operation = committed.operation;
+    req.run_epoch = intent.tentative;
+    req.query.principal.clone_from(&setup.scope.principal);
+    req.query.boot.boot_id = intent.tentative.request.boot;
+    req.query.boot.vm = plan.owned_vm;
+    req.query.subject.vm = committed.vm;
+    req.query.subject.generation = committed.slots.disk.generation;
+    req.query.subject.operation = plan.operation.id;
+    let ledger = GuestLedger::open_private(&store).unwrap();
+    let attempt = ledger.reserve(&req, &auth).unwrap();
+    let [disk, vars, seed] = birth()?;
+    assert_eq!(identity(&disk)?.file, committed.pair[0].identity.file);
+    assert_eq!(identity(&vars)?.file, committed.pair[1].identity.file);
+    assert_eq!(
+        fs::fcntl_getfl(&seed)? & fs::OFlags::ACCMODE,
+        fs::OFlags::RDONLY
+    );
+    assert!(committed.seed.verify(&seed, 64 << 20)?);
+    drop((disk, vars, seed));
+    close_unlaunched(&ledger, &auth, attempt, Some(Disposition::Released));
+    assert!(birth().is_err(), "retired guest reservation");
     assert!(store.storage_admission().is_ok());
     store.read_only(|db| {
         assert_eq!(count(db, "SELECT count(*) FROM linux_test_allocation_v1 a JOIN vm_disk_claims c

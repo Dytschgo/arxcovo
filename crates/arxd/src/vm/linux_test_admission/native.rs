@@ -29,7 +29,7 @@ pub(in crate::vm) use closure::{
 };
 pub(in crate::vm) use evidence::{
     CgroupRootCandidate, ChildProbe, GuestMediaSource, GuestProducers, GuestWatchdog,
-    UnavailableGuestProducers,
+    UnavailableGuestProducers, charge,
 };
 pub(in crate::vm) use fence::{FenceParts, GuestChild, NativeLinuxFence, RequestScope, Shared};
 pub(in crate::vm) use gates::MonitorSlot;
@@ -178,7 +178,6 @@ impl ReserveAttempt {
         let s = auth.scope.identity();
         let c = self.charge;
         if s.owner != self.query.owner
-            || self.prep_operation != self.query.boot.vm.claim
             || [c.memory_bytes, c.tasks, c.disk_bytes, c.inodes].contains(&0)
             || c.vcpus == 0
             || self.run_epoch.epoch <= 0

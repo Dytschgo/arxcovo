@@ -265,7 +265,7 @@ pub(super) fn serve_transfers(
     }
 }
 
-type Completion = (Reply, Option<[std::fs::File; 2]>);
+type Completion = (Reply, Option<Vec<std::fs::File>>);
 
 fn frame(
     socket: &OwnedFd,
@@ -299,18 +299,21 @@ fn frame(
     };
     if let Some(files) = media {
         ensure!(
-            operation == effect_wire::RESTART && body == Reply::Media,
+            matches!(
+                (operation, files.len()),
+                (effect_wire::RESTART, 2) | (effect_wire::BIRTH, 3)
+            ) && body == Reply::Media,
             UNCONFIRMED
         );
         service.check()?;
         wire::send_rights(
             socket,
             &context.encode(&reply, true)?,
-            &files.each_ref().map(AsFd::as_fd),
+            &files.iter().map(AsFd::as_fd).collect::<Vec<_>>(),
             op_by,
         )?;
         // Complete is a separate authenticated receipt, emitted only after
-        // both helper copies and the operation-local readback are gone.
+        // all helper copies and the operation-local readback are gone.
         drop(files);
         reply.body = Reply::Complete;
     }

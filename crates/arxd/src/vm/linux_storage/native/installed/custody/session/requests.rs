@@ -50,12 +50,27 @@ pub(in super::super) enum Request {
         CloneGrantSource,
         tokio::sync::oneshot::Sender<Result<PreparedCloneCustody>>,
     ),
+    Birth(
+        Box<CommittedClone>,
+        WriterBinding,
+        crate::store::vm::linux_test::BootEpoch,
+        SyncSender<()>,
+        SyncSender<Result<[File; 3]>>,
+    ),
     Restart(
         Box<CommittedClone>,
         WriterBinding,
         SyncSender<Result<(File, File)>>,
     ),
+    #[cfg(test)]
     Settle(OfflineTestVm, SyncSender<Result<(bool, bool)>>),
+    Dispose(
+        OfflineTestVm,
+        WriterBinding,
+        SyncSender<()>,
+        SyncSender<Result<(bool, bool)>>,
+    ),
+    Receipt(OfflineTestVm, SyncSender<Result<bool>>),
 }
 
 #[derive(Clone, Copy)]
@@ -142,10 +157,50 @@ impl Custody<'_> {
                         })();
                         let _ = done.send(result);
                     }
+                    Request::Receipt(offline, done) => {
+                        let result = self.installed.ok_or_else(|| UNCONFIRMED.into()).and_then(
+                            |(scope, _)| {
+                                settlement::confirmed(self.store, scope, offline, session.binding)
+                            },
+                        );
+                        let _ = done.try_send(result);
+                    }
+                    Request::Dispose(offline, expected, begin, done) => {
+                        // Rendezvous before the first effect. A timed-out caller drops
+                        // the receiver and no queued request can then start.
+                        if begin.send(()).is_err() {
+                            continue;
+                        }
+                        let result = VmStore::without_waiting(|| {
+                            ensure!(
+                                Instant::now() < call.by
+                                    && session.binding == expected
+                                    && self.published.get()? == expected,
+                                UNCONFIRMED
+                            );
+                            self.store.read_only(|db| expected.check(db))?;
+                            self.settle(&mut session, offline, call.by)
+                        });
+                        let retired = self.retire_failed_writer();
+                        let _ = done.try_send(result);
+                        retired?;
+                    }
+                    #[cfg(test)]
                     Request::Settle(offline, done) => {
                         let result = self.settle(&mut session, offline, call.by);
                         // The sweep may report retention after fencing its writer. Drain
                         // after settle has released the store and admission guards.
+                        let retired = self.retire_failed_writer();
+                        let _ = done.try_send(result);
+                        retired?;
+                    }
+                    Request::Birth(committed, binding, boot, begin, done) => {
+                        if begin.send(()).is_err() {
+                            continue;
+                        }
+                        let result = VmStore::without_waiting(|| {
+                            self.birth(&session, binding, &committed, boot, call.by)
+                        });
                         let retired = self.retire_failed_writer();
                         let _ = done.try_send(result);
                         retired?;
@@ -187,6 +242,7 @@ impl Custody<'_> {
         let (scope, clock) = self.installed.ok_or(UNCONFIRMED)?;
         let now = clock.sample()?.vm().utc_ms;
         let _admission = self.store.storage_admission()?;
+        self.store.read_only(|db| no_open_attempt(db))?;
         let journal = session.binding.journal;
         if let Some(target) = settlement::target(self.store, scope, offline, journal)?
             && (session.target != target || self.slot.is_vacant())

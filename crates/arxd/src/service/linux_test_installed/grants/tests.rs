@@ -250,3 +250,33 @@ fn armed_mint_issues_one_guest_grant_only_inside_its_transfer() {
     let _disarm = Disarm;
     assert!(issue_armed([4; 16], GrantKind::Start, NOW + 60_000).is_none());
 }
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[test]
+fn nested_guest_requires_the_current_activation_and_registered_boot() {
+    let reg = GrantRegistry::new(7).unwrap();
+    let mut req = request(GrantKind::Start);
+    req.operation = req.boot;
+    let grant = reg.issue(req, NOW).unwrap();
+    let wire = grant.wire();
+    let check =
+        |token: &[u8], now| reg.guest_admitted(req.boot, 2, token, req.activation_digest, now);
+    assert!(check(&wire, NOW));
+    assert!(!check(&wire[..93], NOW));
+    assert!(!check(&wire, grant.deadline_mono_ms()));
+    assert!(!reg.guest_admitted(req.boot, 3, &wire, req.activation_digest, NOW));
+    assert!(!reg.guest_admitted([1; 16], 2, &wire, [4; 32], NOW));
+    let mut other = wire;
+    other[20] ^= 1;
+    assert!(!check(&other, NOW));
+    let mut future = wire;
+    future[93..].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(!check(&future, NOW));
+    reg.close();
+    assert!(!check(&wire, NOW));
+}

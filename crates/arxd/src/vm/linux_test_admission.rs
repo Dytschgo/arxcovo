@@ -921,7 +921,7 @@ pub(in crate::vm) struct StorageSample {
 }
 
 impl StorageSample {
-    fn check(self, peak: &Peak) -> Result<()> {
+    pub(in crate::vm) fn check(self, peak: &Peak) -> Result<()> {
         if peak.disk_bytes == 0
             || peak.inodes == 0
             || self.pending.bytes > peak.disk_bytes
@@ -956,7 +956,7 @@ impl Idle {
             }
     }
 
-    fn check(self, binding: &Binding, now: ClockReading) -> Result<()> {
+    pub(in crate::vm) fn check(self, binding: &Binding, now: ClockReading) -> Result<()> {
         if self.owner != binding.owner
             || self.boot != binding.hierarchy.boot
             || self.source != binding.activity_source

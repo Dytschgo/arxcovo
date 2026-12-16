@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+mod installed;
 mod media;
 mod proxy;
+pub(crate) use installed::{GuestInputs, GuestProfile};
 mod values;
 
 use super::{GuestJournalServer, LiveAuthorization, Served};
@@ -16,10 +18,7 @@ use crate::{
         linux_installed::guest::GuestCall,
         linux_test_admission::{
             Binding, BootSubject, Owner, Refusal, Result,
-            native::{
-                GuestProducers, LedgerAuthority, ReplayQuery, TransitionScope,
-                UnavailableGuestProducers,
-            },
+            native::{GuestProducers, LedgerAuthority, ReplayQuery, TransitionScope},
         },
     },
 };
@@ -38,12 +37,11 @@ pub(super) struct Sources {
     disposal: Option<Arc<dyn media::DisposalCustody>>,
 }
 
+#[cfg(test)]
 impl Default for Sources {
     fn default() -> Self {
-        // The P3 grant cell already supplies Writer. The other protected
-        // records and the release-fenced storage adapter are not composed yet.
         Self {
-            records: Arc::new(UnavailableGuestProducers),
+            records: Arc::new(crate::vm::linux_test_admission::native::UnavailableGuestProducers),
             release: None,
             disposal: None,
         }
@@ -91,7 +89,8 @@ impl GuestJournalServer {
         cutoff: Instant,
         deliver: &mut dyn FnMut(Vec<u8>, Vec<OwnedFd>),
     ) {
-        if request.scope != outer.scope
+        if request.binding != outer.binding
+            || request.scope != outer.scope
             || request.scope.writer_generation != 1
             || request.scope.expected_revision != 1
             || request.deadline_mono_ms > outer.deadline_mono_ms
@@ -109,21 +108,24 @@ impl GuestJournalServer {
         // Never queue an effect to run after authorization. Keep both guards
         // through disposal and the bounded SCM_RIGHTS write. Absence of a
         // release adapter refuses all media, including the writable pair.
-        let mut once = Some(target);
+        let grant = match &target {
+            GuestCall::Start { boot, grant, .. } => Some((boot.boot_id, 2, grant.as_slice())),
+            GuestCall::Stop { boot, grant, .. } => Some((boot.boot_id, 3, grant.as_slice())),
+            _ => None,
+        };
+        let mut once = Some(&target);
         let mut apply = || {
             if let Some(target) = once.take()
                 && let Ok((body, fds)) =
-                    self.records(&target, request, Served::of(&outer.scope, cutoff))
+                    self.records(target, request, Served::of(&outer.scope, cutoff))
                 && Instant::now() < cutoff
             {
                 deliver(body, fds);
             }
         };
         self.ledger.live.authorize(cutoff, &mut || {
-            if request.verb == Verb::Produce {
-                apply();
-            } else if let Some(release) = &self.ledger.sources.release {
-                release.authorize(cutoff, &mut apply);
+            if let Some(release) = &self.ledger.sources.release {
+                release.authorize_guest(cutoff, grant, &mut apply);
             }
         });
     }
