@@ -1,7 +1,8 @@
 //! The actor's guest producers (alignment §4.7/§4.9): the facts only the actor can observe are
 //! real here — the clock is the actor's `PairedClock` (the same sampler as the service's
 //! release clock, never a fallback), the child probe reads the actor's own unreaped child, the
-//! cgroup root is the held delegated hierarchy, and the watchdog kills exactly the attempt leaf.
+//! cgroup root is the held delegated hierarchy down to the bound leaf, and the watchdog kills
+//! exactly the attempt leaf.
 //! Facts that come from the service's protected records (subject, query, binding, reservation,
 //! host and idle samples, network receipt, distribution) and from storage custody (writer,
 //! storage sample, media) use the nested records proxy. Missing service producers
@@ -108,8 +109,13 @@ impl GuestProducers for ActorGuestProducers {
     fn media(&self) -> Result<Arc<dyn GuestMediaSource>> {
         Ok(self.service.clone())
     }
-    fn cgroup_root(&self, _: &Binding) -> Result<CgroupRootCandidate> {
-        self.cgroup.root_candidate().map_err(|_| Refusal::Hierarchy)
+    /// The held hierarchy down to the bound attempt leaf, located in the delegated
+    /// `actor/workloads` parent by its reserved identity only.
+    fn cgroup_root(&self, binding: &Binding) -> Result<CgroupRootCandidate> {
+        let leaf = leaf_identity(binding)?;
+        self.cgroup
+            .root_candidate(leaf)
+            .map_err(|_| Refusal::Hierarchy)
     }
     fn distribution(&self, binding: &Binding) -> Result<EnrolledLinuxDistribution> {
         self.service.distribution(binding)

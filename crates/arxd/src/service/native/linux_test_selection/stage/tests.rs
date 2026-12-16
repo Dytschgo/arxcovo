@@ -65,11 +65,20 @@ fn pin(bytes: &[u8]) -> Value {
 
 /// A coherent stage set against `public`; `edit` adjusts each record before it is pinned.
 pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Vec<u8>; 5] {
+    set_for_release("11.1.4-1", public, edit)
+}
+
+/// [`set`] with the enrolled distribution receipt naming Arch `release`.
+fn set_for_release(
+    release: &str,
+    public: Option<&[u8]>,
+    edit: impl Fn(&str, &mut Value),
+) -> [Vec<u8>; 5] {
     let candidate = serde_json::to_vec(&enabled()).unwrap();
     let distribution = serde_json::to_vec(&json!({
-        "distribution": "qemu-11.1.4-1-arch-linux-x86_64",
+        "distribution": format!("qemu-{release}-arch-linux-x86_64"),
         "package": "qemu-system-x86",
-        "package_release": "11.1.4-1",
+        "package_release": release,
         "machine": "pc-q35-11.1",
         "accelerator": "kvm",
         "assets": "covered by the digest",
@@ -490,5 +499,30 @@ fn stage_leaves_fail_closed_and_startup_never_reads_them() {
             },
         );
         assert_eq!(loaded, Err(Error::Layout), "{name}");
+    }
+}
+
+#[test]
+fn stage_carries_each_enrolled_arch_release_and_refuses_any_other() {
+    use super::super::PrivateStage;
+    use crate::vm::qemu_distribution::{ARCH_LINUX_X86_64_KVM, ARCH_LINUX_X86_64_KVM_11_1_2};
+
+    let pair = ConfigFixture::new();
+    let mut generations = Vec::new();
+    for (release, pin) in [
+        ("11.1.4-1", ARCH_LINUX_X86_64_KVM),
+        ("11.1.2-1", ARCH_LINUX_X86_64_KVM_11_1_2),
+    ] {
+        stage(&pair, &set_for_release(release, None, |_, _| {}));
+        let got = read(&pair, &fresh).unwrap().unwrap();
+        assert_eq!(got.distribution.pin(), pin, "{release}");
+        generations.push(PrivateStage(got).asset_generation());
+    }
+    // The asset generation binds the enrolled release, so receipts cannot cross.
+    assert_ne!(generations[0], generations[1]);
+
+    for release in ["11.1.2-2", "11.1.3-1", "11.1.4-2"] {
+        stage(&pair, &set_for_release(release, None, |_, _| {}));
+        assert_eq!(read(&pair, &fresh).err(), Some(Error::Config), "{release}");
     }
 }

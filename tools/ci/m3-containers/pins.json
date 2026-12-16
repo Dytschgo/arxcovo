@@ -35,7 +35,7 @@
     }
   },
   "rootfs": {
-    "userland": "24.04", "bytes": 1073741824, "data_bytes": 268435456,
+    "userland": "24.04", "bytes": 1610612736, "data_bytes": 268435456,
     "run_bytes": 4194304, "tmp_bytes": 8388608, "dev_bytes": 1048576,
     "block_size": 4096, "data_inodes": 16384
   },

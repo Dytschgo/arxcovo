@@ -35,7 +35,12 @@ rejecting start preflight option S2. These two labels are unrelated to the 2026-
 capability options S1 and S2 above. On 2026-12-16 the owner approved
 [Option B03-1](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16):
 the single-use `launch.sock` is retired right after record 9, so a crash after P3 leaves
-only `actor.sock` behind.
+only `actor.sock` behind. Also on 2026-12-16 the owner approved
+[D2 Option 2-A](#sentinel-guest-sizing--option-2-a-2026-12-16): the Sentinel guests are
+pinned at 4 vCPU / 8 GiB, replacing 8 vCPU / 32 GiB. Also on 2026-12-16 the owner approved
+[E10](#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16): a one-time retirement of the
+single legacy pre-D2-2 installation on Sentinel, with no general bypass of the
+matched-generation upgrade rule.
 
 ## Decision
 
@@ -1386,6 +1391,68 @@ cold-start and listener-ownership rows in [Acceptance](#acceptance). The
 unaffected. The installed crash and restart cases remain **unverified on real hardware**,
 and this decision grants no authority to run anything on Sentinel and no root authority.
 
+###### Sentinel guest sizing — Option 2-A (2026-12-16)
+
+Dylan decided on 2026-12-16 (**D2, Option 2-A**) that the Sentinel shipping-trace and
+qualification Arch guest and the `LH-07`/`LH-08` test VM use **4 vCPU / 8 GiB**, to fit
+Sentinel's host memory while preserving the owner reserve. This replaces the earlier
+8 vCPU / 32 GiB pin in [Acceptance](#acceptance). It is unrelated to the
+[Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16).
+
+- **Unchanged.** Linux 6.18, `systemd 262.1-1-arch`, `filesystem 2025.10.12-1`,
+  `LANG=en_US.UTF-8`, the closed
+  [two-profile systemd table](#two-profile-systemd-table-2026-12-14), the two builds in
+  separate boots, the outside-guest QEMU trace, the Option 2 shipping credential-history
+  gate, the [Path A](0088-homelab-agent-sudo-via-secret-cards.md) rules and the owner's
+  RAM and CPU reserve.
+- **Unresolved capacity assertion.** The real deployment check subtracts its 16 GiB owner
+  reserve from the `MemAvailable` it reads inside the guest
+  (`crates/arxd/src/service/linux_test_installed/native/deployment.rs`). An 8 GiB guest
+  therefore has no spare RAM. The [Acceptance](#acceptance) requirement of at least 3 GiB
+  after that subtraction cannot pass, and checks that need spare RAM, such as VM create
+  and start admission, refuse. The CPU requirement still passes, with exactly 2 CPUs after
+  halving. This decision does not waive, lower, stub or override the RAM requirement. Rows
+  that depend on it stay unpassed until the owner decides how to resolve the conflict.
+
+All installed Linux, Sentinel, KVM, `LH-07` and `LH-08` paths remain **unverified on real
+hardware**. This decision grants no authority to run anything on Sentinel and no root
+authority.
+
+###### One-time legacy pre-D2-2 retirement — E10 (2026-12-16)
+
+Dylan approved this exception on 2026-12-16 (**E10**). It applies **only** to retiring the
+single existing legacy pre-D2-2 `arxd.service` installation on Sentinel. That unit has no
+`ExecStopPost`, so it cannot produce the activation-bound post-stop completion evidence
+that the [matched-generation upgrade](#matched-generation-upgrade-and-release-pins-2026-12-14)
+requires. This is **not** a general bypass: every other upgrade and rollback, including
+every stop or removal of a D2-2 generation, follows that rule unchanged.
+
+For this one retirement, run in order:
+
+1. Before stopping, record exactly what exists (paths, sizes and digests), without root
+   where possible.
+2. Stop and disable the legacy `arxd.service`.
+3. Reboot Sentinel to clear `/run`. This card must state plainly that it reboots Sentinel.
+4. Install D2-2.
+
+Each root step has its own [Path A](0088-homelab-agent-sudo-via-secret-cards.md) one-use
+card, and Dylan types `Authorized` for each one. Steps 2, 3 and 4 are three separate cards.
+
+**Preserve the legacy persistent state and data.** Do not delete its state directory,
+database or logs. Rollback re-enables the legacy unit.
+
+**Unresolved before the install card.** As the code stands, the D2-2 installer refuses an
+`arxd.service` file whose bytes differ from its own unit
+(`crates/arxd/src/service/owner_query.rs`), and stopping and disabling the legacy unit
+leaves its file in place. D2-2 also uses the same unit name and fixed installed paths, so
+rollback needs the legacy unit file and binaries to survive the install or be
+restorable. E10 names no step for either. This record authorizes no extra removal, move,
+copy or overwrite. The runbook must settle both, with the owner's approval for any added
+step, before anything is stopped.
+
+This exception has not been run; it is **unverified on real hardware**. Merging this record
+runs nothing and is not a card authorization.
+
 ###### D2-3 qualification record (2026-12-15)
 
 All seven items passed on **one frozen commit**, `a4cc2b8ca7ba0209d4cd122a907ffb0f8c5c2317`
@@ -1418,7 +1485,9 @@ conflict with the pinned Role 1 and Role 2 `argv[0]`.
 
 Upgrade in this order. For rollback, repeat steps 1–5 with source and target swapped,
 so the new binary is the outgoing generation and the old binary the incoming one. The
-safety checks keep the same order.
+safety checks keep the same order. The sole exception (2026-12-16) is the
+[one-time E10 retirement](#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16) of the
+single legacy pre-D2-2 installation on Sentinel, with its own sequence and rollback.
 
 1. Stop the service with the outgoing binary.
 2. Verify a successful post-stop. The owner status query must require
@@ -2109,8 +2178,10 @@ option C above.* The rows below no longer run on a GitHub-hosted larger runner, 
 provisioning is no longer a dependency. The guest, build and capacity requirements below
 stay binding for the deferred Linux hardware qualification on Sentinel. The originally
 specified host was a GitHub-hosted Ubuntu 24.04 x64 larger runner (16 vCPU / 64 GB) with
-QEMU system emulation; stock `ubuntu-24.04` is too small for this guest. Pin the Arch guest to **8 vCPU and 32 GiB RAM**
-(`-smp 8 -m 32G`) and Linux 6.18. *Amended 2026-12-14:* the earlier pin named systemd v258
+QEMU system emulation; stock `ubuntu-24.04` was too small for the guest as then sized. Pin
+the Arch guest to **4 vCPU and 8 GiB RAM** (`-smp 4 -m 8G`) and Linux 6.18
+([Option 2-A, 2026-12-16](#sentinel-guest-sizing--option-2-a-2026-12-16)).
+*Amended 2026-12-14:* the earlier pin named systemd v258
 as PID 1, which matches no row of the closed
 [two-profile systemd table](#two-profile-systemd-table-2026-12-14). The guest's own PID 1
 must match row 2 exactly: Arch `systemd 262.1-1` (with its matching `systemd-libs`) reporting Manager
@@ -2126,6 +2197,8 @@ to 2 vCPU, 2 GiB guest RAM and 1 GiB overhead. In the Arch guest record actual
 `available_parallelism` and `MemAvailable`; assert the real deployment check sees
 at least 2 CPUs after halving and at least 3 GiB after subtracting 16 GiB. Fail on
 lower effective capacity. Do not stub or override `native/deployment.rs:138–168`.
+*Open since 2026-12-16:* the 8 GiB guest cannot meet the RAM half of this requirement
+([unresolved capacity assertion](#sentinel-guest-sizing--option-2-a-2026-12-16)).
 [GitHub larger-runner specifications](https://docs.github.com/en/actions/reference/runners/larger-runners)
 
 Run the generated M1 service profile, cgroup v2, real UIDs and shared-GID negative

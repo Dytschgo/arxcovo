@@ -115,7 +115,7 @@ test('the archive layout includes the build and both shards on the Windows execu
   assertSplitInvalid(data, 'missing independent Windows checks job');
 });
 
-test('the fenced layout adds the Linux authority fence as a worker every gate waits for', () => {
+function fencedSample() {
   const data = splitSample(Array(6).fill([0, 200, 530]), Array(3).fill([850, 860, 870]));
   const first = data.jobs.jobs.find(job => job.name === 'rust (windows-latest)');
   const build = { ...first, id: 11, name: 'rust (windows-latest, build)', completed_at: iso(450) };
@@ -128,6 +128,34 @@ test('the fenced layout adds the Linux authority fence as a worker every gate wa
   for (const gate of data.jobs.jobs.filter(job => job.name.startsWith('verify ('))) {
     gate.steps = [{ name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: 'success' }];
   }
+  return data;
+}
+
+test('only PR candidates can omit macOS from the fenced layout and still earn queue credit', () => {
+  const data = fencedSample();
+  data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
+  data.jobs.total_count = data.jobs.jobs.length;
+  assert.equal(data.jobs.total_count, 10);
+  assertSplitInvalid(data, 'main requires all three macOS jobs');
+
+  Object.assign(data.run, { event: 'pull_request', head_repository: { id: 7 } });
+  const candidate = () => measure(data, data.run, 'candidate', 7);
+  const result = candidate();
+  assert.deepEqual([result.credit, result.longestJobSeconds], ['applied', 640]);
+  for (const job of data.jobs.jobs) {
+    const name = job.name;
+    job.name = 'ui (macos-latest)';
+    assert.equal(candidate().credit, 'unavailable:jobs-invalid', `missing ${name}`);
+    job.name = name;
+  }
+  const build = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, build)');
+  build.completed_at = iso(501);
+  assert.equal(candidate().credit, 'unavailable:jobs-invalid', 'shard started before the shared build completed');
+});
+
+test('the fenced layout adds the Linux authority fence as a worker every gate waits for', () => {
+  const data = fencedSample();
+  const fence = data.jobs.jobs.find(job => job.name === 'authority fence (ubuntu-latest)');
   const result = measure(data);
   assert.deepEqual([result.credit, result.longestJobSeconds], ['applied', 640]);
   assert.ok(result.jobs.some(job => job.name === fence.name));

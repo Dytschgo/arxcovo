@@ -232,7 +232,7 @@ impl ProcChildProducers {
             if component == ".." || component == "." {
                 return Err(Refusal::Child);
             }
-            dir = open_dir(&dir, component)?;
+            dir = open_path_dir(&dir, component)?;
         }
         let st = rfs::fstat(&dir).map_err(child)?;
         Ok(FileIdentity {
@@ -317,6 +317,20 @@ fn same_live_peer(authority: &UnixStream, request: &UnixStream) -> Result<()> {
 fn link_is(dir: &File, name: &CStr, expected: &str) -> Result<bool> {
     let target = rfs::readlinkat(dir, name, Vec::new()).map_err(child)?;
     Ok(target.as_bytes() == expected.as_bytes())
+}
+
+// ADR 0101 D2-2 leaves root's actor directory search-only. The walk needs only
+// lookup and fstat, and openat2 rejects O_NONBLOCK with O_PATH.
+fn open_path_dir(dir: &File, name: &str) -> Result<File> {
+    rfs::openat2(
+        dir,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        rfs::ResolveFlags::BENEATH | rfs::ResolveFlags::NO_SYMLINKS,
+    )
+    .map(File::from)
+    .map_err(child)
 }
 
 fn open_dir<Fd: AsFd>(dir: Fd, name: &str) -> Result<File> {

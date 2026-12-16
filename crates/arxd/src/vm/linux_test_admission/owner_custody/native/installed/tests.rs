@@ -231,6 +231,64 @@ fn mirror_leaf(root: &Path, pid: u32) -> (FileIdentity, bool) {
 }
 
 #[test]
+fn leaf_crosses_search_only_actor_and_refuses_links_and_parent_components() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct Restore<'a>([&'a Path; 2]);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            for path in self.0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    let tmp = private_temp();
+    let actor = tmp.path().join("actor");
+    let process = actor.join("process");
+    let workloads = actor.join("workloads");
+    let leaf = workloads.join("leaf");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::create_dir(&process).unwrap();
+    symlink("workloads", actor.join("linked")).unwrap();
+    let _restore = Restore([&actor, &process]);
+    for (path, mode) in [
+        (&leaf, 0o700),
+        (&workloads, 0o700),
+        (&process, 0o000),
+        (&actor, 0o111),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let root = File::open(tmp.path()).unwrap();
+    if !rustix::process::geteuid().is_root() {
+        let old = rustix::fs::openat(&root, "actor", super::DIR_RO, rustix::fs::Mode::empty());
+        assert_eq!(old.unwrap_err(), rustix::io::Errno::ACCESS);
+    }
+    let svc = service(vec![]);
+    let producers = ProcChildProducers::with_roots(
+        File::open("/proc").unwrap(),
+        root,
+        svc.authority.clone(),
+        KVM_VM_LINK,
+    );
+    let st = rustix::fs::stat(&leaf).unwrap();
+    assert_eq!(
+        producers.leaf("0::/actor/workloads/leaf\n").unwrap(),
+        FileIdentity {
+            volume: st.st_dev,
+            file: u128::from(st.st_ino).to_le_bytes(),
+        }
+    );
+    for path in ["0::/actor/linked/leaf", "0::/actor/../actor/workloads/leaf"] {
+        assert_eq!(producers.leaf(path).err(), Some(Refusal::Child));
+    }
+    drop(producers);
+    svc.finish();
+}
+
+#[test]
 fn child_producers_observe_procfs_kvm_fd_and_service_binding() {
     let tmp = private_temp();
     let mut spawned = spawn_with_marker(tmp.path());
