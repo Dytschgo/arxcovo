@@ -18,7 +18,8 @@ fn checkpointed_unlink_refuses_substitution_and_replays_after_a_lost_reply() {
     use crate::vm::{
         linux_preparation::PreparationLeaf,
         linux_storage::{
-            native::effects::prepare_create::Preparation, preparation::PreparationPhase,
+            native::effects::prepare_create::{Preparation, SeedIo},
+            preparation::PreparationPhase,
         },
     };
 
@@ -40,20 +41,52 @@ fn checkpointed_unlink_refuses_substitution_and_replays_after_a_lost_reply() {
             let slot = prepare.create_slot(root).unwrap();
             let input = case.fixture.data.path().join("seed-input");
             fs::write(&input, b"seed").unwrap();
-            let seed = prepare
-                .create_leaf(
+            let source = File::open(input).unwrap();
+            let pin = ArtifactPin {
+                size: 4,
+                sha256: crate::vm::qualification_record::digest(b"seed"),
+            };
+            let digest =
+                hex::decode("e4bbb11d98143e5b137419c1b42c2e19ae15dc7b4871d4ca12c06833ab633678")
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            let create = |pin, io| {
+                prepare.create_leaf(
                     &[root, slot],
                     PreparationLeaf::Seed,
-                    &File::open(input).unwrap(),
-                    4,
+                    &source,
+                    pin,
                     Instant::now() + std::time::Duration::from_secs(3),
+                    Some(io),
                 )
-                .unwrap();
+            };
             let path = case
                 .fixture
                 .anchor()
                 .join(format!("prepare-{}", hex::encode(allocation.generation)));
             let leaf = path.join("cidata.iso");
+            for (expected, io) in [
+                (pin, SeedIo::EnableFailure),
+                (pin, SeedIo::Measurement(None)),
+                (pin, SeedIo::Measurement(Some([42; 32]))),
+                (
+                    ArtifactPin {
+                        sha256: [42; 32],
+                        ..pin
+                    },
+                    SeedIo::Measurement(Some(digest)),
+                ),
+            ] {
+                assert!(create(expected, io).is_err());
+                assert!(!leaf.exists(), "failed seal left an uncheckpointed seed");
+                assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+            }
+            let seed = create(pin, SeedIo::Measurement(Some(digest))).unwrap();
+            let stat = leaf.metadata().unwrap();
+            assert_eq!(stat.mode() & 0o7777, 0o400);
+            assert_eq!(stat.nlink(), 1);
+            assert!(pin.verify(File::open(&leaf).unwrap(), 4).unwrap());
             let staged = case.fixture.data.path().join("saved-original");
             fs::rename(&leaf, &staged).unwrap();
             fs::write(&leaf, b"replacement").unwrap();

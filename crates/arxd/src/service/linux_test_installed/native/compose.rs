@@ -499,6 +499,63 @@ mod tests {
         os::unix::{fs::MetadataExt, net::UnixListener},
     };
 
+    use crate::service::linux_test_installed::{
+        InstalledTestRuntime, IntakeBinding, runtime::ReplyLifecycle,
+    };
+
+    impl InstalledTestRuntime {
+        pub(crate) fn assert_guest_release_withdrawal(
+            self: &Arc<Self>,
+            binding: &IntakeBinding,
+            digest: [u8; 32],
+            reply: &ReplyLifecycle,
+            withdraw: impl FnOnce(),
+        ) {
+            let registry = &self.release.grants;
+            let now = self.effects.now().0.monotonic_ms;
+            let boot = [37; 16];
+            let grants = {
+                let held = self
+                    .hold_live_release_for(binding, digest, reply, None)
+                    .unwrap();
+                [GrantKind::Start, GrantKind::Stop].map(|kind| {
+                    let grant = grants::armed(&held, registry, now, || {
+                        grants::issue_armed(boot, kind, now + 5_000).unwrap()
+                    });
+                    assert!(registry.admits(&grant, now));
+                    (kind as u8, grant.wire())
+                })
+            };
+            ActorSession::with_test_lanes(|actor| {
+                let session = Arc::new(std::sync::Mutex::new(Some((
+                    actor,
+                    registry.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                ))));
+                let release = GuestRelease(Arc::downgrade(&session));
+                let calls = std::cell::Cell::new(0);
+                let authorize = |kind, wire: &[u8]| {
+                    release.authorize_guest(
+                        Instant::now() + std::time::Duration::from_secs(1),
+                        Some((boot, kind, wire)),
+                        &mut || calls.set(calls.get() + 1),
+                    )
+                };
+                for (kind, wire) in &grants {
+                    assert!(authorize(*kind, wire));
+                    assert!(!authorize(5 - *kind, wire));
+                }
+                assert_eq!(calls.get(), 2);
+                withdraw();
+                assert_eq!(self.effects.now().0.monotonic_ms, now);
+                for (kind, wire) in &grants {
+                    assert!(!authorize(*kind, wire));
+                }
+                assert_eq!(calls.get(), 2);
+            });
+        }
+    }
+
     #[test]
     fn stock_native_route_leaves_foreign_listener_intact_across_reopen() {
         let fixture = tempfile::tempdir().unwrap();

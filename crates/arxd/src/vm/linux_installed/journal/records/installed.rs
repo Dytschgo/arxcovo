@@ -82,6 +82,8 @@ struct Installed {
     grants: Arc<dyn WriterGrants>,
     custody: Arc<InstalledStorageCustody>,
     inputs: Arc<GuestInputs>,
+    // One observation file per installed source, shared by all producer clones.
+    last_capture: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 impl Sources {
@@ -123,6 +125,7 @@ impl Sources {
                 grants,
                 custody: custody.clone(),
                 inputs: Arc::new(inputs),
+                last_capture: Arc::default(),
             }),
             release: Some(release),
             disposal: Some(custody),
@@ -357,9 +360,13 @@ impl GuestProducers for Installed {
         Ok(self.checked(b)?.1.host)
     }
     fn idle(&self, b: &Binding) -> Result<Idle> {
-        let idle = self.checked(b)?.1.idle.ok_or(Refusal::IdleUnverified)?;
-        idle.check(b, self.now()?)?;
-        Ok(idle)
+        let facts = self.checked(b)?.1;
+        let idle = facts.idle.ok_or(Refusal::IdleUnverified)?;
+        let now = self.now()?;
+        idle.check(b, now)?;
+        let bounded = idle.bounded_by(facts.sampled);
+        bounded.check(b, now)?;
+        Ok(bounded)
     }
     fn storage(&self, b: &Binding) -> Result<StorageSample> {
         let sample = self.checked(b)?.1.storage;

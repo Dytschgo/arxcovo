@@ -127,6 +127,7 @@ pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};
 pub(crate) use {filesystem::record_acl, session::ActorSession};
 #[cfg(test)]
 pub(crate) use {
+    grants::GrantRegistry,
     qualification::provenance as qualification_provenance,
     release_store::{Preparation, PublicPreimage},
 };

@@ -49,7 +49,30 @@ pub(crate) fn link_proc_descriptor(
     fs::linkat(proc_fds, source, parent, leaf, AtFlags::SYMLINK_FOLLOW).map_err(Into::into)
 }
 
+// linux/fsverity.h: no salt, signature, pointers or reserved bits.
+#[repr(C)]
+struct VerityEnable {
+    version: u32,
+    hash_algorithm: u32,
+    block_size: u32,
+    salt_size: u32,
+    remaining: [u64; 14],
+}
+const _: () = assert!(size_of::<VerityEnable>() == 128);
+
+pub(crate) fn enable_seed_verity(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let mut arg = VerityEnable {
+        version: 1,
+        hash_algorithm: 1,
+        block_size: 4096,
+        salt_size: 0,
+        remaining: [0; 14],
+    };
+    ioctl(fd, Query::EnableVerity(&mut arg))
+}
+
 enum Query<'a> {
+    EnableVerity(&'a mut VerityEnable),
     Loop(&'a mut LoopStatus),
     Extents(&'a mut Fiemap),
     Generation(&'a mut libc::c_long),
@@ -77,6 +100,10 @@ fn ioctl(fd: BorrowedFd<'_>, query: Query<'_>) -> io::Result<()> {
         Query::Loop(out) => (
             request(0x4C05),
             std::ptr::from_mut(out).cast::<libc::c_void>(),
+        ),
+        Query::EnableVerity(arg) => (
+            libc::_IOW::<VerityEnable>(b'f' as u32, 133),
+            std::ptr::from_mut(arg).cast(),
         ),
         Query::Extents(out) => (request(0xC020_660B), std::ptr::from_mut(out).cast()),
         Query::Generation(out) => (libc::FS_IOC_GETVERSION, std::ptr::from_mut(out).cast()),

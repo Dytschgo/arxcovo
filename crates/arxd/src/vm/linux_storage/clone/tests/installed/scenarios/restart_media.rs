@@ -32,6 +32,17 @@ fn reopen_checks_the_complete_layout_and_never_follows_a_substituted_leaf() {
             allocation,
             scope,
         };
+        {
+            let [_, _, reader] = held.birth_media(&members, seed.pin).unwrap();
+            let flags = rustix::fs::fcntl_getfl(&reader).unwrap();
+            assert!(!flags.intersects(rustix::fs::OFlags::PATH | rustix::fs::OFlags::ACCMODE));
+            assert_eq!(reader.metadata().unwrap().mode() & 0o7777, 0o400);
+            assert_eq!(
+                reader.metadata().unwrap().ino(),
+                seed.path.metadata().unwrap().ino()
+            );
+            assert!(seed.pin.verify(reader, seed.pin.size).unwrap());
+        }
         let reopen = || held.restart_media(&members, seed.pin);
         let [disk, vars] = reopen().unwrap();
         for (file, evidence) in [disk, vars].into_iter().zip(pair) {

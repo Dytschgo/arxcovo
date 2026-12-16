@@ -142,3 +142,68 @@ async fn active_release_reads_writer_in_the_guarded_vm_transaction() {
     committed.unwrap();
     assert!(still_active);
 }
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[tokio::test]
+async fn registered_start_and_stop_grants_lose_guest_release_immediately() {
+    let dir = private_temp();
+    let mut effects = ControlledEffects::new(0x7d);
+    effects.guest_grants = Some(Arc::new(GrantRegistry::new(7).unwrap()));
+    let driver = Driver::open(dir.path(), Arc::new(effects), Some(0x71)).await;
+    driver.runtime.assert_guest_release_withdrawal(
+        &driver.binding, driver.digest, &Driver::reply(), || {
+            driver.fx.state.lock().unwrap().witnesses.custody_intact = false;
+            assert!(matches!(
+                driver.runtime.check_live_release(&driver.binding),
+                Err(crate::service::linux_test_installed::release::ReleaseDenial::WitnessLost(digest, _))
+                    if digest == driver.digest
+            ));
+            driver.fx.state.lock().unwrap().witnesses.custody_intact = true;
+            assert!(!driver.runtime.selection.read().permits_public(&driver.binding));
+        },
+    );
+    driver.close().await;
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[tokio::test]
+async fn live_create_turns_over_the_probe_writer_without_holding_sqlite_across_ipc() {
+    use crate::service::linux_test_installed::runtime::CreateAuthority;
+    let dir = private_temp();
+    let driver = Driver::open(
+        dir.path(),
+        Arc::new(ControlledEffects::new(0x7d)),
+        Some(0x71),
+    )
+    .await;
+    let counters = &driver.fx.counters;
+    let authority = CreateAuthority::Live {
+        runtime: driver.runtime.clone(),
+        binding: driver.binding.clone_for_dispatch(),
+        digest: driver.digest,
+        reply: Driver::reply(),
+    };
+    authority
+        .assert_live_turnover(|witness| {
+            assert!(counters.turnover_witness.set(witness).is_ok());
+            counters
+                .require_writer_snapshot
+                .store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+    counters
+        .require_writer_snapshot
+        .store(false, Ordering::SeqCst);
+    assert!(driver.runtime.check_live_release(&driver.binding).is_ok());
+    driver.close().await;
+}

@@ -339,7 +339,18 @@ impl<'a> NativeSession<'a> {
                 ensure!(length <= self.facts.peak.charged_bytes, UNCONFIRMED);
                 let file = sealed_input(input.ok_or(UNCONFIRMED)?, length)?;
                 check_digest(&file, length, sha256, by)?;
-                preparation.create_leaf(&readback.members, role, &file, length, by)?
+                preparation.create_leaf(
+                    &readback.members,
+                    role,
+                    &file,
+                    crate::vm::paths::ArtifactPin {
+                        size: length,
+                        sha256,
+                    },
+                    by,
+                    #[cfg(test)]
+                    None,
+                )?
             }
             Effect::FinishPrepared => {
                 preparation.finish(&readback.members)?;
