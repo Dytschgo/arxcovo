@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
         include:
           - os: windows-latest
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
@@ -54,6 +54,8 @@ jobs:
           tool: cargo-nextest@0.9.151
       - name: Pure Unix experiment guards (no provisioning)
         run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'
+      - name: Check the shipping credential observer offline
+        run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'
       - name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
         run: |
@@ -563,7 +565,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
@@ -683,7 +685,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:

@@ -20,6 +20,12 @@ use super::{
 
 const LIMIT: u64 = 4096;
 const MAX_DEPTH: usize = 64;
+/// Traversal-only directory handles. `O_PATH` needs search permission on the parent alone, so
+/// the root-owned search-only (`0711`) `actor` and inaccessible (`0700`) `actor/process` of
+/// ADR 0101 D2-2 stay walkable by the non-root installed actor, where `O_RDONLY` is `EACCES`.
+/// Such a handle anchors `*at` calls, `statx` and `fstatfs`, never `getdents`: a directory
+/// that is enumerated must be opened `O_RDONLY`.
+pub(super) const TRAVERSE: OFlags = OFlags::PATH.union(OFlags::DIRECTORY);
 
 /// The writer permit must exclude replacement, migration and competing writes
 /// against the enrolled hierarchy. The kernel path walk establishes object
@@ -52,10 +58,22 @@ impl<F: ControlFence> HeldCgroup<F> {
         path: &[(&str, ScopeRole, Sharing)],
         fence: F,
     ) -> Result<Self> {
-        if !(2..MAX_DEPTH).contains(&path.len())
-            || fs::fstatfs(&root).map_err(|_| Refusal::Hierarchy)?.f_type
-                != libc::CGROUP2_SUPER_MAGIC
-        {
+        if fs::fstatfs(&root).map_err(|_| Refusal::Hierarchy)?.f_type != libc::CGROUP2_SUPER_MAGIC {
+            return Err(Refusal::Hierarchy);
+        }
+        Self::walk(root, boot, namespace, path, fence)
+    }
+
+    /// The no-follow, beneath-only, same-mount walk under an already verified root. Every
+    /// ancestor is a [`TRAVERSE`] handle: controls are opened relative to it.
+    fn walk(
+        root: File,
+        boot: Id,
+        namespace: Id,
+        path: &[(&str, ScopeRole, Sharing)],
+        fence: F,
+    ) -> Result<Self> {
+        if !(2..MAX_DEPTH).contains(&path.len()) {
             return Err(Refusal::Hierarchy);
         }
         let (root_id, mount) = directory_key(&root).map_err(|_| Refusal::Hierarchy)?;
@@ -72,8 +90,8 @@ impl<F: ControlFence> HeldCgroup<F> {
         }];
         for &(name, role, sharing) in path {
             let parent = ancestors.last().ok_or(Refusal::Hierarchy)?;
-            let held = open_component(&parent.held, name, OFlags::RDONLY | OFlags::DIRECTORY)
-                .map_err(|_| Refusal::Hierarchy)?;
+            let held =
+                open_component(&parent.held, name, TRAVERSE).map_err(|_| Refusal::Hierarchy)?;
             let (identity, actual_mount) = directory_key(&held).map_err(|_| Refusal::Hierarchy)?;
             if actual_mount != mount {
                 return Err(Refusal::Hierarchy);
@@ -110,12 +128,8 @@ impl<F: ControlFence> HeldCgroup<F> {
         let (_, mount) = directory_key(&root.held).map_err(|_| Refusal::Hierarchy)?;
         let mut parent = root;
         for child in rest {
-            let current = open_component(
-                &parent.held,
-                &child.name,
-                OFlags::RDONLY | OFlags::DIRECTORY,
-            )
-            .map_err(|_| Refusal::Hierarchy)?;
+            let current = open_component(&parent.held, &child.name, TRAVERSE)
+                .map_err(|_| Refusal::Hierarchy)?;
             if directory_key(&current).map_err(|_| Refusal::Hierarchy)? != (child.identity, mount) {
                 return Err(Refusal::Hierarchy);
             }
@@ -161,10 +175,16 @@ pub(super) fn open_component(at: &File, name: &str, flags: OFlags) -> rustix::io
     if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
         return Err(Errno::INVAL);
     }
+    // `openat2` refuses `O_PATH` with anything beyond `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    let nonblock = if flags.contains(OFlags::PATH) {
+        OFlags::empty()
+    } else {
+        OFlags::NONBLOCK
+    };
     fs::openat2(
         at,
         name,
-        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | nonblock,
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     )
