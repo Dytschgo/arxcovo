@@ -1,0 +1,425 @@
+"""Exercise the same stopped-CPU decoder in positives and in every policy mutation."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import os
+import socket
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from fixture import CHILD, Guest, K, MAIN, ORD, Stub, frame, manifest, task, word
+import record
+from rsp import RSP, Refused, connect, stop
+import symbols
+import trace_guest
+
+GOLDEN = b'{"version":1,"provenance":"shipping","pins":{"arxd":"' + bytes(range(32,64)).hex().encode() + (
+    b'","arxcovo_b1":"' + bytes(range(32)).hex().encode() +
+    b'","launch_closure":"5f40233a51788cda09da5cf8acc47d5bf50644dfa32825a7eb915340533373e5",'
+    b'"environment":"e180bbbe1871b06db9ba5c3961937a504e6b8c9c127132a4567a956e4733b9cc",'
+    b'"workload_policy":"' + b'c1'*32 + b'","network_policy":"' + b'c2'*32 +
+    b'","hierarchy_policy":"' + b'c3'*32 + b'","policy_generation":7},'
+    b'"digest":"9a1b1bc9c9c0db56c6a8e802571ae466d933f1da1d513514dbc8cde8acb94513"}')
+
+
+class Replay:
+    """Fast policy mutations using the identical guest memory and registers."""
+    def __init__(self, guest):
+        self.events = iter(guest.events)
+
+    def start(self):
+        pass
+
+    def breakpoint(self, addr, insert):
+        pass
+
+    def resume(self):
+        self.event = next(self.events, None)
+        if not self.event:
+            raise Refused("EOF")
+
+    def registers(self):
+        return self.event.regs
+
+    def read(self, addr, size):
+        if addr not in self.event.memory or len(self.event.memory[addr]) < size:
+            raise Refused("unreadable memory")
+        return self.event.memory[addr][:size]
+
+    def step_over(self, pc):
+        pass
+
+    def request(self, command):
+        assert command == "D"
+        return b"OK"
+
+
+def event(g, name, index=0):
+    return [e for e in g.events if e.name == name][index]
+
+
+def syscall(g, nr, index=0):
+    return [e for e in g.events if e.name == "do_syscall_64" and e.regs["si"] == nr][index]
+
+
+def change_call(g, e, nr, *args):
+    e.regs["si"] = nr
+    for name, value in zip(("orig_ax", "di", "si", "dx", "r10", "r8"), (nr, *args)):
+        e.memory[frame(e.tid)+g.m["offsets"]["pt_regs"][name]] = word(value)
+
+
+class Transport(unittest.TestCase):
+    def test_socketpair_to_exact_shipping_bytes(self):
+        g = Guest().scenario()
+        stub = Stub(g)
+        stub.start()
+        try:
+            with stub.host:
+                history = trace_guest.Trace(RSP(stub.host), symbols.validate(g.m)).run()
+                self.assertEqual(record.encode(history), GOLDEN)
+        finally:
+            stub.join(3)
+            if stub.error:
+                raise stub.error
+        self.assertFalse(stub.is_alive())
+        self.assertTrue(stub.detached)
+
+    def test_packet_errors_poison_session(self):
+        for fault in (lambda p: p[:-2]+b"zz", lambda p: p[:-1], lambda p: b"-",
+                      lambda p: b"+$" + b"a"*8193 + b"#00", lambda p: b"$",
+                      lambda p: b"+$broken", lambda p: p+p):
+            with self.subTest(fault=fault):
+                stub = Stub(Guest(), fault)
+                stub.start()
+                with stub.host:
+                    remote = RSP(stub.host)
+                    with self.assertRaises((OSError, Refused)):
+                        remote.start()
+                    with self.assertRaises(Refused):
+                        remote.start()
+                stub.join(3)
+
+    def test_stop_fields_and_signals(self):
+        self.assertEqual(stop(b"T05thread:p1.01;watch:1234;").address, 0x1234)
+        self.assertEqual(stop(b"T05thread:1;swbreak:;").reason, "swbreak")
+        for bad in (b"T0bthread:1;", b"T05", b"S05", b"T05thread:0;",
+                    b"T05thread:1;thread:2;", b"T05thread:1;watch:;"):
+            with self.assertRaises(Refused):
+                stop(bad)
+
+    def test_read_bounds(self):
+        remote = RSP(None)
+        for addr, size in ((0, 1), (1, 0), (1, 1025), ((1 << 64)-1, 2)):
+            with self.assertRaises(Refused):
+                remote.read(addr, size)
+
+
+class Policy(unittest.TestCase):
+    def test_pid1_held_fd_service(self):
+        g = Guest().scenario()
+        e = event(g, "do_execveat_common")
+        e.memory[K+0x3500] = b"\0"
+        e.memory[frame(MAIN)+g.m["offsets"]["pt_regs"]["orig_ax"]] = word(322)
+        self.assertEqual(record.encode(trace_guest.Trace(Replay(g), g.m).run()), GOLDEN)
+
+    def refused(self, guest, reason, remote=None):
+        # Exercise the publication boundary, not just individual predicates.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trace_guest.sys, "platform", "linux"), \
+                patch.object(symbols, "load", side_effect=lambda _: symbols.validate(guest.m)), \
+                patch.object(trace_guest, "connect"), \
+                patch.object(trace_guest, "RSP", return_value=remote or Replay(guest)), \
+                redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+            args = ["--output", tmp]
+            for name in ("manifest", "manifest-sha256", "vmlinux", "arxd", "arxcovo-b1", "socket"):
+                args += ["--" + name, "fixture"]
+            self.assertEqual(trace_guest.main(args), 1)
+            self.assertEqual(out.getvalue(), "")
+            report = json.loads(err.getvalue())
+            self.assertEqual(report["status"], "refused")
+            self.assertIn(reason, report["reason"])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_transport_failure_cannot_publish(self):
+        for fault in (lambda p: p[:-1], lambda p: p[:-2]+b"zz"):
+            g = Guest().scenario()
+            stub = Stub(g, fault)
+            stub.start()
+            with stub.host:
+                self.refused(g, "", RSP(stub.host))
+            stub.join(3)
+
+    def test_invalid_kernel_and_live_credentials(self):
+        for key, value in (("cap_effective", 449), ("cap_permitted", 449),
+                           ("cap_ambient", 1), ("cap_inheritable", 1),
+                           ("cap_bset", 193), ("securebits", 1)):
+            g = Guest().scenario()
+            e = event(g, "commit_creds", 2)  # ordinary self-drop
+            field = e.regs["di"] + g.m["offsets"]["cred"][key]
+            e.memory[field] = word(value, symbols.LAYOUT["cred"][key])
+            self.refused(g, "credential commit")
+        g = Guest().scenario()
+        event(g, "start_kernel").memory[g.m["symbols"]["build_id"]] = bytes(20)
+        self.refused(g, "build ID")
+
+    def test_capset_two_raw_words_and_lsm(self):
+        for offset in (0, 4, 8, 12, 16, 20):
+            with self.subTest(offset=offset):
+                g = Guest().scenario()
+                event(g, "capset_copy").memory[K+0x8000+offset] = word(0x80000000, 4)
+                self.refused(g, "capability words")
+        g = Guest().scenario()
+        event(g, "security_capset").memory[K+0x9000] = word(1 << 48)
+        self.refused(g, "capability words")
+
+    def test_capability_header_and_target(self):
+        for address in (0x1000, 0x1004):
+            g = Guest().scenario()
+            syscall(g, 126).memory[address] = word(1, 4)
+            self.refused(g, "target or version")
+        g = Guest().scenario()
+        event(g, "capset_target").regs["ax"] = 1
+        self.refused(g, "kernel capset target")
+
+    def test_reviewed_instruction_and_filter_length(self):
+        g = Guest().scenario()
+        g.m["sites"]["b1"]["126"] = [106]
+        self.refused(g, "unreviewed syscall site")
+        g = Guest().scenario()
+        event(g, "seccomp_copy").memory[K+0x8000+9*64] = word(27, 2)
+        self.refused(g, "filter count")
+
+    def test_forbidden_even_with_unchanged_final_state(self):
+        for args, reason in (((8, 1), "KEEP_CAPS"), ((28, 0), "prctl"), ((47, 2, 7), "ambient"),
+                             ((22, 2), "prctl"), ((38, 0), "NNP"), ((24, 7), "bounding bit"),
+                             ((28 + (1 << 32), 0), "prctl")):
+            with self.subTest(args=args):
+                g = Guest().scenario()
+                change_call(g, syscall(g, 157), 157, *args)
+                self.refused(g, reason)
+
+    def test_compat_x32_and_legacy(self):
+        for nr in (0x40000000 | 157, 512, 547):
+            g = Guest().scenario()
+            change_call(g, syscall(g, 157), nr)
+            self.refused(g, "ABI")
+        g = Guest().scenario()
+        syscall(g, 157).memory[frame(CHILD)+g.m["offsets"]["pt_regs"]["cs"]] = word(0x23)
+        self.refused(g, "ABI")
+        for name in ("int80", "fast32"):
+            g = Guest().scenario()
+            syscall(g, 157).regs["ip"] = g.m["symbols"][name]
+            self.refused(g, "compat")
+
+    def test_extra_thread_second_launch_fork_and_exec(self):
+        for nr, reason in ((56, "unaccounted birth"), (435, "unaccounted birth"),
+                           (57, "fork"), (58, "fork"), (59, "exec"), (322, "exec")):
+            g = Guest().scenario()
+            e = syscall(g, 126, 2)  # main immediately after the one B1 birth
+            self.assertEqual(e.tid, MAIN)
+            change_call(g, e, nr)
+            self.refused(g, reason)
+
+    def test_uid_drop_order_and_held_fd(self):
+        for nr, args, reason in ((119, (1000, 1000, 1000), "ID order"),
+                                 (117, (1000, 0, 1000), "ID order"),
+                                 (116, (1,), "ID order"), (322, (3, 0, 0, 0, 0), "held-fd")):
+            g = Guest().scenario()
+            change_call(g, syscall(g, nr, -1), nr, *args)
+            self.refused(g, reason)
+        g = Guest().scenario()
+        change_call(g, syscall(g, 157), 42)
+        self.refused(g, "traffic")
+
+    def test_lost_event_and_failed_syscall(self):
+        for name in ("capset_copy", "security_capset", "commit_creds", "cap_bprm_creds_from_file",
+                     "seccomp_copy", "wake_up_new_task", "registered"):
+            with self.subTest(name=name):
+                g = Guest().scenario()
+                g.events.remove(event(g, name, -1))
+                self.refused(g, "P3 order" if name == "registered" else
+                             "unexpected kernel" if name in ("capset_copy", "security_capset",
+                                                             "cap_bprm_creds_from_file") else "incomplete")
+        g = Guest().scenario()
+        event(g, "syscall_exit", -1).memory[frame(CHILD)+g.m["offsets"]["pt_regs"]["ax"]] = word(1)
+        self.refused(g, "result")
+
+    def test_identity_and_roster(self):
+        g = Guest().scenario()
+        event(g, "p3").memory[task(ORD)+g.m["offsets"]["task_struct"]["start_time"]] = word(333)
+        self.refused(g, "identity")
+        g = Guest().scenario()
+        event(g, "registered").memory[0x10000+128] = word(ORD, 4)
+        self.refused(g, "registration")
+        for field, value in (("seccomp_mode", word(0, 4)), ("atomic_flags", word(0))):
+            g = Guest().scenario()
+            event(g, "do_execveat_common").memory[task(MAIN)+g.m["offsets"]["task_struct"][field]] = value
+            self.refused(g, "NNP or seccomp")
+
+    def test_profile_image_and_environment(self):
+        g = Guest().scenario()
+        event(g, "syscall_exit").memory[0x4000] = event(g, "syscall_exit").memory[0x4000].replace(
+            b"LANG=", b"LD_X=")
+        self.refused(g, "environment")
+        g = Guest().scenario()
+        g.m["files"]["arxd"]["ino"] += 10
+        self.refused(g, "executable")
+        g = Guest().scenario()
+        event(g, "seccomp_copy").memory[K+0x8040] = bytes(208)
+        self.refused(g, "supervisor filter")
+
+    def test_incomplete_p3_restart_or_unreadable(self):
+        g = Guest().scenario()
+        g.events.pop()
+        self.refused(g, "EOF")
+        g = Guest().scenario()
+        g.events.insert(1, g.events[0])
+        self.refused(g, "restart")
+        g = Guest().scenario()
+        del event(g, "capset_copy").memory[K+0x8000]
+        self.refused(g, "unreadable")
+        for key in symbols.OPERANDS[4:-1]:
+            g = Guest().scenario()
+            event(g, "p3").memory[0x10000+g.m["operands"][key][1]] = bytes(32)
+            self.refused(g, "P3")
+
+
+class Manifest(unittest.TestCase):
+    def test_required_layout(self):
+        for kind, fields in symbols.LAYOUT.items():
+            for key in fields:
+                m = manifest()
+                del m["offsets"][kind][key]
+                with self.assertRaises(Refused):
+                    symbols.validate(m)
+        for key in manifest()["symbols"]:
+            m = manifest()
+            del m["symbols"][key]
+            with self.assertRaises(Refused):
+                symbols.validate(m)
+
+    def test_bad_pins_and_provenance(self):
+        for field, value in (("provenance", "ci_fixture"), ("build_id", "0"*40),
+                             ("vmlinux", "AA"*32), ("workers", [False])):
+            m = manifest()
+            m[field] = value
+            with self.assertRaises(Refused):
+                symbols.validate(m)
+        for key in (*record.FIELDS, "policy_generation"):
+            m = manifest()
+            m["pins"][key] = 0 if key == "policy_generation" else "00"*32
+            with self.assertRaises(Refused):
+                symbols.validate(m)
+        for key in ("launch_closure", "environment"):
+            m = manifest()
+            m["pins"][key] = "aa"*32
+            with self.assertRaises(Refused):
+                symbols.validate(m)
+        with self.assertRaises(Refused):
+            json.loads('{"a":1,"a":2}', object_pairs_hook=symbols.unique)
+
+
+def elf(kind, second):
+    data = bytearray(4096)
+    struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\x02\x01\x01",
+                     kind, 62, 1, 0, 64, 0, 0, 64, 56, 2, 0, 0, 0)
+    base = K if kind == 2 else 0
+    struct.pack_into("<II6Q", data, 64, 1, 5, 0, base, 0, len(data), len(data), 4096)
+    note = manifest()["symbols"]["build_id"]-K-16
+    struct.pack_into("<II6Q", data, 120, second, 4, note, base+note, 0, 36, 36, 4)
+    struct.pack_into("<III4s20s", data, note, 4, 20, 3, b"GNU\0", b"\x01"*20)
+    return data
+
+
+class Files(unittest.TestCase):
+    def test_socket_privacy_and_single_use(self):
+        with self.assertRaises(Refused):
+            connect(Path("relative/socket"))
+        if trace_guest.sys.platform == "linux":
+            with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+                path = Path(tmp).resolve() / "guest"
+                server.bind(str(path))
+                server.listen(1)
+                path.chmod(0o660)
+                with self.assertRaises(Refused):
+                    connect(path)
+                path.chmod(0o600)
+                with connect(path) as client, server.accept()[0] as peer:
+                    client.sendall(b"x")
+                    self.assertEqual(peer.recv(1), b"x")
+                with self.assertRaises(FileExistsError):
+                    connect(path)
+                alias = path.with_name("alias")
+                alias.symlink_to(path)
+                with self.assertRaises(Refused):
+                    connect(alias)
+
+    def test_reviewed_build_id_and_loader_refusals(self):
+        for kind, tag, invalid in ((2, 4, False), (2, 4, True), (3, 3, True), (3, 0, False)):
+            with tempfile.TemporaryFile() as stream:
+                data = elf(kind, tag)
+                if kind == 2 and invalid:
+                    data[manifest()["symbols"]["build_id"]-K] ^= 1
+                stream.write(data)
+                stream.seek(0)
+                args = stream, manifest(), "vmlinux" if kind == 2 else "arxd"
+                if invalid:
+                    with self.assertRaises(Refused):
+                        symbols.inspect_elf(*args)
+                else:
+                    symbols.inspect_elf(*args)
+
+    def test_private_output_or_unsupported_host(self):
+        g = Guest().scenario()
+        history = trace_guest.Trace(Replay(g), g.m).run()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve()
+            if os.name == "posix":
+                record.publish(path, history)
+                self.assertEqual((path/record.NAME).read_bytes(), GOLDEN)
+                self.assertEqual((path/record.NAME).stat().st_mode & 0o777, 0o400)
+                with self.assertRaises(FileExistsError):
+                    record.publish(path, history)
+                self.assertEqual(list(path.iterdir()), [path/record.NAME])
+                (path/record.NAME).unlink()
+                with patch.object(os, "fsync", side_effect=OSError):
+                    with self.assertRaises(OSError):
+                        record.publish(path, history)
+            else:
+                with self.assertRaises(Refused):
+                    record.publish(path, history)
+            history.p3 = False
+            with self.assertRaises(Refused):
+                record.publish(path, history)
+            self.assertEqual(list(path.iterdir()), [])
+
+    def test_manifest_pin_and_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve()
+            m = manifest()
+            args = ["--dry-run"]
+            for key, data in (("vmlinux", elf(2, 4)), ("arxd", elf(3, 0)),
+                              ("arxcovo_b1", elf(3, 0) + b"x")):
+                (path/key).write_bytes(data)
+                args.extend(["--" + key.replace("_", "-"), str(path/key)])
+                if key == "vmlinux":
+                    m[key] = record.digest(data)
+                else:
+                    m["files"][key]["size"] = len(data)
+                    m["pins"][key] = record.digest(data)
+            pins = m["pins"]
+            pins["launch_closure"] = record.closure(pins["arxcovo_b1"], pins["arxd"])
+            raw = json.dumps(m).encode()
+            (path/"manifest").write_bytes(raw)
+            args.extend(["--manifest", str(path/"manifest"), "--manifest-sha256", record.digest(raw)])
+            with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+                if trace_guest.sys.platform == "linux":
+                    self.assertEqual(trace_guest.main(args), 0, err.getvalue())
+                    self.assertEqual(json.loads(out.getvalue())["status"], "inputs_checked")
+                    (path/"manifest").write_bytes(raw + b" ")
+                self.assertEqual(trace_guest.main(args), 1)
+                self.assertEqual(json.loads(err.getvalue())["status"], "refused")
+                self.assertFalse((path/record.NAME).exists())

@@ -810,6 +810,8 @@ test('Rust retains every native, Python and package validation with exact comman
           tool: cargo-nextest@0.9.151`,
     `name: Pure Unix experiment guards (no provisioning)
         run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'`,
+    `name: Check the shipping credential observer offline
+        run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'`,
     `name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
         run: |
