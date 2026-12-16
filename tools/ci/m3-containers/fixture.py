@@ -164,7 +164,7 @@ def check_pins(pins):
         },
         "rootfs": {
             "userland": "24.04",
-            "bytes": 1024*MIB, "data_bytes": 256*MIB, "run_bytes": 4*MIB,
+            "bytes": 1536*MIB, "data_bytes": 256*MIB, "run_bytes": 4*MIB,
             "tmp_bytes": 8*MIB, "dev_bytes": MIB, "block_size": 4096, "data_inodes": 16384,
         },
         "roles": ROLES, "network": NETWORK, "outer": OUTER, "inner": INNER, "seconds": TIME, "live_seconds": LIVE_TIME,
