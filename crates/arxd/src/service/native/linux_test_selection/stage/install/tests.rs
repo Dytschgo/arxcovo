@@ -188,9 +188,23 @@ fn installed_files_scopes_and_recovery_readback_round_trip() {
                 .join(format!("arxcovo-linux-test-{role}-{scope}.service"));
             let text = fs::read_to_string(&file).unwrap();
             assert!(text.contains("Slice=arxcovo.slice"));
+            // ADR 0100: setpriv, not systemd, sets exactly the scope's claim group.
             assert!(text.contains(&format!(
-                "User={UID}\nGroup={GID}\nSupplementaryGroups={gid}\n"
+                "User={UID}\nGroup={GID}\nNoNewPrivileges=yes\nAmbientCapabilities=\n\
+                 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP\n"
             )));
+            let entry = if role == "writer" {
+                "linux-test-writer-helper"
+            } else {
+                "linux-test-observer-activation"
+            };
+            let launch = format!(
+                "ExecStart=!/usr/bin/setpriv --reuid={UID} --regid={GID} --groups={gid} \
+                 --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+                 -- /usr/local/libexec/arxcovo/arxd {entry}"
+            );
+            assert!(text.lines().any(|line| line == launch));
+            assert!(!text.contains("SupplementaryGroups"));
             assert!(!text.contains('@'));
             let variable = if role == "writer" {
                 "ARXCOVO_WRITER_SCOPE"

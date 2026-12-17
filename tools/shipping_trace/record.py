@@ -18,6 +18,11 @@ MANAGERS = ((SERVICE, b"linux-test-p0-manager"), (SERVICE, b"linux-test-writer-m
 HELPERS = ((SERVICE, b"linux-test-writer-provision"), (SERVICE, b"linux-test-writer-helper"),
            (SERVICE, b"linux-test-observer-activation"))
 PRODUCERS = MANAGERS + HELPERS
+# ADR 0100 storage units start under `ExecStart=!/usr/bin/setpriv ... --`; only
+# the arxd exec after it matches SERVICE. The observer activation then re-execs
+# exactly once, on the same task, into the quota observer. Never a unit entry.
+OBSERVER = (SERVICE, b"linux-test-quota-observer")
+REEXEC = {HELPERS[2]: OBSERVER}
 FLAG = b"--unit-abi=d2-2"
 ARGV = ((SERVICE, b"service", b"run", FLAG), (b"arxcovo-b1", FLAG),
         (b"arxd", b"b1-actor", FLAG))

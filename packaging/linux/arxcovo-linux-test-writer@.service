@@ -5,14 +5,15 @@ Description=Arxcovo TEST scope writer
 [Service]
 Type=exec
 Slice=arxcovo.slice
+# ADR 0100: setpriv alone replaces the supplementary list with the claim GID.
 User=@OWNER_UID@
 Group=@OWNER_GID@
-SupplementaryGroups=@CLAIM_GID@
-CapabilityBoundingSet=
 NoNewPrivileges=yes
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP
 UMask=0077
 Environment=ARXCOVO_WRITER_SCOPE=@SCOPE@
-ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-writer-helper
+ExecStart=!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ --groups=@CLAIM_GID@ --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/local/libexec/arxcovo/arxd linux-test-writer-helper
 StandardInput=null
 StandardOutput=null
 StandardError=journal

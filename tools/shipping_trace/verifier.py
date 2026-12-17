@@ -10,6 +10,7 @@ FULL, ORDINARY, TRANSITION = SERVICE_BOUND, 0xc1, 0x1c0
 CAPGET, CAPSET, PRCTL, SECCOMP = 125, 126, 157, 317
 CLONE, FORK, VFORK, CLONE3 = 56, 57, 58, 435
 EXEC, EXECAT = 59, 322
+EXIT = 60  # SYS_exit of one thread. SYS_exit_group (231) is never approved.
 BIRTH = (CLONE, FORK, VFORK, CLONE3)
 B1_FLAGS = 0x200001000
 THREAD_FLAGS = (0x7d0f00, 0x3d0f00)  # pthread variants, never new namespaces
@@ -71,6 +72,10 @@ class History:
         self.workers = list(manifest["workers"])
         self.sites = manifest["sites"]
         self.threads = {}
+        # Approved ordinary workers that returned with SYS_exit(0). Each keeps its
+        # complete history; it is never live evidence at P3.
+        self.retired = []
+        self.births = 0
         self.main = self.ordinary = self.actor = None
         self.base = None
         self.handoff = self.closed = self.registered = self.p3 = False
@@ -165,6 +170,11 @@ class History:
             if pending.child != "child":
                 require(nr == CLONE and a[0] in THREAD_FLAGS, "thread flags")
             pending.steps = ["clone", "birth"]
+        elif nr == EXIT:
+            # Only an accounted ordinary worker may return, cleanly and unchanged.
+            require(t.role == "worker" and t.phase == "stripped" and self.handoff
+                    and a[0] == 0 and t.state == self.ordinary_final(), "worker retirement")
+            pending.phase, pending.steps = "retired", ["exit"]
         elif nr == PRCTL:
             self.prctl(t, pending)
         elif nr in (116, 119, 117):
@@ -262,6 +272,7 @@ class History:
         elif p.child == "ordinary":
             self.ordinary = self.add(task, "ordinary", state, "bootstrap")
         else:
+            self.births += 1
             self.add(task, "worker", state, "stripped")
 
     def returned(self, t, result, state):
@@ -276,6 +287,24 @@ class History:
             t.readback = True
         t.pending = None
         t.state, t.phase = p.after, p.phase
+
+    def retire(self, t):
+        p = t.pending
+        require(p and p.call.nr == EXIT and not p.steps and p.phase == "retired"
+                and self.threads.get(t.task.address) is t, "worker retirement evidence")
+        # do_exit never returns to user mode. Keep the full record, but release
+        # the task address so the kernel may reuse it for a later accounted birth.
+        t.pending, t.phase = None, p.phase
+        del self.threads[t.task.address]
+        self.retired.append(t)
+
+    def ordinary_final(self):
+        return replace(self.root, effective=ORDINARY, permitted=ORDINARY)
+
+    def required(self):
+        # Retirement can never remove a required role from the live roster.
+        return all(r is not None and self.threads.get(r.task.address) is r
+                   for r in (self.main, self.ordinary, self.actor))
 
     def marker(self, t, label, actor_pid=None):
         require(self.filter, "marker before seccomp install")
@@ -296,16 +325,24 @@ class History:
                 self.registered = True
             else:
                 require(label == "p3" and self.registered and not self.p3, "P3 order")
+                require(self.required(), "required roster")
                 self.p3 = True
 
     def finish(self):
         require(self.filter and self.handoff and self.closed and self.registered and self.p3
                 and not self.workers and self.sweep_index == len(BOUND_SWEEP) and self.next_drop is None,
                 "incomplete trace")
+        require(self.required(), "required roster")
+        workers = [t for t in self.threads.values() if t.role == "worker"]
+        require(len(workers) + len(self.retired) == self.births, "retired worker history")
         for thread in self.threads.values():
-            final = Credentials(*self.owner, (), 0, 0, 0) if thread is self.actor else replace(
-                self.root, effective=ORDINARY, permitted=ORDINARY)
+            final = Credentials(*self.owner, (), 0, 0, 0) if thread is self.actor else self.ordinary_final()
             require(not thread.pending and thread.state == final, "incomplete final roster")
+        for thread in self.retired:
+            reused = self.threads.get(thread.task.address)
+            require(thread.role == "worker" and thread.phase == "retired" and not thread.pending
+                    and not thread.plain and thread.state == self.ordinary_final()
+                    and (reused is None or reused.task != thread.task), "retired worker history")
 
 
 def held(call):
