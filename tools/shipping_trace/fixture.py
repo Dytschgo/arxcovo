@@ -44,7 +44,8 @@ def manifest():
                          for i, key in enumerate(fields)}
     return dict(version=1, provenance="shipping", pins=pins, build_id="01"*20, vmlinux="02"*32,
                 symbols={key: K + i*64 for i, key in enumerate([*HOOKS, "current_task", "build_id"])},
-                offsets=offsets, owner=[1000, 1001], workers=[], nnp_bit=0, regs_offset=1024,
+                offsets=offsets, owner=[1000, 1001], worker_births=dict(min=0, max=0), nnp_bit=0,
+                regs_offset=1024,
                 entry_effective=PID1_CAPS, entry_permitted=PID1_CAPS, entry_dumpable=1, suid_dumpable=0,
                 files={"arxd": dict(dev=1, ino=22, size=4096),
                        "arxcovo_b1": dict(dev=1, ino=23, size=4096)},
@@ -128,8 +129,8 @@ class Guest:
                  seccomp_mode=2 if self.filtered else 0, seccomp_filter=K+2 if self.filtered else 0)
         self.stop("wake_up_new_task", parent, di=task(tid))
 
-    def enter(self, tid, nr, *args):
-        self.put(frame(tid), "pt_regs", orig_ax=nr, cs=0x33, ip=BASE+104,
+    def enter(self, tid, nr, *args, site=104):
+        self.put(frame(tid), "pt_regs", orig_ax=nr, cs=0x33, ip=BASE+site,
                  **dict(zip(("di", "si", "dx", "r10", "r8", "r9"), [*args, 0, 0, 0, 0, 0, 0])))
         if nr != 59:
             self.stop("do_syscall_64", tid, di=frame(tid), si=nr)
@@ -199,8 +200,9 @@ class Guest:
         self.put(K+0x7000, "linux_binprm", file=file, cred=0, argc=len(SETPRIV), envc=0)
         self.stop("cap_bprm_creds_from_file", tid, di=K+0x7000, si=file)
 
-    def retire(self, tid, code=0, exit_code=None):
-        self.enter(tid, 60, code)
+    def retire(self, tid, code=0, exit_code=None, site=104):
+        # musl returns through `__unmapself` (detached) or `pthread_exit` (joinable).
+        self.enter(tid, 60, code, site=site)
         self.stop("do_exit", tid, di=code if exit_code is None else exit_code)
 
     def capset(self, tid, state):
@@ -242,10 +244,15 @@ class Guest:
         self.commit(CHILD, self.cred(state), state)
 
     def scenario(self, *, install=True, worker=False, managers=(), helpers=(), held=False, argv=None,
-                 retire=(), late=()):
+                 retire=(), late=(), exits=None, xattr=(), prctls=(), actor_calls=(), unreturned=()):
         # Each helper is one argv or a chain of execs on the same PID 1 child task.
         # `worker` births WORKER (and WORKER2 when 2). `retire` workers return with
         # SYS_exit(0) right after birth; `late` workers return between the markers.
+        # `exits` maps a retiring TID to its reviewed exit site. `xattr` is a sequence of
+        # (TID, syscall) listener or enrollment ACL writes after the handoff. `prctls` are
+        # (TID, option, pointer) runtime prctl calls after the handoff, `actor_calls` plain
+        # syscalls of the final actor, and `unreturned` (TID, syscall) calls still blocked
+        # in the kernel at P3.
         self.stop("start_kernel", 0)
         self.put(task(0), "task_struct", pid=0, tgid=0, start_time=0)
         self.birth(0, 1, replace(ENTRY, bound=PID1_CAPS))
@@ -279,14 +286,25 @@ class Guest:
         self.capset(ORD, STRIPPED)
         self.stop("handoff")
         if worker:
-            self.m["workers"] = [104] * int(worker)
+            self.m["worker_births"] = dict(min=int(worker), max=int(worker))
             self.clone(WORKER, ORD)
             if worker == 2:
                 self.clone(WORKER2, ORD)
+        exits = exits or {}
         if retire or late:
-            self.m["sites"]["worker"]["60"] = [104]
+            self.m["sites"]["worker"]["60"] = sorted({104, *exits.values()})
+        for tid, nr in xattr:
+            for role in ("ordinary", "worker"):
+                self.m["sites"][role][str(nr)] = [104]
+            self.enter(tid, nr, 0x7000, 0x7100, 0x7200, 44, 0)
+            self.leave(tid)
+        for tid, option, pointer in prctls:
+            for role in ("ordinary", "worker"):
+                self.m["sites"][role]["157"] = [104]
+            self.enter(tid, 157, option, pointer, pointer + 8)
+            self.leave(tid, {21: 2, 39: 1}.get(option, 0))  # filtered, NNP set
         for tid in retire:
-            self.retire(tid)
+            self.retire(tid, site=exits.get(tid, 104))
         self.clone(CHILD)
         self.capset(MAIN, STRIPPED)
         self.stop("closed")
@@ -322,9 +340,16 @@ class Guest:
                 self.mem[addr] = word(7)
             else:
                 self.mem[addr] = bytes.fromhex(self.m["pins"][key])
+        for nr in actor_calls:
+            self.enter(CHILD, nr)
+            self.leave(CHILD)
         self.stop("registered", ORD)
         for tid in late:
-            self.retire(tid)
+            self.retire(tid, site=exits.get(tid, 104))
+        for tid, nr in unreturned:
+            for role in ("ordinary", "worker"):
+                self.m["sites"][role].setdefault(str(nr), [104])
+            self.enter(tid, nr, 0x7000, 0x7100, 0x7200, 44, 0)
         self.stop("p3", ORD)
         return self
 

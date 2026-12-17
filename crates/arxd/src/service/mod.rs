@@ -107,6 +107,14 @@ use tokio::{sync::watch, time::Instant};
 ))]
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 mod supervisor_seccomp;
+/// Inert success-edge PCs for the outside-guest shipping trace (ADR 0101, X11A). Only the
+/// Linux x86-64 installed path reaches all four.
+#[cfg(feature = "full")]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) mod trace_marker;
 
 /// The production supervisor filter installer, exposed only for the
 /// single-threaded `supervisor_seccomp_hosted` kernel test binary. The

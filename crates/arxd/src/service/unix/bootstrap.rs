@@ -337,6 +337,8 @@ fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode
         entry.roster()? == before && Instant::now() < by,
         "ordinary handoff expired or changed"
     );
+    // The bootstrap barrier held: the shipping trace's `handoff` success edge.
+    crate::service::trace_marker::arxcovo_trace_handoff();
     entry.release(&release)?;
     // An eligible main TID serves the slot instead of joining; the ordinary thread's
     // return, through its guard, ends the loop with the slot closed.

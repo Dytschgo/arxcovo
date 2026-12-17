@@ -27,7 +27,8 @@ handover and P3. It uses a single connection, matches task address, start time,
 TID and thread group, and checks the observed credential-changing operations
 in order. The release-specific success PCs must be independently established
 from the reviewed shipping binaries. No guest event log or replay input is
-accepted by the CLI.
+accepted by the CLI. `--publish` reads only the observer's own private bundle
+and never replays it.
 
 Other PID 1 children are not decoded unless they exec the measured daemon path.
 The ADR 0100 writer and quota-observer units start with
@@ -40,13 +41,64 @@ which may re-exec once on the same task into `linux-test-quota-observer`. An
 orphan, repeated or reversed producer exec refuses, as does a producer task
 that later execs the service command.
 
+Ordinary `worker` births are a bounded count, not a list: Tokio's blocking pool
+(10-second keep-alive across the 10-minute cold idle) and the per-resolve
+`arxd-owner-check` thread make the exact sequence unknowable before a run. Each
+birth must come from the ordinary thread or a worker after the handoff, through
+`clone` (56) at a reviewed `sites.<role>["56"]` offset (musl `__clone`) with one of
+the two pthread flag sets. `clone3`, fork, other flags, an unreviewed site or one
+birth more than `worker_births.max` refuses, as does a finished run with fewer than
+`worker_births.min` births.
+
 An accounted ordinary `worker` may retire before P3 only through `SYS_exit(0)`
 at a reviewed `sites.worker["60"]` offset, unchanged from the ordinary profile,
-followed by `do_exit(0)`. `exit_group`, a non-zero code, termination without
+followed by `do_exit(0)`. musl has two such sites, `__unmapself` (detached
+threads) and the `pthread_exit` loop (joinable threads); list both. `exit_group`, a non-zero code, termination without
 that syscall, any activity after it, and any exit by main, the first ordinary
 thread or the B1 actor refuse. A retired worker keeps its full record in
 `History.retired`. P3 checks the surviving roster, which must still contain
 main, the first ordinary thread and the actor.
+
+`setxattr` (188) and `fsetxattr` (190) write the POSIX access ACL of the actor
+listener (`ListenerCustody::bind`) and of the P2 enrollment record (`publish`).
+They are accepted only from the ordinary thread or a worker, only after the
+handoff, only at reviewed `sites.ordinary` or `sites.worker` offsets and only with
+unchanged credentials. Main, the B1 child, B1 and the actor refuse them.
+`membarrier` (324) is not approved. musl's first `pthread_create` may issue it;
+add it only if the pinned release disassembly shows it is reached, through a
+separate review.
+
+## Evidence bundle, then reviewed publication
+
+A passing run does **not** publish the record. It keeps the ordered history of
+every tracked task from the service exec through P3: each syscall entry (number,
+reviewed site offset and integer arguments only), each kernel observation
+(capability words, committed credentials, clone arguments, filter digest), each
+birth, return, worker exit and marker. Each event has a sequence number, TID and
+role. No pointer, path or buffer byte is kept. The history is bounded to
+`verifier.EVENT_LIMIT` events of at most `LINE_LIMIT` bytes; a run that would
+exceed either refuses. Nothing is dropped. The run writes it once, owner-private
+(`0600`), as `shipping-trace-evidence.v1.jsonl` in the output directory, with a
+header that binds the approved manifest SHA-256, the pins, the event count and
+digest, and the record the run computed. It prints the bundle's SHA-256.
+
+An independent reviewer reviews that bundle against ADR 0101. If they approve
+it, they write a 4 KiB-bounded JSON approval with exactly `version` 1, `kind`
+`shipping-trace-approval`, `decision` `approved`, `bundle_sha256`,
+`manifest_sha256` and `events`, and give its SHA-256 to the deployment
+authority through an independent channel. Create the approval file owner-only
+with a single link, for example `(umask 077; cat > "$APPROVAL")`, giving mode
+`0600`. `--publish` refuses it on that same open descriptor if the caller does
+not own it, if its mode is anything but exactly `0600` (a group, other,
+execute, setuid, setgid or sticky bit, or read-only `0400`), or if it has more
+than one link. Only then does `--publish` run. It
+reads the private, single-link bundle from the output directory and checks the
+approval against its exact bytes. It checks the header, the event digest and
+count, contiguous sequence numbers, canonical sanitized events and the complete
+`handoff`, `closed`, `registered`, `p3` marker order, and that the stored record
+matches the pins. Then it publishes `shipping-credential-history.v1`
+exclusively. It never replays or reinterprets the events, so it is not a replay
+path.
 
 ## What the four supervisor PCs establish
 
@@ -116,9 +168,18 @@ requires a fresh run. The session allows 3,600 seconds and five million stops.
 Only continue (`c`) can wait for the entire remaining session while the guest
 is idle. All other requests have a 30-second cap within the same deadline.
 The CLI exits nonzero with a JSON diagnostic on stderr. It never replaces
-existing output. A passing run detaches and exclusively publishes
-`shipping-credential-history.v1` in the output directory. The protected
-installation of this file is a separate deployment-authority operation.
+existing output. A passing run detaches and exclusively writes the evidence
+bundle, then prints `{"status":"observed","bundle_sha256":...}`. After the
+independent review, publish the record in the same output directory:
+
+```sh
+python3 -I -B tools/shipping_trace/trace_guest.py --publish --output "$RUN/out" \
+  --manifest-sha256 "$APPROVED_SHA256" \
+  --approval "$APPROVAL" --approval-sha256 "$APPROVAL_SHA256"
+```
+
+The protected installation of the record is a separate deployment-authority
+operation.
 
 ## Manifest v1
 
@@ -139,8 +200,8 @@ sets and widths are in `symbols.py` (`LAYOUT`, `HOOKS`, `MARKERS`, `OPERANDS`).
 | `symbols` | Each hook address plus the runtime CPU 0 `current_task` pointer slot and the first byte of the GNU note descriptor at `build_id` |
 | `offsets`, `regs_offset`, `nnp_bit` | Per-structure offsets from matching debug information, task stack base to saved pt_regs in bytes, and the no-new-privs bit of atomic_flags. Nested seccomp fields are relative to task_struct. |
 | `sites` | Per-role maps for `main`, `ordinary`, `worker`, `child` (before first exec), `b1`, `actor`. Each decimal syscall number string maps to an array of approved saved return IP offsets from mm.start_code for credential, readback, birth, filter and exec calls. |
-| `workers` | Ordered list of allowed ordinary worker clone return IP offsets, one per expected birth. Bootstrap and B1 are accounted for separately. A short-lived worker that returns needs its reviewed `SYS_exit` site under `sites.worker["60"]`. |
-| `markers` | Supervisor offsets from mm.start_code for successful bootstrap `handoff`, main launch slot `closed`, authenticated actor `registered`, and successful `p3` before the publication gate |
+| `worker_births` | `min` and `max` (0–256) ordinary worker births. Bootstrap and B1 are accounted for separately. Each birth needs its parent role's reviewed `__clone` site under `sites.<role>["56"]`. A worker that returns needs a reviewed `SYS_exit` site under `sites.worker["60"]`. |
+| `markers` | Offsets from mm.start_code of the entries of the four `trace_marker` functions in `crates/arxd/src/service/trace_marker.rs`: bootstrap `handoff`, main launch slot `closed`, authenticated actor `registered`, and successful `p3` before the publication gate |
 | `operands`, `capset_pid_reg` | Memory locations below and the register containing the kernel-read pid at `capset_target` |
 
 Review symbol addresses and any compiler-specific instruction sites in the
@@ -161,7 +222,66 @@ for every remaining element. Use kernel locations for the raw two-word
 `capset_copy` buffer, `seccomp_copy` filter and u16 `filter_count`. Use
 supervisor locations for the u32 actor PID at `registered`, then `actor_pid`,
 four raw 32-byte closure and policy digests and u64 `policy_generation` at P3.
-Use the register names in `rsp.REGS`.
+Use the register names in `rsp.REGS`. The marker functions are `extern "C"` and
+take every value by reference, so the user operands are `registered` and
+`actor_pid` `["di", 0]`, `launch_closure` `["si", 0]`, `workload_policy`
+`["dx", 0]`, `network_policy` `["cx", 0]`, `hierarchy_policy` `["r8", 0]` and
+`policy_generation` `["r9", 0]`.
+
+## Generating the release manifest
+
+`generate_manifest.py` resolves the user-space half from the exact pinned
+release images. Release builds keep `.symtab` (the entry audit already needs
+it), and the marker names stay mangled, so they are matched by identifier.
+
+```sh
+python3 -I -B tools/shipping_trace/generate_manifest.py --base "$BASE" --plan "$PLAN" \
+  --arxd "$ARXD" --arxcovo-b1 "$B1" --objdump /usr/bin/objdump --output "$MANIFEST"
+```
+
+`--base` is the reviewed manifest without `markers`, `sites` and
+`worker_births`, and with only the kernel operands. `--plan` holds `version` 1,
+`worker_births` and, per role, the syscall numbers mapped to a list of reviewed
+functions: `{"symbol": "<exact .symtab name>"}` or `{"rust": "<identifier>"}`,
+each with `"select": "nr"` (only `syscall` instructions after an immediate load
+of that number into eax) or `"all"` (register-number wrappers such as
+`__syscall_cp_asm`). The tool requires both image pins and sizes. It requires a
+unique function symbol in executable code, the `0f 05` bytes at every listed
+`syscall`, at least one site per entry, the mandatory per-role sites, both ACL
+writes and, when births are allowed, ordinary 56 and worker 60. Every thread
+birth (56) must be exactly `{"symbol": "__clone", "select": "nr"}`.
+
+musl's assembly functions (`__clone`, `__unmapself`) carry no `.size`. Such a
+symbol ends at the next symbol address in its own executable section, at most
+256 bytes later; a symbol that is last in its section, further away, or inside
+a sized symbol refuses. For `"nr"` the tool follows eax through the reviewed
+loads (`mov`/`movl`/`movq` immediates, `xor %eax,%eax` then `mov $0x38,%al`)
+and selects only the `syscall` with that number, so `__clone`'s second
+`SYS_exit` syscall is never a birth site. The number survives only a short
+allowlist of instructions proven not to write rax, eax, ax, al or ah: `nop`,
+`endbr64`, `test`, `cmp`, `push`, conditional direct jumps, `pop` into another
+general register, and `mov`/`lea`/`and`/`or`/`xor`/`add`/`sub` (and the
+`movz`/`movs` extensions) whose destination is another general register or
+memory. Every other instruction, recognized or not (`xlat`, `inc`, `cmov`, a
+call), makes the number unknown, as do a direct jump or call target inside the
+function; an indirect jump refuses the whole entry.
+
+The command runs only on Linux and takes absolute paths without `..`.
+It reads every input once by a no-follow walk from `/` (no symlink in any
+component), as a regular file whose size is checked before at most that many
+bytes are read. The image bytes must match their pins. Each image is copied
+into an anonymous memfd sealed with `F_SEAL_WRITE`, `F_SEAL_GROW`,
+`F_SEAL_SHRINK` and `F_SEAL_SEAL`, so nothing, not even objdump or a transient
+swap of a path, can change it; without sealing the tool refuses. objdump
+inherits only that descriptor and reads `/proc/self/fd/<n>`, the ELF checks read
+the same descriptor, and its bytes are compared again before the manifest is
+written. Objdump output is capped while it
+is read, and the tool is killed past the cap. `--objdump` names the trusted
+tool itself and may be a link such as `/usr/bin/objdump`. The output parent
+must be an owner-private (`0700`) directory reached without links; the manifest
+is written there exclusively, mode `0600`, never over an existing file. The tool
+prints its SHA-256. Resolution does not replace the independent review of the
+manifest, which approves that SHA-256.
 
 Immediately before service exec, [systemd](https://github.com/systemd/systemd/blob/v259/src/core/exec-invoke.c)
 has [narrowed the bounding set](https://github.com/systemd/systemd/blob/v259/src/basic/capability-util.c)

@@ -1,6 +1,8 @@
 """One qualification, one activation. State advances only on matching syscall returns."""
 
 from dataclasses import dataclass, replace
+import json
+import re
 
 import record
 from rsp import require
@@ -12,6 +14,19 @@ CLONE, FORK, VFORK, CLONE3 = 56, 57, 58, 435
 EXEC, EXECAT = 59, 322
 EXIT = 60  # SYS_exit of one thread. SYS_exit_group (231) is never approved.
 BIRTH = (CLONE, FORK, VFORK, CLONE3)
+# setxattr(2)/fsetxattr(2): the POSIX access ACL of the actor listener (`ListenerCustody::bind`)
+# and of the P2 enrollment record (`publish`). Ordinary runtime threads only, after the
+# handoff, at reviewed sites, with unchanged credentials. Never PLAIN: always site-checked.
+XATTR = (188, 190)
+# The retained ordered history is bounded. Exceeding either bound refuses the run; no event
+# is dropped. Only fixed labels and small integers are kept: no pointer, path or payload.
+EVENT_LIMIT = 1 << 20
+LINE_LIMIT = 512
+LABEL = re.compile("[a-z0-9]{1,16}|[a-f0-9]{64}")
+# Which syscall arguments are checked integers worth keeping. Pointers are never kept;
+# prctl arguments are chosen per option (`prctl_args`).
+LOGGED_ARGS = {317: (0, 1), 116: (0,), 117: (0, 1, 2), 119: (0, 1, 2),
+               56: (0,), 435: (1,), 60: (0,), 322: (0, 4)}
 B1_FLAGS = 0x200001000
 THREAD_FLAGS = (0x7d0f00, 0x3d0f00)  # pthread variants, never new namespaces
 FILTER = "ffd637ed5acc84ff3b3e3214b7a58cffeb11711092fe929b1d470b2de32ab756"
@@ -54,6 +69,7 @@ class Thread:
     pending: Pending | None = None
     readback: bool = False
     plain: bool = False
+    plain_nr: int = -1
     base: int = 0
 
 
@@ -69,7 +85,11 @@ class History:
         self.sweep_index = 0
         self.next_drop = None
         self.owner = tuple(manifest["owner"])
-        self.workers = list(manifest["workers"])
+        # Ordinary worker births are counted, not listed (Tokio's blocking pool and the
+        # per-resolve owner check make the exact sequence unknowable before the run).
+        self.births_min = manifest["worker_births"]["min"]
+        self.births_max = manifest["worker_births"]["max"]
+        self.claims = 0
         self.sites = manifest["sites"]
         self.threads = {}
         # Approved ordinary workers that returned with SYS_exit(0). Each keeps its
@@ -80,6 +100,34 @@ class History:
         self.base = None
         self.handoff = self.closed = self.registered = self.p3 = False
         self.filter = 0
+        # Ordered, sanitized kernel observations of every tracked task, as compact JSON lines.
+        self.events = []
+
+    def log(self, t, event, **detail):
+        require(len(self.events) < EVENT_LIMIT, "event history bound")
+        for value in detail.values():
+            items = value if type(value) is list else [value]
+            require(all(type(v) is int or type(v) is str and LABEL.fullmatch(v) for v in items),
+                    "unsanitized event field")
+        entry = dict(seq=len(self.events), tid=t.task.tid, role=t.role, event=event, **detail)
+        line = json.dumps(entry, separators=(",", ":"), sort_keys=True).encode("ascii")
+        require(len(line) <= LINE_LIMIT, "event line bound")
+        self.events.append(line)
+
+    def entered(self, t, call, site=True):
+        a = call.args
+        detail = dict(nr=call.nr)
+        if site:
+            detail["site"] = call.ip - t.base
+        if call.nr == PRCTL:
+            detail["args"] = prctl_args(a)
+        elif call.nr in LOGGED_ARGS:
+            detail["args"] = [a[i] for i in LOGGED_ARGS[call.nr]]
+        self.log(t, "enter", **detail)
+
+    def acl_open(self):
+        # An ACL write that has not returned has not had its credential check.
+        return any(t.plain and t.plain_nr in XATTR for t in self.threads.values())
 
     def add(self, task, role, state, phase):
         require(task.start and task.tid > 1 and task.address not in self.threads
@@ -98,6 +146,7 @@ class History:
             held(call)
         require(filter_address == 0, "unexpected initial seccomp filter")
         self.main = self.add(task, "main", state, "service")
+        self.log(self.main, "service", nr=call.nr)
         self.exec(self.main, call, 0, self.root, "initial")
 
     def exec(self, thread, call, image, state, phase):
@@ -111,17 +160,25 @@ class History:
         if t is self.actor and self.next_drop is not None:
             require(nr == PRCTL and a[:2] == (24, self.next_drop), "expected immediate bounding drop")
         pending = Pending(call, [], c, t.phase)
+        if nr in XATTR:
+            require(t.role in ("ordinary", "worker") and self.handoff, "xattr role or phase")
+            self.site(t, call)
+            self.entered(t, call)
+            t.plain, t.plain_nr = True, nr
+            return
         if nr in PLAIN:
             if (t is self.actor and t.phase in ("child", "root", "chown")
                     or t is self.ordinary and not self.handoff):
                 require(nr not in (1, 18, 20, 40, 42, 44, 46, 49, 50, 275, 296, 307, 328),
                         "traffic before CHOWN drop")
-            t.plain = True
+            self.entered(t, call, site=False)
+            t.plain, t.plain_nr = True, nr
             return
         if nr in (EXEC, EXECAT):
             require(t is self.actor and t.phase in ("child", "zero"), "unexpected exec")
             held(call)
             self.site(t, call)
+            self.entered(t, call)
             if t.phase == "child":
                 self.exec(t, call, 1, self.root, "root")
             else:
@@ -163,9 +220,11 @@ class History:
                 require(nr == CLONE3 and a[1] == 88, "B1 clone3")
                 pending.child, pending.phase = "child", "launched"
             else:
-                require(t.role in ("ordinary", "worker") and self.handoff and self.workers
-                        and call.ip == self.base + self.workers[0], "unaccounted birth")
-                self.workers.pop(0)
+                # Each ordinary worker birth is one more within the bound, at a reviewed
+                # `__clone` site of its parent's role, with the pthread flags below.
+                require(t.role in ("ordinary", "worker") and self.handoff
+                        and self.claims < self.births_max, "unaccounted birth")
+                self.claims += 1
                 pending.child = "worker"
             if pending.child != "child":
                 require(nr == CLONE and a[0] in THREAD_FLAGS, "thread flags")
@@ -194,6 +253,7 @@ class History:
         else:
             require(False, "unexpected syscall")
         self.site(t, call)
+        self.entered(t, call)
         t.pending = pending
 
     def site(self, thread, call):
@@ -259,6 +319,16 @@ class History:
             require(value == expected, "kernel clone arguments")
         elif step == "filter":
             require(value == FILTER, "supervisor filter")
+        detail = {}
+        if step in ("copy", "security", "readback", "clone"):
+            detail["values"] = list(value)
+        elif step == "commit":
+            detail["cred"] = [value.uid, value.gid, value.effective, value.permitted, value.bound,
+                              value.inheritable, value.ambient, value.securebits, value.dumpable]
+            detail["groups"] = list(value.groups)
+        elif step == "filter":
+            detail["filter"] = value
+        self.log(t, "kernel", step=step, **detail)
 
     def birth(self, parent, task, state):
         self.evidence(parent, "birth")
@@ -274,11 +344,13 @@ class History:
         else:
             self.births += 1
             self.add(task, "worker", state, "stripped")
+        self.log(parent, "birth", child=task.tid, kind=p.child)
 
     def returned(self, t, result, state):
         if t.plain:
             require(state == t.state, "unobserved mutation")
-            t.plain = False
+            self.log(t, "return", nr=t.plain_nr)
+            t.plain, t.plain_nr = False, -1
             return
         p = t.pending
         require(p and not p.steps and result == p.result and state == p.after,
@@ -287,6 +359,7 @@ class History:
             t.readback = True
         t.pending = None
         t.state, t.phase = p.after, p.phase
+        self.log(t, "return", nr=p.call.nr, result=result, phase=p.phase)
 
     def retire(self, t):
         p = t.pending
@@ -297,6 +370,7 @@ class History:
         t.pending, t.phase = None, p.phase
         del self.threads[t.task.address]
         self.retired.append(t)
+        self.log(t, "exit", code=0)
 
     def ordinary_final(self):
         return replace(self.root, effective=ORDINARY, permitted=ORDINARY)
@@ -326,13 +400,17 @@ class History:
             else:
                 require(label == "p3" and self.registered and not self.p3, "P3 order")
                 require(self.required(), "required roster")
+                require(not self.acl_open(), "outstanding ACL write")
                 self.p3 = True
+        self.log(t, "marker", label=label, actor=actor_pid or 0)
 
     def finish(self):
         require(self.filter and self.handoff and self.closed and self.registered and self.p3
-                and not self.workers and self.sweep_index == len(BOUND_SWEEP) and self.next_drop is None,
+                and self.births_min <= self.births == self.claims <= self.births_max
+                and self.sweep_index == len(BOUND_SWEEP) and self.next_drop is None,
                 "incomplete trace")
         require(self.required(), "required roster")
+        require(not self.acl_open(), "outstanding ACL write")
         workers = [t for t in self.threads.values() if t.role == "worker"]
         require(len(workers) + len(self.retired) == self.births, "retired worker history")
         for thread in self.threads.values():
@@ -343,6 +421,16 @@ class History:
             require(thread.role == "worker" and thread.phase == "retired" and not thread.pending
                     and not thread.plain and thread.state == self.ordinary_final()
                     and (reused is None or reused.task != thread.task), "retired worker history")
+
+
+def prctl_args(a):
+    """Only the checked scalars of an accepted option. Names (15/16) and getters keep none."""
+    option = a[0]
+    if option in (8, 23, 24, 38):  # KEEP_CAPS clear, bounding read/drop, NNP
+        return [option, a[1]]
+    if option == 47:  # ambient: CLEAR_ALL, or IS_SET with its capability
+        return [option, a[1], a[2]] if a[1] == 1 else [option, a[1]]
+    return [option]
 
 
 def held(call):
