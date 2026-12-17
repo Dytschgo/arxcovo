@@ -1448,16 +1448,16 @@ cleanup() {
   status=$?
   set +e
   if [ "$mounted" = 1 ]; then
-    now="$(findmnt -M "$top" -no ID)"
-    if [ $? -eq 0 ] && [ -n "$mnt_id" ] && [ "$now" = "$mnt_id" ]; then
+    if [ -n "$mnt_id" ] && cand_mnt_id="$(findmnt -M "$top" -no ID)" &&
+      [[ $cand_mnt_id =~ ^[0-9]+$ ]] && [ "$cand_mnt_id" = "$mnt_id" ]; then
       if umount "$top"; then mounted=0; else echo "left mounted: $top" >&2; fi
     else
       echo "left for inspection, mount identity not confirmed: $top" >&2
     fi
   fi
   if [ "$created" = 1 ] && [ "$mounted" = 0 ]; then
-    now="$(stat -c %d:%i "$top")"
-    if [ $? -eq 0 ] && [ -n "$dir_id" ] && [ "$now" = "$dir_id" ]; then
+    if [ -n "$dir_id" ] && cand_dir_id="$(stat -c %d:%i "$top")" &&
+      [[ $cand_dir_id =~ ^[0-9]+:[0-9]+$ ]] && [ "$cand_dir_id" = "$dir_id" ]; then
       if rmdir "$top"; then created=0; else echo "left: $top" >&2; fi
     else
       echo "left for inspection, directory identity not confirmed: $top" >&2
@@ -1470,12 +1470,15 @@ trap cleanup EXIT
 
 mkdir -m 0700 "$top" || refuse mkdir-top
 created=1
-dir_id="$(stat -c %d:%i "$top")" || refuse top-directory-identity
+cand_dir_id="$(stat -c %d:%i "$top")" || refuse top-directory-identity
+[[ $cand_dir_id =~ ^[0-9]+:[0-9]+$ ]] || refuse top-directory-ambiguous
+dir_id=$cand_dir_id
 mount -t btrfs -o subvolid=5,nodev,nosuid,noexec "$dev" "$top" || refuse mount-top
 mounted=1
-mnt_id="$(findmnt -M "$top" -no ID)" || refuse top-mount-identity
-[[ $mnt_id =~ ^[0-9]+$ ]] || refuse top-mount-ambiguous
-[ "$mnt_id" != "$run_mnt" ] || refuse top-not-mounted
+cand_mnt_id="$(findmnt -M "$top" -no ID)" || refuse top-mount-identity
+[[ $cand_mnt_id =~ ^[0-9]+$ ]] || refuse top-mount-ambiguous
+[ "$cand_mnt_id" != "$run_mnt" ] || refuse top-not-mounted
+mnt_id=$cand_mnt_id
 top_root="$(findmnt -M "$top" -no FSROOT)" || refuse top-fsroot
 [ "$top_root" = / ] || refuse top-root
 if [ -e "$sub" ] || [ -L "$sub" ]; then refuse "exists: $sub"; fi
@@ -1512,9 +1515,11 @@ The setup runs in a subshell so that its `EXIT` trap never replaces the
 [card envelope's](#12-rules-for-every-root-step) trap: a failure exits the subshell
 non-zero, `set -e` then ends the card with that status, and the envelope still compares
 `sudoers.d`. Do not put the subshell behind `||`, `&&` or `if`, which would turn off
-`set -e` inside it. Cleanup releases only what this run created, and only while the
-recorded mount ID and directory identity still match; anything else stays for inspection,
-as do a created subvolume, directory or anchor mount. Mount absence is proved by looking up
+`set -e` inside it. A mount ID or directory identity is recorded only after its lookup
+succeeds with the exact shape. Cleanup releases only what this run created, and only while
+a successful, well-formed reread matches the record. An unrecorded or unmatched mount stays,
+with the directory under it, for inspection, as do a created subvolume, directory or anchor
+mount. Mount absence is proved by looking up
 the **containing** mount and comparing its ID, so a failed or ambiguous `findmnt` refuses.
 
 **Host checks, during S6-08:**
