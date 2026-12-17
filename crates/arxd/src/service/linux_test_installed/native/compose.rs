@@ -246,6 +246,7 @@ impl StagedRoute {
             .qualifier_dir
             .parent()
             .context("installation state directory")?;
+        let directories = self.deployment.custody().guest_directories()?;
         let (mut route, boot, mut pair) =
             bind_actor_route(Path::new(RUN_BASE), state, &effects.clock, || {
                 let d = self.deployment.current(None)?;
@@ -271,6 +272,7 @@ impl StagedRoute {
                 scope: scope.clone(),
                 clock: effects.clock.clone(),
                 profile: self.deployment.stage().guest_profile(),
+                directories: directories.into(),
             },
             live,
             boot,

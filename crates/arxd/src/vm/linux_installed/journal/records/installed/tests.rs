@@ -115,6 +115,9 @@ impl GuestInputs {
                 closure: [5; 32],
                 workload: (2, 2 << 30, 256 << 20),
             },
+            directories: [0, 1, 2]
+                .map(|_| std::os::fd::OwnedFd::from(File::open(path).unwrap()))
+                .into(),
         }
     }
 }
