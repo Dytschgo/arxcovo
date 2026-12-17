@@ -5,6 +5,8 @@
 mod files;
 #[path = "install/records.rs"]
 mod records;
+#[path = "install/recovery.rs"]
+mod recovery;
 #[path = "install/systemd.rs"]
 mod systemd;
 #[cfg(test)]
@@ -35,6 +37,8 @@ use units::Units;
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Error>;
+
+pub(in crate::service) use recovery::recovery_entry;
 
 pub(in crate::service) fn install_entry(args: &[OsString]) -> Option<i32> {
     if args.first()? != "linux-test-stage-install" {

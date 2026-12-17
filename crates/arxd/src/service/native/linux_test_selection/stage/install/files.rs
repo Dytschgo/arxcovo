@@ -108,14 +108,19 @@ impl Dir<'_> {
         Ok(())
     }
 
-    pub(super) fn withdraw(self) -> Result<()> {
+    /// Remove the one-use preparation and return the exact bytes removed, read
+    /// from the same checked leaf that is then verified and unlinked.
+    pub(super) fn withdraw(self) -> Result<Option<Vec<u8>>> {
         let name = NAMES[4];
-        if let Some(old) = Leaf::open(self.file, name)? {
-            old.verify(self.file, name, &|f| self.check(f, PRIVATE))?;
-            fs::unlinkat(self.file, name, AtFlags::empty()).map_err(|_| Error::Layout)?;
-            self.sync()?;
-        }
-        Ok(())
+        let Some(mut old) = Leaf::open(self.file, name)? else {
+            return Ok(None);
+        };
+        let check = |f: &File| self.check(f, PRIVATE);
+        let bytes = old.read(&check)?;
+        old.verify(self.file, name, &check)?;
+        fs::unlinkat(self.file, name, AtFlags::empty()).map_err(|_| Error::Layout)?;
+        self.sync()?;
+        Ok(Some(bytes))
     }
 
     fn sync(self) -> Result<()> {

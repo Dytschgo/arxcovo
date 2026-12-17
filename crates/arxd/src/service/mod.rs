@@ -560,7 +560,9 @@ pub(crate) mod cluster_build;
 /// `["linux-test-actor"]` refuses with `Some(6)` since M1 retired the separate actor unit
 /// (ADR 0101; the actor is now Role 4's fixed child), and any other such argv (for example
 /// `["linux-test-actor", "--x"]`) returns `Some(2)`, the usage exit. The stage installer
-/// requires the exact private argv and root custody. The manager-confined
+/// requires the exact private argv and root custody. The root-only Path A recovery verbs
+/// `service sign-activation`, `service sign-revocation` and `service withdraw-stage`
+/// (ADR 0101 addendum, R2-07A/R2-08A) take no arguments. The manager-confined
 /// writer helper and quota observer each require their exact private argv
 /// and a protected activation channel.
 /// The exact `["--linux-test-bootstrap"]` argv selects the
@@ -580,6 +582,7 @@ pub fn linux_test_private_entry(args: &[std::ffi::OsString]) -> Option<i32> {
         manager_entry, observer_entry, p0_entry, writer_entry,
     };
     if let Some(status) = native::linux_test_selection::install_entry(args)
+        .or_else(|| native::linux_test_selection::recovery_entry(args))
         .or_else(|| p0_entry(args))
         .or_else(|| manager_entry(args))
         .or_else(|| writer_entry(args))
