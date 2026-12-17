@@ -337,6 +337,16 @@ impl Rig {
         call: &GuestCall,
         check: impl FnOnce(&RecordsProxy),
     ) {
+        self.exercise_with(server, call, None, check);
+    }
+
+    fn exercise_with(
+        &self,
+        server: &dyn JournalServer,
+        call: &GuestCall,
+        workloads: Option<std::fs::File>,
+        check: impl FnOnce(&RecordsProxy),
+    ) {
         let (service, channel) = ActorSession::records_fixture(INSTALLATION);
         let boot = self.records.req.query.boot;
         let (operation, transaction) = match call {
@@ -361,7 +371,10 @@ impl Rig {
                 )
             });
             let outer = channel.next_request().unwrap().unwrap();
-            let proxy = RecordsProxy::new(channel.clone(), self.fx.issuer.clone());
+            let mut proxy = RecordsProxy::new(channel.clone(), self.fx.issuer.clone());
+            if let Some(parent) = workloads {
+                proxy = proxy.with_workloads(parent);
+            }
             check(&proxy);
             channel.reply(&outer, Verb::Status, vec![]).unwrap();
             assert_eq!(
@@ -370,6 +383,36 @@ impl Rig {
             );
         });
     }
+}
+
+/// B09: the actor makes the selected boot's `actor/workloads/<hex boot_id>` leaf before its
+/// first Binding request reaches the service, reuses it on a retry, and a name it cannot use
+/// refuses the binding before anything is sent.
+#[test]
+fn binding_makes_the_selected_boot_leaf_before_the_first_request() {
+    let rig = Rig::new(false);
+    let r = &rig.records;
+    let boot = r.req.query.boot;
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("workloads");
+    std::fs::create_dir(&parent).unwrap();
+    let leaf = parent.join(hex::encode(boot.boot_id));
+    let held = std::fs::File::open(&parent).unwrap();
+    rig.exercise_with(&rig.server, &rig.start(), Some(held), |proxy| {
+        assert!(!leaf.exists());
+        let b = proxy.binding(&r.req.query).unwrap();
+        assert_eq!(b, r.binding);
+        assert!(std::fs::symlink_metadata(&leaf).unwrap().is_dir());
+        assert_eq!(proxy.binding(&r.req.query).unwrap(), r.binding);
+        assert!(leaf.is_dir());
+    });
+    std::fs::remove_dir(&leaf).unwrap();
+    std::fs::write(&leaf, b"not a cgroup").unwrap();
+    let held = std::fs::File::open(&parent).unwrap();
+    rig.exercise_with(&rig.server, &rig.start(), Some(held), |proxy| {
+        assert_eq!(proxy.binding(&r.req.query).err(), Some(Refusal::Hierarchy));
+        assert!(leaf.is_file());
+    });
 }
 
 #[test]
