@@ -2496,14 +2496,17 @@ before ordinary dispatch. Code:
   Every verb refuses unless real and effective uid and gid are all 0 (the installer's
   `require_owner`). The signers check this again immediately before the seed open.
 - **R2-07A `sign-activation` / `sign-revocation`.** Stdin holds one payload object of at
-  most 16 KiB, with at most one trailing newline. The daemon's own envelope decoder
+  most 16 KiB including at most one trailing newline; reading stops at the first byte past the
+  limit, which refuses. The daemon's own envelope decoder
   validates it first, and its purpose must match the verb. Only then is the seed opened.
   The open is the installer's anchored `Dir::key`: a held, verified `/etc/arxcovo`;
   `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`; a regular file with `st_nlink == 1`,
   root:root, mode exactly `0400` with no ACL; exactly 32 nonzero bytes, unchanged after
   the read. The signer signs `Purpose::signing_bytes` with Ed25519. It then verifies the
   result through `SignedRecord::verify` at the host's live UTC and `CLOCK_MONOTONIC` and
-  refuses an expired record. Stdout is only the 128-digit lowercase hex signature.
+  refuses an expired record. Stdout is only the 128-digit lowercase hex signature. The seed
+  buffer is `Zeroizing`, but `ring` 0.17.14's `Ed25519KeyPair` gives no wipe-on-drop guarantee
+  for the expanded key pair, as in the stage installer.
 - **R2-08A `withdraw-stage`.** The verb takes the installer's lock on `linux-test-input` and
   the exclusive config lock. It then runs the ADR 0104 stopped-state check
   (`Manager::stopped`). `arxd.service`, `arxcovo-p0-manager.service` and

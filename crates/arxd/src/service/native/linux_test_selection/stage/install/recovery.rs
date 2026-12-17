@@ -242,15 +242,19 @@ fn envelope(purpose: Purpose, payload: &RawValue, signature: &str) -> Option<Vec
     .ok()
 }
 
-/// One payload object, bounded to the control limit. One trailing newline is not part of
-/// the payload; any other byte outside the outer braces refuses.
+/// One payload object. The raw input, including its optional trailing newline, is at most
+/// the control limit: reading stops at the first byte past it, which refuses at once. One
+/// trailing newline is not part of the payload; any other byte outside the braces refuses.
 fn read_payload(input: impl Read) -> Option<Box<RawValue>> {
     let mut bytes = Vec::new();
-    input.take(LIMIT as u64 + 2).read_to_end(&mut bytes).ok()?;
+    input.take(LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > LIMIT {
+        return None;
+    }
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
-    if bytes.len() > LIMIT || !bytes.starts_with(b"{") || !bytes.ends_with(b"}") {
+    if !bytes.starts_with(b"{") || !bytes.ends_with(b"}") {
         return None;
     }
     let raw = RawValue::from_string(String::from_utf8(bytes).ok()?).ok()?;

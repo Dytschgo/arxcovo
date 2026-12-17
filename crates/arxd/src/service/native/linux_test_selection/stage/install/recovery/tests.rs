@@ -417,6 +417,72 @@ fn seed_custody_refuses_links_modes_owners_and_lengths() {
     }
 }
 
+/// Delivers `data` and never reports EOF: any read past it fails the test.
+struct Budget {
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl Read for Budget {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        assert!(self.at < self.data.len(), "read past the input budget");
+        let n = buf.len().min(self.data.len() - self.at);
+        buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// A valid payload of exactly `len` bytes: spaces after the opening brace.
+fn padded(purpose: Purpose, len: usize) -> Vec<u8> {
+    let text = text(purpose).into_bytes();
+    let mut out = vec![b'{'];
+    out.resize(len - text.len() + 1, b' ');
+    out.extend_from_slice(&text[1..]);
+    assert_eq!(out.len(), len);
+    out
+}
+
+#[test]
+fn input_reads_stop_at_the_limit_and_refuse_before_the_seed() {
+    // No seed exists here; a refusal of `input` proves the seed was never reached.
+    let config = ConfigFixture::new();
+    for purpose in [Purpose::Activate, Purpose::Revoke] {
+        let verb = Operation::Sign(purpose).word();
+        let with_newline = [padded(purpose, LIMIT), b"\n".to_vec()].concat();
+        for data in [with_newline, padded(purpose, LIMIT + 1)] {
+            assert_eq!(data.len(), LIMIT + 1);
+            let host = TestHost::new(&config.dir);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let reader = Budget { data, at: 0 };
+            let code = sign_command(purpose, &host, reader, &mut out, &mut err);
+            refused(&Run { code, out, err }, verb, "input");
+            assert!(!host.opened.get());
+        }
+        // Exactly the limit, with or without the newline, passes the reader.
+        let exact = [padded(purpose, LIMIT - 1), b"\n".to_vec()].concat();
+        for data in [exact, padded(purpose, LIMIT)] {
+            assert_eq!(data.len(), LIMIT);
+            assert!(read_payload(Cursor::new(data)).is_some());
+        }
+    }
+    // The largest signable payload fills the control envelope exactly.
+    let config = seeded(SEED);
+    for purpose in [Purpose::Activate, Purpose::Revoke] {
+        let largest = LIMIT - wire(purpose, "", &"0".repeat(128)).len();
+        let payload = padded(purpose, largest);
+        let input = [payload.clone(), b"\n".to_vec()].concat();
+        let signature = signature(&run_sign(purpose, &TestHost::new(&config.dir), &input));
+        let payload = String::from_utf8(payload).unwrap();
+        assert_eq!(wire(purpose, &payload, &signature).len(), LIMIT);
+        assert!(verifies(purpose, &payload, &signature, &public(SEED)));
+        let host = TestHost::new(&config.dir);
+        let run = run_sign(purpose, &host, &padded(purpose, largest + 1));
+        refused(&run, Operation::Sign(purpose).word(), "input");
+        assert!(!host.opened.get());
+    }
+}
+
 #[test]
 fn malformed_or_oversized_inputs_refuse_before_the_seed_opens() {
     let config = seeded(SEED);
