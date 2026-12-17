@@ -46,7 +46,11 @@ matched-generation upgrade rule. Later on 2026-12-16 the owner approved
 [Option E11-A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16), which sizes the
 `LH-07`/`LH-08` TEST VM at 4 vCPU / 4 GiB and keeps the 16 GiB owner reserve, and
 [E10-Backup](#legacy-retirement-backup--e10-backup-2026-12-16), which settles how the legacy
-installation is backed up, cleared and rolled back.
+installation is backed up, cleared and rolled back. On 2026-12-17 the owner approved
+[Decision 1A](#decision-1a-addendum-2026-12-17-owner-approved-split-pre-p3-readiness-from-live-test-vm-admission),
+which splits pre-P3 readiness from live TEST VM admission, and
+[Decision B03 → 3A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16), which sizes the
+shipping-trace guest at 1 vCPU / 8 GiB.
 
 ## Decision
 
@@ -1418,8 +1422,10 @@ Sentinel's host memory while preserving the owner reserve. This replaces the ear
 8 vCPU / 32 GiB pin in [Acceptance](#acceptance). It is unrelated to the
 [Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16).
 *Amended 2026-12-16:* [Option E11-A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
-resizes the `LH-07`/`LH-08` TEST VM to 4 vCPU / 4 GiB. The shipping-trace guest stays at
-4 vCPU / 8 GiB.
+resizes the `LH-07`/`LH-08` TEST VM to 4 vCPU / 4 GiB.
+*Amended 2026-12-17:* [Decision B03 → 3A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
+sizes the shipping-trace guest at **1 vCPU / 8 GiB**. The qualification guest of
+[Acceptance](#acceptance) stays at 4 vCPU / 8 GiB.
 
 - **Unchanged.** Linux 6.18, `systemd 262.1-1-arch`, `filesystem 2025.10.12-1`,
   `LANG=en_US.UTF-8`, the closed
@@ -1448,8 +1454,12 @@ Dylan decided on 2026-12-16 (**Option E11-A**):
 - **Size the live Sentinel `LH-07`/`LH-08` TEST VM at 4 vCPU / 4 GiB RAM.** This replaces
   the TEST VM half of [Option 2-A](#sentinel-guest-sizing--option-2-a-2026-12-16).
 - **The outside-guest shipping trace guest of the
-  [Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16) stays
-  4 vCPU / 8 GiB.** It runs before TEST opens and stops at P3.
+  [Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16) is
+  1 vCPU / 8 GiB.** It runs before TEST opens and stops at P3. *Amended 2026-12-17
+  (Dylan, **Decision B03 → 3A**):* this replaces 4 vCPU / 8 GiB and matches the
+  single-vCPU TCG and gdbstub observer in
+  [`tools/shipping_trace`](../../tools/shipping_trace/README.md). The live TEST VM remains
+  **4 vCPU / 4 GiB**.
 - **Pre-card check, without root.** Before the Step 6 card sequence starts, verify
   `MemAvailable >= 4 GiB + host and VM overhead + 16 GiB`. If it is not met, abort.
 
@@ -1473,6 +1483,36 @@ has at least 3 GiB after subtracting 16 GiB. An 8 GiB guest still cannot meet it
 that need VM admission inside that guest stay unpassed. The live sizes, the pre-card check
 and the fixed admission path are **unverified on real hardware**. This decision grants no
 authority to run anything on Sentinel and no root authority.
+
+###### Decision 1A Addendum (2026-12-17, owner-approved): Split pre-P3 readiness from live TEST VM admission
+
+Dylan approved **Decision 1A** on 2026-12-17. It is unrelated to decision 1A of the
+[2026-12-14 security gate](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution).
+It resolves two Step 5 findings: the pre-P3 capacity conflict under the
+*trace before record* note of the
+[Step 5 gate](#step-5-shipping-credential-history-gate-option-2-2026-12-16), and a
+cold-start deadlock between the single-use P0 activation connection and the 10-minute
+idle requirement.
+
+- **Split readiness.** Pre-P3 storage and golden readiness is decoupled from live TEST VM
+  admission. Pre-P3 readiness admits no VM.
+- **Sampler before P0.** The logind inactivity sampler starts **before** P0 is consumed,
+  so no single-use P0 activation connection is spent before idle matures.
+- **Admission is unchanged.** The full [`VmPolicy`](../../crates/arxd/src/vm/policy.rs)
+  (16 GiB owner RAM reserve, CPU halving and 10-minute logind idle) is enforced on every
+  TEST VM create and start. There is no trace-only weakening.
+- **No new privilege.** The decision grants no privilege and changes no security boundary.
+  `arxd`'s effective capabilities stay within `0xc1` and its bounding set is unchanged, it
+  gains no `CAP_DAC_*`, and the fix for Step 5 finding B08 reuses only the existing
+  authenticated writer grant.
+
+A fix that needs more than this, such as a new privilege, a new grant path or a changed
+security boundary, stops and returns to Dylan. This addendum records the decision and is
+not evidence that the code implements it. It does not change the
+[Acceptance](#acceptance) RAM assertion inside the 8 GiB qualification guest. All installed
+Linux, Sentinel, KVM, fs-verity, cgroup v2, systemd, logind, `LH-07` and `LH-08` paths
+remain **unverified on real hardware**. This decision grants no authority to run anything
+on Sentinel and no root authority.
 
 ###### One-time legacy pre-D2-2 retirement — E10 (2026-12-16)
 
@@ -2282,6 +2322,10 @@ specified host was a GitHub-hosted Ubuntu 24.04 x64 larger runner (16 vCPU / 64 
 QEMU system emulation; stock `ubuntu-24.04` was too small for the guest as then sized. Pin
 the Arch guest to **4 vCPU and 8 GiB RAM** (`-smp 4 -m 8G`) and Linux 6.18
 ([Option 2-A, 2026-12-16](#sentinel-guest-sizing--option-2-a-2026-12-16)).
+*Amended 2026-12-17:* the shipping-trace run is the exception at **1 vCPU and 8 GiB**
+(`-smp 1 -m 8G`,
+[Decision B03 → 3A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16)). The other
+qualification rows keep 4 vCPU, because they assert at least 2 CPUs after halving.
 *Amended 2026-12-14:* the earlier pin named systemd v258
 as PID 1, which matches no row of the closed
 [two-profile systemd table](#two-profile-systemd-table-2026-12-14). The guest's own PID 1
