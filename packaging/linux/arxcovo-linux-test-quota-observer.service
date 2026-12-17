@@ -9,15 +9,16 @@ After=arxcovo-p0-manager.service
 [Service]
 Type=exec
 Slice=arxcovo.slice
+# ADR 0100: setpriv alone replaces the supplementary list with the claim GID.
 User=@OWNER_UID@
 Group=@OWNER_GID@
-SupplementaryGroups=@CLAIM_GID@
-CapabilityBoundingSet=
 NoNewPrivileges=yes
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP
 UMask=0077
 Environment=ARXCOVO_OBSERVER_SCOPE=@SCOPE@
 # The activation entry execs linux-test-quota-observer with P0's socketpair on stdin.
-ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-observer-activation
+ExecStart=!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ --groups=@CLAIM_GID@ --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/local/libexec/arxcovo/arxd linux-test-observer-activation
 StandardInput=null
 StandardOutput=null
 StandardError=journal

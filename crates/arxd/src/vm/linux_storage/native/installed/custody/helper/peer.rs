@@ -336,13 +336,25 @@ pub(super) fn read_invocation(file: File) -> Result<[u8; 16]> {
     Ok(id)
 }
 
+/// ADR 0100 post-exec attestation at writer and observer role entry, before
+/// any endpoint is used. The process and the calling thread must each show the
+/// owner in all four ID slots, exactly the one claim group, NNP and five zero
+/// capability sets. A leaked primary or NSS group fails closed.
 pub(super) fn current_writer() -> Result<((u32, u32), u32)> {
-    let status = proc_text("/proc/thread-self/status")?;
     let owner = (
         rustix::process::getuid().as_raw(),
         rustix::process::getgid().as_raw(),
     );
-    let gid = exactly(&status, "Groups:")
+    let process = attest_writer(&proc_text("/proc/self/status")?, owner)?;
+    ensure!(
+        attest_writer(&proc_text("/proc/thread-self/status")?, owner)? == process,
+        UNCONFIRMED
+    );
+    Ok(process)
+}
+
+fn attest_writer(status: &str, owner: (u32, u32)) -> Result<((u32, u32), u32)> {
+    let gid = exactly(status, "Groups:")
         .and_then(|value| value.parse().ok())
         .ok_or(UNCONFIRMED)?;
     ensure!(
@@ -350,7 +362,7 @@ pub(super) fn current_writer() -> Result<((u32, u32), u32)> {
             && owner.1 != 0
             && gid != 0
             && gid != owner.1
-            && writer_credentials(&status, owner, gid),
+            && writer_credentials(status, owner, gid),
         UNCONFIRMED
     );
     Ok((owner, gid))
@@ -579,5 +591,83 @@ mod tests {
             "CapBnd:\t0000000000000100"
         )));
         assert!(!matches(&format!("{valid}Groups: 1600\n")));
+    }
+
+    /// The setpriv launch must leave exactly `[claim_gid]`. systemd's own
+    /// group setup would add the primary GID and any NSS memberships.
+    #[test]
+    fn role_entry_attests_exactly_the_claim_group_after_setpriv() {
+        const OWNER: (u32, u32) = (1000, 1001);
+        let status = |groups: &str| {
+            format!(
+                "Name:\tarxd\nUid:\t1000\t1000\t1000\t1000\nGid:\t1001\t1001\t1001\t1001\n\
+                 FDSize:\t64\nGroups:\t{groups}\nNoNewPrivs:\t1\nSeccomp:\t0\n\
+                 CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n\
+                 CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n\
+                 CapAmb:\t0000000000000000\n"
+            )
+        };
+        // (a) The exact singleton succeeds, with the kernel's trailing space.
+        assert_eq!(
+            attest_writer(&status("1600 "), OWNER).unwrap(),
+            (OWNER, 1600)
+        );
+        assert_eq!(
+            attest_writer(&status("1600"), OWNER).unwrap(),
+            (OWNER, 1600)
+        );
+        for groups in [
+            // (b) Leaked primary GID, in either kernel order.
+            "1600 1001 ",
+            "1001 1600 ",
+            // (c) An extra NSS membership.
+            "1600 4242 ",
+            "4242 1600 ",
+            // (d) Empty or missing claim group.
+            "",
+            " ",
+            // The primary GID alone, root, or a malformed list.
+            "1001 ",
+            "0 ",
+            "1600,4242",
+            "1600 1600 ",
+            "-1600",
+        ] {
+            assert!(attest_writer(&status(groups), OWNER).is_err(), "{groups:?}");
+        }
+        let valid = status("1600 ");
+        // (e) Any non-zero capability set or a missing NNP bit.
+        for cap in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+            for mask in ["0000000000000001", "00000000000001c0", "00000000000000c1"] {
+                let bad = valid.replace(
+                    &format!("{cap}:\t0000000000000000"),
+                    &format!("{cap}:\t{mask}"),
+                );
+                assert!(attest_writer(&bad, OWNER).is_err(), "{cap} {mask}");
+            }
+            let missing = valid.replace(&format!("{cap}:\t0000000000000000\n"), "");
+            assert!(attest_writer(&missing, OWNER).is_err(), "{cap} missing");
+        }
+        for (old, new) in [
+            ("NoNewPrivs:\t1", "NoNewPrivs:\t0"),
+            ("NoNewPrivs:\t1\n", ""),
+            // The transition still in progress: root IDs or a split slot.
+            ("Uid:\t1000\t1000\t1000\t1000", "Uid:\t0\t0\t0\t0"),
+            ("Uid:\t1000\t1000\t1000\t1000", "Uid:\t1000\t1000\t0\t1000"),
+            ("Gid:\t1001\t1001\t1001\t1001", "Gid:\t1001\t0\t1001\t1001"),
+            (
+                "Gid:\t1001\t1001\t1001\t1001",
+                "Gid:\t1600\t1600\t1600\t1600",
+            ),
+        ] {
+            assert!(
+                attest_writer(&valid.replace(old, new), OWNER).is_err(),
+                "{new}"
+            );
+        }
+        // Root or a zero primary GID is never a storage role owner.
+        assert!(attest_writer(&valid, (0, 1001)).is_err());
+        assert!(attest_writer(&valid, (1000, 0)).is_err());
+        assert!(attest_writer(&valid, (1000, 1600)).is_err());
     }
 }

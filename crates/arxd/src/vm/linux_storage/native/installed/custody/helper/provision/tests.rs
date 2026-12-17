@@ -358,23 +358,52 @@ fn packaged_activation_and_scope_templates_are_confined() {
     ] {
         assert!(BRIDGE.lines().any(|line| line == field));
     }
-    for unit in [OBSERVER, WRITER] {
+    // ADR 0100: only the manager-started setpriv replaces the kernel group
+    // list. systemd's own group setup would add the primary and NSS groups.
+    const SETPRIV: &str = "ExecStart=!/usr/bin/setpriv --reuid=@OWNER_UID@ \
+        --regid=@OWNER_GID@ --groups=@CLAIM_GID@ --inh-caps=-all --ambient-caps=-all \
+        --bounding-set=-all --no-new-privs -- /usr/local/libexec/arxcovo/arxd ";
+    for (unit, entry) in [
+        (OBSERVER, "linux-test-observer-activation"),
+        (WRITER, "linux-test-writer-helper"),
+    ] {
         for field in [
             "User=@OWNER_UID@",
             "Group=@OWNER_GID@",
-            "SupplementaryGroups=@CLAIM_GID@",
-            "CapabilityBoundingSet=",
             "NoNewPrivileges=yes",
+            "AmbientCapabilities=",
+            "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP",
             "Restart=no",
             "Slice=arxcovo.slice",
+            "StandardInput=null",
         ] {
-            assert!(unit.lines().any(|line| line == field));
+            assert_eq!(unit.lines().filter(|line| *line == field).count(), 1);
         }
+        let starts: Vec<_> = unit
+            .lines()
+            .filter(|line| line.starts_with("Exec"))
+            .collect();
+        assert_eq!(starts, [format!("{SETPRIV}{entry}")]);
+        for refused in [
+            "SupplementaryGroups",
+            "CapabilityBoundingSet=\n",
+            "DynamicUser",
+            "PermissionsStartOnly",
+            "+/",
+            "!!",
+            "@ROLE_ENTRY@",
+            "@GROUP_OPTION@",
+        ] {
+            assert!(!unit.contains(refused), "{refused}");
+        }
+        assert_eq!(
+            unit.lines()
+                .filter(|line| line.starts_with("CapabilityBoundingSet=")
+                    || line.starts_with("AmbientCapabilities="))
+                .count(),
+            2
+        );
     }
     assert!(OBSERVER.contains("Environment=ARXCOVO_OBSERVER_SCOPE=@SCOPE@"));
     assert!(WRITER.contains("Environment=ARXCOVO_WRITER_SCOPE=@SCOPE@"));
-    assert!(
-        OBSERVER
-            .contains("ExecStart=/usr/local/libexec/arxcovo/arxd linux-test-observer-activation")
-    );
 }
