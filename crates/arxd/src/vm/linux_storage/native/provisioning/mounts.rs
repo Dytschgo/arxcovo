@@ -500,6 +500,10 @@ mod tests {
         assert!(checked().is_ok());
         std::fs::File::create(temp.path().join("other")).unwrap();
         assert!(checked().is_err());
+        // The retired `/srv/outer/guest-observe` anchor is a third entry too.
+        std::fs::remove_file(temp.path().join("other")).unwrap();
+        std::fs::create_dir(temp.path().join("guest-observe")).unwrap();
+        assert!(checked().is_err());
     }
 
     #[test]

@@ -25,7 +25,8 @@ masked = ("/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue")
 readonly = ("/", "/dev", "/run", "/etc", "/var", "/var/lib", root,
             "/etc/arxcovo", "/run/arxcovo", "/run/arxcovo/installed",
             "/run/arxcovo/installed/guest-export", "/usr/lib/arxcovo/test-assets",
-            "/srv", "/srv/test/guest-observe", "/srv/outer/guest-observe")
+            "/srv", "/srv/arxcovo-guest-observe",
+            "/srv/arxcovo-guest-observe/outer", "/srv/arxcovo-guest-observe/workspace")
 for parent in (*masked, *readonly):
     path = Path(parent) / "arxcovo-denied"
     try:
