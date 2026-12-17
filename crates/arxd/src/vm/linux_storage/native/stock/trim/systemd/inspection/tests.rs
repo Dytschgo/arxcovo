@@ -34,16 +34,45 @@ impl Fixture<'_> {
             },
             &|properties, unit| {
                 let raw = self.units.get(unit).ok_or(UNKNOWN)?;
-                Ok(raw
+                let mut values = raw
                     .lines()
                     .filter(|line| {
                         line.split_once('=')
                             .is_some_and(|(key, _)| properties.split(',').any(|p| p == key))
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n"))
+                    .collect::<Vec<_>>();
+                let empty: Vec<_> = properties
+                    .split(',')
+                    .filter(|key| key.starts_with("Exec") && unit.ends_with(".service"))
+                    .filter(|key| !values.iter().any(|v| v.starts_with(&format!("{key}="))))
+                    .map(|key| format!("{key}="))
+                    .collect();
+                values.extend(empty.iter().map(String::as_str));
+                Ok(values.join("\n"))
             },
-            &prove,
+            &|id, commands| {
+                // Fixtures use the short display form. Production verifies
+                // the original typed argv, covered by the bus tests.
+                for &(key, value) in commands {
+                    for entry in value.split(" } ; ").filter(|s| !s.is_empty()) {
+                        let (path, argv) = entry
+                            .strip_prefix("{ path=")
+                            .and_then(|s| s.split_once(" ; argv[]="))
+                            .ok_or(UNKNOWN)?;
+                        let argv = argv
+                            .trim_end_matches(" }")
+                            .strip_suffix(" ;")
+                            .ok_or(UNKNOWN)?;
+                        let args: Vec<_> = if path == "/bin/sh" {
+                            argv.splitn(3, ' ').collect()
+                        } else {
+                            argv.split_ascii_whitespace().collect()
+                        };
+                        super::super::properties::timer_command(id, key, path, &args)?;
+                    }
+                }
+                prove(id, &commands.iter().map(|p| p.0).collect::<Vec<_>>())
+            },
             WORKSPACE,
         )
     }
@@ -52,6 +81,7 @@ impl Fixture<'_> {
 fn unit(id: &str, aliases: &str, extra: &str) -> String {
     format!(
         "Id={id}\nNames={aliases}\nLoadState=loaded\nNeedDaemonReload=no\n\
+        FragmentPath=/usr/lib/systemd/system/{id}\nActiveState=inactive\nDefaultDependencies=yes\n\
         DropInPaths=\nWants=\nRequires=\nBindsTo=\nUpholds=\nOnFailure=\nOnSuccess=\n\
         Conflicts=\nConflictedBy=\nRequiredBy=\nRequisiteOf=\nBoundBy=\nConsistsOf=\nPropagatesStopTo=\n{extra}"
     )
@@ -87,6 +117,8 @@ fn ordinary_enabled_services_pass_without_timer_executable_proof() {
         "{ path=/usr/bin/fstrim ; argv[]=/usr/bin/fstrim -a ; }",
         "{ path=/usr/bin/sh ; argv[]=/usr/bin/sh -c fstrim ; }",
         "{ path=/opt/storage ; argv[]=/opt/storage --discard /var/lib/arxcovo/test-volume ; }",
+        "{ path=/opt/storage ; argv[]=/opt/storage --discard --all ; }",
+        "{ path=/usr/bin/trim ; argv[]=/usr/bin/trim --all ; }",
     ] {
         let mut fixture = stock_services();
         let service = unit(
@@ -224,6 +256,195 @@ fn rejects_explicit_trim_across_reload_commands() {
     }
 }
 
+fn arch_timers() -> Fixture<'static> {
+    let mut fixture = stock_services();
+    fixture.enabled = "man-db.timer enabled enabled\n";
+    fixture.active = "systemd-tmpfiles-clean.timer loaded active waiting\n\
+        shadow.timer loaded active waiting\nman-db.timer loaded active waiting\n";
+    for (timer, service, commands) in [
+        (
+            "systemd-tmpfiles-clean.timer",
+            "systemd-tmpfiles-clean.service",
+            "{ path=systemd-tmpfiles ; argv[]=systemd-tmpfiles --clean ; }",
+        ),
+        (
+            "shadow.timer",
+            "shadow.service",
+            "{ path=/bin/sh ; argv[]=/bin/sh -c /usr/bin/pwck -qr || r=1; /usr/bin/grpck -r && exit $r ; }",
+        ),
+        (
+            "man-db.timer",
+            "man-db.service",
+            "{ path=/usr/bin/install ; argv[]=/usr/bin/install -d -o root -g root -m 0755 /var/cache/man ; } ; \
+             { path=/usr/bin/mandb ; argv[]=/usr/bin/mandb --quiet ; }",
+        ),
+    ] {
+        let timer_data = unit(
+            timer,
+            timer,
+            &format!("Unit=\nTriggers={service}\nTriggeredBy=\n"),
+        )
+        .replace("ActiveState=inactive", "ActiveState=active")
+        .replace("Requires=\n", "Requires=sysinit.target\n")
+        .replace("Conflicts=\n", "Conflicts=shutdown.target\n");
+        fixture.units.insert(timer, timer_data);
+        let service_data = unit(
+            service,
+            service,
+            &format!("Triggers=\nTriggeredBy={timer}\nExecStart={commands}\n"),
+        );
+        let service_data = if service == "systemd-tmpfiles-clean.service" {
+            service_data
+                .replace("DefaultDependencies=yes", "DefaultDependencies=no")
+                .replace(
+                    "Conflicts=\n",
+                    "Conflicts=shutdown.target initrd-switch-root.target\n",
+                )
+        } else {
+            service_data
+                .replace(
+                    "Requires=\n",
+                    "Requires=sysinit.target system.slice -.mount\n",
+                )
+                .replace("Wants=\n", "Wants=tmp.mount\n")
+                .replace("Conflicts=\n", "Conflicts=shutdown.target\n")
+        };
+        fixture.units.insert(service, service_data);
+    }
+    for name in ["shutdown.target", "initrd-switch-root.target"] {
+        fixture
+            .units
+            .insert(name, unit(name, name, "Triggers=\nTriggeredBy=\n"));
+    }
+    for name in ["system.slice", "-.mount", "tmp.mount"] {
+        fixture.units.insert(
+            name,
+            unit(name, name, "Triggers=\nTriggeredBy=\n")
+                .replace("ActiveState=inactive", "ActiveState=active")
+                .replace("Requires=\n", "Requires=unrelated.target\n"),
+        );
+    }
+    let slice = fixture.units.get_mut("system.slice").unwrap();
+    *slice = slice.replace(
+        "RequiredBy=\n",
+        "RequiredBy=fstrim.service man-db.service\n",
+    );
+    fixture
+}
+
+#[test]
+fn arch_timers_check_effective_commands_without_restarting_base_units() {
+    let fixture = arch_timers();
+    let snapshot = fixture.run(|_, _| Ok(())).unwrap();
+    for name in [
+        "systemd-tmpfiles-clean.service",
+        "shadow.service",
+        "man-db.service",
+    ] {
+        assert!(snapshot.units.contains_key(name));
+    }
+    assert!(!snapshot.units.contains_key("sysinit.target"));
+    assert!(!snapshot.units.contains_key("unrelated.target"));
+
+    for (name, from, to) in [
+        (
+            "man-db.service",
+            "DefaultDependencies=yes",
+            "DefaultDependencies=no",
+        ),
+        (
+            "man-db.service",
+            "Wants=tmp.mount",
+            "Wants=tmp.mount missing.service",
+        ),
+        (
+            "man-db.service",
+            "ActiveState=inactive",
+            "ActiveState=unknown",
+        ),
+        ("tmp.mount", "ActiveState=active", "ActiveState=inactive"),
+        (
+            "shadow.service",
+            "FragmentPath=/usr/lib/systemd/system/shadow.service",
+            "FragmentPath=",
+        ),
+        (
+            "shadow.service",
+            "NeedDaemonReload=no",
+            "NeedDaemonReload=yes",
+        ),
+        ("shadow.service", "exit $r", "exit $r; /opt/extra"),
+        ("man-db.service", "--quiet", "--quiet --all"),
+    ] {
+        let mut fixture = arch_timers();
+        let raw = fixture.units.get_mut(name).unwrap();
+        *raw = raw.replace(from, to);
+        assert!(fixture.run(|_, _| Ok(())).is_err(), "{name} {to}");
+    }
+}
+
+#[test]
+fn active_timers_still_resolve_the_trigger_and_reject_wrappers_and_trim() {
+    for (path, arguments) in [
+        ("/usr/bin/fstrim", "--all"),
+        ("/usr/bin/sh", "-c /opt/maintenance"),
+        ("/opt/maintenance", ""),
+        ("/usr/bin/env", "systemd-tmpfiles --clean"),
+        ("/usr/bin/discard", "--all"),
+        ("/opt/storage", "--trim /var/lib/arxcovo/test-volume"),
+    ] {
+        let mut fixture = arch_timers();
+        let raw = fixture
+            .units
+            .get_mut("systemd-tmpfiles-clean.service")
+            .unwrap();
+        *raw = raw.replace(
+            "path=systemd-tmpfiles ; argv[]=systemd-tmpfiles --clean",
+            &format!("path={path} ; argv[]={path} {arguments}"),
+        );
+        assert!(fixture.run(|_, _| Ok(())).is_err(), "{path}");
+    }
+    let mut fixture = arch_timers();
+    fixture.units.remove("man-db.service");
+    assert!(fixture.run(|_, _| Ok(())).is_err());
+    let mut fixture = arch_timers();
+    let timer = fixture.units.get_mut("man-db.timer").unwrap();
+    *timer = timer.replace(
+        "Unit=\nTriggers=man-db.service",
+        "Unit=fstrim.service\nTriggers=fstrim.service",
+    );
+    assert!(fixture.run(|_, _| Ok(())).is_err());
+}
+
+#[test]
+fn newly_started_dependencies_must_have_transparent_commands() {
+    let mut fixture = arch_timers();
+    let service = fixture.units.get_mut("man-db.service").unwrap();
+    *service = service.replace("Wants=tmp.mount", "Wants=extra.service");
+    let extra = unit(
+        "extra.service",
+        "extra.service",
+        "Triggers=\nTriggeredBy=\nExecStart={ path=/usr/bin/systemd-tmpfiles ; argv[]=/usr/bin/systemd-tmpfiles --clean ; }\n",
+    );
+    fixture.units.insert("extra.service", extra.clone());
+    assert!(fixture.run(|_, _| Ok(())).is_ok());
+    let opaque = extra.replace("/usr/bin/systemd-tmpfiles", "/opt/task");
+    fixture.units.insert("extra.service", opaque.clone());
+    assert!(fixture.run(|_, _| Ok(())).is_err());
+    fixture.units.insert(
+        "extra.service",
+        opaque.replace("ActiveState=inactive", "ActiveState=active"),
+    );
+    assert!(fixture.run(|_, _| Ok(())).is_ok());
+    fixture.units.insert(
+        "extra.service",
+        extra
+            .replace("/usr/bin/systemd-tmpfiles", "/opt/storage")
+            .replace("--clean", "--discard --all"),
+    );
+    assert!(fixture.run(|_, _| Ok(())).is_err());
+}
+
 fn scheduled_fixture(active: &'static str, jobs: &'static str, service: &str) -> Fixture<'static> {
     let mut fixture = stock_services();
     fixture.active = active;
@@ -243,7 +464,7 @@ fn scheduled_fixture(active: &'static str, jobs: &'static str, service: &str) ->
                 "sweep.service",
                 "sweep.service timer-alias.service",
                 &format!(
-                    "Triggers=\nTriggeredBy=sweep.timer\nRemainAfterExit=yes\nStopWhenUnneeded=no\n\
+                    "Triggers=\nTriggeredBy=sweep.timer\n\
                     ExecStop={{ path=/usr/bin/true ; argv[]=/usr/bin/true ; }}\n{service}"
                 ),
             ),
@@ -320,7 +541,7 @@ fn proves_the_timer_dependency_closure_even_for_disabled_units() {
         let collector = unit(
             "collect.service",
             "collect.service",
-            "Triggers=\nTriggeredBy=\nRemainAfterExit=yes\nStopWhenUnneeded=no\n",
+            "Triggers=\nTriggeredBy=\n",
         );
         assert!(
             fixture.run(|_, _| Ok(())).is_err(),
@@ -448,11 +669,8 @@ fn shutdown_conflicts_allow_only_verified_inactive_stock_trim_units() {
     );
     let stock_units = ["fstrim.timer", "fstrim.service"];
     let state = |id, file, active| {
-        unit(
-            id,
-            id,
-            &format!("UnitFileState={file}\nActiveState={active}\n"),
-        )
+        unit(id, id, &format!("UnitFileState={file}\n"))
+            .replace("ActiveState=inactive", &format!("ActiveState={active}"))
     };
     for id in stock_units {
         fixture.units.insert(id, state(id, "disabled", "inactive"));

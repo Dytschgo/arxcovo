@@ -8,8 +8,8 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 const PROPERTIES: &str = concat!(
-    "Id,Names,LoadState,NeedDaemonReload,DropInPaths,Unit,Triggers,TriggeredBy,",
-    "Wants,Requires,BindsTo,Upholds,OnSuccess,OnFailure,RemainAfterExit,StopWhenUnneeded,",
+    "Id,Names,LoadState,ActiveState,DefaultDependencies,NeedDaemonReload,FragmentPath,",
+    "DropInPaths,Unit,Triggers,TriggeredBy,Wants,Requires,BindsTo,Upholds,OnSuccess,OnFailure,",
     "Conflicts,ConflictedBy,RequiredBy,RequisiteOf,BoundBy,ConsistsOf,PropagatesStopTo,",
     "ExecStart,ExecCondition,ExecStartPre,ExecStartPost,ExecReload,ExecReloadPost,",
     "ExecStop,ExecStopPost",
@@ -21,6 +21,7 @@ const ACTIVATION_COMMANDS: &[&str] = &[
     "ExecStartPost",
     "ExecReload",
     "ExecReloadPost",
+    "ExecStop",
     "ExecStopPost",
 ];
 const STOP_COMMANDS: &[&str] = &["ExecStop", "ExecStopPost"];
@@ -65,7 +66,7 @@ pub(in crate::vm::linux_storage::native::stock::trim) struct Snapshot {
 pub(super) fn observe(
     query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
     show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
-    no_timer_commands: &impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
+    verify_commands: &impl Fn(&str, &[(&str, &str)]) -> Result<(), NativeRefusal>,
     workspace: &[u8],
 ) -> Result<Snapshot, NativeRefusal> {
     let workspace = std::str::from_utf8(workspace).map_err(|_| UNKNOWN)?;
@@ -99,7 +100,7 @@ pub(super) fn observe(
             }
         }
     }
-    inspect_activations(&mut units, show, no_timer_commands, timers, workspace)?;
+    inspect_activations(&mut units, show, verify_commands, timers, workspace)?;
     for unit in &configured {
         read_unit(&mut units, show, unit, workspace)?;
     }
@@ -116,7 +117,7 @@ pub(super) fn observe(
 fn inspect_activations(
     units: &mut InventoryRows,
     show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
-    no_timer_commands: &impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
+    verify_commands: &impl Fn(&str, &[(&str, &str)]) -> Result<(), NativeRefusal>,
     timers: BTreeSet<String>,
     workspace: &str,
 ) -> Result<(), NativeRefusal> {
@@ -135,6 +136,15 @@ fn inspect_activations(
         let timer = (job == Job::Start && unit_name(&name, ".timer"))
             .then(|| timer_target(&unit))
             .transpose()?;
+        let active = job == Job::Start && unit.required("ActiveState")? == "active";
+        let defaults = job == Job::Start
+            && (timer.is_some() || name.ends_with(".service"))
+            && unit.required("DefaultDependencies")? == "yes";
+        // An active timer can still fire. An already running dependency
+        // does not start again, so avoid traversing its own transaction.
+        if active && timer.is_none() {
+            continue;
+        }
         // Starting one side of a conflict stops the other. Stopping that unit
         // can propagate the stop or activate its completion units.
         let (start, stop) = match job {
@@ -147,11 +157,24 @@ fn inspect_activations(
             (Job::Stop, stop),
         ] {
             for &property in properties {
+                if active && property != "Triggers" {
+                    continue;
+                }
                 let value = match (&timer, property) {
                     (Some((target, _)), "Triggers") => target,
                     _ => unit.required(property)?,
                 };
                 for dependency in value.split_ascii_whitespace() {
+                    // PID 1 merges these default edges into the ordinary
+                    // dependency arrays. Never skip other Requires or Wants.
+                    if defaults
+                        && matches!(
+                            (property, dependency),
+                            ("Requires", "sysinit.target") | ("Conflicts", "shutdown.target")
+                        )
+                    {
+                        continue;
+                    }
                     let next = (effect, dependency.to_owned());
                     if !inspected.contains(&next) {
                         pending.insert(next);
@@ -172,8 +195,11 @@ fn inspect_activations(
             {
                 return Err(UNKNOWN);
             }
+            if service.required("ActiveState")? == "active" {
+                service.verify(Job::Start, verify_commands)?;
+            }
         } else if unit_name(&name, ".service") {
-            require_commandless(&unit, job, no_timer_commands)?;
+            unit.verify(job, verify_commands)?;
         } else if !(unit_name(&name, ".target")
             || (job == Job::Start && unit_name(&name, ".slice"))
             || (job == Job::Stop && unit_name(&name, ".timer")))
@@ -203,32 +229,6 @@ fn timer_target(timer: &Unit<'_>) -> Result<(String, String), NativeRefusal> {
         return Err(UNKNOWN);
     }
     Ok((target_name, trigger_name))
-}
-
-fn require_commandless(
-    service: &Unit<'_>,
-    job: Job,
-    no_timer_commands: &impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
-) -> Result<(), NativeRefusal> {
-    let commands = match job {
-        Job::Start => {
-            if service.required("RemainAfterExit")? != "yes"
-                || service.required("StopWhenUnneeded")? != "no"
-            {
-                return Err(UNKNOWN);
-            }
-            ACTIVATION_COMMANDS
-        }
-        Job::Stop => STOP_COMMANDS,
-    };
-    if service
-        .properties
-        .iter()
-        .any(|(name, value)| commands.contains(name) && !value.is_empty())
-    {
-        return Err(UNKNOWN);
-    }
-    no_timer_commands(service.required("Id")?, commands)
 }
 
 fn read_stock_stop<'a>(
@@ -305,18 +305,21 @@ impl<'a> Unit<'a> {
             if !PROPERTIES.split(',').any(|name| name == key) {
                 return Err(UNKNOWN);
             }
-            if ACTIVATION_COMMANDS.contains(&key) || STOP_COMMANDS.contains(&key) {
+            if ACTIVATION_COMMANDS.contains(&key) {
                 // The manager resolves executable paths and applies drop-ins
                 // before reporting these effective command arrays.
                 check_commands(value, workspace)?;
-            } else if CONFLICT_DEPENDENCIES.contains(&key) {
+            } else if CONFLICT_DEPENDENCIES.contains(&key) || STOP_DEPENDENCIES.contains(&key) {
+                // An active system.slice can list the inactive fstrim.service
+                // in RequiredBy. A reverse stop edge never starts that service.
+                // If actually traversed, read_stock_stop checks its state.
                 if value
                     .split_ascii_whitespace()
                     .any(|name| explicit_trim(name) && !TRIM_UNITS.contains(&name))
                 {
                     return Err(UNKNOWN);
                 }
-            } else if key != "DropInPaths" && explicit_trim(value) {
+            } else if !matches!(key, "DropInPaths" | "FragmentPath") && explicit_trim(value) {
                 return Err(UNKNOWN);
             }
             properties.push((key, value));
@@ -330,11 +333,22 @@ impl<'a> Unit<'a> {
             || names.iter().any(|name| !same_unit_type(name, suffix))
             || unit.required("LoadState")? != "loaded"
             || unit.required("NeedDaemonReload")? != "no"
+            || !matches!(unit.required("DefaultDependencies")?, "yes" | "no")
+            || !matches!(
+                unit.required("ActiveState")?,
+                "active" | "inactive" | "activating" | "deactivating" | "reloading" | "failed"
+            )
         {
             return Err(UNKNOWN);
         }
-        // Require the effective unit metadata, even for a unit without exec
-        // commands. Command arrays in textual show output can be absent.
+        // The manager can synthesize slices and mount units without a fragment.
+        if (requested.ends_with(".timer")
+            || requested.ends_with(".service")
+            || requested.ends_with(".target"))
+            && !unit.required("FragmentPath")?.starts_with('/')
+        {
+            return Err(UNKNOWN);
+        }
         unit.required("DropInPaths")?;
         unit.required("TriggeredBy")?;
         for name in ACTIVATION_DEPENDENCIES
@@ -346,6 +360,22 @@ impl<'a> Unit<'a> {
             unit.required(name)?;
         }
         Ok(unit)
+    }
+
+    fn verify(
+        &self,
+        job: Job,
+        verify_commands: &impl Fn(&str, &[(&str, &str)]) -> Result<(), NativeRefusal>,
+    ) -> Result<(), NativeRefusal> {
+        let keys = match job {
+            Job::Start => ACTIVATION_COMMANDS,
+            Job::Stop => STOP_COMMANDS,
+        };
+        let commands = keys
+            .iter()
+            .map(|&key| Ok((key, self.required(key)?)))
+            .collect::<Result<Vec<_>, NativeRefusal>>()?;
+        verify_commands(self.required("Id")?, &commands)
     }
 
     fn required(&self, key: &str) -> Result<&'a str, NativeRefusal> {
@@ -383,7 +413,9 @@ fn check_commands(value: &str, workspace: &str) -> Result<(), NativeRefusal> {
         let (path, argv) = command.split_once(" ; argv[]=").ok_or(UNKNOWN)?;
         if path.is_empty()
             || explicit_trim(command)
-            || (command.contains(workspace) && trim_command(path, argv))
+            || ((command.contains(workspace)
+                || argv.split_ascii_whitespace().any(|arg| arg == "--all"))
+                && trim_command(path, argv))
         {
             return Err(UNKNOWN);
         }
@@ -471,7 +503,7 @@ pub(super) fn valid_unit(unit: &str) -> bool {
         ".swap",
         ".device",
     ];
-    SUFFIXES.into_iter().any(|suffix| unit_name(unit, suffix))
+    unit == "-.mount" || SUFFIXES.into_iter().any(|suffix| unit_name(unit, suffix))
 }
 
 fn enabled_units(output: &str) -> Result<InventoryRows, NativeRefusal> {
