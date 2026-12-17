@@ -4,7 +4,7 @@ Protection is installed. The installation and bootstrap plans below are historic
 
 ## Review and protection
 
-During the advisory period, [the main protection profile](../.github/main-protection.json) requires `verify (ubuntu-latest)`, `verify (windows-latest)`, and `verify (macos-latest)` from GitHub Actions App 15368, plus `agent-review` with no app pin. The profile also requires up-to-date branches, resolved conversations and linear history. Administrators are included, and force pushes and deletion are blocked. The `ci-time-budget` status remains visible on each evaluated PR head and is advisory until the first working v1 under the owner's 2026-11-25 decision. See [the post-v1 restoration item](ROADMAP.md#post-v1-roadmap).
+During the advisory period, [the main protection profile](../.github/main-protection.json) requires `verify (ubuntu-latest)` and `verify (windows-latest)` from GitHub Actions App 15368, plus `agent-review` with no app pin. `verify (macos-latest)` is no longer required; see [macOS runs on main only](#macos-runs-on-main-only). The profile also requires up-to-date branches, resolved conversations and linear history. Administrators are included, and force pushes and deletion are blocked. The `ci-time-budget` status remains visible on each evaluated PR head and is advisory until the first working v1 under the owner's 2026-11-25 decision. See [the post-v1 restoration item](ROADMAP.md#post-v1-roadmap).
 
 Initial installation uses the following commands after a real main CI baseline and independent review. The coordinator reads back the result and compares it with the profile.
 
@@ -18,6 +18,19 @@ gh api repos/Dytschgo/arxcovo --jq .allow_auto_merge
 These commands are instructions for activation; their presence is not evidence they ran.
 
 A PR is required with zero additional GitHub approving users: the same owner login cannot approve its own PR. An independent reviewer in a separate session must read the exact base/head diff, recheck the current SHA, publish the findings and post agent-review success or failure on that SHA. Follow the current reviewer routing in [AGENTS.md](../AGENTS.md). New commits require a new review. Existing owner credentials can publish this status; no new App is required. Do not include private T3 links in public review comments. See the ADR for the trust limitation of shared owner credentials.
+
+## macOS runs on main only
+
+Dylan decided on 2026-12-16 ([#1035](https://github.com/Dytschgo/arxcovo/pull/1035)) that the `macos-latest` legs of the `rust`, `ui` and `verify` jobs run only on a `push` to `refs/heads/main`. Pull requests run Ubuntu and Windows only. A macOS failure therefore appears after merge, not on the PR.
+
+Live branch protection on `main`, read back on 2026-12-17 with `gh api repos/Dytschgo/arxcovo/branches/main/protection`:
+
+```text
+strict: true
+checks: [{"context":"verify (ubuntu-latest)","app_id":15368},{"context":"verify (windows-latest)","app_id":15368},{"context":"agent-review","app_id":null}]
+```
+
+`verify (macos-latest)` is removed. The profile file records the unpinned `agent-review` as `app_id` `-1`, which GitHub reads back as `null`.
 
 ## Guarded auto-merge
 
@@ -150,6 +163,8 @@ reporting and conservative fallback; gates cannot be created before all workers
 finish. Fresh exact-source review and a normal new-head first attempt are needed.
 The held result is not retroactively credited; no speedup or PR182 release is
 established yet.
+
+Since 2026-12-16 only two `verify` contexts are protected, and pull requests have no macOS jobs ([macOS runs on main only](#macos-runs-on-main-only)). The text above records the 2026-11-18 proposal.
 
 ## Recovering a main CI budget measurement
 

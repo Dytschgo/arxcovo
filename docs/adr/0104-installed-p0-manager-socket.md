@@ -1,12 +1,15 @@
 # 0104 Installed P0 and writer-manager sockets
 
-Status: Proposed — ready for independent Astra ADR review (authorized by Dylan
-2026-12-16 D3: E4, E5 and WM-Direct)
+Status: **Accepted** (2026-12-16, per Dylan D3: E4, E5 and WM-Direct; independent
+Codex Astra ADR review PASS [`#1024`](https://github.com/Dytschgo/arxcovo/pull/1024)).
+Implemented in [`#1028`](https://github.com/Dytschgo/arxcovo/pull/1028),
+[`#1031`](https://github.com/Dytschgo/arxcovo/pull/1031) and
+[`#1033`](https://github.com/Dytschgo/arxcovo/pull/1033).
 
 Extends [ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md) and
-[ADR 0101](0101-limited-root-service-handshake.md). Nothing in this ADR is
-implemented. Installed Linux and Sentinel behavior is **unverified on real
-hardware**.
+[ADR 0101](0101-limited-root-service-handshake.md). The Problem section describes
+`main` before those PRs. Installed Linux, `systemd` and Sentinel behavior is
+**unverified on real hardware**.
 
 ## Problem
 
@@ -111,6 +114,25 @@ The writer manager no longer takes its supervisor channel from standard input,
 which is `/dev/null`. Its provisioning channel is unchanged and is supplied by
 the writer-manager activation artifact.
 
+**Handoff sockets (implementation note, [#1031](https://github.com/Dytschgo/arxcovo/pull/1031)).**
+The producers need two further handoffs. Both use locked, root-owned filesystem
+sockets, which replaced abstract-namespace listeners found in review: an abstract
+name has no owner, mode or ACL.
+
+| Handoff | Socket | Modes |
+| --- | --- | --- |
+| Writer provisioning relay | `/run/arxcovo/installed/writer-provision/provision.sock` | socket `0600` in a `0700 root:root` directory |
+| Quota observer, per scope | `/run/arxcovo/installed/observer/<scope>/handoff.sock` | socket `0660` in a `0710 root:<owner_gid>` directory, under a `0711 root:root` parent |
+
+The provisioning relay accepts under a deadline and discards foreign peers. The
+observer handoff is group-shared: a member of the owner's primary group can connect
+and delay an observer start, but cannot take it over, because P0 accepts only the
+pinned peer. To hand the per-scope directory and socket to that group, the P0 manager
+has one extra capability, `CAP_CHOWN`. Its `CapabilityBoundingSet` pin is `0x80005`
+(`CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`); the writer manager stays at
+`0x80004`. The `CAP_CHOWN` branch and the live systemd bounding sets are
+**unverified on real hardware**.
+
 ### Connecting
 
 On each socket `arxd`:
@@ -189,10 +211,17 @@ not the current main process of `arxd.service` gets nothing, whatever it holds.
 
 The installed bytes and the running process can differ. Three rules bind them.
 
-1. **Stop before replace.** The stage installer stops `arxd.service` and both
-   manager units and verifies each inactive with an empty cgroup. Only then does
-   it replace any manager binary or unit, reload systemd and start them again,
-   managers first. If a stop cannot be verified, it replaces nothing.
+1. **Stop before replace.** The package, or a separately authorized
+   [Path A](0088-homelab-agent-sudo-via-secret-cards.md) step, first stops
+   `arxd.service`, `arxcovo-p0-manager.service` and
+   `arxcovo-writer-manager.service`. No manager binary or unit is replaced
+   before that. The stage v4 installer
+   ([`install.rs`](../../crates/arxd/src/service/native/linux_test_selection/stage/install.rs),
+   [stage manifest](../../packaging/linux/test-private/stage-manifest.md)) does
+   not stop them. Before any write it verifies all three inactive and dead with
+   empty cgroups, and fails closed, changing nothing, if one is active or cannot
+   be verified. It then installs its units, reloads systemd, starts the managers
+   and then `arxd.service`, and binds the stage to that new invocation.
 2. **Declared at launch.** Each manager hashes its own mapped image at start and
    sends `STATUS=generation=<sha256>` in the same notification as `READY=1`.
    systemd holds that text for the live invocation only.

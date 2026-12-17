@@ -35,12 +35,18 @@ rejecting start preflight option S2. These two labels are unrelated to the 2026-
 capability options S1 and S2 above. On 2026-12-16 the owner approved
 [Option B03-1](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16):
 the single-use `launch.sock` is retired right after record 9, so a crash after P3 leaves
-only `actor.sock` behind. Also on 2026-12-16 the owner approved
+`actor.sock` behind, and also `facts.sock` if
+[ADR 0103](0103-installed-guest-observation-publisher-and-handoff.md#endpoint)'s export
+was already bound. Also on 2026-12-16 the owner approved
 [D2 Option 2-A](#sentinel-guest-sizing--option-2-a-2026-12-16): the Sentinel guests are
 pinned at 4 vCPU / 8 GiB, replacing 8 vCPU / 32 GiB. Also on 2026-12-16 the owner approved
 [E10](#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16): a one-time retirement of the
 single legacy pre-D2-2 installation on Sentinel, with no general bypass of the
-matched-generation upgrade rule.
+matched-generation upgrade rule. Later on 2026-12-16 the owner approved
+[Option E11-A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16), which sizes the
+`LH-07`/`LH-08` TEST VM at 4 vCPU / 4 GiB and keeps the 16 GiB owner reserve, and
+[E10-Backup](#legacy-retirement-backup--e10-backup-2026-12-16), which settles how the legacy
+installation is backed up, cleared and rolled back.
 
 ## Decision
 
@@ -250,9 +256,14 @@ the files and publishes the preparation last. The daemon cannot mint that prepar
 If a predecessor release remains publicly enabled, its existing authorized withdrawal
 and recovery to a verified inactive preimage must finish first. An unavailable recovery
 keeps TEST closed. Under [v1 Option B](#no-listener-descriptor-store-in-v1-2026-12-14)
-a crash after P3 leaves only the `actor.sock` name behind, because `launch.sock` was
-[retired after record 9](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16).
-It cannot yield the positive restart: TEST stays closed until `/run` clears on reboot.
+`launch.sock` is
+[retired after record 9](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16),
+so what a crash after P3 leaves depends on whether
+[ADR 0103](0103-installed-guest-observation-publisher-and-handoff.md#endpoint)'s
+`facts.sock` was bound, which happens only after P3 and the publication step. A crash before
+that bind leaves only `actor.sock`; a crash after it leaves both `actor.sock` and
+`facts.sock`. Neither case can yield the positive restart: require ordinary READY, TEST
+closed and every surviving leaf unchanged until `/run` clears on reboot.
 The positive restart fixture therefore crashes the predecessor at a separate
 **no-name crash point**, after READY while the selection is still inactive and before either private name is
 bound. The positive journey also requires verified predecessor exit. A separate negative case makes that exit evidence unavailable and requires ordinary
@@ -1371,16 +1382,24 @@ retirement of the single-use B1 listener name,
   registration. The test
   `a_registered_pairs_cleanup_retires_launch_sock_and_the_next_bind_succeeds` protects
   the retirement and a later clean bind.
-- **Crash after P3.** Only `actor.sock` remains on `/run`, not both names. On restart,
-  require ordinary READY, TEST closed and `actor.sock` unchanged (same device and inode)
-  until `/run` clears on reboot. This case never yields the positive restart.
+- **`facts.sock` (ADR 0103).** The
+  [supervisor export endpoint](0103-installed-guest-observation-publisher-and-handoff.md#endpoint),
+  implemented in [#1030](https://github.com/Dytschgo/arxcovo/pull/1030), adds a third private
+  name, bound only after P3 and the publication step. A clean stop or failed open removes
+  it. A bind failure keeps TEST closed and leaves ordinary readiness alone.
+- **Crash after P3, before the `facts.sock` bind.** Only `actor.sock` remains.
+- **Crash after the `facts.sock` bind.** Both `actor.sock` and `facts.sock` remain.
+- **Restart after either crash.** Require ordinary READY, TEST closed and every surviving
+  leaf unchanged (same device and inode) until `/run` clears on reboot. Neither case yields
+  the positive restart. These installed cases are **unverified on real hardware**.
 - **Crash before record 9.** A crash between the `launch.sock` bind and its retirement
   after record 9 leaves `launch.sock` behind, and `actor.sock` too if already bound. On
   restart, require ordinary READY, TEST closed and each surviving leaf unchanged (same
   device and inode) until `/run` clears on reboot.
 - **Unchanged.** A clean stop/start still removes every active private listener name with
   parent syncs complete: `launch.sock` after record 9 (or by failed-open cleanup if the
-  registration fails first) and `actor.sock` on clean stop. `FileDescriptorStoreMax=0` and
+  registration fails first), and `actor.sock` and the `facts.sock` export, if bound, on
+  clean stop. `FileDescriptorStoreMax=0` and
   the inherited descriptor set `{0, 1, 2}` stay. The disputed-leaf tests for each private
   name in turn (foreign same-shape inode, uncleaned stop, or crash between bind and
   cleanup) stay required.
@@ -1398,6 +1417,9 @@ qualification Arch guest and the `LH-07`/`LH-08` test VM use **4 vCPU / 8 GiB**,
 Sentinel's host memory while preserving the owner reserve. This replaces the earlier
 8 vCPU / 32 GiB pin in [Acceptance](#acceptance). It is unrelated to the
 [Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16).
+*Amended 2026-12-16:* [Option E11-A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
+resizes the `LH-07`/`LH-08` TEST VM to 4 vCPU / 4 GiB. The shipping-trace guest stays at
+4 vCPU / 8 GiB.
 
 - **Unchanged.** Linux 6.18, `systemd 262.1-1-arch`, `filesystem 2025.10.12-1`,
   `LANG=en_US.UTF-8`, the closed
@@ -1417,6 +1439,40 @@ Sentinel's host memory while preserving the owner reserve. This replaces the ear
 All installed Linux, Sentinel, KVM, `LH-07` and `LH-08` paths remain **unverified on real
 hardware**. This decision grants no authority to run anything on Sentinel and no root
 authority.
+
+###### Sentinel TEST VM capacity — Option E11-A (2026-12-16)
+
+Dylan decided on 2026-12-16 (**Option E11-A**):
+
+- **Keep the 16 GiB owner RAM reserve intact everywhere.**
+- **Size the live Sentinel `LH-07`/`LH-08` TEST VM at 4 vCPU / 4 GiB RAM.** This replaces
+  the TEST VM half of [Option 2-A](#sentinel-guest-sizing--option-2-a-2026-12-16).
+- **The outside-guest shipping trace guest of the
+  [Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16) stays
+  4 vCPU / 8 GiB.** It runs before TEST opens and stops at P3.
+- **Pre-card check, without root.** Before the Step 6 card sequence starts, verify
+  `MemAvailable >= 4 GiB + host and VM overhead + 16 GiB`. If it is not met, abort.
+
+The finding behind E11 was that installed `arxd` applied the 16 GiB reserve and the CPU
+halving twice. [#1030](https://github.com/Dytschgo/arxcovo/pull/1030) (`166139c8e`)
+implements three fixes, in
+[`deployment.rs`](../../crates/arxd/src/service/linux_test_installed/native/deployment.rs) and,
+for the second,
+[`descriptors.rs`](../../crates/arxd/src/vm/linux_storage/native/installed/custody/descriptors.rs):
+
+1. The host observation passes raw `MemAvailable` and CPU count. The single 16 GiB reserve
+   and the single CPU halving are applied only by
+   [`VmPolicy`](../../crates/arxd/src/vm/policy.rs) admission.
+2. `Capacity.managed_bytes` is the bytes actually used on the workspace, not its quota.
+3. `owner_idle` comes from the real
+   [E3 signal](0103-installed-guest-observation-publisher-and-handoff.md#pre-boot-sampling-e3-preboot-a)
+   and fails closed when it is unavailable.
+
+E11-A does not change the [Acceptance](#acceptance) assertion that the qualification guest
+has at least 3 GiB after subtracting 16 GiB. An 8 GiB guest still cannot meet it, so rows
+that need VM admission inside that guest stay unpassed. The live sizes, the pre-card check
+and the fixed admission path are **unverified on real hardware**. This decision grants no
+authority to run anything on Sentinel and no root authority.
 
 ###### One-time legacy pre-D2-2 retirement — E10 (2026-12-16)
 
@@ -1441,17 +1497,40 @@ card, and Dylan types `Authorized` for each one. Steps 2, 3 and 4 are three sepa
 **Preserve the legacy persistent state and data.** Do not delete its state directory,
 database or logs. Rollback re-enables the legacy unit.
 
-**Unresolved before the install card.** As the code stands, the D2-2 installer refuses an
+**Conflict E10 left open.** As the code stands, the D2-2 installer refuses an
 `arxd.service` file whose bytes differ from its own unit
 (`crates/arxd/src/service/owner_query.rs`), and stopping and disabling the legacy unit
 leaves its file in place. D2-2 also uses the same unit name and fixed installed paths, so
-rollback needs the legacy unit file and binaries to survive the install or be
-restorable. E10 names no step for either. This record authorizes no extra removal, move,
-copy or overwrite. The runbook must settle both, with the owner's approval for any added
-step, before anything is stopped.
+rollback needs the legacy unit file and binaries to survive the install or be restorable.
+E10 named no step for either.
+[E10-Backup](#legacy-retirement-backup--e10-backup-2026-12-16) below settles both and
+replaces the four-step order above.
 
 This exception has not been run; it is **unverified on real hardware**. Merging this record
 runs nothing and is not a card authorization.
+
+###### Legacy retirement backup — E10-Backup (2026-12-16)
+
+Dylan settled the conflict on 2026-12-16 (**E10-Backup**). For the same one-time legacy
+pre-D2-2 installation, and nothing else, run in order:
+
+1. **Inventory, without root, before anything stops:** paths, sizes and SHA-256.
+2. **Stop and disable** the legacy `arxd.service` (Path A card).
+3. **Back up and relocate** (its own explicit Path A card). Move the legacy unit, any
+   colliding drop-ins and the legacy binary into a timestamped, root-owned backup directory.
+   Record the exact paths and SHA-256 values before and after the move. Persistent state,
+   the database and logs are not touched.
+4. **Reboot Sentinel** (its own explicit card).
+5. **Install D2-2.**
+
+**Rollback** restores the exact backed-up files to their recorded paths, then runs
+`systemctl daemon-reload` and `systemctl enable --now` for the legacy unit. Whether the
+legacy binary can still open the persistent state after a D2-2 service has run is not
+established.
+
+Each root step keeps its own [Path A](0088-homelab-agent-sudo-via-secret-cards.md) one-use
+card with Dylan typing `Authorized`. The flow has not been run and is **unverified on real
+hardware**. Merging this record is not a card authorization.
 
 ###### D2-3 qualification record (2026-12-15)
 
@@ -2137,6 +2216,28 @@ test-only constructor unreachable in production. Put supporting implementation o
 freeze. If a listed check needs another frozen line, a wire change, wider privilege or
 any launch change beyond B1 and M1, stop and return the dependency to the owner.
 
+### Pre-freeze `owner_custody` `O_PATH` exception (PR #1032, 2026-12-16)
+
+The babysitter approved one narrow fix to a frozen file before the Step 5 freeze, merged as
+[#1032](https://github.com/Dytschgo/arxcovo/pull/1032) (`0be100a42`). D2-2's
+[`actor_leaf.rs`](../../crates/arxd/src/service/launch/actor_leaf.rs) leaves the root-owned
+`actor` cgroup directory `0711`, so the unprivileged actor may search it but not read it.
+
+- **Change.** In
+  [`native/installed.rs`](../../crates/arxd/src/vm/linux_test_admission/owner_custody/native/installed.rs),
+  `ProcChildProducers::leaf` (the call at line 235) now walks with a new helper,
+  `open_path_dir`: `openat2` with `O_PATH | O_DIRECTORY | O_CLOEXEC`, without `O_NONBLOCK`
+  (which `openat2` rejects with `O_PATH`), keeping `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
+  The `fstat` identity check is unchanged.
+- **Scope.** That one call and the helper. Lines 239 to 269, named by the stop rule above,
+  are unchanged.
+- **Test.** A regression test walks through a search-only (`0o111`) `actor` directory and
+  refuses a relative symlink and parent traversal. It ran non-root in Ubuntu CI. A tempdir
+  mirror stands in for the cgroup tree, so live cgroup2 and Sentinel behavior are
+  **unverified on real hardware**.
+
+This is not a standing exception. Any further frozen change needs a new approval.
+
 ## Prior decisions
 
 Ranges use the same base as the unfreeze list.
@@ -2199,6 +2300,8 @@ at least 2 CPUs after halving and at least 3 GiB after subtracting 16 GiB. Fail 
 lower effective capacity. Do not stub or override `native/deployment.rs:138–168`.
 *Open since 2026-12-16:* the 8 GiB guest cannot meet the RAM half of this requirement
 ([unresolved capacity assertion](#sentinel-guest-sizing--option-2-a-2026-12-16)).
+[E11-A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16) keeps the reserve and does not
+close this item.
 [GitHub larger-runner specifications](https://docs.github.com/en/actions/reference/runners/larger-runners)
 
 Run the generated M1 service profile, cgroup v2, real UIDs and shared-GID negative
@@ -2287,9 +2390,9 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 | Credential history | Trace the legitimate sequence from service exec, both bootstrap TIDs and the first root B1 exec and static initialization through the final actor. Reject forbidden calls or arguments even when the final masks match. Qualify the exact measured image/environment. An incomplete independent trace fails. |
 | Shipping credential history before deployment | Once real shipping P0/P1 producers exist, boot the exact shipping service and launch artifacts through PID 1 with those producers. Apply the same closure audit and independent outside-guest kernel trace above, from before service exec through both child execs, final actor registration and P3. Require the ordered kernel-copied arguments, results, credential commits and exec fixups to match the approved transitions. Bind the passing record to the exact image, closure, environment and policy digests. Deployment must refuse without that matching shipping record. Present the CI-only storage fixture artifact’s passing record for the shipping bytes and require refusal. This qualification may stop at P3 before KVM. Installed guest acceptance is a separate run. *Moved out of D2-3 to the Step 5 / TEST-open gate ([2026-12-14](#d2-3-check-list-2026-12-14)). Kept, not weakened or deferred: verifier in Step 5, Sentinel trace in Step 6 ([Option 2, 2026-12-16](#step-5-shipping-credential-history-gate-option-2-2026-12-16)).* |
 | M1 stage and role ID | Drive the strict five-file reader through P0/P1, P2 registration and P3 with version 3 and the exact leaf. Refuse a retired actor-unit field, wrong or nested leaf, mixed versions, sibling task, or the inherited manager invocation offered as the actor role ID. |
-| Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash the predecessor at the no-name crash point (after READY, selection inactive, neither private name bound) and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. With verified predecessor exit, restage for the successor and repeat the positive journey with a distinct child. Repeat with predecessor exit evidence unavailable: ordinary READY is up and TEST stays closed, even after restaging. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. *In v1 the successor journey applies only when the crash left neither private name behind. A crash after P3 leaves `actor.sock` and cannot yield it; a crash before `launch.sock` is retired after record 9 leaves that name (and `actor.sock` if already bound) and cannot yield it either. In both, TEST stays closed until `/run` clears on reboot ([2026-12-14](#no-listener-descriptor-store-in-v1-2026-12-14), [Option B03-1, 2026-12-16](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)).* |
+| Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash the predecessor at the no-name crash point (after READY, selection inactive, neither private name bound) and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. With verified predecessor exit, restage for the successor and repeat the positive journey with a distinct child. Repeat with predecessor exit evidence unavailable: ordinary READY is up and TEST stays closed, even after restaging. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. *In v1 the successor journey applies only when the crash left neither private name behind. A crash after P3 leaves `actor.sock` (and `facts.sock` too if it was bound) and cannot yield it; a crash before `launch.sock` is retired after record 9 leaves that name (and `actor.sock` if already bound) and cannot yield it either. In both, TEST stays closed until `/run` clears on reboot ([2026-12-14](#no-listener-descriptor-store-in-v1-2026-12-14), [Option B03-1, 2026-12-16](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)).* |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
-| Listener ownership on stop and restart | *Amended 2026-12-14 ([no listener store in v1](#no-listener-descriptor-store-in-v1-2026-12-14)); the earlier case recovered from both verified PID 1 pin sets. Amended 2026-12-16 ([Option B03-1](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)): `launch.sock` is retired after record 9.* Verify `FileDescriptorStoreMax=0` and the inherited set `{0, 1, 2}`. Complete a clean stop/start with every active private listener name removed (`launch.sock` after record 9, `actor.sock` on clean stop) and parent syncs complete. Crash after P3, which leaves only `actor.sock`. On restart require ordinary READY, TEST closed and `actor.sock` unchanged (same device and inode) until `/run` clears on reboot; this case never yields the positive restart. Crash between the `launch.sock` bind and its retirement after record 9. On restart require ordinary READY, TEST closed and each surviving leaf (`launch.sock`, and `actor.sock` if already bound) unchanged (same device and inode) until `/run` clears on reboot. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, a name left by an uncleaned stop or a crash between bind and cleanup). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
+| Listener ownership on stop and restart | *Amended 2026-12-14 ([no listener store in v1](#no-listener-descriptor-store-in-v1-2026-12-14)); the earlier case recovered from both verified PID 1 pin sets. Amended 2026-12-16 ([Option B03-1](#early-retirement-of-launchsock-after-record-9--option-b03-1-2026-12-16)): `launch.sock` is retired after record 9. Amended 2026-12-16 again ([#1030](https://github.com/Dytschgo/arxcovo/pull/1030)): [`facts.sock`](0103-installed-guest-observation-publisher-and-handoff.md#endpoint) is bound after P3.* Verify `FileDescriptorStoreMax=0` and the inherited set `{0, 1, 2}`. Complete a clean stop/start with every active private listener name removed (`launch.sock` after record 9; `actor.sock` and the bound `facts.sock` export on clean stop) and parent syncs complete, and record the `facts.sock` removal in the clean-stop evidence. Crash after P3 but before the `facts.sock` bind, which leaves only `actor.sock`. Separately, crash after that bind, which leaves both `actor.sock` and `facts.sock`. On each restart require ordinary READY, TEST closed and every surviving leaf unchanged (same device and inode) until `/run` clears on reboot; neither case yields the positive restart. Crash between the `launch.sock` bind and its retirement after record 9. On restart require ordinary READY, TEST closed and each surviving leaf (`launch.sock`, and `actor.sock` if already bound) unchanged (same device and inode) until `/run` clears on reboot. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, a name left by an uncleaned stop or a crash between bind and cleanup). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
 | B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, an external loader dependency, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. *The hosted-runnable refusals are D2-3 item 5 ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
 | S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Require exactly `0xc1` for the installed service in D2-1 and exactly `0x1c1` in D2-2. Exercise production entry with matched and crossed binary/unit pairs for legacy ↔ D2-1 (same mask, different unit ABI) and D2-1 ↔ D2-2. Test upgrade and rollback, including restart after interruption in each direction. Require runtime entry for valid matches and refusal before any worker starts for a mixed pair or wrong bound. Refuse any superset of the release mask, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the D2-2 service mask. Follow the [2026-12-14 upgrade sequence](#matched-generation-upgrade-and-release-pins-2026-12-14). Required negative case: unload and reload the unit, or run `reset-failed`, so that it reports a superficially good `ActiveState=inactive` and `Result=success` pair with the activation-bound post-stop completion evidence missing. Upgrade and rollback must both refuse before uninstall or file replacement. *D2-3 item 4 ([2026-12-14](#d2-3-check-list-2026-12-14)).* |
 | Four-namespace comparison | Compare the supervisor and B1 child before drop and assert **four actual equal pairs**, distinct pinned cgroups, one manager unit/invocation and distinct registered role IDs. Test different mount objects with identical paths, substitute each namespace handle and try a sibling in the right leaf. Each refuses. |
