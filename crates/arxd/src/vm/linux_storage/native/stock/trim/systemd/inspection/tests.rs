@@ -417,6 +417,30 @@ fn active_timers_still_resolve_the_trigger_and_reject_wrappers_and_trim() {
 }
 
 #[test]
+fn active_timer_target_still_pulls_in_inactive_dependencies() {
+    let mut fixture = arch_timers();
+    let service = fixture.units.get_mut("man-db.service").unwrap();
+    *service = service
+        .replace("ActiveState=inactive", "ActiveState=active")
+        .replace("Wants=tmp.mount", "Wants=extra.service");
+    fixture.units.insert(
+        "extra.service",
+        unit(
+            "extra.service",
+            "extra.service",
+            "Triggers=\nTriggeredBy=\nExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; }\n",
+        ),
+    );
+    let snapshot = fixture.run(|_, _| Ok(())).unwrap();
+    assert!(snapshot.units.contains_key("extra.service"));
+    assert!(!snapshot.units.contains_key("sysinit.target"));
+
+    let extra = fixture.units.get_mut("extra.service").unwrap();
+    *extra = extra.replace("/usr/bin/true", "/opt/task");
+    assert!(fixture.run(|_, _| Ok(())).is_err());
+}
+
+#[test]
 fn newly_started_dependencies_must_have_transparent_commands() {
     let mut fixture = arch_timers();
     let service = fixture.units.get_mut("man-db.service").unwrap();

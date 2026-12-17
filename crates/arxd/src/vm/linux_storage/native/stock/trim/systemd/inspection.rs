@@ -38,6 +38,9 @@ const STOP_DEPENDENCIES: &[&str] = &[
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Job {
+    // A timer's target anchors a start transaction even if an earlier
+    // dependency walk already saw the same service running.
+    TimerTarget,
     Start,
     Stop,
 }
@@ -136,19 +139,19 @@ fn inspect_activations(
         let timer = (job == Job::Start && unit_name(&name, ".timer"))
             .then(|| timer_target(&unit))
             .transpose()?;
-        let active = job == Job::Start && unit.required("ActiveState")? == "active";
-        let defaults = job == Job::Start
+        let redundant_start = job == Job::Start && unit.required("ActiveState")? == "active";
+        let defaults = job != Job::Stop
             && (timer.is_some() || name.ends_with(".service"))
             && unit.required("DefaultDependencies")? == "yes";
-        // An active timer can still fire. An already running dependency
-        // does not start again, so avoid traversing its own transaction.
-        if active && timer.is_none() {
+        // Already active timers can still fire. Only ordinary active
+        // dependencies can be pruned from the target's transaction.
+        if redundant_start && timer.is_none() {
             continue;
         }
         // Starting one side of a conflict stops the other. Stopping that unit
         // can propagate the stop or activate its completion units.
         let (start, stop) = match job {
-            Job::Start => (ACTIVATION_DEPENDENCIES, CONFLICT_DEPENDENCIES),
+            Job::TimerTarget | Job::Start => (ACTIVATION_DEPENDENCIES, CONFLICT_DEPENDENCIES),
             Job::Stop => (&[][..], STOP_DEPENDENCIES),
         };
         for (effect, properties) in [
@@ -157,12 +160,12 @@ fn inspect_activations(
             (Job::Stop, stop),
         ] {
             for &property in properties {
-                if active && property != "Triggers" {
+                if redundant_start && property != "Triggers" {
                     continue;
                 }
-                let value = match (&timer, property) {
-                    (Some((target, _)), "Triggers") => target,
-                    _ => unit.required(property)?,
+                let (effect, value) = match (&timer, property) {
+                    (Some((target, _)), "Triggers") => (Job::TimerTarget, target.as_str()),
+                    _ => (effect, unit.required(property)?),
                 };
                 for dependency in value.split_ascii_whitespace() {
                     // PID 1 merges these default edges into the ordinary
@@ -194,9 +197,6 @@ fn inspect_activations(
                 .any(|alias| alias == trigger)
             {
                 return Err(UNKNOWN);
-            }
-            if service.required("ActiveState")? == "active" {
-                service.verify(Job::Start, verify_commands)?;
             }
         } else if unit_name(&name, ".service") {
             unit.verify(job, verify_commands)?;
@@ -368,7 +368,7 @@ impl<'a> Unit<'a> {
         verify_commands: &impl Fn(&str, &[(&str, &str)]) -> Result<(), NativeRefusal>,
     ) -> Result<(), NativeRefusal> {
         let keys = match job {
-            Job::Start => ACTIVATION_COMMANDS,
+            Job::TimerTarget | Job::Start => ACTIVATION_COMMANDS,
             Job::Stop => STOP_COMMANDS,
         };
         let commands = keys
