@@ -679,7 +679,8 @@ fn p0_refuses_duplicate_storage_and_malformed_requests() -> Result<()> {
                 .is_err()
         );
         assert_eq!(calls, 1);
-        manager::receive::<Request, 10>(&remote, &remote_peer, by())?;
+        // Ten required roles (asset anchor at index 9) and the sealed bound.
+        manager::receive::<Request, 11>(&remote, &remote_peer, by())?;
         assert!(manager::receive::<Request, 0>(&remote, &remote_peer, by()).is_err());
     }
     Ok(())
