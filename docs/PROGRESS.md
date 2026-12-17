@@ -1,3 +1,62 @@
+## Docs Batch 78 — main `9dbfc5b86` (2026-12-17)
+
+**The dual pre-freeze review of `346c1ce3a` failed, and seven Wave 7 code and CI PRs ([#1058](https://github.com/Dytschgo/arxcovo/pull/1058) to [#1064](https://github.com/Dytschgo/arxcovo/pull/1064)) are merged.** Last merged PR: [#1064](https://github.com/Dytschgo/arxcovo/pull/1064) (`9dbfc5b86738dfcd175508fd2ef073263c04b0d2`). Step 5 is **not signed off**, Step 6 stays closed and nothing has run on Sentinel. `known_issue_weight` stays `76`: neither Wave 7 nor this docs PR changes the [ROADMAP](ROADMAP.md).
+
+**Hardware honesty:** Sentinel, KVM, fs-verity, cgroup2, `systemd`/`systemd-logind`, mount namespaces, the trace guest, the shipping trace, the installed service, P0 and writer-manager paths, `LH-07` and `LH-08` are all **unverified on real hardware**. Hosted CI and reviews give no installed-hardware credit.
+
+### Step 5 dual pre-freeze whole-path review
+
+- Two independent exhaustive product, code and ADR reviews of `346c1ce3a`: Codex `gpt-6.3-astra` high **FAIL**, 13 blockers (`B01` to `B13`); Claude `claude-opus-5-5` high **FAIL**, 9 blockers (`#1` to `#9`). Deduplicated: **18 unique blockers**.
+- No commit was frozen and the **round 3 one-off grant stayed unspent (0 of 1)**.
+
+### Owner decision (2026-12-17): Wave 7
+
+- Option A on all items, with `X05` and `X06` split.
+- `X05` qualifier limits are exact-match (combined A + A1).
+- `X11A`: the Arch `262.1` trace-guest builder is in-repo.
+- A **non-root dress rehearsal in a throwaway Arch VM on Sentinel** is mandatory before the next dual pre-freeze review.
+
+### Since Batch 77
+
+| PR | Merge | Content | Builder | Reviewer and outcome | `agent-review` |
+| --- | --- | --- | --- | --- | --- |
+| [#1057](https://github.com/Dytschgo/arxcovo/pull/1057) | `82fceb9ed` | Batch 77 and Wave 6 runbook sync (docs only) | Claude `claude-sonnet-5-5` | Codex `gpt-6.3-astra` high: R1 FAIL (3), R2 PASS | `61858363858` |
+| [#1056](https://github.com/Dytschgo/arxcovo/pull/1056) | `346c1ce3a` | Wave 6.1: Proof 2 role pins for post-Wave-6 `main` | Codex `gpt-6.3-astra` | Claude `claude-opus-5-5` high: R1 PASS; merge-verify PASS | `61859594758` |
+
+### Wave 7 merged PRs (merge order)
+
+No local Cargo build is claimed for any of them.
+
+| PR | Merge | Content | Builder | Reviewer and outcome | `agent-review` |
+| --- | --- | --- | --- | --- | --- |
+| [#1058](https://github.com/Dytschgo/arxcovo/pull/1058) | `92a614e28` | Offline writer manager manifest renderer | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 PASS | `61872799008` |
+| [#1060](https://github.com/Dytschgo/arxcovo/pull/1060) | `0b52b63e3` | Pinned Arch trace guest builder and timing probe (`X11A`) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 FAIL (2), R2 PASS; merge-verify PASS | `61873896594` |
+| [#1059](https://github.com/Dytschgo/arxcovo/pull/1059) | `9a4374db5` | P0-held state, golden and asset directories revalidated across mount namespaces (`X07A`) | Claude `claude-opus-5-5` | Independent cross-family: R1 PASS; merge-verify PASS | `61875520167` |
+| [#1061](https://github.com/Dytschgo/arxcovo/pull/1061) | `3865a806f` | Stock Arch trim evidence without changing host policy (`X02A`, `X03A`, `X08`) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 FAIL (1), R2 PASS; merge-verify PASS | `61876969044` |
+| [#1062](https://github.com/Dytschgo/arxcovo/pull/1062) | `2e5d281df` | Shipping trace: reviewed evidence, bounded worker births, ACL writes, release markers (`X01`, `X09`, `X10A`, `X11A`) | Claude `claude-opus-5-5` | Codex `gpt-6.3-astra`: R1 FAIL (6), R2 FAIL (3), R3 PASS; merge-verify PASS | `61878791766` |
+| [#1063](https://github.com/Dytschgo/arxcovo/pull/1063) | `f14e8f8e4` | LH-02 planned from held QEMU and SeaBIOS assets; `qualifier` stage pin (`X05`) | Claude `claude-opus-5-5` | Codex `gpt-6.3-astra` high: R1 FAIL (1), R2 PASS; merge-verify PASS | `61881568845` |
+| [#1064](https://github.com/Dytschgo/arxcovo/pull/1064) | `9dbfc5b86` | Run the writer manifest and trace guest image Python tests on CI | Claude `claude-sonnet-5-5` | Codex `gpt-6.3-astra` high: R1 PASS | `61885010935` |
+
+- **This docs PR** closes runbook blockers `X04` and `X13` to `X18` in the [runbook](sentinel-step6-runbook.md) and syncs it to #1058 to #1064. It changes documents only, and whether those blockers are closed is for the next reviews to judge. Builder: Claude Sonnet 5.5.
+
+### Main CI
+
+- CI run [`50078694753`](https://github.com/Dytschgo/arxcovo/actions/runs/50078694753) on `9dbfc5b86` was still queued when this batch was written, so **no green main CI is claimed for the last merge**. The push Ratchet run [`50078694681`](https://github.com/Dytschgo/arxcovo/actions/runs/50078694681) on it succeeded.
+- The advisory CI policy runs on it, for example [`50080373656`](https://github.com/Dytschgo/arxcovo/actions/runs/50080373656), failed; the cause was not examined for this batch.
+
+### Live-run and authorization accounting
+
+- **Round 3 one-off grant** (Proofs 1, 2 and 3, the CI release package and the Opus security whole-path review): not spent.
+- **Shared auto-continue cap:** 2 of 3 used, **1 remaining** (untouched).
+
+### Next step
+
+1. **`W7-A2` (`X06`, `B10`) is pending**: it waits for the owner's Option A or B decision on a qualifier-scoped asset fetch for `Media` roles 1 and 4 and `Produce` kind 10 without a guest binding.
+2. Refresh the Proof 2 role pins.
+3. Run the non-root dress rehearsal in a throwaway Arch VM on Sentinel.
+4. Run the two independent whole-path reviews.
+5. Only after both pass: round 3 verification on a frozen SHA. Step 6 stays **closed**.
+
 ## Docs Batch 77 — main `e166d9864` (2026-12-17)
 
 **Wave 5 is merged, the round 3 pre-freeze whole-path review failed on `3f7d37d94` with 5 blockers (`R3-01` to `R3-05`), and the three Wave 6 code PRs ([#1053](https://github.com/Dytschgo/arxcovo/pull/1053) to [#1055](https://github.com/Dytschgo/arxcovo/pull/1055)) are merged.** Last merged PR: [#1055](https://github.com/Dytschgo/arxcovo/pull/1055) (`e166d98640895938702a082f9e3507922fd1ba11`). Step 5 is **not signed off**, Step 6 stays closed and nothing has run on Sentinel. `known_issue_weight` stays `76`: neither Wave 6 nor this docs PR changes the [ROADMAP](ROADMAP.md).
