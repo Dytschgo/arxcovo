@@ -48,12 +48,15 @@ def package(name, version, entries):
 class Host:
     def __init__(self):
         self.calls = []
+        self.executables = []
         self.members = {}
         self.sample = b"ARX_CLOCK 3.42 33.42\r\n"
         self.notes = b"Build ID: " + b"12" * 20
 
-    def __call__(self, tool, *args, cwd=None, timeout=30):
+    def __call__(self, tool, *args, cwd=None, timeout=30, executable=None):
         self.calls.append((tool, args, timeout))
+        if executable:
+            self.executables.append((tool, executable))
         if len(args) == 1:
             return f"{tool} 1.2\n".encode()
         if tool == "readelf":
@@ -94,6 +97,7 @@ class TraceImage(unittest.TestCase):
         self.manifest = self.root / "pins.json"
         self.tool = self.root / "mock"
         self.tool.write_bytes(b"tool")
+        self.tool.chmod(0o755)
         self.host = Host()
         self.start(patch.object(image.os, "geteuid", return_value=1234, create=True))
         self.start(patch.object(image.sys, "platform", "linux"))
@@ -112,7 +116,7 @@ class TraceImage(unittest.TestCase):
         self.arch("util-linux", "1-1", [("usr/lib/systemd/system/fstrim.service", b"stock")])
         self.arch("bash", "1-1", [("usr/bin/bash", b"bash")])
         self.arch("coreutils", "1-1", [("usr/bin/sleep", b"sleep")])
-        for index in range(13):
+        for index in range(25 - len(self.doc["packages"])):
             self.arch(f"fixture{index}", "1-1")
 
     def start(self, mock):
@@ -166,6 +170,35 @@ class TraceImage(unittest.TestCase):
         self.which.side_effect = lambda tool, path: None if tool == "mkfs.ext4" else self.tool
         self.execute("--verify-inputs", error="missing required host tool: mkfs.ext4")
 
+    def test_verify_and_build_without_qemu(self):
+        self.which.side_effect = lambda tool, path: None if tool.startswith("qemu") else self.tool
+        self.assertEqual(self.execute("--verify-inputs")["status"], "inputs checked")
+        self.assertFalse(any(call.args[0].startswith("qemu") for call in self.which.call_args_list))
+        self.build()
+        self.assertEqual((self.out / "golden.raw").read_bytes(), bytes(2 * image.MIB))
+        self.assertFalse(any(tool.startswith("qemu") for tool, _, _ in self.host.calls))
+        self.probe("--dry-run", error="missing required host tool: qemu-system-x86_64")
+
+    def test_private_qemu_and_firmware(self):
+        self.which.side_effect = lambda tool, path: None if tool.startswith("qemu") else self.tool
+        self.execute("--out-dir", self.out, "--qemu-img-bin", self.tool)
+        self.assertEqual(self.host.executables, [("qemu-img", self.tool)] * 4)
+        with patch.object(image, "memory_guard"), patch.object(image.time, "monotonic",
+                                                             side_effect=[0, 32]):
+            self.probe("--qemu-bin", self.tool, "--firmware-dir", self.root)
+        self.assertEqual(self.host.executables[-2:], [(image.QEMU, self.tool)] * 2)
+        command = self.host.calls[-1][1]
+        self.assertEqual(command[command.index("-L") + 1], self.root)
+
+    def test_unsafe_qemu_paths(self):
+        for flag in ("--qemu-bin", "--qemu-img-bin", "--firmware-dir"):
+            self.invoke("--check-tools", flag, "relative", error="unsafe path")
+            self.invoke("--check-tools", flag, self.base / ".." / "mock", error="unsafe path")
+        self.invoke("--check-tools", "--firmware-dir", self.tool, error="expected directory")
+        with patch.object(image.os, "access", return_value=False):
+            self.invoke("--check-tools", "--qemu-bin", self.tool, error="not executable")
+        self.which.assert_not_called()
+
     def test_verify_only_and_approved_digest(self):
         self.assertEqual(self.execute("--verify-inputs")["status"], "inputs checked")
         self.assertFalse(self.out.exists())
@@ -204,8 +237,43 @@ class TraceImage(unittest.TestCase):
         extra.unlink()
         (self.base / next(iter(self.doc["packages"]))).unlink()
         self.execute("--verify-inputs", error="missing")
-        self.doc["packages"].popitem()
-        self.execute("--verify-inputs", error="19 guest packages")
+
+    def test_approved_guest_closure_bounds(self):
+        packages = self.doc["packages"]
+        self.assertEqual(len(packages), 25)
+        self.execute("--verify-inputs")
+        self.doc["packages"] = {}
+        self.execute("--verify-inputs", error="1 to 512")
+        self.doc["packages"] = packages
+        for index in range(512 - len(packages)):
+            packages[f"dep{index}-1-1-any.pkg.tar.zst"] = sha(b"dep")
+        self.doc["signatures"] = {"arch.gpg": sha(b"key"),
+                                  **{name + ".sig": sha(b"sig") for name in packages}}
+        data = json.dumps(self.doc).encode()
+        self.manifest.write_bytes(data)
+        doc, _ = image.approved(self.manifest, sha(data))
+        self.assertEqual(len(image.pins(doc)), 512 * 2 + 1 + len(image.KERNEL))
+        packages["one-more-1-1-any.pkg.tar.zst"] = sha(b"extra")
+        self.execute("--verify-inputs", error="1 to 512")
+
+    def test_epoch_only_in_package_version(self):
+        # NTFS cannot store these filenames. Check both pins and .PKGINFO
+        # against archive bytes under a fixed, local temporary name.
+        archive = self.root / "package.tar"
+        for name, version in (("zlib", "1:1.3.1-2"), ("lz4", "1:1.10.0-2")):
+            filename = f"{name}-{version}-x86_64.pkg.tar.zst"
+            data = package(name, version, [])
+            self.doc["packages"][filename] = sha(data)
+            self.assertIn(filename, image.pins(self.doc))
+            archive.write_bytes(data)
+            image.RootArchive(None).package(filename, archive, image.MIB)
+        for bad in ("zl:ib-1-2-any", "zlib-a:1-2-any", "zlib-1:1:1-2-any", "zlib-1-2:3-any",
+                    "../zlib-1-2-any", r"..\zlib-1-2-any", "zlib-1-2-x86:64"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(image.PACKAGE.fullmatch(bad + ".pkg.tar.zst"))
+        self.doc["packages"]["zlib-1.3.1-2-x86_64.pkg.tar.zst"] = sha(b"duplicate")
+        with self.assertRaisesRegex(image.Refused, "duplicate package"):
+            image.pins(self.doc)
 
     def test_keyring_and_all_signatures_required(self):
         self.put("signatures", "arch.gpg", b"keyring")
@@ -214,7 +282,7 @@ class TraceImage(unittest.TestCase):
             self.put("signatures", name + ".sig", b"signed")
         self.execute("--verify-inputs")
         calls = [args for tool, args, _ in self.host.calls if tool == "gpgv" and len(args) > 1]
-        self.assertEqual(len(calls), 19)
+        self.assertEqual(len(calls), len(self.doc["packages"]))
         for flag, keyring, sig, package_file in calls:
             self.assertEqual((flag, keyring), ("--keyring", self.base / "arch.gpg"))
             self.assertEqual(sig.name, package_file.name + ".sig")
@@ -247,6 +315,8 @@ class TraceImage(unittest.TestCase):
             with patch.object(Path, "lstat", linked):
                 self.execute("--verify-inputs", error="symlink or reparse")
                 self.build(out=self.base / "out", error="symlink or reparse")
+                for flag in ("--qemu-bin", "--qemu-img-bin", "--firmware-dir"):
+                    self.invoke("--check-tools", flag, self.base, error="symlink or reparse")
 
     def test_archive_path_and_hygiene_refusals(self):
         cases = [
@@ -303,7 +373,9 @@ class TraceImage(unittest.TestCase):
         fs = [args for tool, args, _ in self.host.calls if tool == "fakeroot" and "-d" in args]
         self.assertEqual(len(fs), 1)
         self.assertIn("verity", fs[0])
-        self.assertTrue(all(tool in image.TOOLS for tool, _, _ in self.host.calls))
+        self.assertTrue(all(tool in (*image.TOOLS, "qemu-img") for tool, _, _ in self.host.calls))
+        tar = [args for tool, args, _ in self.host.calls if tool == "fakeroot" and "bsdtar" in args]
+        self.assertEqual(tar[0][tar[0].index("-xpf") + 1], "./root.tar")
 
     def probe(self, *extra, error=None):
         return self.invoke("--measure-overhead", "--out-dir", self.out,

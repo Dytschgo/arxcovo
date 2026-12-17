@@ -4,9 +4,10 @@
     python3 -I -B scripts/build-linux-trace-guest-image.py --check-tools
     # Supply --manifest /private/pins.json --manifest-sha256 HEX for both:
     ... --verify-inputs
-    ... --out-dir /private/new [--workspace-mib 256 --golden-mib 64]
+    ... --out-dir /private/new [--workspace-mib 256 --golden-mib 64] [--qemu-img-bin PATH]
     ... --measure-overhead --out-dir /private/new --image-manifest-sha256 HEX \
-        --emulator-overhead-mib M [--probe-seconds 30 --active-seconds 300] [--dry-run]
+        --emulator-overhead-mib M [--probe-seconds 30 --active-seconds 300] [--dry-run] \
+        [--qemu-bin PATH] [--firmware-dir DIR]
 
 Use absolute paths under a trusted, caller-owned private directory. Obtain the
 SHA-256 of pins.json independently. Strict UTF-8 JSON schema (HEX stands for a
@@ -20,13 +21,20 @@ nonzero lowercase SHA-256, angle brackets denote repeated keys):
      "signatures":{"arch.gpg":"HEX","<each full package filename>.sig":"HEX"}}
 
 Only release and signatures may be omitted. The sibling inputs/ directory must
-contain exactly these files. The reviewed 19-package list defines the guest
-closure, independent of S6-02's host install list. Review snapshot provenance,
+contain exactly these files. The approved manifest defines the complete guest
+closure (1 to 512 packages including all held versions). An optional numeric
+epoch and colon precede pkgver, as in zlib-1:1.3.1-2-x86_64.pkg.tar.zst.
+Review snapshot provenance,
 runtime dependencies and the matching Linux 6.18 kernel trio before pinning.
 Supply a dedicated trusted signer keyring for gpgv. No package scripts run.
 The optional build-linux-release.py set is staged at /opt/arxcovo-release.
 This builds base media. Guest provisioning, units, fs-verity enablement,
 sealed inode mapping and observer pins remain separate qualification steps.
+
+Only the timing probe needs QEMU (default /usr/bin/qemu-system-x86_64).
+For raw files the builder uses /usr/bin/qemu-img when available, otherwise
+Python truncate. An explicit binary path must be executable. Supply only
+trusted absolute paths without links, including the optional QEMU -L directory.
 
 Use ext4 root on /dev/vda, with a virtio-capable initramfs. The other two
 files are empty rehearsal media. S6-05 mounts and golden VM contents are separate.
@@ -57,14 +65,16 @@ import uuid
 SNAPSHOT = "2026/10/22"
 EPOCH = 1792627200
 MIB = 1 << 20
+MANIFEST_LIMIT = 512 * 1024  # Includes room for 512 detached signature pins.
 KERNEL = ("vmlinux", "vmlinuz", "initramfs")
 RELEASE = ("arxcovo-b1", "arx-lookup", "arxd")
 HELD = {"systemd": "262.1-1", "systemd-libs": "262.1-1", "filesystem": "2025.10.12-1"}
-PACKAGE = re.compile(r"([a-z0-9@_+][a-z0-9@_+.-]*)-([A-Za-z0-9._+~]+-[0-9.]+)-(x86_64|any)\.pkg\.tar\.zst")
+PACKAGE = re.compile(r"([a-z0-9@_+][a-z0-9@_+.-]*)-((?:[0-9]+:)?[A-Za-z0-9._+~]+-[0-9.]+)"
+                     r"-(x86_64|any)\.pkg\.tar\.zst")
 GENERATOR = "usr/lib/systemd/system-environment-generators/10-arch"
 GENERATOR_SHA = "ed0cb4f1db4021f8c3b5ce78fdf91d2c0624708f58f36c9cf867f4d93c3bc6da"
 QEMU = "qemu-system-x86_64"
-TOOLS = ("bsdtar", "zstd", "fakeroot", "mkfs.ext4", "qemu-img", "readelf", QEMU)
+TOOLS = ("bsdtar", "zstd", "fakeroot", "mkfs.ext4", "readelf")
 MASKS = ("fstrim.timer", "getty.target", "getty@.service", "serial-getty@.service",
          "console-getty.service", "container-getty@.service", "autovt@.service",
          "display-manager.service")
@@ -148,10 +158,10 @@ def unique(pairs):
 
 
 def approved(path, pin):
-    require(pin and safe(path).st_size <= 65536, "missing approval or oversized manifest")
+    require(pin and safe(path).st_size <= MANIFEST_LIMIT, "missing approval or oversized manifest")
     with path.open("rb") as source:
-        data = source.read(65537)
-    require(len(data) <= 65536 and digest(data) == pin, "manifest SHA-256 mismatch")
+        data = source.read(MANIFEST_LIMIT + 1)
+    require(len(data) <= MANIFEST_LIMIT and digest(data) == pin, "manifest SHA-256 mismatch")
     doc = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
     require(isinstance(doc, dict) and type(doc.get("schema_version")) is int
             and doc["schema_version"] == 1 and doc.get("snapshot") == SNAPSHOT,
@@ -165,7 +175,8 @@ def pins(doc):
     require(isinstance(doc["build_id"], str) and re.fullmatch("[0-9a-f]{40}", doc["build_id"])
             and int(doc["build_id"], 16), "invalid build ID")
     packages = doc["packages"]
-    require(isinstance(packages, dict) and len(packages) == 19, "expected 19 guest packages")
+    require(isinstance(packages, dict) and 1 <= len(packages) <= 512,
+            "expected 1 to 512 guest packages")
     versions = {}
     for filename in packages:
         match = PACKAGE.fullmatch(filename)
@@ -209,31 +220,33 @@ def serial_sample(command, cwd, env, timeout):
     return bytes(output)
 
 
-def run(tool, *args, cwd=None, timeout=30):
+def run(tool, *args, cwd=None, timeout=30, executable=None):
     env = {"PATH": "/usr/bin", "LC_ALL": "C", "TZ": "UTC", "SOURCE_DATE_EPOCH": str(EPOCH),
            "E2FSPROGS_FAKE_TIME": str(EPOCH)}
     if cwd:
         env["TMPDIR"] = str(cwd)
+    command = [executable or tool, *args]
     try:
         if tool == QEMU and cwd is not None:
-            return serial_sample([tool, *args], cwd, env, timeout)
-        return subprocess.run([tool, *args], cwd=cwd, env=env, check=True, timeout=timeout,
+            return serial_sample(command, cwd, env, timeout)
+        return subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT).stdout
     except (OSError, subprocess.SubprocessError):
         raise Refused(f"{tool} failed or timed out") from None
 
 
+def tool_info(tool, executable=None):
+    path = executable or shutil.which(tool, path="/usr/bin")
+    require(path, f"missing required host tool: {tool}")
+    flag = {"mkfs.ext4": "-V", "fakeroot": "-v"}.get(tool, "--version")
+    line = run(tool, flag, executable=executable).splitlines()
+    require(line and 0 < len(line[0]) <= 256, f"missing version: {tool}")
+    return {**facts(Path(path)), "version": line[0].decode("ascii")}
+
+
 def preflight(names):
-    result = {}
-    for tool in names:
-        path = shutil.which(tool, path="/usr/bin")
-        require(path, f"missing required host tool: {tool}")
-        flag = {"mkfs.ext4": "-V", "fakeroot": "-v"}.get(tool, "--version")
-        line = run(tool, flag).splitlines()
-        require(line and 0 < len(line[0]) <= 256, f"missing version: {tool}")
-        result[tool] = {**facts(Path(path)), "version": line[0].decode("ascii")}
-    return result
+    return {tool: tool_info(tool) for tool in names}
 
 
 def verify(args, work=None):
@@ -386,7 +399,9 @@ def assemble(doc, work, root_mib):
     with tarfile.open(work / "root.tar", "x") as output:
         tree = RootArchive(output)
         for filename in sorted(doc["packages"]):
-            run("zstd", "-dq", filename, "-o", "package.tar", cwd=work, timeout=180)
+            # Only zstd sees the epoch-bearing filename. Both tar readers
+            # receive fixed local archive names, never a host:file argument.
+            run("zstd", "-dq", work / filename, "-o", "package.tar", cwd=work, timeout=180)
             tree.package(filename, work / "package.tar", root_mib * MIB)
             (work / "package.tar").unlink()
         tree.finish(work if "release" in doc else None)
@@ -394,18 +409,25 @@ def assemble(doc, work, root_mib):
     # Neither session executes package code or mounts a filesystem.
     safe(root, directory=True)
     run("fakeroot", "-s", "owners", "--", "bsdtar", "--numeric-owner", "-xpf",
-        "root.tar", "-C", "root", cwd=work, timeout=300)
+        "./root.tar", "-C", "root", cwd=work, timeout=300)
     os.utime(root, (EPOCH, EPOCH))
 
 
 def build(args, work):
     safe(work, directory=True, private=True)
     doc, report = verify(args, work)
+    img = args.qemu_img_bin or shutil.which("qemu-img", path="/usr/bin")
+    if img:
+        report["tools"]["qemu-img"] = tool_info("qemu-img", img)
     assemble(doc, work, args.root_mib)
     files = {}
     for name, mib in (("root.ext4", args.root_mib), ("workspace.ext4", args.workspace_mib),
                       ("golden.raw", args.golden_mib)):
-        run("qemu-img", "create", "-f", "raw", name, f"{mib}M", cwd=work)
+        if img:
+            run("qemu-img", "create", "-f", "raw", name, f"{mib}M", cwd=work, executable=img)
+        else:
+            with (work / name).open("xb") as raw:
+                raw.truncate(mib * MIB)
         if name != "golden.raw":
             root = name == "root.ext4"
             fsid = str(uuid.uuid5(uuid.NAMESPACE_URL, args.manifest_sha256 + "/" + name))
@@ -442,18 +464,19 @@ def measure(args):
     for name in ("root.ext4", *KERNEL):
         safe(base / name)
         require(facts(base / name) == report["outputs"][name], "changed boot media")
-    preflight([QEMU])
+    tool_info(QEMU, args.qemu_bin)
     if args.dry_run:
         return {"status": "probe inputs checked"}
     memory_guard(args.emulator_overhead_mib)
     start = time.monotonic()
-    output = run(QEMU, "-accel", "tcg", "-cpu", "max", "-smp", "1", "-m", "4G",
+    firmware = ["-L", args.firmware_dir] if args.firmware_dir else []
+    output = run(QEMU, *firmware, "-accel", "tcg", "-cpu", "max", "-smp", "1", "-m", "4G",
                  "-no-user-config", "-display", "none", "-nic", "none", "-monitor", "none", "-serial", "stdio",
                  "-no-reboot", "-drive", "file=root.ext4,if=virtio,format=raw,snapshot=on",
                  "-kernel", "vmlinuz", "-initrd", "initramfs", "-append",
                  "nokaslr root=/dev/vda rw init=/usr/lib/systemd/systemd console=ttyS0 quiet "
                  f"systemd.unit=arx-clock@{args.probe_seconds}.service",
-                 cwd=base, timeout=min(args.timeout, args.budget))
+                 cwd=base, timeout=min(args.timeout, args.budget), executable=args.qemu_bin)
     wall = time.monotonic() - start
     samples = re.findall(rb"^ARX_CLOCK ([0-9]+\.[0-9]{2}) ([0-9]+\.[0-9]{2})\r?$", output, re.M)
     require(len(samples) == 1 and 0 < wall <= min(args.budget, args.timeout),
@@ -478,6 +501,9 @@ def main(argv=None):
     parser.add_argument("--manifest-sha256")
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--image-manifest-sha256")
+    parser.add_argument("--qemu-bin", type=Path)
+    parser.add_argument("--qemu-img-bin", type=Path)
+    parser.add_argument("--firmware-dir", type=Path)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--emulator-overhead-mib", type=int)
     for flag, default, low, high in (("root-mib", 2048, 128, 32768), ("workspace-mib", 256, 32, 32768),
@@ -490,6 +516,12 @@ def main(argv=None):
         require(getattr(os, "geteuid", lambda: -1)() != 0, "non-root user required")
         args = parser.parse_args(argv)
         require(sys.platform == "linux", "Linux host required")
+        for binary in (args.qemu_bin, args.qemu_img_bin):
+            if binary is not None:
+                safe(binary)
+                require(os.access(binary, os.X_OK), "QEMU binary is not executable")
+        if args.firmware_dir is not None:
+            safe(args.firmware_dir, directory=True)
         require(not args.dry_run or args.measure_overhead, "--dry-run requires --measure-overhead")
         if args.check_tools:
             result = preflight((*TOOLS, "gpgv"))
