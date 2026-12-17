@@ -238,7 +238,8 @@ fn validate_unit(bytes: &[u8], expected: [u8; 32]) -> Result<(), NativeRefusal> 
             && let Some((key, value)) = line.split_once('=')
             && key.trim_ascii() == "Options"
         {
-            if seen || !nodiscard(value.trim_ascii()) {
+            let options = value.trim_ascii();
+            if seen || !options.split(',').any(|s| s == "nodiscard") || !no_discard(options) {
                 return Err(UNKNOWN);
             }
             seen = true;
@@ -247,19 +248,23 @@ fn validate_unit(bytes: &[u8], expected: [u8; 32]) -> Result<(), NativeRefusal> 
     seen.then_some(()).ok_or(UNKNOWN)
 }
 
-fn nodiscard(options: &str) -> bool {
-    let mut found = false;
-    for option in options.split(',') {
-        if option.is_empty()
-            || option.bytes().any(|byte| !byte.is_ascii_graphic())
-            || option.contains(['\\', '\'', '"'])
-            || option.split('=').next() == Some("discard")
-        {
-            return false;
-        }
-        found |= option == "nodiscard";
-    }
-    found
+// Live ext4 options may omit the default. The pinned file above must spell it out.
+fn no_discard(options: &str) -> bool {
+    options.split(',').all(|option| {
+        let (key, value) = option.split_once('=').unzip();
+        let name = key.unwrap_or(option);
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            && name != "discard"
+            && value.is_none_or(|v| {
+                name != "nodiscard"
+                    && !v.is_empty()
+                    && v.bytes().all(|b| b.is_ascii_graphic())
+                    && !v.contains(['\\', '\'', '"', '='])
+            })
+    })
 }
 
 #[cfg(test)]

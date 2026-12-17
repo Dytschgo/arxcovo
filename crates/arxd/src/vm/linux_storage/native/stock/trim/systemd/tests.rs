@@ -14,6 +14,7 @@ fn both_trim_units_are_required_and_active_or_ambiguous_states_refuse() {
         ("masked", "masked", "inactive"),
         ("not-found", "", "inactive"),
         ("loaded", "disabled", "inactive"),
+        ("loaded", "static", "inactive"),
     ] {
         let other = trim_unit(units[1], load, file, active);
         assert!(check_units(&format!("{timer}\n\n{other}\n"), &units, inactive_trim_unit).is_ok());
@@ -21,7 +22,10 @@ fn both_trim_units_are_required_and_active_or_ambiguous_states_refuse() {
     for (load, file, active) in [
         ("loaded", "enabled", "inactive"),
         ("loaded", "disabled", "active"),
-        ("loaded", "static", "inactive"),
+        ("loaded", "static", "active"),
+        ("loaded", "static", "activating"),
+        ("loaded", "static", "failed"),
+        ("masked", "static", "inactive"),
         ("masked", "masked", "active"),
         ("masked", "masked", "activating"),
         ("masked", "enabled", "inactive"),
@@ -38,6 +42,10 @@ fn both_trim_units_are_required_and_active_or_ambiguous_states_refuse() {
             )
             .is_err()
         );
+    }
+    for name in ["fstrim.timer", "other.service", "other.timer"] {
+        let state = trim_unit(name, "loaded", "static", "inactive");
+        assert!(check_units(&state, &[name], inactive_trim_unit).is_err());
     }
     assert!(check_units(&timer, &units, inactive_trim_unit).is_err());
     assert!(check_units("", &units, inactive_trim_unit).is_err());
@@ -74,6 +82,36 @@ fn checks_the_loaded_mount_where_options_and_fragment() {
         parse(text).unwrap(),
         Path::new("/etc/systemd/system/test.mount")
     );
+    for live in [
+        "rw,relatime,grpquota",
+        "rw,nodiscard",
+        "rw,errors=remount-ro",
+    ] {
+        assert!(parse(&text.replace("ro,nodiscard", live)).is_ok(), "{live}");
+    }
+    for live in [
+        "",
+        "discard",
+        "rw,discard=async",
+        "nodiscard,discard",
+        "discard,nodiscard",
+        "rw,,nodev",
+        "rw,",
+        ",rw",
+        "rw, discard",
+        "rw,\tdiscard",
+        "rw,\"discard\"",
+        "rw,dis\\card",
+        "rw,=async",
+        "rw,foo=",
+        "rw,nodiscard=1",
+        "rw,\0",
+    ] {
+        assert!(
+            parse(&text.replace("ro,nodiscard", live)).is_err(),
+            "{live}"
+        );
+    }
     for invalid in [
         text.replace("Options=ro,nodiscard", "Options=ro,discard"),
         text.replace("Where=/test", "Where=/elsewhere"),
@@ -114,6 +152,7 @@ fn over_bus<T>(
         let mut manager = Manager {
             started,
             bus: RefCell::new(bus),
+            check_file: |path| path.is_absolute().then_some(()).ok_or(UNKNOWN),
         };
         check(&mut manager)
     })
@@ -156,11 +195,15 @@ fn names(items: &[&str]) -> Vec<u8> {
 }
 
 fn exec(path: Option<&str>) -> Vec<u8> {
+    exec_argv(path, &["--discard", "/test"])
+}
+
+fn exec_argv(path: Option<&str>, args: &[&str]) -> Vec<u8> {
     let mut out = b"\x0ea(sasbttttuii)\0".to_vec();
     let mut data = Vec::new();
     if let Some(path) = path {
         text(&mut data, path);
-        strings(&mut data, &[path, "--discard", "/test"]);
+        strings(&mut data, &[&[path][..], args].concat());
         number(&mut data, 0);
         pad(&mut data, 8);
         data.extend([0; 44]);
@@ -249,9 +292,7 @@ fn property(call: &Call) -> (&'static str, &str) {
         .rsplit('\0')
         .next()
         .unwrap();
-    let ty = if key.starts_with("Exec")
-        || matches!(key, "RemainAfterExit" | "Where" | "Options" | "Unit")
-    {
+    let ty = if key.starts_with("Exec") || matches!(key, "Where" | "Options" | "Unit") {
         interface
     } else {
         "org.freedesktop.systemd1.Unit"
@@ -273,18 +314,19 @@ fn normal(style: Style, call: &Call) -> Vec<u8> {
             let value = match key {
                 "Id" => string(unit),
                 "LoadState" => string("loaded"),
-                "ActiveState" if unit == MOUNT => string("active"),
+                "ActiveState" if matches!(unit, MOUNT | TIMER) => string("active"),
                 "ActiveState" => string("inactive"),
+                "UnitFileState" if unit == "fstrim.service" => string("static"),
                 "UnitFileState" => string("disabled"),
-                "NeedDaemonReload" | "StopWhenUnneeded" => vec![1, b'b', 0, 0, 0, 0, 0, 0],
+                "NeedDaemonReload" => vec![1, b'b', 0, 0, 0, 0, 0, 0],
+                "DefaultDependencies" => vec![1, b'b', 0, 0, 1, 0, 0, 0],
                 "Where" => string("/test"),
-                "Options" => string("rw,nodiscard"),
-                "FragmentPath" => string("/etc/systemd/system/test.mount"),
+                "Options" => string("rw,relatime,grpquota"),
+                "FragmentPath" => string(&format!("/etc/systemd/system/{unit}")),
                 "Names" => names(&[unit]),
                 "Unit" => string(SERVICE),
                 "Triggers" if unit == TIMER => names(&[SERVICE]),
                 "TriggeredBy" if unit == SERVICE => names(&[TIMER]),
-                "RemainAfterExit" => vec![1, b'b', 0, 0, 1, 0, 0, 0],
                 name if name.starts_with("Exec") => exec(None),
                 _ => names(&[]),
             };
@@ -352,6 +394,79 @@ fn both_daemons_verify_mount_stock_units_and_stable_scheduled_work() {
 }
 
 #[test]
+fn typed_timer_commands_require_stable_transparent_argv_and_readable_files() {
+    for (path, args, allowed) in [
+        ("systemd-tmpfiles", &["--clean"][..], true),
+        ("/usr/bin/systemd-tmpfiles", &["--clean"], true),
+        ("/usr/bin/systemd-tmpfiles", &["--clean", ""], false),
+        ("/usr/bin/systemd-tmpfiles", &["--clean --all"], false),
+        ("/usr/bin/sh", &["-c", "true"], false),
+        ("/usr/bin/env", &["systemd-tmpfiles", "--clean"], false),
+        ("/usr/bin/unknown", &[], false),
+    ] {
+        let result = over_bus(
+            Style::Broker,
+            |call| {
+                if call.member == "Get" && property(call) == (SERVICE, "ExecStart") {
+                    let data = exec_argv(Some(path), args);
+                    Some(reply(Style::Broker, call, OWNER, CLIENT, "v", &data))
+                } else {
+                    Some(normal(Style::Broker, call))
+                }
+            },
+            |manager| manager.trim_snapshot(b"/test"),
+        );
+        assert_eq!(result.is_ok(), allowed, "{path} {args:?}");
+    }
+    for missing in ["FragmentPath", "DropInPaths"] {
+        let result = over_bus(
+            Style::Daemon,
+            |call| {
+                if call.member == "Get" && property(call) == (SERVICE, missing) {
+                    let data = if missing == "FragmentPath" {
+                        string("/missing")
+                    } else {
+                        names(&["/missing"])
+                    };
+                    Some(reply(Style::Daemon, call, OWNER, CLIENT, "v", &data))
+                } else {
+                    Some(normal(Style::Daemon, call))
+                }
+            },
+            |manager| {
+                manager.check_file =
+                    |path| (path != Path::new("/missing")).then_some(()).ok_or(UNKNOWN);
+                manager.trim_snapshot(b"/test")
+            },
+        );
+        assert!(matches!(result, Err(UNKNOWN)), "{missing}");
+    }
+}
+
+#[test]
+fn shadow_integrity_check_is_one_literal_argument_on_the_canonical_start_only() {
+    let script = "/usr/bin/pwck -qr || r=1; /usr/bin/grpck -r && exit $r";
+    let check = |unit, key, args: &[&str]| properties::timer_command(unit, key, "/bin/sh", args);
+    let argv = ["/bin/sh", "-c", script];
+    assert!(check("shadow.service", "ExecStart", &argv).is_ok());
+    assert!(check("other.service", "ExecStart", &argv).is_err());
+    assert!(check("shadow.service", "ExecStop", &argv).is_err());
+    for args in [
+        &["/bin/sh", "-c", script, "extra"][..],
+        &[
+            "/bin/sh",
+            "-c",
+            "/usr/bin/pwck",
+            "-qr || r=1; /usr/bin/grpck -r && exit $r",
+        ],
+        &["/bin/sh", "-c", "true"],
+        &["other", "-c", script],
+    ] {
+        assert!(check("shadow.service", "ExecStart", args).is_err());
+    }
+}
+
+#[test]
 fn stock_state_and_mount_mismatches_refuse_on_the_wire() {
     for (name, key, bad) in [
         (MOUNT, "Where", "/other"),
@@ -362,6 +477,7 @@ fn stock_state_and_mount_mismatches_refuse_on_the_wire() {
         (TRIM_UNITS[0], "ActiveState", "active"),
         (TRIM_UNITS[0], "ActiveState", "failed"),
         (TRIM_UNITS[0], "UnitFileState", "enabled"),
+        (TRIM_UNITS[0], "UnitFileState", "static"),
         (TRIM_UNITS[1], "LoadState", "unknown"),
         (TRIM_UNITS[1], "ActiveState", "activating"),
         (TRIM_UNITS[1], "Id", "fstrim.timer"),
@@ -412,7 +528,7 @@ fn rejects_wrong_object_queued_trim_and_malformed_or_changing_timer_commands() {
                             data.push(0);
                             Some(("v", data))
                         }
-                        "changed" if proving => Some(("v", exec(Some("/usr/bin/true")))),
+                        "changed" if proving => Some(("v", exec_argv(Some("/usr/bin/true"), &[]))),
                         _ => None,
                     },
                     _ => None,
@@ -545,7 +661,7 @@ fn templates_follow_lookup_precedence_and_refuse_unsafe_roots() {
 }
 
 #[test]
-fn every_activation_or_stop_command_must_be_a_typed_empty_array() {
+fn every_activation_or_stop_command_must_match_its_typed_array() {
     for keys in [
         &["ExecStop", "ExecStopPost"][..],
         &[
@@ -555,10 +671,12 @@ fn every_activation_or_stop_command_must_be_a_typed_empty_array() {
             "ExecStartPost",
             "ExecReload",
             "ExecReloadPost",
+            "ExecStop",
             "ExecStopPost",
         ][..],
     ] {
         let mut seen = Vec::new();
+        let expected: Vec<_> = keys.iter().map(|&key| (key, "")).collect();
         over_bus(
             Style::Daemon,
             |call| {
@@ -567,7 +685,7 @@ fn every_activation_or_stop_command_must_be_a_typed_empty_array() {
                 }
                 Some(normal(Style::Daemon, call))
             },
-            |manager| manager.require_no_timer_commands(SERVICE, keys),
+            |manager| manager.verify_timer_commands(SERVICE, &expected),
         )
         .unwrap();
         assert_eq!(seen, keys);
@@ -585,7 +703,7 @@ fn every_activation_or_stop_command_must_be_a_typed_empty_array() {
                         Some(normal(Style::Daemon, call))
                     }
                 },
-                |manager| manager.require_no_timer_commands(SERVICE, keys),
+                |manager| manager.verify_timer_commands(SERVICE, &expected),
             );
             assert_eq!(result, Err(UNKNOWN));
         }

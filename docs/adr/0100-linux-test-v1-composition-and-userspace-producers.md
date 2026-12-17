@@ -277,8 +277,11 @@ pass the existing `require_exclusion`
 - For `scheduled = TrimAccess::Excluded`, read the system manager's
   `LoadState`, `UnitFileState` and `ActiveState` for both
   `fstrim.timer` and `fstrim.service`. Each must be masked, not-found, or
-  disabled **and** inactive. Reject an active trim job even if it was masked
-  after starting. Take the union of enabled timer files (including runtime
+  disabled **and** inactive. **The owner-approved amendment of 2026-12-17**
+  also accepts loaded, static and inactive for `fstrim.service` only. The stock
+  util-linux service has no `[Install]` section. The checks for `fstrim.timer`
+  and all other timers still apply. Reject an active trim job even if it was
+  masked after starting. Take the union of enabled timer files (including runtime
   enablement), active or activating timer units, and timers with pending
   activation or trigger jobs. Join the manager's unit-file, loaded-unit and
   job inventories, including disabled-but-started and transient timers.

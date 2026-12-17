@@ -28,6 +28,7 @@ type Result<T, E = NativeRefusal> = std::result::Result<T, E>;
 pub(super) struct Manager {
     started: Instant,
     bus: RefCell<SystemBus>,
+    check_file: fn(&Path) -> Result<()>,
 }
 
 impl Manager {
@@ -37,6 +38,10 @@ impl Manager {
         Ok(Self {
             started,
             bus: RefCell::new(bus),
+            check_file: |path| {
+                let leaf = path.file_name().and_then(|s| s.to_str()).ok_or(UNKNOWN)?;
+                super::read_unit_file(path, leaf, super::MOUNT_UNIT_LIMIT).map(|_| ())
+            },
         })
     }
 
@@ -89,8 +94,21 @@ impl Manager {
         let inventory = inventory::Inventory::new(self);
         let snapshot = inspection::observe(
             &|request| inventory.read(request),
-            &|properties, unit| self.show(properties, unit),
-            &|unit, properties| self.require_no_timer_commands(unit, properties),
+            &|properties, unit| {
+                let raw = self.show(properties, unit)?;
+                let fields = fields(&raw)?;
+                if let Some(fragment) = fields.get("FragmentPath").filter(|s| !s.is_empty()) {
+                    (self.check_file)(Path::new(fragment))?;
+                }
+                if let Some(paths) = fields.get("DropInPaths") {
+                    for path in paths.split_ascii_whitespace() {
+                        self.check_time()?;
+                        (self.check_file)(Path::new(path))?;
+                    }
+                }
+                Ok(raw)
+            },
+            &|unit, commands| self.verify_timer_commands(unit, commands),
             workspace,
         )?;
         self.finish()?;
@@ -153,7 +171,7 @@ fn mount_unit_path<'a>(
         || fields.get("Where").map(|where_| where_.as_bytes()) != Some(workspace_path)
         || !fields
             .get("Options")
-            .is_some_and(|options| super::nodiscard(options))
+            .is_some_and(|options| super::no_discard(options))
     {
         return Err(UNKNOWN);
     }
@@ -168,11 +186,13 @@ fn inactive_trim_unit(fields: &Fields<'_>) -> bool {
     matches!(
         (
             fields.get("LoadState").copied(),
-            fields.get("UnitFileState").copied()
+            fields.get("UnitFileState").copied(),
+            fields.get("Id").copied()
         ),
-        (Some("masked"), Some("masked"))
-            | (Some("not-found"), Some(""))
-            | (Some("loaded"), Some("disabled"))
+        (Some("masked"), Some("masked"), _)
+            | (Some("not-found"), Some(""), _)
+            | (Some("loaded"), Some("disabled"), _)
+            | (Some("loaded"), Some("static"), Some("fstrim.service"))
     )
 }
 
