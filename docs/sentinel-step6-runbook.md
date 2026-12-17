@@ -441,8 +441,10 @@ come only from a signed, read-only readback. It has two steps.
    {"verb":"readback","payload":<exact payload bytes>,"signature":"<128 hex>"}
    ```
 
-   Send the exact signed payload bytes, without the trailing LF. The service answers only
-   from an already-open runtime, so a readback before a qualification is refused.
+   Send the exact signed payload bytes, without the trailing LF. `readback` cannot open a
+   runtime, so it is refused if none is open. An already-open runtime can answer before a
+   qualification (`phase` `none`, for recovery). In the fresh staged workflow, `qualify`
+   is still required to obtain the `lh02_receipt_id` and `lh03_receipt_id` pair.
 
 **Reply:** stdout is `read`, then one JSON line with exit code `0`. The line holds:
 
@@ -1082,8 +1084,13 @@ interrupted. The reboot clears `/run`.
   `ExecStart=!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ --groups=@CLAIM_GID@ --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/local/libexec/arxcovo/arxd <entry>`,
   with `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP` (bound `0x1c0`),
   `NoNewPrivileges=yes`, an empty `AmbientCapabilities=` and **no
-  `SupplementaryGroups=`**. After reinstalling the stage, run `systemctl daemon-reload`
-  and restart the units.
+  `SupplementaryGroups=`**. A stage reinstall needs no manual reload or helper restart:
+  after the Path A stop, the
+  [installer](../crates/arxd/src/service/native/linux_test_selection/stage/install.rs)
+  installs the units, reloads systemd, starts the two managers and then `arxd`, and only
+  then binds and publishes the preparation. Leave the per-scope writer and observer helper
+  units to their managers, which require them inactive before starting them. An extra
+  `arxd` restart after publication would invalidate the invocation binding.
 - **Trim verification
   ([#1054](https://github.com/Dytschgo/arxcovo/pull/1054)):** stock trim verification
   queries `org.freedesktop.systemd1` in process over `/run/dbus/system_bus_socket`. It no
