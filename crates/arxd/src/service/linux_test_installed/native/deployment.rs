@@ -10,6 +10,7 @@ use super::super::{
 };
 use crate::{
     service::{
+        guest_bus::Activity,
         layout::Layout,
         native::{PrivateStage, read_public_selection},
     },
@@ -87,7 +88,7 @@ fn sealed_golden(
 /// Deployment facts of one authenticated stage generation and its held storage.
 pub(crate) struct StagedDeployment {
     pub(super) export: Arc<crate::vm::linux_installed::Export>,
-    activity: crate::service::guest_bus::Activity,
+    activity: Activity,
     stage: PrivateStage,
     storage: Arc<InstalledStorageCustody>,
     layout: Layout,
@@ -97,6 +98,7 @@ impl StagedDeployment {
     pub(crate) fn new(
         layout: &Layout,
         stage: PrivateStage,
+        activity: Activity,
         storage: InstalledStorageCustody,
     ) -> Result<Self> {
         layout.config().parent().context("config parent")?;
@@ -104,10 +106,7 @@ impl StagedDeployment {
             export: Arc::new(crate::vm::linux_installed::Export::new(
                 stage.publisher_pins().clone(),
             )?),
-            activity: crate::service::guest_bus::Activity::service(
-                stage.candidate().uid(),
-                &stage.publisher_pins().agents,
-            )?,
+            activity,
             stage,
             storage: Arc::new(storage),
             layout: layout.clone(),
@@ -297,11 +296,12 @@ impl DeploymentFacts for StagedDeployment {
         ))
     }
 
-    /// The staged sealed Ubuntu golden, published through `seal_template` and bound only when
+    /// The staged sealed Ubuntu golden, charged against held storage and bound only when
     /// the sealed build reads back with exactly these disk and VARS digests.
     fn publication(&self) -> Result<Option<GoldenPublication>> {
         let (recipe, template, _, _) = self.stage.golden();
-        let (resources, claim) = self.workload();
+        let (_, claim) = self.workload();
+        let (_, _, capacity) = self.storage.observation(None)?;
         Ok(Some(GoldenPublication {
             template: sealed_golden(
                 template,
@@ -312,8 +312,7 @@ impl DeploymentFacts for StagedDeployment {
                 },
                 claim,
             ),
-            host: self.host_observation(),
-            resources,
+            capacity: capacity.context("golden storage capacity unavailable")?,
         }))
     }
 

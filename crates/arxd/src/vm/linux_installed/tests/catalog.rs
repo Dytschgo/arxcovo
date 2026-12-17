@@ -1,10 +1,11 @@
 //! Sealed golden readback: absent, empty, mismatched or aliased rows refuse; nothing is seeded.
-//! Publication goes through `seal_template` and binds only an identical read-back row.
+//! Publication charges storage and binds only an identical read-back row.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::vm::{
-    ArtifactSlot, DiskClaim,
+    Action, ArtifactSlot, DiskClaim, HostObservation, InstalledRunRequest,
+    installed_linux_tests::Setup,
     paths::{ArtifactPin, FileIdentity},
 };
 use std::cell::Cell;
@@ -140,7 +141,7 @@ fn absent_empty_or_mismatched_catalog_rows_refuse() {
     assert!(CatalogBinding::read_back(&rows(), &unscoped, "ubuntu-web").is_err());
 }
 
-/// A controller stand-in: counts `seal_template` calls, answers each with `answer`, and reads
+/// A controller stand-in: counts publication calls, answers each with `answer`, and reads
 /// back `rows` afterwards.
 struct Publisher {
     rows: Rows,
@@ -158,12 +159,7 @@ impl GoldenCatalog for Publisher {
 }
 
 impl GoldenPublisher for Publisher {
-    fn seal(
-        &self,
-        _: &SealedTemplate,
-        _: HostObservation,
-        _: Resources,
-    ) -> Result<std::result::Result<(), Refusal>> {
+    fn seal(&self, _: &GoldenPublication) -> Result<std::result::Result<(), Refusal>> {
         self.seals.set(self.seals.get() + 1);
         Ok(self.answer)
     }
@@ -188,16 +184,9 @@ fn golden() -> GoldenPublication {
             vars_digest: [11; 32],
             disk: DiskClaim::default(),
         },
-        host: HostObservation {
-            owner_idle: Some(true),
-            logical_cpus: Some(8),
-            available_ram: Some(16 << 30),
-            capacity: None,
-        },
-        resources: Resources {
-            vcpus: 2,
-            guest_ram: 2 << 30,
-            overhead_ram: 256 << 20,
+        capacity: Capacity {
+            free_bytes: 170 << 30,
+            managed_bytes: 20 << 30,
         },
     }
 }
@@ -215,6 +204,120 @@ fn publication_seals_once_and_binds_the_identical_read_back_row() {
     let busy = publisher(Err(Refusal::Busy));
     let again = CatalogBinding::publish(&busy, &scope(), "ubuntu-web", &golden()).unwrap();
     assert_eq!((busy.seals.get(), again), (1, bound));
+}
+
+#[test]
+fn pre_route_golden_uses_held_disk_capacity_even_on_a_single_cpu_host() -> Result<()> {
+    let setup = Setup::open()?;
+    let (controller, scope) = (&setup.ctrl, &setup.scope);
+    let request = setup.request([0x61; 16], 1);
+    let small = HostObservation {
+        logical_cpus: Some(1),
+        available_ram: Some(8 << 30),
+        ..request.host
+    };
+    let mut publication = GoldenPublication {
+        template: SealedTemplate {
+            id: scope.template_id,
+            guest: Guest::UbuntuX86_64,
+            recipe_digest: [0x33; 32],
+            disk_digest: request.golden.1[0].pin.sha256,
+            vars_digest: request.golden.1[1].pin.sha256,
+            disk: DiskClaim {
+                images: 4096,
+                ..DiskClaim::default()
+            },
+        },
+        capacity: small.capacity.unwrap(),
+    };
+    // The general template API still requires full host admission.
+    assert_eq!(
+        controller.seal_template(&publication.template, small, request.resources)?,
+        Err(Refusal::Cpu)
+    );
+    let publish = |golden: &GoldenPublication| {
+        CatalogBinding::publish(controller, scope, "ubuntu-test", golden)
+    };
+    let binding = publish(&publication)?;
+    assert_eq!(binding.pins().golden_generation, scope.golden_generation);
+    assert_eq!(publish(&publication)?, binding);
+    publication.capacity.free_bytes = 50 << 30;
+    assert_eq!(controller.seal(&publication)?, Err(Refusal::Disk));
+    assert!(publish(&publication).is_err());
+    Ok(())
+}
+
+#[test]
+fn installed_create_and_start_each_require_live_capacity_and_fresh_idle() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let setup = Setup::open()?;
+    let (controller, scope) = (&setup.ctrl, &setup.scope);
+    let vm = [0x61; 16];
+    setup.create_and_publish(vm, [0x71; 16], 1)?;
+    let (mut create, storage) = setup.new_req([0x62; 16], [0x72; 16], 2, 2002);
+    let [idle, stale, active, missing] = crate::service::guest_bus::pre_boot_readings();
+    let resources = create.resources;
+    let ram = (16_u64 << 30) + resources.guest_ram + resources.overhead_ram;
+    let cpus = 2 * resources.vcpus;
+    let host = |owner_idle, logical, bytes| HostObservation {
+        owner_idle,
+        logical_cpus: Some(logical),
+        available_ram: Some(bytes),
+        capacity: Some(Capacity {
+            free_bytes: 170 << 30,
+            managed_bytes: 20 << 30,
+        }),
+    };
+    let mut start = InstalledRunRequest {
+        action: Action::Start,
+        vm_id: vm,
+        request_id: setup.request(vm, 3).request_id,
+        host: host(idle, cpus, ram),
+        resources,
+    };
+    for (observation, reason) in [
+        (host(idle, 1, 8 << 30), Refusal::Cpu),
+        (host(idle, cpus - 1, ram), Refusal::Cpu),
+        (host(idle, cpus, ram - 1), Refusal::Ram),
+        (host(active, cpus, ram), Refusal::OwnerActive),
+        (host(stale, cpus, ram), Refusal::UnknownHost),
+        (host(missing, cpus, ram), Refusal::UnknownHost),
+    ] {
+        create.host = observation;
+        start.host = observation;
+        assert_eq!(
+            controller
+                .installed_create_preflight(scope, &create, |_| Ok(()))?
+                .err(),
+            Some(reason)
+        );
+        assert_eq!(
+            controller
+                .installed_admit_create(scope, &create, &storage, |_| Ok(()))?
+                .err(),
+            Some(reason)
+        );
+        assert_eq!(
+            controller
+                .installed_admit_start_stop(scope, &start, |_| Ok(()))?
+                .err(),
+            Some(reason)
+        );
+    }
+    assert_eq!(storage.reserves.load(Ordering::SeqCst), 0);
+    create.host = host(idle, cpus, ram);
+    start.host = create.host;
+    assert!(matches!(
+        controller.installed_create_preflight(scope, &create, |_| Ok(()))?,
+        Ok(None)
+    ));
+    assert!(
+        controller
+            .installed_admit_start_stop(scope, &start, |_| Ok(()))?
+            .is_ok()
+    );
+    Ok(())
 }
 
 #[test]
