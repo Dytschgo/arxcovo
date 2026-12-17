@@ -6,7 +6,11 @@ use super::{
     super::tests::{Fake, Fixture, directory},
     *,
 };
-use crate::service::native::linux_test_selection::tests::{ConfigFixture, write};
+use crate::service::{
+    linux_test_installed::release::tests::qualified::{self, Qualified},
+    native::linux_test_selection::tests::{ConfigFixture, write},
+    owner_cli::linux_test::{Bindings, NonzeroHex, Outcome, ReleaseRecord},
+};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -162,6 +166,40 @@ fn text(purpose: Purpose) -> String {
     serde_json::to_string(&payload(purpose)).unwrap()
 }
 
+/// Every signing verb.
+const SIGNERS: [Signed; 3] = [
+    Signed::Release(Purpose::Activate),
+    Signed::Release(Purpose::Revoke),
+    Signed::Readback,
+];
+
+/// A readback request payload whose expiries are `ttl` after `now` on both clocks.
+fn readback_value(challenge: &str, now: ClockReading, ttl: u64) -> Value {
+    json!({
+        "purpose": "readback",
+        "version": 1,
+        "challenge": challenge,
+        "expires_utc_ms": now.utc_ms + ttl,
+        "expires_monotonic_ms": now.monotonic_ms + ttl,
+    })
+}
+
+fn readback_text(challenge: &str, now: ClockReading, ttl: u64) -> String {
+    serde_json::to_string(&readback_value(challenge, now, ttl)).unwrap()
+}
+
+/// A valid input for `signed` at [`NOW`].
+fn input(signed: Signed) -> String {
+    match signed {
+        Signed::Release(purpose) => text(purpose),
+        Signed::Readback => readback_text(&"5c".repeat(32), NOW, 30_000),
+    }
+}
+
+fn word(signed: Signed) -> &'static str {
+    Operation::Sign(signed).word()
+}
+
 /// A config directory holding exactly `bytes` as a root-style `0400` seed.
 fn seeded(bytes: &[u8]) -> ConfigFixture {
     let config = ConfigFixture::new();
@@ -178,8 +216,12 @@ struct Run {
 }
 
 fn run_sign(purpose: Purpose, host: &TestHost, input: &[u8]) -> Run {
+    run_signed(Signed::Release(purpose), host, input)
+}
+
+fn run_signed(signed: Signed, host: &TestHost, input: &[u8]) -> Run {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = sign_command(purpose, host, Cursor::new(input), &mut out, &mut err);
+    let code = sign_command(signed, host, Cursor::new(input), &mut out, &mut err);
     Run { code, out, err }
 }
 
@@ -289,10 +331,19 @@ fn public(seed: &[u8; 32]) -> [u8; 32] {
 fn seed_bytes_never_reach_stdout_stderr_or_refusals() {
     let config = seeded(SEED);
     let host = TestHost::new(&config.dir);
-    for purpose in [Purpose::Activate, Purpose::Revoke] {
-        let ok = run_sign(purpose, &host, text(purpose).as_bytes());
+    for signed in SIGNERS {
+        let ok = run_signed(signed, &host, input(signed).as_bytes());
         signature(&ok);
         assert_no_seed(&ok, SEED);
+    }
+    // Readback refusals after the seed was opened: expired, and a window over 60 s.
+    for ttl in [0, 60_001] {
+        let host = TestHost::new(&config.dir);
+        let request = readback_text(&"5c".repeat(32), NOW, ttl);
+        let run = run_signed(Signed::Readback, &host, request.as_bytes());
+        assert!(host.opened.get());
+        refused(&run, "sign-readback", "record");
+        assert_no_seed(&run, SEED);
     }
     // Refusals after the seed was opened: expired record and a purpose mismatch.
     let expired = TestHost {
@@ -310,20 +361,24 @@ fn seed_bytes_never_reach_stdout_stderr_or_refusals() {
     assert!(expired.opened.get());
     refused(&run, "sign-activation", "record");
     assert_no_seed(&run, SEED);
-    for (purpose, input) in [
-        (Purpose::Activate, text(Purpose::Revoke)),
-        (Purpose::Revoke, "not json".to_owned()),
+    for (signed, bytes) in [
+        (Signed::Release(Purpose::Activate), text(Purpose::Revoke)),
+        (Signed::Release(Purpose::Revoke), "not json".to_owned()),
+        (Signed::Readback, text(Purpose::Activate)),
+        (Signed::Release(Purpose::Activate), input(Signed::Readback)),
     ] {
-        let run = run_sign(purpose, &host, input.as_bytes());
+        let run = run_signed(signed, &host, bytes.as_bytes());
         assert_no_seed(&run, SEED);
         assert_eq!(run.code, REFUSED);
     }
     // A wrong-mode seed with the same bytes refuses without printing them.
     let key = config.dir.join(KEY);
     fs::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
-    let run = run_sign(Purpose::Revoke, &host, text(Purpose::Revoke).as_bytes());
-    refused(&run, "sign-revocation", "seed");
-    assert_no_seed(&run, SEED);
+    for signed in SIGNERS {
+        let run = run_signed(signed, &host, input(signed).as_bytes());
+        refused(&run, word(signed), "seed");
+        assert_no_seed(&run, SEED);
+    }
     let run = run_withdraw(&TestHost {
         root: Cell::new(0),
         ..TestHost::new(&config.dir)
@@ -336,16 +391,15 @@ fn non_root_refuses_before_input_seed_or_stage() {
     let f = Fixture::new();
     f.install(&Fake::default()).unwrap();
     let preparation = fs::read(f.path(4)).unwrap();
-    for purpose in [Purpose::Activate, Purpose::Revoke] {
-        let verb = Operation::Sign(purpose).word();
+    for signed in SIGNERS {
         // Refused at entry, and again immediately before the seed open.
         for allowed in [0, 1] {
             let host = TestHost {
                 root: Cell::new(allowed),
                 ..TestHost::new(&f.config.dir)
             };
-            let run = run_sign(purpose, &host, text(purpose).as_bytes());
-            refused(&run, verb, "owner-required");
+            let run = run_signed(signed, &host, input(signed).as_bytes());
+            refused(&run, word(signed), "owner-required");
             assert!(!host.opened.get());
         }
     }
@@ -384,7 +438,7 @@ fn seed_custody_refuses_links_modes_owners_and_lengths() {
         let config = seeded(bytes);
         let key = config.dir.join(KEY);
         let other = config.dir.join("other");
-        let mut host = TestHost::new(&config.dir);
+        let mut owner = TestHost::new(&config.dir).owner;
         match kind {
             "absent" => fs::remove_file(&key).unwrap(),
             "symlink" => {
@@ -396,8 +450,8 @@ fn seed_custody_refuses_links_modes_owners_and_lengths() {
                 Permissions::from_mode(u32::from_str_radix(kind, 8).unwrap()),
             )
             .unwrap(),
-            "uid" => host.owner.0 += 1,
-            "gid" => host.owner.1 += 1,
+            "uid" => owner.0 += 1,
+            "gid" => owner.1 += 1,
             "link" => fs::hard_link(&key, &other).unwrap(),
             "directory" => {
                 fs::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
@@ -407,10 +461,16 @@ fn seed_custody_refuses_links_modes_owners_and_lengths() {
             }
             _ => {}
         }
-        let run = run_sign(Purpose::Activate, &host, text(Purpose::Activate).as_bytes());
-        assert!(host.opened.get(), "{kind}");
-        refused(&run, "sign-activation", "seed");
-        assert_no_seed(&run, SEED);
+        for signed in SIGNERS {
+            let host = TestHost {
+                owner,
+                ..TestHost::new(&config.dir)
+            };
+            let run = run_signed(signed, &host, input(signed).as_bytes());
+            assert!(host.opened.get(), "{kind}");
+            refused(&run, word(signed), "seed");
+            assert_no_seed(&run, SEED);
+        }
         if kind == "directory" {
             fs::set_permissions(&key, Permissions::from_mode(0o700)).unwrap();
         }
@@ -435,7 +495,12 @@ impl Read for Budget {
 
 /// A valid payload of exactly `len` bytes: spaces after the opening brace.
 fn padded(purpose: Purpose, len: usize) -> Vec<u8> {
-    let text = text(purpose).into_bytes();
+    pad(&text(purpose), len)
+}
+
+/// `text` with spaces after its opening brace, `len` bytes in all.
+fn pad(text: &str, len: usize) -> Vec<u8> {
+    let text = text.as_bytes();
     let mut out = vec![b'{'];
     out.resize(len - text.len() + 1, b' ');
     out.extend_from_slice(&text[1..]);
@@ -448,14 +513,14 @@ fn input_reads_stop_at_the_limit_and_refuse_before_the_seed() {
     // No seed exists here; a refusal of `input` proves the seed was never reached.
     let config = ConfigFixture::new();
     for purpose in [Purpose::Activate, Purpose::Revoke] {
-        let verb = Operation::Sign(purpose).word();
+        let verb = Operation::Sign(Signed::Release(purpose)).word();
         let with_newline = [padded(purpose, LIMIT), b"\n".to_vec()].concat();
         for data in [with_newline, padded(purpose, LIMIT + 1)] {
             assert_eq!(data.len(), LIMIT + 1);
             let host = TestHost::new(&config.dir);
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let reader = Budget { data, at: 0 };
-            let code = sign_command(purpose, &host, reader, &mut out, &mut err);
+            let code = sign_command(Signed::Release(purpose), &host, reader, &mut out, &mut err);
             refused(&Run { code, out, err }, verb, "input");
             assert!(!host.opened.get());
         }
@@ -478,7 +543,11 @@ fn input_reads_stop_at_the_limit_and_refuse_before_the_seed() {
         assert!(verifies(purpose, &payload, &signature, &public(SEED)));
         let host = TestHost::new(&config.dir);
         let run = run_sign(purpose, &host, &padded(purpose, largest + 1));
-        refused(&run, Operation::Sign(purpose).word(), "input");
+        refused(
+            &run,
+            Operation::Sign(Signed::Release(purpose)).word(),
+            "input",
+        );
         assert!(!host.opened.get());
     }
 }
@@ -758,4 +827,331 @@ fn withdraw_removes_only_the_preparation_and_prints_a_bounded_receipt() {
     assert_eq!(receipt["sha256"], Value::Null);
     assert_eq!(receipt["transaction_id"], Value::Null);
     assert_eq!(snapshot(&f.config.dir), before);
+}
+
+fn readback_wire(payload: &str, signature: &str) -> Vec<u8> {
+    format!(r#"{{"verb":"readback","payload":{payload},"signature":"{signature}"}}"#).into_bytes()
+}
+
+#[test]
+fn sign_readback_signs_only_fresh_readback_requests_for_the_real_verifier() {
+    let config = seeded(SEED);
+    let host = TestHost::new(&config.dir);
+    let challenge = "5c".repeat(32);
+    let payload = readback_text(&challenge, NOW, WINDOW);
+    let signature = signature(&run_signed(Signed::Readback, &host, payload.as_bytes()));
+    let request = ReadbackRequest::parse(&readback_wire(&payload, &signature)).unwrap();
+    assert!(request.verify(&public(SEED), NOW).is_ok());
+    assert_eq!(hex::encode(request.challenge().as_bytes()), challenge);
+    // The readback domain is its own: the signature verifies nowhere else.
+    assert!(request.verify(&[7; 32], NOW).is_err());
+    for purpose in [Purpose::Activate, Purpose::Revoke] {
+        assert!(SignedRecord::parse(&wire(purpose, &payload, &signature)).is_err());
+    }
+    let mut flipped = signature.clone().into_bytes();
+    flipped[9] = if flipped[9] == b'0' { b'1' } else { b'0' };
+    let flipped = String::from_utf8(flipped).unwrap();
+    let tampered = ReadbackRequest::parse(&readback_wire(&payload, &flipped)).unwrap();
+    assert!(tampered.verify(&public(SEED), NOW).is_err());
+    let other = payload.replace(&challenge, &"5d".repeat(32));
+    let moved = ReadbackRequest::parse(&readback_wire(&other, &signature)).unwrap();
+    assert!(moved.verify(&public(SEED), NOW).is_err());
+    // Exactly one trailing newline is outside the payload and still signs; the longest
+    // window the verifier accepts signs, one past it and either expired clock refuse.
+    signature_of_readback(&host, format!("{payload}\n").as_bytes());
+    signature_of_readback(&host, readback_text(&challenge, NOW, 60_000).as_bytes());
+    let mono = ClockReading {
+        utc_ms: NOW.utc_ms,
+        monotonic_ms: NOW.monotonic_ms + 60_000,
+    };
+    let utc = ClockReading {
+        utc_ms: NOW.utc_ms + 60_000,
+        monotonic_ms: NOW.monotonic_ms,
+    };
+    for late in [mono, utc] {
+        let host = TestHost {
+            now: late,
+            ..TestHost::new(&config.dir)
+        };
+        let run = run_signed(Signed::Readback, &host, payload.as_bytes());
+        assert!(host.opened.get());
+        refused(&run, "sign-readback", "record");
+        assert_no_seed(&run, SEED);
+    }
+}
+
+/// Readback window used by the tests: well inside the verifier's 60 s bound.
+const WINDOW: u64 = 30_000;
+
+fn signature_of_readback(host: &TestHost, input: &[u8]) -> String {
+    signature(&run_signed(Signed::Readback, host, input))
+}
+
+fn mutate_readback(edit: impl Fn(&mut Value)) -> Vec<u8> {
+    let mut value = readback_value(&"5c".repeat(32), NOW, WINDOW);
+    edit(&mut value);
+    serde_json::to_vec(&value).unwrap()
+}
+
+#[test]
+fn sign_readback_refuses_malformed_wrong_purpose_and_oversized_input_before_the_seed() {
+    let config = seeded(SEED);
+    let readback = input(Signed::Readback);
+    let mut oversized = readback.clone().into_bytes();
+    oversized.pop();
+    oversized.extend(format!(r#","pad":"{}"}}"#, "x".repeat(LIMIT)).bytes());
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("newline", b"\n".to_vec()),
+        ("object", b"{}".to_vec()),
+        ("text", b"readback".to_vec()),
+        ("array", format!("[{readback}]").into_bytes()),
+        ("leading", format!(" {readback}").into_bytes()),
+        ("trailing", format!("{readback} ").into_bytes()),
+        ("crlf", format!("{readback}\r\n").into_bytes()),
+        ("two-newlines", format!("{readback}\n\n").into_bytes()),
+        ("two-objects", format!("{readback}{readback}").into_bytes()),
+        ("oversized", oversized),
+        ("activate", text(Purpose::Activate).into_bytes()),
+        ("revoke", text(Purpose::Revoke).into_bytes()),
+        (
+            "purpose",
+            mutate_readback(|v| v["purpose"] = json!("activate")),
+        ),
+        ("version", mutate_readback(|v| v["version"] = json!(2))),
+        ("unknown", mutate_readback(|v| v["extra"] = json!(1))),
+        (
+            "missing",
+            mutate_readback(|v| {
+                v.as_object_mut().unwrap().remove("challenge");
+            }),
+        ),
+        (
+            "zero-challenge",
+            mutate_readback(|v| v["challenge"] = json!("00".repeat(32))),
+        ),
+        (
+            "uppercase",
+            mutate_readback(|v| v["challenge"] = json!("AB".repeat(32))),
+        ),
+        (
+            "short",
+            mutate_readback(|v| v["challenge"] = json!("5c".repeat(31))),
+        ),
+        (
+            "zero-utc",
+            mutate_readback(|v| v["expires_utc_ms"] = json!(0)),
+        ),
+        (
+            "zero-monotonic",
+            mutate_readback(|v| v["expires_monotonic_ms"] = json!(0)),
+        ),
+        (
+            "negative",
+            mutate_readback(|v| v["expires_utc_ms"] = json!(-1)),
+        ),
+        (
+            "duplicate",
+            readback.replacen("{", r#"{"version":1,"#, 1).into_bytes(),
+        ),
+    ];
+    for (name, input) in cases {
+        let host = TestHost::new(&config.dir);
+        let run = run_signed(Signed::Readback, &host, &input);
+        refused(&run, "sign-readback", "input");
+        assert!(!host.opened.get(), "{name}");
+        assert_no_seed(&run, SEED);
+    }
+    // A readback request is never a release record.
+    for purpose in [Purpose::Activate, Purpose::Revoke] {
+        let host = TestHost::new(&config.dir);
+        let run = run_sign(purpose, &host, readback.as_bytes());
+        refused(&run, word(Signed::Release(purpose)), "input");
+        assert!(!host.opened.get());
+    }
+    // Argument vectors: only the exact no-argument verb is claimed.
+    let argv = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    for words in [
+        &["service", "sign-readbacks"][..],
+        &["service", "readback"],
+        &["sign-readback"],
+        &["services", "sign-readback"],
+    ] {
+        assert_eq!(recovery_entry(&argv(words)), None, "{words:?}");
+    }
+    for extra in ["--seed", "/tmp/seed", ""] {
+        assert_eq!(
+            recovery_entry(&argv(&["service", "sign-readback", extra])),
+            Some(USAGE)
+        );
+    }
+}
+
+#[test]
+fn sign_readback_input_reads_stop_at_the_limit_before_the_seed() {
+    // No seed exists here; a refusal of `input` proves the seed was never reached.
+    let empty = ConfigFixture::new();
+    let readback = input(Signed::Readback);
+    let with_newline = [pad(&readback, LIMIT), b"\n".to_vec()].concat();
+    for data in [with_newline, pad(&readback, LIMIT + 1)] {
+        assert_eq!(data.len(), LIMIT + 1);
+        let host = TestHost::new(&empty.dir);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let reader = Budget { data, at: 0 };
+        let code = sign_command(Signed::Readback, &host, reader, &mut out, &mut err);
+        refused(&Run { code, out, err }, "sign-readback", "input");
+        assert!(!host.opened.get());
+    }
+    // The largest signable readback payload fills the control envelope exactly.
+    let config = seeded(SEED);
+    let largest = LIMIT - readback_wire("", &"0".repeat(128)).len();
+    let payload = pad(&readback, largest);
+    let line = [payload.clone(), b"\n".to_vec()].concat();
+    let signature = signature_of_readback(&TestHost::new(&config.dir), &line);
+    let payload = String::from_utf8(payload).unwrap();
+    let wire = readback_wire(&payload, &signature);
+    assert_eq!(wire.len(), LIMIT);
+    let request = ReadbackRequest::parse(&wire).unwrap();
+    assert!(request.verify(&public(SEED), NOW).is_ok());
+    let host = TestHost::new(&config.dir);
+    let run = run_signed(Signed::Readback, &host, &pad(&readback, largest + 1));
+    refused(&run, "sign-readback", "input");
+    assert!(!host.opened.get());
+}
+
+fn hx<const N: usize>(byte: u8) -> NonzeroHex<N> {
+    NonzeroHex::from_bytes([byte; N]).unwrap()
+}
+
+/// Signs one readback request with `sign-readback` and answers it through the release gate.
+fn read_back(gate: &Qualified, host: &TestHost, challenge: &str) -> Value {
+    let payload = readback_text(challenge, qualified::NOW, WINDOW);
+    let signature = signature_of_readback(host, payload.as_bytes());
+    let request = ReadbackRequest::parse(&readback_wire(&payload, &signature)).unwrap();
+    let reply = gate.readback(&request).unwrap();
+    // The owner CLI prints exactly this object after `read`; it must echo the challenge.
+    let reply = serde_json::to_value(&reply).unwrap();
+    assert_eq!(reply["challenge"], challenge);
+    assert_eq!(
+        reply["transaction_id"],
+        hex::encode(gate.witnesses.transaction_id.as_bytes())
+    );
+    reply
+}
+
+fn field<const N: usize>(reply: &Value, name: &str) -> NonzeroHex<N> {
+    reply[name].as_str().unwrap().parse().unwrap()
+}
+
+/// The R3-05A acceptance path: qualification commits the LH-02/LH-03 pair, `sign-readback`
+/// retrieves their ids from the release gate, `sign-activation` signs a final activation over
+/// exactly those ids and the gate accepts it, and `sign-revocation` signs the inverse over the
+/// activation digest a second readback reports, which the gate accepts and completes.
+#[test]
+fn qualification_readback_activation_and_revocation_run_through_the_root_signers() {
+    let config = seeded(SEED);
+    let host = TestHost {
+        now: qualified::NOW,
+        ..TestHost::new(&config.dir)
+    };
+    let now = qualified::NOW;
+    let q = qualified::qualified(public(SEED)).unwrap();
+    let w = q.witnesses.clone();
+
+    // Tampered readback requests refuse without consuming the challenge.
+    let challenge = "5c".repeat(32);
+    let payload = readback_text(&challenge, now, WINDOW);
+    let sig = signature_of_readback(&host, payload.as_bytes());
+    let mut flipped = sig.clone().into_bytes();
+    flipped[3] = if flipped[3] == b'0' { b'1' } else { b'0' };
+    let flipped = String::from_utf8(flipped).unwrap();
+    let other = payload.replace(&challenge, &"5e".repeat(32));
+    for wire in [
+        readback_wire(&payload, &flipped),
+        readback_wire(&other, &sig),
+    ] {
+        let request = ReadbackRequest::parse(&wire).unwrap();
+        assert!(q.readback(&request).is_err());
+    }
+
+    // Readback: the qualified receipt ids, under the echoed challenge.
+    let reply = read_back(&q, &host, &challenge);
+    assert_eq!(reply["phase"], "qualified");
+    assert_eq!(reply["activation_digest"], Value::Null);
+    let receipts = (
+        field::<16>(&reply, "lh02_receipt_id"),
+        field::<16>(&reply, "lh03_receipt_id"),
+    );
+    assert_eq!(receipts, q.receipts);
+    let replay = ReadbackRequest::parse(&readback_wire(&payload, &sig)).unwrap();
+    assert!(q.readback(&replay).is_err(), "replayed challenge");
+
+    // Activation over the read-back ids.
+    let bindings = |lh02, lh03, nonce| Bindings {
+        transaction_id: w.transaction_id,
+        deployment_id: w.deployment_id,
+        candidate_digest: w.candidate_digest,
+        policy_clearance_digest: w.policy_clearance_digest,
+        running_elf_digest: w.running_elf_digest,
+        host_boot_id: w.host_boot_id,
+        service_invocation_id: w.service_invocation_id,
+        principal: w.principal.clone(),
+        uid: w.uid,
+        gid: w.gid,
+        lh02_receipt_id: lh02,
+        lh03_receipt_id: lh03,
+        expires_utc_ms: now.utc_ms + 600_000,
+        expires_monotonic_ms: now.monotonic_ms + 600_000,
+        release_nonce: hx(nonce),
+    };
+    let activate = |bindings| {
+        let payload = serde_json::to_string(&ReleaseRecord::Activate {
+            version: 1,
+            bindings,
+        })
+        .unwrap();
+        let sig = signature(&run_sign(Purpose::Activate, &host, payload.as_bytes()));
+        let record = SignedRecord::parse(&wire(Purpose::Activate, &payload, &sig)).unwrap();
+        (q.activate(&record), payload)
+    };
+    // The ids are what bind it: a validly signed record over swapped ids refuses.
+    let (swapped, _) = activate(bindings(receipts.1, receipts.0, 0x60));
+    assert_eq!(swapped, Outcome::Refused);
+    let (outcome, activation) = activate(bindings(receipts.0, receipts.1, 0x61));
+    assert_eq!(outcome, Outcome::Active);
+    let digest: [u8; 32] = Sha256::digest(activation.as_bytes()).into();
+
+    // A second readback reports the published activation and its digest.
+    let reply = read_back(&q, &host, &"5d".repeat(32));
+    assert_eq!(reply["phase"], "published");
+    let activation_digest = field::<32>(&reply, "activation_digest");
+    assert_eq!(activation_digest.as_bytes(), &digest);
+    assert_eq!(
+        (
+            field::<16>(&reply, "lh02_receipt_id"),
+            field::<16>(&reply, "lh03_receipt_id")
+        ),
+        receipts
+    );
+
+    // Revocation over the read-back activation digest: accepted, inverse latched, completed.
+    let revocation = serde_json::to_string(&ReleaseRecord::Revoke {
+        version: 1,
+        bindings: bindings(receipts.0, receipts.1, 0x62),
+        activation_digest,
+    })
+    .unwrap();
+    let sig = signature(&run_sign(Purpose::Revoke, &host, revocation.as_bytes()));
+    let record = SignedRecord::parse(&wire(Purpose::Revoke, &revocation, &sig)).unwrap();
+    let latched = q.revoke(&record);
+    assert_eq!(
+        (latched.outcome, latched.needs_inverse.map(|p| p.digest)),
+        (Outcome::Unconfirmed, Some(digest))
+    );
+    assert!(q.complete_inverse(digest).unwrap());
+    assert!(q.unpublished());
+    let done = q.revoke(&record);
+    assert_eq!((done.outcome, done.needs_inverse), (Outcome::Revoked, None));
+    let reply = read_back(&q, &host, &"5f".repeat(32));
+    assert_eq!(reply["phase"], "restored");
 }

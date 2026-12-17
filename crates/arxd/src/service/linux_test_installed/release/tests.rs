@@ -941,3 +941,101 @@ fn recovery_readback_is_signed_challenge_bound_single_use_and_read_only() -> Res
     );
     Ok(())
 }
+
+/// A qualified release gate for the R3-05A root signer's end-to-end test
+/// (`stage/install/recovery/tests.rs`): the gate holds the committed LH-02/LH-03 pair and the
+/// durable qualification is published, as after a live `qualify`. The recovery key is the
+/// caller's, so only that signer's records and readback requests verify. Each step samples the
+/// same live witnesses and clocks and the inactive (absent) public preimage.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) mod qualified {
+    use super::{
+        ClockReading, InstalledLinuxSelection, LiveWitnesses, NOW_MONO, NOW_UTC, Outcome,
+        ReleaseGate, Result, RevokeResult, SignedRecord, UID, cfm, clk, private_temp, qok, recs,
+        rev, selection_preimage_digest, track, wit,
+    };
+    use crate::service::{
+        linux_test_installed::inverse::tests::absent,
+        owner_cli::linux_test::{NonzeroHex, Readback, ReadbackRequest},
+    };
+
+    pub(crate) struct Qualified {
+        gate: ReleaseGate,
+        selection: InstalledLinuxSelection,
+        incarnation: u64,
+        pub(crate) witnesses: LiveWitnesses,
+        /// The receipt ids qualification committed (LH-02, LH-03).
+        pub(crate) receipts: (NonzeroHex<16>, NonzeroHex<16>),
+        _dir: tempfile::TempDir,
+    }
+
+    /// The live clocks every step samples.
+    pub(crate) const NOW: ClockReading = ClockReading {
+        utc_ms: NOW_UTC,
+        monotonic_ms: NOW_MONO,
+    };
+
+    pub(crate) fn qualified(recovery_public_key: [u8; 32]) -> Result<Qualified> {
+        let dir = private_temp();
+        let witnesses = wit(recovery_public_key, selection_preimage_digest(None), 0x31);
+        let (lh02, lh03) = recs(&witnesses, 0x41);
+        let selection = InstalledLinuxSelection::default();
+        selection.bind_client(&UID.to_string())?;
+        let gate = ReleaseGate::open(dir.path())?;
+        let incarnation = qok(&gate, &selection, 0, (&lh02, &lh03), &witnesses)?;
+        let raw = track(dir.path(), &lh02, &lh03)?;
+        raw.execute("UPDATE release_qualification SET state='published'", [])?;
+        Ok(Qualified {
+            gate,
+            selection,
+            incarnation,
+            witnesses,
+            receipts: (lh02.receipt_id, lh03.receipt_id),
+            _dir: dir,
+        })
+    }
+
+    impl Qualified {
+        /// The service's answer to one verified `readback` request.
+        pub(crate) fn readback(&self, request: &ReadbackRequest) -> Result<Readback> {
+            self.gate.readback(request, &self.witnesses, clk())
+        }
+
+        /// The supervisor's `activate` step for one parsed signed record.
+        pub(crate) fn activate(&self, record: &SignedRecord) -> Outcome {
+            self.gate.activate(
+                &self.selection,
+                (record, Some(absent())),
+                self.incarnation,
+                |_| (self.witnesses.clone(), clk(), true),
+                |_| Ok(()),
+            )
+        }
+
+        /// The supervisor's `revoke` step for one parsed signed record.
+        pub(crate) fn revoke(&self, record: &SignedRecord) -> RevokeResult {
+            rev(&self.gate, &self.selection, record, &self.witnesses)
+        }
+
+        /// The supervisor's confirmed drain and closed restoration for a latched inverse.
+        pub(crate) fn complete_inverse(&self, digest: [u8; 32]) -> Result<bool> {
+            let pre = selection_preimage_digest(None);
+            let confirmation = super::InverseConfirmation {
+                observed_public: Some(absent()),
+                ..cfm(digest, pre, true, clk().utc_ms + 20)
+            };
+            self.gate
+                .confirm_inverse_complete(&self.selection, None, &confirmation)
+        }
+
+        /// The selection holds no public release.
+        pub(crate) fn unpublished(&self) -> bool {
+            self.selection.snapshot().public_release.is_none()
+        }
+    }
+}
