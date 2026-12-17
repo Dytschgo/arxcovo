@@ -52,7 +52,7 @@ use super::{
     protocol::{Frame, Role, Scope, Session, Verb, read_frame, write_frame},
     session::Lane,
 };
-use crate::service::launch::issuer_ready::{Channel, SupervisorPhase};
+use crate::service::launch::issuer_ready::{Channel, JoinExpired, SupervisorPhase};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -76,6 +76,7 @@ const ACCEPT_DEADLINE: Duration = Duration::from_secs(30);
 /// The provisional P2 window: publication through the control `Enrolled`, and the longest
 /// the gated grant responder idles.
 pub(crate) const PROVISIONAL: Duration = Duration::from_secs(10);
+const WINDOW_EXPIRED: JoinExpired = JoinExpired("provisional window expired");
 const PRINCIPAL_MAX: usize = 256;
 const GATE_SLICE: Duration = Duration::from_millis(1);
 /// The longest an idle responder waits between observations of the stop state.
@@ -324,7 +325,7 @@ impl ActorRoute {
         until: Instant,
     ) -> Result<()> {
         ensure!(!stop.load(Ordering::SeqCst), "TEST open cancelled");
-        ensure!(Instant::now() < until, "provisional window expired");
+        ensure!(Instant::now() < until, WINDOW_EXPIRED);
         ensure!(
             deployment()?
                 == (
@@ -336,7 +337,7 @@ impl ActorRoute {
         );
         with_pair(pair, until, |pair| pair.revalidate(until))?;
         ensure!(!stop.load(Ordering::SeqCst), "TEST open cancelled");
-        ensure!(Instant::now() < until, "provisional window expired");
+        ensure!(Instant::now() < until, WINDOW_EXPIRED);
         Ok(())
     }
 
@@ -475,7 +476,7 @@ pub(crate) struct ProvisionalSession<'c> {
     /// The retained registration channel, watched until retirement.
     registration: Option<Box<dyn Channel + Send>>,
     /// The session a verified record 11 bound.
-    ready: Option<crate::service::launch::issuer_ready::Session>,
+    ready: Option<(crate::service::launch::issuer_ready::Session, Instant)>,
 }
 
 impl ProvisionalSession<'_> {
