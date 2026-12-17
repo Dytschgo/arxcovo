@@ -73,7 +73,10 @@ def validate(pins):
 
 def encode(history):
     history.finish()
-    pins = history.pins
+    return encode_pins(history.pins)
+
+
+def encode_pins(pins):
     validate(pins)
     preimage = DOMAIN + b"".join(hex_pin(pins[key]) for key in FIELDS)
     checksum = digest(preimage + pins["policy_generation"].to_bytes(8, "big"))
@@ -82,20 +85,24 @@ def encode(history):
     return json.dumps(record, separators=(",", ":")).encode("ascii")
 
 
-def publish(directory, history):
-    data = encode(history)
+def publish(directory, data):
+    """Exclusive publication of the digest record. Only the reviewed publication step calls it."""
+    write_once(directory, NAME, data, 0o400)
+
+
+def write_once(directory, name, data, mode):
     parent = private_directory(directory)
     temporary = ".partial-" + secrets.token_hex(16)
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o400, dir_fd=parent)
+                     mode, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as out:
                 out.write(data)
                 out.flush()
                 os.fsync(out.fileno())
             # No replacement of a previous attestation, even under a concurrent run.
-            os.link(temporary, NAME, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
         finally:
             os.unlink(temporary, dir_fd=parent)
     finally:

@@ -1,4 +1,9 @@
-"""Outside-guest shipping qualification. Live input is exclusively the QEMU socket."""
+"""Outside-guest shipping qualification.
+
+Observation input is exclusively the QEMU socket; a passing run writes only the owner-private
+evidence bundle. Publication (`--publish`) takes only that bundle and a pinned, independent
+reviewer approval of its exact bytes. No event is ever replayed or imported.
+"""
 
 import argparse
 from dataclasses import replace
@@ -9,6 +14,7 @@ import sys
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import evidence
 import record
 import symbols
 from rsp import RSP, Refused, require, connect
@@ -265,28 +271,46 @@ class Parser(argparse.ArgumentParser):
 
 def main(argv=None):
     parser = Parser(allow_abbrev=False)
-    for name in ("manifest", "vmlinux", "arxd", "arxcovo-b1", "socket", "output"):
+    for name in ("manifest", "vmlinux", "arxd", "arxcovo-b1", "socket", "output", "approval"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--manifest-sha256")
+    parser.add_argument("--approval-sha256")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--publish", action="store_true")
     try:
         args = parser.parse_args(argv)
-        require(all((args.manifest, args.manifest_sha256, args.vmlinux, args.arxd, args.arxcovo_b1))
-                and (not args.socket and not args.output if args.dry_run else args.socket and args.output),
-                "missing or conflicting inputs")
+        inputs = (args.manifest, args.vmlinux, args.arxd, args.arxcovo_b1)
+        approval = (args.approval, args.approval_sha256)
+        if args.publish:
+            require(args.manifest_sha256 and args.output and all(approval) and not any(inputs)
+                    and not args.socket and not args.dry_run, "missing or conflicting inputs")
+        else:
+            require(args.manifest_sha256 and all(inputs) and not any(approval)
+                    and (not args.socket and not args.output if args.dry_run
+                         else args.socket and args.output), "missing or conflicting inputs")
         require(sys.platform == "linux", "Linux observer required")
-        manifest = symbols.load(args)
-        if args.dry_run:
-            print('{"status":"inputs_checked"}')
-            return 0
-        with connect(args.socket) as sock:
-            history = Trace(RSP(sock), manifest).run()
-        record.publish(args.output, history)
+        if args.publish:
+            record.hex_pin(args.approval_sha256)
+            reviewed = symbols.checked_file(args.approval, evidence.APPROVAL_LIMIT, args.approval_sha256,
+                                            lambda f: f.read(evidence.APPROVAL_LIMIT + 1))
+            evidence.publish(args.output, reviewed, args.manifest_sha256)
+            status = {"status": "published"}
+        else:
+            manifest = symbols.load(args)
+            if args.dry_run:
+                print('{"status":"inputs_checked"}')
+                return 0
+            with connect(args.socket) as sock:
+                history = Trace(RSP(sock), manifest).run()
+            data = evidence.bundle(history, args.manifest_sha256)
+            evidence.write(args.output, data)
+            # Observation only. The digest record waits for the reviewed publication step.
+            status = {"status": "observed", "bundle_sha256": record.digest(data)}
     except (Exception, KeyboardInterrupt) as exc:
         label = str(exc) if isinstance(exc, Refused) else "input, transport or observer error"
         print(json.dumps({"status": "refused", "reason": label}), file=sys.stderr)
         return 1
-    print('{"status":"pass"}')
+    print(json.dumps(status, separators=(",", ":")))
     return 0
 
 

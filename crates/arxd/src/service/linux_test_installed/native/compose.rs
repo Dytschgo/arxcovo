@@ -39,6 +39,7 @@ use crate::{
         native::{PrivateStage, read_private_stage},
         owner_agreement::installed_service_resolver,
         owner_cli::linux_test::QualifyEvidence,
+        trace_marker,
         unix::bootstrap::require_actor_launch,
     },
     vm::linux_installed::{
@@ -290,6 +291,7 @@ impl StagedRoute {
             },
         );
         let joined = joined.map_err(|error| with_cleanup(join_failure(error), route.retire()))?;
+        let actor_pid = joined.session.actor_pid();
         let custody = route.listener_custody();
         publish(
             effects,
@@ -299,6 +301,18 @@ impl StagedRoute {
             |refusal| {
                 ensure!(!opening_stop.load(Ordering::SeqCst), "opening stopped");
                 let directory = self.deployment.stage_directory()?;
+                // P3 joined: the shipping trace's `p3` success edge, immediately before the
+                // shipping publication gate. The pins are the ones the gate verifies.
+                let stage = self.deployment.stage();
+                let (workload, network, hierarchy) = stage.policy();
+                trace_marker::arxcovo_trace_p3(
+                    &actor_pid,
+                    &stage.launch().launch_closure,
+                    &workload,
+                    &network,
+                    &hierarchy,
+                    &stage.host().1,
+                );
                 publication_gate(
                     shipping_record::verify_installed(directory, self.deployment.stage()),
                     refusal,
@@ -522,7 +536,11 @@ fn registered_pair(
         LivePair::open(pair, Instant::now() + super::super::authority::IO_DEADLINE)
     });
     match result {
-        Ok(pair) => Ok((route, Box::new(pair))),
+        Ok(pair) => {
+            // The shipping trace's `registered` success edge: the authenticated birth child.
+            trace_marker::arxcovo_trace_registered(&pair.facts().child.pid);
+            Ok((route, Box::new(pair)))
+        }
         Err(error) => Err(with_cleanup(error, route.retire())),
     }
 }

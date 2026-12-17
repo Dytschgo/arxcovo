@@ -2553,3 +2553,54 @@ reply's `lh02_receipt_id` and `lh03_receipt_id` are the receipt ids `sign-activa
 binds, and a later readback reports the `activation_digest` that `sign-revocation`
 binds. The daemon still never touches the seed. No socket, RPC, grant or privilege is
 added.
+
+## Addendum: shipping trace evidence, ACL writes, worker births and markers — X01/X09/X10A/X11A (2026-12-17)
+
+Dylan approved option A for each on 2026-12-17. These decisions amend the observer of the
+[Option 2 shipping gate](#step-5-shipping-credential-history-gate-option-2-2026-12-16)
+([`tools/shipping_trace`](../../tools/shipping_trace/README.md)) and add four inert
+markers to `arxd`. They grant no daemon privilege, socket, grant or `unsafe` code.
+
+- **X01: ACL writes.** `setxattr` (188) and `fsetxattr` (190) write the POSIX access ACL of
+  the actor listener (`ListenerCustody::bind`) and of the P2 enrollment record
+  (`ListenerCustody::publish`). The observer accepts them only from the first ordinary
+  thread or an ordinary worker, only after the `handoff` marker, only at a reviewed
+  `sites.ordinary` or `sites.worker` offset and only with unchanged credentials through
+  the return. They refuse from main, the B1 child, B1 and the actor. `membarrier` (324)
+  stays unapproved. It is added only if the pinned release disassembly shows musl reaches
+  it, and that needs separate review.
+- **X09: evidence before publication.** The ordered kernel observations are retained for
+  [independent review](#acceptance). A passing run keeps a bounded, sanitized, ordered
+  history of every tracked task from the service exec through P3: sequence number, TID,
+  role, syscall number, reviewed site offset, integer arguments, kernel-copied capability
+  words, committed credentials, clone arguments, filter digest, births, returns, worker
+  exits and markers. It keeps no pointer, path or buffer byte. Exceeding the event or line
+  bound refuses the run; no event is dropped. The run writes only an owner-private
+  (`0600`) bundle that binds the approved manifest SHA-256, the pins, the event count and
+  digest, and the record it computed. A separate `--publish` step publishes
+  `shipping-credential-history.v1`. It requires an independent reviewer's approval of the
+  exact bundle bytes, pinned by an independently supplied SHA-256. It checks
+  completeness (contiguous sequence numbers and the `handoff`, `closed`, `registered`,
+  `p3` order) and provenance. Publication never replays or imports events, so the
+  prohibition on replay inputs stands.
+- **X10A: worker births.** The exact ordered worker list is replaced by `worker_births`
+  `min`/`max`. Tokio's blocking pool and the per-resolve owner check make the sequence
+  unknowable before the run. Each birth still needs the ordinary thread or a worker after
+  the handoff, `clone` (56) at a reviewed `__clone` site and one of the two pthread flag
+  sets. `clone3`, fork, other flags, an unreviewed site, a birth over `max` and a finished
+  run under `min` refuse. Worker retirement is unchanged, and `sites.worker["60"]` lists
+  both musl exit sites (`__unmapself` and `pthread_exit`).
+- **X11A: markers and manifest.** `crates/arxd/src/service/trace_marker.rs` defines four
+  `#[inline(never)]` `extern "C"` functions that do nothing and keep their arguments
+  through `black_box`, each called only on its success edge. These are `handoff` (before
+  `Entry::release`), `closed` (after a born B1, the P8 strip, readback, roster and `Closed`),
+  `registered` (after `register_launch` and `LivePair::open`, with the birth child's PID)
+  and `p3` (after the join, immediately before the shipping publication gate, with the
+  actor PID, closure, three policy digests and generation that the gate verifies). Names stay
+  mangled because `#[unsafe(no_mangle)]` is forbidden there. Release builds keep `.symtab`.
+  `tools/shipping_trace/generate_manifest.py` resolves the marker PCs, user operands and
+  reviewed syscall sites from the pinned images and validates the result fail closed.
+  An independent review still approves the manifest's SHA-256.
+
+The offline tests use synthetic stops and synthetic ELF images. The live `N-trace` run,
+the real release symbol layout and the live marker PCs are **unverified on real hardware**.

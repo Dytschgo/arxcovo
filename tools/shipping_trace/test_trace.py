@@ -11,12 +11,14 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from fixture import (CHILD, Guest, K, MAIN, ORD, SETPRIV, WORKER, WORKER2, Stub, frame, manifest, mm,
-                     task, word)
+import evidence
+from fixture import (BASE, CHILD, Guest, K, MAIN, ORD, SETPRIV, WORKER, WORKER2, Stub, frame, manifest,
+                     mm, task, word)
 import record
 from rsp import RSP, Refused, connect, stop
 import symbols
 import trace_guest
+import verifier
 
 # ADR 0100 credential stanza for the writer and quota-observer units, byte for byte.
 LAUNCH = (b"!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ --groups=@CLAIM_GID@ "
@@ -588,10 +590,10 @@ class Policy(unittest.TestCase):
         h = trace_guest.Trace(Replay(g), symbols.validate(g.m)).run()
         self.assertEqual(h.threads[task(WORKER)].state, h.ordinary.state)
         self.assertEqual(record.encode(h), GOLDEN)
-        g.m["workers"] = [105]
-        self.refused(g, "unaccounted birth")
+        g.m["sites"]["ordinary"]["56"] = [105]
+        self.refused(g, "unreviewed syscall site")
         g = Guest().scenario()
-        g.m["workers"] = [104]
+        g.m["worker_births"] = dict(min=1, max=1)
         self.refused(g, "incomplete trace")
         g = Guest().scenario(worker=True)
         filter_state(g, event(g, "p3"), 0, 0, WORKER)
@@ -700,6 +702,318 @@ class Policy(unittest.TestCase):
             self.refused(g, "P3")
 
 
+def run(g):
+    return trace_guest.Trace(Replay(g), symbols.validate(g.m)).run()
+
+
+def entries(history, **match):
+    events = [json.loads(line) for line in history.events]
+    return [e for e in events if all(e.get(k) == v for k, v in match.items())]
+
+
+class ListenerAcl(unittest.TestCase):
+    """X01: setxattr (188) and fsetxattr (190) for the listener and P2 enrollment ACLs."""
+    refused = Policy.refused
+
+    def test_listener_creation_and_enrollment_publication(self):
+        # ListenerCustody::bind (setxattr on the held socket's /proc name) on the ordinary
+        # thread, and P2 publication (fsetxattr on the record) on a runtime worker.
+        g = Guest().scenario(worker=True, xattr=((ORD, 188), (WORKER, 190), (ORD, 190)))
+        h = run(g)
+        self.assertEqual(record.encode(h), GOLDEN)
+        calls = [(e["tid"], e["role"], e["nr"], e["site"]) for e in entries(h, event="enter")
+                 if e["nr"] in verifier.XATTR]
+        self.assertEqual(calls, [(ORD, "ordinary", 188, 104), (WORKER, "worker", 190, 104),
+                                 (ORD, "ordinary", 190, 104)])
+        self.assertEqual(len(entries(h, event="return", nr=190)), 2)
+
+    def test_wrong_role_or_before_handoff(self):
+        # Main (even after B1), the B1 child before and after exec, and the first ordinary
+        # thread before the handoff barrier all refuse, with the site reviewed for every role.
+        for pick in (lambda g: syscall(g, 126, 2), lambda g: syscall(g, 157),
+                     lambda g: syscall(g, 157, -1),
+                     lambda g: next(e for e in g.events if e.name == "do_syscall_64" and e.tid == ORD)):
+            for nr in verifier.XATTR:
+                with self.subTest(nr=nr):
+                    g = Guest().scenario(worker=True, xattr=((ORD, 188),))
+                    for role in g.m["sites"]:
+                        g.m["sites"][role][str(nr)] = [104]
+                    change_call(g, pick(g), nr)
+                    self.refused(g, "xattr role or phase")
+
+    def test_unexpected_site_or_credential_change(self):
+        for sites in ([106], None):
+            with self.subTest(sites=sites):
+                g = Guest().scenario(worker=True, xattr=((WORKER, 190),))
+                if sites is None:
+                    del g.m["sites"]["worker"]["190"]
+                else:
+                    g.m["sites"]["worker"]["190"] = sites
+                self.refused(g, "unreviewed syscall site")
+        g = Guest().scenario(xattr=((ORD, 188),))
+        at = g.events.index(syscall(g, 188))
+        result = g.events[at + 1]
+        cred = int.from_bytes(result.memory[task(ORD) + g.m["offsets"]["task_struct"]["cred"]], "little")
+        result.memory[cred + g.m["offsets"]["cred"]["cap_effective"]] = word(1)
+        self.refused(g, "unobserved mutation")
+
+
+class WorkerBirths(unittest.TestCase):
+    """X10A: a bounded count of births at reviewed `__clone` sites with pthread flags."""
+    refused = Policy.refused
+
+    def test_varying_births_within_bound(self):
+        for births, low, high in ((1, 0, 1), (1, 0, 8), (2, 2, 2), (2, 1, 256)):
+            with self.subTest(births=births, low=low, high=high):
+                g = Guest().scenario(worker=births)
+                g.m["worker_births"] = dict(min=low, max=high)
+                h = run(g)
+                self.assertEqual((h.births, h.claims), (births, births))
+                self.assertEqual(record.encode(h), GOLDEN)
+        h = run(Guest().scenario())
+        self.assertEqual(h.births, 0)
+
+    def test_births_beyond_bound_or_short_of_minimum(self):
+        for births, low, high, reason in ((2, 0, 1, "unaccounted birth"), (1, 0, 0, "unaccounted birth"),
+                                          (1, 2, 4, "incomplete trace"), (0, 1, 1, "incomplete trace")):
+            with self.subTest(births=births, low=low, high=high):
+                g = Guest().scenario(worker=births)
+                g.m["worker_births"] = dict(min=low, max=high)
+                self.refused(g, reason)
+
+    def test_unreviewed_clone_site(self):
+        g = Guest().scenario(worker=True)
+        clone = syscall(g, 56, 1)  # the first ordinary worker clone
+        self.assertEqual(clone.tid, ORD)
+        clone.memory[frame(ORD) + g.m["offsets"]["pt_regs"]["ip"]] = word(BASE + 120)
+        self.refused(g, "unreviewed syscall site")
+        g = Guest().scenario(worker=True)
+        del g.m["sites"]["ordinary"]["56"]
+        self.refused(g, "unreviewed syscall site")
+
+    def test_disallowed_clone_flags(self):
+        for flags in (0x7d0f00 | 0x10000000, 0x7d0f00 | 0x20000, 0x3d0f00 & ~0x100, 0x11, 0):
+            with self.subTest(flags=hex(flags)):
+                g = Guest().scenario(worker=True)
+                change_call(g, syscall(g, 56, 1), 56, flags, 88)
+                self.refused(g, "thread flags")
+        g = Guest().scenario(worker=True)
+        change_call(g, syscall(g, 56, 1), 435, 0x9000, 88)
+        self.refused(g, "thread flags")
+        # The second pthread flag variant is accepted when the kernel copy agrees.
+        g = Guest().scenario(worker=True)
+        change_call(g, syscall(g, 56, 1), 56, 0x3d0f00, 88)
+        event(g, "kernel_clone", 1).memory[K + 0xa000 + g.m["offsets"]["kernel_clone_args"]["flags"]] = \
+            word(0x3d0f00)
+        self.assertEqual(record.encode(run(g)), GOLDEN)
+
+    def test_both_musl_exit_sites(self):
+        # `__unmapself` (detached) and `pthread_exit` (joinable) each end in their own SYS_exit.
+        g = Guest().scenario(worker=2, retire=(WORKER,), late=(WORKER2,), exits={WORKER: 104, WORKER2: 120})
+        self.assertEqual(g.m["sites"]["worker"]["60"], [104, 120])
+        h = run(g)
+        self.assertEqual(record.encode(h), GOLDEN)
+        self.assertEqual([(e["tid"], e["site"]) for e in entries(h, event="enter", nr=60)],
+                         [(WORKER, 104), (WORKER2, 120)])
+        self.assertEqual({e["tid"] for e in entries(h, event="exit")}, {WORKER, WORKER2})
+        for kept in ([104], [120]):
+            with self.subTest(kept=kept):
+                g = Guest().scenario(worker=2, retire=(WORKER,), late=(WORKER2,),
+                                     exits={WORKER: 104, WORKER2: 120})
+                g.m["sites"]["worker"]["60"] = kept
+                self.refused(g, "unreviewed syscall site")
+
+    def test_membarrier_is_not_approved(self):
+        # Left unapproved on purpose: add it only if the pinned release disassembly needs it.
+        self.assertNotIn(324, verifier.PLAIN)
+        g = Guest().scenario()
+        change_call(g, syscall(g, 56), 324, 16, 0)
+        self.refused(g, "unexpected syscall")
+
+
+SHA = "ab" * 32
+
+
+def approval(data, **changes):
+    a = dict(version=1, kind=evidence.APPROVAL, decision="approved", bundle_sha256=record.digest(data),
+             manifest_sha256=SHA, events=data.count(b"\n") - 1)
+    a.update(changes)
+    return json.dumps(a).encode()
+
+
+def rebuild(header, lines):
+    body = b"".join(line + b"\n" for line in lines)
+    header = dict(header, events=len(lines), events_sha256=record.digest(body))
+    return evidence.canonical(header) + b"\n" + body
+
+
+def split(data):
+    head, body = data.split(b"\n", 1)
+    return json.loads(head), body[:-1].split(b"\n")
+
+
+class Evidence(unittest.TestCase):
+    """X09: bounded, sanitized ordered history; observation separate from publication."""
+    refused = Policy.refused
+
+    def observed(self, **kwargs):
+        h = run(Guest().scenario(**kwargs))
+        return h, evidence.bundle(h, SHA)
+
+    def test_bundle_keeps_ordered_sanitized_complete_history(self):
+        h, data = self.observed(worker=2, retire=(WORKER,), xattr=((ORD, 188), (WORKER2, 190)))
+        header, lines = split(data)
+        self.assertEqual((header["complete"], header["events"], header["manifest_sha256"]),
+                         (True, len(h.events), SHA))
+        self.assertEqual(header["record"].encode(), GOLDEN)
+        self.assertEqual(lines, h.events)
+        events = [json.loads(line) for line in lines]
+        self.assertEqual([e["seq"] for e in events], list(range(len(events))))
+        self.assertEqual((events[0]["event"], events[0]["tid"]), ("service", MAIN))
+        self.assertEqual([e["label"] for e in events if e["event"] == "marker"],
+                         ["handoff", "closed", "registered", "p3"])
+        self.assertEqual(events[-1], dict(seq=len(events) - 1, tid=ORD, role="ordinary", event="marker",
+                                          label="p3", actor=CHILD))
+        # Per task, every entered syscall returns (or exits) before the next one.
+        for tid in (MAIN, ORD, CHILD, WORKER, WORKER2):
+            open_call = None
+            for e in events:
+                if e["tid"] != tid or e["event"] not in ("service", "enter", "return", "exit"):
+                    continue
+                if e["event"] in ("service", "enter"):
+                    self.assertIsNone(open_call)
+                    open_call = e["nr"]
+                else:
+                    self.assertEqual(e.get("nr", 60), open_call)
+                    open_call = None
+            self.assertIsNone(open_call, tid)
+        # No pointer, address or buffer byte: capability and exec calls keep no arguments.
+        for e in events:
+            for value in e.values():
+                for v in value if type(value) is list else [value]:
+                    self.assertTrue(type(v) is str or -4096 < v < 1 << 40, e)
+        self.assertFalse([e for e in events if e.get("nr") in (125, 126, 188, 190) and "args" in e])
+        commit = entries(h, event="kernel", step="commit", tid=CHILD)[-1]
+        self.assertEqual(commit["cred"][:2], [1000, 1001])
+        self.assertEqual(evidence.verify(data, approval(data), SHA), GOLDEN)
+
+    def test_event_bound_refuses_instead_of_dropping(self):
+        g = Guest().scenario()
+        total = len(run(g).events)
+        with patch.object(verifier, "EVENT_LIMIT", total):
+            self.assertEqual(len(run(Guest().scenario()).events), total)
+        with patch.object(verifier, "EVENT_LIMIT", total - 1):
+            self.refused(Guest().scenario(), "event history bound")
+        with patch.object(verifier, "LINE_LIMIT", 40):
+            self.refused(Guest().scenario(), "event line bound")
+
+    def test_observation_writes_only_the_private_bundle(self):
+        g = Guest().scenario()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trace_guest.sys, "platform", "linux"), \
+                patch.object(symbols, "load", side_effect=lambda _: symbols.validate(g.m)), \
+                patch.object(trace_guest, "connect"), patch.object(trace_guest, "RSP", return_value=Replay(g)), \
+                redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+            path = Path(tmp).resolve()
+            args = ["--output", str(path), "--manifest-sha256", SHA]
+            for name in ("manifest", "vmlinux", "arxd", "arxcovo-b1", "socket"):
+                args += ["--" + name, "fixture"]
+            code = trace_guest.main(args)
+            if os.name == "posix":
+                self.assertEqual(code, 0, err.getvalue())
+                bundle = path / evidence.NAME
+                self.assertEqual(list(path.iterdir()), [bundle])
+                self.assertEqual(bundle.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(out.getvalue()),
+                                 dict(status="observed", bundle_sha256=record.digest(bundle.read_bytes())))
+                self.assertFalse((path / record.NAME).exists())
+            else:
+                self.assertEqual(code, 1)
+                self.assertEqual(list(path.iterdir()), [])
+
+    def test_publication_checks_approval_completeness_and_provenance(self):
+        _, data = self.observed(worker=True)
+        header, lines = split(data)
+        cases = [
+            (data, approval(data, bundle_sha256="cd" * 32), SHA, "approval does not name this bundle"),
+            (data, approval(data, decision="rejected"), SHA, "reviewer approval"),
+            (data, approval(data, manifest_sha256="cd" * 32), SHA, "approval does not name this bundle"),
+            (data, approval(data), "cd" * 32, "approval does not name this bundle"),
+            (data, approval(data, events=1), SHA, "event count"),
+            (data, approval(data, extra=1), SHA, "manifest field"),
+            (data, b"not json", SHA, "approval encoding"),
+        ]
+        tampered = data.replace(b'"event":"birth"', b'"event":"birtx"', 1)
+        cases.append((tampered, approval(tampered), SHA, "event history digest"))
+        truncated = data[:-1]
+        cases.append((truncated, approval(truncated), SHA, "event history digest"))
+        for mutate, reason in (
+                (lambda h, ls: (h, ls[:-1]), "incomplete event history"),
+                (lambda h, ls: (h, ls[:5] + ls[6:]), "event sequence"),
+                (lambda h, ls: (h, ls + [ls[-1]]), "event sequence"),
+                (lambda h, ls: (h, [ls[0].replace(b'"event"', b'"path":"etc","event"')] + ls[1:]),
+                 "event sequence"),
+                (lambda h, ls: (dict(h, complete=False), ls), "bundle provenance"),
+                (lambda h, ls: (dict(h, event_limit=1), ls), "bundle provenance"),
+                (lambda h, ls: (dict(h, scope="replay"), ls), "bundle provenance"),
+                (lambda h, ls: (dict(h, manifest_sha256="cd" * 32), ls), "bundle manifest"),
+                (lambda h, ls: (dict(h, record=h["record"].replace("7}", "8}")), ls), "bundle record"),
+                (lambda h, ls: (dict(h, pins=dict(h["pins"], policy_generation=8)), ls), "bundle record"),
+                (lambda h, ls: (dict(h, pins=dict(h["pins"], workload_policy="c4" * 32)), ls), "bundle record")):
+            rebuilt = rebuild(*mutate(dict(header), list(lines)))
+            if "manifest" in reason:
+                cases.append((rebuilt, approval(rebuilt), SHA, reason))
+            else:
+                cases.append((rebuilt, approval(rebuilt, events=rebuilt.count(b"\n") - 1), SHA, reason))
+        for bundle, reviewed, pin, reason in cases:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(Refused, reason):
+                    evidence.verify(bundle, reviewed, pin)
+        with patch.object(verifier, "EVENT_LIMIT", 1):
+            with self.assertRaisesRegex(Refused, "bundle size"):
+                evidence.verify(data, approval(data), SHA)
+
+    def test_cli_modes_are_exclusive(self):
+        for extra in (["--socket", "s"], ["--manifest", "m"], ["--dry-run"], []):
+            with self.subTest(extra=extra), redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+                args = ["--publish", "--output", "/o", "--manifest-sha256", SHA, *extra]
+                if extra:
+                    args += ["--approval", "/a", "--approval-sha256", SHA]
+                self.assertEqual(trace_guest.main(args), 1)
+                self.assertIn("conflicting", json.loads(err.getvalue())["reason"])
+        with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+            args = ["--output", "/o", "--socket", "/s", "--manifest-sha256", SHA, "--approval", "/a"]
+            for name in ("manifest", "vmlinux", "arxd", "arxcovo-b1"):
+                args += ["--" + name, "/x"]
+            self.assertEqual(trace_guest.main(args), 1)
+            self.assertIn("conflicting", json.loads(err.getvalue())["reason"])
+
+    @unittest.skipUnless(os.name == "posix" and trace_guest.sys.platform == "linux", "Linux publication")
+    def test_reviewed_publication_from_the_private_bundle(self):
+        _, data = self.observed()
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as review:
+            path, review = Path(tmp).resolve(), Path(review).resolve()
+            evidence.write(path, data)
+            reviewed = approval(data)
+            (review / "approval").write_bytes(reviewed)
+            args = ["--publish", "--output", str(path), "--manifest-sha256", SHA,
+                    "--approval", str(review / "approval")]
+            with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+                self.assertEqual(trace_guest.main([*args, "--approval-sha256", "cd" * 32]), 1)
+                self.assertFalse((path / record.NAME).exists())
+                self.assertEqual(trace_guest.main([*args, "--approval-sha256", record.digest(reviewed)]), 0,
+                                 err.getvalue())
+                self.assertEqual(json.loads(out.getvalue().splitlines()[-1]), dict(status="published"))
+                self.assertEqual((path / record.NAME).read_bytes(), GOLDEN)
+                self.assertEqual((path / record.NAME).stat().st_mode & 0o777, 0o400)
+                self.assertEqual((path / evidence.NAME).read_bytes(), data)
+                self.assertEqual(trace_guest.main([*args, "--approval-sha256", record.digest(reviewed)]), 1)
+            (path / record.NAME).unlink()
+            (path / evidence.NAME).chmod(0o640)
+            with self.assertRaisesRegex(Refused, "bundle privacy"):
+                evidence.publish(path, reviewed, SHA)
+            self.assertFalse((path / record.NAME).exists())
+
+
 class Manifest(unittest.TestCase):
     def test_required_pre_exec_capability_pair(self):
         for field in ("entry_effective", "entry_permitted"):
@@ -732,7 +1046,9 @@ class Manifest(unittest.TestCase):
 
     def test_bad_pins_and_provenance(self):
         for field, value in (("provenance", "ci_fixture"), ("build_id", "0"*40),
-                             ("vmlinux", "AA"*32), ("workers", [False]),
+                             ("vmlinux", "AA"*32), ("worker_births", [False]),
+                             ("worker_births", dict(min=2, max=1)), ("worker_births", dict(max=1)),
+                             ("worker_births", dict(min=0, max=257)), ("workers", []),
                              ("entry_dumpable", True), ("suid_dumpable", 3)):
             m = manifest()
             m[field] = value
@@ -808,22 +1124,22 @@ class Files(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp).resolve()
             if os.name == "posix":
-                record.publish(path, history)
+                record.publish(path, record.encode(history))
                 self.assertEqual((path/record.NAME).read_bytes(), GOLDEN)
                 self.assertEqual((path/record.NAME).stat().st_mode & 0o777, 0o400)
                 with self.assertRaises(FileExistsError):
-                    record.publish(path, history)
+                    record.publish(path, record.encode(history))
                 self.assertEqual(list(path.iterdir()), [path/record.NAME])
                 (path/record.NAME).unlink()
                 with patch.object(os, "fsync", side_effect=OSError):
                     with self.assertRaises(OSError):
-                        record.publish(path, history)
+                        record.publish(path, record.encode(history))
             else:
                 with self.assertRaises(Refused):
-                    record.publish(path, history)
+                    record.publish(path, record.encode(history))
             history.p3 = False
             with self.assertRaises(Refused):
-                record.publish(path, history)
+                record.publish(path, record.encode(history))
             self.assertEqual(list(path.iterdir()), [])
 
     def test_manifest_pin_and_dry_run(self):

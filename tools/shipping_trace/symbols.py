@@ -60,7 +60,7 @@ def unique(pairs):
 
 
 def validate(m):
-    exact(m, "version provenance pins build_id vmlinux symbols offsets owner workers "
+    exact(m, "version provenance pins build_id vmlinux symbols offsets owner worker_births "
           "nnp_bit regs_offset files markers operands groups capset_pid_reg sites "
           "entry_effective entry_permitted entry_dumpable suid_dumpable".split())
     require(m["provenance"] == "shipping" and number(m["version"], 1, 1), "manifest provenance")
@@ -109,9 +109,10 @@ def validate(m):
     for offset in m["markers"].values():
         number(offset, 0, m["files"]["arxd"]["size"] - 1)
     require(len(set(m["markers"].values())) == len(MARKERS), "aliased markers")
-    require(type(m["workers"]) is list and len(m["workers"]) <= 256, "worker plan")
-    for offset in m["workers"]:
-        number(offset, 1, m["files"]["arxd"]["size"] - 1)
+    # Ordinary worker births are a bounded count; each still needs a reviewed clone site.
+    exact(m["worker_births"], ("min", "max"))
+    require(number(m["worker_births"]["min"], 0, 256) <= number(m["worker_births"]["max"], 0, 256),
+            "worker birth bound")
     exact(m["operands"], OPERANDS)
     require(m["capset_pid_reg"] in REGS, "kernel capset PID register")
     exact(m["sites"], ("main", "ordinary", "worker", "child", "b1", "actor"))
@@ -199,7 +200,7 @@ def inspect_elf(stream, manifest, image):
         for key in HOOKS:
             require(any(a <= manifest["symbols"][key] < b for a, b in executable), "hook address")
     else:
-        sites = [*manifest["markers"].values(), *manifest["workers"]] if image == "arxd" else []
+        sites = [*manifest["markers"].values()] if image == "arxd" else []
         for role, calls in manifest["sites"].items():
             if (role == "b1") == (image == "arxcovo_b1"):
                 for offsets in calls.values():
