@@ -119,7 +119,7 @@ impl ActorRoute {
             open,
         );
         if proof.is_ok() {
-            session.ready = Some(bound);
+            session.ready = Some((bound, Instant::now()));
         }
         proof
     }
@@ -180,7 +180,7 @@ impl ProvisionalSession<'_> {
         let left = cutoff_ms
             .checked_sub(now)
             .filter(|ms| *ms > 0)
-            .context("issuer-ready cutoff")?;
+            .context(issuer_ready::READY_CUTOFF)?;
         Ok(self.until.min(Instant::now() + Duration::from_millis(left)))
     }
 
@@ -216,7 +216,7 @@ impl ProvisionalSession<'_> {
             }
             Ok(())
         })?;
-        ensure!(Instant::now() < until, "issuer-ready cutoff");
+        ensure!(Instant::now() < until, issuer_ready::READY_CUTOFF);
         Ok(())
     }
 
@@ -260,6 +260,9 @@ impl<T> Witnessed<T> {
 pub(crate) struct Joined<'c, T> {
     pub(crate) session: ActorSession<'c>,
     pub(crate) witness: T,
+    pub(crate) provisional_to_p3: Duration,
+    pub(crate) issuer_ready_to_p3: Duration,
+    pub(crate) join_to_p3: Duration,
 }
 
 impl ActorRoute {
@@ -296,7 +299,8 @@ impl ActorRoute {
         stop: &AtomicBool,
         witness: impl FnOnce(&ActorSession) -> Result<Witnessed<T>>,
     ) -> Result<Joined<'c, T>> {
-        let bound = p.ready.context("issuer-ready did not complete")?;
+        let join_start = Instant::now();
+        let (bound, issuer_ready_at) = p.ready.context("issuer-ready did not complete")?;
         ready.check(&bound, p.watched()?)?;
         let until = p.cutoff(ready.bound().cutoff_ms)?;
         p.live(until)?;
@@ -305,6 +309,8 @@ impl ActorRoute {
         ready.check(&bound, p.watched()?)?;
         let mut session = self.assemble(p, bound, until)?;
         let outcome = witness(&session).and_then(|witnessed| {
+            // Stop all three measurements at P3, before the final rechecks and proof spend.
+            let completed = Instant::now();
             ensure!(
                 witnessed.session == bound,
                 "B2 witness for another provisional session or generation"
@@ -314,16 +320,19 @@ impl ActorRoute {
             self.recheck(p, deployment, stop, until)?;
             p.check_lanes(until, &request, &control)?;
             issuer_ready::spend(ready, &bound, p.watched()?)?;
-            Ok(witnessed.value)
+            Ok((witnessed.value, completed))
         });
         match outcome {
-            Ok(value) => {
+            Ok((value, completed)) => {
                 let pair = p.pair.take().context("registered pair retired")?;
                 session.authority = p.authority.take();
                 session.adopt(pair, p.registration.take());
                 Ok(Joined {
                     session,
                     witness: value,
+                    provisional_to_p3: completed.duration_since(p.until - super::PROVISIONAL),
+                    issuer_ready_to_p3: completed.duration_since(issuer_ready_at),
+                    join_to_p3: completed.duration_since(join_start),
                 })
             }
             Err(error) => {
@@ -344,7 +353,7 @@ impl ActorRoute {
         super::lock_until(&self.custody, until)?.verify_enrollment(&p.enrollment)?;
         let pair = p.pair.as_ref().context("registered pair retired")?;
         let valid = self.still_valid(pair, deployment, stop, until);
-        ensure!(Instant::now() < until, "issuer-ready cutoff");
+        ensure!(Instant::now() < until, issuer_ready::READY_CUTOFF);
         valid
     }
 

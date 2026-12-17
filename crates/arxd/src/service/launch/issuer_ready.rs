@@ -50,6 +50,20 @@ pub(crate) const READY: u8 = 11;
 /// The longest Phase 2 may run from record 10 before the enclosing open cutoff caps it.
 pub(crate) const PHASE_LIMIT_MS: u64 = 5_000;
 
+/// Keep cutoff failures distinguishable from other refusals without parsing diagnostics.
+#[derive(Debug)]
+pub(crate) struct JoinExpired(pub(crate) &'static str);
+
+pub(crate) const READY_CUTOFF: JoinExpired = JoinExpired("issuer-ready cutoff");
+
+impl std::fmt::Display for JoinExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for JoinExpired {}
+
 const FIELDS: usize = 32 + 32 + 32 + 32 + 8 + 16 + 16 + 8 + 16 + 8;
 /// Record 10's exact length.
 pub(crate) const CHALLENGE_LEN: usize = HEADER + FIELDS;
@@ -348,7 +362,10 @@ impl IssuerReadyProof {
             self.bound.session == *session,
             "issuer-ready proof for another provisional session"
         );
-        ensure!(now_ms < self.bound.cutoff_ms, "issuer-ready proof expired");
+        ensure!(
+            now_ms < self.bound.cutoff_ms,
+            JoinExpired("issuer-ready proof expired")
+        );
         Ok(())
     }
 }
@@ -405,6 +422,9 @@ pub(crate) trait ActorSide {
 pub(crate) fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
     match cleanup {
         Ok(()) => error,
+        Err(failed) if error.is::<JoinExpired>() => {
+            error.context(format!("cleanup failed: {failed:#}"))
+        }
         Err(failed) => anyhow!("{error:#}; cleanup failed: {failed:#}"),
     }
 }
@@ -472,7 +492,7 @@ fn supervise(
         .quiet()
         .context("unsolicited record before 10")?;
     let now = side.channel()?.now_ms()?;
-    ensure!(now < open_cutoff_ms, "open cutoff");
+    ensure!(now < open_cutoff_ms, JoinExpired("open cutoff"));
     let cutoff_ms = now
         .checked_add(PHASE_LIMIT_MS)
         .context("cutoff overflow")?
@@ -501,7 +521,7 @@ fn supervise(
     );
     let channel = side.channel()?;
     channel.peer_live()?;
-    ensure!(channel.now_ms()? < cutoff_ms, "issuer-ready cutoff");
+    ensure!(channel.now_ms()? < cutoff_ms, READY_CUTOFF);
     // One record 11 only: a duplicate or trailing record refuses.
     channel.quiet().context("record after 11")?;
     side.recheck(cutoff_ms)?;
@@ -510,7 +530,7 @@ fn supervise(
     let channel = side.channel()?;
     channel.peer_live()?;
     channel.quiet().context("record after 11")?;
-    ensure!(channel.now_ms()? < cutoff_ms, "issuer-ready cutoff");
+    ensure!(channel.now_ms()? < cutoff_ms, READY_CUTOFF);
     Ok(IssuerReadyProof { bound })
 }
 

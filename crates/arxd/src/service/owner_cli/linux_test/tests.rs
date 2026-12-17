@@ -259,6 +259,94 @@ async fn strict_reply_requires_known_matching_outcome() {
 }
 
 #[tokio::test]
+async fn qualify_evidence_round_trips_without_changing_exit_status() {
+    for (evidence, code, expected) in [
+        (
+            QualifyEvidence::PublicationGateRefused {
+                provisional_to_p3_ms: 9999,
+                issuer_ready_to_p3_ms: 125,
+                join_to_p3_ms: 123,
+            },
+            8,
+            "unconfirmed\nphase=p3_complete reason=publication_gate_refused provisional_to_p3_ms=9999 issuer_ready_to_p3_ms=125 join_to_p3_ms=123\n",
+        ),
+        (
+            QualifyEvidence::JoinFailed {},
+            8,
+            "unconfirmed\nphase=join reason=join_failed\n",
+        ),
+        (
+            QualifyEvidence::JoinExpired {},
+            8,
+            "unconfirmed\nphase=join reason=join_expired\n",
+        ),
+        (
+            QualifyEvidence::OpenFailed {},
+            8,
+            "unconfirmed\nphase=open reason=open_failed\n",
+        ),
+        (
+            QualifyEvidence::OpenUnavailable {},
+            6,
+            "refused\nphase=open reason=open_unavailable\n",
+        ),
+    ] {
+        let mut bytes = Vec::new();
+        evidence.send(&mut bytes).await.unwrap();
+        assert!(bytes.len() < 256);
+        let reply = Outcome::read(Verb::Qualify, &mut bytes.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(reply.evidence, Some(evidence));
+        let mut stdout = Vec::new();
+        assert_eq!(
+            print_reply(bind_answer(&Request::Qualify, reply), &mut stdout),
+            code
+        );
+        assert_eq!(stdout, expected.as_bytes());
+        for verb in [Verb::Activate, Verb::Revoke, Verb::Readback] {
+            assert_eq!(
+                Outcome::read(verb, &mut bytes.as_slice()).await,
+                Err(Error::Invalid)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn evidence_is_closed_bounded_and_bound_to_the_outcome() {
+    let gate = json!({"reason":"publication_gate_refused", "provisional_to_p3_ms":9000,
+        "issuer_ready_to_p3_ms":42, "join_to_p3_ms":41});
+    let altered = |field: &str, value: u64| {
+        let mut copy = gate.clone();
+        copy[field] = json!(value);
+        copy
+    };
+    for (outcome, evidence) in [
+        ("unconfirmed", Value::Null),
+        ("unconfirmed", json!({"reason":"unknown"})),
+        ("unconfirmed", json!({"reason":"x".repeat(1024)})),
+        ("unconfirmed", json!({"reason":"x".repeat(LIMIT)})),
+        (
+            "unconfirmed",
+            json!({"reason":"join_failed","detail":"private"}),
+        ),
+        ("unconfirmed", json!({"reason":"publication_gate_refused"})),
+        ("unconfirmed", altered("join_to_p3_ms", 43)),
+        ("unconfirmed", altered("issuer_ready_to_p3_ms", 65536)),
+        ("unconfirmed", altered("provisional_to_p3_ms", 10_000)),
+        ("qualified", gate.clone()),
+        ("refused", gate.clone()),
+    ] {
+        let payload = json!({"outcome":outcome, "evidence":evidence}).to_string();
+        assert_eq!(
+            Outcome::read(Verb::Qualify, &mut frame(payload.as_bytes()).as_slice()).await,
+            Err(Error::Invalid)
+        );
+    }
+}
+
+#[tokio::test]
 async fn signed_payload_bytes_survive_the_request_wire() {
     let key = key(1);
     let mut text = serde_json::to_string_pretty(&payload(Purpose::Activate)).unwrap();
@@ -460,7 +548,7 @@ async fn qualification_waits_for_delayed_durable_success() {
             tokio::time::sleep(delay).await;
             expected.send(verb, &mut server).await.unwrap();
         });
-        assert_eq!(outcome, (expected, None));
+        assert_eq!(outcome, Reply::from(expected));
         assert_eq!(start.elapsed(), delay);
     }
 }
@@ -514,7 +602,7 @@ async fn silent_authenticated_peer_expires_at_protected_completion_cutoff_withou
                 server.read(&mut [0]).await.unwrap()
             }
         );
-        assert_eq!(outcome, Ok((Outcome::Unconfirmed, None)));
+        assert_eq!(outcome, Ok(Reply::from(Outcome::Unconfirmed)));
         assert_eq!(start.elapsed(), expected_cutoff);
         assert_eq!(trailing_bytes, 0);
     }
@@ -523,11 +611,7 @@ async fn silent_authenticated_peer_expires_at_protected_completion_cutoff_withou
 #[tokio::test(start_paused = true)]
 async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
     let request = Request::Qualify.encode().unwrap();
-    let reply = encode_frame(&Reply {
-        outcome: Outcome::Qualified,
-        readback: None,
-    })
-    .unwrap();
+    let reply = encode_frame(&Reply::from(Outcome::Qualified)).unwrap();
     let delay = TIMEOUT + Duration::from_secs(1);
     // Stall in the header, in the body, and after the body without EOF.
     for prefix in [&reply[..1], &reply[..5], &reply] {
@@ -555,7 +639,7 @@ async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
                 done.notified().await;
             }
         );
-        assert_eq!(outcome, Ok((Outcome::Unconfirmed, None)));
+        assert_eq!(outcome, Ok(Reply::from(Outcome::Unconfirmed)));
         assert_eq!(start.elapsed(), delay + TIMEOUT);
     }
 
@@ -589,7 +673,7 @@ async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
             done.notified().await;
         }
     );
-    assert_eq!(outcome, Ok((Outcome::Unconfirmed, None)));
+    assert_eq!(outcome, Ok(Reply::from(Outcome::Unconfirmed)));
     assert_eq!(start.elapsed(), delay + TIMEOUT);
 }
 
