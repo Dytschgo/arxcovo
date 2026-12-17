@@ -502,6 +502,15 @@ it cannot be prepared before the service runs.
 6. Qualify the **same activation** as the guest owner
    (`arxd service linux-test qualify`), with `shipping-credential-history.v1`
    absent. A restart or reboot voids the run.
+   **Cold idle sampler**
+   ([Decision 1A](adr/0101-limited-root-service-handshake.md#decision-1a-addendum-2026-12-17-owner-approved-split-pre-p3-readiness-from-live-test-vm-admission)):
+   a qualify before idle has matured refuses and leaves P0 unconsumed. After
+   `arxd.service` starts, wait at least **10 minutes of observed `systemd-logind`
+   inactivity** before retrying qualify, **without restarting `arxd.service`**: a
+   restart resets the sampler. The sampler starts with the first composition attempt
+   that finds a stage, so if the stage was published after the service started, count
+   from the first, refused qualify. The stage's preparation deadline must cover the
+   wait.
 7. Required order: PID 1 exec and entry validation, P0, P1, B1 first root exec and
    final actor exec, P2, issuer-ready, P3, then `publication_gate()` refuses
    because the record does not exist. No separate non-deploying mode is used.
@@ -956,8 +965,9 @@ interrupted. The reboot clears `/run`.
   [ADR 0103](adr/0103-installed-guest-observation-publisher-and-handoff.md#artifact-and-unit).
 - **Artifact:** the audited, CI-built `linux-guest-publisher-<sha>` artifact from
   [`linux-release-package.yml`](../.github/workflows/linux-release-package.yml), where
-  `<sha>` is the frozen commit. Nothing is built on Sentinel. The packaging change that
-  adds this artifact is separate Step 5 work; until the workflow produces it and it has
+  `<sha>` is the frozen commit. Its `publisher` job (added in
+  [#1041](https://github.com/Dytschgo/arxcovo/pull/1041)) builds, verifies and uploads
+  it. Nothing is built on Sentinel. Until the frozen commit's artifact exists and has
   been audited, this card cannot be rendered.
 - **Preconditions:** the artifact audited against its digest manifest and the stage's
   [publisher pins](../packaging/linux/test-private/stage-manifest.md#publisherpin); S6-07.

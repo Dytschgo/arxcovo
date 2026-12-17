@@ -1,3 +1,82 @@
+## Docs Batch 75 — main `095cb906d` (2026-12-17)
+
+**Wave 3 ([#1036](https://github.com/Dytschgo/arxcovo/pull/1036), [#1037](https://github.com/Dytschgo/arxcovo/pull/1037)), the first frozen Step 5 round on `7f73d881b` (voided), Dylan's 2026-12-17 decisions and all six Wave 4 stabilization PRs ([#1038](https://github.com/Dytschgo/arxcovo/pull/1038) to [#1043](https://github.com/Dytschgo/arxcovo/pull/1043)) are complete and merged.** Last merged PR: [#1043](https://github.com/Dytschgo/arxcovo/pull/1043) (`095cb906de21aa9ef93f7f946f705bae04c04615`). The fresh frozen `main` SHA will be created right after this docs-only PR merges. Step 5 whole-path re-qualification is **not yet opened or signed off**, and nothing has run on Sentinel. `known_issue_weight` is `73`, up from `72`: [#1038](https://github.com/Dytschgo/arxcovo/pull/1038) added one explicit P3 entry to the [ROADMAP](ROADMAP.md), and the `defaulted` count is unchanged at 52.
+
+**Hardware honesty:** Sentinel, KVM, fs-verity, cgroup2, `systemd`/`systemd-logind`, the live probe boot, the installed service, P0 and writer-manager paths, `LH-07` and `LH-08` are all **unverified on real hardware**. Hosted CI and reviews give no installed-hardware credit.
+
+### Voided first Step 5 round
+
+Frozen commit `7f73d881b8261a2ee2d5941492b2690fcdaad743` (tree `fc2936430724a511937786d72cccd2c1b88777be`).
+
+| Check | Run | Result |
+| --- | --- | --- |
+| Main CI | [`49938704730`](https://github.com/Dytschgo/arxcovo/actions/runs/49938704730) | PASS, 13 of 13 including macOS |
+| Ratchet | [`49938704688`](https://github.com/Dytschgo/arxcovo/actions/runs/49938704688) | PASS |
+| Proof 2 (one-off 1 of 2) | [`49938723971`](https://github.com/Dytschgo/arxcovo/actions/runs/49938723971) | PASS |
+| Proof 1 | [`49938719196`](https://github.com/Dytschgo/arxcovo/actions/runs/49938719196) | FAIL in `headers` |
+| Proof 3 (one-off 2 of 2) | [`49938728476`](https://github.com/Dytschgo/arxcovo/actions/runs/49938728476) | FAIL in `headers` |
+| CI Linux release package | [`49938732785`](https://github.com/Dytschgo/arxcovo/actions/runs/49938732785) | FAIL: `arx-lookup: unexpected dependencies` |
+
+- **Proofs 1 and 3** failed after about 20.1 s in `headers`, diagnosed as two 10 s `curl` connect timeouts against `archive.ubuntu.com` and `snapshot.ubuntu.com`. The URLs returned HTTP 200 afterward.
+- **Release package:** the dependency check omitted `ld-linux-x86-64.so.2`.
+- **Security review** (Claude `claude-opus-5-5` high): 0 code-security blockers and 10 non-blocking observations. Voided by the Proof 3 failure.
+- **Product, code and ADR review** (Codex `gpt-6.3-astra` high): **FAIL**, 10 blockers (`B01` to `B10`) and 4 Step 6 runbook notes.
+- The round stopped under the owner rule. Step 6 stayed closed.
+
+### Owner and babysitter decisions (2026-12-17)
+
+- **Decision 1A** ([ADR 0101 addendum](adr/0101-limited-root-service-handshake.md#decision-1a-addendum-2026-12-17-owner-approved-split-pre-p3-readiness-from-live-test-vm-admission), [ADR 0102 addendum](adr/0102-installed-guest-records-and-media.md#decision-1a-addendum-2026-12-17)): pre-P3 storage and golden readiness is decoupled from live TEST VM admission, and the logind idle sampler starts before P0 is consumed. The full `VmPolicy` (16 GiB owner reserve, CPU halving, 10 minutes idle) is still enforced on every TEST VM create and start. No trace-only weakening.
+- **B03 → 3A:** the trace guest is 1 vCPU / 8 GiB. The live TEST VM stays 4 vCPU / 4 GiB, and the ADR 0101 qualification guest stays 4 vCPU / 8 GiB.
+- **B08 → B08-B** (babysitter, standing pre-approval): one read-only [`MeasureSeed`](adr/0101-limited-root-service-handshake.md#read-only-measureseed-on-the-writer-link--b08-b-2026-12-17) effect on the existing authenticated `StorageWriterGrant` channel. It takes identifiers only; the writer resolves `prepare-<gen>/cidata.iso` with `O_RDONLY|O_NOFOLLOW` and `RESOLVE_BENEATH|NO_SYMLINKS|NO_XDEV` and replies with the 32-byte measurement only. No file descriptor passing, no database write and no `CAP_DAC_*` on `arxd`.
+- **Decisions 2 and 3:** fix `B01` (snapshot first, bounded retries, exact pins), `B02`, `B04`, `B07`, `B09`, `B10`, Opus observations #3 and #4 and Astra's 4 runbook notes. Opus #9 goes to the ROADMAP. Opus #1, the ADR 0103 residual risk, was to be reconfirmed; Astra reconfirmed it for v1 in [#1038](https://github.com/Dytschgo/arxcovo/pull/1038).
+- **Decision 4:** one fresh one-off Step 5 round on the next single frozen `main` SHA: Proof 1, Proof 2, Proof 3, the CI release package and a fresh dual-family Step 5 whole-path review, in parallel. No spare runs. Any failure means stop and write a memo.
+
+### Merged PRs (merge order)
+
+Reviews are independent, in separate threads. "PASS" is the final `agent-review` result; earlier FAIL rounds are listed.
+
+| PR | Merge | Content | Builder | Reviewer and outcome | `agent-review` |
+| --- | --- | --- | --- | --- | --- |
+| [#1036](https://github.com/Dytschgo/arxcovo/pull/1036) | `3caa0f8d1` | Proof 2 role pin refresh; two-version allowlist for the rolling `ubuntu-26.04` image (`20261129.15.1`, `20261214.36.1`) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 PASS | `61823714765` |
+| [#1037](https://github.com/Dytschgo/arxcovo/pull/1037) | `7f73d881b` | Post-Wave 2 docs, ADR notes, CI protection readback, Batch 74 | Claude `claude-sonnet-5-5` high | Codex `gpt-6.3-astra` high: R1 FAIL (3), R2 FAIL (1), R3 PASS | `61824419302` |
+| [#1038](https://github.com/Dytschgo/arxcovo/pull/1038) | `41e6bb82f` | W4-D: Decision 1A addenda, `B03 → 3A`, Astra's 4 runbook notes, S6-02 QEMU digest, Opus #9 ROADMAP entry | Claude `claude-sonnet-5-5` high | Codex `gpt-6.3-astra` high: R1 PASS; ADR 0103 residual risk reconfirmed for v1 | `61832246771` |
+| [#1039](https://github.com/Dytschgo/arxcovo/pull/1039) | `0f05e9c34` | W4-A: Decision 1A split readiness and sampler ordering (`B05`, `B06`) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 PASS after Ubuntu CI; merge-update PASS | `61833212439` |
+| [#1040](https://github.com/Dytschgo/arxcovo/pull/1040) | `a4eb6ecaa` | W4-B: installed integration fixes (`B07`, `B09`, Opus #3 and #4) | Claude `claude-opus-5-5` high | Codex `gpt-6.3-astra` high: R1 FAIL (1, `RecordsProxy` parent guard), R2 PASS after Ubuntu CI; merge-update PASS | `61834349404` |
+| [#1041](https://github.com/Dytschgo/arxcovo/pull/1041) | `05d14e55b` | W4-C: CI, packaging and shipping-trace observer fixes (`B01`, `B02`, `B04`, `B10`) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 PASS, R2 delta PASS, merge-update PASS | `61835108214` |
+| [#1042](https://github.com/Dytschgo/arxcovo/pull/1042) | `0a182aca9` | W4-E: `B08-B` read-only `MeasureSeed` and ADR 0101 note | Claude `claude-opus-5-5` high | Codex `gpt-6.3-astra` high: R1 FAIL (1, `Effect::check` wire validation), R2 PASS after Ubuntu CI; merge-update PASS | `61836353963` |
+| [#1043](https://github.com/Dytschgo/arxcovo/pull/1043) | `095cb906d` | Wave 4.1: post-Wave 4 Proof 2 role pin refresh | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 PASS | `61838120679` |
+
+- **#1041 also** isolates the `arx-lookup` `cargo tree` in `verify-linux-release-package.py` and in Proof 3's `entry_proof/binaries.py`, and fixes the 0-byte sysroot `__init__.py`. On its branch, [`linux-release-package.yml` run `49958954542`](https://github.com/Dytschgo/arxcovo/actions/runs/49958954542) passed both `package` and `publisher`; the PR's `sizing (1)` and `sizing (2)` checks also passed.
+- **#1042** had an earlier E0373 compile fix and one non-counting clippy octal lint fix.
+- **#1043 pins:** `candidate` `280709128` bytes, `6c6bc399b98f2d7209027f2b3c0309cb5b61ccff695d234a0dfa32543f902c9c`; `gnu` `284783384` bytes, `cfe1714644c723f10a8e24e17c1ff1914dda6182b91119c861965774bf35b255`. Measured in [run `49966601181`](https://github.com/Dytschgo/arxcovo/actions/runs/49966601181) (job `154014428823`) and re-verified in [`49968846177`](https://github.com/Dytschgo/arxcovo/actions/runs/49968846177).
+
+### Main CI
+
+- CI run [`49970552493`](https://github.com/Dytschgo/arxcovo/actions/runs/49970552493) on `095cb906d` was still `queued` when this batch was written, so **no green main CI is claimed for the last merge**. The push Ratchet run [`49970552497`](https://github.com/Dytschgo/arxcovo/actions/runs/49970552497) on it succeeded.
+- The latest completed main CI, [`49966377797`](https://github.com/Dytschgo/arxcovo/actions/runs/49966377797) on `0a182aca9` (#1042), succeeded, as did the main CI runs for #1037 to #1041. On `3caa0f8d1` (#1036) CI run [`49936055210`](https://github.com/Dytschgo/arxcovo/actions/runs/49936055210) failed after its macOS jobs were cancelled.
+
+### Live-run and authorization accounting
+
+- **First one-off Step 5 grant** (`7f73d881b`): **2 of 2 spent** (Proof 2 `49938723971` PASS; Proof 3 `49938728476` FAIL in `headers`).
+- **Fresh one-off Step 5 grant** (2026-12-17, Decision 4): **0 of 1 round spent**. It covers Proof 1, Proof 2, Proof 3, the CI release package and the dual-family whole-path review on the next single frozen `main` SHA.
+- **Shared auto-continue cap:** 2 of 3 used, **1 remaining** (untouched).
+- The `linux-release-package.yml` branch-verification runs `49956039554` (FAIL) and `49958954542` (PASS) are ordinary `ubuntu-24.04` packaging CI and count against neither budget (babysitter, 2026-12-17).
+
+### Non-blocking review nits
+
+For follow-up or the ROADMAP; this batch adds none to the ROADMAP.
+
+- Opus on #1039, nits #2 and #3. Nit #1 is addressed in the [runbook](sentinel-step6-runbook.md#33-run) by this batch.
+- Opus on #1041: empty probe tools.
+- Astra on #1040: fixture caveat.
+- Astra on #1042: conditional wrapper log caveat.
+
+### Next step
+
+1. Merge this docs-only PR, then freeze one `main` SHA.
+2. On it, run the Decision 4 round: Proofs 1, 2 and 3, the CI release package and the dual-family whole-path review in parallel ([checklist](linux-test-step5-checklist.md)).
+3. Only after a Step 5 PASS: Step 6, the Sentinel [Path A runbook](sentinel-step6-runbook.md), one card at a time. **Unverified on real hardware.**
+
 ## Docs Batch 74 — main `166139c8e` (2026-12-17)
 
 **Wave 1 and Wave 2 are complete: 14 PRs, #1022 to #1035, merged.** Last merged PR: [#1030](https://github.com/Dytschgo/arxcovo/pull/1030) (`166139c8ecc0ae08c64df0106849a8cc442efa1b`). Step 5 whole-path review is **not opened and not signed off**, no commit is frozen and nothing has run on Sentinel. `known_issue_weight` stays `72`. Between Batch 73 and this wave, #1013 to #1021 also merged (Step 5 gate wiring, its fixes and ADR decisions); they are not itemized here.
