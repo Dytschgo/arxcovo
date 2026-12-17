@@ -48,6 +48,20 @@ network receipt, is
 [ADR 0103](0103-installed-guest-observation-publisher-and-handoff.md#pre-reserve-network-qualification-option-nr-a).
 D3 grants no authority to run anything on Sentinel and no root authority.
 
+## Decision 1A Addendum (2026-12-17)
+
+Dylan approved **Decision 1A** on 2026-12-17. The full text is
+[ADR 0101's addendum](0101-limited-root-service-handshake.md#decision-1a-addendum-2026-12-17-owner-approved-split-pre-p3-readiness-from-live-test-vm-admission).
+
+- Pre-P3 storage and golden readiness is decoupled from live TEST VM admission.
+- The logind inactivity sampler starts before P0 is consumed.
+- The full `VmPolicy` (16 GiB owner RAM reserve, CPU halving and 10-minute logind idle)
+  stays enforced on every TEST VM create and start. There is no trace-only weakening.
+
+No privilege or security boundary changes. The installed paths remain **unverified on real
+hardware**, and this addendum grants no authority to run anything on Sentinel and no root
+authority.
+
 ## Authority and lifetime
 
 At P3 the existing accepted peer witness, P1 writer and exact store bind a
