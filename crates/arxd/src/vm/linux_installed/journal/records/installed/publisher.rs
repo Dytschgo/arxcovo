@@ -1,5 +1,6 @@
 //! E1 entry. The public binary has no arguments, store handle or actor interface.
 #![forbid(unsafe_code)]
+mod observe;
 mod probe;
 mod publication;
 mod renewal;
@@ -19,6 +20,7 @@ use crate::{
     },
 };
 use anyhow::{Context, ensure};
+use observe::Volume;
 use publication::Directory;
 use renewal::Renewal;
 #[cfg(test)]
@@ -65,31 +67,6 @@ fn memory() -> Option<u64> {
     (parts.next() == Some("kB") && parts.next().is_none() && values.next().is_none()).then_some(kib)
 }
 
-fn growth(path: &str, device: (u32, u32)) -> Option<StorageGrowth> {
-    // Only empty, read-only statvfs anchors on the two enrolled volumes
-    // are visible in this namespace. No clone directory is opened.
-    let dir = fs::openat2(
-        fs::CWD,
-        path,
-        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )
-    .ok()?;
-    let st = fs::fstat(&dir).ok()?;
-    if (fs::major(st.st_dev), fs::minor(st.st_dev)) != device
-        || st.st_uid != 0
-        || st.st_mode & 0o022 != 0
-    {
-        return None;
-    }
-    let v = fs::fstatvfs(dir).ok()?;
-    Some(StorageGrowth {
-        bytes: v.f_bavail.checked_mul(v.f_frsize)?,
-        inodes: v.f_favail,
-    })
-}
-
 fn samples(f: &Facts, stage: &Stage) -> Option<(HostSample, StorageSample)> {
     let cpus = |path| Cpus::parse(bounded(path)?.trim().as_bytes()).ok();
     let pid = u32::from_le_bytes(f.scope.actor.process[..4].try_into().ok()?);
@@ -123,8 +100,10 @@ fn samples(f: &Facts, stage: &Stage) -> Option<(HostSample, StorageSample)> {
         accounting,
     };
     let storage = StorageSample {
-        workspace: growth("/srv/test/guest-observe", stage.workspace)?,
-        outer: growth("/srv/outer/guest-observe", stage.outer)?,
+        // Only the two empty read-only anchors are visible in this
+        // namespace. No clone directory or backing image is opened.
+        workspace: observe::growth(Volume::Workspace(stage.workspace))?,
+        outer: observe::growth(Volume::Outer(stage.outer_fsid))?,
         pending: StorageGrowth {
             bytes: f.peak.disk_bytes,
             inodes: f.peak.inodes,

@@ -19,7 +19,9 @@ pub(super) struct Stage {
     pub(super) daemon: String,
     qemu: String,
     pub(super) workspace: (u32, u32),
-    pub(super) outer: (u32, u32),
+    /// Sibling Btrfs subvolumes carry distinct anonymous devices; the
+    /// filesystem id is what they share with the enrolled outer volume.
+    pub(super) outer_fsid: [u8; 16],
 }
 
 fn fixed(path: &str) -> anyhow::Result<File> {
@@ -61,10 +63,11 @@ fn value<'a>(json: &'a Value, path: &str) -> anyhow::Result<&'a str> {
         .context("stage field")
 }
 
-fn hash(s: &str) -> anyhow::Result<[u8; 32]> {
-    let mut v = [0; 32];
+/// Exact nonzero lowercase hex of `N` bytes.
+fn hash<const N: usize>(s: &str) -> anyhow::Result<[u8; N]> {
+    let mut v = [0; N];
     hex::decode_to_slice(s, &mut v)?;
-    ensure!(v != [0; 32] && hex::encode(v) == s);
+    ensure!(v != [0; N] && hex::encode(v) == s);
     Ok(v)
 }
 
@@ -73,6 +76,35 @@ fn device(role: &Value) -> anyhow::Result<(u32, u32)> {
         u32::try_from(role["device_major"].as_u64().context("major")?)?,
         u32::try_from(role["device_minor"].as_u64().context("minor")?)?,
     ))
+}
+
+/// The enrolled outer Btrfs filesystem id from the stage storage profile.
+fn outer_fsid(host: &Value) -> anyhow::Result<[u8; 16]> {
+    hash(value(host, "/storage_profile/outer_fsid")?)
+}
+
+#[test]
+fn outer_fsid_is_the_exact_nonzero_enrolled_filesystem_id() {
+    let host = |fsid: Value| serde_json::json!({"storage_profile": {"outer_fsid": fsid}});
+    let valid = "74".repeat(16);
+    assert_eq!(outer_fsid(&host(valid.into())).unwrap(), [0x74; 16]);
+    for refused in [
+        Value::Null,
+        serde_json::json!(7),
+        "00".repeat(16).into(),
+        "74".repeat(15).into(),
+        "74".repeat(17).into(),
+        "AB".repeat(16).into(),
+        format!("{}zz", "74".repeat(15)).into(),
+        "".into(),
+    ] {
+        assert!(outer_fsid(&host(refused)).is_err());
+    }
+    assert!(outer_fsid(&serde_json::json!({"storage_profile": {}})).is_err());
+    // The outer role's device is no longer the outer anchor's identity.
+    let device_only = serde_json::json!({"storage_profile": {
+        "outer": {"device_major": 0, "device_minor": 51}}});
+    assert!(outer_fsid(&device_only).is_err());
 }
 
 fn resolver_view(view: &[u8], pin: &str) -> bool {
@@ -154,7 +186,7 @@ impl Stage {
             uid,
             pins,
             workspace: device(&host["storage_profile"]["workspace"])?,
-            outer: device(&host["storage_profile"]["outer"])?,
+            outer_fsid: outer_fsid(&host)?,
             daemon: value(&release, "/expected_elf")?.to_owned(),
             qemu: value(&host, "/assets/qemu/sha256")?.to_owned(),
         })

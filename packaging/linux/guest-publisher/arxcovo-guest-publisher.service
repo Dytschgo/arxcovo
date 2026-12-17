@@ -61,7 +61,11 @@ ReadWritePaths=/var/lib/arxcovo/guest
 BindReadOnlyPaths=/run/arxcovo/installed/guest-export:/run/arxcovo/installed/guest-export:norbind
 BindReadOnlyPaths=/etc/arxcovo/linux-test-candidate.json /etc/arxcovo/linux-test-distribution.json /etc/arxcovo/linux-test-host.json /etc/arxcovo/linux-test-release.json /etc/arxcovo/linux-test-preparation.json
 BindReadOnlyPaths=/etc/arxcovo/guest-resolv.conf:/etc/resolv.conf
-BindReadOnlyPaths=/srv/test/guest-observe /srv/outer/guest-observe
+# Storage headroom anchors, never inside /srv/outer: the host mounts an empty
+# sibling Btrfs subvolume of the outer volume at the first path. The second is
+# an empty directory on the workspace ext4 bound only into this namespace, so
+# the host mount table keeps only the workspace writer and its quota view.
+BindReadOnlyPaths=/srv/arxcovo-guest-observe/outer:/srv/arxcovo-guest-observe/outer:norbind /srv/test/guest-observe:/srv/arxcovo-guest-observe/workspace:norbind
 MemoryMax=768M
 MemorySwapMax=0
 CPUQuota=200%

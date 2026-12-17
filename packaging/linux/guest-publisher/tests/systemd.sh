@@ -11,13 +11,13 @@ trap 'diagnose "$LINENO"' ERR
 [[ $GITHUB_ACTIONS == true && $RUNNER_ENVIRONMENT == github-hosted && $EUID == 0 ]]
 [[ $(cat /proc/1/comm) == systemd ]]
 cd "$(dirname "$0")/.."
-for name in /var/lib/arxcovo /etc/arxcovo /usr/local/libexec/arxcovo /run/arxcovo /srv/test /srv/outer /usr/lib/arxcovo /etc/systemd/system/arxcovo-guest-publisher.{service,socket}; do
+for name in /var/lib/arxcovo /etc/arxcovo /usr/local/libexec/arxcovo /run/arxcovo /srv/test /srv/outer /srv/arxcovo-guest-observe /usr/lib/arxcovo /etc/systemd/system/arxcovo-guest-publisher.{service,socket}; do
     if [[ -e $name || -L $name ]]; then
         echo "::error::Disposable runner path already exists $name"
         exit 1
     fi
 done
-install -d -m700 /var/lib/arxcovo/guest /run/arxcovo/installed/{guest-export,service} /etc/arxcovo /srv/{test,outer}/guest-observe /usr/lib/arxcovo/test-assets
+install -d -m700 /var/lib/arxcovo/guest /run/arxcovo/installed/{guest-export,service} /etc/arxcovo /srv/test/guest-observe /srv/arxcovo-guest-observe/outer /usr/lib/arxcovo/test-assets
 touch /var/lib/arxcovo/{layout,journal.sqlite,key} /run/arxcovo/installed/service/actor.sock
 touch /etc/arxcovo/linux-test-{candidate,distribution,host,release,preparation}.json
 install -m444 guest-resolv.conf /etc/arxcovo/
