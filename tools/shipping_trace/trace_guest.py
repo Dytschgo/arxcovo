@@ -12,7 +12,7 @@ if __name__ == "__main__":
 import record
 import symbols
 from rsp import RSP, Refused, require, connect
-from verifier import CAPGET, CAPSET, EXECAT, SECCOMP, History
+from verifier import CAPGET, CAPSET, EXEC, EXECAT, SECCOMP, History, held
 
 
 class Trace:
@@ -68,10 +68,13 @@ class Trace:
         if task not in self.children:
             return
         if event == "cap_bprm_creds_from_file":
-            if task in self.fd_execs and d.identity(regs["si"]) == d.m["files"]["arxd"]:
-                self.history.service(task, self.fd_execs.pop(task), self.live(task), d.security(task))
-                self.arm_service()
-                self.hit(event, regs)
+            call = self.fd_execs.pop(task, None)
+            if call and d.identity(regs["si"]) == d.m["files"]["arxd"]:
+                # The old mm is still live at this hook. Avoid decoding argv
+                # for unrelated systemd fd launches.
+                held(call)
+                if self.select_service(task, call, d.field(regs["di"], "linux_binprm", "argc")):
+                    self.hit(event, regs)
             return
         self.fd_execs.pop(task, None)
         filename = regs["si"]
@@ -85,9 +88,17 @@ class Trace:
         if d.remote.read(name, len(record.SERVICE) + 1) != record.SERVICE + b"\0":
             return
         require(d.task(d.attr(task, "real_parent")) == self.pid1, "service parent")
-        call = d.syscall(d.frame(task))
-        self.history.service(task, call, self.live(task), d.security(task))
+        self.select_service(task, d.syscall(d.frame(task)))
+
+    def select_service(self, task, call, argc=None):
+        require(call.nr in (EXEC, EXECAT), "service exec syscall")
+        argv = self.d.service_argv(call.args[1 if call.nr == EXEC else 2])
+        require(argc is None or argc == len(argv), "service argc")
+        if argv in record.MANAGERS:
+            return False
+        self.history.service(task, call, argv, self.live(task), self.d.security(task))
         self.arm_service()
+        return True
 
     def arm_service(self):
         for key in symbols.HOOKS:

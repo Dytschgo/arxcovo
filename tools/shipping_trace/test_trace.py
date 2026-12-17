@@ -182,11 +182,48 @@ class Policy(unittest.TestCase):
                         self.refused(g, reason)
 
     def test_pid1_held_fd_service(self):
-        g = Guest().scenario()
-        e = event(g, "do_execveat_common")
-        e.memory[K+0x3500] = b"\0"
-        e.memory[frame(MAIN)+g.m["offsets"]["pt_regs"]["orig_ax"]] = word(322)
+        g = Guest().scenario(held=True)
         self.assertEqual(record.encode(trace_guest.Trace(Replay(g), g.m).run()), GOLDEN)
+
+    def test_only_packaged_service_selected_after_both_managers(self):
+        units = Path(__file__).resolve().parents[2] / "packaging/linux"
+        for name, argv in zip(("arxd", "arxcovo-p0-manager", "arxcovo-writer-manager"),
+                              (record.ARGV[0], *record.MANAGERS), strict=True):
+            lines = (units / (name + ".service")).read_bytes().splitlines()
+            self.assertEqual([line for line in lines if line.startswith(b"ExecStart=")],
+                             [b"ExecStart=" + b" ".join(argv)])
+        for held in (False, True):
+            with self.subTest(held=held):
+                g = Guest().scenario(managers=record.MANAGERS, held=held)
+                trace = trace_guest.Trace(Replay(g), symbols.validate(g.m))
+                history = trace.run()
+                self.assertEqual(history.main.task.tid, MAIN)
+                self.assertEqual(record.encode(history), GOLDEN)
+                self.assertFalse(trace.fd_execs)
+
+    def test_managers_alone_and_unknown_commands_cannot_publish(self):
+        for held in (False, True):
+            g = Guest().scenario(managers=record.MANAGERS, held=held)
+            g.events = g.events[:g.events.index(event(g, "wake_up_new_task", 3))]
+            self.refused(g, "EOF")
+            for argv in ((b"arxd", *record.ARGV[0][1:]), record.ARGV[0][:-1],
+                         (*record.ARGV[0], b""), (record.SERVICE, b"service", b"stop-cleanup", record.FLAG),
+                         (record.SERVICE, b"service", b"run", record.FLAG + b"x"),
+                         (*record.MANAGERS[0], b"extra"), (record.SERVICE, b"linux-test-writer-managerx")):
+                with self.subTest(held=held, argv=argv):
+                    self.refused(Guest().scenario(held=held, argv=argv), "service argv")
+
+    def test_initial_argv_pointers_and_post_exec_vector_are_independently_checked(self):
+        for held in (False, True):
+            hook = "cap_bprm_creds_from_file" if held else "do_execveat_common"
+            for ptr in (0, symbols.USER_END - 1, K):
+                g = Guest().scenario(held=held)
+                event(g, hook).memory[0x5000] = word(ptr)
+                self.refused(g, "service arg")
+            g = Guest().scenario(held=held)
+            e = event(g, "syscall_exit")
+            e.memory[0x3000] = e.memory[0x3000].replace(b"run", b"bad")
+            self.refused(g, "exec argv")
 
     def refused(self, guest, reason, remote=None):
         # Exercise the publication boundary, not just individual predicates.

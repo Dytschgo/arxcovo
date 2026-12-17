@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 
+import record
 from rsp import require
 from symbols import Call, Credentials, LAST_CAP, SERVICE_BOUND, Task
 
@@ -84,7 +85,8 @@ class History:
         self.threads[task.address] = thread
         return thread
 
-    def service(self, task, call, state, filter_address):
+    def service(self, task, call, argv, state, filter_address):
+        require(argv == record.ARGV[0], "service argv")
         require(not self.main and task.tid == task.tgid and call.nr in (EXEC, EXECAT)
                 and state == self.entry, "service origin or initial credentials")
         if call.nr == EXECAT:

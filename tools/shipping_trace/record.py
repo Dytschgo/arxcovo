@@ -13,6 +13,7 @@ FIELDS = ("arxd", "arxcovo_b1", "launch_closure", "environment",
           "workload_policy", "network_policy", "hierarchy_policy")
 DOMAIN = b"arxcovo shipping credential history v1\0"
 SERVICE = b"/usr/local/libexec/arxcovo/arxd"
+MANAGERS = ((SERVICE, b"linux-test-p0-manager"), (SERVICE, b"linux-test-writer-manager"))
 FLAG = b"--unit-abi=d2-2"
 ARGV = ((SERVICE, b"service", b"run", FLAG), (b"arxcovo-b1", FLAG),
         (b"arxd", b"b1-actor", FLAG))
