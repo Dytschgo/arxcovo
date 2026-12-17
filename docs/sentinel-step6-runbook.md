@@ -1019,11 +1019,11 @@ order. Unverified on real hardware.
 - **Purpose:** ordinary READY with TEST closed. Start and stop stay on Path A
   ([ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md)).
 - **Preconditions:** S6-04, S6-07; public selection absent or disabled; publishing off.
-- **Outline:** record `ActiveState` and `UnitFileState`, run
-  `/usr/local/libexec/arxcovo/arxd service start`, then record both again and read
-  properties and `/proc` state. `start` enables the unit. That is intended if the
-  legacy unit was recorded enabled (N-legacy); otherwise
-  [restore disabled](#service-state-adr-0093).
+- **Outline:** record `ActiveState` and `UnitFileState` before the stage v4 installer
+  starts `arxd.service`. Its plain `systemctl start` leaves enablement unchanged.
+  If the legacy unit was recorded enabled (N-legacy), run
+  `systemctl enable arxd.service` (without `--now`). Verify `UnitFileState` matches
+  the recorded legacy state, record both states again and read properties and `/proc` state.
 - **Evidence:**
   - Manager `Version` `262.1-1-arch`; `DropInPaths` exactly the one reviewed file;
     `NeedDaemonReload=no`; `FileDescriptorStoreMax=0`; `NoNewPrivileges=yes`;

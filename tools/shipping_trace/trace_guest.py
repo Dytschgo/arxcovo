@@ -14,6 +14,8 @@ import symbols
 from rsp import RSP, Refused, require, connect
 from verifier import CAPGET, CAPSET, EXEC, EXECAT, SECCOMP, History, held
 
+STOP_BUDGET = 5_000_000
+
 
 class Trace:
     def __init__(self, remote, manifest):
@@ -35,7 +37,7 @@ class Trace:
     def run(self):
         self.remote.start()
         self.arm("start_kernel")
-        for _ in range(2_000_000):
+        for _ in range(STOP_BUDGET):
             self.remote.resume()
             regs = self.remote.registers()
             pc = regs["ip"]

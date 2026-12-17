@@ -9,7 +9,7 @@ import socket
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fixture import CHILD, Guest, K, MAIN, ORD, WORKER, Stub, frame, manifest, mm, task, word
 import record
@@ -86,6 +86,58 @@ def service_cred(g, e):
 
 
 class Transport(unittest.TestCase):
+    @patch("rsp.time.monotonic", return_value=100)
+    def test_continue_waits_for_idle_guest_within_session(self, clock):
+        sock = Mock(spec=socket.socket)
+        remote = RSP(sock)
+        self.assertEqual(remote.deadline, 100 + 3600)
+        clock.return_value += 120  # boot
+
+        def reply():
+            yield b"+"
+            sock.settimeout.assert_called_with(3480)
+            clock.return_value += 600  # quiet guest, then a fragmented stop
+            yield b"$T05thread:01;"
+            sock.settimeout.assert_called_with(2880)
+            yield b"#07"
+
+        sock.recv.side_effect = reply()
+        remote.resume("c")
+        sock.sendall.assert_called_with(b"+")
+
+    @patch("rsp.time.monotonic", return_value=100)
+    def test_continue_expires_at_session_deadline(self, clock):
+        sock = Mock(spec=socket.socket)
+        remote = RSP(sock, budget=700)
+        clock.return_value += 100
+
+        def late_stop(size):
+            sock.settimeout.assert_called_with(600)
+            clock.return_value += 600
+            return b"+$T05thread:01;#07"
+
+        sock.recv.side_effect = late_stop
+        with self.assertRaisesRegex(Refused, "RSP timeout"):
+            remote.resume("c")
+        self.assertEqual(sock.sendall.call_count, 1)  # no ACK after expiry
+        with self.assertRaisesRegex(Refused, "aborted session"):
+            remote.resume("c")
+
+    @patch("rsp.time.monotonic", return_value=100)
+    def test_control_requests_keep_packet_cap_and_session_deadline(self, clock):
+        for command in ("g", "s", "?"):
+            for budget in (3600, 10):
+                with self.subTest(command=command, budget=budget):
+                    sock = Mock(spec=socket.socket)
+                    remote = RSP(sock, budget=budget)
+                    if command == "g":
+                        sock.recv.return_value = b"+$00#60"
+                        remote.request(command)
+                    else:
+                        sock.recv.return_value = b"+$T05thread:01;#07"
+                        remote.resume(command)
+                    sock.settimeout.assert_called_with(min(30, budget))
+
     def test_socketpair_to_exact_shipping_bytes(self):
         g = Guest().scenario()
         stub = Stub(g)
@@ -250,6 +302,11 @@ class Policy(unittest.TestCase):
             with stub.host:
                 self.refused(g, "", RSP(stub.host))
             stub.join(3)
+
+    def test_stop_budget_exhaustion_cannot_publish(self):
+        self.assertEqual(trace_guest.STOP_BUDGET, 5_000_000)
+        with patch.object(trace_guest, "STOP_BUDGET", 1):
+            self.refused(Guest().scenario(), "stop budget")
 
     def test_invalid_kernel_and_live_credentials(self):
         for key, value in (("cap_effective", 449), ("cap_permitted", 449),
