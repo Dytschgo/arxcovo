@@ -10,7 +10,12 @@ out=$(mktemp -d "$ARX_SCRATCH_ROOT/guest-publisher.XXXXXXXX")
 mkdir "$out/kernel" "$out/root" "$out/artifacts"
 export CARGO_TARGET_DIR="$out/target" TMPDIR="$out"
 cargo build --locked --release --target x86_64-unknown-linux-musl -p arxcovo-guest-publisher
-make -C "$KERNEL_SRC" O="$out/kernel" x86_64_defconfig
+if test -n "${KCONFIG_ALLCONFIG:-}"; then
+    # CI supplies the diskless probe's built-ins instead of the full PC driver set.
+    make -C "$KERNEL_SRC" O="$out/kernel" alldefconfig
+else
+    make -C "$KERNEL_SRC" O="$out/kernel" x86_64_defconfig
+fi
 (cd "$out/kernel" && "$KERNEL_SRC/scripts/kconfig/merge_config.sh" -m .config "$here/probe/kernel.config")
 make -C "$KERNEL_SRC" O="$out/kernel" olddefconfig bzImage
 while read -r setting; do grep -Fxq "$setting" "$out/kernel/.config"; done < "$here/probe/kernel.config"

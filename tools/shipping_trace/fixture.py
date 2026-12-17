@@ -140,10 +140,22 @@ class Guest:
         self.states[tid] = state
         self.leave(tid)
 
-    def execute(self, tid, role, state):
-        self.enter(tid, 322 if role else 59, 9, 0x2000, 0, 0, 4096)
+    def execute(self, tid, role, state, *, argv=None, held=False):
+        argv = record.ARGV[role] if argv is None else argv
+        for index, arg in enumerate(argv):
+            ptr = 0x6000 + index * 128
+            self.mem[0x5000 + index * 8] = word(ptr)
+            self.mem[ptr] = (arg + b"\0").ljust(128, b"\0")
+        self.mem[0x5000 + len(argv) * 8] = word(0)
+        if role:
+            self.enter(tid, 322, 9, 0x2000, 0x5000, 0, 4096)
+        elif held:
+            self.put(frame(tid), "pt_regs", orig_ax=322, cs=0x33, ip=BASE+104,
+                     di=9, si=0x2000, dx=0x5000, r10=0, r8=4096, r9=0)
+        else:
+            self.enter(tid, 59, 0x2000, 0x5000)
         self.put(K+0x3000, "filename", name=K+0x3500)
-        self.mem[K+0x3500] = b"\0" if role else record.SERVICE + b"\0"
+        self.mem[K+0x3500] = b"\0" if role or held else record.SERVICE + b"\0"
         self.stop("do_execveat_common", tid, di=9, si=K+0x3000)
         file, inode, sb = K+0x4000, K+0x5000, K+0x6000
         self.put(file, "file", f_inode=inode)
@@ -151,11 +163,11 @@ class Guest:
                  i_mode=0o100755, i_uid=0, i_nlink=1)
         self.put(sb, "super_block", s_dev=1)
         addr = self.cred(state)
-        args = b"\0".join(record.ARGV[role]) + b"\0"
+        args = b"\0".join(argv) + b"\0"
         env = (b"LANG=en_US.UTF-8\0PATH=/usr/local/sbin:/usr/local/bin:/usr/bin\0USER=root\0"
                b"INVOCATION_ID=" + b"1"*32 + b"\0SYSTEMD_EXEC_PID=10\0RUNTIME_DIRECTORY=/run/arxcovo"
                b"\0NOTIFY_SOCKET=/run/systemd/notify\0") if not role else b""
-        self.put(K+0x7000, "linux_binprm", file=file, cred=addr, argc=len(record.ARGV[role]),
+        self.put(K+0x7000, "linux_binprm", file=file, cred=addr, argc=len(argv),
                  envc=env.count(b"\0"))
         self.stop("cap_bprm_creds_from_file", tid, di=K+0x7000, si=file)
         self.mem[0x3000], self.mem[0x4000] = args, env
@@ -201,12 +213,17 @@ class Guest:
         self.enter(CHILD, nr, *args)
         self.commit(CHILD, self.cred(state), state)
 
-    def scenario(self, *, install=True, worker=False):
+    def scenario(self, *, install=True, worker=False, managers=(), held=False, argv=None):
         self.stop("start_kernel", 0)
         self.put(task(0), "task_struct", pid=0, tgid=0, start_time=0)
         self.birth(0, 1, replace(ENTRY, bound=PID1_CAPS))
+        for tid, manager in enumerate(managers, 2):
+            self.birth(1, tid, replace(ENTRY, bound=2))
+            self.execute(tid, 0, ROOT, argv=manager, held=held)
+            # Only the filename and bprm hooks are armed before the service.
+            del self.events[-2:]
         self.birth(1, MAIN, replace(ENTRY, dumpable=self.m["entry_dumpable"]))
-        self.execute(MAIN, 0, ROOT)
+        self.execute(MAIN, 0, ROOT, argv=argv, held=held)
         self.capset(MAIN, PARENT)
         if install:
             self.enter(MAIN, 317, 2, 0)  # SECCOMP_GET_ACTION_AVAIL

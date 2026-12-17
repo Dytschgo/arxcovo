@@ -65,3 +65,120 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
+
+  publisher:
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Refuse loader overrides
+        run: |
+          /usr/bin/python3 -I -B - <<'PY'
+          import os
+          for key in os.environ:
+              if key.upper().startswith(("LD_", "DYLD_")) or key.upper() == "GLIBC_TUNABLES":
+                  raise SystemExit("loader override refused")
+          PY
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check publisher verifier and probe fixtures offline
+        run: |
+          python3 -I -B -m unittest discover -s scripts -p 'test_verify_linux_guest_publisher.py'
+          python3 -I -B -m unittest discover -s packaging/linux/guest-publisher/probe -p 'test_probe.py'
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install build tools and probe runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools binutils bc bison flex libelf-dev \
+            libssl-dev cpio busybox-static iproute2 python3.12
+          cargo fetch --locked --target x86_64-unknown-linux-musl
+
+      - name: Verify pinned kernel.org source before extraction
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --disable --noproxy '*' --proto '=https' --fail --silent --show-error --connect-timeout 8 \
+            --retry 2 --retry-max-time 90 --max-time 60 --max-filesize 148404228 \
+            https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.101.tar.xz -o linux.tar.xz
+          test "$(stat -c %s linux.tar.xz)" -eq 148404228
+          echo '0d21cd11933f49f7151b7c9dbb8cc3fddc8c8abe506434b850feecf41fc28a76  linux.tar.xz' | sha256sum --check --strict
+          tar --extract --xz --no-same-owner --file linux.tar.xz
+
+      - name: Stage only the diskless probe runtime and built-in drivers
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/sysroot"
+          install -D -m755 /bin/busybox "$root/bin/busybox"
+          install -D -m755 "$(command -v ip)" "$root/bin/ip"
+          install -D -m755 /usr/bin/python3.12 "$root/usr/bin/python3"
+          # Discover the stdlib closure without site packages or running probe main.
+          /usr/bin/python3.12 -ISB - > "$RUNNER_TEMP/modules" <<'PY'
+          import encodings.ascii, encodings.latin_1, locale, runpy, site, sys, termios, tty
+          runpy.run_path("packaging/linux/guest-publisher/probe/probe.py")
+          for module in tuple(sys.modules.values()):
+              path = getattr(module, "__file__", "") or ""
+              if path.startswith("/usr/lib/python3.12/"):
+                  print(path)
+          PY
+          while read -r file; do
+            install -D -m644 "$file" "$root$file"
+          done < "$RUNNER_TEMP/modules"
+          # Resolve only distribution executables and extension modules.
+          shopt -s nullglob
+          ldd "$root/bin/ip" "$root/usr/bin/python3" "$root"/usr/lib/python3.12/lib-dynload/*.so \
+            > "$RUNNER_TEMP/links"
+          if grep -q 'not found' "$RUNNER_TEMP/links"; then exit 1; fi
+          awk '$2 == "=>" {print $3} $1 ~ /^\// && $2 ~ /^\(/ {print $1}' "$RUNNER_TEMP/links" \
+            | sort -u | while read -r lib; do install -D -m755 "$lib" "$root$lib"; done
+          # Exercise the staged interpreter and ip without the host's libraries.
+          sudo chroot --userspec=65534:65534 "$root" /bin/ip -V
+          sudo chroot --userspec=65534:65534 "$root" /usr/bin/python3 -IB -c \
+            'import errno, ipaddress, os, pathlib, socket, subprocess, termios, time, tty; subprocess.run(["/bin/ip", "-V"], check=True, capture_output=True, text=True)'
+          cp packaging/linux/guest-publisher/probe/kernel.config "$RUNNER_TEMP/probe.config"
+          printf 'CONFIG_%s=y\n' 64BIT NETDEVICES NET_CORE VIRTIO_MENU VIRTIO_PCI_LEGACY \
+            TTY SERIAL_8250_CONSOLE PACKET UNIX PCI_MSI >> "$RUNNER_TEMP/probe.config"
+
+      - name: Build the locked musl publisher and minimal NR-A probe offline
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          CC_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
+          ARX_SCRATCH_ROOT: ${{ runner.temp }}/publisher-build
+          KERNEL_SRC: ${{ runner.temp }}/linux-6.12.101
+          KCONFIG_ALLCONFIG: ${{ runner.temp }}/probe.config
+          PROBE_SYSROOT: ${{ runner.temp }}/sysroot
+        run: |
+          set -euo pipefail
+          unset CARGO_INCREMENTAL RUSTFLAGS
+          export LC_ALL=C
+          export MAKEFLAGS="-j$(nproc)"
+          mkdir -m700 "$ARX_SCRATCH_ROOT"
+          packaging/linux/guest-publisher/build.sh
+          set -- "$ARX_SCRATCH_ROOT"/guest-publisher.*/artifacts
+          test "$#" -eq 1
+          python3 -I -B scripts/verify-linux-guest-publisher.py "$1" "$PROBE_SYSROOT"
+          mv "$1" "$RUNNER_TEMP/publisher"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-guest-publisher-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/publisher/arxcovo-guest-publisher
+            ${{ runner.temp }}/publisher/probe.kernel
+            ${{ runner.temp }}/publisher/probe.initramfs
+            ${{ runner.temp }}/publisher/arxcovo-guest-publisher.service
+            ${{ runner.temp }}/publisher/arxcovo-guest-publisher.socket
+            ${{ runner.temp }}/publisher/guest-resolv.conf
+            ${{ runner.temp }}/publisher/publisher.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

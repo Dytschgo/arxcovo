@@ -29,6 +29,7 @@ use super::{
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::{
+        guest_bus::Activity,
         launch::{LaunchPins, issuer_ready::PUBLICATION_CLOSED},
         layout::Layout,
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
@@ -156,15 +157,36 @@ fn compose(layout: &Layout, stage: PrivateStage) -> Result<Arc<dyn InstalledTest
     crate::service::unix::bootstrap::verify_closed_roster()?;
     let pins = profile_pins(&stage)?;
     let (_, anchor, runtime) = stage.storage_roles();
-    let storage =
-        qualify_storage((&pins, stage.custody_pins()), (anchor, runtime)).map_err(|closed| {
-            // A failed P0 permanently spends this invocation's launch slot.
-            let _ = launch::close_launch_slot();
-            anyhow!("installed storage custody closed: {closed:?}")
-        })?;
-    let deployment = Arc::new(StagedDeployment::new(layout, stage, storage)?);
+    let (activity, storage) = activate_storage(
+        || Activity::service(enrollment.uid(), &stage.publisher_pins().agents),
+        Activity::idle,
+        || qualify_storage((&pins, stage.custody_pins()), (anchor, runtime)),
+        launch::close_launch_slot,
+    )?;
+    let deployment = Arc::new(StagedDeployment::new(layout, stage, activity, storage)?);
     let effects = NativeInstalledEffects::open(layout, enrollment, deployment)?;
     Ok(Arc::new(effects))
+}
+
+/// The service keeps sampling across refused opens. Leave the one-use P0 connection
+/// and launch slot intact for a retry with fresh stage pins once idle matures.
+fn activate_storage<A, T>(
+    watch: impl FnOnce() -> std::io::Result<A>,
+    idle: impl FnOnce(&A) -> Option<bool>,
+    qualify: impl FnOnce() -> Result<T, crate::vm::linux_storage::native::installed::Closed>,
+    close_launch: impl FnOnce() -> bool,
+) -> Result<(A, T)> {
+    let activity = watch()?;
+    ensure!(
+        idle(&activity) == Some(true),
+        "owner inactivity not established"
+    );
+    let storage = qualify().map_err(|closed| {
+        // An actual P0 failure still permanently spends this invocation's slot.
+        let _ = close_launch();
+        anyhow!("installed storage custody closed: {closed:?}")
+    })?;
+    Ok((activity, storage))
 }
 
 /// The stage deployment and actor slot shared by P0, P1 and P2.
@@ -515,6 +537,65 @@ mod tests {
     use crate::service::linux_test_installed::{
         InstalledTestRuntime, IntakeBinding, runtime::ReplyLifecycle,
     };
+
+    #[test]
+    fn cold_open_and_restart_preserve_p0_until_the_service_sampler_matures() {
+        use std::cell::Cell;
+
+        let [mature, stale, active, missing] = crate::service::guest_bus::pre_boot_readings();
+        for invocation in 1..=2 {
+            // A restart gets a cold sampler and its own one-use connection.
+            let sample = Cell::new(None);
+            let connection = Cell::new(Some(invocation));
+            let open = || {
+                let observed = Cell::new(false);
+                activate_storage(
+                    || Ok(&sample),
+                    |watch| {
+                        observed.set(true);
+                        watch.get()
+                    },
+                    || {
+                        assert!(observed.get());
+                        Ok(connection.take().expect("P0 consumed twice"))
+                    },
+                    || panic!("premature launch slot closure"),
+                )
+            };
+            for reading in [missing, Some(false), stale, active] {
+                sample.set(reading);
+                assert!(open().is_err());
+                assert_eq!(connection.get(), Some(invocation));
+            }
+            sample.set(mature);
+            let (watch, storage) = open().unwrap();
+            assert_eq!(storage, invocation);
+            assert_eq!(connection.get(), None);
+            sample.set(active);
+            assert_eq!(watch.get(), Some(false), "live admission must resample");
+        }
+    }
+
+    #[test]
+    fn sampler_failure_is_retryable_but_failed_p0_closes_the_slot() {
+        use crate::vm::linux_storage::native::installed::Closed;
+        let closed = std::cell::Cell::new(false);
+        let open = |watch| {
+            activate_storage(
+                || watch,
+                |&reading| reading,
+                || Err::<(), _>(Closed::AllocatorUnavailable),
+                || {
+                    closed.set(true);
+                    true
+                },
+            )
+        };
+        assert!(open(Err(std::io::Error::other("sampler unavailable"))).is_err());
+        assert!(!closed.get());
+        assert!(open(Ok(Some(true))).is_err());
+        assert!(closed.get());
+    }
 
     impl InstalledTestRuntime {
         pub(crate) fn assert_guest_release_withdrawal(

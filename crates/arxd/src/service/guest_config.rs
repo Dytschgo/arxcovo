@@ -58,11 +58,87 @@ impl Pins {
             && !self.cpus.is_empty()
             && self.cpus.len() <= 256
             && self.agents.len() <= 32
-            && self.agents.iter().all(|s| {
-                s.len() <= 128
-                    && (s.ends_with(".service") || s.ends_with(".scope"))
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-@".contains(&b))
-            })
+            && self.agents.iter().all(|s| agent_unit(s))
+    }
+}
+
+/// One excluded agent unit: a bounded `.service` or `.scope` name. A logind
+/// `session-*.scope` refuses: session numbers restart each boot, so a pinned one could
+/// later name a real owner login and hide it as idle.
+fn agent_unit(s: &str) -> bool {
+    s.len() <= 128
+        && (s.ends_with(".service") || s.ends_with(".scope"))
+        && !(s.starts_with("session-") && s.ends_with(".scope"))
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-@".contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pins, agent_unit};
+
+    fn pins(agents: &[&str]) -> Pins {
+        let pin = |b: u8| format!("{b:02x}").repeat(32);
+        Pins {
+            binary: pin(1),
+            service: pin(2),
+            socket: pin(3),
+            kernel: pin(4),
+            initramfs: pin(5),
+            resolver: pin(6),
+            agents: agents.iter().map(|&a| a.to_owned()).collect(),
+            cpus: "0-1".into(),
+            tasks: 64,
+            inodes: 10,
+            external_overhead: 1 << 27,
+            management: [192, 168, 20, 2].into(),
+            lan: [192, 168, 30, 2].into(),
+            lan6: "fd00::2".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn agent_allowlist_accepts_stable_units() {
+        for unit in [
+            "owner-agent.service",
+            "agent@1.service",
+            "user@1000.service",
+            "app-agent.scope",
+            "run-u12.scope",
+            "sessions.scope",
+            "my-session-1.scope",
+            "session-1.service",
+        ] {
+            assert!(agent_unit(unit), "{unit}");
+        }
+        assert!(pins(&["owner-agent.service", "app-agent.scope"]).valid());
+    }
+
+    #[test]
+    fn agent_allowlist_refuses_per_boot_session_scopes() {
+        for unit in [
+            "session-1.scope",
+            "session-c2.scope",
+            "session-.scope",
+            "session-owner.scope",
+        ] {
+            assert!(!agent_unit(unit), "{unit}");
+            assert!(!pins(&["owner-agent.service", unit]).valid(), "{unit}");
+        }
+    }
+
+    #[test]
+    fn agent_allowlist_refuses_other_malformed_units() {
+        let long = format!("{}.service", "a".repeat(121));
+        for unit in [
+            "agent",
+            "agent.socket",
+            "a/b.service",
+            "a b.scope",
+            long.as_str(),
+        ] {
+            assert!(!agent_unit(unit), "{unit}");
+        }
+        assert!(!pins(&["x.service"; 33]).valid());
     }
 }

@@ -283,6 +283,43 @@ fn manager_pins_are_required_and_name_the_release_image() {
 }
 
 #[test]
+fn manager_pins_refuse_any_mask_but_the_exact_unit_bound() {
+    // The fixture's exact masks stage; anything wider, narrower or swapped refuses.
+    let pair = ConfigFixture::new();
+    stage(&pair, &host(|_| {}));
+    assert!(read(&pair, &fresh).unwrap().is_some());
+    for (name, exact) in [("p0_manager", 0x80005_u64), ("writer_manager", 0x80004)] {
+        for wrong in [
+            0,
+            16,
+            32,
+            exact & !1,
+            exact | 1,
+            exact | 2,
+            exact | (1 << 21),
+            exact ^ 1,
+            u64::MAX,
+        ] {
+            if wrong == exact {
+                continue;
+            }
+            refuses(
+                &host(|h| h["assets"][name]["capability_bounding_set"] = wrong.into()),
+                &format!("{name} {wrong:#x}"),
+            );
+        }
+    }
+    // Swapping the two bounds refuses too.
+    refuses(
+        &host(|h| {
+            h["assets"]["p0_manager"]["capability_bounding_set"] = 0x80004_u64.into();
+            h["assets"]["writer_manager"]["capability_bounding_set"] = 0x80005_u64.into();
+        }),
+        "swapped manager bounds",
+    );
+}
+
+#[test]
 fn stage_v4_carries_the_typed_launch_tuple() {
     use super::super::super::PrivateStage;
 

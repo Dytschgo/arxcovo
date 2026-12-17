@@ -16,8 +16,8 @@ GCC = "/usr/bin/gcc"
 RUSTUP = "/home/runner/.cargo/bin/rustup"
 TOOLCHAIN = "1.95.0-x86_64-unknown-linux-gnu"
 TARGET = "x86_64-unknown-linux-musl"
-UBUNTU = ("https://archive.ubuntu.com/ubuntu",
-          "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z")
+UBUNTU = ("https://snapshot.ubuntu.com/ubuntu/20261129T000000Z",
+          "https://archive.ubuntu.com/ubuntu")
 HEADERS = (
     ("musl", "pool/universe/m/musl/musl-dev_1.2.5-3build1_amd64.deb", 626486,
      "6a254be70caa3515b04e5b1abd048bc158ad6cd58a5c61a907d3deb744104dc1"),
@@ -100,17 +100,26 @@ def gcc_include(work, env, deadline):
 
 
 def download_header(relative, destination, size, pin, env, deadline):
-    for origin in UBUNTU:
+    # Alternate mirrors on transport failures only. run() also wraps each
+    # transfer in GNU timeout with the job's remaining wall-clock budget.
+    for attempt in range(3):
+        if attempt:
+            time.sleep(min(attempt, remaining(deadline)))
+        origin = UBUNTU[attempt % len(UBUNTU)]
         rc = run(
             ["/usr/bin/curl", "--disable", "--noproxy", "*", "--proto", "=https",
-             "--fail", "--silent", "--connect-timeout", "10", "--max-time", "30",
+             "--fail", "--silent", "--connect-timeout", "5", "--max-time", "20",
              "--max-filesize", str(size), "--output", destination, f"{origin}/{relative}"],
             env, destination.parent, deadline, check=False,
         )
         if rc == 0:
-            require(destination.stat().st_size == size)
-            with destination.open("rb") as data:
-                require(hashlib.file_digest(data, "sha256").hexdigest() == pin)
+            try:
+                require(destination.stat().st_size == size)
+                with destination.open("rb") as data:
+                    require(hashlib.file_digest(data, "sha256").hexdigest() == pin)
+            except (OSError, ValueError):
+                destination.unlink(missing_ok=True)
+                raise
             return
         destination.unlink(missing_ok=True)
     raise ValueError

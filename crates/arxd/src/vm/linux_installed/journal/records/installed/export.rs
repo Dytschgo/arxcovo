@@ -170,6 +170,38 @@ fn export_walks_search_only_actor_and_requires_the_selected_leaf() {
     assert!(missing.is_err());
 }
 
+/// B09: the leaf the actor makes before its first Binding is the one the supervisor's
+/// search-only walk selects, even when it can neither list `actor` nor `actor/workloads`.
+#[test]
+fn export_selects_the_leaf_the_actor_made_beneath_a_search_only_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let actor = root.path().join("system.slice/arxd.service/actor");
+    let workloads = actor.join("workloads");
+    std::fs::create_dir_all(&workloads).unwrap();
+    let boot = [6_u8; 16];
+    let walk = |id| walk_hierarchy(File::open(root.path()).unwrap(), [1; 16], [2; 16], id);
+    assert!(walk(boot).is_err());
+    super::super::proxy::boot_leaf(&File::open(&workloads).unwrap(), boot).unwrap();
+    let mode = |path: &std::path::Path, bits| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    let leaf = workloads.join(hex::encode(boot));
+    let expected = directory_key(&File::open(&leaf).unwrap()).unwrap().0;
+    for bits in [0o711, 0o111] {
+        mode(&actor, 0o111);
+        mode(&workloads, bits);
+        let selected = walk(boot);
+        let other = walk([7; 16]);
+        mode(&workloads, 0o700);
+        mode(&actor, 0o700);
+        let scopes = selected.unwrap();
+        let last = scopes.scopes().last().unwrap();
+        assert_eq!((last.directory, last.role), (expected, ScopeRole::Leaf));
+        assert!(other.is_err());
+    }
+}
+
 fn one_way(socket: &OwnedFd) -> Result<()> {
     net::shutdown(socket, Shutdown::Read).map_err(|_| BAD)
 }
