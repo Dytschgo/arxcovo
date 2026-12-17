@@ -386,7 +386,7 @@ impl Installed {
         assert_eq!(self.seed_verity(&run, cutoff).unwrap(), expected);
         // A same-user test models that refusal by revoking all access. The old
         // supervisor-side openat2 of `prepare-<gen>/cidata.iso` failed here.
-        set_permissions(&slot, Permissions::from_mode(0)).unwrap();
+        set_permissions(&slot, Permissions::from_mode(0o000)).unwrap();
         if rustix::process::geteuid().as_raw() != 0 {
             assert!(File::open(slot.join("cidata.iso")).is_err());
         }
