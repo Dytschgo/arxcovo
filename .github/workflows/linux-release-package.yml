@@ -66,6 +66,58 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  s606:
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Refuse loader overrides
+        run: |
+          /usr/bin/python3 -I -B - <<'PY'
+          import os
+          for key in os.environ:
+              if key.upper().startswith(("LD_", "DYLD_")) or key.upper() == "GLIBC_TUNABLES":
+                  raise SystemExit("loader override refused")
+          PY
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Test the S6-06 harness verifier offline
+        run: python3 -I -B -m unittest discover -s scripts -p 'test_verify_linux_s606_harness.py'
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl tools and fetch locked dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools binutils
+          cargo fetch --locked --target x86_64-unknown-linux-musl
+
+      - name: Build and audit the S6-06 libtest offline without running the fixture
+        run: |
+          set -euo pipefail
+          unset CARGO_INCREMENTAL RUSTFLAGS
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m700 "$RUNNER_TEMP/s606"
+          python3 -I -B scripts/verify-linux-s606-harness.py "$RUNNER_TEMP/s606" "$GITHUB_SHA"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: arxcovo-linux-s606-test-harness-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/s606/artifacts/arxd-s606-tests
+            ${{ runner.temp }}/s606/artifacts/manifest.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
   publisher:
     permissions:
       contents: read

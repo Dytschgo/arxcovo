@@ -130,7 +130,7 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
         .unwrap();
     assert_eq!(effects.revocation_witnesses().writer_identity, [0; 32]);
     let expected = joined.witness.admission.clone();
-    publish(&effects, &slot, route, joined, || Ok(()), heartbeat).unwrap();
+    publish(&effects, &slot, route, joined, |_| Ok(()), heartbeat).unwrap();
     assert_eq!(effects.revocation_witnesses().writer_identity, WRITER);
     assert!(
         effects.witnesses()
@@ -218,11 +218,12 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
             &slot,
             route,
             joined,
-            || {
+            |refusal| {
                 if fault == PUBLICATION_CLOSED {
-                    shipping_record::read(&std::fs::File::open(tmp.path())?)
-                        .map(drop)
-                        .context(PUBLICATION_CLOSED)
+                    publication_gate(
+                        shipping_record::read(&std::fs::File::open(tmp.path())?).map(drop),
+                        refusal,
+                    )
                 } else {
                     Ok(())
                 }
@@ -235,6 +236,22 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
         )
         .unwrap_err();
         finish_actor();
+        let evidence = error.downcast_ref::<QualifyEvidence>();
+        if fault == PUBLICATION_CLOSED {
+            let Some(QualifyEvidence::PublicationGateRefused {
+                provisional_to_p3_ms,
+                issuer_ready_to_p3_ms,
+                join_to_p3_ms,
+            }) = evidence
+            else {
+                panic!("missing post-P3 gate refusal");
+            };
+            assert!(join_to_p3_ms <= issuer_ready_to_p3_ms);
+            assert!(issuer_ready_to_p3_ms <= provisional_to_p3_ms);
+            assert!(*provisional_to_p3_ms < 10_000);
+        } else {
+            assert_eq!(evidence, None, "{fault}");
+        }
         let message = format!("{error:#}");
         assert!(
             message.contains(fault) && message.contains("fixture retire failure"),
@@ -256,6 +273,26 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
         );
         assert!(effects.revocation_witnesses() == original);
         assert_empty(&effects);
+    }
+}
+
+#[test]
+fn join_errors_cannot_claim_publication_even_when_the_message_matches() {
+    for (error, expected) in [
+        (
+            anyhow!("{PUBLICATION_CLOSED} private fixture"),
+            QualifyEvidence::JoinFailed {},
+        ),
+        (
+            crate::service::launch::issuer_ready::with_cleanup(
+                anyhow!(JoinExpired("issuer-ready cutoff")),
+                Err(anyhow!("private cleanup detail")),
+            ),
+            QualifyEvidence::JoinExpired {},
+        ),
+    ] {
+        let failure = join_failure(error);
+        assert_eq!(failure.downcast_ref::<QualifyEvidence>(), Some(&expected));
     }
 }
 

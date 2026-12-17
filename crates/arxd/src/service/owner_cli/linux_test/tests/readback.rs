@@ -100,13 +100,15 @@ async fn read_reply_alone_carries_data_and_must_echo_the_request_challenge() {
     Outcome::send_readback(data(0xc1), &mut frame)
         .await
         .unwrap();
-    let (outcome, readback) = Outcome::read(Verb::Readback, &mut frame.as_slice())
+    let reply = Outcome::read(Verb::Readback, &mut frame.as_slice())
         .await
         .unwrap();
-    assert_eq!(
-        (outcome, readback.as_ref()),
-        (Outcome::Read, Some(&data(0xc1)))
-    );
+    let answer = |challenge| Reply {
+        outcome: Outcome::Read,
+        readback: Some(data(challenge)),
+        evidence: None,
+    };
+    assert_eq!(reply, answer(0xc1));
     assert_eq!(
         Outcome::Read.send(Verb::Readback, &mut Vec::new()).await,
         Err(Error::Invalid)
@@ -127,12 +129,12 @@ async fn read_reply_alone_carries_data_and_must_echo_the_request_challenge() {
     }
     let wire = readback_wire(&readback_payload(0xc1, 30_000), &key(1));
     let request = Verb::Readback.request(wire.as_bytes()).unwrap();
-    let bound = bind_answer(&request, (Outcome::Read, Some(data(0xc1))));
-    assert_eq!(bound, (Outcome::Read, Some(data(0xc1))));
-    let stale = bind_answer(&request, (Outcome::Read, Some(data(0xc2))));
+    let bound = bind_answer(&request, answer(0xc1));
+    assert_eq!(bound, answer(0xc1));
+    let stale = bind_answer(&request, answer(0xc2));
     assert_eq!(
         stale,
-        (Outcome::Unconfirmed, None),
+        Reply::from(Outcome::Unconfirmed),
         "another challenge's reply"
     );
     assert_eq!(Outcome::Read.exit_code(), 0);

@@ -20,8 +20,7 @@ use crate::vm::{
         native::{
             directory_identity,
             provisioning::{
-                mountinfo,
-                mounts::{QuotaMount, QuotaViewPin, ext4_mount, legacy_mount},
+                mounts::{MountSource, QuotaMount, QuotaViewPin, ext4_mount, legacy_mount},
                 trim::{TrimAccess, TrimEvidence, TrimPolicy},
             },
             resolve_directory,
@@ -50,6 +49,7 @@ pub(in crate::vm::linux_storage::native) struct StockTrimPolicy {
     mount_unit: String,
     unit_sha256: [u8; 32],
     revision: Id,
+    mounts: MountSource,
     quota_view: OwnedFd,
     quota_pin: QuotaViewPin,
     subjects: TrimSubjects,
@@ -79,8 +79,8 @@ impl StockTrimPolicy {
         mount_unit: String,
         unit_sha256: [u8; 32],
         revision: Id,
-        quota_view: OwnedFd,
-        quota_pin: QuotaViewPin,
+        mounts: MountSource,
+        (quota_view, quota_pin): (OwnedFd, QuotaViewPin),
         subjects: impl Fn() -> Result<Vec<TrimSubject>, NativeRefusal> + Send + Sync + 'static,
     ) -> Result<Self, NativeRefusal> {
         if !systemd::unit_name(&mount_unit, ".mount")
@@ -96,6 +96,7 @@ impl StockTrimPolicy {
             mount_unit,
             unit_sha256,
             revision,
+            mounts,
             quota_view,
             quota_pin,
             subjects: TrimSubjects::new(subjects),
@@ -105,12 +106,16 @@ impl StockTrimPolicy {
 }
 
 impl TrimPolicy for StockTrimPolicy {
+    fn mountinfo(&self) -> Result<Vec<u8>, NativeRefusal> {
+        self.mounts.read()
+    }
+
     fn observe(&self, workspace: BorrowedFd<'_>) -> Result<TrimEvidence, NativeRefusal> {
         let started = Instant::now();
         let identity = directory_identity(workspace)?;
         let legacy = legacy_mount(workspace)?;
         let quota = self.quota_mount(workspace)?;
-        let live = ext4_mount(&mountinfo()?, legacy, identity.device, Some(quota))?;
+        let live = ext4_mount(&self.mountinfo()?, legacy, identity.device, Some(quota))?;
         if live.read_only || live.path != self.workspace.1.as_os_str().as_encoded_bytes() {
             return Err(UNKNOWN);
         }
@@ -146,7 +151,7 @@ impl TrimPolicy for StockTrimPolicy {
         manager.require_disabled(&TRIM_UNITS)?;
         verify_unit()?;
         let again = ext4_mount(
-            &mountinfo()?,
+            &self.mountinfo()?,
             legacy,
             identity.device,
             Some(self.quota_mount(workspace)?),

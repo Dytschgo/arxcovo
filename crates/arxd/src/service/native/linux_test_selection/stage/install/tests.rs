@@ -63,13 +63,13 @@ fn inputs() -> [Vec<u8>; 5] {
     })
 }
 
-struct Fixture {
-    config: ConfigFixture,
+pub(super) struct Fixture {
+    pub(super) config: ConfigFixture,
     units: PathBuf,
     source: PathBuf,
 }
 
-fn directory(file: &File) -> Dir<'_> {
+pub(super) fn directory(file: &File) -> Dir<'_> {
     let m = file.metadata().unwrap();
     Dir {
         file,
@@ -78,7 +78,7 @@ fn directory(file: &File) -> Dir<'_> {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let config = ConfigFixture::new();
         let units = config.dir.join("units");
         let source = config.dir.join("linux-test-input");
@@ -96,7 +96,7 @@ impl Fixture {
         }
     }
 
-    fn install(&self, manager: &Fake) -> Result<()> {
+    pub(super) fn install(&self, manager: &Fake) -> Result<()> {
         let source = File::open(&self.source).unwrap();
         let config = File::open(&self.config.dir).unwrap();
         let units = File::open(&self.units).unwrap();
@@ -117,13 +117,13 @@ impl Fixture {
         .publish(manager, || Ok(()))
     }
 
-    fn path(&self, i: usize) -> PathBuf {
+    pub(super) fn path(&self, i: usize) -> PathBuf {
         self.config.dir.join(NAMES[i].to_str().unwrap())
     }
 }
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     running: bool,
     pid: bool,
     restarted: Cell<bool>,

@@ -79,16 +79,14 @@ impl EnrollmentEvidence for PinnedEnrollment<'_> {
         let outer = self.filesystem.fd(Directory::Outer);
         let workspace = self.filesystem.fd(Directory::Workspace);
         let boot = boot_id()?;
-        let mounts = mountinfo()?;
-        let quota_mount = self
-            .trim_policy
-            .map(|policy| policy.quota_mount(workspace))
-            .transpose()?;
+        let policy = self.trim_policy.ok_or(UNKNOWN)?;
+        let mounts = policy.mountinfo()?;
+        let quota_mount = policy.quota_mount(workspace)?;
         let work_mount = ext4_mount(
             &mounts,
             legacy_mount(workspace)?,
             bound.workspace.device,
-            quota_mount,
+            Some(quota_mount),
         )?;
         let golden_mount = ext4_mount(
             &mounts,
@@ -112,11 +110,12 @@ impl EnrollmentEvidence for PinnedEnrollment<'_> {
             return Err(UNKNOWN);
         }
 
-        let trim = self
-            .trim_policy
-            .map(|policy| policy.observe(workspace))
-            .transpose()?;
-        trim::require_exclusion(trim, bound.workspace, self.enrollment.authority_revision)?;
+        let trim = policy.observe(workspace)?;
+        trim::require_exclusion(
+            Some(trim),
+            bound.workspace,
+            self.enrollment.authority_revision,
+        )?;
 
         let work = loop_volume::checked_loop(
             outer,
@@ -386,14 +385,6 @@ fn kernel_file(file: File, filesystem: libc::c_long, limit: u64) -> Result<Strin
     String::from_utf8(kernel_bytes(file, filesystem, limit)?).map_err(|_| UNKNOWN)
 }
 
-pub(super) fn mountinfo() -> Result<Vec<u8>, NativeRefusal> {
-    kernel_bytes(
-        File::open("/proc/thread-self/mountinfo").map_err(|_| UNKNOWN)?,
-        libc::PROC_SUPER_MAGIC,
-        1024 * 1024,
-    )
-}
-
 fn kernel_bytes(
     file: File,
     filesystem: libc::c_long,
@@ -402,6 +393,10 @@ fn kernel_bytes(
     if storage::filesystem_type(file.as_fd()).map_err(|_| UNKNOWN)? != filesystem {
         return Err(UNKNOWN);
     }
+    bounded_bytes(file, limit)
+}
+
+fn bounded_bytes(file: impl Read, limit: u64) -> Result<Vec<u8>, NativeRefusal> {
     let mut contents = Vec::new();
     let read = file
         .take(limit + 1)

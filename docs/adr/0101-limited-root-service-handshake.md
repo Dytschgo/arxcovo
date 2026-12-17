@@ -2483,3 +2483,46 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 Installed stock-Arch cold start, restart, namespace layout, peer attestation and the full
 Linux TEST/Sentinel journey are **unverified on real hardware**. Only the owner can qualify
 the installed route through the existing Path A procedure.
+
+## Addendum: root-only Path A recovery signing and stage withdrawal — R2-07A/R2-08A (2026-12-17)
+
+Dylan approved option A for both on 2026-12-17. Both are narrow `arxd service` verbs that
+take no arguments, run only as Path A cards and are claimed by `linux_test_private_entry`
+before ordinary dispatch. Code:
+[`install/recovery.rs`](../../crates/arxd/src/service/native/linux_test_selection/stage/install/recovery.rs).
+
+- **Seed custody.** The daemon (`arxd service run`) never opens the recovery seed and gains
+  no privilege, socket or RPC. Only these root CLI processes and the stage installer read it.
+  Every verb refuses unless real and effective uid and gid are all 0 (the installer's
+  `require_owner`). The signers check this again immediately before the seed open.
+- **R2-07A `sign-activation` / `sign-revocation`.** Stdin holds one payload object of at
+  most 16 KiB including at most one trailing newline; reading stops at the first byte past the
+  limit, which refuses. The daemon's own envelope decoder
+  validates it first, and its purpose must match the verb. Only then is the seed opened.
+  The open is the installer's anchored `Dir::key`: a held, verified `/etc/arxcovo`;
+  `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`; a regular file with `st_nlink == 1`,
+  root:root, mode exactly `0400` with no ACL; exactly 32 nonzero bytes, unchanged after
+  the read. The signer signs `Purpose::signing_bytes` with Ed25519. It then verifies the
+  result through `SignedRecord::verify` at the host's live UTC and `CLOCK_MONOTONIC` and
+  refuses an expired record. Stdout is only the 128-digit lowercase hex signature. The seed
+  buffer is `Zeroizing`, but `ring` 0.17.14's `Ed25519KeyPair` gives no wipe-on-drop guarantee
+  for the expanded key pair, as in the stage installer.
+- **R2-08A `withdraw-stage`.** The verb takes the installer's lock on `linux-test-input` and
+  the exclusive config lock. It then runs the ADR 0104 stopped-state check
+  (`Manager::stopped`). `arxd.service`, `arxcovo-p0-manager.service` and
+  `arxcovo-writer-manager.service` must each be loaded, `inactive`/`dead`,
+  `Result=success`, with no PID, no job and an empty cgroup. Any other state refuses before
+  any change. Removal reuses the installer's `Dir::withdraw`, which now returns the bytes it
+  unlinked. Only `linux-test-preparation.json` is removed. The other four records, the seed
+  and all retained custody, VM and owner data stay.
+- **Audit receipt.** One JSON line on stdout: `operation`, `status` (`withdrawn` or
+  `absent`), `file`, `length`, `sha256`, `transaction_id`, `host_boot_id` and `utc_ms`.
+  It holds no seed, nonce or path beyond the fixed file name.
+- **Errors.** Exit 2 is usage; exit 6 writes
+  `arxd: service <verb>: refused: <owner-required|input|seed|record|manager|stage>`
+  to stderr; exit 8 means stdout could not be written. No output, error or log carries
+  seed bytes.
+
+Hosted tests cover these refusals and outputs on tmpfs with injected identity, clocks and
+systemd observations. Live root custody, systemd and Sentinel paths are
+**unverified on real hardware**.

@@ -1,4 +1,7 @@
-//! Join the held FD to the caller's mount namespace using its legacy mount ID.
+//! Join held FDs to the opener's mount namespace using their legacy mount IDs.
+
+mod source;
+pub(in crate::vm::linux_storage::native) use source::MountSource;
 
 use super::{DirectoryIdentity, NativeRefusal, OuterEnrollment, UNKNOWN, directory_identity};
 use crate::{
@@ -64,23 +67,47 @@ impl<'a> MountRow<'a> {
             .position(|bytes| bytes == b" - ")
             .ok_or(UNKNOWN)?;
         let mut fields = row[..boundary].split(|byte| *byte == b' ');
-        let id = std::str::from_utf8(fields.next().ok_or(UNKNOWN)?)
-            .map_err(|_| UNKNOWN)?
-            .parse()
-            .map_err(|_| UNKNOWN)?;
-        let device = fields.nth(1).ok_or(UNKNOWN)?;
+        let number = |field: &[u8]| {
+            if !field.iter().all(u8::is_ascii_digit) || (field.len() > 1 && field[0] == b'0') {
+                return Err(UNKNOWN);
+            }
+            std::str::from_utf8(field)
+                .map_err(|_| UNKNOWN)?
+                .parse::<u32>()
+                .map_err(|_| UNKNOWN)
+        };
+        let id = u64::from(number(fields.next().ok_or(UNKNOWN)?)?);
+        let parent = number(fields.next().ok_or(UNKNOWN)?)?;
+        let device = fields.next().ok_or(UNKNOWN)?;
+        let mut parts = device.split(|byte| *byte == b':');
+        number(parts.next().ok_or(UNKNOWN)?)?;
+        number(parts.next().ok_or(UNKNOWN)?)?;
         let root = fields.next().ok_or(UNKNOWN)?;
         let path = fields.next().ok_or(UNKNOWN)?;
         let options = fields.next().ok_or(UNKNOWN)?;
-        let mut filesystem = row[boundary + 3..].split(|byte| *byte == b' ');
+        let mut tail = row[boundary + 3..].split(|byte| *byte == b' ');
+        let filesystem = tail.next().ok_or(UNKNOWN)?;
+        let source = tail.next().ok_or(UNKNOWN)?;
+        let super_options = tail.next().ok_or(UNKNOWN)?;
+        if id == 0
+            || parent == 0
+            || parts.next().is_some()
+            || tail.next().is_some()
+            || !path.starts_with(b"/")
+            || [root, options, filesystem, source, super_options]
+                .iter()
+                .any(|s| s.is_empty())
+        {
+            return Err(UNKNOWN);
+        }
         Ok(Self {
             id,
             device,
             root,
             path,
             options,
-            filesystem: filesystem.next().ok_or(UNKNOWN)?,
-            super_options: filesystem.nth(1).ok_or(UNKNOWN)?,
+            filesystem,
+            super_options,
         })
     }
 

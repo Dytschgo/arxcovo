@@ -96,7 +96,7 @@ class Trace:
         require(call.nr in (EXEC, EXECAT), "service exec syscall")
         argv = self.d.service_argv(call.args[1 if call.nr == EXEC else 2])
         require(argc is None or argc == len(argv), "service argc")
-        if argv in record.MANAGERS:
+        if argv in record.PRODUCERS:
             return False
         self.history.service(task, call, argv, self.live(task), self.d.security(task))
         self.arm_service()

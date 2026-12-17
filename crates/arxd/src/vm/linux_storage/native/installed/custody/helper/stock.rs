@@ -21,7 +21,7 @@ use crate::vm::{
         clone::enrollment::{FilesystemType, HardBound, LiveProvisioning},
         native::{
             installed::{ProfilePins, StorageProfile, UNCONFIRMED},
-            provisioning::mounts::QuotaViewPin,
+            provisioning::mounts::{MountSource, QuotaViewPin},
             stock::{allocator::StockAllocatorIssuer, trim::StockTrimPolicy},
         },
     },
@@ -65,6 +65,15 @@ pub(super) enum Role {
 }
 
 impl Activation {
+    /// Pin the proc directory while the exact P0 peer is still alive. Subsequent
+    /// reads relative to this fd cannot follow a recycled numeric PID.
+    fn mount_source(&self) -> Result<MountSource> {
+        self.peer.check()?;
+        let source = MountSource::open(self.peer.credentials.pid).map_err(|_| UNCONFIRMED)?;
+        self.peer.check()?;
+        Ok(source)
+    }
+
     fn invocation() -> Result<Id> {
         let mut invocation = [0; 16];
         hex::decode_to_slice(std::env::var("INVOCATION_ID")?, &mut invocation)?;
@@ -277,8 +286,8 @@ impl HostStorageProducers {
             pins.trim.mount_unit.clone(),
             pins.trim.unit_sha256,
             pins.authority_revision,
-            descriptors[8].try_clone()?,
-            quota_pin,
+            activation.mount_source()?,
+            (descriptors[8].try_clone()?, quota_pin),
             move || {
                 census::observe(&activation, &roots, owner).map_err(|_| {
                     let _ = rustix::net::shutdown(&activation.socket, rustix::net::Shutdown::Both);
