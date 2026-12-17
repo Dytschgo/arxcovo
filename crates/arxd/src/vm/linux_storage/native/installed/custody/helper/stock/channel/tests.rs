@@ -80,7 +80,7 @@ fn sealed(bytes: &[u8]) -> Result<OwnedFd> {
 
 fn roles(runtime: bool) -> Result<Vec<OwnedFd>> {
     let mut fds = Vec::new();
-    for i in 0..9 + usize::from(runtime) {
+    for i in 0..10 + usize::from(runtime) {
         // The loop device is a stand-in. Actual volume qualification needs hardware.
         fds.push(
             File::open(match i {
@@ -556,7 +556,7 @@ fn distinct_managers_storage_census_and_direct_writer_claim() -> Result<()> {
         };
         let (fds, bound) = activation.storage(runtime, by())?;
         let mounts = activation.mount_source()?;
-        assert_eq!(fds.len(), 9 + usize::from(runtime));
+        assert_eq!(fds.len(), 10 + usize::from(runtime));
         let root = format!("{} ", legacy_mount(fds[0].as_fd()).unwrap());
         assert!(
             mounts
@@ -679,7 +679,8 @@ fn p0_refuses_duplicate_storage_and_malformed_requests() -> Result<()> {
                 .is_err()
         );
         assert_eq!(calls, 1);
-        manager::receive::<Request, 10>(&remote, &remote_peer, by())?;
+        // Ten required roles (asset anchor at index 9) and the sealed bound.
+        manager::receive::<Request, 11>(&remote, &remote_peer, by())?;
         assert!(manager::receive::<Request, 0>(&remote, &remote_peer, by()).is_err());
     }
     Ok(())

@@ -56,6 +56,8 @@ pub(crate) struct GuestInputs {
     pub(crate) scope: InstalledScope,
     pub(crate) clock: Arc<PairedClock>,
     pub(crate) profile: GuestProfile,
+    /// `[state, golden, asset anchor]` as P0 opened them; see `files`.
+    pub(crate) directories: files::GuestDirectories,
 }
 
 #[cfg(test)]
@@ -262,11 +264,11 @@ impl Installed {
     }
 
     fn assemble(&self, run: &Run, facts: &files::Observed) -> Result<Binding> {
-        let p = &self.inputs.profile;
+        let (p, d) = (&self.inputs.profile, &self.inputs.directories);
         let scope = self.scope.identity();
-        let (_, qemu) = p.asset(0)?;
-        let (_, code) = p.asset(1)?;
-        let (_, golden) = p.golden(run)?;
+        let (_, qemu) = p.asset(d, 0)?;
+        let (_, code) = p.asset(d, 1)?;
+        let (_, golden) = p.golden(d, run)?;
         let seed = ImmutableAsset {
             held: run.seed,
             anchor: run.seed,
@@ -410,10 +412,11 @@ impl GuestProducers for Installed {
 impl GuestMediaSource for Installed {
     fn held_immutable(&self, b: &Binding, role: VerityRole) -> Result<(HeldImmutable, File)> {
         self.checked(b)?;
-        let (file, asset) = self.inputs.profile.asset(match role {
+        let index = match role {
             VerityRole::Executable => 0,
             VerityRole::UefiCode => 1,
-        })?;
+        };
+        let (file, asset) = self.inputs.profile.asset(&self.inputs.directories, index)?;
         require(
             asset
                 == if role == VerityRole::Executable {
@@ -435,7 +438,7 @@ impl GuestMediaSource for Installed {
     fn launcher(&self, b: &Binding) -> Result<(File, Vec<CString>)> {
         self.checked(b)?;
         let p = &self.inputs.profile;
-        let file = p.asset(2)?.0;
+        let file = p.asset(&self.inputs.directories, 2)?.0;
         let argv = p
             .argv
             .iter()
@@ -470,10 +473,10 @@ impl GuestMediaSource for Installed {
                 && !row.sticky_charge
                 && row.foreign_member_evidence.is_none(),
         )?;
-        let p = &self.inputs.profile;
-        let qemu = p.asset(0)?.0;
-        let code = p.asset(1)?.0;
-        let golden = p.golden(&run)?.0;
+        let (p, d) = (&self.inputs.profile, &self.inputs.directories);
+        let qemu = p.asset(d, 0)?.0;
+        let code = p.asset(d, 1)?.0;
+        let golden = p.golden(d, &run)?.0;
         let [disk, vars, seed] = self
             .custody
             .guest_files(
