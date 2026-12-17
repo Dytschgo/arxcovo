@@ -29,6 +29,25 @@ in order. The release-specific success PCs must be independently established
 from the reviewed shipping binaries. No guest event log or replay input is
 accepted by the CLI.
 
+Other PID 1 children are not decoded unless they exec the measured daemon path.
+The ADR 0100 writer and quota-observer units start with
+`ExecStart=!/usr/bin/setpriv ... -- /usr/local/libexec/arxcovo/arxd <entry>`.
+The trace ignores the `setpriv` image, whether started by path or held fd, and
+does not attest its credential transition; the release audit and role-entry
+attestation cover that. Each child task may exec one exact producer argv from
+`record.PRODUCERS`. The one exception is `linux-test-observer-activation`,
+which may re-exec once on the same task into `linux-test-quota-observer`. An
+orphan, repeated or reversed producer exec refuses, as does a producer task
+that later execs the service command.
+
+An accounted ordinary `worker` may retire before P3 only through `SYS_exit(0)`
+at a reviewed `sites.worker["60"]` offset, unchanged from the ordinary profile,
+followed by `do_exit(0)`. `exit_group`, a non-zero code, termination without
+that syscall, any activity after it, and any exit by main, the first ordinary
+thread or the B1 actor refuse. A retired worker keeps its full record in
+`History.retired`. P3 checks the surviving roster, which must still contain
+main, the first ordinary thread and the actor.
+
 ## What the four supervisor PCs establish
 
 The manifest reviewer must map each PC to a success-only instruction in the
@@ -120,7 +139,7 @@ sets and widths are in `symbols.py` (`LAYOUT`, `HOOKS`, `MARKERS`, `OPERANDS`).
 | `symbols` | Each hook address plus the runtime CPU 0 `current_task` pointer slot and the first byte of the GNU note descriptor at `build_id` |
 | `offsets`, `regs_offset`, `nnp_bit` | Per-structure offsets from matching debug information, task stack base to saved pt_regs in bytes, and the no-new-privs bit of atomic_flags. Nested seccomp fields are relative to task_struct. |
 | `sites` | Per-role maps for `main`, `ordinary`, `worker`, `child` (before first exec), `b1`, `actor`. Each decimal syscall number string maps to an array of approved saved return IP offsets from mm.start_code for credential, readback, birth, filter and exec calls. |
-| `workers` | Ordered list of allowed ordinary worker clone return IP offsets, one per expected birth. Bootstrap and B1 are accounted for separately. |
+| `workers` | Ordered list of allowed ordinary worker clone return IP offsets, one per expected birth. Bootstrap and B1 are accounted for separately. A short-lived worker that returns needs its reviewed `SYS_exit` site under `sites.worker["60"]`. |
 | `markers` | Supervisor offsets from mm.start_code for successful bootstrap `handoff`, main launch slot `closed`, authenticated actor `registered`, and successful `p3` before the publication gate |
 | `operands`, `capset_pid_reg` | Memory locations below and the register containing the kernel-read pid at `capset_target` |
 

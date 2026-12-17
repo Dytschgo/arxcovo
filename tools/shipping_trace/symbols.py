@@ -317,7 +317,7 @@ class Decoder:
     def service_argv(self, address):
         # Only arxd ExecStart commands participate. Stop cleanup is not a producer.
         # Try shorter strings first so a match never needs bytes past its NUL.
-        candidates = (record.ARGV[0], *record.PRODUCERS)
+        candidates = (record.ARGV[0], *record.PRODUCERS, *record.REEXEC.values())
         for index in range(len(record.ARGV[0]) + 1):
             slot = address + 8 * index
             require(0 < address and slot <= USER_END - 8, "service argv pointer")

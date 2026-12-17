@@ -10,7 +10,12 @@ from symbols import Credentials, HOOKS, KERNEL, LAYOUT, MARKERS, OPERANDS
 
 K = KERNEL + 0x1000000
 BASE = 0x400000
-MAIN, ORD, CHILD, WORKER = 10, 11, 12, 13
+MAIN, ORD, CHILD, WORKER, WORKER2 = 10, 11, 12, 13, 14
+ORDINARY_TIDS = (ORD, WORKER, WORKER2)
+# The manager-started ADR 0100 launcher. The trace ignores every non-arxd image.
+SETPRIV = (b"/usr/bin/setpriv", b"--reuid=1000", b"--regid=1001", b"--groups=1600",
+           b"--inh-caps=-all", b"--ambient-caps=-all", b"--bounding-set=-all", b"--no-new-privs",
+           b"--", record.SERVICE)
 ROOT = Credentials(0, 0, (0,), 449, 449, 449)
 PID1_CAPS = 0x1ffffffffff
 ENTRY = replace(ROOT, effective=PID1_CAPS, permitted=PID1_CAPS)
@@ -60,7 +65,7 @@ def frame(tid):
 
 
 def mm(tid):
-    return task(MAIN if tid in (ORD, WORKER) else tid) + 0x3000
+    return task(MAIN if tid in ORDINARY_TIDS else tid) + 0x3000
 
 
 def word(value, width=8):
@@ -117,7 +122,7 @@ class Guest:
     def birth(self, parent, tid, state):
         self.states[tid] = state
         self.put(mm(tid), "mm_struct", flags=0x100 | state.dumpable)
-        self.put(task(tid), "task_struct", pid=tid, tgid=MAIN if tid in (ORD, WORKER) else tid,
+        self.put(task(tid), "task_struct", pid=tid, tgid=MAIN if tid in ORDINARY_TIDS else tid,
                  start_time=100+tid, real_parent=task(parent), cred=self.cred(state),
                  mm=mm(tid), stack=task(tid)+0x1000, atomic_flags=1,
                  seccomp_mode=2 if self.filtered else 0, seccomp_filter=K+2 if self.filtered else 0)
@@ -175,6 +180,29 @@ class Guest:
                  arg_end=0x3000+len(args), env_start=0x4000, env_end=0x4000+len(env), exe_file=file)
         self.commit(tid, addr, state)
 
+    def launcher(self, tid, held=False):
+        # Only the filename and bprm hooks see setpriv; its argv is never decoded.
+        # A systemd executor may launch it from a held fd, like the daemon.
+        if held:
+            self.put(frame(tid), "pt_regs", orig_ax=322, cs=0x33, ip=BASE+104,
+                     di=9, si=0x2000, dx=0x5000, r10=0, r8=4096, r9=0)
+        else:
+            self.enter(tid, 59, 0x2000, 0x5000)
+        self.put(K+0x3000, "filename", name=K+0x3500)
+        self.mem[K+0x3500] = b"\0" if held else (SETPRIV[0] + b"\0").ljust(64, b"\0")
+        self.stop("do_execveat_common", tid, di=9, si=K+0x3000)
+        file, inode = K+0x4800, K+0x5800
+        self.put(file, "file", f_inode=inode)
+        self.put(inode, "inode", i_ino=77, i_sb=K+0x6000, i_size=4096, i_mode=0o100755,
+                 i_uid=0, i_nlink=1)
+        self.put(K+0x6000, "super_block", s_dev=1)
+        self.put(K+0x7000, "linux_binprm", file=file, cred=0, argc=len(SETPRIV), envc=0)
+        self.stop("cap_bprm_creds_from_file", tid, di=K+0x7000, si=file)
+
+    def retire(self, tid, code=0, exit_code=None):
+        self.enter(tid, 60, code)
+        self.stop("do_exit", tid, di=code if exit_code is None else exit_code)
+
     def capset(self, tid, state):
         if tid != CHILD:
             current = self.states[tid]
@@ -213,21 +241,31 @@ class Guest:
         self.enter(CHILD, nr, *args)
         self.commit(CHILD, self.cred(state), state)
 
-    def scenario(self, *, install=True, worker=False, managers=(), helpers=(), held=False, argv=None):
+    def scenario(self, *, install=True, worker=False, managers=(), helpers=(), held=False, argv=None,
+                 retire=(), late=()):
+        # Each helper is one argv or a chain of execs on the same PID 1 child task.
+        # `worker` births WORKER (and WORKER2 when 2). `retire` workers return with
+        # SYS_exit(0) right after birth; `late` workers return between the markers.
         self.stop("start_kernel", 0)
         self.put(task(0), "task_struct", pid=0, tgid=0, start_time=0)
         self.birth(0, 1, replace(ENTRY, bound=PID1_CAPS))
         for tid, manager in enumerate(managers, 2):
             self.birth(1, tid, replace(ENTRY, bound=2))
-            self.execute(tid, 0, ROOT, argv=manager, held=held)
-            # Only the filename and bprm hooks are armed before the service.
-            del self.events[-2:]
+            for step in manager if isinstance(manager[0], tuple) else (manager,):
+                self.execute(tid, 0, ROOT, argv=step, held=held)
+                # Only the filename and bprm hooks are armed before the service.
+                del self.events[-2:]
         self.birth(1, MAIN, replace(ENTRY, dumpable=self.m["entry_dumpable"]))
         self.execute(MAIN, 0, ROOT, argv=argv, held=held)
         # Socket activations remain visible after the service hooks are armed.
         for tid, helper in enumerate(helpers, 2 + len(managers)):
             self.birth(1, tid, ENTRY)
-            self.execute(tid, 0, ROOT, argv=helper, held=held)
+            for index, step in enumerate(helper if isinstance(helper[0], tuple) else (helper,)):
+                if step == SETPRIV:
+                    self.launcher(tid, held=held)
+                else:
+                    # The activation re-exec names the path. Only unit launches may hold an fd.
+                    self.execute(tid, 0, ROOT, argv=step, held=held and index == 0)
         self.capset(MAIN, PARENT)
         if install:
             self.enter(MAIN, 317, 2, 0)  # SECCOMP_GET_ACTION_AVAIL
@@ -241,8 +279,14 @@ class Guest:
         self.capset(ORD, STRIPPED)
         self.stop("handoff")
         if worker:
-            self.m["workers"] = [104]
+            self.m["workers"] = [104] * int(worker)
             self.clone(WORKER, ORD)
+            if worker == 2:
+                self.clone(WORKER2, ORD)
+        if retire or late:
+            self.m["sites"]["worker"]["60"] = [104]
+        for tid in retire:
+            self.retire(tid)
         self.clone(CHILD)
         self.capset(MAIN, STRIPPED)
         self.stop("closed")
@@ -279,6 +323,8 @@ class Guest:
             else:
                 self.mem[addr] = bytes.fromhex(self.m["pins"][key])
         self.stop("registered", ORD)
+        for tid in late:
+            self.retire(tid)
         self.stop("p3", ORD)
         return self
 

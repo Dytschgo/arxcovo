@@ -11,12 +11,17 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from fixture import CHILD, Guest, K, MAIN, ORD, WORKER, Stub, frame, manifest, mm, task, word
+from fixture import (CHILD, Guest, K, MAIN, ORD, SETPRIV, WORKER, WORKER2, Stub, frame, manifest, mm,
+                     task, word)
 import record
 from rsp import RSP, Refused, connect, stop
 import symbols
 import trace_guest
 
+# ADR 0100 credential stanza for the writer and quota-observer units, byte for byte.
+LAUNCH = (b"!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ --groups=@CLAIM_GID@ "
+          b"--inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- ")
+WRITER, ACTIVATION = record.HELPERS[1:]
 GOLDEN = b'{"version":1,"provenance":"shipping","pins":{"arxd":"' + bytes(range(32,64)).hex().encode() + (
     b'","arxcovo_b1":"' + bytes(range(32)).hex().encode() +
     b'","launch_closure":"5f40233a51788cda09da5cf8acc47d5bf50644dfa32825a7eb915340533373e5",'
@@ -245,11 +250,24 @@ class Policy(unittest.TestCase):
                   if line.startswith(b"ExecStart=")]
         names = ("arxd", "arxcovo-p0-manager", "arxcovo-writer-manager", "arxcovo-writer-provision@",
                  "arxcovo-linux-test-writer@", "arxcovo-linux-test-quota-observer")
-        expected = [(name, b" ".join(argv)) for name, argv in
+        launched = ("arxcovo-linux-test-writer@", "arxcovo-linux-test-quota-observer")
+        expected = [(name, (LAUNCH if name in launched else b"") + b" ".join(argv)) for name, argv in
                     zip(names, (record.ARGV[0], *record.PRODUCERS), strict=True)]
         for name in ("arx-lookup", "arxcovo-guest-publisher"):
             expected.append((name, b"/usr/local/libexec/arxcovo/" + name.encode()))
         self.assertCountEqual(starts, expected)
+        # Strict parse of the launcher form: one exact prefix, then one daemon argv.
+        for name, line in starts:
+            if name in launched:
+                argv = tuple(line.removeprefix(LAUNCH).split(b" "))
+                self.assertTrue(line.startswith(LAUNCH))
+                self.assertIn(argv, (WRITER, ACTIVATION))
+                self.assertNotIn(argv, record.REEXEC.values())
+            else:
+                self.assertNotIn(b"setpriv", line)
+                self.assertFalse(line.startswith((b"!", b"+", b"-", b"@", b":")))
+        units_text = b"".join(unit.read_bytes() for unit in units.glob("*.service"))
+        self.assertNotIn(b"SupplementaryGroups", units_text)
         for held in (False, True):
             with self.subTest(held=held):
                 g = Guest().scenario(managers=record.MANAGERS, helpers=record.HELPERS, held=held)
@@ -264,11 +282,63 @@ class Policy(unittest.TestCase):
             for argv in ((record.SERVICE, b"linux-test-rogue"),
                          (record.SERVICE, b"linux-test-writer-helper@123"),
                          (record.SERVICE, b"arx-lookup"),
-                         *((*cmd, extra) for cmd in record.PRODUCERS
+                         (record.SERVICE, b"linux-test-quota-observerx"),
+                         (b"arxd", b"linux-test-quota-observer"),
+                         *((*cmd, extra) for cmd in (*record.PRODUCERS, *record.REEXEC.values())
                            for extra in (b"", b"%i", b"../bad", b"0"*32))):
                 with self.subTest(held=held, argv=argv):
                     self.refused(Guest().scenario(held=held, helpers=(argv,)), "service argv")
             self.refused(Guest().scenario(held=held, helpers=(record.ARGV[0],)), "service origin")
+
+    def test_setpriv_storage_launches_and_same_task_observer_reexec(self):
+        # Writer, then two observer units (admission and bound) per the stage
+        # manifest. Each storage unit first runs the ignored setpriv image.
+        chains = (record.HELPERS[0], (SETPRIV, WRITER),
+                  (SETPRIV, ACTIVATION, record.OBSERVER), (SETPRIV, ACTIVATION, record.OBSERVER))
+        for held in (False, True):
+            with self.subTest(held=held):
+                g = Guest().scenario(managers=record.MANAGERS, helpers=chains, held=held)
+                trace = trace_guest.Trace(Replay(g), symbols.validate(g.m))
+                history = trace.run()
+                self.assertEqual(history.main.task.tid, MAIN)
+                self.assertEqual(record.encode(history), GOLDEN)
+                self.assertCountEqual(trace.producers.values(), (
+                    *record.MANAGERS, record.HELPERS[0], WRITER, record.OBSERVER, record.OBSERVER))
+                self.assertFalse(trace.fd_execs)
+                self.assertEqual(len(history.threads), 3)
+        # An activation that never re-execs (its delivery failed) publishes nothing extra.
+        g = Guest().scenario(helpers=((SETPRIV, ACTIVATION),))
+        self.assertEqual(record.encode(trace_guest.Trace(Replay(g), g.m).run()), GOLDEN)
+
+    def test_observer_reexec_needs_exactly_one_prior_activation_on_the_same_task(self):
+        orphan, repeated = "observer re-exec without activation", "repeated producer exec"
+        for chain, reason in (
+                ((record.OBSERVER,), orphan),
+                ((SETPRIV, record.OBSERVER), orphan),
+                ((record.OBSERVER, ACTIVATION), orphan),
+                ((WRITER, record.OBSERVER), orphan),
+                ((record.HELPERS[0], record.OBSERVER), orphan),
+                ((record.MANAGERS[0], record.OBSERVER), orphan),
+                ((ACTIVATION, record.OBSERVER, record.OBSERVER), orphan),
+                ((ACTIVATION, ACTIVATION), repeated),
+                ((ACTIVATION, ACTIVATION, record.OBSERVER), repeated),
+                ((ACTIVATION, WRITER), repeated),
+                ((ACTIVATION, record.OBSERVER, ACTIVATION), repeated),
+                ((ACTIVATION, record.OBSERVER, WRITER), repeated),
+                ((WRITER, WRITER), repeated),
+                ((record.HELPERS[0], ACTIVATION), repeated),
+                ((ACTIVATION, record.ARGV[0]), "service after producer exec"),
+                ((ACTIVATION, (record.SERVICE, b"linux-test-quota-observer", b"0"*32)), "service argv"),
+                ((ACTIVATION, (record.SERVICE, b"linux-test-quota-observer", b"")), "service argv"),
+                ((ACTIVATION, (record.SERVICE, b"linux-test-quota-observer@1")), "service argv")):
+            for held in (False, True):
+                with self.subTest(chain=chain, held=held):
+                    self.refused(Guest().scenario(held=held, helpers=(chain,)), reason)
+        # Another task cannot complete an activation; the PID must be the same.
+        self.refused(Guest().scenario(helpers=(ACTIVATION, record.OBSERVER)), orphan)
+        # Before the daemon: a producer task can never become the service.
+        g = Guest().scenario(managers=((record.MANAGERS[0], record.ARGV[0]),))
+        self.refused(g, "service after producer exec")
 
     def test_held_helper_argc_must_agree_with_null_terminated_argv(self):
         g = Guest().scenario(held=True, helpers=record.HELPERS)
@@ -526,6 +596,81 @@ class Policy(unittest.TestCase):
         g = Guest().scenario(worker=True)
         filter_state(g, event(g, "p3"), 0, 0, WORKER)
         self.refused(g, "P3 roster")
+
+    def test_reviewed_worker_retires_cleanly_with_history_retained(self):
+        # Bounded owner lookup returns right after delivery; the cold-idle case
+        # returns later, between registration and P3. Both keep their records.
+        for retire, late, survivors in (((WORKER,), (), ()), ((), (WORKER,), ()),
+                                        ((WORKER,), (), (WORKER2,)), ((WORKER,), (WORKER2,), ())):
+            with self.subTest(retire=retire, late=late):
+                g = Guest().scenario(worker=len(survivors + retire + late), retire=retire, late=late)
+                h = trace_guest.Trace(Replay(g), symbols.validate(g.m)).run()
+                self.assertEqual(record.encode(h), GOLDEN)
+                retired = {t.task.tid: t for t in h.retired}
+                self.assertCountEqual(retired, (*retire, *late))
+                for tid, thread in retired.items():
+                    self.assertNotIn(task(tid), h.threads)
+                    self.assertEqual((thread.role, thread.phase, thread.pending), ("worker", "retired", None))
+                    self.assertEqual(thread.state, h.ordinary.state)
+                self.assertEqual({t.task.tid for t in h.threads.values()}, {MAIN, ORD, CHILD, *survivors})
+                self.assertEqual(h.births, len(retired) + len(survivors))
+
+    def test_worker_retirement_is_only_a_clean_reviewed_exit(self):
+        for code in (1, 255, 256, -1 & (1 << 64) - 1):
+            with self.subTest(code=code):
+                g = Guest().scenario(worker=True, retire=(WORKER,))
+                change_call(g, syscall(g, 60), 60, code)
+                self.refused(g, "worker retirement")
+        g = Guest().scenario(worker=True, retire=(WORKER,))
+        change_call(g, syscall(g, 60), 231, 0)  # exit_group is never approved
+        self.refused(g, "unexpected syscall")
+        g = Guest().scenario(worker=True, retire=(WORKER,))
+        g.m["sites"]["worker"] = {}
+        self.refused(g, "unreviewed syscall site")
+        g = Guest().scenario(worker=True, retire=(WORKER,))
+        event(g, "do_exit").regs["di"] = 1 << 8
+        self.refused(g, "premature task exit")
+        # Termination without SYS_exit (a signal or a fault) is premature.
+        g = Guest().scenario(worker=True, retire=(WORKER,))
+        g.events.remove(syscall(g, 60))
+        self.refused(g, "premature task exit")
+        # A retired task never acts again.
+        g = Guest().scenario(worker=True, retire=(WORKER,))
+        at = g.events.index(event(g, "do_exit"))
+        g.events.insert(at + 1, g.events[at - 1])
+        self.refused(g, "unmapped service task")
+
+    def test_required_roles_never_retire(self):
+        # Main, the first ordinary thread and the B1 actor are the required roster.
+        for kwargs in (dict(retire=(ORD,)), dict(late=(ORD,)), dict(late=(MAIN,)), dict(late=(CHILD,)),
+                       dict(worker=True, retire=(ORD,))):
+            with self.subTest(**{k: v for k, v in kwargs.items() if k != "worker"}):
+                self.refused(Guest().scenario(**kwargs), "worker retirement")
+                g = Guest().scenario(**kwargs)
+                g.events.remove(syscall(g, 60))
+                self.refused(g, "premature task exit")
+
+    def test_final_roster_and_retired_history_cannot_be_tampered(self):
+        def run():
+            g = Guest().scenario(worker=2, retire=(WORKER,))
+            return trace_guest.Trace(Replay(g), symbols.validate(g.m)).run()
+
+        for tamper, reason in (
+                (lambda h: h.threads.pop(task(ORD)), "required roster"),
+                (lambda h: h.threads.pop(task(CHILD)), "required roster"),
+                (lambda h: h.threads.pop(task(MAIN)), "required roster"),
+                (lambda h: h.threads.pop(task(WORKER2)), "retired worker history"),
+                (lambda h: h.retired.clear(), "retired worker history"),
+                (lambda h: h.retired.append(h.retired[0]), "retired worker history"),
+                (lambda h: setattr(h.retired[0], "role", "ordinary"), "retired worker history"),
+                (lambda h: setattr(h.retired[0], "phase", "stripped"), "retired worker history"),
+                (lambda h: setattr(h.retired[0], "pending", h.retired[0]), "retired worker history"),
+                (lambda h: setattr(h.retired[0], "state", h.actor.state), "retired worker history")):
+            with self.subTest(reason=reason):
+                h = run()
+                tamper(h)
+                with self.assertRaisesRegex(trace_guest.Refused, reason):
+                    record.encode(h)
 
     def test_profile_image_and_environment(self):
         g = Guest().scenario()

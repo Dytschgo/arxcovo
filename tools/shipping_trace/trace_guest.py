@@ -12,7 +12,7 @@ if __name__ == "__main__":
 import record
 import symbols
 from rsp import RSP, Refused, require, connect
-from verifier import CAPGET, CAPSET, EXEC, EXECAT, SECCOMP, History, held
+from verifier import CAPGET, CAPSET, EXEC, EXECAT, EXIT, SECCOMP, History, held
 
 STOP_BUDGET = 5_000_000
 
@@ -26,6 +26,7 @@ class Trace:
         self.pid1 = None
         self.children = set()
         self.fd_execs = {}
+        self.producers = {}
         self.started = False
 
     def arm(self, label, address=None):
@@ -96,11 +97,25 @@ class Trace:
         require(call.nr in (EXEC, EXECAT), "service exec syscall")
         argv = self.d.service_argv(call.args[1 if call.nr == EXEC else 2])
         require(argc is None or argc == len(argv), "service argc")
-        if argv in record.PRODUCERS:
+        if argv in record.PRODUCERS or argv in record.REEXEC.values():
+            self.producer(task, argv)
             return False
+        require(task not in self.producers, "service after producer exec")
         self.history.service(task, call, argv, self.live(task), self.d.security(task))
         self.arm_service()
         return True
+
+    def producer(self, task, argv):
+        # One arxd producer entry per PID 1 child task. The single exception
+        # is the observer activation's same-task re-exec into the quota
+        # observer. An orphan, repeated or reversed transition refuses.
+        prior = self.producers.get(task)
+        if argv in record.REEXEC.values():
+            require(prior is not None and record.REEXEC.get(prior) == argv,
+                    "observer re-exec without activation")
+        else:
+            require(prior is None, "repeated producer exec")
+        self.producers[task] = argv
 
     def arm_service(self):
         for key in symbols.HOOKS:
@@ -187,6 +202,12 @@ class Trace:
             p.proposed = regs["di"]
         elif event in symbols.MARKERS:
             self.marker(t, event, regs)
+        elif event == "do_exit" and p and p.call.nr == EXIT:
+            # SYS_exit(0) reaches do_exit(0). Any other code, or an exit
+            # without an approved SYS_exit, is premature termination.
+            require(regs["di"] == 0, "premature task exit")
+            h.evidence(t, "exit")
+            h.retire(t)
         else:
             raise Refused("compat entry or premature task exit")
 
