@@ -1402,6 +1402,17 @@ impl<C: Clock> VmController<C> {
         host: HostObservation,
         resources: Resources,
     ) -> Result<Result<(), Refusal>> {
+        self.record_sealed_template(template, self.policy.host(host, resources))
+    }
+
+    /// Record retained bytes under the normal gate, ledger limits and disk policy.
+    /// The installed catalog already has a sealed golden and needs only storage
+    /// capacity. This transaction cannot admit a clone or start a worker.
+    pub(super) fn record_sealed_template(
+        &self,
+        template: &SealedTemplate,
+        capacity: Result<Capacity, Refusal>,
+    ) -> Result<Result<(), Refusal>> {
         let closed = self
             .gate
             .lock()
@@ -1415,7 +1426,7 @@ impl<C: Clock> VmController<C> {
             }
             store::require_headroom(db)?;
             let now = utc(self.clock.now())?;
-            let capacity = match self.policy.host(host, resources) {
+            let capacity = match capacity {
                 Ok(capacity) => capacity,
                 Err(reason) => return Ok(Err(reason)),
             };

@@ -26,7 +26,9 @@ first.
 "not yet built" or "does not exist yet", it describes the base commit. Card commands
 have not been re-rendered against the merged artifacts. None of them has run on
 Sentinel, and all remain **unverified on real hardware**. E11-A and E10-Backup are
-folded in below.
+folded in below, as are Decision B03 → 3A (a 1 vCPU / 8 GiB trace guest) and four
+card-rendering corrections to the card order, the manager units, the `/run` custody
+and the [publisher](#23-design-adr-0103).
 
 Related: [readiness runbook (LH-06)](sentinel-test-vm-readiness.md),
 [operator evidence](linux-test-operator-evidence.md),
@@ -269,74 +271,53 @@ artifact is required.** A repository search also found no surface that exports t
 private facts for (b): [ADR 0102](adr/0102-installed-guest-records-and-media.md#external-observations)
 says the same. So the publisher alone is not enough; `arxd` needs a change too.
 
-### 2.3 Design (approved, not yet built)
+### 2.3 Design (ADR 0103)
 
-Dylan approved E1 to E3 on 2026-12-16. ADR 0103 (publisher and supervisor export)
-and the ADR 0102 amendment for the `guest/` subdirectory are still to be written.
+Dylan approved E1 to E3 on 2026-12-16.
+[ADR 0103](adr/0103-installed-guest-observation-publisher-and-handoff.md) defines the
+design and [#1030](https://github.com/Dytschgo/arxcovo/pull/1030) implemented it. No
+installed part of it has run; it is **unverified on real hardware**.
 
-| Piece | Proposal |
+| Piece | Design |
 | --- | --- |
-| Source | A small standalone Rust crate in this repository, sharing the record codec with `arxd` so the two cannot drift |
-| Install path | `/usr/local/libexec/arxcovo/arxcovo-guest-publisher`, root:root `0755`, with its own SHA-256 pin. It is not part of the three-binary `release.sha256` |
-| Sampler unit | `arxcovo-guest-sampler.service`: tracks owner inactivity and cgroup demand, runs the network probes, holds the supervisor handoff. No write access to the state directory |
-| Publisher unit | `arxcovo-guest-publisher.service`: receives one bounded candidate record on a private socket from the sampler, validates its shape, and does only the (e) sequence |
-| Hardening (both) | `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, empty or minimal `CapabilityBoundingSet=` (measured, not assumed), `SystemCallFilter=`, no network for the publisher unit, no access to `/run/arxcovo` sockets or the SQLite files |
-| Lifetime | Started and stopped on their own. **No drop-in and no dependency edit on `arxd.service`**: peers pin its exact single drop-in |
+| Source | A standalone crate in this repository, sharing the record codec with `arxd` so the two cannot drift |
+| Install path | `/usr/local/libexec/arxcovo/arxcovo-guest-publisher`, root:root `0755`, with its own stage pin. It is not part of the three-binary `release.sha256` |
+| Units | One [`arxcovo-guest-publisher.service`](../packaging/linux/guest-publisher/arxcovo-guest-publisher.service), a single process with the probe VM as its only child, and one [`arxcovo-guest-publisher.socket`](../packaging/linux/guest-publisher/arxcovo-guest-publisher.socket) for the probe's DNS witness on `127.0.0.55:53`. No drop-ins |
+| Work | Tracks owner inactivity and cgroup demand, runs the network probe, holds the supervisor export connection and does the ADR 0102 §(e) replacement |
+| Confinement | Root with empty capability sets and `NoNewPrivileges=yes`. Its only writable path is `guest/`; the export directory and the storage observation mounts are read-only |
+| Lifetime | Started and stopped on its own. **No drop-in and no dependency edit on `arxd.service`**: peers pin its exact single drop-in |
 | Cards | [S6-08](#s6-08--install-the-observation-publisher) to install; removal in [S6-14](#s6-14--teardown-and-retained-custody) |
 
-The unit sandbox settings must be checked against what the sampler reads; some
-protections hide the cgroup or session facts it needs.
+The unit sandbox settings must be checked on the target against what the publisher
+reads; some protections hide the cgroup or session facts it needs.
 
 #### §(a): limiting directory rename rights
 
-The record's directory is the staged storage `state_dir`, which also holds the
-storage layout records recovery reads. File modes cannot limit create and rename to
-two names.
-
-| Option | Mechanism | Cost |
-| --- | --- | --- |
-| **A. Within ADR 0102** | Separate publisher step, as above. It is the only process with directory write access, takes no paths or names as input, and has two fixed names compiled in. Add `ReadWritePaths=` for that directory only, plus a Landlock ruleset and syscall filter | The limit to two names rests on **reviewed code**, not on the kernel. A compromised publisher could rename over storage state |
-| **B. Dedicated subdirectory** | The record lives in a root-owned `guest/` subdirectory of the state directory; only that subdirectory is writable | Kernel-enforced. Changes the reader path and ADR 0102 §(e), so it needs an ADR amendment and new `arxd` bytes |
-
-**Decided: B** (D3). It needs the ADR 0102 amendment and new `arxd` bytes, both
-before the freeze. Do not use a separate mount: the reader refuses cross-mount
-resolution.
+**Decided: a dedicated subdirectory** (D3, E2 Option B). The record lives in a
+root-owned `guest/` subdirectory of the state directory, and the publisher's mount
+namespace makes only that subdirectory writable. The
+[ADR 0102 amendment](adr/0102-installed-guest-records-and-media.md#a-trusted-publisher-identity)
+and the reader path landed with #1030. Do not use a separate mount: the reader refuses
+cross-mount resolution.
 
 #### §(b): authenticated handoff of post-selection facts
 
-A stage-time file cannot carry facts that exist only after the service selects a
-boot. Proposed shape:
-
-1. The supervisor listens on a private root-only `SOCK_SEQPACKET` socket under its
-   runtime directory. It only sends; it accepts no values.
-2. It authenticates the peer (`SO_PEERCRED`, pidfd, unit, invocation, executable
-   digest pinned in the stage), and the publisher authenticates the supervisor the
-   same way.
-3. For each selection the supervisor sends one bounded message: stage digest, scope
-   identity, writer grant, replay query, boot epoch, hierarchy, peak, validity,
-   endpoints, `activity_source`, `seed_verity_measurement`, bound to the stage,
-   activation, boot and writer epoch.
-4. A new boot, writer epoch, activation or a dropped connection discards the facts.
-   The publisher stops publishing and the reader refuses on age.
-5. Nothing is published before a boot is selected. The first record for a boot
-   follows its selection and precedes its admission.
-6. The publisher logs each publication's capture time and boot binding digest, so
-   the timing can be checked. This is a requirement on the new artifact.
-
-This is a new `arxd` endpoint and wire message. ADR 0102 names the requirement but
-not the protocol, and ADR 0101's
-[stop rule](adr/0101-limited-root-service-handshake.md#stop-rule-for-both-exceptions)
-refers wire changes to the owner. `activity_source` and the seed measurement need
-a defined origin in that design. Both sealing the seed and measuring it stay with
-the in-repo writer; the publisher only echoes.
+ADR 0103 defines the
+[supervisor boot-fact export](adr/0103-installed-guest-observation-publisher-and-handoff.md#supervisor-boot-fact-export):
+a one-way, root-only `SOCK_SEQPACKET` socket at
+`/run/arxcovo/installed/guest-export/facts.sock`, bound only after P3 and the
+publication step, with mutual authentication and at most one fact set per connection.
+A new boot, writer epoch or activation closes the connection. Sealing the seed and
+measuring it stay with the in-repo writer; the publisher only echoes.
 
 #### §(c): owner activity (decided)
 
 The owner's agent sessions on Sentinel run under the installing owner's own login
 ([ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md), ADR 0091). D3 decides
 that only interactive owner sessions and input count as owner activity, and agent
-units are excluded. ADR 0103 must define how each is detected and how unknown
-input fails closed.
+units are excluded.
+[ADR 0103](adr/0103-installed-guest-observation-publisher-and-handoff.md#owner-activity-e3)
+defines how each is detected and how unknown input fails closed.
 
 ### 2.4 External root resource provisioner and related private components
 
@@ -412,7 +393,7 @@ exists yet.
 > | **E5** | Private components | Decided (D3) | Provisioner, writer-manager activation, observer and writer units, stage installer and `recovery_key` custody, all in-repo, reviewed and hash-pinned |
 > | **E6** | [Trace tool](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | Decided (D3) | QEMU TCG with a gdbstub observer: in-repo, reviewed, SHA-256 verified before each trace |
 > | **E7** | Freeze order | Decided (D4) | Order A: hold the Proof 2 pin refresh and the one-off Proof 2 and 3 runs until every `arxd`-touching piece lands, then freeze once |
-> | **E8** | [Guest size](#decision-m-guest-memory-e8) | Decided (D2, amended by E11-A) | 4 vCPU and 8 GiB for the trace guest, which stops at P3 before TEST opens; 4 vCPU and **4 GiB** for the `LH-07`/`LH-08` TEST VM. Recorded in [ADR 0101](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16) |
+> | **E8** | [Guest size](#decision-m-guest-memory-e8) | Decided (D2, amended by E11-A) | **1 vCPU and 8 GiB** for the trace guest (B03 → 3A, 2026-12-17), which stops at P3 before TEST opens; 4 vCPU and **4 GiB** for the `LH-07`/`LH-08` TEST VM. Recorded in [ADR 0101](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16) |
 > | **E9** | [Package path](#decision-p-package-path-e9) | Decided (D1) | Options (b) and (c) |
 > | **E10** | [Legacy generation](#s6-03--retire-the-legacy-generation-e10) | Approved | One-time exception for this install only: record, stop and disable, back up and relocate (E10-Backup), reboot, install D2-2. ADR 0101 amendment in [#1023](https://github.com/Dytschgo/arxcovo/pull/1023) |
 > | **E11** | The 16 GiB reserve and the CPU halving were applied twice | Decided (E11-A), fixed in [#1030](https://github.com/Dytschgo/arxcovo/pull/1030) | The 16 GiB owner reserve stays; TEST VM 4 vCPU / 4 GiB; pre-card `MemAvailable` check. See [Decision M](#decision-m-guest-memory-e8) |
@@ -440,14 +421,15 @@ Therefore these do **not** qualify, and this runbook does not use them:
 
 ### 3.2 Method on Sentinel (approved in D3, not yet built)
 
-- **Guest:** Arch, `-smp 4 -m 8G` ([D2](#decision-m-guest-memory-e8)), Linux 6.18,
-  matching
+- **Guest:** Arch, `-smp 1 -m 8G` ([D2, B03 → 3A](#decision-m-guest-memory-e8)),
+  Linux 6.18, matching
   [row 2](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14)
   exactly: `systemd 262.1-1` and `systemd-libs`, `filesystem 2025.10.12-1` with the
   audited `10-arch` generator, `LANG=en_US.UTF-8`, `dbus-broker` and userdbd as in
   D11. Sealed, digest-pinned image. No root on Sentinel is needed to run it.
-- **Emulator:** `qemu-system-x86_64 -accel tcg`, started paused (`-S`) with the
-  gdbstub on an owner-private Unix socket. No KVM, so the observer is the emulator
+- **Emulator:** `qemu-system-x86_64 -accel tcg -smp 1` (the
+  [observer](../tools/shipping_trace/README.md) needs one TCG CPU), started paused
+  (`-S`) with the gdbstub on an owner-private Unix socket. No KVM, so the observer is the emulator
   itself. Using KVM with the gdbstub would be a different reading of the ADR and
   needs an owner decision.
 - **Symbols:** `vmlinux` with debug information for that exact kernel build, pinned
@@ -592,8 +574,8 @@ Order. `N` steps use no root.
 | 9 | S6-04 install the release set and units | card | S6-03b backup verified; S6-03c |
 | 10 | S6-05 provision the TEST storage volume | card | E5 built |
 | 11 | S6-06 sysfs bind-mount test | card | S6-05 |
-| 12 | S6-07 private producers and units | card | E4, E5 built |
-| 13 | S6-08 observation publisher | card | E1 to E3 built |
+| 12 | S6-07 private producers, manager units and `/run` custody | card | E4, E5 built |
+| 13 | S6-08 observation publisher | card | Audited CI publisher bundle; S6-07 |
 | 14 | S6-09 start and verify the service | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
 | 15 | S6-10 publish the stage (no record) | card | E5 built; [order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
 | 16 | N-closed: qualify on host, expect refusal at the gate | no | |
@@ -605,6 +587,9 @@ Order. `N` steps use no root.
 | 22 | S6-14 teardown and retained custody | card | |
 
 If `N-trace` cannot run, stop after S6-02. Installing further cannot open TEST.
+`N-trace` comes **before** the legacy retirement: the legacy service stays running
+until it passes. S6-03a (stop and disable), S6-03b (the E10-Backup relocation) and
+S6-03c (reboot) are three separate cards.
 
 S6-03a onward changes a host that may hold other workloads. Existing static VMs,
 their backups and unrelated services are outside scope and are never touched.
@@ -641,11 +626,13 @@ not been tried.
 #### Decision M: guest memory (E8)
 
 **Decided (D2, Option 2-A), amended by
-[E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16):**
+[E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
+and Decision B03 → 3A (2026-12-17):**
 
 | Guest | Size | Stops at |
 | --- | --- | --- |
-| Outside-guest shipping trace (and qualification) guest | 4 vCPU / 8 GiB | The trace stops at P3, before TEST opens |
+| Outside-guest shipping trace guest | **1 vCPU / 8 GiB** | The trace stops at P3, before TEST opens |
+| ADR 0101 qualification guest | 4 vCPU / 8 GiB | [Acceptance rows](adr/0101-limited-root-service-handshake.md#acceptance) |
 | Live `LH-07`/`LH-08` TEST VM | 4 vCPU / **4 GiB** | Installed acceptance |
 
 The 16 GiB owner RAM reserve stays intact everywhere.
@@ -704,7 +691,8 @@ that, so rows needing VM admission inside that guest stay unpassed. All of this 
   d=$(mktemp -d /run/arx-pkg.XXXXXX)
   for f in <package-files>; do cp -- "<package-dir>/$f" "$d/$f"; cp -- "<package-dir>/$f.sig" "$d/$f.sig"; done
   (cd "$d" && sha256sum -c --strict --quiet) <<'SUMS'
-  <sha256>  <package-file>
+  4207178fd53c7cb134d2d11639b873fdd3f8cc5d06aec67816d842a549752a1e  qemu-system-x86-11.1.2-1-x86_64.pkg.tar.zst
+  <sha256>  <other-package-file>
   SUMS
   cat > "$d/pacman.conf" <<'CONF'
   [options]
@@ -719,6 +707,9 @@ that, so rows needing VM admission inside that guest stay unpassed. All of this 
   rm -rf -- "$d"
   ```
 
+  The QEMU line is the package pin in
+  [`qemu_distribution.rs`](../crates/arxd/src/vm/qemu_distribution.rs) (6,805,790
+  bytes). The other lines are filled at rendering, one per remaining package.
 - **Evidence:** file SHA-256 values and signature results; `pacman -Q` for each
   name; held versions unchanged; transaction log lines.
 - **Rollback:** `pacman -Rns --noconfirm -- <packages-added-by-this-card>` after
@@ -738,6 +729,8 @@ differ, no card opens until this text is changed.
 **Approved (E10, extended by
 [E10-Backup](adr/0101-limited-root-service-handshake.md#legacy-retirement-backup--e10-backup-2026-12-16)):**
 inventory without root, stop and disable, back up and relocate, reboot, install D2-2.
+In this runbook the sequence starts only after `N-trace` has passed: `N-trace`,
+`N-legacy`, S6-03a, S6-03b, S6-03c, then S6-04.
 Each root step is its own Path A card with Dylan typing `Authorized`. **No card deletes
 persistent state, databases or logs.** Every step here is **unverified on real
 hardware**.
@@ -930,25 +923,68 @@ interrupted. The reboot clears `/run`.
   `systemd-analyze verify` on each unit; `systemctl daemon-reload`; start nothing
   that the design does not require before `arxd`. No new drop-in on `arxd.service`
   beyond what the reviewed release itself verifies.
-- **Evidence:** digests, ownership and modes; unit properties; observer mount
-  namespace plan (N1, confirmed live in S6-09); provisioner serves `BoundObserver`
+- **Manager units:** preinstall the reviewed bytes of
+  [`arxcovo-p0-manager.service`](../packaging/linux/arxcovo-p0-manager.service) and
+  [`arxcovo-writer-manager.service`](../packaging/linux/arxcovo-writer-manager.service)
+  in `/etc/systemd/system`, then `daemon-reload` so both are loaded. Leave them
+  stopped. The stage installer's
+  [stopped-state check](../packaging/linux/test-private/stage-manifest.md#stop-before-replace-and-publish-last)
+  requires `arxcovo-p0-manager.service`, `arxcovo-writer-manager.service` and
+  `arxd.service` all loaded, inactive and dead. The installer then starts the
+  managers and `arxd` itself.
+- **`/run` custody after the reboot:** S6-03c clears `/run`, and the repository's
+  units do not create the two objects below. Provision them explicitly before the
+  installer starts any consumer, and again after any later reboot:
+  - `/run/arxcovo` and `/run/arxcovo/installed`, `root:root` `0755`, and
+    `installed/runtime`, owned by the installing owner and primary group, mode
+    `0700`, with no ACL
+    ([actors](../packaging/linux/test-private/actors.md));
+  - the writer manifest `/run/arxcovo/writer-manager.v1.json`, `root:root` `0400`,
+    one link, at most 16 KiB, as
+    [`responder.rs`](../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/responder.rs)
+    reads it.
+- **Evidence:** digests, ownership and modes; unit properties; `LoadState`,
+  `ActiveState` and `SubState` of all three services; observer mount namespace plan (N1, confirmed live in S6-09); provisioner serves `BoundObserver`
   with `setup`, `RetireAdmission` and `CloneMedia`.
 - **Rollback:** stop and remove only the files and units this card installed, then
   `daemon-reload`.
 
 ### S6-08 — Install the observation publisher
 
-- **Purpose:** [ADR 0102](adr/0102-installed-guest-records-and-media.md#step-6-runbook-gate) (a) to (f).
-- **Preconditions:** ADR 0103 and the ADR 0102 amendment accepted; artifact built
-  in CI and reviewed; S6-07.
-- **Outline:** install the binary and both units from [2.3](#23-design-approved-not-yet-built),
-  verify digests, `daemon-reload`, leave them stopped until the stage exists.
-  Create the `guest/` subdirectory root:root `0700`.
-- **Evidence:** digests; `systemctl show` of each confinement property; a negative
-  check that the publisher unit cannot open the SQLite files or `/run/arxcovo`
-  sockets, and cannot write outside its allowed directory.
-- **Rollback:** stop, disable and remove the two units and the binary,
-  `daemon-reload`. Absent publisher means the service refuses release.
+- **Purpose:** [ADR 0102](adr/0102-installed-guest-records-and-media.md#step-6-runbook-gate) (a) to (f),
+  with the single publisher of
+  [ADR 0103](adr/0103-installed-guest-observation-publisher-and-handoff.md#artifact-and-unit).
+- **Artifact:** the audited, CI-built `linux-guest-publisher-<sha>` artifact from
+  [`linux-release-package.yml`](../.github/workflows/linux-release-package.yml), where
+  `<sha>` is the frozen commit. Nothing is built on Sentinel. The packaging change that
+  adds this artifact is separate Step 5 work; until the workflow produces it and it has
+  been audited, this card cannot be rendered.
+- **Preconditions:** the artifact audited against its digest manifest and the stage's
+  [publisher pins](../packaging/linux/test-private/stage-manifest.md#publisherpin); S6-07.
+- **Outline:**
+  - from the artifact, install `arxcovo-guest-publisher`,
+    `arxcovo-guest-publisher.service`, `arxcovo-guest-publisher.socket`,
+    `guest-resolv.conf` (under `/etc/arxcovo`), and `probe.kernel` and
+    `probe.initramfs` (under `/usr/lib/arxcovo/test-assets`). Place the
+    stage-pinned `qemu-system-x86_64` in that asset directory too. Verify every
+    digest, then `daemon-reload`;
+  - create `/var/lib/arxcovo/guest`, `root:root` `0700`;
+  - render the export directory `/run/arxcovo/installed/guest-export`, `root:root`
+    `0700` with no ACL, so the unit's read-only bind has a source. It is under
+    `/run`, so create it again after a reboot;
+  - render the storage observation mounts `/srv/test/guest-observe` (workspace
+    volume) and `/srv/outer/guest-observe` (outer volume): empty, `root`-owned, not
+    group- or other-writable, read-only, and on the devices the stage's storage
+    profile names;
+  - leave the service and socket stopped until the stage files exist, because the
+    unit binds them.
+- **Evidence:** digests; `systemctl show` of each confinement property; owner, mode,
+  device and mount options of the export directory and both observation mounts; a
+  negative check that the publisher unit cannot open the SQLite files or other
+  `/run/arxcovo` sockets, and cannot write outside `guest/`.
+- **Rollback:** stop and disable the service and socket, remove only what this card
+  installed or mounted, `daemon-reload`. Absent publisher means the service refuses
+  release.
 
 ### Superseded start order in S6-09, S6-10 and S6-12
 
@@ -959,6 +995,9 @@ requires `arxd.service`, `arxcovo-p0-manager.service` and
 `arxcovo-writer-manager.service` to be stopped. It verifies all three inactive and dead
 with empty cgroups before any write, fails closed if one is active, then reloads systemd,
 starts the managers and then `arxd`, and binds the new invocation.
+
+Both manager units are [preinstalled and loaded](#s6-07--private-producers-and-units-not-yet-built)
+before that check, and the installer starts them and `arxd` itself.
 
 So every stage v4 installation or restaging, including any stage restore in S6-14,
 needs a **Path A stop of all three services first**, with the usual evidence and recorded
@@ -1055,16 +1094,16 @@ is a finding; changing the constant is a code change and a new freeze.
 - **Outline:** record `ActiveState` and `UnitFileState`; `service stop`; verify
   post-stop; `service start`; restore the prior boot-enable state
   ([rule](#service-state-adr-0093)); record both again; rerun the S6-10 installer
-  for the new invocation and boot; then start the publisher units. If a private
+  for the new invocation and boot; then start the publisher socket and service. If a private
   socket name survived, TEST stays closed until a reboot: report it, do not remove
   it, and a reboot needs its own card.
 - **Evidence:** new invocation; ordinary READY; masks as S6-09; fresh preparation;
-  both unit states unchanged from before the restart; sampler ready and its
-  supervisor handoff connected; **no `linux-test-guest.v1` exists yet**. A record
+  both unit states unchanged from before the restart; publisher active, its socket
+  listening and its supervisor export connected; **no `linux-test-guest.v1` exists yet**. A record
   before any boot is selected is premature and fails the card.
 - **Partial progress and rollback:** follow the
-  [service state table](#service-state-adr-0093); stop the publisher units first
-  and restore the recorded states.
+  [service state table](#service-state-adr-0093); stop the publisher service and
+  socket first and restore the recorded states.
 
 Then **N-LH-07** (no root), following the
 [receipts](sentinel-test-vm-readiness.md#installed-acceptance-receipts) and
@@ -1108,14 +1147,15 @@ response refuses). The new selection discards the old boot's facts: the first
 record bound to the new boot follows selection and precedes admission, none bound
 to the old boot follows it, and refresh stays continuous while the boot runs. Then dispose of the TEST VM and record child release, allocation
 disposition and claims closed or retained. Keep the cleanup receipt separate. Keep
-the sampler and publisher running while the boot needs live evidence.
+the publisher running while the boot needs live evidence.
 
 ### S6-14 — Teardown and retained custody
 
 - **Purpose:** remove TEST activation, keep what custody requires.
 - **Preconditions:** `revoke` accepted; receipts reviewed; no live guest; claims
   accounted for. An unresolved claim means keep storage and producers in place.
-- **Outline:** record both unit states; stop the publisher units, then the service;
+- **Outline:** record both unit states; stop the publisher service and socket, then
+  the service;
   verify post-stop; restore the stage set with its installer; move the shipping
   record to `<backup-dir>` unless Dylan keeps TEST enabled; start the service with
   TEST closed and [restore the prior boot-enable state](#service-state-adr-0093). Removing
