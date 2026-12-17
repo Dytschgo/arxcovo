@@ -104,20 +104,53 @@ class StagingContract(unittest.TestCase):
 
         def transfer(argv, *_args, **_kwargs):
             argv[-2].write_bytes(payload)
-            return 22 if "archive.ubuntu.com" in argv[-1] else 0
+            return 22 if "snapshot.ubuntu.com" in argv[-1] else 0
 
         with tempfile.TemporaryDirectory(dir=os.environ["TMP"]) as work:
             path = Path(work) / "fixture.deb"
-            with patch.dict(GLOBALS, run=Mock(side_effect=transfer)):
+            with (patch.dict(GLOBALS, run=Mock(side_effect=transfer)),
+                  patch.object(GLOBALS["time"], "monotonic_ns", return_value=0),
+                  patch.object(GLOBALS["time"], "sleep")):
                 STAGE["download_header"](relative, path, len(payload), correct, {}, 1)
                 urls = [call.args[0][-1] for call in GLOBALS["run"].call_args_list]
                 self.assertEqual(urls, [
-                    f"https://archive.ubuntu.com/ubuntu/{relative}",
                     f"https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/{relative}",
+                    f"https://archive.ubuntu.com/ubuntu/{relative}",
                 ])
                 for size, sha in ((len(payload) - 1, correct), (len(payload), "0" * 64)):
+                    GLOBALS["run"].reset_mock()
                     with self.assertRaises(ValueError):
                         STAGE["download_header"](relative, path, size, sha, {}, 1)
+                    self.assertEqual(GLOBALS["run"].call_count, 2)
+
+    def test_retries_are_bounded_and_discard_partial_files(self):
+        def fail(argv, env, cwd, deadline, *, check):
+            self.assertFalse(argv[-2].exists())
+            argv[-2].write_bytes(b"partial")
+            self.assertEqual(deadline, 10_000_000_000)
+            return 28
+
+        with (tempfile.TemporaryDirectory() as work,
+              patch.dict(GLOBALS, run=Mock(side_effect=fail)),
+              patch.object(GLOBALS["time"], "monotonic_ns", return_value=0),
+              patch.object(GLOBALS["time"], "sleep") as sleep):
+            path = Path(work) / "fixture.deb"
+            with self.assertRaises(ValueError):
+                STAGE["download_header"]("file", path, 7, "0"*64, {}, 10_000_000_000)
+            self.assertFalse(path.exists())
+            self.assertEqual([c.args[0][-1] for c in GLOBALS["run"].call_args_list],
+                             [url + "/file" for url in (*STAGE["UBUNTU"], STAGE["UBUNTU"][0])])
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+
+    def test_backoff_cannot_start_a_transfer_past_deadline(self):
+        with (tempfile.TemporaryDirectory() as work,
+              patch.object(GLOBALS["time"], "monotonic_ns", side_effect=[0, 0, 750_000_000, 10**9]),
+              patch.object(GLOBALS["time"], "sleep") as sleep,
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 28)) as run):
+            with self.assertRaises(TimeoutError):
+                STAGE["download_header"]("file", Path(work) / "fixture.deb", 7, "0"*64, {}, 10**9)
+            sleep.assert_called_once_with(0.25)
+            run.assert_called_once()
 
     def test_stage_command_spends_only_remaining_time_and_hides_tool_output(self):
         deadline = STAGE["BUDGET_NS"]
@@ -335,7 +368,7 @@ class ReporterContract(unittest.TestCase):
         self.assertEqual(self.tree, staged | {"verify"})
 
         cases = (
-            ("both origins refuse", {1: "failed", 2: "failed"}, 3, self.WORK_DIRS),
+            ("both origins refuse", {1: "failed", 2: "failed", 3: "failed"}, 4, self.WORK_DIRS),
             # A pinned size or digest mismatch never falls back to the second origin, and the
             # refused archive is not extracted.
             ("pinned size mismatch", {1: "corrupt"}, 2, self.WORK_DIRS | {musl}),
@@ -343,7 +376,7 @@ class ReporterContract(unittest.TestCase):
             ("syntax check", {5: "failed"}, 6, staged),
         )
         for name, effects, count, tree in cases:
-            with self.subTest(case=name):
+            with self.subTest(case=name), patch.object(GLOBALS["time"], "sleep"):
                 code, lines, calls = self.job(effects.get, headers=True)
                 self.assertEqual(code, 1)
                 self.assertEqual(len(calls), count)
@@ -353,6 +386,7 @@ class ReporterContract(unittest.TestCase):
                 self.assertEqual(self.tree, tree)
                 if name == "both origins refuse":
                     self.assertEqual([argv[-1] for argv, _ in calls[1:]], [
+                        f"https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/{musl_url}",
                         f"https://archive.ubuntu.com/ubuntu/{musl_url}",
                         f"https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/{musl_url}"])
 
