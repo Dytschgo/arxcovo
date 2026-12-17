@@ -60,7 +60,7 @@ def unique(pairs):
 
 
 def validate(m):
-    exact(m, "version provenance pins build_id vmlinux symbols offsets owner workers "
+    exact(m, "version provenance pins build_id vmlinux symbols offsets owner worker_births "
           "nnp_bit regs_offset files markers operands groups capset_pid_reg sites "
           "entry_effective entry_permitted entry_dumpable suid_dumpable".split())
     require(m["provenance"] == "shipping" and number(m["version"], 1, 1), "manifest provenance")
@@ -109,9 +109,10 @@ def validate(m):
     for offset in m["markers"].values():
         number(offset, 0, m["files"]["arxd"]["size"] - 1)
     require(len(set(m["markers"].values())) == len(MARKERS), "aliased markers")
-    require(type(m["workers"]) is list and len(m["workers"]) <= 256, "worker plan")
-    for offset in m["workers"]:
-        number(offset, 1, m["files"]["arxd"]["size"] - 1)
+    # Ordinary worker births are a bounded count; each still needs a reviewed clone site.
+    exact(m["worker_births"], ("min", "max"))
+    require(number(m["worker_births"]["min"], 0, 256) <= number(m["worker_births"]["max"], 0, 256),
+            "worker birth bound")
     exact(m["operands"], OPERANDS)
     require(m["capset_pid_reg"] in REGS, "kernel capset PID register")
     exact(m["sites"], ("main", "ordinary", "worker", "child", "b1", "actor"))
@@ -129,7 +130,10 @@ def validate(m):
     return m
 
 
-def checked_file(path, maximum, expected, inspect):
+def checked_file(path, maximum, expected, inspect, private=False):
+    """No-follow walk from `/`, bounded regular file, pinned SHA-256 (unless `expected` is
+    None). `private` also requires the same descriptor to be owned by the caller, mode
+    exactly 0600 (no execute, special, group or other bits) and single-link."""
     require(path.is_absolute() and ".." not in path.parts, "absolute file required")
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -140,6 +144,8 @@ def checked_file(path, maximum, expected, inspect):
             fd = child
         before = os.fstat(fd)
         require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= maximum, "input size")
+        require(not private or before.st_uid == os.getuid() and stat.S_IMODE(before.st_mode) == 0o600
+                and before.st_nlink == 1, "input privacy")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             h = hashlib.sha256()
             remaining = before.st_size
@@ -148,7 +154,7 @@ def checked_file(path, maximum, expected, inspect):
                 require(block, "short input")
                 h.update(block)
                 remaining -= len(block)
-            require(h.hexdigest() == expected, "input SHA-256")
+            require(expected is None or h.hexdigest() == expected, "input SHA-256")
             stream.seek(0)
             result = inspect(stream)
             require(os.fstat(fd).st_ctime_ns == before.st_ctime_ns, "changed input")
@@ -199,7 +205,7 @@ def inspect_elf(stream, manifest, image):
         for key in HOOKS:
             require(any(a <= manifest["symbols"][key] < b for a, b in executable), "hook address")
     else:
-        sites = [*manifest["markers"].values(), *manifest["workers"]] if image == "arxd" else []
+        sites = [*manifest["markers"].values()] if image == "arxd" else []
         for role, calls in manifest["sites"].items():
             if (role == "b1") == (image == "arxcovo_b1"):
                 for offsets in calls.values():

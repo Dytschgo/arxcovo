@@ -245,7 +245,12 @@ fn claim<K: SlotKernel, S: EligibilitySink>(
         .and_then(|()| kernel.verify_roster())
         .and_then(|()| slot.close());
     match (spawned, closed) {
-        (Spawned::Born(child), Ok(())) => Reply::Born(Claimed { placement, child }),
+        (Spawned::Born(child), Ok(())) => {
+            // One B1 birth, P8 stripped and read back, `Closed` published: the shipping
+            // trace's `closed` success edge.
+            crate::service::trace_marker::arxcovo_trace_closed();
+            Reply::Born(Claimed { placement, child })
+        }
         (spawned, closed) => {
             let (child, unknown) = match spawned {
                 Spawned::Born(child) => (Some(child), None),
