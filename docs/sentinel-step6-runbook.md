@@ -47,6 +47,18 @@ synced with [#1046](https://github.com/Dytschgo/arxcovo/pull/1046),
 transitions), with two clarifications on the cold-idle wait and the N1 evidence. All of it
 remains **unverified on real hardware**.
 
+**Updated a fourth time 2026-12-17**, against `main` `9dbfc5b86`. Synced with
+[#1058](https://github.com/Dytschgo/arxcovo/pull/1058) (writer manifest renderer),
+[#1059](https://github.com/Dytschgo/arxcovo/pull/1059) (P0-held directories),
+[#1060](https://github.com/Dytschgo/arxcovo/pull/1060) (trace guest builder),
+[#1061](https://github.com/Dytschgo/arxcovo/pull/1061) (stock Arch trim evidence),
+[#1062](https://github.com/Dytschgo/arxcovo/pull/1062) (shipping-trace evidence and manifest),
+[#1063](https://github.com/Dytschgo/arxcovo/pull/1063) (LH-02 assets and the `qualifier` pin) and
+[#1064](https://github.com/Dytschgo/arxcovo/pull/1064) (their Python tests in CI), with the
+runbook blockers `X04` and `X13` to `X18` of the pre-freeze review. `X06` is **still
+pending** (Wave 7A, part 7 of 7) and is not covered here. No card has been rendered or
+run, and all of it remains **unverified on real hardware**.
+
 Related: [readiness runbook (LH-06)](sentinel-test-vm-readiness.md),
 [operator evidence](linux-test-operator-evidence.md),
 [Linux hosts plan](linux-hosts-plan.md),
@@ -343,7 +355,7 @@ The in-repo code expects private counterparts that are not in this repository:
 | Component | Contract in the code | Note |
 | --- | --- | --- |
 | Resource provisioner | Baseline provisioning; `BoundObserver` (supplies `setup`), `RetireAdmission`, `CloneMedia`; sealed seed, VARS and linked disk. **It vouches for the seed content** | From [#1011](https://github.com/Dytschgo/arxcovo/pull/1011); see the [readiness note](sentinel-test-vm-readiness.md#effective-limits-data-mount-and-workload-separation) |
-| Writer manager activation | Starts `arxd linux-test-writer-manager` with a control channel on stdin and the provisioning channel on stdout; installs `/run/arxcovo/writer-manager.v1.json` | `custody/helper/responder.rs` |
+| Writer manager activation | Starts `arxd linux-test-writer-manager` with a control channel on stdin and the provisioning channel on stdout; reads `/run/arxcovo/writer-manager.v1.json` but does **not** install it: a card renders and installs it ([S6-07](#s6-07--private-producers-and-units)) | `custody/helper/responder.rs` |
 | Writer and quota observer units | Per-scope writer units; `arxd linux-test-quota-observer` with its view, leases and endpoint | Its mount table check is [N1](#1008-n1-to-n4) |
 | Stage installer | Publishes the [five-file stage set](../packaging/linux/test-private/stage-manifest.md#stage-set) | Called the "private U installer" |
 | Signing key custody | `linux-test activate` and `revoke` need records signed by the release `recovery_key` | Root-only seed custody; see [recovery signing and stage withdrawal](#recovery-signing-and-stage-withdrawal-path-a) |
@@ -351,7 +363,8 @@ The in-repo code expects private counterparts that are not in this repository:
 D3 requires **every E1 to E6 artifact** to be built in this repository, reviewed
 and hash-pinned: the publisher and supervisor export, the `guest/` confinement and
 owner-activity code, the P0 socket, these five components and the trace observer.
-They are built in CI. None exists yet.
+They are built in CI. None existed at this draft's base commit; the update notes at the
+top list what has merged since.
 
 Seed trust: [`media.rs`](../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/media.rs)
 checks the seed's size (at most 64 MiB), its seals and a digest that the
@@ -378,12 +391,15 @@ under the
 Each takes no arguments and runs only as its own Path A card. The daemon never touches
 the seed. None of them has run on a real host.
 
+Cards name the binary by its full path. Arch's sudo `secure_path` does not include
+`/usr/local/libexec/arxcovo`, so a bare `sudo arxd` does not find it.
+
 | Command | Stdin | Effect |
 | --- | --- | --- |
-| `sudo arxd service sign-activation` | Activation payload | Prints the signature |
-| `sudo arxd service sign-revocation` | Revocation payload | Prints the signature |
-| `sudo arxd service sign-readback` | [Readback payload](#signed-readback) | Prints the signature |
-| `sudo arxd service withdraw-stage` | Ignored | Removes the one-use preparation and prints a receipt |
+| `sudo /usr/local/libexec/arxcovo/arxd service sign-activation` | Activation payload | Prints the signature |
+| `sudo /usr/local/libexec/arxcovo/arxd service sign-revocation` | Revocation payload | Prints the signature |
+| `sudo /usr/local/libexec/arxcovo/arxd service sign-readback` | [Readback payload](#signed-readback) | Prints the signature |
+| `sudo /usr/local/libexec/arxcovo/arxd service withdraw-stage` | Ignored | Removes the one-use preparation and prints a receipt |
 
 **Signing input and output.** Stdin is the raw payload JSON object, at most 16,384
 bytes **including** one optional trailing LF. It starts with `{` and ends with `}`:
@@ -392,7 +408,7 @@ digits and a newline. The card feeds the command from a root-custody copy of the
 reviewed payload, never from the `sudo -S` password line.
 
 The card then wraps **the exact same payload bytes**, without the optional trailing
-LF, into
+LF, and the signature, **without its trailing newline**, into
 `{"verb":"activate","payload":<exact payload bytes>,"signature":"<stdout>"}` (or
 `"verb":"revoke"`). The owner sends that envelope, without root, to
 `arxd service linux-test activate` or `revoke`. Re-serializing or reformatting the
@@ -414,12 +430,50 @@ JSON line:
 `input`, `seed`, `record`, `manager` or `stage`; the signers use only the first four),
 `8` stdout could not be written.
 
+##### Activation and revocation bindings
+
+The payload is one object,
+`{"purpose":"activate"|"revoke","version":1,"bindings":{...}}`, plus
+`"activation_digest":"<64 hex>"` **on revocation only** (required there, rejected on
+activation). `bindings` has exactly **15 fields**, all required. Unknown fields are
+rejected at both levels
+([`record.rs`](../crates/arxd/src/service/owner_cli/linux_test/record.rs),
+`deny_unknown_fields`). Hex is lowercase, exact width and nonzero.
+
+| `bindings` field | Form | Source |
+| --- | --- | --- |
+| `transaction_id` | 32 hex | Readback |
+| `deployment_id` | 32 hex | Reviewed stage inputs, `deployment` |
+| `candidate_digest` | 64 hex | Readback |
+| `policy_clearance_digest` | 64 hex | Reviewed release input, `policy_fingerprint` |
+| `running_elf_digest` | 64 hex | SHA-256 of the installed `arxd`: the release `expected_elf` and Step 5 record |
+| `host_boot_id` | 32 hex | Readback |
+| `service_invocation_id` | 32 hex | Readback |
+| `principal` | string | Enrolled client: preparation `enrolled_peer`, equal to the candidate |
+| `uid` | integer | Same; not `0` or `4294967295` |
+| `gid` | integer | Same; not `0` or `4294967295` |
+| `lh02_receipt_id` | 32 hex | Readback |
+| `lh03_receipt_id` | 32 hex | Readback |
+| `expires_utc_ms` | integer | Chosen on the signing card, bounded by the readback's `receipts_expire_utc_ms` |
+| `expires_monotonic_ms` | integer | Chosen on the signing card (`CLOCK_MONOTONIC`), bounded by `receipts_expire_monotonic_ms` |
+| `release_nonce` | 64 hex | Fresh random value for **each** record, activation and revocation alike |
+
+So the readback supplies six fields directly and bounds the two expiries.
+
+**Lifetime.** A record is refused unless `now` is earlier than both `bindings.expires_*`,
+and TEST stays active only while that holds **and** both receipts are unexpired
+([`release.rs`](../crates/arxd/src/service/linux_test_installed/release.rs)). Each receipt
+expires at the **preparation deadline** (UTC and monotonic). On expiry the service
+withdraws the activation. So the activation expiries and the preparation deadline must
+both cover the **whole `LH-07` and `LH-08` window**. A revocation record needs unexpired
+`bindings.expires_*` of its own.
+
 ##### Signed readback
 
 The receipt ids that activation binds, and the activation digest that revocation binds,
 come only from a signed, read-only readback. It has two steps.
 
-1. **Sign (root, Path A card):** `sudo arxd service sign-readback`. No arguments. Stdin
+1. **Sign (root, Path A card):** `sudo /usr/local/libexec/arxcovo/arxd service sign-readback`. No arguments. Stdin
    follows the rule above (at most 16,384 bytes including the optional single trailing
    LF, `{` to `}`, no leading whitespace, CRLF or extra newline):
 
@@ -433,7 +487,9 @@ come only from a signed, read-only readback. It has two steps.
    and `record`. The daemon never touches the seed. Because of the 60 s window the
    payload cannot be a fixed copy reviewed in advance: the card must generate the
    challenge and both expiries when it runs, and the owner must send the request before
-   they expire. That card is not rendered yet.
+   they expire. That card is not rendered yet. A person cannot reliably relay a
+   signature by hand inside 60 s, so render signing and the send as one automated
+   sequence, with the send still run as the enrolled non-root client.
 2. **Request (enrolled non-root client, from the directory holding `client.json`):**
    `arxd service linux-test readback`, with stdin:
 
@@ -487,6 +543,11 @@ blocks the Option 2 trace itself, not only `LH-07`. D3 decides on a pinned,
 root-only `SOCK_SEQPACKET` P0 socket under ADR 0104. Neither the ADR nor the code
 exists yet.
 
+**Since this section was written**, the P0 manager and socket have merged. P0 passes the
+held guest asset directory (index 9) alongside state and golden
+([#1059](https://github.com/Dytschgo/arxcovo/pull/1059)), so `arxd` keeps its private
+mount namespace and revalidates all three against their pins.
+
 ### Owner decisions and open items
 
 > Dylan decided D1 to D4, E10, E10-Backup and E11-A on 2026-12-16. **A decision
@@ -528,7 +589,7 @@ Therefore these do **not** qualify, and this runbook does not use them:
   calls or credential commits);
 - any tracer inside the guest, or a log written by `arxd` or B1.
 
-### 3.2 Method on Sentinel (approved in D3, not yet built)
+### 3.2 Method on Sentinel (approved in D3, not yet run)
 
 - **Guest:** Arch, `-smp 1 -m 4G` ([D2, B03 → 3A, M2](#decision-m-guest-memory-e8)),
   Linux 6.18, matching
@@ -556,6 +617,39 @@ Therefore these do **not** qualify, and this runbook does not use them:
 - **Fail conditions:** a missed or unreadable event, unknown ABI, unexpected call,
   unverified branch, extra thread or observer restart fails the run.
 
+#### Merged trace tooling
+
+None of this has produced a shipping trace. The
+[trace README](../tools/shipping_trace/README.md) is the authority for arguments.
+
+- **Guest image**
+  ([`build-linux-trace-guest-image.py`](../scripts/build-linux-trace-guest-image.py),
+  [#1060](https://github.com/Dytschgo/arxcovo/pull/1060)): non-root only; offline, from a
+  SHA-256-approved pin manifest naming `1..=512` packages (epochs allowed), the pinned
+  `vmlinux`, `vmlinuz` and initramfs. `--qemu-bin`, `--qemu-img-bin` and `--firmware-dir`
+  select private tools. `--measure-overhead` runs a timing probe, not evidence. It builds
+  **base media only**: provisioning, units, fs-verity and the TEST volume are separate
+  steps, and its `workspace.ext4` is empty rehearsal media that does **not** meet the
+  [TEST volume predicates](#test-storage-volume-predicates).
+- **Manifest**
+  ([`generate_manifest.py`](../tools/shipping_trace/generate_manifest.py),
+  [#1062](https://github.com/Dytschgo/arxcovo/pull/1062)): Linux only; reads pinned release
+  images into sealed `memfd` copies; bounds musl `__clone` and `__unmapself`, which have no
+  size, fail closed; resolves the four `#[inline(never)]` marker functions.
+- **Syscalls:** `setxattr` (188) and `fsetxattr` (190) are accepted only from the ordinary
+  thread or a worker, after the handoff, at reviewed sites and with unchanged credentials,
+  and each must return before P3. `membarrier` (324) is **not** approved; add it only if the
+  pinned release disassembly shows it is reached, through a separate review.
+- **Workers:** `worker_births {min, max}` at reviewed `__clone` sites with the pthread flag
+  sets replaces the exact ordered worker list. List both exit sites (`__unmapself` and
+  `pthread_exit`) under `sites.worker["60"]`.
+- **Publication:** a passing run writes only an owner-private `0600` evidence bundle and
+  prints its SHA-256. A separate `--publish` step needs an independent reviewer's approval
+  file (owner-owned, single link, exactly `0600`) and its digest supplied separately.
+- **No cluster configuration** goes into the trace guest (the image builder refuses it).
+  **Do not type guest commands in an owner TTY session:** interactive input resets the
+  owner idle wait.
+
 ### 3.3 Run
 
 A stage binds the current boot, the current manager invocation and an unspent
@@ -571,6 +665,10 @@ it cannot be prepared before the service runs.
    fsverity enable --hash-alg=sha256 --block-size=4096 /usr/local/libexec/arxcovo/arxcovo-b1
    fsverity measure /usr/local/libexec/arxcovo/arxcovo-b1   # must equal the pinned digest
    ```
+
+   The guest also needs the [TEST storage volume](#test-storage-volume-predicates) with
+   every predicate met, and the protected
+   [qualifier journal directory](#qualifier-journal-directory), before `qualify`.
 
    The release's shipping-trace manifest must list reviewed `sites.worker["60"]` exit
    offsets for any ordinary worker thread that exits with `SYS_exit(0)` before P3
@@ -958,6 +1056,11 @@ interrupted. The reboot clears `/run`.
 
 - **Purpose:** install the four reviewed files and the units (upgrade steps 4 and 5,
   without start).
+- **B1 verity digest:** `<b1-verity-sha256>` is the fs-verity digest, not the file's
+  SHA-256, and
+  [`verify-linux-release-package.py`](../scripts/verify-linux-release-package.py) does not
+  print it. Compute it from the reviewed B1 bytes (`fsverity digest
+  --hash-alg=sha256 --block-size=4096`) and record it before rendering.
 - **Preconditions:** the legacy files are moved by
   [S6-03b](#s6-03b--back-up-and-relocate-the-legacy-files) and the reboot is done
   (or a verified absent install); S6-02; D3.
@@ -1021,7 +1124,8 @@ interrupted. The reboot clears `/run`.
     image (`root`, `0400`). Mode `0711` refuses;
   - ext4 workspace on the pinned loop device, `nodiscard`, group quota with hard
     byte and inode limits; separate read-only quota view; state and asset
-    directories;
+    directories, meeting every
+    [volume predicate](#test-storage-volume-predicates);
   - a pinned mount unit with `nodiscard` in `Options=`, effective on the mount;
   - refuse to format or overwrite any existing non-empty file, device or mount.
     Every target path must be absent before creation;
@@ -1029,11 +1133,68 @@ interrupted. The reboot clears `/run`.
 - **Evidence:** `stat` and `getfacl` for each object;
   `findmnt -M /srv/outer -no FSROOT,SOURCE,OPTIONS` and its mount unit; `findmnt`
   mount IDs, `ro`/`rw` and options; `quotaon -p`; `exclusive_operation` reads `none`; cap,
-  charge and outer reserve recorded separately; the loaded-or-disabled `fstrim`
-  state (N2).
+  charge and outer reserve recorded separately; every
+  [volume predicate](#test-storage-volume-predicates); the
+  [trim state](#trim-preflight) (N2).
 - **Rollback:** unmount and detach only objects this card created, verified by
   recorded identity, and only while no claim, charge or evidence depends on them.
   Otherwise keep them and report. Never delete a disputed or charged object.
+
+#### TEST storage volume predicates
+
+These apply to **both** this card and the trace guest image: the writer manager checks
+them when composition first binds the store, so `qualify` fails closed without them
+([`installed.rs`](../crates/arxd/src/vm/linux_storage/native/installed.rs),
+[`lease.rs`](../crates/arxd/src/vm/linux_storage/native/lease.rs),
+[`descriptors.rs`](../crates/arxd/src/vm/linux_storage/native/installed/custody/descriptors.rs)).
+Refusals are opaque, so verify each one on the card.
+
+**Size.** The workspace backing image must be exactly **96 GiB** (`96 << 30` bytes), and
+the stage hard bound at most that. The outer filesystem keeps at least 50 GiB available
+besides it. The ext4 filesystem must have **at least 50 GiB free plus the claim** (plus
+9 MiB state reserve and existing charges), or LH-03 refuses. The trace builder's
+`--workspace-mib` stops at 32768 MiB, so the trace volume has to be created separately.
+
+**Creation order** (the outline commands are not rendered):
+
+1. create the empty workspace image on the outer subvolume and set NOCOW (`chattr +C`)
+   **before** writing any data;
+2. allocate the full length (`fallocate`); holes or shared extents refuse;
+3. attach the loop device with **offset 0** and `--sizelimit` equal to the exact image
+   length, writable and unencrypted;
+4. `mkfs.ext4` with `nodiscard` (the default discard would punch holes) and the **quota**
+   and **verity** features, with group quota;
+5. mount `nodev,nosuid,noexec,nodiscard,grpquota`; set the workspace root to the
+   installing owner and primary group, mode `0700`; create the claim anchor `root:<claim-gid>`,
+   mode `02770`;
+6. **after formatting**, recheck NOCOW and complete allocation;
+7. enable fs-verity on the golden disk **before** its filesystem is mounted read-only; the
+   golden directory sits on an ext4 filesystem with the verity feature, mounted
+   `ro,nodev,nosuid,noexec`.
+
+| Predicate | Required | Verification evidence |
+| --- | --- | --- |
+| Backing files | Regular, `root`, single link, on the outer filesystem; workspace `0600`, golden `0400`; size a multiple of 512 | `stat` |
+| NOCOW and allocation | Workspace NOCOW and fully allocated, in at most 4096 extents, before and after formatting | `lsattr`, `filefrag -v` |
+| Loop devices | Backed by the pinned inode; offset 0; size limit equals the image length; golden loop read-only | `losetup -l -O NAME,BACK-FILE,OFFSET,SIZELIMIT,RO` |
+| ext4 features | Workspace: actual `quota` (with a group quota inode) and `verity`; golden: `verity` | `dumpe2fs -h` |
+| Workspace mount | `nodev,nosuid,noexec`, `grpquota`, no `discard`, no `noquota` | `findmnt`, `quotaon -p` |
+| Quota view | Separate read-only mount of the same device, `nodev,nosuid,noexec`, `grpquota` | `findmnt -o ID,MAJ:MIN,OPTIONS` |
+| Quota limits | Group accounting and enforcement on; block and inode hard limits equal the staged `quota_bytes` and `quota_objects`; soft limits 0 or equal | quota report |
+| Golden media | `<hex id>.disk` with the pinned size and measured fs-verity; VARS with its pinned size and SHA-256 | `fsverity measure`, `sha256sum` |
+| Ownership | Workspace root and anchor as in step 5; outer root as in the outline | `stat`, `getfacl -n` |
+
+#### Trim preflight
+
+For **both** `fstrim.timer` and `fstrim.service`, record `LoadState`, `UnitFileState` and
+`ActiveState` without changing host policy
+([#1061](https://github.com/Dytschgo/arxcovo/pull/1061),
+[ADR 0100](adr/0100-linux-test-v1-composition-and-userspace-producers.md)). Each must be
+inactive and masked, `not-found` or disabled. `loaded`, `static`, inactive is also
+accepted, for `fstrim.service` **only**. Also record the enabled and active timer and job
+inventory: active timers are inspected too, including their targets' commands and
+activation dependencies. The live ext4 mount options may omit the default `nodiscard` when
+the pinned mount unit has `nodiscard`, its digest matches and no `discard` is present.
 
 ### S6-06 — Btrfs exclusive-operation and sysfs bind-mount test
 
@@ -1067,14 +1228,16 @@ interrupted. The reboot clears `/run`.
   and after; kernel release; host mount table unchanged.
 - **Rollback:** the namespace ends with the process. Remove the copied binary.
 
-### S6-07 — Private producers and units (not yet built)
+### S6-07 — Private producers and units
 
 - **Purpose:** P0 endpoint, writer manager and its manifest, writer and quota
   observer units, resource provisioner.
 - **Preconditions:** reviewed artifacts with pinned digests; the E4 ADR accepted and
   its bytes included in Step 5; S6-05.
 - **Outline:** install each pinned file to its ADR-defined path, root-owned;
-  `systemd-analyze verify` on each unit; `systemctl daemon-reload`; start nothing
+  `systemd-analyze verify` on each **rendered** unit (the writer and observer files in
+  the repository are templates with `@...@` placeholders, which the stage installer
+  renders); `systemctl daemon-reload`; start nothing
   that the design does not require before `arxd`. No new drop-in on `arxd.service`
   beyond what the reviewed release itself verifies.
 - **Writer and quota observer launch
@@ -1128,6 +1291,33 @@ interrupted. The reboot clears `/run`.
     one link, at most 16 KiB, as
     [`responder.rs`](../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/responder.rs)
     reads it.
+
+  <a id="writer-manifest"></a>**Writer manifest.** Render it offline with
+  [`render-linux-writer-manifest.py`](../scripts/render-linux-writer-manifest.py)
+  ([#1058](https://github.com/Dytschgo/arxcovo/pull/1058),
+  [#1063](https://github.com/Dytschgo/arxcovo/pull/1063)):
+
+  - `--stage-pins`: the complete v4 `linux-test-host.json`, **including** `qualifier` and the
+    installer-filled fields;
+  - `--candidate`: `linux-test-candidate.json`;
+  - `--objects`: the renderer's strict descriptor of the S6-05 measurements
+    (`version`, `workspace`, `vm`, `probe`; see its `--help`), taken on the same boot as
+    the stage;
+  - `--output <absolute path>` writes a private staging file; `--print-sha256` prints the
+    digest. It installs nothing and authenticates nothing.
+
+  The writer manager reads the manifest **when it starts**, and the stage installer starts
+  it, so the file must already be installed; the card therefore has to assemble the filled
+  host record from the reviewed inputs. `/run` is tmpfs: after every reboot, render again
+  and install it `root:root` `0400`. That card is not rendered yet.
+- <a id="qualifier-journal-directory"></a>**Qualifier journal directory:** create
+  `/var/lib/arxcovo/linux-test-qualifier`, `root:root` `0700` with no ACL, **before**
+  qualification (in the trace guest too). `arxd` only opens it, never creates it
+  ([`qualifier.rs`](../crates/arxd/src/vm/linux_storage/native/installed/custody/qualifier.rs)),
+  so a missing directory closes TEST at P3. The code requires an existing real directory,
+  not a symlink, and holds its identity; owner and mode are this runbook's requirement,
+  matching the state root. It holds the KVM attempt journal: **preserve it** across
+  restarts, restages and recovery.
 - **Evidence:** digests, ownership and modes; unit properties; `LoadState`,
   `ActiveState` and `SubState` of all three services; the plan for both readers of
   P0's mount table (N1, confirmed live at N-closed); provisioner serves
@@ -1156,7 +1346,7 @@ interrupted. The reboot clears `/run`.
     `arxcovo-guest-publisher.service`, `arxcovo-guest-publisher.socket`,
     `guest-resolv.conf` (under `/etc/arxcovo`), and `probe.kernel` and
     `probe.initramfs` (under `/usr/lib/arxcovo/test-assets`). Place the
-    stage-pinned `qemu-system-x86_64` in that asset directory too. Verify every
+    [held asset set](#s6-08-held-asset-set) in that directory too. Verify every
     digest, then `daemon-reload`;
   - create `/var/lib/arxcovo/guest`, `root:root` `0700`;
   - render the export directory `/run/arxcovo/installed/guest-export`, `root:root`
@@ -1176,6 +1366,34 @@ interrupted. The reboot clears `/run`.
   its subvolume), `daemon-reload`. Absent publisher means the service refuses
   release.
 
+#### S6-08 held asset set
+
+The anchor `guest.asset_anchor` is `/usr/lib/arxcovo/test-assets`. It must hold all four
+reviewed files, each a single-link regular file (no symlink or mount crossing) whose name
+is the stage's `guest.leaves` value
+([ADR 0100](adr/0100-linux-test-v1-composition-and-userspace-producers.md),
+[publisher pins](../packaging/linux/test-private/stage-manifest.md#publisherpin)):
+
+| `guest.leaves` key | Leaf name | Pin (`assets`) |
+| --- | --- | --- |
+| `qemu` | `qemu-system-x86_64` (required exactly) | `assets.qemu` |
+| `seabios` | the stage's value | `assets.seabios` |
+| `ovmf_code` | the stage's value | `assets.ovmf_code` |
+| `bootstrap` | the stage's value | `assets.bootstrap` |
+
+Each pin gives **length, SHA-256 and fs-verity** digest, so the filesystem needs verity and
+each file has it enabled; record `stat`, `sha256sum` and `fsverity measure`. The golden
+disk is sealed the same way before its read-only mount.
+
+- **Modes:** install all of them `root:root`, not group or other writable. `probe.kernel` and
+  `probe.initramfs` must have **no write bit at all** (for example `0444`); the publisher
+  binary is exactly `0755`
+  ([`publisher/stage.rs`](../crates/arxd/src/vm/linux_installed/journal/records/installed/publisher/stage.rs)).
+- **Bootstrap:** it is executed as `arxd --linux-test-bootstrap` (`guest.launcher_argv`),
+  so use a copy of the reviewed release `arxd`, executable and not writable. The stage
+  code does not tie `assets.bootstrap` to `expected_elf`, so the card must require its
+  SHA-256 to equal the reviewed `arxd`.
+
 #### S6-08 storage observation anchors
 
 Neither anchor lives inside `/srv/outer`, which holds **exactly the two images**
@@ -1194,23 +1412,69 @@ must both succeed before anything is written; if either fails, stop and report. 
 Host setup:
 
 ```sh
-fsroot=$(findmnt -M /srv/outer -no FSROOT) && [ -n "$fsroot" ] && [ "$fsroot" != / ] || { echo refuse; exit 75; }
-dev=$(findmnt -M /srv/outer -no SOURCE | sed 's/\[.*$//') && [ -n "$dev" ] || { echo refuse; exit 75; }
-install -d -m0700 /run/arxcovo-s608-top && mount -t btrfs -o subvolid=5,nodev,nosuid,noexec "$dev" /run/arxcovo-s608-top
-btrfs subvolume create /run/arxcovo-s608-top/@arxcovo-guest-observe
-chown 0:0 /run/arxcovo-s608-top/@arxcovo-guest-observe && chmod 0555 /run/arxcovo-s608-top/@arxcovo-guest-observe
-btrfs property set -ts /run/arxcovo-s608-top/@arxcovo-guest-observe ro true
-umount /run/arxcovo-s608-top && rmdir /run/arxcovo-s608-top
-install -d -o0 -g0 -m0555 /srv/arxcovo-guest-observe /srv/arxcovo-guest-observe/outer
-mount -t btrfs -o subvol=/@arxcovo-guest-observe,ro,nodev,nosuid,noexec "$dev" /srv/arxcovo-guest-observe/outer   # persist via fstab/mount unit
-install -d -o0 -g0 -m0555 /srv/test/guest-observe    # plain directory; do NOT mount it on the host (ext4_mount would refuse an alias)
+set -euo pipefail
+refuse() { echo "refuse: $*" >&2; exit 75; }
+top=/run/arxcovo-s608-top
+sub=$top/@arxcovo-guest-observe
+anchor=/srv/arxcovo-guest-observe
+workspace=/srv/test/guest-observe
+
+fsroot="$(findmnt -M /srv/outer -no FSROOT)" || refuse fsroot
+[ -n "$fsroot" ] || refuse fsroot-empty
+[ "$fsroot" != / ] || refuse top-level
+src="$(findmnt -M /srv/outer -no SOURCE)" || refuse source
+dev=${src%%\[*}
+[ -b "$dev" ] || refuse device
+for p in "$top" "$anchor" "$workspace"; do
+  if [ -e "$p" ] || [ -L "$p" ]; then refuse "exists: $p"; fi
+done
+
+cleanup() {
+  status=$?
+  if findmnt -M "$top" >/dev/null 2>&1; then
+    umount "$top" || echo "left mounted: $top" >&2
+  fi
+  if [ -d "$top" ]; then rmdir "$top" || echo "left: $top" >&2; fi
+  if [ "$status" -ne 0 ]; then echo "failed: inspect the objects this card created" >&2; fi
+}
+trap cleanup EXIT
+
+mkdir -m 0700 "$top" || refuse mkdir-top
+mount -t btrfs -o subvolid=5,nodev,nosuid,noexec "$dev" "$top" || refuse mount-top
+top_root="$(findmnt -M "$top" -no FSROOT)" || refuse top-identity
+[ "$top_root" = / ] || refuse top-root
+if [ -e "$sub" ] || [ -L "$sub" ]; then refuse "exists: $sub"; fi
+btrfs subvolume create "$sub" || refuse create
+chown 0:0 "$sub" || refuse chown
+chmod 0555 "$sub" || refuse chmod
+btrfs property set -ts "$sub" ro true || refuse read-only
+umount "$top" || refuse umount-top
+if findmnt -M "$top" >/dev/null 2>&1; then refuse still-mounted; fi
+rmdir "$top" || refuse rmdir-top
+[ ! -e "$top" ] || refuse top-remains
+
+install -d -o0 -g0 -m0555 "$anchor" || refuse mkdir-anchor
+install -d -o0 -g0 -m0555 "$anchor/outer" || refuse mkdir-outer
+mount -t btrfs -o subvol=/@arxcovo-guest-observe,ro,nodev,nosuid,noexec "$dev" "$anchor/outer" || refuse mount-outer
+outer_root="$(findmnt -M "$anchor/outer" -no FSROOT)" || refuse outer-identity
+[ "$outer_root" = /@arxcovo-guest-observe ] || refuse outer-root
+# persist the outer mount through fstab or a mount unit
+install -d -o0 -g0 -m0555 "$workspace" || refuse mkdir-workspace   # plain directory; do NOT mount it on the host
+if findmnt -M "$workspace" >/dev/null 2>&1; then refuse workspace-mounted; fi
 ```
+
+The script exits non-zero at the first failure. Cleanup removes only the temporary
+top-level mount; a created subvolume, directory or anchor mount stays for review. Each
+command is checked on its own because, under `set -e`, a failure before the last `&&` of
+a list does not stop the script.
 
 **Host checks, during S6-08:**
 
 ```sh
 for p in /srv/arxcovo-guest-observe/outer /srv/test/guest-observe; do
-  stat -c '%n %i %u:%g %a' "$p"; [ -z "$(ls -A "$p")" ]
+  stat -c '%n %i %u:%g %a' "$p" || { echo refuse; exit 75; }
+  listing="$(ls -A "$p")" || { echo refuse; exit 75; }
+  [ -z "$listing" ] || { echo refuse; exit 75; }
 done
 findmnt -no UUID,FSROOT,OPTIONS /srv/arxcovo-guest-observe/outer
 python3 -c 'import os
@@ -1251,7 +1515,7 @@ requires `arxd.service`, `arxcovo-p0-manager.service` and
 with empty cgroups before any write, fails closed if one is active, then reloads systemd,
 starts the managers and then `arxd`, and binds the new invocation.
 
-Both manager units are [preinstalled and loaded](#s6-07--private-producers-and-units-not-yet-built)
+Both manager units are [preinstalled and loaded](#s6-07--private-producers-and-units)
 before that check, and the installer starts them and `arxd` itself.
 
 So every stage v4 installation or restaging, including any stage restore,
@@ -1302,18 +1566,45 @@ publishes the preparation.
   ([see above](#superseded-start-order-in-s6-09-s6-10-and-s6-12)).
 - **Cold-idle wait:** starts at the first refused composition attempt after this card
   ([N-closed](#n-closed)).
-- **Purpose:** a coherent v3 stage for the running invocation and boot.
+- **Purpose:** a coherent v4 stage for the running invocation and boot.
 - **Preconditions:** S6-09; reviewed stage inputs with real pins (no fixture
   values); TEST VM enrollment done; no file at
   `/etc/arxcovo/shipping-credential-history.v1`.
-- **Outline:** run the reviewed stage installer (E5). It writes five `0600 root:root`
-  siblings under the publisher lock, preparation last, with fresh transaction,
-  nonce, invocation, boot and deadlines. It refuses to overwrite an unexpected set.
+- **Outline:** run the reviewed stage installer (E5),
+  `/usr/local/libexec/arxcovo/arxd linux-test-stage-install`, on a root card with the three
+  services stopped. It takes no arguments and reads the reviewed inputs in
+  `/etc/arxcovo/linux-test-input`. It publishes the five `0600 root:root` siblings, the
+  preparation last
+  ([`install.rs`](../crates/arxd/src/service/native/linux_test_selection/stage/install.rs)).
+- **Inputs and responsibility:** the installer generates **only the nonce**, and binds the
+  release, candidate, preimage, boot and invocation. The **transaction ID and both
+  deadlines come from the reviewed inputs**, and the preparation transaction must equal the
+  release record's.
+- **Freshness:** **every** install and restage, including S6-12 and the S6-14 rollback,
+  needs a **new transaction ID** in both inputs (a consumed one refuses) and **new
+  deadlines computed on the current boot** (UTC and `CLOCK_MONOTONIC`, not `/proc/uptime`).
+  They must be long enough for the cold-idle wait, signing and all of `LH-07` and
+  `LH-08`: see [lifetimes](#activation-and-revocation-bindings).
+- **`qualifier` pin:** the reviewed host record must carry
+  `qualifier: {charge_bytes, limits: {pids, memory, swap}}` exactly as derived from the
+  paused KVM arguments: `charge_bytes` and `memory` `536870912` (`-m 256M` plus 256 MiB
+  overhead), `swap` `0`, `pids` `64`. Any mismatch keeps TEST closed at P3
+  ([stage manifest](../packaging/linux/test-private/stage-manifest.md),
+  [#1063](https://github.com/Dytschgo/arxcovo/pull/1063)).
+- **Before the run:** verify the current public selection (absent or disabled) against the
+  reviewed expectation, since the installer records whatever it finds as the preimage; and
+  keep a verified root-only backup, with digests, of any existing stage siblings.
+- **Partial failure:** the installer withdraws the previous preparation first, then
+  replaces the four siblings one at a time. It has **no automatic restoration**: a failure
+  can leave a mixed set, no preparation and services running. It is not a usable stage.
+  Keep the evidence, stop all three services under Path A, and restage with fresh inputs on
+  a separately authorized card.
 - **Evidence:** owner, mode, link count and SHA-256 of each file; `expected_elf`,
   B1 pin and `launch_closure` equal the Step 5 record; policy digests and generation
   equal the traced guest stage; `allow_publishing` false; record absent.
-- **Rollback:** the installer's attributable restore. A spent nonce stays spent.
-  After a completed install, the one-use preparation is removed only with
+- **Rollback:** restore nothing from a spent preparation: **never put one back**, and a
+  spent nonce and transaction stay spent. After a completed install, the one-use
+  preparation is removed only with
   [`withdraw-stage`](#recovery-signing-and-stage-withdrawal-path-a) on its own card.
 
 #### N-closed
@@ -1339,7 +1630,8 @@ directory holding the reviewed `client.json`.
   `phase=open reason=open_failed`, `phase=join reason=join_failed` and
   `phase=join reason=join_expired` (exit `8`), and
   `phase=open reason=open_unavailable` (exit `6`). A bare `unconfirmed` with no
-  evidence line is not a pass either.
+  evidence line is not a pass either; a run that reached P3 in 10 s or more prints exactly
+  that bare `unconfirmed`, so treat it as a timing finding.
 - **Record** the output and exit code, that no grant, dispatch or VM exists, and
   the **`PROVISIONAL` 10 s** timing from the three fields. `join_expired` is a
   finding; changing the constant is a code change and a new freeze.
@@ -1396,10 +1688,11 @@ directory holding the reviewed `client.json`.
   [successor-bound stage](adr/0101-limited-root-service-handshake.md#restart-requires-a-successor-bound-stage)
   is required.
 - **Preconditions:** S6-11; selection inactive; predecessor exit verifiable.
-- **Outline:** record `ActiveState` and `UnitFileState`; `service stop`; verify
-  post-stop; `service start`; restore the prior boot-enable state
-  ([rule](#service-state-adr-0093)); record both again; rerun the S6-10 installer
-  for the new invocation and boot; then start the publisher socket and service. If a private
+- **Outline:** record `ActiveState` and `UnitFileState`; stop all three services under
+  Path A and verify post-stop; **without** a `service start`, rerun the S6-10 installer
+  with a fresh transaction ID and fresh deadlines (it starts the managers and `arxd`);
+  restore the prior boot-enable state ([rule](#service-state-adr-0093)); record both again;
+  then start the publisher socket and service. If a private
   socket name survived, TEST stays closed until a reboot: report it, do not remove
   it, and a reboot needs its own card.
 - **Evidence:** new invocation; ordinary READY; masks as S6-09; fresh preparation;
@@ -1425,7 +1718,8 @@ Then **N-LH-07** (no root), following the
    [3.3 step 6](#33-run)).
 2. `qualify`: LH-02 paused KVM witness, then LH-03 storage probe. Then take
    `lh02_receipt_id` and `lh03_receipt_id` from a [signed readback](#signed-readback)
-   (its own `sign-readback` card), put them in the activation payload, and `activate`
+   (its own `sign-readback` card), fill all 15
+   [activation bindings](#activation-and-revocation-bindings), and `activate`
    with the signed record before the receipts expire: the owner sends the envelope from
    a [`sign-activation`](#recovery-signing-and-stage-withdrawal-path-a) card.
 3. **Supervisor export receipt.** Only after P3 and successful publication, record
@@ -1476,7 +1770,9 @@ the publisher running while the boot needs live evidence.
 - **Preconditions:** `revoke` accepted (its `activation_digest` comes from a
   [signed readback](#signed-readback) and its signature from a
   [`sign-revocation`](#recovery-signing-and-stage-withdrawal-path-a) card, both while
-  the service still runs); receipts reviewed; no live guest; claims accounted for. An
+  the service still runs); `revoke` must print `revoked` with exit `0` (`unconfirmed`,
+  exit `8`, means the inverse is not confirmed: keep custody and stop); receipts reviewed;
+  no live guest; claims accounted for. An
   unresolved claim means keep storage and producers in place.
 - **Outline:** record both unit states; stop the publisher service and socket, then
   `arxd.service`, `arxcovo-p0-manager.service` and `arxcovo-writer-manager.service`;
@@ -1491,7 +1787,8 @@ the publisher running while the boot needs live evidence.
   unchanged or disabled; publishing off; no child of the TEST run alive; retained
   claims listed; sudo cleared.
 - **Rollback:** restore the moved record, then repeat S6-12, which publishes a
-  fresh stage (a withdrawn preparation is never put back). To return to
+  fresh stage with a new transaction ID and new deadlines (a withdrawn or spent preparation
+  is never put back). To return to
   the legacy release, use the S6-04 rollback, with the usual matched-generation
   order for the incoming release.
 
