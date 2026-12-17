@@ -107,6 +107,7 @@ fn run() -> Result<()> {
     let secret = Zeroizing::new(sealed_bytes(&key, 32)?);
     drop(key);
     let quota = StockGroupQuota {
+        mounts: control.mount_source()?,
         view: QuotaViewPin {
             identity: directory(&grant.view),
             path: grant.view.path,
