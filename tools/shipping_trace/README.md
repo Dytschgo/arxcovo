@@ -92,8 +92,10 @@ python3 -I -B tools/shipping_trace/trace_guest.py "${inputs[@]}" \
 See [QEMU system debugging](https://www.qemu.org/docs/master/system/gdb.html)
 for the Unix socket transport. Only the observer should connect. A reservation
 file in the socket directory prevents reconnects. Any refusal, lost stop,
-unknown ABI, unreadable memory, trace budget exhaustion (30 seconds per packet,
-1,800 seconds total, two million stops) or incomplete P3 requires a fresh run.
+unknown ABI, unreadable memory, trace budget exhaustion or incomplete P3
+requires a fresh run. The session allows 3,600 seconds and five million stops.
+Only continue (`c`) can wait for the entire remaining session while the guest
+is idle. All other requests have a 30-second cap within the same deadline.
 The CLI exits nonzero with a JSON diagnostic on stderr. It never replaces
 existing output. A passing run detaches and exclusively publishes
 `shipping-credential-history.v1` in the output directory. The protected

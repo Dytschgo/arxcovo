@@ -85,15 +85,15 @@ REGS = "ax bx cx dx si di bp sp r8 r9 r10 r11 r12 r13 r14 r15 ip".split()
 
 
 class RSP:
-    def __init__(self, sock, budget=1800):
+    def __init__(self, sock, budget=3600):
         self.sock = sock
         self.deadline = time.monotonic() + budget
         self.failed = False
 
-    def request(self, command):
+    def request(self, command, wait=30):
         require(not self.failed, "aborted session")
         self.failed = True
-        end = min(self.deadline, time.monotonic() + 30)
+        end = self.deadline if wait is None else min(self.deadline, time.monotonic() + wait)
 
         def timeout():
             left = end - time.monotonic()
@@ -121,6 +121,7 @@ class RSP:
         body = packet[2:end_index]
         require(all(32 <= ch < 127 and ch not in b"$}*" for ch in body), "RSP encoding")
         checksum = packet[-2:]
+        timeout()  # The final read may have consumed the remaining ACK budget.
         if checksum.lower() != b"%02x" % (sum(body) & 255):
             self.sock.sendall(b"-")
             raise Refused("RSP checksum")
@@ -147,7 +148,8 @@ class RSP:
         require(self.request(command) == b"OK", "breakpoint refused")
 
     def resume(self, command="c"):
-        reply = stop(self.request(command))
+        # A running guest can be idle for minutes before the next breakpoint.
+        reply = stop(self.request(command, wait=None if command == "c" else 30))
         require(reply.thread == "01" or reply.thread == "1", "unexpected CPU")
         require(reply.reason == "trap" or command == "c" and reply.reason == "swbreak",
                 "unexpected debug event")
