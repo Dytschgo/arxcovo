@@ -26,9 +26,19 @@ first.
 "not yet built" or "does not exist yet", it describes the base commit. Card commands
 have not been re-rendered against the merged artifacts. None of them has run on
 Sentinel, and all remain **unverified on real hardware**. E11-A and E10-Backup are
-folded in below, as are Decision B03 → 3A (a 1 vCPU / 8 GiB trace guest) and four
+folded in below, as are Decision B03 → 3A (a single-vCPU trace guest) and four
 card-rendering corrections to the card order, the manager units, the `/run` custody
 and the [publisher](#23-design-adr-0103).
+
+**Updated again 2026-12-17.** Dylan's M2 decision sizes the `N-trace` guest at
+**1 vCPU / 4 GiB**. The evidence order and cold-idle waits are corrected (`R2-06`), and
+S6-06, S6-07, S6-08, `N-closed` and the recovery signing and withdrawal commands are
+synced with [#1046](https://github.com/Dytschgo/arxcovo/pull/1046),
+[#1047](https://github.com/Dytschgo/arxcovo/pull/1047),
+[#1048](https://github.com/Dytschgo/arxcovo/pull/1048),
+[#1049](https://github.com/Dytschgo/arxcovo/pull/1049) and
+[#1050](https://github.com/Dytschgo/arxcovo/pull/1050). All of it remains
+**unverified on real hardware**.
 
 Related: [readiness runbook (LH-06)](sentinel-test-vm-readiness.md),
 [operator evidence](linux-test-operator-evidence.md),
@@ -327,9 +337,9 @@ The in-repo code expects private counterparts that are not in this repository:
 | --- | --- | --- |
 | Resource provisioner | Baseline provisioning; `BoundObserver` (supplies `setup`), `RetireAdmission`, `CloneMedia`; sealed seed, VARS and linked disk. **It vouches for the seed content** | From [#1011](https://github.com/Dytschgo/arxcovo/pull/1011); see the [readiness note](sentinel-test-vm-readiness.md#effective-limits-data-mount-and-workload-separation) |
 | Writer manager activation | Starts `arxd linux-test-writer-manager` with a control channel on stdin and the provisioning channel on stdout; installs `/run/arxcovo/writer-manager.v1.json` | `custody/helper/responder.rs` |
-| Writer and quota observer units | Per-scope writer units; `arxd linux-test-quota-observer` with its view, leases and endpoint | Observer mount namespace is [N1](#1008-n1-to-n4) |
+| Writer and quota observer units | Per-scope writer units; `arxd linux-test-quota-observer` with its view, leases and endpoint | Its mount table check is [N1](#1008-n1-to-n4) |
 | Stage installer | Publishes the [five-file stage set](../packaging/linux/test-private/stage-manifest.md#stage-set) | Called the "private U installer" |
-| Signing key custody | `linux-test activate` and `revoke` need records signed by the release `recovery_key` | Who holds the private key is not recorded here |
+| Signing key custody | `linux-test activate` and `revoke` need records signed by the release `recovery_key` | Root-only seed custody; see [recovery signing and stage withdrawal](#recovery-signing-and-stage-withdrawal-path-a) |
 
 D3 requires **every E1 to E6 artifact** to be built in this repository, reviewed
 and hash-pinned: the publisher and supervisor export, the `guest/` confinement and
@@ -351,6 +361,48 @@ Create failures differ by when they happen
 - **After Tx 1**, including a worker spawn failure: custody is uncertain. Keep
   storage, producers and claim, and record the ledger state only if observed. A
   writer fence lasts until a daemon restart.
+
+#### Recovery signing and stage withdrawal (Path A)
+
+[#1049](https://github.com/Dytschgo/arxcovo/pull/1049) added three root-only commands
+under the
+[ADR 0101 addendum](adr/0101-limited-root-service-handshake.md#addendum-root-only-path-a-recovery-signing-and-stage-withdrawal--r2-07ar2-08a-2026-12-17).
+Each takes no arguments and runs only as its own Path A card. The daemon never touches
+the seed. None of them has run on a real host.
+
+| Command | Stdin | Effect |
+| --- | --- | --- |
+| `sudo arxd service sign-activation` | Activation payload | Prints the signature |
+| `sudo arxd service sign-revocation` | Revocation payload | Prints the signature |
+| `sudo arxd service withdraw-stage` | Ignored | Removes the one-use preparation and prints a receipt |
+
+**Signing input and output.** Stdin is the raw payload JSON object, at most 16,384
+bytes **including** one optional trailing LF. It starts with `{` and ends with `}`:
+no leading whitespace, no CRLF and no extra newline. Stdout is 128 lowercase hex
+digits and a newline. The card feeds the command from a root-custody copy of the
+reviewed payload, never from the `sudo -S` password line.
+
+The card then wraps **the exact same payload bytes**, without the optional trailing
+LF, into
+`{"verb":"activate","payload":<exact payload bytes>,"signature":"<stdout>"}` (or
+`"verb":"revoke"`). The owner sends that envelope, without root, to
+`arxd service linux-test activate` or `revoke`. Re-serializing or reformatting the
+payload breaks the signature.
+
+**Withdrawal.** `arxd.service`, `arxcovo-p0-manager.service` and
+`arxcovo-writer-manager.service` must be `inactive`/`dead` with `Result=success`, no
+PID, no job and an empty cgroup. A failed unit blocks withdrawal until its post-stop
+evidence has been reviewed. Only `linux-test-preparation.json` is removed; the other
+four stage records, the seed and all retained custody and VM data stay. Stdout is one
+JSON line:
+
+```text
+{"operation":"withdraw-stage","status":"withdrawn"|"absent","file":"linux-test-preparation.json","length":N|null,"sha256":"<hex>"|null,"transaction_id":"<hex>"|null,"host_boot_id":"<hex>","utc_ms":N}
+```
+
+**Exit codes** for all three: `0` success, `2` usage, `6` refused
+(`arxd: service <verb>: refused: <token>` on stderr, with token `owner-required`,
+`input`, `seed`, `record`, `manager` or `stage`), `8` stdout could not be written.
 
 ### 2.5 Shipping P0 manager endpoint
 
@@ -393,7 +445,7 @@ exists yet.
 > | **E5** | Private components | Decided (D3) | Provisioner, writer-manager activation, observer and writer units, stage installer and `recovery_key` custody, all in-repo, reviewed and hash-pinned |
 > | **E6** | [Trace tool](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | Decided (D3) | QEMU TCG with a gdbstub observer: in-repo, reviewed, SHA-256 verified before each trace |
 > | **E7** | Freeze order | Decided (D4) | Order A: hold the Proof 2 pin refresh and the one-off Proof 2 and 3 runs until every `arxd`-touching piece lands, then freeze once |
-> | **E8** | [Guest size](#decision-m-guest-memory-e8) | Decided (D2, amended by E11-A) | **1 vCPU and 8 GiB** for the trace guest (B03 → 3A, 2026-12-17), which stops at P3 before TEST opens; 4 vCPU and **4 GiB** for the `LH-07`/`LH-08` TEST VM. Recorded in [ADR 0101](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16) |
+> | **E8** | [Guest size](#decision-m-guest-memory-e8) | Decided (D2, amended by E11-A and M2) | **1 vCPU and 4 GiB** for the trace guest (M2, 2026-12-17), which stops at P3 before TEST opens; 4 vCPU and **4 GiB** for the `LH-07`/`LH-08` TEST VM. Recorded in [ADR 0101](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16) |
 > | **E9** | [Package path](#decision-p-package-path-e9) | Decided (D1) | Options (b) and (c) |
 > | **E10** | [Legacy generation](#s6-03--retire-the-legacy-generation-e10) | Approved | One-time exception for this install only: record, stop and disable, back up and relocate (E10-Backup), reboot, install D2-2. ADR 0101 amendment in [#1023](https://github.com/Dytschgo/arxcovo/pull/1023) |
 > | **E11** | The 16 GiB reserve and the CPU halving were applied twice | Decided (E11-A), fixed in [#1030](https://github.com/Dytschgo/arxcovo/pull/1030) | The 16 GiB owner reserve stays; TEST VM 4 vCPU / 4 GiB; pre-card `MemAvailable` check. See [Decision M](#decision-m-guest-memory-e8) |
@@ -421,7 +473,7 @@ Therefore these do **not** qualify, and this runbook does not use them:
 
 ### 3.2 Method on Sentinel (approved in D3, not yet built)
 
-- **Guest:** Arch, `-smp 1 -m 8G` ([D2, B03 → 3A](#decision-m-guest-memory-e8)),
+- **Guest:** Arch, `-smp 1 -m 4G` ([D2, B03 → 3A, M2](#decision-m-guest-memory-e8)),
   Linux 6.18, matching
   [row 2](adr/0101-limited-root-service-handshake.md#two-profile-systemd-table-2026-12-14)
   exactly: `systemd 262.1-1` and `systemd-libs`, `filesystem 2025.10.12-1` with the
@@ -475,23 +527,31 @@ it cannot be prepared before the service runs.
 
    A mismatch stops the run. Then, **immediately before starting QEMU**, take a
    fresh host reading without root. Require
-   `MemAvailable >= 8 GiB + trace emulator overhead + 16 GiB owner reserve`, and
-   **abort** if the value cannot be read or is too low:
+   `MemAvailable >= 20 GiB + measured emulator overhead` (the 4 GiB guest plus the
+   full 16 GiB owner reserve), and **abort** if the value cannot be read or is too
+   low:
 
    ```sh
-   need_kib=$(( (8 + 16) * 1024 * 1024 + <trace-emulator-overhead-kib> ))
+   need_kib=$(( (4 + 16) * 1024 * 1024 + <trace-emulator-overhead-kib> ))
    avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
    [ -n "$avail_kib" ] && [ "$avail_kib" -ge "$need_kib" ] || { echo refuse; exit 75; }
    ```
 
    The trace runs outside TEST admission, so
    [`VmPolicy`](../crates/arxd/src/vm/policy.rs) cannot enforce the host reserve
-   for it; this check is the only guard. Fix the overhead figure before the run and
-   record it with the reading. The trace guest and the TEST VM run one after the
+   for it; this check is the only guard. The overhead figure is a measured one: fix
+   it before the run and record it with the reading. The trace guest and the TEST VM run one after the
    other, never at the same time. Repeat the check before every trace run,
    including each [negative case](#34-negative-cases-separate-runs-modified-non-shipping-bytes).
    Then start QEMU paused, attach that observer, and
    let the guest boot. It runs before PID 1 launches `arxd.service`.
+
+   **`N-trace` fails closed on memory (M2).** An out-of-memory event, a boot
+   timeout or guest memory pressure, at any point in the run, aborts it. Publish no
+   record, keep the evidence and send a memo to the owner. Never retry with an
+   8 GiB guest and never use any of the 16 GiB owner reserve without the owner's
+   approval. `N-trace` is also where 4 GiB itself is first verified; no hosted
+   Arch-guest pipeline checks it.
 3. Repeat `fsverity measure` on the installed B1. If it fails or differs, stop:
    the run claims nothing about P3.
 4. Start `arxd.service` through PID 1 and wait for ordinary READY, TEST closed.
@@ -575,22 +635,22 @@ Order. `N` steps use no root.
 | 1 | N-dry: [dry run](#13-non-root-dry-run-no-card-no-password) | no | Step 5 PASS |
 | 2 | S6-01 package hold | card | |
 | 3 | S6-02 four pinned packages | card | Package files fetched and pinned |
-| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4 to E6 artifacts in the guest image; observer digest verified; [fresh memory check](#33-run): 8 GiB + emulator overhead + 16 GiB, else abort |
+| 4 | N-trace: [guest trace](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | no | E4 to E6 artifacts in the guest image; observer digest verified; [fresh memory check](#33-run): 20 GiB + measured emulator overhead, else abort; 1 vCPU / 4 GiB guest |
 | 5 | N-legacy inventory | no | |
 | 6 | S6-03a stop and disable the legacy service | card | N-legacy, N-trace PASS |
 | 7 | S6-03b back up and relocate the legacy files | card | S6-03a |
 | 8 | S6-03c **reboot Sentinel** | card | S6-03b |
 | 9 | S6-04 install the release set and units | card | S6-03b backup verified; S6-03c |
 | 10 | S6-05 provision the TEST storage volume | card | E5 built |
-| 11 | S6-06 sysfs bind-mount test | card | S6-05 |
+| 11 | S6-06 sysfs bind-mount test | card | S6-05; audited CI test harness |
 | 12 | S6-07 private producers, manager units and `/run` custody | card | E4, E5 built |
 | 13 | S6-08 observation publisher | card | Audited CI publisher bundle; S6-07 |
 | 14 | S6-09 start and verify the service | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
 | 15 | S6-10 publish the stage (no record) | card | E5 built; [order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
-| 16 | N-closed: qualify on host, expect refusal at the gate | no | |
+| 16 | N-closed: qualify on host, expect refusal at the gate | no | 10-minute cold-idle wait |
 | 17 | S6-11 install the shipping record | card | N-trace PASS, N-closed |
 | 18 | S6-12 restart and restage | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
-| 19 | N-LH-07: qualify, activate, first boot | no | 4 GiB TEST VM; D12 memory check |
+| 19 | N-LH-07: qualify, activate, first boot | no | 4 GiB TEST VM; D12 memory check; 10-minute cold-idle wait; a [`sign-activation`](#recovery-signing-and-stage-withdrawal-path-a) card (root) |
 | 20 | S6-13 installed receipt | card | |
 | 21 | N-LH-08: held-VM restart and cleanup | no | |
 | 22 | S6-14 teardown and retained custody | card | |
@@ -635,16 +695,19 @@ not been tried.
 #### Decision M: guest memory (E8)
 
 **Decided (D2, Option 2-A), amended by
-[E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
-and Decision B03 → 3A (2026-12-17):**
+[E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16),
+Decision B03 → 3A and Dylan's M2 decision (both 2026-12-17):**
 
 | Guest | Size | Stops at |
 | --- | --- | --- |
-| Outside-guest shipping trace guest | **1 vCPU / 8 GiB** | The trace stops at P3, before TEST opens |
+| Outside-guest shipping trace guest | **1 vCPU / 4 GiB** | The trace stops at P3, before TEST opens |
 | ADR 0101 qualification guest | 4 vCPU / 8 GiB | [Acceptance rows](adr/0101-limited-root-service-handshake.md#acceptance) |
 | Live `LH-07`/`LH-08` TEST VM | 4 vCPU / **4 GiB** | Installed acceptance |
 
-The 16 GiB owner RAM reserve stays intact everywhere.
+The 16 GiB owner RAM reserve stays intact everywhere. `N-trace` requires
+`MemAvailable >= 20 GiB + measured emulator overhead` in its own
+[fresh check](#33-run) and fails closed on an out-of-memory event, a boot timeout or
+guest memory pressure: abort and memo, never revert to 8 GiB.
 
 **Pre-card check (no root).** Before requesting the first card, verify
 `MemAvailable >= 4 GiB + host and VM overhead + 16 GiB`. If unmet, **abort** and do
@@ -872,7 +935,7 @@ interrupted. The reboot clears `/run`.
 
 - **Purpose:** provision the dedicated ext4 `nodiscard` and group-quota TEST
   volume, as an image on a pinned loop device, inside a `0750` outer Btrfs
-  directory: the staged storage objects from
+  subvolume mounted at `/srv/outer`: the staged storage objects from
   [ADR 0100 pins](adr/0100-linux-test-v1-composition-and-userspace-producers.md#private-stage-pins-step-3c-1).
   This card is required on this host: its root filesystem is Btrfs mounted
   `discard=async` and cannot serve as the TEST workspace. The `nodiscard` rules
@@ -881,9 +944,16 @@ interrupted. The reboot clears `/run`.
 - **Preconditions:** S6-02 (quota tools); D7, D8, D12; approved target and cap; E5
   rendered.
 - **Outline (exact commands depend on E5):**
-  - outer Btrfs directory: root owner, `<owner-group>`, mode `0750`, no access or
-    default ACL, holding only the workspace image (`root`, `0600`) and golden image
-    (`root`, `0400`). Mode `0711` refuses;
+  - **first, before either image exists:** `/srv/outer` is its own mount point of a
+    dedicated, **non-top-level** Btrfs subvolume (`FSROOT` is not `/`), persisted by
+    a pinned mount unit; the stage's storage profile pins that mount. A plain
+    directory under an existing mount, Btrfs or not, refuses. Require
+    `fsroot=$(findmnt -M /srv/outer -no FSROOT)` to succeed, be non-empty and not
+    be `/`, else stop and report.
+    [S6-08](#s6-08-storage-observation-anchors) depends on it;
+  - outer Btrfs subvolume root: root owner, `<owner-group>`, mode `0750`, no access
+    or default ACL, holding only the workspace image (`root`, `0600`) and golden
+    image (`root`, `0400`). Mode `0711` refuses;
   - ext4 workspace on the pinned loop device, `nodiscard`, group quota with hard
     byte and inode limits; separate read-only quota view; state and asset
     directories;
@@ -891,8 +961,9 @@ interrupted. The reboot clears `/run`.
   - refuse to format or overwrite any existing non-empty file, device or mount.
     Every target path must be absent before creation;
   - record the trim timer and job inventory without enabling anything.
-- **Evidence:** `stat` and `getfacl` for each object; `findmnt` mount IDs,
-  `ro`/`rw` and options; `quotaon -p`; `exclusive_operation` reads `none`; cap,
+- **Evidence:** `stat` and `getfacl` for each object;
+  `findmnt -M /srv/outer -no FSROOT,SOURCE,OPTIONS` and its mount unit; `findmnt`
+  mount IDs, `ro`/`rw` and options; `quotaon -p`; `exclusive_operation` reads `none`; cap,
   charge and outer reserve recorded separately; the loaded-or-disabled `fstrim`
   state (N2).
 - **Rollback:** unmount and detach only objects this card created, verified by
@@ -903,16 +974,25 @@ interrupted. The reboot clears `/run`.
 
 - **Purpose:** [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) N4 and the
   `MIN_EXCLOP_KERNEL` `5.18.0` check.
-- **Preconditions:** S6-05; the `arxd` library test binary built in CI from the
-  frozen commit, transferred with its SHA-256 recorded; D7.
-- **Outline:** copy the pinned test binary into a root-only directory, then in a
-  disposable mount namespace:
+- **Artifact:** the `s606` job of
+  [`linux-release-package.yml`](../.github/workflows/linux-release-package.yml)
+  builds the CI Linux library test binary and uploads it as its own artifact,
+  `arxcovo-linux-s606-test-harness-<frozen-sha>`, holding `arxd-s606-tests` and
+  `manifest.json`. The manifest is compact sorted-key JSON with the fields `binary`,
+  `bytes`, `commit`, `sha256` and `test`. CI only lists the ignored test; it never
+  runs the fixture.
+- **Preconditions:** S6-05; D7; the artifact of the frozen commit, transferred and
+  checked against its manifest (`commit` equals the frozen SHA; `bytes` and `sha256`
+  equal the file; `test` equals the path below).
+- **Outline:** copy the pinned test binary into a root-only directory (mode `0700`)
+  and `chmod 0700` the copied `arxd-s606-tests` itself (the artifact download does
+  not keep the execute bit), then in a disposable mount namespace:
 
   ```sh
   unshare --mount --propagation private -- bash -euc '
     mount -t sysfs sysfs <private-sys2>
     mount --bind <private-sys2>/fs/btrfs/<outer-fsid>/exclusive_operation /sys/fs/btrfs/<outer-fsid>/exclusive_operation
-    ARX_R5B_OUTER_DIR=<outer-dir> <test-binary> --ignored --exact <full-test-path>::bind_mounted_idle_leaf_is_unknown_through_the_stock_kernel_status
+    ARX_R5B_OUTER_DIR=<outer-dir> <root-copy-dir>/arxd-s606-tests --ignored --exact vm::linux_storage::native::stock::allocator::tests::bind_mounted_idle_leaf_is_unknown_through_the_stock_kernel_status
   '
   cat /sys/fs/btrfs/<outer-fsid>/exclusive_operation
   ```
@@ -932,6 +1012,19 @@ interrupted. The reboot clears `/run`.
   `systemd-analyze verify` on each unit; `systemctl daemon-reload`; start nothing
   that the design does not require before `arxd`. No new drop-in on `arxd.service`
   beyond what the reviewed release itself verifies.
+- **`/proc` visibility pre-check (read-only):** `arxd` and the quota observer both
+  read the P0 manager's `/proc/<p0_pid>/mountinfo` (world-readable, `0444`): the
+  mount table of P0's private mount namespace, not their own. Before installing
+  anything, confirm that the `/proc` mount-options lookup succeeds and is not empty,
+  that `/proc` is not mounted with `hidepid` and that `arxd.service` has no
+  `ProtectProc` that would block the read:
+
+  ```sh
+  opts=$(findmnt -M /proc -no OPTIONS) && [ -n "$opts" ] || { echo refuse; exit 75; }
+  case "$opts" in *hidepid*) echo refuse; exit 75 ;; esac
+  [ "$(systemctl show arxd.service -p ProtectProc --value)" = default ]
+  ```
+
 - **Manager units:** preinstall the reviewed bytes of
   [`arxcovo-p0-manager.service`](../packaging/linux/arxcovo-p0-manager.service) and
   [`arxcovo-writer-manager.service`](../packaging/linux/arxcovo-writer-manager.service)
@@ -953,8 +1046,9 @@ interrupted. The reboot clears `/run`.
     [`responder.rs`](../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/responder.rs)
     reads it.
 - **Evidence:** digests, ownership and modes; unit properties; `LoadState`,
-  `ActiveState` and `SubState` of all three services; observer mount namespace plan (N1, confirmed live in S6-09); provisioner serves `BoundObserver`
-  with `setup`, `RetireAdmission` and `CloneMedia`.
+  `ActiveState` and `SubState` of all three services; the plan for both readers of
+  P0's mount table (N1, confirmed live at N-closed); provisioner serves
+  `BoundObserver` with `setup`, `RetireAdmission` and `CloneMedia`.
 - **Rollback:** stop and remove only the files and units this card installed, then
   `daemon-reload`.
 
@@ -971,6 +1065,9 @@ interrupted. The reboot clears `/run`.
   been audited, this card cannot be rendered.
 - **Preconditions:** the artifact audited against its digest manifest and the stage's
   [publisher pins](../packaging/linux/test-private/stage-manifest.md#publisherpin); S6-07.
+  The two `/srv/outer` checks that open the
+  [anchor host setup](#s6-08-storage-observation-anchors) pass **before the card
+  writes anything**.
 - **Outline:**
   - from the artifact, install `arxcovo-guest-publisher`,
     `arxcovo-guest-publisher.service`, `arxcovo-guest-publisher.socket`,
@@ -982,19 +1079,84 @@ interrupted. The reboot clears `/run`.
   - render the export directory `/run/arxcovo/installed/guest-export`, `root:root`
     `0700` with no ACL, so the unit's read-only bind has a source. It is under
     `/run`, so create it again after a reboot;
-  - render the storage observation mounts `/srv/test/guest-observe` (workspace
-    volume) and `/srv/outer/guest-observe` (outer volume): empty, `root`-owned, not
-    group- or other-writable, read-only, and on the devices the stage's storage
-    profile names;
+  - render the two storage observation anchors
+    ([below](#s6-08-storage-observation-anchors));
   - leave the service and socket stopped until the stage files exist, because the
     unit binds them.
 - **Evidence:** digests; `systemctl show` of each confinement property; owner, mode,
-  device and mount options of the export directory and both observation mounts; a
+  device and mount options of the export directory; the
+  [anchor checks](#s6-08-storage-observation-anchors); a
   negative check that the publisher unit cannot open the SQLite files or other
   `/run/arxcovo` sockets, and cannot write outside `guest/`.
 - **Rollback:** stop and disable the service and socket, remove only what this card
-  installed or mounted, `daemon-reload`. Absent publisher means the service refuses
+  installed, created or mounted (including the outer anchor's persistence entry and
+  its subvolume), `daemon-reload`. Absent publisher means the service refuses
   release.
+
+#### S6-08 storage observation anchors
+
+Neither anchor lives inside `/srv/outer`, which holds **exactly the two images**
+([#1050](https://github.com/Dytschgo/arxcovo/pull/1050)).
+
+| Anchor | Host object | Inside the publisher's namespace |
+| --- | --- | --- |
+| Outer | Empty sibling Btrfs subvolume, mounted read-only at `/srv/arxcovo-guest-observe/outer` | Same path |
+| Workspace | Plain empty directory `/srv/test/guest-observe`. **Do not mount it on the host:** the `ext4_mount` check would refuse an alias | `arxcovo-guest-publisher.service` binds it read-only as `/srv/arxcovo-guest-observe/workspace` |
+
+**Precondition:** `/srv/outer` is the dedicated subvolume mount that
+[S6-05](#s6-05--provision-the-test-storage-volume) pinned. The first two lines below
+must both succeed before anything is written; if either fails, stop and report. With
+`FSROOT` `/`, the sibling subvolume would appear inside `/srv/outer`.
+
+Host setup:
+
+```sh
+fsroot=$(findmnt -M /srv/outer -no FSROOT) && [ -n "$fsroot" ] && [ "$fsroot" != / ] || { echo refuse; exit 75; }
+dev=$(findmnt -M /srv/outer -no SOURCE | sed 's/\[.*$//') && [ -n "$dev" ] || { echo refuse; exit 75; }
+install -d -m0700 /run/arxcovo-s608-top && mount -t btrfs -o subvolid=5,nodev,nosuid,noexec "$dev" /run/arxcovo-s608-top
+btrfs subvolume create /run/arxcovo-s608-top/@arxcovo-guest-observe
+chown 0:0 /run/arxcovo-s608-top/@arxcovo-guest-observe && chmod 0555 /run/arxcovo-s608-top/@arxcovo-guest-observe
+btrfs property set -ts /run/arxcovo-s608-top/@arxcovo-guest-observe ro true
+umount /run/arxcovo-s608-top && rmdir /run/arxcovo-s608-top
+install -d -o0 -g0 -m0555 /srv/arxcovo-guest-observe /srv/arxcovo-guest-observe/outer
+mount -t btrfs -o subvol=/@arxcovo-guest-observe,ro,nodev,nosuid,noexec "$dev" /srv/arxcovo-guest-observe/outer   # persist via fstab/mount unit
+install -d -o0 -g0 -m0555 /srv/test/guest-observe    # plain directory; do NOT mount it on the host (ext4_mount would refuse an alias)
+```
+
+**Host checks, during S6-08:**
+
+```sh
+for p in /srv/arxcovo-guest-observe/outer /srv/test/guest-observe; do
+  stat -c '%n %i %u:%g %a' "$p"; [ -z "$(ls -A "$p")" ]
+done
+findmnt -no UUID,FSROOT,OPTIONS /srv/arxcovo-guest-observe/outer
+python3 -c 'import os
+for p in ("/srv/arxcovo-guest-observe/outer","/srv/outer","/srv/test/guest-observe","/srv/test"):
+    s=os.statvfs(p); print(p, s.f_bavail*s.f_frsize, s.f_files, s.f_ffree, s.f_favail, bool(s.f_flag & os.ST_RDONLY))'
+```
+
+`fstatvfs` on either anchor reports whole-filesystem headroom:
+
+- **Outer:** inode `256`, `0:0`, mode `555`, empty, a filesystem UUID matching
+  `storage_profile.outer_fsid` in the reviewed stage inputs, mounted read-only. On real Btrfs
+  `f_files == f_ffree == f_favail == 0`, so **do not compare inode counts** with
+  `/srv/outer`. `f_bavail * f_frsize` matches `/srv/outer`.
+- **Workspace:** `0:0`, mode `555`, empty, `f_files > 0`,
+  `f_favail <= f_ffree <= f_files`, and both bytes (`f_bavail * f_frsize`) and
+  inodes match `/srv/test`. It is read-only only inside the publisher's namespace,
+  not on the host.
+
+**In-namespace check.** It needs a running publisher (`MainPID`), so it runs once
+`arxcovo-guest-publisher.service` is started (S6-12), on a root card:
+
+```sh
+pid=$(systemctl show arxcovo-guest-publisher.service -p MainPID --value)
+nsenter -t "$pid" -m python3 -c 'import os
+for p in ("/srv/arxcovo-guest-observe/outer","/srv/arxcovo-guest-observe/workspace"):
+    s=os.statvfs(p); print(p, s.f_bavail*s.f_frsize, s.f_files, s.f_ffree, s.f_favail, bool(s.f_flag & os.ST_RDONLY))'
+```
+
+Both rows must read `True` for read-only, with the values above.
 
 ### Superseded start order in S6-09, S6-10 and S6-12
 
@@ -1009,7 +1171,8 @@ starts the managers and then `arxd`, and binds the new invocation.
 Both manager units are [preinstalled and loaded](#s6-07--private-producers-and-units-not-yet-built)
 before that check, and the installer starts them and `arxd` itself.
 
-So every stage v4 installation or restaging, including any stage restore in S6-14,
+So every stage v4 installation or restaging, including any stage restore,
+and the S6-14 [`withdraw-stage`](#recovery-signing-and-stage-withdrawal-path-a),
 needs a **Path A stop of all three services first**, with the usual evidence and recorded
 [service state](#service-state-adr-0093). Do not render or run these cards from the draft
 order. Unverified on real hardware.
@@ -1040,7 +1203,8 @@ order. Unverified on real hardware.
     eligibility left `Closed`: closed-roster masks and TEST launch refused. It has
     no real kernel test, and a healthy start does not exercise it. No safe way to
     induce it on Sentinel is defined here, so it stays `unknown` unless observed;
-  - quota observer running in the mount namespace that shows the pinned view (N1).
+  - no quota observer receipt here: qualification is lazy, so the observer is
+    recorded at [N-closed](#n-closed), where qualification first runs (N1).
 - **Rollback:** `service stop`, verify post-stop with completion evidence (ADR 0101
   upgrade step 2), restore the recorded enable state.
 
@@ -1059,20 +1223,50 @@ order. Unverified on real hardware.
   B1 pin and `launch_closure` equal the Step 5 record; policy digests and generation
   equal the traced guest stage; `allow_publishing` false; record absent.
 - **Rollback:** the installer's attributable restore. A spent nonce stays spent.
+  After a completed install, the one-use preparation is removed only with
+  [`withdraw-stage`](#recovery-signing-and-stage-withdrawal-path-a) on its own card.
+
+#### N-closed
 
 Then **N-closed** (owner, no root): `arxd service linux-test qualify` from the
-directory holding the reviewed `client.json`. Required: the run reaches P3 and
-refuses TEST publication. Record the refusal, that no grant, dispatch or VM exists,
-and the **`PROVISIONAL` 10 s** timing: elapsed time from issuer-ready to P3
-completion, from the start of the join, and any expiry message. A run that expires
-is a finding; changing the constant is a code change and a new freeze.
+directory holding the reviewed `client.json`.
+
+- **Cold idle first.** After `arxd.service` starts, wait at least **10 minutes of
+  observed `systemd-logind` inactivity** before qualify, without restarting it (the
+  rule in [3.3 step 6](#33-run)). An early qualify refuses; a restart resets the
+  sampler.
+- **Required output**, with exit code `8` (the `<N>` values are milliseconds):
+
+  ```text
+  unconfirmed
+  phase=p3_complete reason=publication_gate_refused provisional_to_p3_ms=<N> issuer_ready_to_p3_ms=<N> join_to_p3_ms=<N>
+  ```
+
+  This is the pass: the run reached P3 and refused TEST publication.
+- **Earlier failures** have their own tokens and are not a pass:
+  `phase=open reason=open_failed`, `phase=join reason=join_failed` and
+  `phase=join reason=join_expired` (exit `8`), and
+  `phase=open reason=open_unavailable` (exit `6`). A bare `unconfirmed` with no
+  evidence line is not a pass either.
+- **Record** the output and exit code, that no grant, dispatch or VM exists, and
+  the **`PROVISIONAL` 10 s** timing from the three fields. `join_expired` is a
+  finding; changing the constant is a code change and a new freeze.
+- **P0 mount table (N1).** Qualification composes the storage producers, so both
+  readers first run here. `arxd` and `arxcovo-linux-test-quota-observer` each read
+  **P0's** `/proc/<p0_pid>/mountinfo`, the opener's table, not their own. Require
+  live evidence that both can read it and that each observes the pinned workspace
+  and quota view there. A matching mount ID in the observer's own namespace is
+  neither necessary nor sufficient. If a non-root read cannot establish this for
+  both, record `unknown` and settle it on a reviewed read-only card. S6-11 does not
+  open while N1 is `unknown`.
 
 ### S6-11 — Install the shipping record
 
 - **Purpose:** open the Option 2 gate, and only for the traced digests.
 - **Preconditions:** `N-trace` PASS independently checked, including every negative
-  case; `N-closed` PASS; host digests, environment (D4, D5), policy digests and
-  generation equal the record's pins.
+  case; [`N-closed`](#n-closed) PASS, with its N1 evidence established, not `unknown`;
+  host digests, environment (D4, D5), policy digests and generation equal the
+  record's pins.
 - **Outline:**
 
   ```sh
@@ -1090,7 +1284,8 @@ is a finding; changing the constant is a code change and a new freeze.
   record was never written to this host.
 - **Rollback:** move the file to `<backup-dir>` and sync the directory. The next
   activation refuses publication. If TEST is already public, first `revoke` with a
-  signed record.
+  signed record (a
+  [`sign-revocation`](#recovery-signing-and-stage-withdrawal-path-a) card).
 
 ### S6-12 — Restart and restage
 
@@ -1108,9 +1303,12 @@ is a finding; changing the constant is a code change and a new freeze.
   socket name survived, TEST stays closed until a reboot: report it, do not remove
   it, and a reboot needs its own card.
 - **Evidence:** new invocation; ordinary READY; masks as S6-09; fresh preparation;
-  both unit states unchanged from before the restart; publisher active, its socket
-  listening and its supervisor export connected; **no `linux-test-guest.v1` exists yet**. A record
-  before any boot is selected is premature and fails the card.
+  both unit states unchanged from before the restart; publisher active and its socket
+  listening; the S6-08 [in-namespace anchor check](#s6-08-storage-observation-anchors);
+  **no `linux-test-guest.v1` exists yet**. A record before any boot is selected is
+  premature and fails the card. No connected supervisor export is expected yet:
+  `facts.sock` is bound only after P3 and successful publication, so that receipt
+  belongs to N-LH-07.
 - **Partial progress and rollback:** follow the
   [service state table](#service-state-adr-0093); stop the publisher service and
   socket first and restore the recorded states.
@@ -1119,10 +1317,18 @@ Then **N-LH-07** (no root), following the
 [receipts](sentinel-test-vm-readiness.md#installed-acceptance-receipts) and
 [proof order](linux-test-operator-evidence.md#what-each-result-proves):
 
-1. `qualify`: LH-02 paused KVM witness, then LH-03 storage probe. `activate` with
-   the signed record.
-2. Ten minutes of owner inactivity as defined by E3.
-3. From Claude Code on the installed local MCP route, compare the TEST tool set and
+1. **Cold idle first.** S6-12 restarted `arxd.service`, so the sampler is new: wait
+   at least **10 minutes of observed `systemd-logind` inactivity** before qualify,
+   without restarting it (the rule in [3.3 step 6](#33-run)).
+2. `qualify`: LH-02 paused KVM witness, then LH-03 storage probe. `activate` with
+   the signed record: the owner sends the envelope from a
+   [`sign-activation`](#recovery-signing-and-stage-withdrawal-path-a) card.
+3. **Supervisor export receipt.** Only after P3 and successful publication, record
+   that `facts.sock` is bound and the publisher's export connection is up. A refused
+   or failed publication never binds it. If a non-root read cannot establish it,
+   record `unknown` and observe it with S6-13 while the boot runs.
+4. Ten minutes of owner inactivity as defined by E3.
+5. From Claude Code on the installed local MCP route, compare the TEST tool set and
    create a fresh Ubuntu TEST VM of 4 vCPU and 4 GiB
    ([E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)).
 
@@ -1162,18 +1368,24 @@ the publisher running while the boot needs live evidence.
 ### S6-14 — Teardown and retained custody
 
 - **Purpose:** remove TEST activation, keep what custody requires.
-- **Preconditions:** `revoke` accepted; receipts reviewed; no live guest; claims
-  accounted for. An unresolved claim means keep storage and producers in place.
+- **Preconditions:** `revoke` accepted (its signature comes from a
+  [`sign-revocation`](#recovery-signing-and-stage-withdrawal-path-a) card, while the
+  service still runs); receipts reviewed; no live guest; claims accounted for. An
+  unresolved claim means keep storage and producers in place.
 - **Outline:** record both unit states; stop the publisher service and socket, then
-  the service;
-  verify post-stop; restore the stage set with its installer; move the shipping
-  record to `<backup-dir>` unless Dylan keeps TEST enabled; start the service with
-  TEST closed and [restore the prior boot-enable state](#service-state-adr-0093). Removing
+  `arxd.service`, `arxcovo-p0-manager.service` and `arxcovo-writer-manager.service`;
+  verify post-stop, each `inactive`/`dead` with `Result=success` (a failed unit
+  blocks the next step until its evidence is reviewed). On its own card, run
+  [`withdraw-stage`](#recovery-signing-and-stage-withdrawal-path-a) and keep its
+  receipt. Then, on a further card, move the shipping record to `<backup-dir>`
+  unless Dylan keeps TEST enabled; start the service with TEST closed and
+  [restore the prior boot-enable state](#service-state-adr-0093). Removing
   components, storage or the package hold each needs its own card.
 - **Evidence:** ordinary READY with four tools and TEST closed; public selection
   unchanged or disabled; publishing off; no child of the TEST run alive; retained
   claims listed; sudo cleared.
-- **Rollback:** restore the moved record and stage, then repeat S6-12. To return to
+- **Rollback:** restore the moved record, then repeat S6-12, which publishes a
+  fresh stage (a withdrawn preparation is never put back). To return to
   the legacy release, use the S6-04 rollback, with the usual matched-generation
   order for the incoming release.
 
@@ -1198,7 +1410,7 @@ the publisher running while the boot needs live evidence.
 
 | Nit | Where | Pass |
 | --- | --- | --- |
-| N1 observer mount namespace | S6-09 | Pinned read-only view's mount ID visible to the observer |
+| N1 observer mount view | N-closed | `arxd` and the quota observer both read P0's `/proc/<p0_pid>/mountinfo` and observe the pinned workspace and quota view there. `unknown` blocks S6-11 |
 | N2 loaded but disabled `fstrim` | S6-05 | State recorded; not started during the run |
 | N3 `5.18.0` floor also refuses backports | D7 | Kernel at or above `5.18.0` |
 | N4 ignored sysfs test | S6-06 | One test ran and passed |

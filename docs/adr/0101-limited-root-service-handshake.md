@@ -50,7 +50,9 @@ installation is backed up, cleared and rolled back. On 2026-12-17 the owner appr
 [Decision 1A](#decision-1a-addendum-2026-12-17-owner-approved-split-pre-p3-readiness-from-live-test-vm-admission),
 which splits pre-P3 readiness from live TEST VM admission, and
 [Decision B03 → 3A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16), which sizes the
-shipping-trace guest at 1 vCPU / 8 GiB.
+shipping-trace guest at 1 vCPU / 8 GiB. Later on 2026-12-17 Dylan's
+[M2 decision](#sentinel-test-vm-capacity--option-e11-a-2026-12-16) reduced that guest to
+1 vCPU / 4 GiB.
 
 ## Decision
 
@@ -1423,8 +1425,9 @@ Sentinel's host memory while preserving the owner reserve. This replaces the ear
 [Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16).
 *Amended 2026-12-16:* [Option E11-A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
 resizes the `LH-07`/`LH-08` TEST VM to 4 vCPU / 4 GiB.
-*Amended 2026-12-17:* [Decision B03 → 3A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
-sizes the shipping-trace guest at **1 vCPU / 8 GiB**. The qualification guest of
+*Amended 2026-12-17:* [Decision B03 → 3A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16),
+then Dylan's M2 decision recorded in the same section,
+size the shipping-trace guest at **1 vCPU / 4 GiB**. The qualification guest of
 [Acceptance](#acceptance) stays at 4 vCPU / 8 GiB.
 
 - **Unchanged.** Linux 6.18, `systemd 262.1-1-arch`, `filesystem 2025.10.12-1`,
@@ -1455,11 +1458,19 @@ Dylan decided on 2026-12-16 (**Option E11-A**):
   the TEST VM half of [Option 2-A](#sentinel-guest-sizing--option-2-a-2026-12-16).
 - **The outside-guest shipping trace guest of the
   [Step 5 gate's Option 2](#step-5-shipping-credential-history-gate-option-2-2026-12-16) is
-  1 vCPU / 8 GiB.** It runs before TEST opens and stops at P3. *Amended 2026-12-17
-  (Dylan, **Decision B03 → 3A**):* this replaces 4 vCPU / 8 GiB and matches the
+  1 vCPU / 4 GiB.** It runs before TEST opens and stops at P3. *Amended 2026-12-17
+  (Dylan, **Decision B03 → 3A**):* 1 vCPU / 8 GiB replaced 4 vCPU / 8 GiB, to match the
   single-vCPU TCG and gdbstub observer in
-  [`tools/shipping_trace`](../../tools/shipping_trace/README.md). The live TEST VM remains
+  [`tools/shipping_trace`](../../tools/shipping_trace/README.md). *Amended again 2026-12-17
+  (Dylan, **M2**):* the trace guest is **1 vCPU / 4 GiB**. The full 16 GiB owner reserve is
+  unchanged, the qualification guest stays 4 vCPU / 8 GiB and the live TEST VM remains
   **4 vCPU / 4 GiB**.
+- **M2: how 4 GiB is checked (2026-12-17).** 4 GiB is verified during the non-root
+  `N-trace` run on Sentinel. No new hosted Arch-guest pipeline is added. `N-trace`
+  **fails closed**: on an out-of-memory event, a boot timeout or guest memory pressure,
+  abort the run and send a memo. Never go back to 8 GiB and never use any of the 16 GiB
+  reserve without the owner's approval. That 4 GiB is enough is **unverified on real
+  hardware**.
 - **Pre-card check, without root.** Before the Step 6 card sequence starts, verify
   `MemAvailable >= 4 GiB + host and VM overhead + 16 GiB`. If it is not met, abort.
 
@@ -2351,9 +2362,9 @@ specified host was a GitHub-hosted Ubuntu 24.04 x64 larger runner (16 vCPU / 64 
 QEMU system emulation; stock `ubuntu-24.04` was too small for the guest as then sized. Pin
 the Arch guest to **4 vCPU and 8 GiB RAM** (`-smp 4 -m 8G`) and Linux 6.18
 ([Option 2-A, 2026-12-16](#sentinel-guest-sizing--option-2-a-2026-12-16)).
-*Amended 2026-12-17:* the shipping-trace run is the exception at **1 vCPU and 8 GiB**
-(`-smp 1 -m 8G`,
-[Decision B03 → 3A](#sentinel-test-vm-capacity--option-e11-a-2026-12-16)). The other
+*Amended 2026-12-17:* the shipping-trace run is the exception at **1 vCPU and 4 GiB**
+(`-smp 1 -m 4G`,
+[Decision B03 → 3A and M2](#sentinel-test-vm-capacity--option-e11-a-2026-12-16)). The other
 qualification rows keep 4 vCPU, because they assert at least 2 CPUs after halving.
 *Amended 2026-12-14:* the earlier pin named systemd v258
 as PID 1, which matches no row of the closed

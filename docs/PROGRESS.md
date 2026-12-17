@@ -1,3 +1,62 @@
+## Docs Batch 76 — main `424fef6a4` (2026-12-17)
+
+**Step 5 round 2 on `4aa6c48664` passed all six runs but failed the product, code and ADR review; the five Wave 5 code PRs ([#1046](https://github.com/Dytschgo/arxcovo/pull/1046) to [#1050](https://github.com/Dytschgo/arxcovo/pull/1050)) are merged.** Last merged PR: [#1050](https://github.com/Dytschgo/arxcovo/pull/1050) (`424fef6a468f13dc637646b68b2f44dea55d4694`). Step 5 is **not signed off**, Step 6 stays closed and nothing has run on Sentinel. `known_issue_weight` is `76`, up from `73`: this docs PR adds three explicit P3 entries to the [ROADMAP](ROADMAP.md), and the `defaulted` count is unchanged at 52.
+
+**Hardware honesty:** Sentinel, KVM, fs-verity, cgroup2, `systemd`/`systemd-logind`, the live probe boot, the NR-A probe, the shipping trace, the installed service, P0 and writer-manager paths, `LH-07` and `LH-08` are all **unverified on real hardware**. Hosted CI and reviews give no installed-hardware credit.
+
+### Step 5 round 2
+
+Frozen commit `4aa6c48664078a83eaaf031d9669f210e9f0fcd9`. All six runs passed on attempt 1, with zero reruns.
+
+| Check | Run | Result |
+| --- | --- | --- |
+| Proof 1 | [`49976815649`](https://github.com/Dytschgo/arxcovo/actions/runs/49976815649) | PASS |
+| Proof 2 | [`49976820297`](https://github.com/Dytschgo/arxcovo/actions/runs/49976820297) | PASS |
+| Proof 3 | [`49976824123`](https://github.com/Dytschgo/arxcovo/actions/runs/49976824123) | PASS |
+| CI Linux release package | [`49976827898`](https://github.com/Dytschgo/arxcovo/actions/runs/49976827898) | PASS |
+| Main CI | [`49976757856`](https://github.com/Dytschgo/arxcovo/actions/runs/49976757856) | PASS |
+| Ratchet | [`49976757743`](https://github.com/Dytschgo/arxcovo/actions/runs/49976757743) | PASS |
+
+- **Security review** (Claude `claude-opus-5-5` high): **PASS**, 0 blockers. Its 3 minor notes are now P3 entries in the [ROADMAP](ROADMAP.md).
+- **Product, code and ADR review** (Codex `gpt-6.3-astra` high): **FAIL**, 8 blockers (`R2-01` to `R2-08`). 9 of the 10 round 1 blockers were resolved.
+
+### Owner decision (2026-12-17)
+
+- **M2** ([ADR 0101](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16), [runbook](sentinel-step6-runbook.md#33-run)): the `N-trace` guest is **1 vCPU / 4 GiB**, with `MemAvailable >= 20 GiB + measured emulator overhead` checked first. The 16 GiB owner reserve is unchanged and the TEST VM stays 4 vCPU / 4 GiB. `N-trace` fails closed on an out-of-memory event, a boot timeout or memory pressure: abort and memo, with no return to 8 GiB without the owner's approval. 4 GiB is first verified by the non-root `N-trace` run.
+
+### Merged PRs (merge order)
+
+Since Batch 75, [#1044](https://github.com/Dytschgo/arxcovo/pull/1044) (`babc595f2`, Batch 75 itself, Astra R1 PASS, `61839122172`) and [#1045](https://github.com/Dytschgo/arxcovo/pull/1045) (`4aa6c4866`, the shipping-trace idle wait that became the round 2 frozen commit, Opus R1 PASS, `61840422711`) merged. Wave 5 follows: each review is independent, in a separate thread and from the other model family, and no local Cargo build was run.
+
+| PR | Merge | Content | Builder | Reviewer and outcome | `agent-review` |
+| --- | --- | --- | --- | --- | --- |
+| [#1046](https://github.com/Dytschgo/arxcovo/pull/1046) | `ac2de5471` | W5-D: recognize the packaged shipping-trace producers and stage the S6-06 harness (`R2-01`, `R2-03`) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 PASS | `61844689429` |
+| [#1048](https://github.com/Dytschgo/arxcovo/pull/1048) | `1c2137727` | W5-C: bounded `N-closed` join and publication evidence (`R2-05`) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 PASS; merge-verify PASS | `61845530087` |
+| [#1047](https://github.com/Dytschgo/arxcovo/pull/1047) | `803513456` | W5-A: verify transferred mount IDs in the authenticated P0 namespace (`R2-02A`) | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high: R1 PASS; merge-verify PASS | `61846420716` |
+| [#1049](https://github.com/Dytschgo/arxcovo/pull/1049) | `6bd0a8d66` | W5-B: root-only Path A recovery signing and stage withdrawal (`R2-07A`, `R2-08A`), ADR 0101 addendum | Claude `claude-opus-5-5` high | Codex `gpt-6.3-astra` high: R1 FAIL (1, stdin bound), fix 1 of 3, R2 PASS; merge-verify PASS | `61847479642` |
+| [#1050](https://github.com/Dytschgo/arxcovo/pull/1050) | `424fef6a4` | W5-F: observe storage headroom outside `/srv/outer` (`R2-04A-1`) | Claude `claude-opus-5-5` high | Codex `gpt-6.3-astra` high: R1 FAIL (2, Btrfs inodes and `RawDir` `ENOENT`), fix 1 of 3, R2 PASS; merge-verify PASS | `61848383992` |
+
+- **#1046 also** passed [`linux-release-package.yml` run `49985187428`](https://github.com/Dytschgo/arxcovo/actions/runs/49985187428) on its branch.
+- **`R2-06`** (evidence order and cold-idle waits) is the [runbook](sentinel-step6-runbook.md) change in this docs PR, together with the sync to #1046 to #1050.
+- Whether the eight blockers are closed is for the round 3 review to judge.
+
+### Main CI
+
+- CI run [`49996698976`](https://github.com/Dytschgo/arxcovo/actions/runs/49996698976) on `424fef6a4` had not completed when this batch was written, so **no green main CI is claimed for the last merge**. The push Ratchet run [`49996698343`](https://github.com/Dytschgo/arxcovo/actions/runs/49996698343) on it succeeded.
+
+### Live-run and authorization accounting
+
+- **Decision 4 one-off Step 5 round:** spent on `4aa6c48664` (Proofs 1, 2 and 3, the CI release package and the dual-family review).
+- **Round 3 one-off grant** (Proofs 1, 2 and 3, the CI release package and the Opus security whole-path review): not spent.
+- **Shared auto-continue cap:** 2 of 3 used, **1 remaining** (untouched).
+
+### Next step
+
+1. Merge the Wave 5.1 Proof 2 role pin refresh, [#1051](https://github.com/Dytschgo/arxcovo/pull/1051) (branch `test/linux-paired-account-boots`, still a draft when this batch was written).
+2. **Astra round 3 whole-path review first**, on a candidate `main` SHA, before anything is frozen or spent.
+3. Only then freeze and use the round 3 grant: Proofs 1, 2 and 3, the CI release package and the Opus security whole-path review ([checklist](linux-test-step5-checklist.md)).
+4. Only after a Step 5 PASS: Step 6, the Sentinel [Path A runbook](sentinel-step6-runbook.md), one card at a time. **Unverified on real hardware.**
+
 ## Docs Batch 75 — main `095cb906d` (2026-12-17)
 
 **Wave 3 ([#1036](https://github.com/Dytschgo/arxcovo/pull/1036), [#1037](https://github.com/Dytschgo/arxcovo/pull/1037)), the first frozen Step 5 round on `7f73d881b` (voided), Dylan's 2026-12-17 decisions and all six Wave 4 stabilization PRs ([#1038](https://github.com/Dytschgo/arxcovo/pull/1038) to [#1043](https://github.com/Dytschgo/arxcovo/pull/1043)) are complete and merged.** Last merged PR: [#1043](https://github.com/Dytschgo/arxcovo/pull/1043) (`095cb906de21aa9ef93f7f946f705bae04c04615`). The fresh frozen `main` SHA will be created right after this docs-only PR merges. Step 5 whole-path re-qualification is **not yet opened or signed off**, and nothing has run on Sentinel. `known_issue_weight` is `73`, up from `72`: [#1038](https://github.com/Dytschgo/arxcovo/pull/1038) added one explicit P3 entry to the [ROADMAP](ROADMAP.md), and the `defaulted` count is unchanged at 52.
