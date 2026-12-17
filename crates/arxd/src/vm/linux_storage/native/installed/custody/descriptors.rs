@@ -35,7 +35,7 @@ use std::{
     num::NonZeroU64,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 pub(super) struct ObservedRoles {
@@ -43,6 +43,10 @@ pub(super) struct ObservedRoles {
     pub(super) roles: HeldRoles,
     pub(super) view: OwnedFd,
     view_identity: DirectoryIdentity,
+    /// P0-opened `[state, golden, guest asset anchor]`. A transferred descriptor
+    /// keeps its opener's mount, whose `STATX_MNT_ID_UNIQUE` the stage pins name.
+    /// The daemon's sandbox clones every mount and so can never reopen them.
+    guest: [OwnedFd; 3],
 }
 
 pub(super) struct Held {
@@ -64,11 +68,12 @@ struct ManagerDescriptors {
     state: OwnedFd,
     loop_device: OwnedFd,
     view: OwnedFd,
+    assets: OwnedFd,
     runtime: Option<OwnedFd>,
 }
 
 impl ManagerDescriptors {
-    /// The optional runtime descriptor follows the nine required roles.
+    /// The optional runtime descriptor follows the ten required roles.
     fn import(mut descriptors: Vec<OwnedFd>, has_runtime: bool) -> Result<Self, Closed> {
         let runtime = if has_runtime {
             Some(descriptors.pop().ok_or(Closed::Roles)?)
@@ -85,6 +90,7 @@ impl ManagerDescriptors {
             state,
             loop_device,
             view,
+            assets,
         ] = descriptors.try_into().map_err(|_| Closed::Roles)?;
         Ok(Self {
             workspace,
@@ -95,6 +101,7 @@ impl ManagerDescriptors {
             state,
             loop_device,
             view,
+            assets,
             runtime,
         })
     }
@@ -118,6 +125,7 @@ impl Held {
             state,
             loop_device,
             view,
+            assets,
         } = ManagerDescriptors::import(descriptors, runtime_name.is_some())?;
         for fd in [
             &workspace,
@@ -129,6 +137,7 @@ impl Held {
             &state,
             &loop_device,
             &view,
+            &assets,
         ]
         .into_iter()
         .chain(runtime.iter())
@@ -163,12 +172,22 @@ impl Held {
         check_directory(golden.as_fd(), &pins.golden_dir)?;
         check_directory(state.as_fd(), &pins.state_dir)?;
         check_directory(view.as_fd(), &pins.quota_view)?;
+        // The asset pin is in the guest profile. Each use rechecks all three.
+        require_read_only(assets.as_fd())?;
+        if FileType::from_raw_mode(fs::fstat(&assets).map_err(|_| Closed::Roles)?.st_mode)
+            != FileType::Directory
+        {
+            return Err(Closed::Roles);
+        }
+        let dup = |fd: &OwnedFd| fd.try_clone().map_err(|_| Closed::Roles);
+        let guest = [dup(&state)?, dup(&golden)?, assets];
         Ok(Self {
             descriptors: Arc::new(ObservedRoles {
                 workspace,
                 roles,
                 view,
                 view_identity: directory(&pins.quota_view),
+                guest,
             }),
             golden,
             state,
@@ -371,6 +390,20 @@ impl ObservedRoles {
     }
 }
 
+impl super::InstalledStorageCustody {
+    /// This incarnation's P0-held `[state, golden, guest asset anchor]`
+    /// directories. The guest records lane revalidates each against its pin.
+    pub(crate) fn guest_directories(&self) -> Result<[OwnedFd; 3]> {
+        guest_directories(&self.descriptors)
+    }
+}
+
+fn guest_directories(roles: &Weak<ObservedRoles>) -> Result<[OwnedFd; 3]> {
+    let roles = roles.upgrade().ok_or(UNCONFIRMED)?;
+    let [state, golden, assets] = &roles.guest;
+    Ok([state.try_clone()?, golden.try_clone()?, assets.try_clone()?])
+}
+
 pub(super) fn directory(pin: &DirectoryPins) -> DirectoryIdentity {
     let (mount, device, inode) = pin.identity;
     DirectoryIdentity {
@@ -479,23 +512,49 @@ mod tests {
                 .collect()
         };
         assert!(
-            ManagerDescriptors::import(descriptors(9), false)
+            ManagerDescriptors::import(descriptors(10), false)
                 .unwrap()
                 .runtime
                 .is_none()
         );
         assert!(
-            ManagerDescriptors::import(descriptors(10), true)
+            ManagerDescriptors::import(descriptors(11), true)
                 .unwrap()
                 .runtime
                 .is_some()
         );
-        for (count, runtime) in [(8, false), (9, true), (10, false), (11, true)] {
+        // The former nine-role shape (no asset anchor) is refused.
+        for (count, runtime) in [(9, false), (10, true), (11, false), (12, true)] {
             assert!(matches!(
                 ManagerDescriptors::import(descriptors(count), runtime),
                 Err(Closed::Roles)
             ));
         }
+    }
+
+    #[test]
+    fn asset_anchor_precedes_runtime_and_guest_directories_need_a_live_incarnation() {
+        let open = |path: &str| -> OwnedFd {
+            fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, fs::Mode::empty()).unwrap()
+        };
+        let inode = |fd: &OwnedFd| {
+            let st = fs::fstat(fd).unwrap();
+            (st.st_dev, st.st_ino)
+        };
+        for runtime in [false, true] {
+            let mut fds: Vec<_> = (0..9).map(|_| open("/")).collect();
+            fds.push(open("/proc"));
+            fds.extend(runtime.then(|| open("/dev")));
+            let held = ManagerDescriptors::import(fds, runtime).unwrap();
+            assert_eq!(inode(&held.assets), inode(&open("/proc")));
+            assert_eq!(
+                held.runtime.as_ref().map(inode),
+                runtime.then(|| inode(&open("/dev")))
+            );
+        }
+        // A dropped (or never qualified) incarnation hands out no directory.
+        // A restarted daemon re-acquires all three from its own P0 activation.
+        assert!(guest_directories(&Weak::new()).is_err());
     }
 
     #[test]
