@@ -977,7 +977,11 @@ ExecStart=!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ @GROUP_OPTIO
 
 For writer and observer, render `@GROUP_OPTION@` as one
 `--groups=<active_scope_gid>` argument. Their new private entries are
-`linux-test-writer-helper` and `linux-test-quota-observer`, respectively. The observer gets only the
+`linux-test-writer-helper` and `linux-test-quota-observer`, respectively. In the packaged
+observer unit (`arxcovo-linux-test-quota-observer.service`, `StandardInput=null`), `setpriv`
+execs `linux-test-observer-activation`, which then receives one end of a P0-created socketpair
+over the verified activation connection, duplicates it onto stdin and execs
+`linux-test-quota-observer` on the same PID. The observer gets only the
 enrolled read-only view, fenced from other writable views. Only the writer
 gets the writable anchor.
 
