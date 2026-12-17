@@ -14,6 +14,10 @@ FIELDS = ("arxd", "arxcovo_b1", "launch_closure", "environment",
 DOMAIN = b"arxcovo shipping credential history v1\0"
 SERVICE = b"/usr/local/libexec/arxcovo/arxd"
 MANAGERS = ((SERVICE, b"linux-test-p0-manager"), (SERVICE, b"linux-test-writer-manager"))
+# Both template units use fixed argv. No instance name is passed to arxd.
+HELPERS = ((SERVICE, b"linux-test-writer-provision"), (SERVICE, b"linux-test-writer-helper"),
+           (SERVICE, b"linux-test-observer-activation"))
+PRODUCERS = MANAGERS + HELPERS
 FLAG = b"--unit-abi=d2-2"
 ARGV = ((SERVICE, b"service", b"run", FLAG), (b"arxcovo-b1", FLAG),
         (b"arxd", b"b1-actor", FLAG))
