@@ -402,6 +402,8 @@ pub(crate) struct QualifierInputs(Qualify);
 
 impl QualifierInputs {
     /// Each attempt opens `journal()` afresh and reads `plan()` only after the journal opens.
+    /// The journal's capacity is the derived qualifier charge (ADR 0100 X05 addendum), so it
+    /// admits exactly one charged attempt at a time.
     pub(in crate::vm) fn new<J, F, P>(journal: F, plan: P) -> Self
     where
         J: JournalAuthority + 'static,
@@ -409,7 +411,8 @@ impl QualifierInputs {
         P: Fn() -> Result<Plan, Error> + Send + Sync + 'static,
     {
         Self(Arc::new(move |rpc, scope, directory, cutoff| {
-            let mut run = InstalledQualification::open(rpc, scope, journal(), directory, 1)?;
+            let capacity = qualifier_capacity().ok_or(Error::Invalid)?;
+            let mut run = InstalledQualification::open(rpc, scope, journal(), directory, capacity)?;
             run.qualify(plan()?, cutoff)
         }))
     }
@@ -425,11 +428,22 @@ impl QualifierInputs {
     }
 }
 
+/// The qualifier journal's charge capacity: the derived paused-qualifier charge.
+pub(in crate::vm) fn qualifier_capacity() -> Option<u64> {
+    crate::vm::linux_storage::native::installed::derived_budget().map(|budget| budget.charge_bytes)
+}
+
 /// The enrolled storage producers' qualifier custody: the installed writer's journal permit
 /// and the paused-qualifier plan read from the held asset anchors (a JSON `Plan`).
 pub(crate) trait QualifierCustody: Send + Sync {
     fn journal_permit(&self, directory: &Path) -> anyhow::Result<()>;
+    /// The current-writer exclusivity check alone, without a journal directory (ADR 0100 X05
+    /// addendum, X06 `permit`).
+    fn writer_permit(&self) -> anyhow::Result<()>;
     fn plan(&self) -> anyhow::Result<Vec<u8>>;
+    /// A fresh read-only descriptor of the held SeaBIOS file and its enrollment generation
+    /// (ADR 0100 X05 addendum, X06 `Media` role 7).
+    fn held_seabios(&self) -> anyhow::Result<(std::fs::File, u64)>;
 }
 /// The writer permit, checked by the producers' custody on every journal open.
 struct CustodyPermit(Arc<dyn QualifierCustody>);

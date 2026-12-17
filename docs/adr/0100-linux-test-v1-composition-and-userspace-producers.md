@@ -1151,8 +1151,10 @@ cancellation cannot satisfy a receipt lookup. Neither disposition certifies LH-0
   passes `StorageWriter::check` for its epoch.
 - `plan()` serializes a `linux_kvm_worker::Plan`
   (`vm/linux_kvm_worker.rs:173`). Its `qemu` and `bios` come from
-  `assets.qemu` and `assets.seabios`, held under `guest.asset_anchor` (B3), and
-  its `charge` and `limits` come from `designated_probe` and the workload.
+  `assets.qemu` and `assets.seabios`, held under `guest.asset_anchor` (B3).
+  Its `charge` and `limits` come from the staged `qualifier` record, defined in the
+  [2026-12-17 X05 addendum](#x05-addendum-2026-12-17-qualifier-plan-inputs).
+  `designated_probe` funds only the storage probe, never `Plan.charge`.
   `attempt`, `claim` and `challenge` are minted fresh on each call.
 
 **P1, store and storage custody (private helper channel, no actor socket).**
@@ -2252,3 +2254,80 @@ path, and the first VM boot, stay **unverified on real hardware** until
 Sentinel runs them under the owner's authorization. Risk R1 is resolved by
 owner decision R1-B. Sentinel must still confirm the `exclusive_operation`
 values and `MIN_EXCLOP_KERNEL` before TEST opens.
+
+## X05 addendum (2026-12-17): qualifier plan inputs
+
+> **Owner decision (2026-12-17).** The owner approved Option A together with A1.
+> The addendum adds no daemon privilege, grant, socket or sandbox change. The
+> service already holds every input it names.
+
+The superseded wording drew `Plan.charge` from `designated_probe`. That charge is
+the storage probe's disk bytes, which the stage bounds to 4096 B–1 MiB.
+`Plan::valid` requires `limits.memory + limits.swap <= charge`, and the worker
+journals `charge` against the qualifier's memory capacity. The paused qualifier
+launches with `-m 256M`, so no `designated_probe` value can fund it.
+
+**Staged `qualifier` record.** `HostRecord` gains a required
+`qualifier: { charge_bytes: u64, limits: { pids: u64, memory: u64, swap: u64 } }`
+with `deny_unknown_fields`. The stage refuses any record that fails these checks:
+`pids` and `memory` are nonzero, `swap` is `0`,
+`charge_bytes == memory + swap`, and `charge_bytes` fits `i64`.
+
+**Code-derived budget, exact match (A1).** Storage custody derives the
+expected record from the reviewed paused-qualifier argv (`KVM_PAUSED_ARGS`):
+
+- `memory` is the single `-m` value in bytes (256 MiB) plus a fixed
+  `QUALIFIER_OVERHEAD_BYTES` of 256 MiB, for 512 MiB. The overhead covers
+  QEMU's own process, its loaded closure and the SeaBIOS mapping.
+- `swap = 0`, because the qualifier leaf refuses any nonzero swap.
+- `pids` is a fixed `QUALIFIER_PIDS = 64`, which covers QEMU's main, vCPU, RCU
+  and I/O threads with headroom.
+- `charge_bytes = memory + swap`.
+
+`custody.qualifier()` refuses unless every staged field equals the derived
+value. TEST then stays closed at P3. Any drift in either the argv or the stage
+refuses rather than being reconciled. The service-side supervisor's journal
+capacity is the same derived `charge_bytes`, so it admits exactly one charged
+attempt at a time.
+
+**Held assets.** At P3, `custody.qualifier()` opens `guest.asset_anchor`
+read-only without following symlinks and requires its pinned directory
+identity. It opens `guest.leaves.qemu` and `guest.leaves.seabios` beneath the
+anchor without following symlinks or crossing a mount. It then requires each to
+be a single-link regular file whose size and full SHA-256 match `assets.qemu`
+or `assets.seabios`, and whose fs-verity digest matches the pinned
+`verity_sha256`. It holds both descriptors for the life of the qualifier.
+Each `Asset.file` is the held descriptor's `(st_dev, st_ino)`. Every `plan()`
+call rechecks the writer and the anchor identity. It also reopens both leaves
+by name and requires the held inodes. A substituted anchor or leaf refuses.
+
+**Generations.** `runtime_generation = firmware_generation =
+worker_generation = HostRecord.enrollment_generation`, which is nonzero. ADR
+0095 requires fresh enrollment and pins for an asset upgrade, so every upgrade
+moves all three. The actor's `AssetEnrollment` reports the same
+`enrollment_generation` for its runtime and firmware generations.
+
+**X06 companion additions (implemented by W7-A2).** These run on the existing
+authenticated actor-to-service request lane. They add no socket, grant or
+privilege. No database handle, directory descriptor or key crosses the lane.
+
+- A `permit` request: the current-writer exclusivity check. The service
+  answers it with `QualifierCustody::writer_permit`, which runs the same check
+  as `journal_permit` without the directory. It requires the following:
+  - This incarnation's published writer is current and unfenced, and its helper
+    and manager are live.
+  - The store's `linux_test_writer_v1` row names that writer's journal, boot,
+    binding and epoch.
+
+  The rest of `StorageWriter::check` still runs inside the writer helper
+  before every writer effect: invalidation, the enrollment binding and the
+  guard. A failed check there retires the published writer, so every later
+  permit refuses. Answering `permit` from inside the helper would need a new
+  writer-helper wire effect, which this addendum does not add.
+- `Media` role 7, `held_immutable(SeaBios)`: one read-only descriptor of the
+  held SeaBIOS file plus its `enrollment_generation`, within the existing
+  `MAX_FDS = 6`. `QualifierCustody::held_seabios` serves it. It rechecks the
+  writer and the held assets, then returns a fresh read-only descriptor of the
+  held inode.
+- `reconcile_anchors` and `release_anchors`, executed by the service's
+  custody authority.

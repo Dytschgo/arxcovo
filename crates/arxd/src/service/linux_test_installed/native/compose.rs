@@ -271,6 +271,7 @@ impl StagedRoute {
                 clock: effects.clock.clone(),
                 profile: self.deployment.stage().guest_profile(),
             },
+            qualifier: self.deployment.stage().qualifier_pins(),
             live,
             boot,
         };
@@ -365,6 +366,8 @@ struct P3Inputs<'a> {
     custody: Arc<crate::vm::linux_storage::native::installed::InstalledStorageCustody>,
     live: Arc<dyn LiveAuthorization>,
     guest: crate::vm::linux_installed::GuestInputs,
+    /// The staged QEMU and SeaBIOS pins, generation and budget the custody qualifier holds.
+    qualifier: crate::vm::linux_storage::native::installed::QualifierPins,
     boot: [u8; 16],
 }
 
@@ -385,7 +388,9 @@ impl P3Inputs<'_> {
         )?;
         let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
         let journal = guest_journal_server(session.invocation(), self.boot, Some(ledger), leaves);
-        let qualifier = self.custody.qualifier(&self.effects.qualifier_dir)?;
+        let qualifier = self
+            .custody
+            .qualifier(&self.effects.qualifier_dir, self.qualifier)?;
         P3::refresh(self.effects, journal, qualifier)
     }
 }

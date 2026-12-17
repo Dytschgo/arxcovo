@@ -1,4 +1,5 @@
-//! Required v2 guest asset, launcher and network pins.
+//! Required v2 guest asset, launcher and network pins, and the paused qualifier's staged
+//! charge and limits (ADR 0100 X05 addendum).
 #![forbid(unsafe_code)]
 
 use super::{custody::PinnedDirectory, profile::component};
@@ -57,6 +58,36 @@ impl Guest {
     }
 }
 
+/// The staged paused-qualifier charge and cgroup limits. Storage custody also requires them
+/// to equal the budget derived from the reviewed argv.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Qualifier {
+    charge_bytes: u64,
+    limits: QualifierLimits,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct QualifierLimits {
+    pids: u64,
+    memory: u64,
+    swap: u64,
+}
+
+impl Qualifier {
+    /// Nonzero tasks and memory, no swap, and a charge that is exactly memory plus swap and
+    /// fits the journal's signed charge.
+    pub(super) fn coherent(&self) -> bool {
+        let l = self.limits;
+        l.pids != 0
+            && l.memory != 0
+            && l.swap == 0
+            && l.memory.checked_add(l.swap) == Some(self.charge_bytes)
+            && i64::try_from(self.charge_bytes).is_ok()
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -110,6 +141,47 @@ impl super::super::PrivateStage {
             network: self.policy().1,
             closure: a.guest_closure.0,
             workload: (vcpus, ram, overhead),
+        }
+    }
+
+    /// The custody qualifier's stage inputs: the held asset anchor, the QEMU and SeaBIOS
+    /// leaves with their pins, the enrollment generation and the staged `qualifier` budget.
+    pub(in crate::service) fn qualifier_pins(
+        &self,
+    ) -> crate::vm::linux_storage::native::installed::QualifierPins {
+        use crate::vm::{
+            linux_storage::native::installed::{DirectoryPins, QualifierBudget, QualifierPins},
+            paths::ArtifactPin,
+        };
+        let guest = &self.0.host_pins.guest;
+        let a = &self.0.host_pins.assets;
+        let q = self.0.host_pins.qualifier;
+        let asset = |leaf: &str, pin: super::AssetPin| {
+            (
+                leaf.to_owned(),
+                ArtifactPin {
+                    size: pin.length,
+                    sha256: pin.sha256.0,
+                },
+                pin.verity_sha256.0,
+            )
+        };
+        QualifierPins {
+            #[cfg(test)]
+            test_measure: None,
+            asset_root: DirectoryPins {
+                path: guest.asset_anchor.path.clone().into(),
+                identity: guest.asset_anchor.directory.identity(),
+            },
+            qemu: asset(&guest.leaves.qemu, a.qemu),
+            seabios: asset(&guest.leaves.seabios, a.seabios),
+            enrollment_generation: self.0.host.1,
+            budget: QualifierBudget {
+                charge_bytes: q.charge_bytes,
+                pids: q.limits.pids,
+                memory: q.limits.memory,
+                swap: q.limits.swap,
+            },
         }
     }
 }

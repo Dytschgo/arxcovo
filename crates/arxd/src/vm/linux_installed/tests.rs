@@ -361,8 +361,14 @@ impl QualifierCustody for Custody {
         anyhow::ensure!(self.1, "writer lease lost");
         Ok(())
     }
+    fn writer_permit(&self) -> anyhow::Result<()> {
+        anyhow::bail!("unexpected writer permit")
+    }
     fn plan(&self) -> anyhow::Result<Vec<u8>> {
         Ok(b"{\"not\":\"a plan\"}".to_vec())
+    }
+    fn held_seabios(&self) -> anyhow::Result<(std::fs::File, u64)> {
+        anyhow::bail!("unexpected held SeaBIOS")
     }
 }
 

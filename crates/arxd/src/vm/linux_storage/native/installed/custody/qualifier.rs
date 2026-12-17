@@ -1,28 +1,122 @@
-//! The production `QualifierCustody` (ADR 0100 Step 3c-2, L1142–1152). Every journal permit
-//! re-checks the service's held `linux-test-qualifier` directory (name, inode and mount) and
-//! that this incarnation's current writer session still passes its store check; every plan
-//! is minted afresh (attempt, claim and challenge) from held qualifier assets.
+//! The production `QualifierCustody` (ADR 0100 Step 3c-2 and its 2026-12-17 X05 addendum).
 //!
-//! The `qemu` and `SeaBIOS` assets are B3 inputs held under the stage's guest asset anchor. Stage
-//! v3 custody pins carry no held asset digests or worker generations yet, so production
-//! custody holds no assets and `plan()` refuses (fail closed) until that custody exists;
-//! qualification then journals and spawns nothing. Linux paths are **unverified on real
-//! hardware**.
+//! Every journal permit rechecks the service's held `linux-test-qualifier` directory (name,
+//! inode and mount). It also rechecks that this incarnation's current writer session still
+//! passes its store check. The QEMU and SeaBIOS assets are held beneath the stage's
+//! `guest.asset_anchor` and verified against their pins (size, full SHA-256 and fs-verity).
+//! The charge and limits are the staged `qualifier` record, which must equal the budget
+//! derived from the reviewed paused-qualifier argv. All three generations are the stage's
+//! `enrollment_generation`. Every plan rechecks the writer and the held assets, then mints a
+//! fresh attempt, claim and challenge. Any mismatch refuses, so qualification journals and
+//! spawns nothing. Linux paths are **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
-use super::InstalledStorageCustody;
+use super::{InstalledStorageCustody, descriptors, pins::DirectoryPins};
 use crate::vm::{
     linux_installed::QualifierCustody,
     linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
-    linux_kvm_worker::{Asset, AttemptId, Limits, Plan},
+    linux_kvm_worker::{Asset, AttemptId, FileKey, Limits, Plan, component},
+    paths::ArtifactPin,
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags, openat, statx};
+use rustix::fs::{
+    AtFlags, FileType, Mode, OFlags, ResolveFlags, StatxFlags, fstat, openat, openat2, statx,
+};
 use std::{
     fs::File,
+    io::{Seek, SeekFrom},
+    os::fd::AsFd,
     path::{Path, PathBuf},
     sync::Weak,
 };
+
+/// Memory the paused-qualifier leaf allows above the guest RAM that its reviewed argv
+/// requests. It covers QEMU's own process, its loaded closure and the SeaBIOS mapping.
+pub(crate) const QUALIFIER_OVERHEAD_BYTES: u64 = 256 << 20;
+/// Tasks the paused-qualifier leaf allows: QEMU's main, vCPU, RCU and I/O threads with
+/// headroom.
+pub(crate) const QUALIFIER_PIDS: u64 = 64;
+/// The largest held QEMU and SeaBIOS images, as `Plan::valid` bounds them.
+const QEMU_MAX: u64 = 512 << 20;
+const BIOS_MAX: u64 = 16 << 20;
+const READ: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+
+/// The paused qualifier's charge and cgroup limits: either the staged `qualifier` record or the
+/// budget derived from the reviewed argv.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct QualifierBudget {
+    pub(crate) charge_bytes: u64,
+    pub(crate) pids: u64,
+    pub(crate) memory: u64,
+    pub(crate) swap: u64,
+}
+
+/// The budget derived from `KVM_PAUSED_ARGS`: its single `-m` guest RAM plus
+/// [`QUALIFIER_OVERHEAD_BYTES`], no swap, [`QUALIFIER_PIDS`] tasks and a charge of exactly
+/// memory plus swap. Returns `None` unless the argv names exactly one whole-MiB `-m` and the
+/// charge fits `i64`.
+pub(crate) fn derived_budget() -> Option<QualifierBudget> {
+    let args = crate::vm::qemu_args::KVM_PAUSED_ARGS;
+    let mut flags = args.iter().enumerate().filter(|(_, arg)| **arg == "-m");
+    let (at, _) = flags.next()?;
+    if flags.next().is_some() {
+        return None;
+    }
+    let mib = args.get(at + 1)?.strip_suffix('M')?;
+    if mib.is_empty() || !mib.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let memory = mib
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1 << 20)?
+        .checked_add(QUALIFIER_OVERHEAD_BYTES)?;
+    let swap = 0;
+    let charge_bytes = memory.checked_add(swap)?;
+    if i64::try_from(charge_bytes).is_err() {
+        return None;
+    }
+    Some(QualifierBudget {
+        charge_bytes,
+        pids: QUALIFIER_PIDS,
+        memory,
+        swap,
+    })
+}
+
+/// One stage-pinned qualifier asset: its leaf beneath the anchor, its full pin and its fs-verity
+/// digest.
+pub(crate) type AssetLeaf = (String, ArtifactPin, [u8; 32]);
+
+/// Stage-authenticated inputs of the production qualifier plan (ADR 0100 X05 addendum).
+pub(crate) struct QualifierPins {
+    /// Replaces the fs-verity measurement in tests, because hosted CI file systems lack it.
+    #[cfg(test)]
+    pub(crate) test_measure: Option<fn(&File) -> Option<[u8; 32]>>,
+    /// `guest.asset_anchor`.
+    pub(crate) asset_root: DirectoryPins,
+    /// `guest.leaves.qemu` with `assets.qemu`.
+    pub(crate) qemu: AssetLeaf,
+    /// `guest.leaves.seabios` with `assets.seabios`.
+    pub(crate) seabios: AssetLeaf,
+    /// `HostRecord.enrollment_generation`.
+    pub(crate) enrollment_generation: u64,
+    /// The staged `qualifier` record.
+    pub(crate) budget: QualifierBudget,
+}
+
+impl QualifierPins {
+    fn measure(&self, file: &File) -> Option<[u8; 32]> {
+        #[cfg(test)]
+        if let Some(measure) = self.test_measure {
+            return measure(file);
+        }
+        crate::vm::measure_verity(file)
+    }
+}
 
 /// `(mount, inode)` of a held directory.
 fn identity(directory: &File) -> Result<(u64, u64)> {
@@ -50,7 +144,104 @@ fn open_directory(path: &Path) -> Result<File> {
     Ok(openat(rustix::fs::CWD, path, flags, Mode::empty())?.into())
 }
 
-/// The held B3 qualifier assets and the designated probe's charge and limits a plan binds.
+/// The pinned asset anchor, opened read-only without following any symlink. It must have the
+/// pinned directory identity.
+fn open_anchor(pin: &DirectoryPins) -> Result<File> {
+    ensure!(
+        pin.path.is_absolute(),
+        "qualifier asset anchor must be absolute"
+    );
+    let anchor: File = openat2(
+        rustix::fs::CWD,
+        &pin.path,
+        READ | OFlags::DIRECTORY,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )?
+    .into();
+    descriptors::check_directory(anchor.as_fd(), pin)
+        .map_err(|_| anyhow!("qualifier asset anchor substituted"))?;
+    Ok(anchor)
+}
+
+/// `name`, one component beneath `anchor`, opened with `flags` as a single-link regular file.
+/// The open follows no symlink and crosses no mount. Returns the file and its
+/// `(st_dev, st_ino)`.
+fn open_leaf(anchor: &File, name: &str, flags: OFlags) -> Result<(File, FileKey)> {
+    ensure!(component(name), "qualifier asset leaf");
+    let how = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
+    let file: File = openat2(anchor, name, flags, Mode::empty(), how)?.into();
+    let st = fstat(&file)?;
+    ensure!(
+        FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+            && st.st_nlink == 1
+            && st.st_ino != 0,
+        "qualifier asset is not a single-link regular file"
+    );
+    Ok((
+        file,
+        FileKey {
+            device: st.st_dev,
+            inode: st.st_ino,
+        },
+    ))
+}
+
+/// One held qualifier asset, verified against its pins.
+struct HeldAsset {
+    name: String,
+    file: File,
+    asset: Asset,
+}
+
+impl HeldAsset {
+    fn hold(anchor: &File, leaf: &AssetLeaf, max: u64, pins: &QualifierPins) -> Result<Self> {
+        let (name, pin, verity) = leaf;
+        ensure!(
+            (1..=max).contains(&pin.size) && pin.sha256 != [0; 32] && *verity != [0; 32],
+            "qualifier asset pin"
+        );
+        let (file, key) = open_leaf(anchor, name, READ)?;
+        ensure!(
+            u64::try_from(fstat(&file)?.st_size).ok() == Some(pin.size),
+            "qualifier asset size"
+        );
+        ensure!(pin.verify(&file, max)?, "qualifier asset digest");
+        (&file).seek(SeekFrom::Start(0))?;
+        ensure!(
+            pins.measure(&file) == Some(*verity),
+            "qualifier asset fs-verity"
+        );
+        Ok(Self {
+            name: name.clone(),
+            file,
+            asset: Asset {
+                file: key,
+                size: pin.size,
+                sha256: pin.sha256,
+                verity_sha256: *verity,
+            },
+        })
+    }
+
+    /// The held descriptor is still the planned single-link inode of the planned size.
+    fn unchanged(&self) -> Result<()> {
+        let st = fstat(&self.file)?;
+        ensure!(
+            FileKey {
+                device: st.st_dev,
+                inode: st.st_ino,
+            } == self.asset.file
+                && st.st_nlink == 1
+                && u64::try_from(st.st_size).ok() == Some(self.asset.size),
+            "held qualifier asset changed"
+        );
+        Ok(())
+    }
+}
+
+/// The held B3 qualifier assets and the designated qualifier's charge and limits that a plan
+/// binds.
 #[derive(Clone)]
 pub(super) struct HeldPlanInputs {
     pub(super) qemu: Asset,
@@ -60,6 +251,71 @@ pub(super) struct HeldPlanInputs {
     pub(super) worker_generation: u64,
     pub(super) charge: u64,
     pub(super) limits: Limits,
+}
+
+/// The held asset anchor, both held assets and the plan inputs they produce.
+struct HeldAssets {
+    root: DirectoryPins,
+    anchor: File,
+    qemu: HeldAsset,
+    bios: HeldAsset,
+    inputs: HeldPlanInputs,
+}
+
+impl HeldAssets {
+    /// Holds and verifies the staged assets. Refuses unless the staged budget equals the
+    /// derived one and the enrollment generation is nonzero.
+    fn hold(pins: QualifierPins) -> Result<Self> {
+        let derived = derived_budget().context("paused-qualifier argv budget")?;
+        ensure!(
+            pins.budget == derived,
+            "staged qualifier budget differs from the reviewed paused-qualifier argv"
+        );
+        let generation = pins.enrollment_generation;
+        ensure!(generation != 0, "qualifier enrollment generation");
+        let anchor = open_anchor(&pins.asset_root)?;
+        let qemu = HeldAsset::hold(&anchor, &pins.qemu, QEMU_MAX, &pins)?;
+        let bios = HeldAsset::hold(&anchor, &pins.seabios, BIOS_MAX, &pins)?;
+        ensure!(
+            qemu.asset.file != bios.asset.file,
+            "QEMU and SeaBIOS are one file"
+        );
+        let inputs = HeldPlanInputs {
+            qemu: qemu.asset,
+            bios: bios.asset,
+            runtime_generation: generation,
+            firmware_generation: generation,
+            worker_generation: generation,
+            charge: derived.charge_bytes,
+            limits: Limits {
+                pids: derived.pids,
+                memory: derived.memory,
+                swap: derived.swap,
+            },
+        };
+        Ok(Self {
+            root: pins.asset_root,
+            anchor,
+            qemu,
+            bios,
+            inputs,
+        })
+    }
+
+    /// Rechecks three things. The held anchor keeps its pinned identity. The named anchor is
+    /// that same directory. Each named leaf is still its held, unchanged inode.
+    fn recheck(&self) -> Result<File> {
+        descriptors::check_directory(self.anchor.as_fd(), &self.root)
+            .map_err(|_| anyhow!("held qualifier asset anchor changed"))?;
+        let named = open_anchor(&self.root)?;
+        for held in [&self.qemu, &self.bios] {
+            held.unchanged()?;
+            let path = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            let (_, key) = open_leaf(&named, &held.name, path)?;
+            ensure!(key == held.asset.file, "qualifier asset substituted");
+        }
+        Ok(named)
+    }
 }
 
 /// A fresh nonzero token.
@@ -88,35 +344,30 @@ pub(super) fn mint(held: &HeldPlanInputs) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&plan)?)
 }
 
-/// The service's qualifier custody over one held directory and one P1 writer incarnation.
+/// The service's qualifier custody over one held directory, one P1 writer incarnation and the
+/// held qualifier assets.
 pub(super) struct CustodyQualifier {
     custody: Weak<InstalledStorageCustody>,
     path: PathBuf,
     held: File,
     identity: (u64, u64),
     writer: [u8; 32],
-    assets: Option<HeldPlanInputs>,
+    assets: HeldAssets,
 }
 
 impl CustodyQualifier {
-    /// Holds `directory` for `custody`'s P1 `writer`. Production custody holds no qualifier
-    /// assets yet (B3), so its plans refuse.
+    /// The production constructor. Holds `directory` for `custody`'s P1 `writer` and the
+    /// staged QEMU and SeaBIOS assets for its plans. Refuses on any unverified pin or a
+    /// staged budget that differs from the derived one.
     pub(super) fn hold(
         custody: Weak<InstalledStorageCustody>,
         directory: &Path,
         writer: [u8; 32],
-    ) -> Result<Self> {
-        Self::with_assets(custody, directory, writer, None)
-    }
-
-    pub(super) fn with_assets(
-        custody: Weak<InstalledStorageCustody>,
-        directory: &Path,
-        writer: [u8; 32],
-        assets: Option<HeldPlanInputs>,
+        pins: QualifierPins,
     ) -> Result<Self> {
         let held = open_directory(directory)?;
         let identity = identity(&held)?;
+        let assets = HeldAssets::hold(pins)?;
         Ok(Self {
             custody,
             path: directory.to_path_buf(),
@@ -127,7 +378,7 @@ impl CustodyQualifier {
         })
     }
 
-    /// The named directory is still the held one, and the held one unchanged.
+    /// The named directory is still the held one, and the held one is unchanged.
     fn directory(&self, directory: &Path) -> Result<()> {
         ensure!(directory == self.path, "not the held qualifier directory");
         let named = open_directory(directory)?;
@@ -137,27 +388,40 @@ impl CustodyQualifier {
         );
         Ok(())
     }
-}
 
-impl QualifierCustody for CustodyQualifier {
-    fn journal_permit(&self, directory: &Path) -> Result<()> {
-        self.directory(directory)?;
+    /// This incarnation's custody is live and its current writer session passes its store
+    /// check.
+    fn current_writer(&self) -> Result<()> {
         self.custody
             .upgrade()
             .context("storage custody retired")?
             .current_writer(self.writer)
     }
+}
+
+impl QualifierCustody for CustodyQualifier {
+    fn journal_permit(&self, directory: &Path) -> Result<()> {
+        self.directory(directory)?;
+        self.current_writer()
+    }
+
+    fn writer_permit(&self) -> Result<()> {
+        self.current_writer()
+    }
 
     fn plan(&self) -> Result<Vec<u8>> {
-        let held = self
-            .assets
-            .as_ref()
-            .context("qualifier assets are not held in custody until B3")?;
-        self.custody
-            .upgrade()
-            .context("storage custody retired")?
-            .current_writer(self.writer)?;
-        mint(held)
+        self.current_writer()?;
+        self.assets.recheck()?;
+        mint(&self.assets.inputs)
+    }
+
+    fn held_seabios(&self) -> Result<(File, u64)> {
+        self.current_writer()?;
+        let named = self.assets.recheck()?;
+        let bios = &self.assets.bios;
+        let (file, key) = open_leaf(&named, &bios.name, READ)?;
+        ensure!(key == bios.asset.file, "qualifier asset substituted");
+        Ok((file, self.assets.inputs.firmware_generation))
     }
 }
 

@@ -185,7 +185,9 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    fn valid(&self) -> bool {
+    /// The supervisor's admission predicate for a plan. Storage custody's tests assert it
+    /// directly on the plans that custody mints.
+    pub(super) fn valid(&self) -> bool {
         self.attempt.0 != [0; 16]
             && self.claim != [0; 16]
             && self.limits.pids > 0

@@ -161,6 +161,7 @@ No private key belongs in a template, command line, log or deployment record.
 | `storage.{quota,probe}_{bytes,objects}` | nonzero; each probe below its quota |
 | `storage_profile`, `workload` | the staged role, quota and workload pins in the stage profile schema |
 | `custody`, `guest` | required v2 objects defined in [ADR 0100's private-stage pins](../../../docs/adr/0100-linux-test-v1-composition-and-userspace-producers.md#private-stage-pins-step-3c-1) |
+| `qualifier` | required `{charge_bytes, limits: {pids, memory, swap}}` with no unknown fields. `pids` and `memory` are nonzero, `swap` is `0` and `charge_bytes == memory + swap`. Storage custody refuses unless every value equals the budget derived from the reviewed paused-qualifier argv: `charge_bytes` and `memory` `536870912` (`-m 256M` plus 256 MiB overhead), `pids` `64` and `swap` `0`. See the [ADR 0100 X05 addendum](../../../docs/adr/0100-linux-test-v1-composition-and-userspace-producers.md#x05-addendum-2026-12-17-qualifier-plan-inputs) |
 | `policy.{workload,network,hierarchy}` | 32-byte hex |
 
 ### PublisherPin
