@@ -311,8 +311,8 @@ pub(super) fn assert_pins(got: &Stage) {
         ([0xa9; 32], [0xaa; 32])
     );
     assert!(publisher.valid());
-    assert_eq!(p0_manager.values(), ([ARXD; 32], 16));
-    assert_eq!(writer_manager.values(), ([ARXD; 32], 32));
+    assert_eq!(p0_manager.values(), ([ARXD; 32], 0x80005));
+    assert_eq!(writer_manager.values(), ([ARXD; 32], 0x80004));
     assert_eq!(hex::encode(launch_closure.0), closure_hex(B1, ARXD));
     assert_golden(golden);
     assert_eq!(

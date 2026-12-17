@@ -9,6 +9,7 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use std::{
     io::{ErrorKind, Read},
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket},
+    os::fd::OwnedFd,
     process::{Command, Stdio},
 };
 
@@ -22,27 +23,54 @@ fn empty(text: &str) -> bool {
     values.next() == Some("0") && values.next().is_none()
 }
 
+/// The delegated workload parent is idle. After handover `actor/workloads` is `0711` and
+/// owned by the installing owner, while the publisher runs as root with an empty bounding set,
+/// so the directory is only searchable: it is held `O_PATH` (search permission only, no new
+/// capability), and `cgroup.events` is opened beneath it with no symlink or mount crossing.
+/// The cgroup2 check runs on the opened `cgroup.events` descriptor, so `CGROUP2_SUPER_MAGIC`
+/// is verified directly on the file being read.
 fn quiet() -> bool {
+    quiet_at(WORKLOADS, &|st| st.f_type == libc::CGROUP2_SUPER_MAGIC)
+}
+
+fn quiet_at(path: &str, cgroup2: &dyn Fn(&fs::StatFs) -> bool) -> bool {
     let dir = fs::openat2(
         fs::CWD,
-        WORKLOADS,
-        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     );
     match dir {
-        Ok(held) => {
-            let held = File::from(held);
-            fs::fstatfs(&held).is_ok_and(|st| st.f_type == libc::CGROUP2_SUPER_MAGIC)
-                && crate::vm::linux_installed::read_at(&held, "cgroup.events")
-                    .is_ok_and(|s| empty(&s))
-        }
+        Ok(held) => events(&held, cgroup2).is_some_and(|s| empty(&s)),
         Err(rustix::io::Errno::NOENT) => File::open("/sys/fs/cgroup")
             .ok()
             .and_then(|f| fs::fstatfs(f).ok())
             .is_some_and(|s| s.f_type == libc::CGROUP2_SUPER_MAGIC),
         Err(_) => false,
     }
+}
+
+/// Bounded `cgroup.events` text read beneath a held (possibly `O_PATH`) directory, only when
+/// the opened file itself is on cgroup2.
+fn events(dir: &OwnedFd, cgroup2: &dyn Fn(&fs::StatFs) -> bool) -> Option<String> {
+    const MAX: u64 = 4096;
+    let file = File::from(
+        fs::openat2(
+            dir,
+            "cgroup.events",
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+        .ok()?,
+    );
+    if !fs::fstatfs(&file).is_ok_and(|st| cgroup2(&st)) {
+        return None;
+    }
+    let mut text = String::new();
+    (&file).take(MAX + 1).read_to_string(&mut text).ok()?;
+    (u64::try_from(text.len()).ok()? <= MAX).then_some(text)
 }
 
 fn enough(kib: Option<u64>) -> bool {
@@ -313,6 +341,68 @@ mod tests {
             || s.contains("snapshot")
             || s.contains("qmp")));
     }
+    /// The probe reads the events file of a directory it can only search, checks the file
+    /// system of the opened events file itself, and
+    /// refuses a symlinked parent, a symlinked events file and a wrong file system.
+    #[test]
+    fn quiet_reads_events_beneath_a_search_only_parent() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        // The probe resolves without any symlink, so start from the canonical path.
+        let root = temp.path().canonicalize().unwrap();
+        let magic = fs::statfs(root.as_path()).unwrap().f_type;
+        let same = |st: &fs::StatFs| st.f_type == magic;
+        let other = |st: &fs::StatFs| st.f_type != magic;
+        let parent = root.join("workloads");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(parent.join("00ff")).unwrap();
+        let events = parent.join("cgroup.events");
+        std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+        std::fs::set_permissions(&events, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let path = parent.to_str().unwrap();
+        for mode in [0o711, 0o311, 0o111] {
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+            if mode == 0o111 {
+                // Unprivileged, the old `O_RDONLY | O_DIRECTORY` open is exactly the refusal.
+                let listing = fs::openat2(
+                    fs::CWD,
+                    path,
+                    OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::NO_SYMLINKS,
+                );
+                if !rustix::process::geteuid().is_root() {
+                    assert_eq!(listing.err(), Some(rustix::io::Errno::ACCESS));
+                }
+            }
+            assert!(quiet_at(path, &same), "{mode:o}");
+            assert!(!quiet_at(path, &other), "{mode:o}");
+        }
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o711)).unwrap();
+        std::fs::set_permissions(&events, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        assert!(!quiet_at(path, &same));
+        std::fs::write(&events, "x".repeat(5000)).unwrap();
+        assert!(!quiet_at(path, &same));
+        // A symlinked events file and a symlinked parent both refuse.
+        std::fs::remove_file(&events).unwrap();
+        let real = root.join("real.events");
+        std::fs::write(&real, "populated 0\n").unwrap();
+        symlink(&real, &events).unwrap();
+        assert!(!quiet_at(path, &same));
+        let link = root.join("link");
+        let held = root.join("held");
+        std::fs::create_dir(&held).unwrap();
+        std::fs::write(held.join("cgroup.events"), "populated 0\n").unwrap();
+        assert!(quiet_at(held.to_str().unwrap(), &same));
+        symlink(&held, &link).unwrap();
+        assert!(!quiet_at(link.to_str().unwrap(), &same));
+        // A missing events file beneath a present parent is not quiet.
+        std::fs::remove_file(held.join("cgroup.events")).unwrap();
+        assert!(!quiet_at(held.to_str().unwrap(), &same));
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
     fn any_resolver_datagram_fails_even_if_empty() {
         assert!(resolver_valid("127.0.0.55:53".parse().unwrap()));
