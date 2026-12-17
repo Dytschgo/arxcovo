@@ -369,6 +369,12 @@ fn released_clone_reopens_through_the_queue_without_holding_sqlite() -> Result<(
     files[1].set_len(1)?;
     assert!(snapshot.check_files(&committed, &files).is_err());
     files[1].set_len(committed.pair[1].pin.size)?;
+    // Scoped threads may borrow only what outlives the scope.
+    let seed = identity(&File::open(dir.path().join("seed"))?)?;
+    let seed = FileIdentity {
+        volume: seed.volume,
+        file: seed.file,
+    };
     thread::scope(|threads| -> Result<()> {
         let mut custody = custody;
         let peer = threads.spawn(|| {
@@ -403,11 +409,6 @@ fn released_clone_reopens_through_the_queue_without_holding_sqlite() -> Result<(
             |_| Ok(()),
             || Ok(link),
         )?;
-        let seed = identity(&File::open(dir.path().join("seed"))?)?;
-        let seed = FileIdentity {
-            volume: seed.volume,
-            file: seed.file,
-        };
         let client = threads.spawn(|| restart(&setup, facade, &committed, seed));
         custody.serve_requests(session, None, &queue)?;
         custody
