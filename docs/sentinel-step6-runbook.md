@@ -1165,8 +1165,14 @@ besides it. The ext4 filesystem must have **at least 50 GiB free plus the claim*
 4. `mkfs.ext4` with `nodiscard` (the default discard would punch holes) and the **quota**
    and **verity** features, with group quota;
 5. mount `nodev,nosuid,noexec,nodiscard,grpquota`; set the workspace root to the
-   installing owner and primary group, mode `0700`; create the claim anchor `root:<claim-gid>`,
-   mode `02770`;
+   installing owner and primary group, mode `0700`; directly under it create **two** claim
+   anchor directories, one for the VM scope (`storage_profile.scope`, directory name
+   `storage_profile.roles.anchor`) and one for the designated-probe scope
+   (`custody.designated_probe.scope`), each `root:<that scope's claim gid>`, mode `02770`.
+   The two scopes need distinct IDs, GIDs, anchor identities and directory names, and
+   neither GID is the owner's primary group. Set the quota limits for **each** group, and
+   measure **both** anchors: they are the `vm` and `probe` entries of the
+   [writer manifest](#writer-manifest) descriptor;
 6. **after formatting**, recheck NOCOW and complete allocation;
 7. enable fs-verity on the golden disk **before** its filesystem is mounted read-only; the
    golden directory sits on an ext4 filesystem with the verity feature, mounted
@@ -1180,9 +1186,9 @@ besides it. The ext4 filesystem must have **at least 50 GiB free plus the claim*
 | ext4 features | Workspace: actual `quota` (with a group quota inode) and `verity`; golden: `verity` | `dumpe2fs -h` |
 | Workspace mount | `nodev,nosuid,noexec`, `grpquota`, no `discard`, no `noquota` | `findmnt`, `quotaon -p` |
 | Quota view | Separate read-only mount of the same device, `nodev,nosuid,noexec`, `grpquota` | `findmnt -o ID,MAJ:MIN,OPTIONS` |
-| Quota limits | Group accounting and enforcement on; block and inode hard limits equal the staged `quota_bytes` and `quota_objects`; soft limits 0 or equal | quota report |
+| Quota limits | Group accounting and enforcement on; for **each** of the VM and probe claim groups, block and inode hard limits equal the staged `quota_bytes` and `quota_objects`; soft limits 0 or equal | quota report, one row per group |
 | Golden media | `<hex id>.disk` with the pinned size and measured fs-verity; VARS with its pinned size and SHA-256 | `fsverity measure`, `sha256sum` |
-| Ownership | Workspace root and anchor as in step 5; outer root as in the outline | `stat`, `getfacl -n` |
+| Ownership | Workspace root and **both** claim anchors as in step 5; outer root as in the outline | `stat`, `getfacl -n` |
 
 #### Trim preflight
 
@@ -1405,15 +1411,22 @@ Neither anchor lives inside `/srv/outer`, which holds **exactly the two images**
 | Workspace | Plain empty directory `/srv/test/guest-observe`. **Do not mount it on the host:** the `ext4_mount` check would refuse an alias | `arxcovo-guest-publisher.service` binds it read-only as `/srv/arxcovo-guest-observe/workspace` |
 
 **Precondition:** `/srv/outer` is the dedicated subvolume mount that
-[S6-05](#s6-05--provision-the-test-storage-volume) pinned. The first two lines below
-must both succeed before anything is written; if either fails, stop and report. With
-`FSROOT` `/`, the sibling subvolume would appear inside `/srv/outer`.
+[S6-05](#s6-05--provision-the-test-storage-volume) pinned. The `fsroot` checks below must
+pass before anything is written; if one fails, stop and report. With `FSROOT` `/`, the
+sibling subvolume would appear inside `/srv/outer`.
 
 Host setup:
 
 ```sh
+(
 set -euo pipefail
 refuse() { echo "refuse: $*" >&2; exit 75; }
+mount_id() {  # ID of the one mount that contains $1
+  local id
+  id="$(findmnt -rn -o ID -T "$1")" || return 1
+  [[ $id =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$id"
+}
 top=/run/arxcovo-s608-top
 sub=$top/@arxcovo-guest-observe
 anchor=/srv/arxcovo-guest-observe
@@ -1428,29 +1441,58 @@ dev=${src%%\[*}
 for p in "$top" "$anchor" "$workspace"; do
   if [ -e "$p" ] || [ -L "$p" ]; then refuse "exists: $p"; fi
 done
+run_mnt="$(mount_id /run)" || refuse run-mount
 
+created=0 mounted=0 dir_id="" mnt_id=""
 cleanup() {
   status=$?
-  if findmnt -M "$top" >/dev/null 2>&1; then
-    umount "$top" || echo "left mounted: $top" >&2
+  set +e
+  if [ "$mounted" = 1 ]; then
+    now="$(findmnt -M "$top" -no ID)"
+    if [ $? -eq 0 ] && [ -n "$mnt_id" ] && [ "$now" = "$mnt_id" ]; then
+      if umount "$top"; then mounted=0; else echo "left mounted: $top" >&2; fi
+    else
+      echo "left for inspection, mount identity not confirmed: $top" >&2
+    fi
   fi
-  if [ -d "$top" ]; then rmdir "$top" || echo "left: $top" >&2; fi
+  if [ "$created" = 1 ] && [ "$mounted" = 0 ]; then
+    now="$(stat -c %d:%i "$top")"
+    if [ $? -eq 0 ] && [ -n "$dir_id" ] && [ "$now" = "$dir_id" ]; then
+      if rmdir "$top"; then created=0; else echo "left: $top" >&2; fi
+    else
+      echo "left for inspection, directory identity not confirmed: $top" >&2
+    fi
+  fi
   if [ "$status" -ne 0 ]; then echo "failed: inspect the objects this card created" >&2; fi
+  exit "$status"
 }
 trap cleanup EXIT
 
 mkdir -m 0700 "$top" || refuse mkdir-top
+created=1
+dir_id="$(stat -c %d:%i "$top")" || refuse top-directory-identity
 mount -t btrfs -o subvolid=5,nodev,nosuid,noexec "$dev" "$top" || refuse mount-top
-top_root="$(findmnt -M "$top" -no FSROOT)" || refuse top-identity
+mounted=1
+mnt_id="$(findmnt -M "$top" -no ID)" || refuse top-mount-identity
+[[ $mnt_id =~ ^[0-9]+$ ]] || refuse top-mount-ambiguous
+[ "$mnt_id" != "$run_mnt" ] || refuse top-not-mounted
+top_root="$(findmnt -M "$top" -no FSROOT)" || refuse top-fsroot
 [ "$top_root" = / ] || refuse top-root
 if [ -e "$sub" ] || [ -L "$sub" ]; then refuse "exists: $sub"; fi
 btrfs subvolume create "$sub" || refuse create
 chown 0:0 "$sub" || refuse chown
 chmod 0555 "$sub" || refuse chmod
 btrfs property set -ts "$sub" ro true || refuse read-only
+now="$(findmnt -M "$top" -no ID)" || refuse top-mount-identity
+[ "$now" = "$mnt_id" ] || refuse top-mount-changed
 umount "$top" || refuse umount-top
-if findmnt -M "$top" >/dev/null 2>&1; then refuse still-mounted; fi
+mounted=0
+now="$(mount_id "$top")" || refuse top-lookup
+[ "$now" = "$run_mnt" ] || refuse still-mounted
+now="$(stat -c %d:%i "$top")" || refuse top-directory-identity
+[ "$now" = "$dir_id" ] || refuse top-directory-changed
 rmdir "$top" || refuse rmdir-top
+created=0
 [ ! -e "$top" ] || refuse top-remains
 
 install -d -o0 -g0 -m0555 "$anchor" || refuse mkdir-anchor
@@ -1460,21 +1502,27 @@ outer_root="$(findmnt -M "$anchor/outer" -no FSROOT)" || refuse outer-identity
 [ "$outer_root" = /@arxcovo-guest-observe ] || refuse outer-root
 # persist the outer mount through fstab or a mount unit
 install -d -o0 -g0 -m0555 "$workspace" || refuse mkdir-workspace   # plain directory; do NOT mount it on the host
-if findmnt -M "$workspace" >/dev/null 2>&1; then refuse workspace-mounted; fi
+test_mnt="$(mount_id /srv/test)" || refuse test-mount
+now="$(mount_id "$workspace")" || refuse workspace-lookup
+[ "$now" = "$test_mnt" ] || refuse workspace-mounted
+)
 ```
 
-The script exits non-zero at the first failure. Cleanup removes only the temporary
-top-level mount; a created subvolume, directory or anchor mount stays for review. Each
-command is checked on its own because, under `set -e`, a failure before the last `&&` of
-a list does not stop the script.
+The setup runs in a subshell so that its `EXIT` trap never replaces the
+[card envelope's](#12-rules-for-every-root-step) trap: a failure exits the subshell
+non-zero, `set -e` then ends the card with that status, and the envelope still compares
+`sudoers.d`. Do not put the subshell behind `||`, `&&` or `if`, which would turn off
+`set -e` inside it. Cleanup releases only what this run created, and only while the
+recorded mount ID and directory identity still match; anything else stays for inspection,
+as do a created subvolume, directory or anchor mount. Mount absence is proved by looking up
+the **containing** mount and comparing its ID, so a failed or ambiguous `findmnt` refuses.
 
 **Host checks, during S6-08:**
 
 ```sh
 for p in /srv/arxcovo-guest-observe/outer /srv/test/guest-observe; do
   stat -c '%n %i %u:%g %a' "$p" || { echo refuse; exit 75; }
-  listing="$(ls -A "$p")" || { echo refuse; exit 75; }
-  [ -z "$listing" ] || { echo refuse; exit 75; }
+  python3 -I -c 'import os, sys; sys.exit(0 if next(os.scandir(sys.argv[1]), None) is None else 1)' "$p" || { echo "refuse: anchor not empty or unreadable"; exit 75; }
 done
 findmnt -no UUID,FSROOT,OPTIONS /srv/arxcovo-guest-observe/outer
 python3 -c 'import os
@@ -1576,8 +1624,10 @@ publishes the preparation.
   `/etc/arxcovo/linux-test-input`. It publishes the five `0600 root:root` siblings, the
   preparation last
   ([`install.rs`](../crates/arxd/src/service/native/linux_test_selection/stage/install.rs)).
-- **Inputs and responsibility:** the installer generates **only the nonce**, and binds the
-  release, candidate, preimage, boot and invocation. The **transaction ID and both
+- **Inputs and responsibility:** the preparation's **only installer-generated random
+  value is the nonce** (a first installation also creates the recovery seed,
+  `/etc/arxcovo/linux-test-recovery.seed`). The installer also binds the release, candidate,
+  preimage, boot and invocation. The **transaction ID and both
   deadlines come from the reviewed inputs**, and the preparation transaction must equal the
   release record's.
 - **Freshness:** **every** install and restage, including S6-12 and the S6-14 rollback,
