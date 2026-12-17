@@ -11,7 +11,7 @@ mod journal;
 pub(crate) use journal::QualificationGuard;
 pub(crate) use journal::QualificationRun;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::{
     InstalledLinuxSelection, IntakeBinding, SelectionSnapshot, SelectionWriteGuard,
