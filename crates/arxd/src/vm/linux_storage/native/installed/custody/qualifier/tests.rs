@@ -3,10 +3,11 @@
 //! Both refuse before P1. A journal permit needs the held directory and the current writer of
 //! this P1 incarnation. Turnover, withdrawal, a stale store row and a retired custody all
 //! refuse. Every qualifier here goes through the production constructor
-//! (`InstalledStorageCustody::qualifier` and `CustodyQualifier::hold`) over real held files.
-//! Only the fs-verity measurement is replaced, because hosted CI file systems lack it. The
-//! cases cover positive qualification, stale-writer refusal, interrupted recovery, release,
-//! budget drift and asset substitution.
+//! (`InstalledStorageCustody::qualifier_with_anchor` and `CustodyQualifier::hold`) over real
+//! held files, with the fixture's held asset anchor standing in for P0's. Only the fs-verity
+//! measurement is replaced, because hosted CI file systems lack it. The cases cover positive
+//! qualification, stale-writer refusal, interrupted recovery, release, budget drift, the held
+//! anchor's pin and asset substitution.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -184,17 +185,32 @@ impl Fx {
         pins(self.assets.path())
     }
 
+    /// The fixture's stand-in for P0's held asset anchor descriptor.
+    fn anchor(&self) -> OwnedFd {
+        File::open(self.assets.path()).unwrap().into()
+    }
+
     fn qualifier(&self) -> Arc<dyn QualifierCustody> {
         self.custody
-            .qualifier(self.directory.path(), self.pins())
+            .qualifier_with_anchor(self.directory.path(), self.anchor(), self.pins())
             .unwrap()
     }
 
     fn hold(&self, writer: [u8; 32], pins: QualifierPins) -> Result<CustodyQualifier> {
+        self.hold_beneath(writer, self.anchor(), pins)
+    }
+
+    fn hold_beneath(
+        &self,
+        writer: [u8; 32],
+        anchor: OwnedFd,
+        pins: QualifierPins,
+    ) -> Result<CustodyQualifier> {
         CustodyQualifier::hold(
             Arc::downgrade(&self.custody),
             self.directory.path(),
             writer,
+            anchor,
             pins,
         )
     }
@@ -210,12 +226,25 @@ fn unbound() -> InstalledStorageCustody {
     }
 }
 
+/// Writer grants refuse before P1. The qualifier also refuses before P0, because it holds the
+/// assets only beneath a duplicate of P0's held anchor.
 #[test]
-fn qualifier_and_writer_grants_refuse_before_p1() {
+fn qualifier_and_writer_grants_refuse_before_p0_and_p1() {
     let custody = Arc::new(unbound());
     let fx = Fx::bound();
-    assert!(custody.qualifier(fx.directory.path(), fx.pins()).is_err());
+    let directory = fx.directory.path();
+    assert!(custody.qualifier(directory, fx.pins()).is_err());
+    assert!(
+        custody
+            .qualifier_with_anchor(directory, fx.anchor(), fx.pins())
+            .is_err(),
+        "before P1"
+    );
     assert!(custody.writer_grants().is_err());
+    assert!(
+        fx.custody.qualifier(directory, fx.pins()).is_err(),
+        "a P1 custody without P0's held anchor"
+    );
 }
 
 #[test]
@@ -358,6 +387,7 @@ fn a_released_custody_refuses_and_dropping_the_qualifier_releases_its_assets() {
         std::sync::Weak::new(),
         fx.directory.path(),
         [1; 32],
+        fx.anchor(),
         fx.pins(),
     )
     .unwrap();
@@ -442,7 +472,7 @@ fn a_staged_budget_that_differs_from_the_reviewed_argv_refuses() {
         pins.budget = budget;
         let error = fx
             .custody
-            .qualifier(fx.directory.path(), pins)
+            .qualifier_with_anchor(fx.directory.path(), fx.anchor(), pins)
             .err()
             .unwrap_or_else(|| panic!("{case}: a drifted budget must refuse"));
         assert!(
@@ -456,8 +486,7 @@ fn a_staged_budget_that_differs_from_the_reviewed_argv_refuses() {
 /// One edit that makes otherwise valid stage pins unverifiable.
 type PinEdit = fn(&mut QualifierPins);
 
-/// Any unverified pin refuses at construction. A leaf substituted after construction refuses
-/// every plan until the held inode is named again.
+/// Any unverified pin refuses at construction.
 #[test]
 fn mismatched_or_substituted_assets_refuse() {
     let fx = Fx::bound();
@@ -487,8 +516,89 @@ fn mismatched_or_substituted_assets_refuse() {
     std::fs::hard_link(root.join(BIOS), root.join("second.bin")).unwrap();
     assert!(fx.hold([1; 32], fx.pins()).is_err(), "a second link");
     std::fs::remove_file(root.join("second.bin")).unwrap();
+    fx.qualifier().plan().unwrap();
+}
 
+/// Regression (R1 P1): `arxd` reopens the pinned anchor path in its own private mount
+/// namespace, where `STATX_MNT_ID_UNIQUE` differs from the stage pin. The named path is
+/// accepted on the pinned device and inode alone. The held descriptor must carry the full pin.
+#[test]
+fn a_differing_local_mount_id_on_the_pinned_device_and_inode_is_accepted() {
+    let pin = DirectoryIdentity {
+        mount: 41,
+        device: (8, 1),
+        inode: 1234,
+    };
+    let other = |edit: fn(&mut DirectoryIdentity)| {
+        let mut identity = pin;
+        edit(&mut identity);
+        identity
+    };
+    assert!(accepted(pin, pin, pin), "one namespace");
+    assert!(
+        accepted(pin, pin, other(|i| i.mount = 99)),
+        "arxd's own mount namespace"
+    );
+    assert!(
+        !accepted(pin, other(|i| i.mount = 99), pin),
+        "a held descriptor on another mount"
+    );
+    for (case, named) in [
+        ("another inode", other(|i| i.inode += 1)),
+        ("another device", other(|i| i.device.1 += 1)),
+    ] {
+        assert!(!accepted(pin, pin, named), "named {case}");
+        assert!(!accepted(pin, named, named), "held {case}");
+    }
+}
+
+/// Regression (R1 P1): the full pin, mount included, is checked on the held anchor
+/// descriptor. A held descriptor whose mount ID differs from the pin refuses, though the
+/// named path still matches by device and inode. A held descriptor of another directory with
+/// the same assets refuses too.
+#[test]
+fn a_held_anchor_without_the_full_pin_refuses() {
+    let fx = Fx::bound();
+    let mut pins = fx.pins();
+    pins.asset_root.identity.0 ^= 1;
+    assert!(fx.hold([1; 32], pins).is_err(), "held mount differs");
+
+    let other = private_temp();
+    std::fs::write(other.path().join(QEMU), QEMU_BYTES).unwrap();
+    std::fs::write(other.path().join(BIOS), BIOS_BYTES).unwrap();
+    let foreign: OwnedFd = File::open(other.path()).unwrap().into();
+    assert!(
+        fx.hold_beneath([1; 32], foreign, fx.pins()).is_err(),
+        "another directory held"
+    );
+    fx.qualifier().plan().unwrap();
+}
+
+/// Regression (R1 P1): a local anchor directory or leaf substituted after construction refuses
+/// every plan, and a substituted local anchor refuses construction, until the held directory
+/// and inodes are named again.
+#[test]
+fn a_substituted_local_anchor_or_leaf_refuses() {
+    let fx = Fx::bound();
+    let root = fx.assets.path().to_path_buf();
     let qualifier = fx.qualifier();
+    let pins = fx.pins();
+    let original = fx.anchor();
+
+    let moved = root.with_extension("held");
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join(QEMU), QEMU_BYTES).unwrap();
+    std::fs::write(root.join(BIOS), BIOS_BYTES).unwrap();
+    assert!(qualifier.plan().is_err(), "substituted local anchor");
+    assert!(
+        fx.hold_beneath([1; 32], original, pins).is_err(),
+        "held anchor no longer named"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&moved, &root).unwrap();
+    assert!(decode(&qualifier.plan().unwrap()).valid());
+
     let held = root.join("held");
     std::fs::rename(root.join(QEMU), &held).unwrap();
     std::fs::write(root.join(QEMU), QEMU_BYTES).unwrap();

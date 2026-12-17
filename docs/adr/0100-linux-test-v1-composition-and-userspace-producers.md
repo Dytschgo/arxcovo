@@ -1147,8 +1147,10 @@ cancellation cannot satisfy a receipt lookup. Neither disposition certifies LH-0
 (`vm/linux_installed/qualifier.rs:430`):
 
 - `journal_permit(directory)` succeeds only when `directory` is the service's
-  held `linux-test-qualifier` directory and the current writer session still
-  passes `StorageWriter::check` for its epoch.
+  held `linux-test-qualifier` directory and the service's current-writer
+  snapshot holds for that epoch. The
+  [X05 addendum](#x05-addendum-2026-12-17-qualifier-plan-inputs) defines the
+  snapshot and the helper-side checks behind it.
 - `plan()` serializes a `linux_kvm_worker::Plan`
   (`vm/linux_kvm_worker.rs:173`). Its `qemu` and `bios` come from
   `assets.qemu` and `assets.seabios`, held under `guest.asset_anchor` (B3).
@@ -2290,16 +2292,28 @@ refuses rather than being reconciled. The service-side supervisor's journal
 capacity is the same derived `charge_bytes`, so it admits exactly one charged
 attempt at a time.
 
-**Held assets.** At P3, `custody.qualifier()` opens `guest.asset_anchor`
-read-only without following symlinks and requires its pinned directory
-identity. It opens `guest.leaves.qemu` and `guest.leaves.seabios` beneath the
-anchor without following symlinks or crossing a mount. It then requires each to
+**Held assets.** At P3, `custody.qualifier()` takes a duplicate of P0's held
+`guest.asset_anchor` descriptor, the same one the guest records lane uses.
+Without it, the qualifier refuses. `arxd` runs in its own private mount
+namespace, so the `STATX_MNT_ID_UNIQUE` of a path it reopens differs from the
+stage pin. The qualifier therefore checks two things at hold and on every
+`plan()`:
+
+- It reopens `.` beneath the held descriptor and requires the full pin on it:
+  mount ID, device and inode.
+- It opens the pinned absolute path without following any symlink and
+  requires the same device and inode. It does not compare the mount ID.
+
+It opens `guest.leaves.qemu` and `guest.leaves.seabios` beneath the verified
+held anchor without following symlinks or crossing a mount. It then requires each to
 be a single-link regular file whose size and full SHA-256 match `assets.qemu`
 or `assets.seabios`, and whose fs-verity digest matches the pinned
 `verity_sha256`. It holds both descriptors for the life of the qualifier.
 Each `Asset.file` is the held descriptor's `(st_dev, st_ino)`. Every `plan()`
-call rechecks the writer and the anchor identity. It also reopens both leaves
-by name and requires the held inodes. A substituted anchor or leaf refuses.
+call rechecks the writer and both anchor checks. It also reopens both leaves
+by name beneath the held anchor and requires the held inodes. A substituted
+local anchor, a held descriptor without the full pin, or a substituted leaf
+refuses.
 
 **Generations.** `runtime_generation = firmware_generation =
 worker_generation = HostRecord.enrollment_generation`, which is nonzero. ADR
@@ -2314,18 +2328,20 @@ privilege. No database handle, directory descriptor or key crosses the lane.
 - A `permit` request: the current-writer exclusivity check. The service
   answers it with `QualifierCustody::writer_permit`, which runs the same check
   as `journal_permit` without the directory. W7-A2 adds `writer_permit` to
-  `QualifierCustody` together with its production caller. The check requires
-  the following:
+  `QualifierCustody` together with its production caller. The service-side
+  check is a snapshot. It requires the following:
   - This incarnation's published writer is current and unfenced, and its helper
     and manager are live.
   - The store's `linux_test_writer_v1` row names that writer's journal, boot,
     binding and epoch.
 
-  The rest of `StorageWriter::check` still runs inside the writer helper
-  before every writer effect: invalidation, the enrollment binding and the
-  guard. A failed check there retires the published writer, so every later
-  permit refuses. Answering `permit` from inside the helper would need a new
-  writer-helper wire effect, which this addendum does not add.
+  The snapshot does not by itself exclude a later writer. The writer helper
+  enforces its own writer guard (`NativeWriter` and `OwnerWriterFence`) before
+  every writer effect. It does not call `StorageWriter::check_live` or
+  `Enrollment::check_binding` literally. A failed check there retires the
+  published writer, so every later permit refuses. X06 holds that exclusion
+  through the protected operation it permits. No new writer-helper message is
+  needed.
 - `Media` role 7, `held_immutable(SeaBios)`: one read-only descriptor of the
   held SeaBIOS file plus its `enrollment_generation`, within the existing
   `MAX_FDS = 6`. W7-A2 adds `QualifierCustody::held_seabios` together with its

@@ -2,8 +2,10 @@
 //!
 //! Every journal permit rechecks the service's held `linux-test-qualifier` directory (name,
 //! inode and mount). It also rechecks that this incarnation's current writer session still
-//! passes its store check. The QEMU and SeaBIOS assets are held beneath the stage's
-//! `guest.asset_anchor` and verified against their pins (size, full SHA-256 and fs-verity).
+//! passes its store check. The QEMU and SeaBIOS assets are held beneath P0's held
+//! `guest.asset_anchor` descriptor, whose full pin (mount, device and inode) it carries. The
+//! pinned local path, which `arxd` reopens in its own mount namespace, must name the same
+//! device and inode. Each asset is verified against its pins (size, full SHA-256 and fs-verity).
 //! The charge and limits are the staged `qualifier` record, which must equal the budget
 //! derived from the reviewed paused-qualifier argv. All three generations are the stage's
 //! `enrollment_generation`. Every plan rechecks the writer and the held assets, then mints a
@@ -16,6 +18,7 @@ use crate::vm::{
     linux_installed::QualifierCustody,
     linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
     linux_kvm_worker::{Asset, AttemptId, FileKey, Limits, Plan, component},
+    linux_storage::{DirectoryIdentity, native::directory_identity},
     paths::ArtifactPin,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -25,7 +28,7 @@ use rustix::fs::{
 use std::{
     fs::File,
     io::{Seek, SeekFrom},
-    os::fd::AsFd,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::Weak,
 };
@@ -148,14 +151,35 @@ fn open_directory(path: &Path) -> Result<File> {
     Ok(openat(rustix::fs::CWD, path, flags, Mode::empty())?.into())
 }
 
-/// The pinned asset anchor, opened read-only without following any symlink. It must have the
-/// pinned directory identity.
-fn open_anchor(pin: &DirectoryPins) -> Result<File> {
+/// Whether a held anchor and its named path are the pinned directory. The held descriptor must
+/// carry the full pin, its mount included. `arxd` reopens the path in its own private mount
+/// namespace, where the mount ID differs, so the named directory must match by device and
+/// inode only.
+fn accepted(pin: DirectoryIdentity, held: DirectoryIdentity, named: DirectoryIdentity) -> bool {
+    held == pin && (named.device, named.inode) == (pin.device, pin.inode)
+}
+
+/// The pinned asset anchor beneath P0's `held` descriptor. It reopens `.` beneath that
+/// descriptor and checks the full pin on it. It then opens the pinned absolute path without
+/// following any symlink and checks that it names the same device and inode. Returns the
+/// verified reopen of the held directory.
+fn verified_anchor(held: BorrowedFd<'_>, pin: &DirectoryPins) -> Result<File> {
     ensure!(
         pin.path.is_absolute(),
         "qualifier asset anchor must be absolute"
     );
-    let anchor: File = openat2(
+    let root: File = openat2(
+        held,
+        ".",
+        READ | OFlags::DIRECTORY,
+        Mode::empty(),
+        ResolveFlags::BENEATH
+            | ResolveFlags::NO_SYMLINKS
+            | ResolveFlags::NO_MAGICLINKS
+            | ResolveFlags::NO_XDEV,
+    )?
+    .into();
+    let named: File = openat2(
         rustix::fs::CWD,
         &pin.path,
         READ | OFlags::DIRECTORY,
@@ -163,9 +187,18 @@ fn open_anchor(pin: &DirectoryPins) -> Result<File> {
         ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
     )?
     .into();
-    descriptors::check_directory(anchor.as_fd(), pin)
-        .map_err(|_| anyhow!("qualifier asset anchor substituted"))?;
-    Ok(anchor)
+    let observed = |file: &File| {
+        directory_identity(file.as_fd()).map_err(|_| anyhow!("qualifier asset anchor identity"))
+    };
+    ensure!(
+        accepted(
+            descriptors::directory(pin),
+            observed(&root)?,
+            observed(&named)?
+        ),
+        "qualifier asset anchor substituted"
+    );
+    Ok(root)
 }
 
 /// `name`, one component beneath `anchor`, opened with `flags` as a single-link regular file.
@@ -257,19 +290,19 @@ pub(super) struct HeldPlanInputs {
     pub(super) limits: Limits,
 }
 
-/// The held asset anchor, both held assets and the plan inputs they produce.
+/// P0's held asset anchor, both held assets and the plan inputs they produce.
 struct HeldAssets {
     root: DirectoryPins,
-    anchor: File,
+    anchor: OwnedFd,
     qemu: HeldAsset,
     bios: HeldAsset,
     inputs: HeldPlanInputs,
 }
 
 impl HeldAssets {
-    /// Holds and verifies the staged assets. Refuses unless the staged budget equals the
-    /// derived one and the enrollment generation is nonzero.
-    fn hold(pins: QualifierPins) -> Result<Self> {
+    /// Holds and verifies the staged assets beneath P0's held `anchor`. Refuses unless the
+    /// staged budget equals the derived one and the enrollment generation is nonzero.
+    fn hold(anchor: OwnedFd, pins: QualifierPins) -> Result<Self> {
         let derived = derived_budget().context("paused-qualifier argv budget")?;
         ensure!(
             pins.budget == derived,
@@ -277,9 +310,9 @@ impl HeldAssets {
         );
         let generation = pins.enrollment_generation;
         ensure!(generation != 0, "qualifier enrollment generation");
-        let anchor = open_anchor(&pins.asset_root)?;
-        let qemu = HeldAsset::hold(&anchor, &pins.qemu, QEMU_MAX, &pins)?;
-        let bios = HeldAsset::hold(&anchor, &pins.seabios, BIOS_MAX, &pins)?;
+        let root = verified_anchor(anchor.as_fd(), &pins.asset_root)?;
+        let qemu = HeldAsset::hold(&root, &pins.qemu, QEMU_MAX, &pins)?;
+        let bios = HeldAsset::hold(&root, &pins.seabios, BIOS_MAX, &pins)?;
         ensure!(
             qemu.asset.file != bios.asset.file,
             "QEMU and SeaBIOS are one file"
@@ -306,16 +339,14 @@ impl HeldAssets {
         })
     }
 
-    /// Rechecks three things. The held anchor keeps its pinned identity. The named anchor is
-    /// that same directory. Each named leaf is still its held, unchanged inode.
+    /// Rechecks three things. P0's held anchor keeps its full pin and the pinned path still
+    /// names it. Each leaf beneath it is still its held, unchanged inode.
     fn recheck(&self) -> Result<()> {
-        descriptors::check_directory(self.anchor.as_fd(), &self.root)
-            .map_err(|_| anyhow!("held qualifier asset anchor changed"))?;
-        let named = open_anchor(&self.root)?;
+        let root = verified_anchor(self.anchor.as_fd(), &self.root)?;
         for held in [&self.qemu, &self.bios] {
             held.unchanged()?;
             let path = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-            let (_, key) = open_leaf(&named, &held.name, path)?;
+            let (_, key) = open_leaf(&root, &held.name, path)?;
             ensure!(key == held.asset.file, "qualifier asset substituted");
         }
         Ok(())
@@ -360,18 +391,19 @@ pub(super) struct CustodyQualifier {
 }
 
 impl CustodyQualifier {
-    /// The production constructor. Holds `directory` for `custody`'s P1 `writer` and the
-    /// staged QEMU and SeaBIOS assets for its plans. Refuses on any unverified pin or a
-    /// staged budget that differs from the derived one.
+    /// The production constructor. Holds `directory` for `custody`'s P1 `writer`, and the
+    /// staged QEMU and SeaBIOS assets beneath P0's held asset `anchor` for its plans. Refuses
+    /// on any unverified pin or a staged budget that differs from the derived one.
     pub(super) fn hold(
         custody: Weak<InstalledStorageCustody>,
         directory: &Path,
         writer: [u8; 32],
+        anchor: OwnedFd,
         pins: QualifierPins,
     ) -> Result<Self> {
         let held = open_directory(directory)?;
         let identity = identity(&held)?;
-        let assets = HeldAssets::hold(pins)?;
+        let assets = HeldAssets::hold(anchor, pins)?;
         Ok(Self {
             custody,
             path: directory.to_path_buf(),
