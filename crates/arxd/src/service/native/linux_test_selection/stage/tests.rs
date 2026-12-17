@@ -110,7 +110,7 @@ fn set_for_release(
             "storage": {"quota_bytes": 1_u64 << 30, "quota_objects": 4096,
                 "probe_bytes": 1_u64 << 20, "probe_objects": 8},
             "storage_profile": super::profile::tests::profile_json(),
-            "custody": v2::custody(), "guest": v2::guest(),
+            "custody": v2::custody(), "guest": v2::guest(), "qualifier": v2::qualifier(),
             "workload": {"vcpus": 2, "guest_ram_mib": 2048, "overhead_ram_mib": 256,
                 "image_bytes": 1_u64 << 28, "metadata_bytes": 1_u64 << 20, "staging_bytes": 0},
             "policy": {"workload": hx(0xc1, 32), "network": hx(0xc2, 32),

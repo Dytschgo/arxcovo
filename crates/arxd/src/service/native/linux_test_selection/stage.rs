@@ -233,6 +233,7 @@ struct HostRecord {
     storage_profile: StorageProfile,
     custody: custody::Custody,
     guest: guest::Guest,
+    qualifier: guest::Qualifier,
     workload: Workload,
     policy: HostPolicy,
 }
@@ -247,6 +248,7 @@ pub(super) struct HostPins {
     pub(super) profile: StorageProfile,
     custody: custody::Custody,
     guest: guest::Guest,
+    qualifier: guest::Qualifier,
     pub(super) workload: Workload,
     pub(super) policy: HostPolicy,
 }
@@ -275,6 +277,7 @@ impl HostPins {
             && self.golden.disk_sha256 != self.golden.vars_sha256
             && self.custody.coherent(&self.profile, st, ids.owner_gid)
             && self.guest.coherent()
+            && self.qualifier.coherent()
             && self.guest.publisher == a.publisher
             && st.coherent()
             && self.workload.coherent(st)
@@ -534,6 +537,7 @@ fn parse_stage<R: Resolver>(
         profile: host_record.storage_profile,
         custody: host_record.custody,
         guest: host_record.guest,
+        qualifier: host_record.qualifier,
         workload: host_record.workload,
         policy: host_record.policy,
     };

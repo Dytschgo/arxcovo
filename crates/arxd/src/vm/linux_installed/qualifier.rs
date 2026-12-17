@@ -402,6 +402,8 @@ pub(crate) struct QualifierInputs(Qualify);
 
 impl QualifierInputs {
     /// Each attempt opens `journal()` afresh and reads `plan()` only after the journal opens.
+    /// The journal's capacity is the derived qualifier charge (ADR 0100 X05 addendum), so it
+    /// admits exactly one charged attempt at a time.
     pub(in crate::vm) fn new<J, F, P>(journal: F, plan: P) -> Self
     where
         J: JournalAuthority + 'static,
@@ -409,7 +411,8 @@ impl QualifierInputs {
         P: Fn() -> Result<Plan, Error> + Send + Sync + 'static,
     {
         Self(Arc::new(move |rpc, scope, directory, cutoff| {
-            let mut run = InstalledQualification::open(rpc, scope, journal(), directory, 1)?;
+            let capacity = qualifier_capacity().ok_or(Error::Invalid)?;
+            let mut run = InstalledQualification::open(rpc, scope, journal(), directory, capacity)?;
             run.qualify(plan()?, cutoff)
         }))
     }
@@ -423,6 +426,11 @@ impl QualifierInputs {
             move || plan().ok_or(Error::Invalid),
         )
     }
+}
+
+/// The qualifier journal's charge capacity: the derived paused-qualifier charge.
+pub(in crate::vm) fn qualifier_capacity() -> Option<u64> {
+    crate::vm::linux_storage::native::installed::derived_budget().map(|budget| budget.charge_bytes)
 }
 
 /// The enrolled storage producers' qualifier custody: the installed writer's journal permit

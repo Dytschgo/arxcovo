@@ -93,6 +93,8 @@ def fixture():
         workload=dict(vcpus=2, guest_ram_mib=2048, overhead_ram_mib=256,
                       image_bytes=1 << 28, metadata_bytes=1 << 20, staging_bytes=0),
         policy=dict(workload="c1"*32, network="c2"*32, hierarchy="c3"*32),
+        # stage/tests/v2.rs qualifier(): the budget derived from the reviewed paused argv.
+        qualifier=dict(charge_bytes=512 << 20, limits=dict(pids=64, memory=512 << 20, swap=0)),
     )
     # The S6-05 measurements are independent of the pins under test.
     objects = dict(
@@ -170,6 +172,10 @@ class Rendering(unittest.TestCase):
             "host.custody.designated_probe.charge_bytes": (1024,),
             "host.custody.loop_device.path": ("/dev/loop03",),
             "host.storage.quota_objects": (3,),
+            "host.qualifier.charge_bytes": (0, (512 << 20) - 1, (512 << 20) + 1, True, 1 << 64),
+            "host.qualifier.limits.pids": (0, True, 64.0),
+            "host.qualifier.limits.memory": (0, (512 << 20) + 1, -1),
+            "host.qualifier.limits.swap": (4096, 1, False, 0.0, None),
             "host.storage_profile.roles.outer": ("relative", "/srv/../test"),
             "host.storage_profile.roles.runtime": ("claims", None, "elsewhere"),
             "candidate.test_root": ("relative", "/srv/../test", "/srv//test", "/srv/other"),
@@ -218,6 +224,16 @@ class Rendering(unittest.TestCase):
             objects["probe"]["runtime"] = dict(objects["vm"]["runtime"], **{key: value})
             with self.subTest(key=key), self.assertRaises(renderer.Refusal):
                 renderer.render(host, candidate, objects)
+
+    def test_qualifier_budget_must_fit_i64(self):
+        host, candidate, objects = fixture()
+        host["qualifier"] = dict(charge_bytes=1 << 63, limits=dict(pids=64, memory=1 << 63, swap=0))
+        with self.assertRaises(renderer.Refusal):
+            renderer.render(host, candidate, objects)
+        host["qualifier"]["limits"]["unexpected"] = 1
+        host["qualifier"]["charge_bytes"] = host["qualifier"]["limits"]["memory"] = 512 << 20
+        with self.assertRaises(renderer.Refusal):
+            renderer.render(host, candidate, objects)
 
     def test_assignment_refuses_empty_vm_baseline(self):
         host, candidate, objects = fixture()

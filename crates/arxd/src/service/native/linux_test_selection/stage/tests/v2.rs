@@ -64,6 +64,13 @@ pub(super) fn guest() -> Value {
     })
 }
 
+/// The staged paused-qualifier budget: `-m 256M` plus the fixed 256 MiB overhead, no swap,
+/// 64 tasks (ADR 0100 X05 addendum).
+pub(super) fn qualifier() -> Value {
+    json!({"charge_bytes": 512_u64 << 20,
+        "limits": {"pids": 64, "memory": 512_u64 << 20, "swap": 0}})
+}
+
 #[test]
 fn stage_v2_refuses_each_old_record_and_the_complete_v1_set() {
     let pair = ConfigFixture::new();
@@ -93,6 +100,25 @@ fn stage_v2_refuses_missing_invalid_and_unknown_pins() {
     for (parent, key, value) in [
         ("", "custody", None),
         ("", "guest", None),
+        ("", "qualifier", None),
+        ("/qualifier", "limits", None),
+        ("/qualifier", "extra", Some(json!(1))),
+        ("/qualifier/limits", "extra", Some(json!(1))),
+        ("/qualifier/limits", "pids", Some(json!(0))),
+        ("/qualifier/limits", "memory", Some(json!(0))),
+        ("/qualifier/limits", "swap", Some(json!(4096))),
+        (
+            "/qualifier",
+            "charge_bytes",
+            Some(json!((512_u64 << 20) - 1)),
+        ),
+        (
+            "/qualifier",
+            "charge_bytes",
+            Some(json!((512_u64 << 20) + 1)),
+        ),
+        ("/qualifier", "charge_bytes", Some(json!(1_u64 << 63))),
+        ("/qualifier/limits", "memory", Some(json!(1_u64 << 63))),
         ("/golden", "disk_length", None),
         ("/golden", "vars_length", Some(json!(0))),
         ("/golden", "disk_length", Some(json!((96_u64 << 30) + 1))),
@@ -209,6 +235,55 @@ fn stage_v2_transfers_the_custody_and_golden_pins() {
     let [disk, vars] = pins.golden_media;
     assert_eq!((disk.size, disk.sha256), (8192, [0xb4; 32]));
     assert_eq!((vars.size, vars.sha256), (4096, [0xb5; 32]));
+}
+
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+fn stage_transfers_the_qualifier_pins_and_its_budget_matches_the_reviewed_argv() {
+    use super::super::super::PrivateStage;
+    use crate::vm::linux_storage::native::installed::{QualifierBudget, derived_budget};
+
+    let pair = ConfigFixture::new();
+    stage(&pair, &set(None, |_, _| {}));
+    let stage = PrivateStage(read(&pair, &fresh).unwrap().unwrap());
+    let pins = stage.qualifier_pins();
+    assert_eq!(
+        pins.asset_root.path,
+        std::path::Path::new("/usr/lib/arxcovo/test-assets")
+    );
+    assert_eq!(pins.asset_root.identity, (30, (8, 1), 125));
+    let (qemu, seabios) = (&pins.qemu, &pins.seabios);
+    assert_eq!(
+        (qemu.0.as_str(), qemu.1.size, qemu.1.sha256, qemu.2),
+        ("qemu-system-x86_64", 4096, [0xa1; 32], [0xa2; 32])
+    );
+    assert_eq!(
+        (
+            seabios.0.as_str(),
+            seabios.1.size,
+            seabios.1.sha256,
+            seabios.2
+        ),
+        ("bios.bin", 4096, [0xa3; 32], [0xa4; 32])
+    );
+    assert_eq!(pins.enrollment_generation, 7);
+    let staged = QualifierBudget {
+        charge_bytes: 512 << 20,
+        pids: 64,
+        memory: 512 << 20,
+        swap: 0,
+    };
+    assert_eq!(pins.budget, staged);
+    assert_eq!(
+        derived_budget(),
+        Some(staged),
+        "the fixture is the reviewed budget"
+    );
 }
 
 /// Every pinned golden field, including the sealed disk and VARS digests.

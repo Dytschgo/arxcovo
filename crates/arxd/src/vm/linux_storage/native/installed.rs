@@ -470,7 +470,7 @@ mod roles;
 
 pub(crate) use custody::{
     BackingPins, DirectoryPins, HostStorageProducers, InstalledStorageCustody, OuterPins,
-    ProbePins, StageCustodyPins, TrimPins,
+    ProbePins, QualifierBudget, QualifierPins, StageCustodyPins, TrimPins, derived_budget,
 };
 pub(crate) use custody::{manager_entry, observer_entry, p0_entry, writer_entry};
 use roles::HeldRoles;

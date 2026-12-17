@@ -23,6 +23,7 @@ pub(crate) use tests::test_custody_pins;
 pub(crate) use pins::{
     BackingPins, DirectoryPins, OuterPins, ProbePins, StageCustodyPins, TrimPins,
 };
+pub(crate) use qualifier::{QualifierBudget, QualifierPins, derived_budget};
 
 use self::{
     descriptors::{Held, ObservedRoles},
@@ -230,11 +231,26 @@ impl InstalledStorageCustody {
         Ok(Arc::new(WriterGrantCell::new(bound.writer.clone())))
     }
 
-    /// P3 only (ADR 0100 Step 3c-2): the production qualifier custody over the service's held
-    /// `directory` and this incarnation's P1 writer. Refuses before P1.
+    /// P3 only (ADR 0100 Step 3c-2 and its X05 addendum): the production qualifier custody.
+    /// It covers the service's held `directory`, this incarnation's P1 writer and the staged
+    /// QEMU and SeaBIOS assets that `pins` names beneath a duplicate of P0's held guest asset
+    /// anchor. Refuses before P0 and P1, on any unverified asset and on a staged budget that
+    /// differs from the derived one.
     pub(crate) fn qualifier(
         self: &Arc<Self>,
         directory: &Path,
+        pins: QualifierPins,
+    ) -> Result<Arc<dyn QualifierCustody>> {
+        let [_, _, anchor] = self.guest_directories()?;
+        self.qualifier_with_anchor(directory, anchor, pins)
+    }
+
+    /// [`Self::qualifier`] over the held asset `anchor`.
+    fn qualifier_with_anchor(
+        self: &Arc<Self>,
+        directory: &Path,
+        anchor: OwnedFd,
+        pins: QualifierPins,
     ) -> Result<Arc<dyn QualifierCustody>> {
         let writer = self.writer_identity().ok_or(UNCONFIRMED)?;
         self.current_writer(writer)?;
@@ -242,6 +258,8 @@ impl InstalledStorageCustody {
             Arc::downgrade(self),
             directory,
             writer,
+            anchor,
+            pins,
         )?))
     }
 

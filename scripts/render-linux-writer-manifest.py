@@ -166,6 +166,8 @@ HOST = dict(
     workload=dict(vcpus=uint(32, 1), guest_ram_mib=U64, overhead_ram_mib=POSITIVE,
                   image_bytes=POSITIVE, metadata_bytes=U64, staging_bytes=U64),
     policy=dict(workload=SHA, network=SHA, hierarchy=SHA),
+    # ADR 0100 X05 addendum: the paused qualifier's staged budget (stage/guest.rs Qualifier).
+    qualifier=dict(charge_bytes=POSITIVE, limits=dict(pids=POSITIVE, memory=POSITIVE, swap=0)),
 )
 
 
@@ -261,6 +263,10 @@ def check_host(host, workspace):
             "incoherent scope quotas")
     require(other["gid"] != 0xffffffff and ids["owner_gid"] not in (vm["gid"], other["gid"])
             and all(vm[k] != other[k] for k in ("id", "gid", "anchor")), "invalid scope set")
+    qualifier = host["qualifier"]
+    limits = qualifier["limits"]
+    require(qualifier["charge_bytes"] == limits["memory"] + limits["swap"] < 1 << 63,
+            "incoherent qualifier budget")
 
 
 def enrolled(claim, measured, workspace):
