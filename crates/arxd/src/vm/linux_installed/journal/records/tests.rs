@@ -337,7 +337,10 @@ impl Rig {
         call: &GuestCall,
         check: impl FnOnce(&RecordsProxy),
     ) {
-        self.exercise_with(server, call, None, check);
+        // An explicit delegated parent, so the proxy may request a Binding.
+        let workloads = tempfile::tempdir().unwrap();
+        let parent = File::open(workloads.path()).unwrap();
+        self.exercise_with(server, call, Some(parent), check);
     }
 
     fn exercise_with(
@@ -413,6 +416,44 @@ fn binding_makes_the_selected_boot_leaf_before_the_first_request() {
         assert_eq!(proxy.binding(&r.req.query).err(), Some(Refusal::Hierarchy));
         assert!(leaf.is_file());
     });
+}
+
+/// Forwards to an accepting server and counts the Binding requests that reach it.
+struct CountBindings<'a>(&'a dyn JournalServer, AtomicUsize);
+impl JournalServer for CountBindings<'_> {
+    fn serve(&self, scope: &Scope, cutoff: Instant, body: &[u8], fds: Vec<OwnedFd>) -> Vec<u8> {
+        self.0.serve(scope, cutoff, body, fds)
+    }
+    fn evidence(
+        &self,
+        outer: &Frame,
+        request: &Frame,
+        cutoff: Instant,
+        deliver: &mut dyn FnMut(Vec<u8>, Vec<OwnedFd>),
+    ) {
+        if request.body.first() == Some(&(Kind::Binding as u8)) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+        self.0.evidence(outer, request, cutoff, deliver);
+    }
+}
+
+/// Without the actor's held delegated parent, `binding` refuses before any Binding request is
+/// sent, even to a server that would accept it; the same server answers once a parent is held.
+#[test]
+fn binding_without_the_delegated_parent_sends_nothing() {
+    let rig = Rig::new(false);
+    let r = &rig.records;
+    let counted = CountBindings(&rig.server, AtomicUsize::new(0));
+    rig.exercise_with(&counted, &rig.start(), None, |proxy| {
+        assert_eq!(proxy.binding(&r.req.query).err(), Some(Refusal::Hierarchy));
+        assert_eq!(proxy.binding(&r.req.query).err(), Some(Refusal::Hierarchy));
+    });
+    assert_eq!(counted.1.load(Ordering::SeqCst), 0);
+    rig.exercise(&counted, &rig.start(), |proxy| {
+        assert_eq!(proxy.binding(&r.req.query).unwrap(), r.binding);
+    });
+    assert_eq!(counted.1.load(Ordering::SeqCst), 1);
 }
 
 #[test]

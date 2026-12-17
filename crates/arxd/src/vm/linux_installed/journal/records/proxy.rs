@@ -34,8 +34,8 @@ use std::{fs::File, sync::Arc};
 pub(in crate::vm::linux_installed) struct RecordsProxy {
     pub(super) channel: ActorChannel,
     issuer: Arc<InstalledIssuer>,
-    /// The actor's held delegated parent (`…/<unit>.service/actor/workloads`). Without it no
-    /// leaf is made, and the service's walk to the selected boot's leaf refuses the binding.
+    /// The actor's held delegated parent (`…/<unit>.service/actor/workloads`). Without it
+    /// `binding` refuses before any request reaches the service.
     workloads: Option<File>,
 }
 
@@ -129,10 +129,10 @@ impl RecordsProxy {
     }
 
     pub(in crate::vm::linux_installed) fn binding(&self, q: &ReplayQuery) -> Result<Binding> {
-        // The service's first export walk needs the selected boot's leaf to exist.
-        if let Some(parent) = &self.workloads {
-            boot_leaf(parent, q.boot.boot_id).map_err(|_| Refusal::Hierarchy)?;
-        }
+        // The service's first export walk needs the selected boot's leaf to exist, and only the
+        // actor's own checked leaf may satisfy it: without the held parent nothing is sent.
+        let parent = self.workloads.as_ref().ok_or(Refusal::Hierarchy)?;
+        boot_leaf(parent, q.boot.boot_id).map_err(|_| Refusal::Hierarchy)?;
         let mut out = Body::tagged(Kind::Binding as u8);
         out.bytes(&values::query_key(q)?)?;
         let reply = self.exchange(Kind::Binding, out)?;

@@ -27,8 +27,8 @@ fn empty(text: &str) -> bool {
 /// owned by the installing owner, while the publisher runs as root with an empty bounding set,
 /// so the directory is only searchable: it is held `O_PATH` (search permission only, no new
 /// capability), and `cgroup.events` is opened beneath it with no symlink or mount crossing.
-/// `fstatfs` on an `O_PATH` descriptor is `EBADF`, so the cgroup2 check runs on the opened
-/// events file itself.
+/// The cgroup2 check runs on the opened `cgroup.events` descriptor, so `CGROUP2_SUPER_MAGIC`
+/// is verified directly on the file being read.
 fn quiet() -> bool {
     quiet_at(WORKLOADS, &|st| st.f_type == libc::CGROUP2_SUPER_MAGIC)
 }
@@ -342,7 +342,7 @@ mod tests {
             || s.contains("qmp")));
     }
     /// The probe reads the events file of a directory it can only search, checks the file
-    /// system of the opened events file (an `O_PATH` descriptor cannot be `fstatfs`ed) and
+    /// system of the opened events file itself, and
     /// refuses a symlinked parent, a symlinked events file and a wrong file system.
     #[test]
     fn quiet_reads_events_beneath_a_search_only_parent() {
