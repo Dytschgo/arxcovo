@@ -285,7 +285,7 @@ mod stage;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(in crate::service) use stage::install::install_entry;
+pub(in crate::service) use stage::install::{install_entry, recovery_entry};
 
 /// One authenticated, immutable private stage generation. The service pins its digest on the
 /// control exchange at `ACK` and composes the installed effects from these pins only.
