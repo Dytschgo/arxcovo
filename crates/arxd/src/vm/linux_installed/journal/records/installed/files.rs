@@ -1,5 +1,13 @@
 //! Bounded, read-only observation and asset reads under stage-pinned directories.
 //! No actor message can nominate a file, directory, owner, or boot.
+//!
+//! The daemon's sandbox (`ProtectSystem`, `ProtectHome`, `PrivateTmp`) gives it a
+//! private mount namespace. Cloning a namespace gives every mount a new
+//! `STATX_MNT_ID_UNIQUE`, so a path reopened here can never match a P0 pin.
+//! P0 opens and verifies the three directories and hands them over its existing
+//! channel. A transferred descriptor keeps P0's mount, so the full pin is checked
+//! against it and every child is resolved beneath it. Real systemd separate
+//! namespaces are **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::super::codec::read;
@@ -8,7 +16,7 @@ use crate::vm::linux_test_admission::owner_custody::ScopeIdentity;
 use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags};
 use std::{
     io::Read,
-    os::fd::AsFd,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     time::{Duration, Instant},
 };
 
@@ -18,9 +26,61 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);
 
-fn directory(pin: &DirectoryPins) -> Result<File> {
+/// P0-held `state`, `golden` and guest asset anchor directories, delivered
+/// over the existing P0 channel for this daemon incarnation.
+pub(crate) struct GuestDirectories {
+    state: OwnedFd,
+    golden: OwnedFd,
+    assets: OwnedFd,
+}
+
+impl From<[OwnedFd; 3]> for GuestDirectories {
+    fn from([state, golden, assets]: [OwnedFd; 3]) -> Self {
+        Self {
+            state,
+            golden,
+            assets,
+        }
+    }
+}
+
+type Identity = (u64, (u32, u32), u64);
+
+fn identity(fd: BorrowedFd<'_>) -> Result<Identity> {
+    let mask = libc::STATX_INO | libc::STATX_MNT_ID_UNIQUE;
+    let st = crate::unix_ffi::storage::statx(fd, mask).map_err(|_| BAD)?;
+    require(st.stx_mask & mask == mask)?;
+    Ok((
+        st.stx_mnt_id,
+        (st.stx_dev_major, st.stx_dev_minor),
+        st.stx_ino,
+    ))
+}
+
+/// The mount is proven only by the held descriptor. The pinned name must still
+/// resolve here to the same device and inode, on whatever local mount clone.
+fn accepted(pin: Identity, held: Identity, named: Identity) -> bool {
+    held == pin && (named.1, named.2) == (pin.1, pin.2)
+}
+
+/// Revalidate one P0-held directory against its complete stage pin and return
+/// a fresh description of it, still on P0's mount.
+fn directory(held: BorrowedFd<'_>, pin: &DirectoryPins) -> Result<File> {
     require(pin.path.is_absolute())?;
     let root = File::from(
+        fs::openat2(
+            held,
+            ".",
+            READ | OFlags::DIRECTORY,
+            Mode::empty(),
+            ResolveFlags::BENEATH
+                | ResolveFlags::NO_SYMLINKS
+                | ResolveFlags::NO_MAGICLINKS
+                | ResolveFlags::NO_XDEV,
+        )
+        .map_err(|_| BAD)?,
+    );
+    let named = File::from(
         fs::openat2(
             fs::CWD,
             &pin.path,
@@ -30,17 +90,11 @@ fn directory(pin: &DirectoryPins) -> Result<File> {
         )
         .map_err(|_| BAD)?,
     );
-    let mask = libc::STATX_INO | libc::STATX_MNT_ID_UNIQUE;
-    let st = crate::unix_ffi::storage::statx(root.as_fd(), mask).map_err(|_| BAD)?;
-    require(
-        st.stx_mask & mask == mask
-            && pin.identity
-                == (
-                    st.stx_mnt_id,
-                    (st.stx_dev_major, st.stx_dev_minor),
-                    st.stx_ino,
-                ),
-    )?;
+    require(accepted(
+        pin.identity,
+        identity(root.as_fd())?,
+        identity(named.as_fd())?,
+    ))?;
     Ok(root)
 }
 
@@ -72,12 +126,12 @@ impl GuestProfile {
 
     fn immutable(
         &self,
-        dir: &DirectoryPins,
+        dir: &File,
         name: &str,
         pin: ArtifactPin,
         expected: Option<[u8; 32]>,
     ) -> Result<(File, ImmutableAsset)> {
-        let file = leaf(&directory(dir)?, name)?;
+        let file = leaf(dir, name)?;
         let stat = fs::fstat(&file).map_err(|_| BAD)?;
         let held = FileIdentity {
             volume: stat.st_dev,
@@ -99,9 +153,14 @@ impl GuestProfile {
             },
         ))
     }
-    pub(super) fn asset(&self, role: usize) -> Result<(File, ImmutableAsset)> {
+    pub(super) fn asset(
+        &self,
+        dirs: &GuestDirectories,
+        role: usize,
+    ) -> Result<(File, ImmutableAsset)> {
         let (leaf, pin, verity) = self.assets.get(role).ok_or(BAD)?;
-        let (file, asset) = self.immutable(&self.asset_root, leaf, *pin, Some(*verity))?;
+        let root = directory(dirs.assets.as_fd(), &self.asset_root)?;
+        let (file, asset) = self.immutable(&root, leaf, *pin, Some(*verity))?;
         // The actor hashes QEMU and CODE at its own fence. The launcher
         // is consumed directly, so verify the complete pinned image here.
         if role == 2 {
@@ -109,9 +168,14 @@ impl GuestProfile {
         }
         Ok((file, asset))
     }
-    pub(super) fn golden(&self, run: &Run) -> Result<(File, ImmutableAsset)> {
+    pub(super) fn golden(
+        &self,
+        dirs: &GuestDirectories,
+        run: &Run,
+    ) -> Result<(File, ImmutableAsset)> {
         let name = format!("{}.disk", hex::encode(run.golden.0));
-        let held = self.immutable(&self.golden, &name, self.golden_pins[0], None)?;
+        let root = directory(dirs.golden.as_fd(), &self.golden)?;
+        let held = self.immutable(&root, &name, self.golden_pins[0], None)?;
         require(held.1.held == run.golden.1)?;
         Ok(held)
     }
@@ -155,8 +219,8 @@ fn guest(root: &File, uid: u32, gid: u32) -> Result<File> {
     Ok(dir)
 }
 
-fn read_observation(state: &DirectoryPins) -> Result<Vec<u8>> {
-    let root = directory(state)?;
+fn read_observation(pinned: BorrowedFd<'_>, state: &DirectoryPins) -> Result<Vec<u8>> {
+    let root = directory(pinned, state)?;
     let parent = fs::fstat(&root).map_err(|_| BAD)?;
     #[cfg(test)]
     let (uid, gid) = (
@@ -178,7 +242,7 @@ fn read_observation(state: &DirectoryPins) -> Result<Vec<u8>> {
         .read_to_end(&mut bytes)
         .map_err(|_| BAD)?;
     let after = fs::fstat(&file).map_err(|_| BAD)?;
-    let reopened = guest(&directory(state)?, uid, gid)?;
+    let reopened = guest(&directory(pinned, state)?, uid, gid)?;
     let current = fs::fstat(&reopened).map_err(|_| BAD)?;
     require((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino))?;
     let named = fs::fstat(leaf(&reopened, "linux-test-guest.v1")?).map_err(|_| BAD)?;
@@ -204,7 +268,7 @@ impl Installed {
         let p = &self.inputs.profile;
         #[cfg(not(test))]
         require(rustix::process::getuid().as_raw() != self.scope.identity().owner.uid)?;
-        let bytes = read_observation(&p.state)?;
+        let bytes = read_observation(self.inputs.directories.state.as_fd(), &p.state)?;
         let writer = self.grants.current()?;
         let mut data = bytes.as_slice();
         require(
@@ -291,13 +355,95 @@ mod tests {
             temp.path()
         };
         let state = super::super::tests::directory(path);
-        assert_eq!(read_observation(&state).unwrap(), b"confined");
+        let held = File::open(path).unwrap();
+        assert_eq!(read_observation(held.as_fd(), &state).unwrap(), b"confined");
+    }
+
+    fn pin(path: &std::path::Path) -> (File, DirectoryPins) {
+        (
+            File::open(path).unwrap(),
+            super::super::tests::directory(path),
+        )
+    }
+
+    #[test]
+    fn the_held_descriptor_proves_the_mount_a_cloned_namespace_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (held, state) = pin(dir.path());
+        let p0 = identity(held.as_fd()).unwrap();
+        assert_eq!(p0, state.identity);
+        let (mount, device, inode) = p0;
+        // The sandboxed daemon's own view of the same directory: a cloned
+        // mount with a distinct STATX_MNT_ID_UNIQUE (fs/namespace.c).
+        let cloned = (mount ^ 1, device, inode);
+        assert!(accepted(p0, p0, cloned));
+        assert!(accepted(p0, p0, p0));
+        // The former path-only check is exactly the refusal this replaces.
+        assert_ne!(cloned, state.identity);
+        for (held, named) in [
+            (cloned, p0),
+            (cloned, cloned),
+            ((mount, (device.0, device.1 ^ 1), inode), p0),
+            ((mount, device, inode ^ 1), p0),
+            (p0, (mount, (device.0 ^ 1, device.1), inode)),
+            (p0, (mount, device, inode ^ 1)),
+        ] {
+            assert!(!accepted(p0, held, named));
+        }
+        // Real descriptors: an exact pin passes and a mount mismatch refuses.
+        assert!(directory(held.as_fd(), &state).is_ok());
+        let foreign = DirectoryPins {
+            path: state.path.clone(),
+            identity: cloned,
+        };
+        assert!(directory(held.as_fd(), &foreign).is_err());
+        let relative = DirectoryPins {
+            path: "relative".into(),
+            identity: state.identity,
+        };
+        assert!(directory(held.as_fd(), &relative).is_err());
+    }
+
+    #[test]
+    fn missing_wrong_type_swapped_and_restarted_directories_refuse() {
+        let base = tempfile::tempdir().unwrap();
+        let [state_path, golden_path] = ["state", "golden"].map(|n| base.path().join(n));
+        for path in [&state_path, &golden_path] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let (state_fd, state) = pin(&state_path);
+        let (golden_fd, golden) = pin(&golden_path);
+        assert!(directory(state_fd.as_fd(), &state).is_ok());
+        assert!(directory(golden_fd.as_fd(), &golden).is_ok());
+        // Swapped roles.
+        assert!(directory(golden_fd.as_fd(), &state).is_err());
+        assert!(directory(state_fd.as_fd(), &golden).is_err());
+        // A regular file or a device in place of a directory.
+        let file = base.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        for wrong in [File::open(&file).unwrap(), File::open("/dev/null").unwrap()] {
+            assert!(directory(wrong.as_fd(), &state).is_err());
+        }
+        // The named directory is gone.
+        std::fs::rename(&state_path, base.path().join("old")).unwrap();
+        assert!(directory(state_fd.as_fd(), &state).is_err());
+        // Restart: P0 reopens the replacement, and the stage pins it. Neither
+        // the previous incarnation's descriptor nor its pin is accepted.
+        std::fs::create_dir(&state_path).unwrap();
+        let (fresh_fd, fresh) = pin(&state_path);
+        assert_ne!(fresh.identity, state.identity);
+        assert!(directory(state_fd.as_fd(), &state).is_err());
+        assert!(directory(state_fd.as_fd(), &fresh).is_err());
+        assert!(directory(fresh_fd.as_fd(), &state).is_err());
+        assert!(directory(fresh_fd.as_fd(), &fresh).is_ok());
     }
 
     #[test]
     fn atomic_refresh_replaces_expired_observation_and_rejects_bad_leaves() {
         let dir = crate::service::application::tests::private_temp();
         let state = super::super::tests::directory(dir.path());
+        let root = File::open(dir.path()).unwrap();
+        let read_observation = |state: &DirectoryPins| read_observation(root.as_fd(), state);
         let guest = dir.path().join("guest");
         let leaf = guest.join("linux-test-guest.v1");
         let next = guest.join("next");

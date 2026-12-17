@@ -183,6 +183,9 @@ struct Storage {
     state: OwnedFd,
     device: OwnedFd,
     view: OwnedFd,
+    // The daemon's sandbox clones every mount. Only this transferred
+    // descriptor carries the mount that matches the asset anchor's pin.
+    assets: OwnedFd,
 }
 
 impl Storage {
@@ -276,6 +279,7 @@ impl Storage {
             state,
             device,
             view,
+            assets,
         })
     }
 
@@ -325,6 +329,7 @@ impl Storage {
             self.state.try_clone()?,
             self.device.try_clone()?,
             self.view.try_clone()?,
+            self.assets.try_clone()?,
         ];
         let runtime = scope.next();
         let has_runtime = runtime.is_some();

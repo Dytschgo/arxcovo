@@ -128,9 +128,9 @@ impl Activation {
 
     fn storage(&self, runtime: bool, by: Instant) -> Result<(Vec<OwnedFd>, OwnedFd)> {
         let mut descriptors: Vec<_> = if runtime {
-            self.request::<11>(Role::Storage, by)?.into()
+            self.request::<12>(Role::Storage, by)?.into()
         } else {
-            self.request::<10>(Role::Storage, by)?.into()
+            self.request::<11>(Role::Storage, by)?.into()
         };
         let record = descriptors.pop().ok_or(UNCONFIRMED)?;
         ensure!(
@@ -158,10 +158,11 @@ impl Activation {
 }
 
 // Reject the legacy writer socket even when its count aliases the new
-// runtime shape. The full identity checks still run in Held::open.
+// runtime shape. The full identity checks still run in Held::open. Index 9 is
+// the guest asset anchor; the optional runtime directory follows it.
 pub(super) fn check_roles(descriptors: &[OwnedFd], runtime: bool) -> Result<()> {
     use rustix::fs::{self, FileType};
-    ensure!(descriptors.len() == 9 + usize::from(runtime), UNCONFIRMED);
+    ensure!(descriptors.len() == 10 + usize::from(runtime), UNCONFIRMED);
     for (index, fd) in descriptors.iter().enumerate() {
         let expected = match index {
             4 | 5 => FileType::RegularFile,

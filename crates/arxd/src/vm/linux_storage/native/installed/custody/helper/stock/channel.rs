@@ -406,7 +406,7 @@ impl Client {
             let rights = provision(role, request.invocation, by)?;
             ensure!(
                 if storage {
-                    matches!(rights.len(), 10 | 11)
+                    matches!(rights.len(), 11 | 12)
                 } else {
                     rights.len() == 1
                 },
