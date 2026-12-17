@@ -148,10 +148,15 @@ def fetch_command(cargo):
 
 def metadata_command(cargo, triple):
     _require(triple in (MUSL, GNU))
-    # Workspace metadata otherwise unifies arxd's own default full feature
-    # into lookup's default-features=false edge. Lookup has no defaults.
+    # Retain workspace package IDs for the artifact and message checks.
     return [cargo, "metadata", "--locked", "--offline", "--format-version", "1",
             "--filter-platform", triple, *(["--no-default-features"] if triple == GNU else [])]
+
+
+def lookup_tree_command(cargo):
+    return [cargo, "tree", "--locked", "--offline", "--package", "arx-lookup", "--target", GNU,
+            "--edges", "normal,build", "--no-default-features", "--prefix", "none", "--format", "{p}",
+            "--color", "never"]
 
 
 def build_command(cargo, package, triple, binary):
@@ -206,29 +211,40 @@ def _finished(messages):
     _require(messages and messages[-1] == {"reason": "build-finished", "success": True})
 
 
-def lookup_provenance(metadata, messages):
+def lookup_provenance(metadata, messages, tree):
     """Admit only lookup's GNU normal/build closure and messages from it."""
     _finished(messages)
     lookup = _workspace_package(metadata, "arx-lookup")
     _require("default" not in lookup["features"])
-    packages = {p["id"]: p["name"] for p in metadata["packages"]}
+    packages = {p["id"]: p for p in metadata["packages"]}
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
     _require(len(packages) == len(metadata["packages"])
              and len(nodes) == len(metadata["resolve"]["nodes"]))
-    pending, closure = [lookup["id"]], set()
+    pending, reachable = [lookup["id"]], set()
     while pending:
         key = pending.pop()
-        if key in closure:
+        if key in reachable:
             continue
-        _require(key in nodes and key in packages
-                 and packages[key] not in {"libsqlite3-sys", "rusqlite"})
-        closure.add(key)
+        _require(key in nodes and key in packages)
+        reachable.add(key)
         for dep in nodes[key]["deps"]:
             kinds = {edge["kind"] for edge in dep["dep_kinds"]}
             _require(kinds and kinds <= {None, "build", "dev"})
             if kinds != {"dev"}:
                 pending.append(dep["pkg"])
-    # Metadata may include other workspace members' feature selections.
+    # The publisher enables arxd/full in workspace metadata. Restrict the
+    # admissible IDs to unambiguous rows from the GNU lookup-only tree.
+    identities = {}
+    for key in reachable:
+        package = packages[key]
+        identities.setdefault((package["name"], package["version"]), []).append(key)
+    closure = set()
+    for index, line in enumerate(tree.splitlines()):
+        row = re.fullmatch(r"([\w-]+) v(\S+)(?: \([^()\r\n]+\))*", line)
+        _require(row and row[1] not in {"libsqlite3-sys", "rusqlite"})
+        key, = identities.get(row.groups(), ())
+        _require((key == lookup["id"]) == (index == 0))
+        closure.add(key)
     # Every actual Cargo event must independently belong to this clean set.
     artifacts = set()
     for message in messages[:-1]:
@@ -464,7 +480,9 @@ def build(job, deadline_ns, *, sizing=False):
         announce("stage1-lookup")
         lookup_path, lookup_messages, _ = cargo_build("stage1-lookup", "arx-lookup", GNU, "arx-lookup", first)
         announce("lookup-provenance")
-        lookup_provenance(metadata[GNU], lookup_messages)
+        tree = role_build._cargo_json(lookup_tree_command(cargo), work / "lookup-tree.txt",
+                                      first, deadline_ns).decode("utf-8")
+        lookup_provenance(metadata[GNU], lookup_messages, tree)
         announce("probe")
         # Linked now, against exactly the stage 1 library graph, before stage
         # 2 could rebuild any shared dependency in the same target directory.

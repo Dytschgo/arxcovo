@@ -314,6 +314,29 @@ class Decoder:
         require(get("cs") == 0x33 and nr < 512 and get("ip") < USER_END, "unknown syscall ABI")
         return Call(nr, tuple(get(key) for key in ("di", "si", "dx", "r10", "r8", "r9")), get("ip"))
 
+    def service_argv(self, address):
+        # Read only the bounded argument strings of the three installed units.
+        # Try shorter strings first so a match never needs bytes past its NUL.
+        candidates = (record.ARGV[0], *record.MANAGERS)
+        for index in range(len(record.ARGV[0]) + 1):
+            slot = address + 8 * index
+            require(0 < address and slot <= USER_END - 8, "service argv pointer")
+            ptr = self.uint(slot)
+            if not ptr:
+                for argv in candidates:
+                    if len(argv) == index:
+                        return argv
+                break
+            options = {argv[index] for argv in candidates if index < len(argv)}
+            for arg in sorted(options, key=len):
+                require(ptr + len(arg) < USER_END, "service argument pointer")
+                if self.remote.read(ptr, len(arg) + 1) == arg + b"\0":
+                    candidates = [argv for argv in candidates if argv[index] == arg]
+                    break
+            else:
+                break
+        require(False, "unexpected service argv")
+
     def header(self, addr):
         require(0 < addr < USER_END - 8 and self.field(addr, "__user_cap_header_struct", "version")
                 == 0x20080522 and self.field(addr, "__user_cap_header_struct", "pid") == 0,

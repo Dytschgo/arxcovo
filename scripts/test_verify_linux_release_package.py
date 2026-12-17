@@ -33,6 +33,10 @@ INTERP = """  INTERP         0x000318 0x0000000000000318
 """
 LIBC = "  0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]\n"
 LOOKUP = PIE + INTERP + LIBC
+TREE = "arx-lookup v0.1.0 (/checkout/crates/arx-lookup)\narxd v0.1.0 (/checkout/crates/arxd)\n"
+TREE_COMMAND = ("cargo", "tree", "--locked", "--offline", "--package", "arx-lookup", "--target",
+                "x86_64-unknown-linux-gnu", "--edges", "normal,build", "--no-default-features",
+                "--prefix", "none", "--format", "{p}", "--color", "never")
 NSS = ("getpwnam_r", "getpwuid_r", "getgrnam_r", "getgrgid_r", "getgrouplist")
 SYMBOLS = "Symbol table '.dynsym' contains 6 entries:\n" + "".join(
     f"  {i}: 0000000000000000  0 FUNC GLOBAL DEFAULT UND {name}@GLIBC_2.2.5 (3)\n"
@@ -50,16 +54,18 @@ def edge(key, *kinds):
 
 def metadata(*edges):
     return {
-        "workspace_members": ["lookup", "daemon"],
+        "workspace_members": ["lookup", "daemon", "publisher"],
         "packages": [
-            {"name": "arx-lookup", "id": "lookup", "features": {}, "source": None,
+            {"name": "arx-lookup", "id": "lookup", "version": "0.1.0", "features": {}, "source": None,
              "manifest_path": str(package.ROOT / "crates/arx-lookup/Cargo.toml")},
-            {"name": "arxd", "id": "daemon"},
-            {"name": "rusqlite", "id": "sqlite"},
-            {"name": "libsqlite3-sys", "id": "sys"},
+            {"name": "arxd", "id": "daemon", "version": "0.1.0"},
+            {"name": "arxcovo-guest-publisher", "id": "publisher", "version": "0.1.0"},
+            {"name": "rusqlite", "id": "sqlite", "version": "0.37.0"},
+            {"name": "libsqlite3-sys", "id": "sys", "version": "0.35.0"},
         ],
         "resolve": {"nodes": [
             {"id": "lookup", "deps": [edge("daemon", None)]},
+            {"id": "publisher", "deps": [edge("daemon", None)]},
             {"id": "daemon", "deps": list(edges)},
             {"id": "sqlite", "deps": [edge("sys", "build")]},
             {"id": "sys", "deps": []},
@@ -70,12 +76,12 @@ def metadata(*edges):
 class WorkflowTests(unittest.TestCase):
     def test_manual_only_pinned_read_only_and_exact_upload(self):
         self.assertEqual(WORKFLOW.split("\non:\n")[1].split("\npermissions:")[0].strip(), "workflow_dispatch:")
-        self.assertEqual(re.findall(r"permissions:\s+(\w+: \w+)", WORKFLOW), ["contents: read"] * 2)
+        self.assertEqual(re.findall(r"permissions:\s+(\w+: \w+)", WORKFLOW), ["contents: read"] * 3)
         self.assertIn("runs-on: ubuntu-24.04\n    timeout-minutes: 15", WORKFLOW)
         ci = (package.ROOT / ".github/workflows/ci.yml").read_text("utf-8")
         actions = re.findall(r"uses: (.*)", WORKFLOW)
         self.assertEqual([a.split("@")[0] for a in actions],
-                         ["actions/checkout", "dtolnay/rust-toolchain", "actions/upload-artifact"])
+                         ["actions/checkout", "dtolnay/rust-toolchain", "actions/upload-artifact"] * 2)
         for action in actions:
             self.assertRegex(action, r"@[a-f0-9]{40}$")
             self.assertIn(f"uses: {action}\n", ci)
@@ -130,14 +136,18 @@ class InspectionTests(unittest.TestCase):
                     package.check_elf(bad, name)
 
     def test_lookup_interpreter_and_dependency_allowlist(self):
+        loader = LIBC.replace("libc.so.6", "ld-linux-x86-64.so.2")
         package.check_elf(LOOKUP, "arx-lookup")
+        package.check_elf(LOOKUP + loader, "arx-lookup")
         package.check_elf(LOOKUP + LIBC.replace("libc.so.6", "libgcc_s.so.1")
                           + LIBC.replace("libc.so.6", "libm.so.6"), "arx-lookup")
         for bad in (PIE + LIBC, PIE + INTERP, LOOKUP + INTERP, LOOKUP + LIBC, LOOKUP + "(NEEDED)",
                     LOOKUP.replace("/lib64/", "/lib/"), LOOKUP.replace("INTERP", "NOTE"),
                     LOOKUP.replace(".so.2]", ".so.2]extra]"), LOOKUP.replace(".so.6]", ".so.6]extra]"),
                     LOOKUP.replace("libc.so.6", "libm.so.6"), LOOKUP.replace("ELF64", "ELF32"),
-                    LOOKUP + LIBC.replace("libc.so.6", "ld-linux-x86-64.so.2"),
+                    LOOKUP + loader * 2, PIE + INTERP + loader, PIE + LIBC + loader,
+                    LOOKUP + loader.replace("so.2", "so.3"),
+                    LOOKUP + LIBC.replace("libc.so.6", package.LOADER),
                     LOOKUP + LIBC.replace("libc.so.6", "libsqlite3.so.0")):
             with self.subTest(bad=bad), self.assertRaises(package.Refusal):
                 package.check_elf(bad, "arx-lookup")
@@ -163,12 +173,25 @@ class InspectionTests(unittest.TestCase):
                 package.check_versions(text)
 
     def test_sqlite_only_allowed_outside_normal_and_build_closure(self):
-        package.check_lookup(metadata())
-        package.check_lookup(metadata(edge("sqlite", "dev")))
-        for key in ("sqlite", "sys", "missing"):
-            for kinds in ((None,), ("build",), ("dev", None), (), ("unknown",)):
-                with self.subTest(key=key, kinds=kinds), self.assertRaises(package.Refusal):
-                    package.check_lookup(metadata(edge(key, *kinds)))
+        package.check_lookup(metadata(), TREE)
+        package.check_lookup(metadata(edge("sqlite", "dev")), TREE)
+        for kinds in ((None,), ("build",), ("dev", None)):
+            graph = metadata(edge("sqlite", *kinds))
+            # The publisher alone can enable SQLite in the unified graph.
+            package.check_lookup(graph, TREE)
+            for row in ("rusqlite v0.37.0", "libsqlite3-sys v0.35.0 (/checkout/vendor/libsqlite3-sys) (*)"):
+                with self.subTest(row=row, kinds=kinds), self.assertRaisesRegex(package.Refusal, "SQLite"):
+                    package.check_lookup(graph, TREE + row + "\n")
+
+    def test_lookup_requires_a_well_formed_package_scoped_tree(self):
+        for tree in ("", "arx-lookup v0.1.0\n", "arxd v0.1.0\n", TREE + TREE,
+                     TREE + "arxcovo-guest-publisher v0.1.0\n", TREE + "bad row\n",
+                     TREE + "arxd v9.0.0\n", TREE + "rusqlite v0.37.0\n"):
+            with self.subTest(tree=tree), self.assertRaises(package.Refusal):
+                package.check_lookup(metadata(), tree)
+        for dep in (edge("missing", None), edge("sqlite"), edge("sqlite", "unknown")):
+            with self.assertRaises(package.Refusal):
+                package.check_lookup(metadata(dep), TREE)
 
     def test_ambiguous_graph_or_wrong_lookup_package_refused(self):
         for mutate in (lambda m: m["packages"].append(m["packages"][0]),
@@ -179,7 +202,7 @@ class InspectionTests(unittest.TestCase):
             graph = metadata()
             mutate(graph)
             with self.assertRaises(package.Refusal):
-                package.check_lookup(graph)
+                package.check_lookup(graph, TREE)
 
     def test_rust_golden_vector(self):
         data = package.preimage(bytes(range(32)), bytes(range(32, 64)))
@@ -212,7 +235,15 @@ class PackageTests(unittest.TestCase):
         self.reports[("/usr/bin/readelf", "-W", "-s", lookup)] = SYMBOLS
         self.reports[("/usr/bin/readelf", "-W", "-V", lookup)] = VERSIONS
         self.reports[("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-                      "--filter-platform", "x86_64-unknown-linux-gnu", "--no-default-features")] = json.dumps(metadata())
+                      "--filter-platform", "x86_64-unknown-linux-gnu", "--no-default-features")] = json.dumps(
+                          metadata(edge("sqlite", None)))
+        self.reports[TREE_COMMAND] = TREE
+
+    def test_real_lookup_sqlite_tree_stops_before_publication(self):
+        self.reports[TREE_COMMAND] += "rusqlite v0.37.0\n"
+        with self.assertRaisesRegex(package.Refusal, "SQLite"):
+            package.verify(self.directory)
+        self.assertEqual(list(self.directory.glob("*.txt")), [])
 
     def write_manifest(self):
         self.digests = {name: hashlib.sha256((self.directory / name).read_bytes()).hexdigest() for name in IMAGES}
@@ -267,6 +298,16 @@ class PackageTests(unittest.TestCase):
         self.manifest.unlink()
         with self.assertRaises(FileNotFoundError):
             package.verify(self.directory)
+        self.run_tool.assert_not_called()
+
+    def test_empty_release_images_rejected_even_with_matching_hashes(self):
+        for name in IMAGES:
+            path = self.directory / name
+            path.write_bytes(b"")
+            self.write_manifest()
+            with self.subTest(name=name), self.assertRaisesRegex(package.Refusal, "single bounded regular file"):
+                package.verify(self.directory)
+            path.write_bytes(name.encode())
         self.run_tool.assert_not_called()
 
     def test_golden_check_precedes_file_hashes(self):
