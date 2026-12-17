@@ -361,6 +361,8 @@ impl InstalledStorageCustody {
             file: seed.file,
             size,
         };
+        // Malformed identifiers refuse here, before the queue and the writer link.
+        ensure!(effect.seed_identifiers_valid(), UNCONFIRMED);
         let verity = self.guest_request(by, |begin, done| {
             Request::MeasureSeed(Box::new(committed), binding, boot, effect, begin, done)
         })?;

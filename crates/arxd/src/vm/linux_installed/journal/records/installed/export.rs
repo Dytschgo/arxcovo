@@ -393,6 +393,29 @@ impl Installed {
         let measured = self.seed_verity(&run, cutoff).unwrap();
         assert_eq!(measured.len(), 32);
         assert_eq!(measured, expected);
+        // Malformed identifiers refuse at the facade, before the queue: the
+        // fixture writer would accept any device or inode, and a later call
+        // still succeeds on the same writer.
+        let mut wide = run.seed;
+        wide.file[8] = 1;
+        for seed in [
+            crate::vm::paths::FileIdentity {
+                volume: 0,
+                ..run.seed
+            },
+            wide,
+        ] {
+            let malformed = self.custody.measure_seed(
+                run.clone.clone(),
+                run.boot,
+                generation,
+                seed,
+                run.clone.seed.size,
+                cutoff,
+            );
+            assert!(malformed.is_err());
+        }
+        assert_eq!(self.seed_verity(&run, cutoff).unwrap(), expected);
         // A writer refusal is a refusal, never a local fallback.
         let unrecorded = self.custody.measure_seed(
             run.clone.clone(),

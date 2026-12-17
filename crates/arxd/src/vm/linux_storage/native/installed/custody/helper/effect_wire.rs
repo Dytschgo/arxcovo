@@ -239,18 +239,8 @@ impl Effect {
                     UNCONFIRMED
                 );
             }
-            Self::MeasureSeed {
-                generation,
-                file,
-                size,
-                ..
-            } => {
-                ensure!(
-                    *generation != [0; 16]
-                        && *file != [0; 16]
-                        && (1..=64 * 1024 * 1024).contains(size),
-                    UNCONFIRMED
-                );
+            Self::MeasureSeed { .. } => {
+                ensure!(self.seed_identifiers_valid(), UNCONFIRMED);
             }
             Self::PublishFlat { object } | Self::RemoveFlat { object } => {
                 ensure!(*object != [0; 16], UNCONFIRMED);
@@ -271,6 +261,28 @@ impl Effect {
             _ => {}
         }
         Ok(())
+    }
+
+    /// `MeasureSeed` identifiers: a nonzero generation and device, a nonzero inode
+    /// that a Linux `u64` `st_ino` can hold (zero-extended little-endian) and a
+    /// bounded seed size. Callers check this before queueing, so a malformed
+    /// request never reaches, or costs, a healthy writer session.
+    pub(in crate::vm::linux_storage) fn seed_identifiers_valid(&self) -> bool {
+        match self {
+            Self::MeasureSeed {
+                generation,
+                volume,
+                file,
+                size,
+            } => {
+                *generation != [0; 16]
+                    && *volume != 0
+                    && file[..8] != [0; 8]
+                    && file[8..] == [0; 8]
+                    && (1..=64 * 1024 * 1024).contains(size)
+            }
+            _ => false,
+        }
     }
 
     pub(in crate::vm::linux_storage) fn accepts(&self, reply: &Reply) -> bool {
@@ -702,7 +714,7 @@ mod tests {
         let effect = Effect::MeasureSeed {
             generation: [1; 16],
             volume: 2,
-            file: [3; 16],
+            file: 3_u128.to_le_bytes(),
             size: 4096,
         };
         let active = Activation {
@@ -713,6 +725,8 @@ mod tests {
             cleanup: None,
         };
         effect.check(active).unwrap();
+        assert!(effect.seed_identifiers_valid());
+        assert!(!Effect::StageFlat.seed_identifiers_valid());
         assert_eq!(effect.opcode(), MEASURE);
         assert!(!effect.takes_input() && !effect.is_preparation());
         let body = serde_json::to_value(&effect).unwrap();
@@ -724,34 +738,33 @@ mod tests {
         for name in ["/", "prepare", "cidata"] {
             assert!(!text.contains(name), "{text}");
         }
+        let with = |generation, volume, file, size| Effect::MeasureSeed {
+            generation,
+            volume,
+            file,
+            size,
+        };
+        let inode = 3_u128.to_le_bytes();
         for wrong in [
-            Effect::MeasureSeed {
-                generation: [0; 16],
-                volume: 2,
-                file: [3; 16],
-                size: 4096,
-            },
-            Effect::MeasureSeed {
-                generation: [1; 16],
-                volume: 2,
-                file: [0; 16],
-                size: 4096,
-            },
-            Effect::MeasureSeed {
-                generation: [1; 16],
-                volume: 2,
-                file: [3; 16],
-                size: 0,
-            },
-            Effect::MeasureSeed {
-                generation: [1; 16],
-                volume: 2,
-                file: [3; 16],
-                size: 64 * 1024 * 1024 + 1,
-            },
+            with([0; 16], 2, inode, 4096),
+            // A zero device.
+            with([1; 16], 0, inode, 4096),
+            // A zero inode, and inodes no Linux u64 st_ino can hold.
+            with([1; 16], 2, [0; 16], 4096),
+            with([1; 16], 2, (1_u128 << 64).to_le_bytes(), 4096),
+            with([1; 16], 2, ((1_u128 << 64) | 1).to_le_bytes(), 4096),
+            with([1; 16], 2, u128::MAX.to_le_bytes(), 4096),
+            with([1; 16], 2, inode, 0),
+            with([1; 16], 2, inode, 64 * 1024 * 1024 + 1),
         ] {
+            assert!(!wrong.seed_identifiers_valid());
             assert!(wrong.check(active).is_err());
         }
+        assert!(
+            with([1; 16], 2, u128::from(u64::MAX).to_le_bytes(), 4096)
+                .check(active)
+                .is_ok()
+        );
         // Recovery leases never measure.
         assert!(
             effect

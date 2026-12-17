@@ -473,11 +473,18 @@ fn restart(
         volume: seed.volume ^ 1,
         ..seed
     };
+    // Malformed identifiers: a zero device, or an inode wider than a u64 st_ino.
+    let zero_device = FileIdentity { volume: 0, ..seed };
+    let mut wide = seed;
+    wide.file[8] = 1;
     for (generation, seed, size) in [
         (other, seed, size),
         (generation, inode, size),
         (generation, device, size),
         (generation, seed, size + 1),
+        (generation, zero_device, size),
+        (generation, wide, size),
+        ([0; 16], seed, size),
     ] {
         assert!(measure(generation, seed, size).is_err());
     }

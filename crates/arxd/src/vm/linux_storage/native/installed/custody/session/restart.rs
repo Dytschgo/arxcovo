@@ -182,6 +182,8 @@ impl Custody<'_> {
         effect: Effect,
         by: Instant,
     ) -> Result<[u8; 32]> {
+        // Refuse malformed identifiers before any link use, so the writer is not fenced.
+        ensure!(effect.seed_identifiers_valid(), UNCONFIRMED);
         let Effect::MeasureSeed {
             generation,
             volume,
