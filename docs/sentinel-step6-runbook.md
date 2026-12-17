@@ -337,7 +337,7 @@ The in-repo code expects private counterparts that are not in this repository:
 | --- | --- | --- |
 | Resource provisioner | Baseline provisioning; `BoundObserver` (supplies `setup`), `RetireAdmission`, `CloneMedia`; sealed seed, VARS and linked disk. **It vouches for the seed content** | From [#1011](https://github.com/Dytschgo/arxcovo/pull/1011); see the [readiness note](sentinel-test-vm-readiness.md#effective-limits-data-mount-and-workload-separation) |
 | Writer manager activation | Starts `arxd linux-test-writer-manager` with a control channel on stdin and the provisioning channel on stdout; installs `/run/arxcovo/writer-manager.v1.json` | `custody/helper/responder.rs` |
-| Writer and quota observer units | Per-scope writer units; `arxd linux-test-quota-observer` with its view, leases and endpoint | Observer mount namespace is [N1](#1008-n1-to-n4) |
+| Writer and quota observer units | Per-scope writer units; `arxd linux-test-quota-observer` with its view, leases and endpoint | Its mount table check is [N1](#1008-n1-to-n4) |
 | Stage installer | Publishes the [five-file stage set](../packaging/linux/test-private/stage-manifest.md#stage-set) | Called the "private U installer" |
 | Signing key custody | `linux-test activate` and `revoke` need records signed by the release `recovery_key` | Root-only seed custody; see [recovery signing and stage withdrawal](#recovery-signing-and-stage-withdrawal-path-a) |
 
@@ -935,7 +935,7 @@ interrupted. The reboot clears `/run`.
 
 - **Purpose:** provision the dedicated ext4 `nodiscard` and group-quota TEST
   volume, as an image on a pinned loop device, inside a `0750` outer Btrfs
-  directory: the staged storage objects from
+  subvolume mounted at `/srv/outer`: the staged storage objects from
   [ADR 0100 pins](adr/0100-linux-test-v1-composition-and-userspace-producers.md#private-stage-pins-step-3c-1).
   This card is required on this host: its root filesystem is Btrfs mounted
   `discard=async` and cannot serve as the TEST workspace. The `nodiscard` rules
@@ -944,9 +944,16 @@ interrupted. The reboot clears `/run`.
 - **Preconditions:** S6-02 (quota tools); D7, D8, D12; approved target and cap; E5
   rendered.
 - **Outline (exact commands depend on E5):**
-  - outer Btrfs directory: root owner, `<owner-group>`, mode `0750`, no access or
-    default ACL, holding only the workspace image (`root`, `0600`) and golden image
-    (`root`, `0400`). Mode `0711` refuses;
+  - **first, before either image exists:** `/srv/outer` is its own mount point of a
+    dedicated, **non-top-level** Btrfs subvolume (`FSROOT` is not `/`), persisted by
+    a pinned mount unit; the stage's storage profile pins that mount. A plain
+    directory under an existing mount, Btrfs or not, refuses. Require
+    `fsroot=$(findmnt -M /srv/outer -no FSROOT)` to succeed, be non-empty and not
+    be `/`, else stop and report.
+    [S6-08](#s6-08-storage-observation-anchors) depends on it;
+  - outer Btrfs subvolume root: root owner, `<owner-group>`, mode `0750`, no access
+    or default ACL, holding only the workspace image (`root`, `0600`) and golden
+    image (`root`, `0400`). Mode `0711` refuses;
   - ext4 workspace on the pinned loop device, `nodiscard`, group quota with hard
     byte and inode limits; separate read-only quota view; state and asset
     directories;
@@ -954,8 +961,9 @@ interrupted. The reboot clears `/run`.
   - refuse to format or overwrite any existing non-empty file, device or mount.
     Every target path must be absent before creation;
   - record the trim timer and job inventory without enabling anything.
-- **Evidence:** `stat` and `getfacl` for each object; `findmnt` mount IDs,
-  `ro`/`rw` and options; `quotaon -p`; `exclusive_operation` reads `none`; cap,
+- **Evidence:** `stat` and `getfacl` for each object;
+  `findmnt -M /srv/outer -no FSROOT,SOURCE,OPTIONS` and its mount unit; `findmnt`
+  mount IDs, `ro`/`rw` and options; `quotaon -p`; `exclusive_operation` reads `none`; cap,
   charge and outer reserve recorded separately; the loaded-or-disabled `fstrim`
   state (N2).
 - **Rollback:** unmount and detach only objects this card created, verified by
@@ -976,9 +984,9 @@ interrupted. The reboot clears `/run`.
 - **Preconditions:** S6-05; D7; the artifact of the frozen commit, transferred and
   checked against its manifest (`commit` equals the frozen SHA; `bytes` and `sha256`
   equal the file; `test` equals the path below).
-- **Outline:** copy the pinned test binary into a root-only directory with mode
-  `0700` (the artifact download does not keep the execute bit), then in a disposable
-  mount namespace:
+- **Outline:** copy the pinned test binary into a root-only directory (mode `0700`)
+  and `chmod 0700` the copied `arxd-s606-tests` itself (the artifact download does
+  not keep the execute bit), then in a disposable mount namespace:
 
   ```sh
   unshare --mount --propagation private -- bash -euc '
@@ -1004,13 +1012,16 @@ interrupted. The reboot clears `/run`.
   `systemd-analyze verify` on each unit; `systemctl daemon-reload`; start nothing
   that the design does not require before `arxd`. No new drop-in on `arxd.service`
   beyond what the reviewed release itself verifies.
-- **`/proc` visibility pre-check (read-only):** `arxd` reads the P0 manager's
-  `/proc/<p0_pid>/mountinfo` (world-readable, `0444`) across P0's private mount
-  namespace. Before installing anything, confirm that `/proc` is not mounted with
-  `hidepid` and that `arxd.service` has no `ProtectProc` that would block the read:
+- **`/proc` visibility pre-check (read-only):** `arxd` and the quota observer both
+  read the P0 manager's `/proc/<p0_pid>/mountinfo` (world-readable, `0444`): the
+  mount table of P0's private mount namespace, not their own. Before installing
+  anything, confirm that the `/proc` mount-options lookup succeeds and is not empty,
+  that `/proc` is not mounted with `hidepid` and that `arxd.service` has no
+  `ProtectProc` that would block the read:
 
   ```sh
-  case "$(findmnt -no OPTIONS /proc)" in *hidepid*) echo refuse; exit 75 ;; esac
+  opts=$(findmnt -M /proc -no OPTIONS) && [ -n "$opts" ] || { echo refuse; exit 75; }
+  case "$opts" in *hidepid*) echo refuse; exit 75 ;; esac
   [ "$(systemctl show arxd.service -p ProtectProc --value)" = default ]
   ```
 
@@ -1035,8 +1046,9 @@ interrupted. The reboot clears `/run`.
     [`responder.rs`](../crates/arxd/src/vm/linux_storage/native/installed/custody/helper/responder.rs)
     reads it.
 - **Evidence:** digests, ownership and modes; unit properties; `LoadState`,
-  `ActiveState` and `SubState` of all three services; observer mount namespace plan (N1, confirmed live at N-closed); provisioner serves `BoundObserver`
-  with `setup`, `RetireAdmission` and `CloneMedia`.
+  `ActiveState` and `SubState` of all three services; the plan for both readers of
+  P0's mount table (N1, confirmed live at N-closed); provisioner serves
+  `BoundObserver` with `setup`, `RetireAdmission` and `CloneMedia`.
 - **Rollback:** stop and remove only the files and units this card installed, then
   `daemon-reload`.
 
@@ -1053,6 +1065,9 @@ interrupted. The reboot clears `/run`.
   been audited, this card cannot be rendered.
 - **Preconditions:** the artifact audited against its digest manifest and the stage's
   [publisher pins](../packaging/linux/test-private/stage-manifest.md#publisherpin); S6-07.
+  The two `/srv/outer` checks that open the
+  [anchor host setup](#s6-08-storage-observation-anchors) pass **before the card
+  writes anything**.
 - **Outline:**
   - from the artifact, install `arxcovo-guest-publisher`,
     `arxcovo-guest-publisher.service`, `arxcovo-guest-publisher.socket`,
@@ -1088,14 +1103,16 @@ Neither anchor lives inside `/srv/outer`, which holds **exactly the two images**
 | Outer | Empty sibling Btrfs subvolume, mounted read-only at `/srv/arxcovo-guest-observe/outer` | Same path |
 | Workspace | Plain empty directory `/srv/test/guest-observe`. **Do not mount it on the host:** the `ext4_mount` check would refuse an alias | `arxcovo-guest-publisher.service` binds it read-only as `/srv/arxcovo-guest-observe/workspace` |
 
-**Precondition:** `findmnt -no FSROOT /srv/outer` is not `/`. If it is `/`, stop and
-report: the sibling subvolume would then appear inside `/srv/outer`. Empty output
-means `/srv/outer` is not its own mount point: also stop and report.
+**Precondition:** `/srv/outer` is the dedicated subvolume mount that
+[S6-05](#s6-05--provision-the-test-storage-volume) pinned. The first two lines below
+must both succeed before anything is written; if either fails, stop and report. With
+`FSROOT` `/`, the sibling subvolume would appear inside `/srv/outer`.
 
 Host setup:
 
 ```sh
-dev=$(findmnt -no SOURCE /srv/outer | sed 's/\[.*$//'); [ "$(findmnt -no FSROOT /srv/outer)" != / ]
+fsroot=$(findmnt -M /srv/outer -no FSROOT) && [ -n "$fsroot" ] && [ "$fsroot" != / ] || { echo refuse; exit 75; }
+dev=$(findmnt -M /srv/outer -no SOURCE | sed 's/\[.*$//') && [ -n "$dev" ] || { echo refuse; exit 75; }
 install -d -m0700 /run/arxcovo-s608-top && mount -t btrfs -o subvolid=5,nodev,nosuid,noexec "$dev" /run/arxcovo-s608-top
 btrfs subvolume create /run/arxcovo-s608-top/@arxcovo-guest-observe
 chown 0:0 /run/arxcovo-s608-top/@arxcovo-guest-observe && chmod 0555 /run/arxcovo-s608-top/@arxcovo-guest-observe
@@ -1234,17 +1251,22 @@ directory holding the reviewed `client.json`.
 - **Record** the output and exit code, that no grant, dispatch or VM exists, and
   the **`PROVISIONAL` 10 s** timing from the three fields. `join_expired` is a
   finding; changing the constant is a code change and a new freeze.
-- **Quota observer (N1).** Qualification composes the storage producers, so record
-  the running quota observer here, in the mount namespace that shows the pinned
-  read-only view. If a non-root read cannot establish it, record `unknown` and
-  settle it on a reviewed read-only card before S6-11.
+- **P0 mount table (N1).** Qualification composes the storage producers, so both
+  readers first run here. `arxd` and `arxcovo-linux-test-quota-observer` each read
+  **P0's** `/proc/<p0_pid>/mountinfo`, the opener's table, not their own. Require
+  live evidence that both can read it and that each observes the pinned workspace
+  and quota view there. A matching mount ID in the observer's own namespace is
+  neither necessary nor sufficient. If a non-root read cannot establish this for
+  both, record `unknown` and settle it on a reviewed read-only card. S6-11 does not
+  open while N1 is `unknown`.
 
 ### S6-11 — Install the shipping record
 
 - **Purpose:** open the Option 2 gate, and only for the traced digests.
 - **Preconditions:** `N-trace` PASS independently checked, including every negative
-  case; [`N-closed`](#n-closed) PASS; host digests, environment (D4, D5), policy digests and
-  generation equal the record's pins.
+  case; [`N-closed`](#n-closed) PASS, with its N1 evidence established, not `unknown`;
+  host digests, environment (D4, D5), policy digests and generation equal the
+  record's pins.
 - **Outline:**
 
   ```sh
@@ -1388,7 +1410,7 @@ the publisher running while the boot needs live evidence.
 
 | Nit | Where | Pass |
 | --- | --- | --- |
-| N1 observer mount namespace | N-closed | Pinned read-only view's mount ID visible to the observer |
+| N1 observer mount view | N-closed | `arxd` and the quota observer both read P0's `/proc/<p0_pid>/mountinfo` and observe the pinned workspace and quota view there. `unknown` blocks S6-11 |
 | N2 loaded but disabled `fstrim` | S6-05 | State recorded; not started during the run |
 | N3 `5.18.0` floor also refuses backports | D7 | Kernel at or above `5.18.0` |
 | N4 ignored sysfs test | S6-06 | One test ran and passed |

@@ -26,7 +26,7 @@ Frozen commit `4aa6c48664078a83eaaf031d9669f210e9f0fcd9`. All six runs passed on
 
 ### Merged PRs (merge order)
 
-Since Batch 75, [#1044](https://github.com/Dytschgo/arxcovo/pull/1044) (Batch 75 itself, Astra R1 PASS, `61839122172`) and [#1045](https://github.com/Dytschgo/arxcovo/pull/1045) (`4aa6c4866`, the shipping-trace idle wait that became the round 2 frozen commit, Opus R1 PASS, `61840422711`) merged. Wave 5 follows: each review is independent, in a separate thread and from the other model family, and no local Cargo build was run.
+Since Batch 75, [#1044](https://github.com/Dytschgo/arxcovo/pull/1044) (`babc595f2`, Batch 75 itself, Astra R1 PASS, `61839122172`) and [#1045](https://github.com/Dytschgo/arxcovo/pull/1045) (`4aa6c4866`, the shipping-trace idle wait that became the round 2 frozen commit, Opus R1 PASS, `61840422711`) merged. Wave 5 follows: each review is independent, in a separate thread and from the other model family, and no local Cargo build was run.
 
 | PR | Merge | Content | Builder | Reviewer and outcome | `agent-review` |
 | --- | --- | --- | --- | --- | --- |
