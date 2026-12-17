@@ -49,8 +49,7 @@ def report(*command):
 
 
 def check_elf(text, name):
-    # Match paired_nss/role_build.py's PIE shape on both targets. The
-    # interpreter is allowed only as PT_INTERP, never as a direct dependency.
+    # Match paired_nss/role_build.py's PIE shape on both targets.
     for pattern in (r"Class:\s+ELF64", r"Machine:\s+Advanced Micro Devices X86-64",
                     r"Type:\s+DYN\b.*", r"LOAD\s+.*", r".*\(FLAGS_1\).*\bPIE\b.*"):
         require(re.search(rf"^\s*{pattern}$", text, re.MULTILINE), f"{name}: expected x86-64 PIE")
@@ -65,8 +64,9 @@ def check_elf(text, name):
             f"{name}: malformed or duplicate dependency")
     if name == "arx-lookup":
         require(len(interp) == 1 and loaders == [LOADER], "arx-lookup: wrong interpreter")
-        require("libc.so.6" in needed and set(needed) <= {"libc.so.6", "libgcc_s.so.1", "libm.so.6"},
-                "arx-lookup: unexpected dependencies")
+        require("libc.so.6" in needed and set(needed) <= {
+            "libc.so.6", "libgcc_s.so.1", "libm.so.6", Path(LOADER).name,
+        }, "arx-lookup: unexpected dependencies")
     else:
         require(not interp and not loaders and not needed, f"{name}: expected static PIE")
 

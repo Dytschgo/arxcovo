@@ -130,14 +130,18 @@ class InspectionTests(unittest.TestCase):
                     package.check_elf(bad, name)
 
     def test_lookup_interpreter_and_dependency_allowlist(self):
+        loader = LIBC.replace("libc.so.6", "ld-linux-x86-64.so.2")
         package.check_elf(LOOKUP, "arx-lookup")
+        package.check_elf(LOOKUP + loader, "arx-lookup")
         package.check_elf(LOOKUP + LIBC.replace("libc.so.6", "libgcc_s.so.1")
                           + LIBC.replace("libc.so.6", "libm.so.6"), "arx-lookup")
         for bad in (PIE + LIBC, PIE + INTERP, LOOKUP + INTERP, LOOKUP + LIBC, LOOKUP + "(NEEDED)",
                     LOOKUP.replace("/lib64/", "/lib/"), LOOKUP.replace("INTERP", "NOTE"),
                     LOOKUP.replace(".so.2]", ".so.2]extra]"), LOOKUP.replace(".so.6]", ".so.6]extra]"),
                     LOOKUP.replace("libc.so.6", "libm.so.6"), LOOKUP.replace("ELF64", "ELF32"),
-                    LOOKUP + LIBC.replace("libc.so.6", "ld-linux-x86-64.so.2"),
+                    LOOKUP + loader * 2, PIE + INTERP + loader, PIE + LIBC + loader,
+                    LOOKUP + loader.replace("so.2", "so.3"),
+                    LOOKUP + LIBC.replace("libc.so.6", package.LOADER),
                     LOOKUP + LIBC.replace("libc.so.6", "libsqlite3.so.0")):
             with self.subTest(bad=bad), self.assertRaises(package.Refusal):
                 package.check_elf(bad, "arx-lookup")
