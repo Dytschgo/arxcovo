@@ -98,13 +98,17 @@ fn number(bytes: &[u8]) -> Observation<u32> {
 }
 
 pub(super) fn length(head: &[u8; 16]) -> Observation<usize> {
+    bounded_length(head, MAX)
+}
+
+pub(super) fn bounded_length(head: &[u8; 16], limit: usize) -> Observation<usize> {
     require(head[0] == b'l' && matches!(head[1], 2 | 4) && head[2] & !7 == 0 && head[3] == 1)?;
     require(number(&head[8..12])? != 0)?;
     let fields = number(&head[12..])? as usize;
     let body = number(&head[4..8])? as usize;
-    require((1..=MAX).contains(&fields) && (1..=MAX).contains(&body))?;
+    require((1..=MAX).contains(&fields) && (1..=limit).contains(&body))?;
     let len = 16 + fields.next_multiple_of(8) + body;
-    require(len <= MAX)?;
+    require(len <= limit)?;
     Ok(len)
 }
 
@@ -210,8 +214,17 @@ pub(super) fn decode<'a>(
     client: &str,
     expected: Expected<'_>,
 ) -> Observation<&'a [u8]> {
+    bounded_decode(bytes, client, expected, MAX)
+}
+
+pub(super) fn bounded_decode<'a>(
+    bytes: &'a [u8],
+    client: &str,
+    expected: Expected<'_>,
+    limit: usize,
+) -> Observation<&'a [u8]> {
     let head = bytes.first_chunk::<16>().ok_or(Missing)?;
-    require(length(head)? == bytes.len())?;
+    require(bounded_length(head, limit)? == bytes.len())?;
     let end = 16 + number(&head[12..])? as usize;
     let mut fields = &bytes[16..end];
     let body = &bytes[end.next_multiple_of(8)..];

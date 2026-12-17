@@ -14,7 +14,7 @@ const BUS_ID: &str = "00112233445566778899aabbccddeeff";
 /// `NameAcquired`; they differ in header field order, flags, serials and
 /// whether the two frames arrive in one write.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Style {
+pub(crate) enum Style {
     /// `dbus-daemon`: separate writes, no flags, small serials.
     Daemon,
     /// `dbus-broker`: one coalesced write, `NO_REPLY_EXPECTED` on driver
@@ -22,11 +22,12 @@ enum Style {
     Broker,
 }
 
-struct Call {
-    serial: u32,
-    member: String,
+pub(crate) struct Call {
+    pub(crate) serial: u32,
+    pub(crate) path: String,
+    pub(crate) member: String,
     destination: String,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -48,6 +49,7 @@ fn read_call(stream: &mut UnixStream) -> Option<Call> {
     message.resize(total, 0);
     stream.read_exact(&mut message[16..]).unwrap();
     let (mut member, mut destination) = (String::new(), String::new());
+    let mut path = String::new();
     let mut at = 16;
     while at < 16 + fields_len {
         at = at.next_multiple_of(8);
@@ -73,6 +75,7 @@ fn read_call(stream: &mut UnixStream) -> Option<Call> {
             other => panic!("unexpected field type {other}"),
         };
         match code {
+            1 => path = value,
             3 => member = value,
             6 => destination = value,
             _ => {}
@@ -80,13 +83,14 @@ fn read_call(stream: &mut UnixStream) -> Option<Call> {
     }
     Some(Call {
         serial: u32_at(&head, 8),
+        path,
         member,
         destination,
         body: message[16 + fields_len.next_multiple_of(8)..].to_vec(),
     })
 }
 
-fn reply(
+pub(crate) fn reply(
     style: Style,
     to: &Call,
     sender: &str,
@@ -173,7 +177,7 @@ fn read_line(stream: &mut UnixStream) -> Vec<u8> {
 
 /// A D-Bus error reply to `to` from `sender`, as systemd sends for a peer
 /// that already exited or is in no unit.
-fn error(to: &Call, sender: &str, client: &str) -> Vec<u8> {
+pub(crate) fn error(to: &Call, sender: &str, client: &str) -> Vec<u8> {
     let mut out = vec![b'l', 3, 1, 1];
     out.extend([0; 12]);
     text_field(&mut out, 4, "org.freedesktop.systemd1.NoUnitForPID");
@@ -195,10 +199,33 @@ fn serve(style: Style, stream: UnixStream, pid: u32, uid: u32, extra: Option<Vec
 /// [`serve`], answering the first `rejected` `Get` calls with an error.
 fn serve_with(
     style: Style,
+    stream: UnixStream,
+    credentials: (u32, u32),
+    extra: Option<Vec<u8>>,
+    mut rejected: usize,
+) {
+    serve_scripted(style, stream, credentials, extra, |call| {
+        assert_eq!(call.member, "Get");
+        assert_eq!(call.path, UNIT_OBJECT);
+        if rejected > 0 {
+            rejected -= 1;
+            return Some(error(call, SYSTEMD_OWNER, CLIENT));
+        }
+        let mut expected = Vec::new();
+        string(&mut expected, "org.freedesktop.systemd1.Unit");
+        string(&mut expected, "ActiveState");
+        assert_eq!(call.body, expected);
+        let value = variant_string("activating");
+        Some(reply(style, call, SYSTEMD_OWNER, CLIENT, "v", &value))
+    })
+}
+
+pub(crate) fn serve_scripted(
+    style: Style,
     mut stream: UnixStream,
     (pid, uid): (u32, u32),
     extra: Option<Vec<u8>>,
-    mut rejected: usize,
+    mut respond: impl FnMut(&Call) -> Option<Vec<u8>>,
 ) {
     let auth = read_line(&mut stream);
     let uid_text = hex::encode(geteuid().as_raw().to_string());
@@ -237,20 +264,11 @@ fn serve_with(
             "GetConnectionUnixUser" => {
                 vec![reply(style, &call, driver, CLIENT, "u", &uid.to_le_bytes())]
             }
-            "Get" if rejected > 0 => {
-                rejected -= 1;
-                vec![error(&call, SYSTEMD_OWNER, CLIENT)]
-            }
-            "Get" => {
+            _ => {
                 assert_eq!(call.destination, SYSTEMD_OWNER);
-                let mut expected = Vec::new();
-                string(&mut expected, "org.freedesktop.systemd1.Unit");
-                string(&mut expected, "ActiveState");
-                assert_eq!(call.body, expected);
-                let value = variant_string("activating");
-                vec![reply(style, &call, SYSTEMD_OWNER, CLIENT, "v", &value)]
+                let Some(frame) = respond(&call) else { return };
+                vec![frame]
             }
-            other => panic!("unexpected call {other}"),
         };
         for frame in frames {
             stream.write_all(&frame).unwrap();
@@ -412,6 +430,7 @@ fn a_method_error_refuses_only_that_call_and_keeps_the_stream() {
 fn error_frames_must_answer_exactly_this_call() {
     let call = Call {
         serial: 5,
+        path: String::new(),
         member: String::new(),
         destination: String::new(),
         body: Vec::new(),

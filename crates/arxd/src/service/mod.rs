@@ -57,7 +57,7 @@ pub use owner_agreement::account_lookup;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(crate) use owner_agreement::guest_bus;
+pub(crate) use owner_agreement::{guest_bus, system_bus};
 #[cfg(all(feature = "full", target_os = "linux"))]
 pub(crate) mod guest_config;
 mod owner_artifacts;
@@ -561,10 +561,10 @@ pub(crate) mod cluster_build;
 /// (ADR 0101; the actor is now Role 4's fixed child), and any other such argv (for example
 /// `["linux-test-actor", "--x"]`) returns `Some(2)`, the usage exit. The stage installer
 /// requires the exact private argv and root custody. The root-only Path A recovery verbs
-/// `service sign-activation`, `service sign-revocation` and `service withdraw-stage`
-/// (ADR 0101 addendum, R2-07A/R2-08A) take no arguments. The manager-confined
-/// writer helper and quota observer each require their exact private argv
-/// and a protected activation channel.
+/// `service sign-activation`, `service sign-revocation`, `service sign-readback` and
+/// `service withdraw-stage` (ADR 0101 addendum, R2-07A/R2-08A/R3-05A) take no arguments.
+/// The manager-confined writer helper and quota observer each require their exact private
+/// argv and a protected activation channel.
 /// The exact `["--linux-test-bootstrap"]` argv selects the
 /// bootstrap child. Every other argv returns `None`, leaving ordinary dispatch (including
 /// `service status`) unchanged.

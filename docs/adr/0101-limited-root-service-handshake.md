@@ -2537,3 +2537,19 @@ before ordinary dispatch. Code:
 Hosted tests cover these refusals and outputs on tmpfs with injected identity, clocks and
 systemd observations. Live root custody, systemd and Sentinel paths are
 **unverified on real hardware**.
+
+**R3-05A `sign-readback` (2026-12-17).** `arxd service sign-readback` is the third signer
+under the same root-only Path A contract: no arguments, root before input and again before
+the seed, the same 16 KiB raw stdin rule and anchored `Dir::key` open, the same exit codes and
+refusal tokens, and only the 128-digit hex signature on stdout. Its stdin is one readback
+payload (`purpose` `readback`, `version` 1, a nonzero 32-byte hex `challenge`, nonzero
+`expires_utc_ms` and `expires_monotonic_ms`), validated by the daemon's own
+`ReadbackRequest` decoder before the seed opens. It signs under the separate
+`arxcovo/linux-test/recovery-readback/v1\0` domain and self-checks through
+`ReadbackRequest::verify` at live clocks, so an expired request or a window over 60 s
+refuses `record`. The owner sends the result as an ordinary `linux-test readback`
+request. The service answers read-only, once per challenge, and echoes the challenge. The
+reply's `lh02_receipt_id` and `lh03_receipt_id` are the receipt ids `sign-activation`
+binds, and a later readback reports the `activation_digest` that `sign-revocation`
+binds. The daemon still never touches the seed. No socket, RPC, grant or privilege is
+added.
