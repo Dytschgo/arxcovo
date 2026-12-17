@@ -30,11 +30,15 @@ use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::{
         guest_bus::Activity,
-        launch::{LaunchPins, issuer_ready::PUBLICATION_CLOSED},
+        launch::{
+            LaunchPins,
+            issuer_ready::{JoinExpired, PUBLICATION_CLOSED},
+        },
         layout::Layout,
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
         owner_agreement::installed_service_resolver,
+        owner_cli::linux_test::QualifyEvidence,
         unix::bootstrap::require_actor_launch,
     },
     vm::linux_installed::{
@@ -285,16 +289,20 @@ impl StagedRoute {
                 })
             },
         );
-        let joined = joined.map_err(|error| with_cleanup(error, route.retire()))?;
+        let joined = joined.map_err(|error| with_cleanup(join_failure(error), route.retire()))?;
         let custody = route.listener_custody();
         publish(
             effects,
             &self.slot,
             route,
             joined,
-            || {
+            |refusal| {
                 ensure!(!opening_stop.load(Ordering::SeqCst), "opening stopped");
-                publication_gate(&self.deployment)?;
+                let directory = self.deployment.stage_directory()?;
+                publication_gate(
+                    shipping_record::verify_installed(directory, self.deployment.stage()),
+                    refusal,
+                )?;
                 ensure!(!opening_stop.load(Ordering::SeqCst), "opening stopped");
                 Ok(())
             },
@@ -382,11 +390,18 @@ impl P3Inputs<'_> {
     }
 }
 
-/// Spend the shipping proof only after a successful P3, before creating
-/// even the grant registry. All errors take the joined-session cleanup path.
-fn publication_gate(deployment: &StagedDeployment) -> Result<()> {
-    shipping_record::verify_installed(deployment.stage_directory()?, deployment.stage())
-        .context(PUBLICATION_CLOSED)
+fn join_failure(error: anyhow::Error) -> anyhow::Error {
+    let evidence = if error.is::<JoinExpired>() {
+        QualifyEvidence::JoinExpired {}
+    } else {
+        QualifyEvidence::JoinFailed {}
+    };
+    error.context(evidence)
+}
+
+/// Tag only the shipping verifier's refusal, never cancellation or a later bind failure.
+fn publication_gate(verified: Result<()>, refusal: QualifyEvidence) -> Result<()> {
+    verified.context(refusal).context(PUBLICATION_CLOSED)
 }
 
 impl P3 {
@@ -415,12 +430,18 @@ fn publish(
     slot: &ActorSlot,
     route: ActorRoute,
     joined: Joined<'static, P3>,
-    gate: impl FnOnce() -> Result<()>,
+    gate: impl FnOnce(QualifyEvidence) -> Result<()>,
     start: impl FnOnce(&SessionParts) -> Result<()>,
 ) -> Result<()> {
+    let ms = |elapsed: std::time::Duration| u16::try_from(elapsed.as_millis()).unwrap_or(u16::MAX);
+    let refusal = QualifyEvidence::PublicationGateRefused {
+        provisional_to_p3_ms: ms(joined.provisional_to_p3),
+        issuer_ready_to_p3_ms: ms(joined.issuer_ready_to_p3),
+        join_to_p3_ms: ms(joined.join_to_p3),
+    };
     let session = Arc::new(joined.session);
     let mut route = Some(route);
-    let result = gate().and_then(|()| {
+    let result = gate(refusal).and_then(|()| {
         let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
         let parts = (
             Arc::clone(&session),

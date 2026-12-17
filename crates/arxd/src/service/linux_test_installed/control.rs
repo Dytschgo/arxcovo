@@ -5,7 +5,7 @@ use super::{
     InstalledLinuxSelection, InstalledTestEffects, InstalledTestRuntime,
     runtime::ControlPeerBinding, slot::LazySlot,
 };
-use crate::service::owner_cli::linux_test::{ACK, Outcome, Request};
+use crate::service::owner_cli::linux_test::{ACK, Outcome, QualifyEvidence, Request, Verb};
 use anyhow::{Result, bail};
 use std::{
     path::PathBuf,
@@ -253,12 +253,28 @@ pub(crate) async fn serve_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
         request => match entry.get_or_open_runtime(pinned).await {
             Ok(Some(runtime)) => runtime.execute_control(&peer_binding, request).await,
+            Ok(None) if verb == Verb::Qualify => {
+                let _ = QualifyEvidence::OpenUnavailable {}.send(&mut stream).await;
+                return Ok(());
+            }
+            Err(error) if verb == Verb::Qualify => {
+                let _ = open_failure(&error).send(&mut stream).await;
+                return Ok(());
+            }
             Ok(None) => Outcome::Refused,
             Err(_) => Outcome::Unconfirmed,
         },
     };
     let _ = outcome.send(verb, &mut stream).await;
     Ok(())
+}
+
+// Only a typed marker from this open can attest to the gate. Never forward error text.
+fn open_failure(error: &anyhow::Error) -> QualifyEvidence {
+    error
+        .downcast_ref::<QualifyEvidence>()
+        .copied()
+        .unwrap_or(QualifyEvidence::OpenFailed {})
 }
 
 /// Helper to reject an `ARXQ` stream when no installed Linux TEST control entry is configured.
@@ -270,6 +286,45 @@ pub(crate) fn refuse_unconfigured_control() -> anyhow::Error {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn failed_store_open_returns_only_fixed_evidence_before_p3() {
+        use crate::service::{
+            linux_test_installed::NativeDormantEffects,
+            linux_test_vm_enrollment::tests::active_for_peer,
+        };
+
+        // A file in place of the state directory fails before route binding.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let enrollment = Arc::new(active_for_peer(1000, 1000));
+        let effects: Arc<dyn InstalledTestEffects> =
+            Arc::new(NativeDormantEffects::new(enrollment));
+        let entry = InstalledControlEntry::new(
+            Arc::default(),
+            file.path().to_owned(),
+            Arc::new(|_, _, _| Some([1; 32])),
+            Arc::new(move |_| Some(effects.clone())),
+        );
+        let (mut client, server) = tokio::io::duplex(512);
+        client
+            .write_all(b"\0\0\0\x12{\"verb\":\"qualify\"}")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        serve_control_stream(server, entry.clone(), Some((1000, 1000)), "owner")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut reply)
+            .await
+            .unwrap();
+        assert!(entry.current_runtime().is_none());
+        assert!(reply.starts_with(ACK));
+        assert_eq!(
+            &reply[ACK.len() + 4..],
+            br#"{"outcome":"unconfirmed","evidence":{"reason":"open_failed"}}"#
+        );
+    }
 
     /// The stage pinned at `ACK` is the only one a lazy open composes from: a stage exchanged
     /// between `ACK` and the request, or a peer the stage does not name, opens nothing.

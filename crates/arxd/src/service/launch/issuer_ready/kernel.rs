@@ -198,7 +198,7 @@ impl Channel for KernelChannel {
                 cutoff_ms
                     .checked_sub(now)
                     .filter(|ms| *ms > 0)
-                    .context("issuer-ready cutoff")
+                    .context(super::READY_CUTOFF)
             })
             .and_then(|left| {
                 Ok(sockopt::set_socket_timeout(
@@ -208,8 +208,12 @@ impl Channel for KernelChannel {
                 )?)
             })
             .and_then(|()| {
-                net::receive(&self.socket, MAX_LEN, 0, RecvFlags::empty())
-                    .map_err(|e| anyhow!("issuer-ready record: {e:?}"))
+                net::receive(&self.socket, MAX_LEN, 0, RecvFlags::empty()).map_err(|e| match e {
+                    net::RecvError::Os(rustix::io::Errno::AGAIN) => {
+                        anyhow!(super::JoinExpired("issuer-ready record cutoff"))
+                    }
+                    _ => anyhow!("issuer-ready record: {e:?}"),
+                })
             });
         // The one Phase 2 reader is done: unread data is loss again from here on.
         self.close_window();

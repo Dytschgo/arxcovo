@@ -223,6 +223,76 @@ pub enum Outcome {
     Unconfirmed,
 }
 
+/// Only the shipping check after a successful join can attest P3. No free-form fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum QualifyEvidence {
+    OpenUnavailable {},
+    OpenFailed {},
+    JoinFailed {},
+    JoinExpired {},
+    PublicationGateRefused {
+        provisional_to_p3_ms: u16,
+        issuer_ready_to_p3_ms: u16,
+        join_to_p3_ms: u16,
+    },
+}
+
+impl QualifyEvidence {
+    fn outcome(self) -> Outcome {
+        match self {
+            Self::OpenUnavailable {} => Outcome::Refused,
+            _ => Outcome::Unconfirmed,
+        }
+    }
+
+    fn valid(self) -> bool {
+        match self {
+            Self::PublicationGateRefused {
+                provisional_to_p3_ms,
+                issuer_ready_to_p3_ms,
+                join_to_p3_ms,
+            } => {
+                join_to_p3_ms <= issuer_ready_to_p3_ms
+                    && issuer_ready_to_p3_ms <= provisional_to_p3_ms
+                    && provisional_to_p3_ms < 10_000
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) async fn send(self, stream: &mut (impl AsyncWrite + Unpin)) -> Result<(), Error> {
+        if !self.valid() {
+            return Outcome::Unconfirmed.send(Verb::Qualify, stream).await;
+        }
+        let reply = Reply {
+            outcome: self.outcome(),
+            readback: None,
+            evidence: Some(self),
+        };
+        write_frame(stream, &encode_frame(&reply)?).await
+    }
+}
+
+impl std::fmt::Display for QualifyEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenUnavailable {} => f.write_str("phase=open reason=open_unavailable"),
+            Self::OpenFailed {} => f.write_str("phase=open reason=open_failed"),
+            Self::JoinFailed {} => f.write_str("phase=join reason=join_failed"),
+            Self::JoinExpired {} => f.write_str("phase=join reason=join_expired"),
+            Self::PublicationGateRefused {
+                provisional_to_p3_ms,
+                issuer_ready_to_p3_ms,
+                join_to_p3_ms,
+            } => write!(
+                f,
+                "phase=p3_complete reason=publication_gate_refused provisional_to_p3_ms={provisional_to_p3_ms} issuer_ready_to_p3_ms={issuer_ready_to_p3_ms} join_to_p3_ms={join_to_p3_ms}"
+            ),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for Outcome {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match String::deserialize(deserializer)?.as_str() {
@@ -282,10 +352,7 @@ impl Outcome {
         if !self.matches(verb) || self == Self::Read {
             return Err(Error::Invalid);
         }
-        let reply = Reply {
-            outcome: self,
-            readback: None,
-        };
+        let reply = Reply::from(self);
         write_frame(stream, &encode_frame(&reply)?).await
     }
 
@@ -301,14 +368,12 @@ impl Outcome {
         let reply = Reply {
             outcome: Self::Read,
             readback: Some(readback),
+            evidence: None,
         };
         write_frame(stream, &encode_frame(&reply)?).await
     }
 
-    async fn read(
-        verb: Verb,
-        stream: &mut (impl AsyncRead + Unpin),
-    ) -> Result<(Self, Option<Readback>), Error> {
+    async fn read(verb: Verb, stream: &mut (impl AsyncRead + Unpin)) -> Result<Reply, Error> {
         // Bound the pre-reply wait by the verb's protected completion cutoff
         // (manifest cutoff plus recovery allowance for qualification, recovery
         // allowance for activation/revocation). Once the first reply byte
@@ -321,15 +386,19 @@ impl Outcome {
             .map_err(|_| Error::Transport)?;
         let mut frame = AsyncReadExt::chain(first.as_slice(), stream);
         let reply: Reply = parse_object(&read_frame(&mut frame).await?)?;
-        if !reply.outcome.matches(verb) || (reply.outcome == Self::Read) != reply.readback.is_some()
+        if !reply.outcome.matches(verb)
+            || (reply.outcome == Self::Read) != reply.readback.is_some()
+            || reply.evidence.is_some_and(|e| {
+                verb != Verb::Qualify || reply.outcome != e.outcome() || !e.valid()
+            })
         {
             return Err(Error::Invalid);
         }
-        Ok((reply.outcome, reply.readback))
+        Ok(reply)
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
     outcome: Outcome,
@@ -339,6 +408,12 @@ struct Reply {
         skip_serializing_if = "Option::is_none"
     )]
     readback: Option<Readback>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    evidence: Option<QualifyEvidence>,
 }
 
 fn lowercase_hex(bytes: &[u8]) -> bool {
@@ -430,9 +505,15 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Re
     .map_err(|_| Error::Transport)
 }
 
-/// One reply: the outcome and, for `read`, its readback data.
-#[cfg(any(target_os = "linux", test))]
-type Answer = (Outcome, Option<Readback>);
+impl From<Outcome> for Reply {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            readback: None,
+            evidence: None,
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", test))]
 async fn exchange(
@@ -440,9 +521,9 @@ async fn exchange(
     credential: &str,
     verb: Verb,
     frame: &[u8],
-) -> Answer {
+) -> Reply {
     let Ok(preamble) = preamble(credential) else {
-        return (Outcome::Refused, None);
+        return Outcome::Refused.into();
     };
     let mut ack = [0; ACK.len()];
     let authenticated = tokio::time::timeout(TIMEOUT, async {
@@ -453,27 +534,26 @@ async fn exchange(
     .is_ok_and(|result| result.is_ok())
         && &ack == ACK;
     if !authenticated {
-        return (Outcome::Refused, None);
+        return Outcome::Refused.into();
     }
     // A write can fail after delivery. Never retry an ambiguous request here.
     if write_frame(stream, frame).await.is_err() {
-        return (Outcome::Unconfirmed, None);
+        return Outcome::Unconfirmed.into();
     }
     Outcome::read(verb, stream)
         .await
-        .unwrap_or((Outcome::Unconfirmed, None))
+        .unwrap_or_else(|_| Outcome::Unconfirmed.into())
 }
 
 /// A `read` reply counts only when it echoes the request's own challenge.
 #[cfg(any(target_os = "linux", test))]
-fn bind_answer(request: &Request, (outcome, readback): Answer) -> Answer {
-    match (request, readback) {
-        (Request::Readback { request }, Some(data)) if data.challenge == request.challenge() => {
-            (outcome, Some(data))
-        }
-        (_, None) => (outcome, None),
-        _ => (Outcome::Unconfirmed, None),
+fn bind_answer(request: &Request, reply: Reply) -> Reply {
+    if let Some(data) = &reply.readback
+        && !matches!(request, Request::Readback { request } if data.challenge == request.challenge())
+    {
+        return Outcome::Unconfirmed.into();
     }
+    reply
 }
 
 #[cfg(target_os = "linux")]
@@ -482,21 +562,21 @@ async fn send_request(
     installed_endpoint: &std::path::Path,
     verb: Verb,
     frame: &[u8],
-) -> Answer {
+) -> Reply {
     let Ok(Ok((mut stream, credential))) =
         tokio::time::timeout(TIMEOUT, client.connect_linux_test(installed_endpoint)).await
     else {
-        return (Outcome::Refused, None);
+        return Outcome::Refused.into();
     };
     exchange(&mut stream, credential, verb, frame).await
 }
 
 #[cfg(target_os = "linux")]
-fn run_request(verb: Verb) -> Answer {
+fn run_request(verb: Verb) -> Reply {
     use crate::local::ClientConfig;
     use rustix::process::{geteuid, getuid};
 
-    let refused = (Outcome::Refused, None);
+    let refused = Outcome::Refused.into();
     if getuid().is_root() || geteuid().is_root() {
         return refused;
     }
@@ -527,15 +607,23 @@ fn run_request(verb: Verb) -> Answer {
 
 #[cfg(target_os = "linux")]
 pub(super) fn run(args: &[OsString]) -> i32 {
-    use std::io::Write as _;
-
     let Some(verb) = Verb::parse(args) else {
         eprintln!("arxd: usage: arxd service linux-test qualify|activate|revoke|readback");
         return 2;
     };
-    let (outcome, readback) = run_request(verb);
-    let mut stdout = std::io::stdout().lock();
+    print_reply(run_request(verb), std::io::stdout().lock())
+}
+
+fn print_reply(reply: Reply, mut stdout: impl std::io::Write) -> i32 {
+    let Reply {
+        outcome,
+        readback,
+        evidence,
+    } = reply;
     let mut printed = writeln!(stdout, "{}", outcome.token()).is_ok();
+    if let Some(evidence) = evidence {
+        printed &= writeln!(stdout, "{evidence}").is_ok();
+    }
     if let Some(data) = readback {
         printed &= serde_json::to_writer(&mut stdout, &data).is_ok() && writeln!(stdout).is_ok();
     }
