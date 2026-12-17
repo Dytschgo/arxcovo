@@ -187,6 +187,11 @@ struct Storage {
 
 impl Storage {
     fn open(invocation: Id, pid: u32, by: Instant) -> Result<Self> {
+        // Receivers look up mountinfo by the authenticated P0 main PID.
+        ensure!(
+            rustix::thread::gettid() == rustix::process::getpid(),
+            UNCONFIRMED
+        );
         let (profile, pins, anchor, runtime, guest) =
             crate::service::linux_test_installed::provisioning_stage(invocation)?;
         let checked = StorageProfile::from_pins(&profile).map_err(|_| UNCONFIRMED)?;

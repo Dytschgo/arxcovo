@@ -14,8 +14,8 @@ use crate::{
                 },
                 installed::QuotaEndpoint,
                 provisioning::{
-                    kernel_text, mountinfo,
-                    mounts::{QuotaViewPin, ext4_quota_view},
+                    kernel_text,
+                    mounts::{MountSource, QuotaViewPin, ext4_quota_view},
                     owner_credentials,
                 },
             },
@@ -27,6 +27,7 @@ use std::os::{fd::BorrowedFd, unix::net::UnixDatagram};
 const UNCONFIRMED: Denied = Denied(Refusal::CleanupUnconfirmed);
 
 pub(in crate::vm::linux_storage::native) struct StockGroupQuota {
+    pub(in crate::vm::linux_storage::native) mounts: MountSource,
     pub(in crate::vm::linux_storage::native) view: QuotaViewPin,
 }
 
@@ -70,7 +71,7 @@ impl EnforcedGroupQuota for StockGroupQuota {
             .observe(ext4, enrollment.workspace)
             .map_err(|_| UNCONFIRMED)?;
         ext4_quota_view(
-            &mountinfo().map_err(|_| UNCONFIRMED)?,
+            &self.mounts.read().map_err(|_| UNCONFIRMED)?,
             mount,
             enrollment.workspace.device,
         )

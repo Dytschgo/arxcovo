@@ -7,6 +7,7 @@ use super::*;
 use crate::service::{
     launch::eligibility::EligibilitySource, linux_test_installed::launch::observer,
 };
+use crate::vm::linux_storage::native::provisioning::mounts::legacy_mount;
 use rustix::{
     fs::{MemfdFlags, SealFlags},
     io::{FdFlags, fcntl_getfd},
@@ -554,7 +555,16 @@ fn distinct_managers_storage_census_and_direct_writer_claim() -> Result<()> {
             invocation: INVOCATION,
         };
         let (fds, bound) = activation.storage(runtime, by())?;
+        let mounts = activation.mount_source()?;
         assert_eq!(fds.len(), 9 + usize::from(runtime));
+        let root = format!("{} ", legacy_mount(fds[0].as_fd()).unwrap());
+        assert!(
+            mounts
+                .read()
+                .unwrap()
+                .split(|&b| b == b'\n')
+                .any(|row| row.starts_with(root.as_bytes()))
+        );
         let bound: super::super::Bound = serde_json::from_slice(&sealed_bytes(&bound, 16_384)?)?;
         assert_eq!(bound.bytes, 4096);
         assert_eq!(bound.census_roots, ["/system.slice/arxd.service"]);
@@ -573,6 +583,9 @@ fn distinct_managers_storage_census_and_direct_writer_claim() -> Result<()> {
         drop(activation);
         assert!(writer.wait()?.success());
         assert!(p0.wait()?.success());
+        // The receiver still has a readable mount table. The source must
+        // nevertheless refuse after P0 exits, including after PID reuse.
+        assert!(mounts.read().is_err());
     }
     Ok(())
 }
