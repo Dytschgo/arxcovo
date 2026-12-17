@@ -42,7 +42,8 @@ class Workflow(unittest.TestCase):
             self.assertIn(setting, job)
         self.assertIn("0d21cd11933f49f7151b7c9dbb8cc3fddc8c8abe506434b850feecf41fc28a76  linux.tar.xz", job)
         steps = ["Refuse loader overrides", "actions/checkout@", "test_verify_linux_guest_publisher.py",
-                 "cargo fetch --locked", "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.101.tar.xz",
+                 "cargo fetch --locked", "curl --disable --noproxy '*' --proto '=https'",
+                 "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.101.tar.xz",
                  "sha256sum --check --strict", "tar --extract", "chroot --userspec=65534:65534",
                  "packaging/linux/guest-publisher/build.sh", "scripts/verify-linux-guest-publisher.py",
                  'mv "$1" "$RUNNER_TEMP/publisher"', "actions/upload-artifact@"]
@@ -102,6 +103,7 @@ class Bundle(unittest.TestCase):
         self.rehash()
         if os.name == "nt":
             self.enterContext(patch.object(publisher, "permissions", side_effect=lambda path:
+                0o644 if path.name == "__init__.py" else
                 0o444 if path.parent == self.out and path.name != BINARY else 0o755))
         self.enterContext(patch.dict(os.environ, {}, clear=True))
         self.report = self.enterContext(patch.object(publisher.release, "report", return_value=PIE))
@@ -127,6 +129,29 @@ class Bundle(unittest.TestCase):
         self.verify()
         self.report.assert_called_once_with("/usr/bin/readelf", "-W", "-h", "-l", "-d", self.out / BINARY)
         self.assertEqual(len(self.log.getvalue().splitlines()), 6)
+
+    def test_empty_stdlib_package_marker_must_match_archive(self):
+        name = "usr/lib/python3.12/package/__init__.py"
+        marker = self.sysroot / name
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        marker.chmod(0o644)
+        dirs = [member(path, 0o40755) for path in ("usr/lib", "usr/lib/python3.12", "usr/lib/python3.12/package")]
+        archive = b"".join([*self.entries, *dirs, member(name, 0o100644), self.trailer])
+        self.write("probe.initramfs", gzip.compress(archive))
+        self.rehash()
+        self.verify()
+        marker.write_bytes(b"changed")
+        with self.assertRaisesRegex(Refusal, "wrong newc file"):
+            self.verify()
+
+    def test_all_top_level_files_must_still_be_nonempty(self):
+        for name in (*FILES, "publisher.sha256"):
+            original = (self.out / name).read_bytes()
+            self.write(name, b"")
+            with self.subTest(name=name), self.assertRaisesRegex(Refusal, "single bounded regular file"):
+                self.verify()
+            self.write(name, original)
 
     def test_static_pie_and_environment_required(self):
         with patch.dict(os.environ, {"LD_PRELOAD": ""}), self.assertRaises(Refusal):

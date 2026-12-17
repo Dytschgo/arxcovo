@@ -122,6 +122,7 @@ class StagingContract(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         STAGE["download_header"](relative, path, size, sha, {}, 1)
                     self.assertEqual(GLOBALS["run"].call_count, 2)
+                    self.assertFalse(path.exists())
 
     def test_retries_are_bounded_and_discard_partial_files(self):
         def fail(argv, env, cwd, deadline, *, check):
@@ -371,7 +372,7 @@ class ReporterContract(unittest.TestCase):
             ("both origins refuse", {1: "failed", 2: "failed", 3: "failed"}, 4, self.WORK_DIRS),
             # A pinned size or digest mismatch never falls back to the second origin, and the
             # refused archive is not extracted.
-            ("pinned size mismatch", {1: "corrupt"}, 2, self.WORK_DIRS | {musl}),
+            ("pinned size mismatch", {1: "corrupt"}, 2, self.WORK_DIRS),
             ("extract", {2: "failed"}, 3, self.WORK_DIRS | {musl, "musl"}),
             ("syntax check", {5: "failed"}, 6, staged),
         )

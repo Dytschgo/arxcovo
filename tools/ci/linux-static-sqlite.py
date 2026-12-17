@@ -113,9 +113,13 @@ def download_header(relative, destination, size, pin, env, deadline):
             env, destination.parent, deadline, check=False,
         )
         if rc == 0:
-            require(destination.stat().st_size == size)
-            with destination.open("rb") as data:
-                require(hashlib.file_digest(data, "sha256").hexdigest() == pin)
+            try:
+                require(destination.stat().st_size == size)
+                with destination.open("rb") as data:
+                    require(hashlib.file_digest(data, "sha256").hexdigest() == pin)
+            except (OSError, ValueError):
+                destination.unlink(missing_ok=True)
+                raise
             return
         destination.unlink(missing_ok=True)
     raise ValueError

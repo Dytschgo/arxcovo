@@ -96,9 +96,9 @@ def check_versions(text):
         require(tuple(map(int, match.groups("0"))) <= (2, 39, 0), "arx-lookup: newer than glibc 2.39")
 
 
-def check_lookup(metadata):
-    # Follow normal and build dependencies, as in entry_proof/binaries.py.
-    # Other workspace members and dev-only edges may legitimately use SQLite.
+def check_lookup(metadata, tree):
+    # Metadata establishes identity and reachability, but its workspace-wide
+    # features include the publisher's arxd/full even with --no-default-features.
     packages = {p["id"]: p for p in metadata["packages"]}
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
     require(len(packages) == len(metadata["packages"]) and len(nodes) == len(metadata["resolve"]["nodes"]),
@@ -115,13 +115,27 @@ def check_lookup(metadata):
             continue
         visited.add(key)
         require(key in packages and key in nodes, "incomplete arx-lookup dependency graph")
-        require(packages[key]["name"] not in {"rusqlite", "libsqlite3-sys"},
-                "arx-lookup depends on SQLite")
         for dep in nodes[key]["deps"]:
             kinds = {edge["kind"] for edge in dep["dep_kinds"]}
             require(kinds and kinds <= {None, "build", "dev"}, "unknown Cargo dependency kind")
             if kinds != {"dev"}:
                 pending.append(dep["pkg"])
+
+    # Cargo 1.95 --prefix none emits one package per line, with optional
+    # parenthesized annotations (source, proc-macro, or a repeated subtree).
+    reachable = {}
+    for key in visited:
+        package = packages[key]
+        reachable.setdefault((package["name"], package["version"]), []).append(key)
+    selected = set()
+    for index, line in enumerate(tree.splitlines()):
+        row = re.fullmatch(r"([\w-]+) v(\S+)(?: \([^()\r\n]+\))*", line)
+        require(row and len(reachable.get(row.groups(), ())) == 1, "unexpected arx-lookup tree entry")
+        name = row[1]
+        require((name == "arx-lookup") == (index == 0), "wrong arx-lookup tree root")
+        require(name not in {"rusqlite", "libsqlite3-sys"}, "arx-lookup depends on SQLite")
+        selected.add(name)
+    require("arxd" in selected, "incomplete arx-lookup tree")
 
 
 def preimage(b1, arxd):
@@ -136,9 +150,10 @@ def preimage(b1, arxd):
             + role(4, arxd, b"arxd", b"b1-actor", flag))
 
 
-def regular_file(path, limit):
+def regular_file(path, limit, *, allow_empty=False):
     info = path.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit,
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and (0 if allow_empty else 1) <= info.st_size <= limit,
             f"{path.name}: expected a single bounded regular file")
     return info
 
@@ -170,8 +185,13 @@ def verify(directory):
         check_elf(report("/usr/bin/readelf", "-W", "-h", "-l", "-d", directory / name), name)
     lookup = directory / "arx-lookup"
     check_nss(report("/usr/bin/readelf", "-W", "-s", lookup))
-    check_lookup(json.loads(report("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-                                   "--filter-platform", "x86_64-unknown-linux-gnu", "--no-default-features")))
+    target = "x86_64-unknown-linux-gnu"
+    metadata = json.loads(report("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+                                 "--filter-platform", target, "--no-default-features"))
+    tree = report("cargo", "tree", "--locked", "--offline", "--package", "arx-lookup", "--target", target,
+                  "--edges", "normal,build", "--no-default-features", "--prefix", "none", "--format", "{p}",
+                  "--color", "never")
+    check_lookup(metadata, tree)
     versions = report("/usr/bin/readelf", "-W", "-V", lookup)
     check_versions(versions)
     closure = hashlib.sha256(preimage(digests["arxcovo-b1"], digests["arxd"])).hexdigest()

@@ -27,8 +27,8 @@ MANIFEST = "publisher.sha256"
 LIMIT = 128 << 20
 
 
-def digest(path, limit=LIMIT):
-    release.regular_file(path, limit)
+def digest(path, limit=LIMIT, *, allow_empty=False):
+    release.regular_file(path, limit, allow_empty=allow_empty)
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -75,7 +75,8 @@ def contents(sysroot):
         mode = path.lstat().st_mode
         require(name not in expected and name not in ("init", "probe.py")
                 and len(expected) < 4096, "invalid sysroot")
-        expected[name] = None if stat.S_ISDIR(mode) else (permissions(path), digest(path))
+        # Python packages can legitimately have a zero-byte __init__.py.
+        expected[name] = None if stat.S_ISDIR(mode) else (permissions(path), digest(path, allow_empty=True))
     for name in ("bin/busybox", "bin/ip", "usr/bin/python3"):
         require(expected.get(name) and expected[name][0] == 0o755, "missing probe tool")
     expected["init"] = (0o755, digest(SOURCE / "probe/init"))

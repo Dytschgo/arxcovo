@@ -107,7 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          curl --disable --proto '=https' --fail --silent --show-error --connect-timeout 8 \
+          curl --disable --noproxy '*' --proto '=https' --fail --silent --show-error --connect-timeout 8 \
             --retry 2 --retry-max-time 90 --max-time 60 --max-filesize 148404228 \
             https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.101.tar.xz -o linux.tar.xz
           test "$(stat -c %s linux.tar.xz)" -eq 148404228

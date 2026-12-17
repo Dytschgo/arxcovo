@@ -66,13 +66,20 @@ class Gates(unittest.TestCase):
 
 
 class Build(unittest.TestCase):
+    TREE = "arx-lookup v0.1.0 (/repo/crates/arx-lookup)\narxd v0.1.0 (/repo/crates/arxd)\n"
+
     def lookup_metadata(self):
-        return dict(workspace_members=list(binaries.ORDER), packages=[
-            dict(name=n, id=n, source=None, features={}, manifest_path=str(ROOT/"crates"/n/"Cargo.toml"))
-            for n in binaries.ORDER
-        ] + [dict(name=n, id=n) for n in ("rusqlite", "libsqlite3-sys")], resolve=dict(nodes=[
+        members = [*binaries.ORDER, "arxcovo-guest-publisher"]
+        return dict(workspace_members=members, packages=[
+            dict(name=n, id=n, version="0.1.0", source=None, features={}, manifest_path=str(ROOT/"crates"/n/"Cargo.toml"))
+            for n in members
+        ] + [dict(name=n, id=n, version="0.1.0") for n in ("rusqlite", "libsqlite3-sys", "extra")], resolve=dict(nodes=[
             dict(id="arx-lookup", deps=[dict(pkg="arxd", dep_kinds=[dict(kind=None)])]),
-            dict(id="arxd", deps=[]),
+            # The publisher's full feature adds both SQLite and an ordinary
+            # unrelated package to arxd's workspace-wide resolution.
+            dict(id="arxd", deps=[dict(pkg=n, dep_kinds=[dict(kind=None)]) for n in ("rusqlite", "extra")]),
+            dict(id="arxcovo-guest-publisher", deps=[dict(pkg="arxd", dep_kinds=[dict(kind=None)])]),
+            dict(id="extra", deps=[]),
             dict(id="rusqlite", deps=[dict(pkg="libsqlite3-sys", dep_kinds=[dict(kind="build")])]),
             dict(id="libsqlite3-sys", deps=[]),
         ]))
@@ -81,21 +88,36 @@ class Build(unittest.TestCase):
         metadata = self.lookup_metadata()
         rows = [dict(reason="compiler-artifact", package_id=n) for n in ("arxd", "arx-lookup")]
         rows.append(dict(reason="build-finished", success=True))
-        binaries.lookup_provenance(metadata, rows)
-        for package in ("libsqlite3-sys", "rusqlite", "unresolved"):
+        binaries.lookup_provenance(metadata, rows, self.TREE)
+        for package in ("libsqlite3-sys", "rusqlite", "unresolved", "extra", "arxcovo-guest-publisher"):
             for reason in ("compiler-artifact", "build-script-executed", "compiler-message"):
                 with self.subTest(package=package, reason=reason), self.assertRaises(ValueError):
-                    binaries.lookup_provenance(metadata, [dict(reason=reason, package_id=package), *rows])
-            for kind in (None, "build"):
-                graph = self.lookup_metadata()
-                graph["resolve"]["nodes"][1]["deps"].append(dict(pkg=package, dep_kinds=[dict(kind=kind)]))
-                with self.subTest(package=package, kind=kind), self.assertRaises(ValueError):
-                    binaries.lookup_provenance(graph, rows)
+                    binaries.lookup_provenance(metadata, [dict(reason=reason, package_id=package), *rows], self.TREE)
+        for tree in ("", "arxd v0.1.0\n", self.TREE + self.TREE, self.TREE + "invalid",
+                     self.TREE + "rusqlite v0.1.0 (*)", self.TREE + "libsqlite3-sys v0.1.0 (/vendor)",
+                     self.TREE + "arxcovo-guest-publisher v0.1.0", self.TREE + "extra v0.2.0"):
+            with self.subTest(tree=tree), self.assertRaises(ValueError):
+                binaries.lookup_provenance(metadata, rows, tree)
+        extra = dict(reason="compiler-artifact", package_id="extra")
+        binaries.lookup_provenance(metadata, [extra, *rows], self.TREE + "extra v0.1.0 (proc-macro)\n")
         with self.assertRaises(ValueError):
-            binaries.lookup_provenance(metadata, rows[1:])
+            binaries.lookup_provenance(metadata, rows[1:], self.TREE)
         metadata["packages"][1]["features"] = {"default": ["arxd/full"]}
         with self.assertRaises(ValueError):
-            binaries.lookup_provenance(metadata, rows)
+            binaries.lookup_provenance(metadata, rows, self.TREE)
+
+    def test_lookup_tree_cannot_admit_missing_or_ambiguous_metadata(self):
+        rows = [dict(reason="compiler-artifact", package_id=n) for n in ("arxd", "arx-lookup")]
+        rows.append(dict(reason="build-finished", success=True))
+        for kind in ("dev", "unknown", None, "build"):
+            graph = self.lookup_metadata()
+            graph["resolve"]["nodes"][1]["deps"].append(dict(pkg="other", dep_kinds=[dict(kind=kind)]))
+            if kind != "build":
+                graph["packages"].append(dict(name="extra" if kind is None else "other", id="other", version="0.1.0"))
+                graph["resolve"]["nodes"].append(dict(id="other", deps=[]))
+            row = {"dev": "other v0.1.0\n", None: "extra v0.1.0\n"}.get(kind, "")
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                binaries.lookup_provenance(graph, rows, self.TREE + row)
 
     def test_locked_both_targets_then_three_offline_builds(self):
         self.assertEqual(binaries.fetch_command("cargo"), ["cargo", "fetch", "--locked", "--target",
@@ -190,6 +212,13 @@ class Build(unittest.TestCase):
                     triple = argv[argv.index("--filter-platform")+1]
                     self.assertEqual("--no-default-features" in argv, triple == binaries.GNU)
                     return json.dumps(self.lookup_metadata())
+                if argv[1] == "tree":
+                    self.assertNotIn(binaries.release.MUSL_CC, env)
+                    self.assertEqual(argv, [job/"cargo", "tree", "--locked", "--offline", "--package",
+                                            "arx-lookup", "--target", binaries.GNU, "--edges", "normal,build",
+                                            "--no-default-features", "--prefix", "none", "--format", "{p}",
+                                            "--color", "never"])
+                    return self.TREE.encode()
                 triple, name = argv[argv.index("--target")+1], argv[argv.index("--bin")+1]
                 builds.append((name, triple, env))
                 exe = target/triple/"release"/name
