@@ -266,6 +266,23 @@ impl InstalledStorageCustody {
 }
 
 impl InstalledStorageCustody {
+    /// The `guest_fixture` writer's stand-in measurement: a digest of exactly the
+    /// identifiers that crossed the link, so a caller can prove what it sent.
+    pub(in crate::vm) fn fixture_seed_measurement(
+        generation: crate::vm::Id,
+        seed: crate::vm::paths::FileIdentity,
+        size: u64,
+    ) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"ARX-B08B-FIXTURE");
+        digest.update(generation);
+        digest.update(seed.volume.to_le_bytes());
+        digest.update(seed.file);
+        digest.update(size.to_le_bytes());
+        digest.finalize().into()
+    }
+
     // Only the helper side of the installed queue is replaced. Each request
     // increments its counter before replying so withdrawals are observable.
     pub(in crate::vm) fn guest_fixture(
@@ -298,6 +315,34 @@ impl InstalledStorageCustody {
                         calls[0].fetch_add(1, Ordering::SeqCst);
                         done.send(Ok(files.each_ref().map(|f| f.try_clone().unwrap())))
                             .unwrap();
+                    }
+                    Request::MeasureSeed(committed, _, _, effect, begin, done) => {
+                        use super::super::helper::effect_wire::Effect;
+                        if begin.send(()).is_err() {
+                            continue;
+                        }
+                        let Effect::MeasureSeed {
+                            generation,
+                            volume,
+                            file,
+                            size,
+                        } = effect
+                        else {
+                            panic!("unexpected measurement effect");
+                        };
+                        // The fixture refuses a generation or size that is not the
+                        // committed clone's, as the real writer does.
+                        let reply = (generation == committed.slots.disk.generation
+                            && size == committed.seed.size)
+                            .then(|| {
+                                Self::fixture_seed_measurement(
+                                    generation,
+                                    crate::vm::paths::FileIdentity { volume, file },
+                                    size,
+                                )
+                            })
+                            .ok_or_else(|| anyhow::anyhow!("unrecorded seed"));
+                        done.send(reply).unwrap();
                     }
                     Request::Dispose(_, _, begin, done) => {
                         if begin.send(()).is_ok() {

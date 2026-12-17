@@ -177,6 +177,77 @@ impl Preparation<'_, '_> {
         Ok([disk, vars, file])
     }
 
+    /// ADR 0101 B08-B: the fs-verity measurement of the recorded seed of this
+    /// allocation's complete slot. The supervisor sends identifiers only. The
+    /// name comes from the writer's own pinned allocation. Nothing is created,
+    /// changed or passed back except the 32-byte digest.
+    pub(in crate::vm::linux_storage) fn measure_seed(
+        &self,
+        members: &[(Checkpoint, Id)],
+        generation: Id,
+        seed: crate::vm::paths::FileIdentity,
+        size: u64,
+        #[cfg(test)] io: Option<SeedIo>,
+    ) -> Result<[u8; 32]> {
+        use rustix::fs::ResolveFlags;
+        let [_, _, recorded, _, _] = members else {
+            return Err(UNCONFIRMED.into());
+        };
+        let Checkpoint::Leaf(PreparationLeaf::Seed, id) = recorded.0 else {
+            return Err(UNCONFIRMED.into());
+        };
+        ensure!(
+            generation == self.allocation.generation
+                && (id.volume, id.file) == (seed.volume, seed.file)
+                && (1..=64 * 1024 * 1024).contains(&size),
+            UNCONFIRMED
+        );
+        let phase = PreparationPhase::Complete;
+        let slot = self.slot(members, phase)?;
+        let name = prepared_leaf_name(PreparationLeaf::Seed);
+        let mut path = prepared_slot_name(generation).into_bytes();
+        path.push(b'/');
+        path.extend_from_slice(name.to_bytes());
+        let path = std::ffi::CString::new(path)?;
+        let file = File::from(fs::openat2(
+            self.writer.checked_anchor(self.scope)?,
+            path.as_c_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?);
+        let stat = fs::fstat(&file)?;
+        ensure!(
+            fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::RegularFile
+                && stat.st_dev == seed.volume
+                && u128::from(stat.st_ino).to_le_bytes() == seed.file
+                && stat.st_nlink == 1
+                && stat.st_mode & 0o7777 == 0o400
+                && u64::try_from(stat.st_size)? == size
+                && recorded.0 == Checkpoint::Leaf(PreparationLeaf::Seed, identity(&file)?),
+            UNCONFIRMED
+        );
+        self.writer
+            .require_prepared_file(&file, self.scope, *recorded, phase)?;
+        super::require_named(slot.as_fd(), name, &file)?;
+        // FS_IOC_MEASURE_VERITY through the shared helper. Tests substitute the
+        // digest because their scratch file systems lack fs-verity.
+        #[cfg(test)]
+        let measured = match io {
+            Some(SeedIo::Measurement(value)) => value,
+            Some(SeedIo::EnableFailure) => None,
+            None => crate::vm::measure_verity(&file),
+        };
+        #[cfg(not(test))]
+        let measured = crate::vm::measure_verity(&file);
+        // The slot, its recorded members and the held name are unchanged.
+        self.slot(members, phase)?;
+        super::require_named(slot.as_fd(), name, &file)?;
+        measured
+            .filter(|digest| *digest != [0; 32])
+            .ok_or_else(|| UNCONFIRMED.into())
+    }
+
     pub(in crate::vm::linux_storage) fn restart_media(
         &self,
         members: &[(Checkpoint, Id)],

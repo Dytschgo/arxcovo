@@ -41,6 +41,31 @@ impl WriterLink {
         result
     }
 
+    /// ADR 0101 B08-B: one read-only record on this authenticated sequence. The
+    /// reply carries the 32-byte measurement and refuses any descriptor.
+    pub(in super::super) fn measure_seed(
+        &mut self,
+        scope: ClaimScope,
+        active: &Activation,
+        work: Work,
+        by: Instant,
+    ) -> Result<[u8; 32]> {
+        let result = (|| {
+            ensure!(
+                self.request.scope == scope
+                    && matches!(work.effect, Effect::MeasureSeed { .. })
+                    && work.owner.is_none(),
+                UNCONFIRMED
+            );
+            match self.perform(*active, work, None, by)? {
+                Reply::Measured { verity } if verity != [0; 32] => Ok(verity),
+                _ => Err(UNCONFIRMED.into()),
+            }
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
     fn transfer<const N: usize>(
         &mut self,
         active: &Activation,

@@ -89,6 +89,22 @@ impl Writer {
             by,
             |record, fds, _| {
                 assert!(fds.is_empty());
+                // ADR 0101 B08-B: a measurement reply carries 32 bytes and no media.
+                if let super::effect_wire::Effect::MeasureSeed {
+                    generation,
+                    volume,
+                    file,
+                    size,
+                } = record.body.effect
+                {
+                    assert!(open(record.body)?.is_empty());
+                    let verity = super::super::InstalledStorageCustody::fixture_seed_measurement(
+                        generation,
+                        crate::vm::paths::FileIdentity { volume, file },
+                        size,
+                    );
+                    return Ok((Reply::Measured { verity }, None));
+                }
                 Ok((Reply::Media, Some(open(record.body)?)))
             },
         )
