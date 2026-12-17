@@ -8,7 +8,8 @@
 //! Host, release and preparation are version 4 together (ADR 0104): the host record names
 //! the fixed relative `actor_leaf`, the full `arxcovo-b1` asset pin and the canonical launch
 //! closure over that image and the release's `arxd` ELF. Each manager has an image digest
-//! and a separate capability bounding set. The retired `actor_unit` refuses.
+//! and its own exact capability bounding set (P0 `0x80005`, writer `0x80004`); any other
+//! mask refuses. The retired `actor_unit` refuses.
 //! Every file binds the next by length and digest, the release and preparation pin the exact
 //! inactive public preimage (absent, or disabled bytes), the preparation names the current
 //! manager invocation and boot, and a consumed nonce never stages again. The host record pins
@@ -159,9 +160,20 @@ pub(super) struct ManagerPin {
     capability_bounding_set: u64,
 }
 
+/// The P0 manager's exact unit bound: `CAP_CHOWN | CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE`.
+/// Only P0 needs `CAP_CHOWN` to assign the observer handoff group.
+const P0_MANAGER_CAPABILITIES: u64 = 0x80005;
+/// The writer manager's exact unit bound: `CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE`.
+const WRITER_MANAGER_CAPABILITIES: u64 = 0x80004;
+
 impl ManagerPin {
     fn values(self) -> ([u8; 32], u64) {
         (self.sha256.0, self.capability_bounding_set)
+    }
+
+    /// The pin names `elf` and exactly `mask`; any wider or narrower bound refuses.
+    fn is(self, elf: [u8; 32], mask: u64) -> bool {
+        self.values() == (elf, mask)
     }
 }
 
@@ -526,8 +538,14 @@ fn parse_stage<R: Resolver>(
         policy: host_record.policy,
     };
     let coherent = [host_record.version, release_record.version, prep.version] == [VERSION; 3]
-        && host_pins.assets.p0_manager.sha256 == release_record.expected_elf
-        && host_pins.assets.writer_manager.sha256 == release_record.expected_elf
+        && host_pins
+            .assets
+            .p0_manager
+            .is(release_record.expected_elf.0, P0_MANAGER_CAPABILITIES)
+        && host_pins
+            .assets
+            .writer_manager
+            .is(release_record.expected_elf.0, WRITER_MANAGER_CAPABILITIES)
         && matches!(prep.purpose, Purpose::Prepare)
         && host_record.enrollment_generation != 0
         && host_pins.coherent(&candidate_enrollment)
