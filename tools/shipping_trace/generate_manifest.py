@@ -9,17 +9,25 @@ musl `SYS_exit` sites under `sites.worker["60"]` and the ACL writes 188/190) and
 worker birth bound. Every field fails closed, and the result passes `symbols.validate`
 and `symbols.inspect_elf`. The independent reviewer still approves its SHA-256; this tool
 resolves addresses and does not replace that review.
+
+Inputs are read once, bounded, without following links. The pinned bytes are copied to
+one private snapshot, and objdump and the ELF checks only ever see that snapshot.
 """
 
 import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -31,6 +39,10 @@ import symbols
 ELF_LIMIT = 512 << 20
 JSON_LIMIT = 65536
 LISTING_LIMIT = 4 << 20
+TOOL_TIMEOUT = 120
+# An assembly function without `.size` (musl `__clone`, `__unmapself`) ends at the next
+# symbol of its section, and only if that is this close.
+ASM_LIMIT = 256
 # `crates/arxd/src/service/trace_marker.rs`. Mangled Rust names, matched by identifier.
 MARKER_SYMBOLS = {"handoff": "arxcovo_trace_handoff", "closed": "arxcovo_trace_closed",
                   "registered": "arxcovo_trace_registered", "p3": "arxcovo_trace_p3"}
@@ -41,14 +53,28 @@ USER_OPERANDS = {"registered": ["di", 0], "actor_pid": ["di", 0], "launch_closur
                  "hierarchy_policy": ["r8", 0], "policy_generation": ["r9", 0]}
 KERNEL_OPERANDS = ("capset_copy", "seccomp_copy", "filter_count")
 RESOLVED = ("markers", "sites", "worker_births")
+IMAGES = ("arxd", "arxcovo_b1")
 ROLES = ("main", "ordinary", "worker", "child", "b1", "actor")
 # Sites every qualifying release needs. Worker births add ordinary 56 and worker 60.
 REQUIRED = {"main": {56, 125, 126, 317, 435}, "ordinary": {125, 126}, "child": {322},
             "b1": {116, 117, 119, 126, 157, 322}}
 XATTR = (188, 190)
 SELECT = ("all", "nr")
+# Every thread birth (56) is musl's `__clone`, selected by its own syscall number.
+CLONE_SITE = [{"symbol": "__clone", "select": "nr"}]
 LINE = re.compile(r"\s*([0-9a-f]{1,16}):\s+(\S.*?)\s*")
-IMMEDIATE = re.compile(r"mov[lq]?\s+\$0x([0-9a-f]{1,8}),%[er]ax")
+PREFIXES = {"lock", "rep", "repz", "repe", "repnz", "repne", "notrack", "bnd", "data16",
+            "addr32", "rex", "rex.w", "rex.W", "cs", "ds", "es", "fs", "gs", "ss"}
+ACCUMULATOR = {"%rax", "%eax", "%ax", "%al", "%ah"}
+IMMEDIATE = re.compile(r"\$(0x[0-9a-f]+|[0-9]+)")
+TARGET = re.compile(r"([0-9a-f]+)(?:\s+<[^>]*>)?")
+JUMP = re.compile(r"j[a-z]+|loop[a-z]*|jmpq?")
+STOP = re.compile(r"jmpq?|retq?|retf|hlt|ud[012]|iretq?")
+# Instructions that write the accumulator without naming it as their destination.
+IMPLICIT = re.compile(r"call[lq]?|syscall|sysenter|int3?|into|cltq|cwtl|cltd|cqto|cdqe?|cwde?|"
+                      r"cbw|lods[bwlq]?|in[bwl]?|cpuid|rdtscp?|rdpid|rdrand|rdseed|rdpmc|rdmsr|"
+                      r"cmpxchg\w*|xchg\w*|xadd\w*|xgetbv|lahf|i?mul[bwlq]?|i?div[bwlq]?")
+NO_WRITE = re.compile(r"(test|cmp|bt)[bwlq]?|push[wlq]?")
 
 
 @dataclass(frozen=True)
@@ -56,6 +82,7 @@ class Function:
     name: str
     value: int
     size: int
+    section: int
 
 
 @dataclass(frozen=True)
@@ -64,6 +91,8 @@ class Image:
     data: bytes
     loads: tuple
     base: int
+    sections: tuple
+    addresses: tuple
     functions: tuple
 
     def bytes_at(self, vaddr, size):
@@ -102,23 +131,39 @@ def parse_elf(path, data):
     strings = sections[link]
     require(strings[4] + strings[5] <= len(data), "string table")
     names = data[strings[4]:strings[4] + strings[5]]
-    functions = []
+    addresses, functions = [], []
     for at in range(offset + 24, offset + size, 24):
-        name, info, _, _, value, length = struct.unpack_from("<IBBHQQ", data, at)
-        if info & 0xf != 2 or not length:  # STT_FUNC with a body
+        name, info, _, shndx, value, length = struct.unpack_from("<IBBHQQ", data, at)
+        if not 0 < shndx < shnum:  # undefined, absolute or common
+            continue
+        addresses.append((shndx, value, length))
+        if info & 0xf != 2:  # STT_FUNC
             continue
         require(name < len(names), "symbol name")
         end = names.find(b"\0", name)
         require(end >= 0, "symbol name")
-        functions.append(Function(names[name:end].decode("ascii", "replace"), value, length))
-    return Image(path, data, tuple(loads), min(executable), tuple(functions))
+        functions.append(Function(names[name:end].decode("ascii", "replace"), value, length, shndx))
+    return Image(path, data, tuple(loads), min(executable),
+                 tuple((s[1], s[2], s[3], s[5]) for s in sections), tuple(addresses), tuple(functions))
 
 
-def load_elf(path, pin, size):
-    data = Path(path).read_bytes()
-    require(len(data) == size and hashlib.sha256(data).hexdigest() == pin,
-            "release image does not match its pin")
-    return parse_elf(path, data)
+def extent(image, fn):
+    """The provable code range of one function. A symbol without `.size` ends at the next
+    symbol address in its own executable section, within `ASM_LIMIT` bytes."""
+    _, flags, addr, size = image.sections[fn.section]
+    require(flags & 4 and addr <= fn.value < addr + size, "symbol outside executable code")
+    if fn.size:
+        end = fn.value + fn.size
+    else:
+        later = [value for shndx, value, _ in image.addresses
+                 if shndx == fn.section and value > fn.value]
+        require(later and min(later) - fn.value <= ASM_LIMIT, "unbounded assembly symbol")
+        end = min(later)
+        require(not [value for shndx, value, length in image.addresses
+                     if shndx == fn.section and length and value < fn.value < value + length],
+                "ambiguous assembly symbol")
+    require(end <= addr + size and image.executable(fn.value, end), "symbol outside executable code")
+    return end
 
 
 def rust_ident(name):
@@ -135,14 +180,12 @@ def function(image, entry):
         found = [f for f in image.functions if f.name.startswith(("_ZN", "_R"))
                  and pattern.search(f.name)]
     require(len(found) == 1, "plan symbol missing or ambiguous")
-    fn = found[0]
-    require(image.executable(fn.value, fn.value + fn.size), "symbol outside executable code")
-    return fn
+    return found[0], extent(image, found[0])
 
 
-def listing(image, fn, objdump, runner):
+def listing(image, fn, end, objdump, runner):
     text = runner([str(objdump), "-d", "-w", "--no-show-raw-insn", "-M", "att",
-                   f"--start-address=0x{fn.value:x}", f"--stop-address=0x{fn.value + fn.size:x}",
+                   f"--start-address=0x{fn.value:x}", f"--stop-address=0x{end:x}",
                    str(image.path)])
     require(type(text) is str and len(text) <= LISTING_LIMIT, "objdump listing")
     instructions = []
@@ -150,36 +193,92 @@ def listing(image, fn, objdump, runner):
         match = LINE.fullmatch(line)
         if match:
             address = int(match.group(1), 16)
-            require(fn.value <= address < fn.value + fn.size
+            require(fn.value <= address < end
                     and (not instructions or instructions[-1][0] < address), "objdump listing order")
             instructions.append((address, match.group(2)))
     require(instructions and instructions[0][0] == fn.value, "objdump listing")
     return instructions
 
 
-def accumulator(instructions, index):
-    """The immediate the nearest earlier write leaves in eax, or None if unknown."""
-    for _, text in reversed(instructions[:index]):
-        if text.startswith(("call", "syscall", "jmp", "ret")):
-            return None
-        match = IMMEDIATE.fullmatch(text)
-        if match:
-            return int(match.group(1), 16)
-        if re.fullmatch(r"xor\s+%eax,%eax", text):
-            return 0
-        if re.search(r",%[er]ax$|,%ax$|,%al$", text):
-            return None
-    return None
+def operands(text):
+    parts, depth, current = [], 0, ""
+    for ch in text:
+        if ch in "(<":
+            depth += 1
+        elif ch in ")>":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(current.strip())
+            current = ""
+        else:
+            current += ch
+    if current.strip():
+        parts.append(current.strip())
+    return parts
 
 
-def syscall_sites(image, fn, nr, select, objdump, runner):
-    instructions = listing(image, fn, objdump, runner)
+def decode(text):
+    words = text.split("#", 1)[0].split()
+    while words and words[0] in PREFIXES:
+        words = words[1:]
+    require(words, "objdump instruction")
+    return words[0], operands(" ".join(words[1:]))
+
+
+def step(eax, mnemonic, ops):
+    """The accumulator after one instruction: a known value, or None once unknown."""
+    if STOP.fullmatch(mnemonic) or IMPLICIT.fullmatch(mnemonic):
+        return None
+    if (mnemonic in ("xor", "xorl", "xorq", "sub", "subl", "subq") and len(ops) == 2
+            and ops[0] == ops[1] and ops[1] in ("%eax", "%rax")):
+        return 0
+    immediate = IMMEDIATE.fullmatch(ops[0]) if len(ops) == 2 else None
+    if immediate:
+        value = int(immediate.group(1), 0)
+        if mnemonic in ("mov", "movl", "movq") and ops[1] in ("%eax", "%rax"):
+            return value if value < 1 << 31 else None
+        widths = {"%al": ("movb", 0xff, 0), "%ah": ("movb", 0xff, 8), "%ax": ("movw", 0xffff, 0)}
+        if ops[1] in widths and mnemonic in ("mov", widths[ops[1]][0]):
+            _, mask, shift = widths[ops[1]]
+            if eax is None or value > mask:
+                return None
+            return eax & ~(mask << shift) | value << shift
+    if ops and ops[-1] in ACCUMULATOR and not NO_WRITE.fullmatch(mnemonic):
+        return None
+    return eax
+
+
+def accumulators(instructions, start, end):
+    """Accumulator state before each instruction. Branch targets inside the range are joins,
+    and their state is unknown; an indirect jump makes every state unprovable."""
+    decoded = [decode(text) for _, text in instructions]
+    joins, indirect = set(), False
+    for mnemonic, ops in decoded:
+        if JUMP.fullmatch(mnemonic):
+            target = TARGET.fullmatch(ops[0]) if len(ops) == 1 else None
+            if target is None:
+                indirect = True
+            elif start <= int(target.group(1), 16) < end:
+                joins.add(int(target.group(1), 16))
+    states, eax = [], None
+    for (address, _), (mnemonic, ops) in zip(instructions, decoded):
+        if address in joins:
+            eax = None
+        states.append(eax)
+        eax = step(eax, mnemonic, ops)
+    return states, decoded, indirect
+
+
+def syscall_sites(image, fn, end, nr, select, objdump, runner):
+    instructions = listing(image, fn, end, objdump, runner)
+    states, decoded, indirect = accumulators(instructions, fn.value, end)
+    require(select == "all" or not indirect, "indirect jump in reviewed symbol")
     sites = []
-    for index, (address, text) in enumerate(instructions):
-        if text != "syscall":
+    for (address, _), (mnemonic, _), eax in zip(instructions, decoded, states):
+        if mnemonic != "syscall":
             continue
         require(image.bytes_at(address, 2) == b"\x0f\x05", "syscall bytes")
-        if select == "all" or accumulator(instructions, index) == nr:
+        if select == "all" or eax == nr:
             sites.append(address + 2 - image.base)
     require(sites, "no reviewed syscall in plan symbol")
     return sites
@@ -199,6 +298,7 @@ def check_plan(plan):
             require(re.fullmatch("[1-9][0-9]{0,2}", nr) and type(entries) is list
                     and 1 <= len(entries) <= 16, "plan site list")
             require(int(nr) not in XATTR or role in ("ordinary", "worker"), "ACL write outside runtime")
+            require(nr != "56" or entries == CLONE_SITE, "thread birth outside __clone")
             for entry in entries:
                 require(type(entry) is dict and len(entry) == 2 and entry.get("select") in SELECT
                         and (type(entry.get("symbol")) is str) != (type(entry.get("rust")) is str),
@@ -222,12 +322,10 @@ def check_base(base):
 
 
 def resolve(base, plan, arxd, b1, objdump, runner):
-    check_base(base)
-    check_plan(plan)
     images = {"arxd": arxd, "arxcovo_b1": b1}
     markers = {}
     for label, name in MARKER_SYMBOLS.items():
-        markers[label] = function(arxd, {"rust": name}).value - arxd.base
+        markers[label] = function(arxd, {"rust": name})[0].value - arxd.base
     sites = {}
     for role, calls in plan["sites"].items():
         image = images["arxcovo_b1" if role == "b1" else "arxd"]
@@ -235,31 +333,106 @@ def resolve(base, plan, arxd, b1, objdump, runner):
         for nr, entries in calls.items():
             found = set()
             for entry in entries:
-                found.update(syscall_sites(image, function(image, entry), int(nr), entry["select"],
-                                           objdump, runner))
+                fn, end = function(image, entry)
+                found.update(syscall_sites(image, fn, end, int(nr), entry["select"], objdump, runner))
             require(len(found) <= 64, "too many reviewed sites")
             sites[role][nr] = sorted(found)
     m = dict(base, markers=markers, sites=sites, worker_births=dict(plan["worker_births"]),
              operands={**base["operands"], **USER_OPERANDS})
     symbols.validate(m)
     for name, image in images.items():
-        require(len(image.data) == m["files"][name]["size"]
-                and hashlib.sha256(image.data).hexdigest() == m["pins"][name], "release image pin")
         with open(image.path, "rb") as stream:
             symbols.inspect_elf(stream, m, name)
     return m
 
 
+def snapshot(directory, name, data):
+    path = directory / name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "wb") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+    return path
+
+
+def unchanged(path, data):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_size == len(data)
+                and stream.read(len(data) + 1) == data, "snapshot changed")
+
+
+def generate(base, plan, images, objdump, runner):
+    """Resolve from `images` (the bytes already read). objdump and the ELF checks see only
+    one private snapshot of exactly those bytes, checked again before returning."""
+    check_base(base)
+    check_plan(plan)
+    require(type(images) is dict and set(images) == set(IMAGES), "release images")
+    for name in IMAGES:
+        data = images[name]
+        require(type(data) is bytes and len(data) == base["files"][name]["size"]
+                and hashlib.sha256(data).hexdigest() == base["pins"][name],
+                "release image does not match its pin")
+    scratch = Path(tempfile.mkdtemp(prefix="arx-manifest-"))
+    try:
+        if os.name == "posix":
+            require(stat.S_IMODE(os.lstat(scratch).st_mode) == 0o700, "private snapshot")
+        parsed = {name: parse_elf(snapshot(scratch, name, images[name]), images[name])
+                  for name in IMAGES}
+        m = resolve(base, plan, parsed["arxd"], parsed["arxcovo_b1"], objdump, runner)
+        for name in IMAGES:
+            unchanged(parsed[name].path, images[name])
+        return m
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def run_objdump(argv, limit=LISTING_LIMIT):
+    """Bounded while reading: more than `limit` bytes kills the tool and refuses."""
+    env = {"LC_ALL": "C"}
+    if os.name == "nt":
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "C:\\Windows")
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=env)
+    timer = threading.Timer(TOOL_TIMEOUT, proc.kill)
+    timer.start()
+    try:
+        chunks, total = [], 0
+        while block := proc.stdout.read(65536):
+            total += len(block)
+            require(total <= limit, "objdump listing bound")
+            chunks.append(block)
+        require(proc.wait(TOOL_TIMEOUT) == 0, "objdump failed")
+        data = b"".join(chunks)
+        require(data.isascii(), "objdump listing")
+        return data.decode("ascii")
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+
+
 def read_json(path):
-    raw = Path(path).read_bytes()
-    require(len(raw) <= JSON_LIMIT, "JSON input size")
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=symbols.unique)
+    raw = symbols.checked_file(path, JSON_LIMIT, None, lambda f: f.read(JSON_LIMIT + 1))
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=symbols.unique)
+    except ValueError:
+        raise Refused("JSON input") from None
 
 
-def run_objdump(argv):
-    done = subprocess.run(argv, capture_output=True, check=True, timeout=120, env={"LC_ALL": "C"})
-    require(len(done.stdout) <= LISTING_LIMIT, "objdump listing")
-    return done.stdout.decode("ascii")
+def read_image(path, base, name):
+    size = symbols.number(base["files"][name]["size"], 64, ELF_LIMIT)
+    pin = base["pins"][name]
+    record.hex_pin(pin)
+    # No-follow walk, regular file, size checked before reading, digest over those bytes.
+    data = symbols.checked_file(path, size, pin, lambda f: f.read(size + 1))
+    require(len(data) == size, "input size")
+    return data
 
 
 class Parser(argparse.ArgumentParser):
@@ -273,18 +446,20 @@ def main(argv=None, runner=run_objdump):
         parser.add_argument("--" + name, type=Path, required=True)
     try:
         args = parser.parse_args(argv)
-        require(all(p.is_absolute() for p in (args.base, args.plan, args.arxd, args.arxcovo_b1,
-                                              args.objdump, args.output)), "absolute paths required")
+        require(os.name == "posix", "POSIX host required")
+        require(all(p.is_absolute() and ".." not in p.parts
+                    for p in (args.base, args.plan, args.arxd, args.arxcovo_b1, args.objdump,
+                              args.output)), "absolute paths required")
         base, plan = read_json(args.base), read_json(args.plan)
         require(type(base) is dict and type(base.get("pins")) is dict
                 and type(base.get("files")) is dict, "base manifest")
-        arxd = load_elf(args.arxd, base["pins"]["arxd"], base["files"]["arxd"]["size"])
-        b1 = load_elf(args.arxcovo_b1, base["pins"]["arxcovo_b1"], base["files"]["arxcovo_b1"]["size"])
-        m = resolve(base, plan, arxd, b1, args.objdump, runner)
+        images = {name: read_image(path, base, name)
+                  for name, path in (("arxd", args.arxd), ("arxcovo_b1", args.arxcovo_b1))}
+        m = generate(base, plan, images, args.objdump, runner)
         data = json.dumps(m, sort_keys=True, separators=(",", ":")).encode("ascii")
         require(len(data) <= JSON_LIMIT, "manifest size")
-        with open(args.output, "xb") as out:
-            out.write(data)
+        # Owner-private parent without links; exclusive 0600 file, never a replacement.
+        record.write_once(args.output.parent, args.output.name, data, 0o600)
     except (Exception, KeyboardInterrupt) as exc:
         label = str(exc) if isinstance(exc, Refused) else "input, tool or output error"
         print(json.dumps({"status": "refused", "reason": label}), file=sys.stderr)

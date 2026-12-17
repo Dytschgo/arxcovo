@@ -728,18 +728,49 @@ class ListenerAcl(unittest.TestCase):
         self.assertEqual(len(entries(h, event="return", nr=190)), 2)
 
     def test_wrong_role_or_before_handoff(self):
-        # Main (even after B1), the B1 child before and after exec, and the first ordinary
-        # thread before the handoff barrier all refuse, with the site reviewed for every role.
-        for pick in (lambda g: syscall(g, 126, 2), lambda g: syscall(g, 157),
-                     lambda g: syscall(g, 157, -1),
-                     lambda g: next(e for e in g.events if e.name == "do_syscall_64" and e.tid == ORD)):
+        # Every non-runtime role refuses, and so does the first ordinary thread before the
+        # handoff barrier, with the site reviewed for every role.
+        def first(g, tid, nr=None):
+            return next(e for e in g.events if e.name == "do_syscall_64" and e.tid == tid
+                        and (nr is None or e.regs["si"] == nr))
+
+        picks = {
+            "main after B1": lambda g: syscall(g, 126, 2),
+            "child before its first exec": lambda g: first(g, CHILD, 322),
+            "B1 between the execs": lambda g: syscall(g, 157),
+            "final actor": lambda g: first(g, CHILD, 39),
+            "ordinary before handoff": lambda g: first(g, ORD),
+        }
+        for case, pick in picks.items():
             for nr in verifier.XATTR:
-                with self.subTest(nr=nr):
-                    g = Guest().scenario(worker=True, xattr=((ORD, 188),))
+                with self.subTest(case=case, nr=nr):
+                    g = Guest().scenario(worker=True, xattr=((ORD, 188),), actor_calls=(39,))
                     for role in g.m["sites"]:
                         g.m["sites"][role][str(nr)] = [104]
-                    change_call(g, pick(g), nr)
+                    e = pick(g)
+                    if case == "child before its first exec":
+                        self.assertLess(g.events.index(e), g.events.index(event(g, "do_execveat_common", 1)))
+                    if case == "final actor":
+                        self.assertGreater(g.events.index(e), g.events.index(syscall(g, 322, -1)))
+                    change_call(g, e, nr)
                     self.refused(g, "xattr role or phase")
+        # The unmodified actor call is accepted.
+        self.assertEqual(record.encode(run(Guest().scenario(actor_calls=(39,)))), GOLDEN)
+
+    def test_unreturned_acl_write_refuses_at_p3(self):
+        # A worker still inside 188/190 at P3 never had its credential check on return.
+        for nr in verifier.XATTR:
+            for tid in (WORKER, WORKER2):
+                with self.subTest(nr=nr, tid=tid):
+                    self.refused(Guest().scenario(worker=2, unreturned=((tid, nr),)),
+                                 "outstanding ACL write")
+            h = run(Guest().scenario(worker=2, unreturned=((WORKER, 7),)))
+            h.threads[task(WORKER)].plain_nr = nr  # the record path checks it as well
+            with self.assertRaisesRegex(Refused, "outstanding ACL write"):
+                record.encode(h)
+        # An unrelated blocking runtime wait (poll) may still be outstanding.
+        h = run(Guest().scenario(worker=2, unreturned=((WORKER, 7), (WORKER2, 232))))
+        self.assertEqual(record.encode(h), GOLDEN)
 
     def test_unexpected_site_or_credential_change(self):
         for sites in ([106], None):
@@ -756,6 +787,35 @@ class ListenerAcl(unittest.TestCase):
         cred = int.from_bytes(result.memory[task(ORD) + g.m["offsets"]["task_struct"]["cred"]], "little")
         result.memory[cred + g.m["offsets"]["cred"]["cap_effective"]] = word(1)
         self.refused(g, "unobserved mutation")
+
+
+class PrctlArguments(unittest.TestCase):
+    """B1 (X09): prctl arguments are kept per option, never a name buffer or unused register."""
+
+    def test_name_operations_keep_no_pointer(self):
+        pointers = (0x7ffd12345678, 0x55aabbccdd00)
+        g = Guest().scenario(worker=True, prctls=((ORD, 15, pointers[0]), (WORKER, 16, pointers[1]),
+                                                  (ORD, 39, pointers[0]), (WORKER, 21, pointers[1])))
+        h = run(g)
+        data = evidence.bundle(h, SHA)
+        for pointer in pointers:
+            for value in (pointer, pointer + 8):
+                self.assertNotIn(str(value).encode(), data)
+        calls = [(e["tid"], e["args"]) for e in entries(h, event="enter", nr=157) if e["tid"] != CHILD]
+        self.assertEqual(calls, [(ORD, [15]), (WORKER, [16]), (ORD, [39]), (WORKER, [21])])
+        b1 = [e["args"] for e in entries(h, event="enter", nr=157, tid=CHILD)]
+        self.assertIn([24, 0], b1)
+        self.assertIn([38, 1], b1)
+        self.assertIn([23, 40], b1)
+        self.assertEqual(b1[-1], [47, 4])
+
+    def test_option_selection(self):
+        for args, kept in (((24, 7, 9, 9, 9, 9), [24, 7]), ((23, 40, 9, 9, 9, 9), [23, 40]),
+                           ((38, 1, 0, 0, 0, 9), [38, 1]), ((8, 0, 9, 9, 9, 9), [8, 0]),
+                           ((47, 4, 0, 0, 0, 9), [47, 4]), ((47, 1, 12, 0, 0, 9), [47, 1, 12]),
+                           ((15, 1 << 46, 9, 9, 9, 9), [15]), ((16, 1 << 46, 9, 9, 9, 9), [16]),
+                           ((7, 1 << 46, 9, 9, 9, 9), [7]), ((27, 1 << 46, 9, 9, 9, 9), [27])):
+            self.assertEqual(verifier.prctl_args(args), kept)
 
 
 class WorkerBirths(unittest.TestCase):
@@ -994,7 +1054,9 @@ class Evidence(unittest.TestCase):
             path, review = Path(tmp).resolve(), Path(review).resolve()
             evidence.write(path, data)
             reviewed = approval(data)
-            (review / "approval").write_bytes(reviewed)
+            fd = os.open(review / "approval", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                out.write(reviewed)
             args = ["--publish", "--output", str(path), "--manifest-sha256", SHA,
                     "--approval", str(review / "approval")]
             with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
@@ -1008,6 +1070,20 @@ class Evidence(unittest.TestCase):
                 self.assertEqual((path / evidence.NAME).read_bytes(), data)
                 self.assertEqual(trace_guest.main([*args, "--approval-sha256", record.digest(reviewed)]), 1)
             (path / record.NAME).unlink()
+            # B6: a group/world-readable or multiply linked approval refuses, record absent.
+            for mode in (0o640, 0o604, 0o620):
+                (review / "approval").chmod(mode)
+                with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+                    self.assertEqual(trace_guest.main([*args, "--approval-sha256", record.digest(reviewed)]), 1)
+                self.assertIn("input privacy", json.loads(err.getvalue())["reason"])
+                self.assertFalse((path / record.NAME).exists())
+            (review / "approval").chmod(0o600)
+            os.link(review / "approval", review / "second")
+            with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+                self.assertEqual(trace_guest.main([*args, "--approval-sha256", record.digest(reviewed)]), 1)
+            self.assertIn("input privacy", json.loads(err.getvalue())["reason"])
+            self.assertFalse((path / record.NAME).exists())
+            (review / "second").unlink()
             (path / evidence.NAME).chmod(0o640)
             with self.assertRaisesRegex(Refused, "bundle privacy"):
                 evidence.publish(path, reviewed, SHA)

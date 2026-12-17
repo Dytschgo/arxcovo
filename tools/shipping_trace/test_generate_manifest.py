@@ -3,9 +3,11 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
 import struct
+import sys
 import tempfile
 import unittest
 
@@ -16,6 +18,7 @@ from rsp import Refused
 import symbols
 
 CODE = 0x1000  # first executable vaddr, so manifest offsets are vaddr - 0x1000
+OBJDUMP = "/usr/bin/objdump"
 
 
 def mov(nr):
@@ -27,10 +30,28 @@ XOR_EDI = (b"\x31\xff", "xor    %edi,%edi")
 MOV_RAX = (b"\x48\x89\xf8", "mov    %rdi,%rax")
 CALL = (b"\xe8\x00\x00\x00\x00", "call   1234 <x>")
 RET = (b"\xc3", "ret")
+# musl 1.2.5 src/thread/x86_64/clone.s: no `.size`, eax cleared then 56 loaded into al,
+# and a second syscall (SYS_exit) after the thread function returns.
+CLONE = [(b"\x31\xc0", "xor    %eax,%eax"), (b"\xb0\x38", "mov    $0x38,%al"),
+         (b"\x49\x89\xfb", "mov    %rdi,%r11"), (b"\x48\x89\xd7", "mov    %rdx,%rdi"),
+         (b"\x4c\x89\xc2", "mov    %r8,%rdx"), (b"\x4d\x89\xc8", "mov    %r9,%r8"),
+         (b"\x4c\x8b\x54\x24\x08", "mov    0x8(%rsp),%r10"), (b"\x4d\x89\xd9", "mov    %r11,%r9"),
+         (b"\x48\x83\xe6\xf0", "and    $0xfffffffffffffff0,%rsi"), (b"\x48\x83\xee\x08", "sub    $0x8,%rsi"),
+         (b"\x48\x89\x0e", "mov    %rcx,(%rsi)"), SYSCALL, (b"\x85\xc0", "test   %eax,%eax"),
+         (b"\x75\x0f", lambda start: f"jne    {start + 56:x} <__clone+0x38>"),
+         (b"\x31\xed", "xor    %ebp,%ebp"), (b"\x5f", "pop    %rdi"), (b"\x41\xff\xd1", "call   *%r9"),
+         (b"\x89\xc7", "mov    %eax,%edi"), (b"\x31\xc0", "xor    %eax,%eax"), (b"\xb0\x3c", "mov    $0x3c,%al"),
+         SYSCALL, (b"\xf4", "hlt"), RET]
+CLONE_SITE, CLONE_EXIT = 37, 55  # return offsets of the two syscalls within __clone
+# musl 1.2.5 src/thread/x86_64/__unmapself.s: no `.size`; munmap, then SYS_exit(0).
+UNMAPSELF = [mov(11), SYSCALL, (b"\x48\x31\xff", "xor    %rdi,%rdi"), mov(60), SYSCALL]
+# pthread_exit's `for (;;) __syscall(SYS_exit, 0);` loop: the back edge joins at the xor.
+PTHREAD_EXIT = [CALL, XOR_EDI, mov(60), SYSCALL,
+                (b"\xeb\xf5", lambda start: f"jmp    {start + 5:x} <pthread_exit+0x5>")]
 
 
 class Synth:
-    """A static PIE: R segment at 0, RX code at 0x1000, then `.symtab`, `.strtab`, `.shstrtab`."""
+    """A static PIE: R segment at 0, RX `.text` at 0x1000, then `.symtab`, `.strtab`, `.shstrtab`."""
 
     def __init__(self):
         self.code = bytearray(0x1000)
@@ -38,23 +59,26 @@ class Synth:
         self.functions = []
         self.listing = {}
 
-    def func(self, name, *instructions, size=None):
+    def func(self, name, *instructions, sized=True):
         start = self.at
         lines = []
         for raw, text in instructions:
             self.code[self.at - CODE:self.at - CODE + len(raw)] = raw
-            lines.append((self.at, text))
+            lines.append((self.at, text(start) if callable(text) else text))
             self.at += len(raw)
-        self.functions.append((name, start, size or self.at - start))
+        self.functions.append((name, start, self.at - start if sized else 0))
         self.listing[start] = lines
         self.at = (self.at + 15) & ~15
         return start
+
+    def gap(self, size):
+        self.at += size
 
     def build(self):
         strtab = bytearray(b"\0")
         symtab = bytearray(24)
         for name, value, size in self.functions:
-            symtab += struct.pack("<IBBHQQ", len(strtab), 0x12, 0, 2, value, size)
+            symtab += struct.pack("<IBBHQQ", len(strtab), 0x12, 0, 1, value, size)
             strtab += name.encode() + b"\0"
         shstr = b"\0.symtab\0.strtab\0.shstrtab\0.text\0"
         data = bytearray(0x1000) + self.code
@@ -84,16 +108,17 @@ def legacy(name, path="4arxd7service12trace_marker"):
     return f"_ZN{path}{len(name)}{name}17h0123456789abcdefE"
 
 
-def arxd_image():
+def arxd_image(clone=CLONE, unmapself_last=False, gap=0):
     s = Synth()
     s.func(legacy("arxcovo_trace_handoff"), (b"\x90", "nop"), RET)
     s.func(legacy("arxcovo_trace_closed"), (b"\x90", "nop"), RET)
     s.func("_RNvNtNtCs1234_4arxd7service12trace_marker24arxcovo_trace_registered", RET)
     s.func(legacy("arxcovo_trace_p3"), RET)
-    s.func("__clone", MOV_RAX, mov(56), SYSCALL, RET)
-    # musl x86_64 `__unmapself`: munmap(2), then SYS_exit(0).
-    s.func("__unmapself", mov(11), SYSCALL, XOR_EDI, mov(60), SYSCALL)
-    s.func("pthread_exit", CALL, XOR_EDI, mov(60), SYSCALL, RET)
+    s.func("__clone", *clone, sized=False)
+    s.gap(gap)
+    if not unmapself_last:
+        s.func("__unmapself", *UNMAPSELF, sized=False)
+    s.func("pthread_exit", *PTHREAD_EXIT)
     s.func("__syscall_cp_asm", MOV_RAX, SYSCALL, RET)
     s.func(legacy("setxattr", "6rustix2fs"), mov(188), SYSCALL, RET)
     s.func(legacy("fsetxattr", "6rustix2fs"), mov(190), SYSCALL, RET)
@@ -101,6 +126,8 @@ def arxd_image():
     for name, nr in (("capget", 125), ("capset", 126), ("seccomp", 317), ("clone3", 435),
                      ("execveat", 322)):
         s.func(name, mov(nr), SYSCALL, RET)
+    if unmapself_last:
+        s.func("__unmapself", *UNMAPSELF, sized=False)
     return s
 
 
@@ -124,6 +151,7 @@ def plan():
                      "188": [{"rust": "setxattr", "select": "nr"}],
                      "190": [{"rust": "fsetxattr", "select": "nr"}]},
         "worker": {"56": entry("__clone"), "60": entry("__unmapself") + entry("pthread_exit"),
+                   "3": entry("__syscall_cp_asm", "all"),
                    "188": [{"rust": "setxattr", "select": "nr"}],
                    "190": [{"rust": "fsetxattr", "select": "nr"}]},
         "child": {"322": entry("execveat")},
@@ -132,15 +160,30 @@ def plan():
         "actor": {}}}
 
 
+def make_base(images):
+    base = manifest()
+    for key in gm.RESOLVED:
+        del base[key]
+    base["operands"] = {k: base["operands"][k] for k in gm.KERNEL_OPERANDS}
+    for name, data in images.items():
+        base["files"][name]["size"] = len(data)
+        base["pins"][name] = record.digest(data)
+    base["pins"]["launch_closure"] = record.closure(base["pins"]["arxcovo_b1"], base["pins"]["arxd"])
+    return base
+
+
 class Objdump:
-    def __init__(self, arxd, b1, mutate=None):
+    def __init__(self, arxd, b1, mutate=None, hook=None):
         self.listings = {"arxd": arxd.listing, "arxcovo_b1": b1.listing}
         self.mutate = mutate
+        self.hook = hook
         self.calls = []
 
     def __call__(self, argv):
         self.calls.append(argv)
         assert argv[1:6] == ["-d", "-w", "--no-show-raw-insn", "-M", "att"], argv
+        if self.hook:
+            self.hook(argv)
         start = int(re.fullmatch("--start-address=0x([0-9a-f]+)", argv[6]).group(1), 16)
         lines = list(self.listings[Path(argv[-1]).name][start])
         if self.mutate:
@@ -150,90 +193,90 @@ class Objdump:
                f"{start:016x} <f>:\n{body}"
 
 
+def offsets(image):
+    return {name: value - CODE for name, value, _ in image.functions}
+
+
 class Generate(unittest.TestCase):
+    """The resolution core, on every host. Only the bytes passed in are ever used."""
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self.tmp.name).resolve()
         self.arxd, self.b1 = arxd_image(), b1_image()
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def inputs(self, arxd=None, b1=None, base_edit=None, plan_edit=None):
-        files = {}
-        for name, data in (("arxd", arxd or self.arxd.build()), ("arxcovo_b1", b1 or self.b1.build())):
-            (self.dir / name).write_bytes(data)
-            files[name] = data
-        base = manifest()
-        for key in gm.RESOLVED:
-            del base[key]
-        base["operands"] = {k: base["operands"][k] for k in gm.KERNEL_OPERANDS}
-        for name, data in files.items():
-            base["files"][name]["size"] = len(data)
-            base["pins"][name] = record.digest(data)
-        base["pins"]["launch_closure"] = record.closure(base["pins"]["arxcovo_b1"], base["pins"]["arxd"])
-        p = plan()
+    def generate(self, base_edit=None, plan_edit=None, arxd=None, runner=None):
+        images = {"arxd": arxd or self.arxd.build(), "arxcovo_b1": self.b1.build()}
+        base, p = make_base(images), plan()
         if base_edit:
             base_edit(base)
         if plan_edit:
             plan_edit(p)
-        (self.dir / "base.json").write_text(json.dumps(base))
-        (self.dir / "plan.json").write_text(json.dumps(p))
-        return ["--base", str(self.dir / "base.json"), "--plan", str(self.dir / "plan.json"),
-                "--arxd", str(self.dir / "arxd"), "--arxcovo-b1", str(self.dir / "arxcovo_b1"),
-                "--objdump", str(self.dir / "objdump"), "--output", str(self.dir / "manifest.json")]
+        return gm.generate(base, p, images, OBJDUMP, runner or Objdump(self.arxd, self.b1))
 
-    def generate(self, args, runner=None):
-        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
-            code = gm.main(args, runner or Objdump(self.arxd, self.b1))
-        return code, out.getvalue(), err.getvalue()
-
-    def refused(self, reason, args=None, runner=None):
-        code, out, err = self.generate(args or self.inputs(), runner)
-        self.assertEqual((code, out), (1, ""))
-        self.assertIn(reason, json.loads(err)["reason"])
-        self.assertFalse((self.dir / "manifest.json").exists())
+    def refused(self, reason, **kwargs):
+        with self.assertRaisesRegex(Refused, reason):
+            self.generate(**kwargs)
 
     def test_resolves_markers_sites_operands_and_bound(self):
-        code, out, err = self.generate(self.inputs())
-        self.assertEqual(code, 0, err)
-        raw = (self.dir / "manifest.json").read_bytes()
-        self.assertEqual(json.loads(out), dict(status="generated", manifest_sha256=record.digest(raw)))
-        m = symbols.validate(json.loads(raw, object_pairs_hook=symbols.unique))
-        functions = {name: value - CODE for name, value, _ in self.arxd.functions}
+        m = symbols.validate(self.generate())
+        functions = offsets(self.arxd)
         self.assertEqual(m["markers"], {
             "handoff": functions[legacy("arxcovo_trace_handoff")],
             "closed": functions[legacy("arxcovo_trace_closed")],
             "registered": functions["_RNvNtNtCs1234_4arxd7service12trace_marker24arxcovo_trace_registered"],
             "p3": functions[legacy("arxcovo_trace_p3")]})
-        # Each site is the saved return IP: the syscall instruction plus two.
-        clone = functions["__clone"] + 3 + 5 + 2
-        self.assertEqual(m["sites"]["main"]["56"], [clone])
-        self.assertEqual(m["sites"]["worker"]["56"], [clone])
-        # `__unmapself`: only the SYS_exit, never the munmap; and pthread_exit's loop.
-        unmap = functions["__unmapself"] + 5 + 2 + 2 + 5 + 2
-        exit_ = functions["pthread_exit"] + 5 + 2 + 5 + 2
+        # Only __clone's own clone syscall: never its second (SYS_exit) syscall.
+        clone = functions["__clone"] + CLONE_SITE
+        for role in ("main", "ordinary", "worker"):
+            self.assertEqual(m["sites"][role]["56"], [clone])
+        # __unmapself's SYS_exit (never its munmap) and the pthread_exit loop.
+        unmap = functions["__unmapself"] + 17
+        exit_ = functions["pthread_exit"] + 14
         self.assertEqual(m["sites"]["worker"]["60"], [unmap, exit_])
+        self.assertEqual(m["sites"]["worker"]["3"], [functions["__syscall_cp_asm"] + 5])
         for role in ("ordinary", "worker"):
             self.assertEqual(m["sites"][role]["188"], [functions[legacy("setxattr", "6rustix2fs")] + 7])
             self.assertEqual(m["sites"][role]["190"], [functions[legacy("fsetxattr", "6rustix2fs")] + 7])
-        b1 = {name: value - CODE for name, value, _ in self.b1.functions}
-        self.assertEqual(m["sites"]["b1"]["157"], [b1["prctl"] + 7])
+        self.assertEqual(m["sites"]["b1"]["157"], [offsets(self.b1)["prctl"] + 7])
         self.assertEqual(m["worker_births"], {"min": 0, "max": 64})
         self.assertEqual(m["operands"]["policy_generation"], ["r9", 0])
         self.assertEqual(m["operands"]["capset_copy"], manifest()["operands"]["capset_copy"])
-        # Written once: a second run never replaces it.
-        self.assertEqual(self.generate(self.inputs())[0], 1)
-        self.assertEqual((self.dir / "manifest.json").read_bytes(), raw)
 
-    def test_register_number_wrapper_needs_select_all(self):
-        def edit(p):
-            p["sites"]["ordinary"]["56"] = entry("__syscall_cp_asm")
-        self.refused("no reviewed syscall", self.inputs(plan_edit=edit))
+    def test_thread_births_only_at_clone(self):
+        for role in ("main", "ordinary", "worker"):
+            for bad in (entry("__syscall_cp_asm", "all"), entry("__clone", "all"),
+                        entry("__clone") + entry("__syscall_cp_asm", "all"),
+                        [{"rust": "clone", "select": "nr"}]):
+                with self.subTest(role=role, bad=bad):
+                    def edit(p, role=role, bad=bad):
+                        p["sites"][role]["56"] = bad
+                    self.refused("thread birth outside __clone", plan_edit=edit)
 
-        def edit_all(p):
-            p["sites"]["ordinary"]["56"] = entry("__syscall_cp_asm", "all")
-        self.assertEqual(self.generate(self.inputs(plan_edit=edit_all))[0], 0)
+    def test_musl_accumulator_shapes_fail_closed(self):
+        # `inc %eax` after the known load: the clone site is no longer provable.
+        clone = list(CLONE)
+        clone.insert(2, (b"\xff\xc0", "inc    %eax"))
+        self.arxd = arxd_image(clone)
+        self.refused("no reviewed syscall", arxd=self.arxd.build())
+        # Without the xor, `mov $0x38,%al` leaves the upper bits unknown.
+        self.arxd = arxd_image(CLONE[1:])
+        self.refused("no reviewed syscall", arxd=self.arxd.build())
+        # An indirect jump anywhere in a reviewed symbol makes the state unprovable.
+        clone = list(CLONE)
+        clone.insert(13, (b"\xff\xe0", "jmp    *%rax"))
+        self.arxd = arxd_image(clone)
+        self.refused("indirect jump", arxd=self.arxd.build())
+
+    def test_assembly_symbols_need_a_provable_bound(self):
+        self.arxd = arxd_image(unmapself_last=True)
+        self.refused("unbounded assembly symbol", arxd=self.arxd.build())
+        image = arxd_image()
+        name, value, size = next(f for f in image.functions if f[0] == "__clone")
+        image.functions.append(("outer", value - 8, 0x100))
+        self.arxd = image
+        self.refused("ambiguous assembly symbol", arxd=image.build())
+        # The next symbol exists but is further than ASM_LIMIT away.
+        self.arxd = arxd_image(gap=gm.ASM_LIMIT)
+        self.refused("unbounded assembly symbol", arxd=self.arxd.build())
 
     def test_marker_symbols_fail_closed(self):
         for change in ("missing", "duplicate", "prefix"):
@@ -248,25 +291,35 @@ class Generate(unittest.TestCase):
                     image.functions = [(n.replace("16arxcovo_trace_p3", "17xarxcovo_trace_p3"), v, s)
                                        for n, v, s in image.functions]
                 self.arxd = image
-                self.refused("plan symbol missing or ambiguous", self.inputs(arxd=image.build()))
-                (self.dir / "manifest.json").unlink(missing_ok=True)
+                self.refused("plan symbol missing or ambiguous", arxd=image.build())
 
     def test_listing_must_match_the_image(self):
         def fake_syscall(start, lines):
             return [(a, "syscall" if t.startswith("mov") else t) for a, t in lines]
-        self.refused("syscall bytes", runner=Objdump(self.arxd, self.b1, mutate=fake_syscall))
 
         def outside(start, lines):
             return lines + [(start + 0x400, "syscall")]
-        self.refused("objdump listing order", runner=Objdump(self.arxd, self.b1, mutate=outside))
 
-        def empty(start, lines):
-            return []
-        self.refused("objdump listing", runner=Objdump(self.arxd, self.b1, mutate=empty))
+        for mutate, reason in ((fake_syscall, "syscall bytes"), (outside, "objdump listing order"),
+                               (lambda start, lines: [], "objdump listing")):
+            with self.subTest(reason=reason):
+                self.refused(reason, runner=Objdump(self.arxd, self.b1, mutate=mutate))
 
-        def failing(argv):
-            raise OSError("objdump missing")
-        self.refused("input, tool or output error", runner=failing)
+    def test_only_the_private_snapshot_is_inspected(self):
+        runner = Objdump(self.arxd, self.b1)
+        self.generate(runner=runner)
+        paths = {Path(argv[-1]) for argv in runner.calls}
+        self.assertEqual({p.name for p in paths}, {"arxd", "arxcovo_b1"})
+        self.assertEqual(len({p.parent for p in paths}), 1)
+        scratch = next(iter(paths)).parent
+        self.assertTrue(scratch.name.startswith("arx-manifest-"))
+        self.assertFalse(scratch.exists())  # removed afterwards
+
+        def tamper(argv):
+            with open(argv[-1], "r+b") as f:
+                f.seek(0x1800)
+                f.write(b"\xcc")
+        self.refused("snapshot changed", runner=Objdump(self.arxd, self.b1, hook=tamper))
 
     def test_plan_fails_closed(self):
         for edit, reason in (
@@ -280,18 +333,18 @@ class Generate(unittest.TestCase):
                 (lambda p: p.update(version=2), "plan version"),
                 (lambda p: p.update(worker_births={"min": 3, "max": 2}), "worker birth bound"),
                 (lambda p: p.update(worker_births={"max": 2}), "manifest field"),
-                (lambda p: p["sites"]["main"]["56"][0].update(select="any"), "plan site entry"),
-                (lambda p: p["sites"]["main"]["56"][0].update(rust="clone"), "plan site entry"),
-                (lambda p: p["sites"]["main"].update({"056": entry("__clone")}), "plan site list"),
-                (lambda p: p["sites"]["main"].update({"56": entry("absent")}), "plan symbol missing"),
-                (lambda p: p["sites"]["main"].update({"56": entry("capget")}), "no reviewed syscall")):
+                (lambda p: p["sites"]["main"]["125"][0].update(select="any"), "plan site entry"),
+                (lambda p: p["sites"]["main"]["125"][0].update(rust="capget"), "plan site entry"),
+                (lambda p: p["sites"]["main"].update({"0125": entry("capget")}), "plan site list"),
+                (lambda p: p["sites"]["main"].update({"125": entry("absent")}), "plan symbol missing"),
+                (lambda p: p["sites"]["main"].update({"125": entry("capset")}), "no reviewed syscall")):
             with self.subTest(reason=reason):
-                self.refused(reason, self.inputs(plan_edit=edit))
+                self.refused(reason, plan_edit=edit)
         # A bound of zero births needs no worker sites at all.
         def zero(p):
             p["worker_births"] = {"min": 0, "max": 0}
             p["sites"]["worker"] = {"188": p["sites"]["worker"]["188"]}
-        self.assertEqual(self.generate(self.inputs(plan_edit=zero))[0], 0)
+        self.assertEqual(self.generate(plan_edit=zero)["worker_births"], {"min": 0, "max": 0})
 
     def test_base_and_release_pins_fail_closed(self):
         for edit, reason in (
@@ -302,34 +355,54 @@ class Generate(unittest.TestCase):
                 (lambda b: b["files"]["arxcovo_b1"].update(size=64), "does not match its pin"),
                 (lambda b: b.update(provenance="ci_fixture"), "provenance")):
             with self.subTest(reason=reason):
-                self.refused(reason, self.inputs(base_edit=edit))
+                self.refused(reason, base_edit=edit)
 
     def test_stripped_or_non_pie_release(self):
         data = bytearray(self.arxd.build())
         shoff = struct.unpack_from("<Q", data, 40)[0]
         struct.pack_into("<I", data, shoff + 2 * 64 + 4, 1)  # .symtab becomes PROGBITS
-        self.refused(".symtab", self.inputs(arxd=bytes(data)))
+        self.refused(".symtab", arxd=bytes(data))
         data = bytearray(self.arxd.build())
         struct.pack_into("<H", data, 16, 2)  # ET_EXEC
-        self.refused("release PIE profile", self.inputs(arxd=bytes(data)))
+        self.refused("release PIE profile", arxd=bytes(data))
 
-    def test_relative_paths_and_arguments(self):
-        args = self.inputs()
-        args[args.index("--output") + 1] = "manifest.json"
-        self.refused("absolute paths required", args)
-        self.refused("invalid arguments", ["--base"])
+
+class Tool(unittest.TestCase):
+    """objdump output is capped while it is collected."""
+
+    def run_tool(self, code, limit):
+        return gm.run_objdump([sys.executable, "-I", "-c", code], limit)
+
+    def test_output_bound_and_status(self):
+        self.assertEqual(self.run_tool("print('ok')", 100).strip(), "ok")
+        with self.assertRaisesRegex(Refused, "objdump listing bound"):
+            self.run_tool("import sys\nfor _ in range(64): sys.stdout.write('x' * 65536)", 100000)
+        with self.assertRaisesRegex(Refused, "objdump failed"):
+            self.run_tool("raise SystemExit(3)", 100)
 
 
 class Parsing(unittest.TestCase):
-    def test_accumulator_stops_at_unknown_writes(self):
-        listing = [(0, "mov    $0x3c,%eax"), (5, "mov    %rdi,%rax"), (8, "syscall")]
-        self.assertIsNone(gm.accumulator(listing, 2))
-        listing = [(0, "mov    $0x3c,%eax"), (5, "call   1 <f>"), (10, "syscall")]
-        self.assertIsNone(gm.accumulator(listing, 2))
-        listing = [(0, "xor    %eax,%eax"), (2, "syscall")]
-        self.assertEqual(gm.accumulator(listing, 1), 0)
-        listing = [(0, "mov    $0xbc,%eax"), (5, "mov    %rsi,%rdi"), (8, "syscall")]
-        self.assertEqual(gm.accumulator(listing, 2), 188)
+    def states(self, *texts):
+        listing = [(i * 8, t) for i, t in enumerate(texts)]
+        return gm.accumulators(listing, 0, 8 * len(texts))[0]
+
+    def test_accumulator_tracking(self):
+        self.assertEqual(self.states("xor    %eax,%eax", "mov    $0x38,%al", "syscall")[-1], 56)
+        self.assertEqual(self.states("xorl   %eax,%eax", "movb   $0x38,%al", "syscall")[-1], 56)
+        self.assertEqual(self.states("movl   $0x3c,%eax", "syscall")[-1], 60)
+        self.assertEqual(self.states("mov    $0xbc,%eax", "mov    %rsi,%rdi", "test   %eax,%eax",
+                                     "push   %rax", "syscall")[-1], 188)
+        for clobber in ("inc    %eax", "dec    %eax", "add    $0x1,%eax", "sub    $0x1,%eax",
+                        "lea    0x1(%rax),%rax", "pop    %rax", "xchg   %eax,%edx", "call   *%r9",
+                        "cltq", "setne  %al", "mov    %edi,%eax", "cmove  %edx,%eax",
+                        "movabs $0x38,%rax", "lock cmpxchg %ecx,(%rdx)"):
+            with self.subTest(clobber=clobber):
+                self.assertIsNone(self.states("mov    $0x38,%eax", clobber, "syscall")[-1])
+        # A branch target inside the range is a join: its state is unknown.
+        listing = [(0, "mov    $0x38,%eax"), (5, "je     c <f+0xc>"), (7, "mov    $0x3c,%eax"),
+                   (12, "syscall")]
+        self.assertIsNone(gm.accumulators(listing, 0, 14)[0][-1])
+        self.assertTrue(gm.accumulators([(0, "jmp    *%rax"), (2, "syscall")], 0, 4)[2])
 
     def test_rust_identifier_matching(self):
         pattern = gm.rust_ident("arxcovo_trace_p3")
@@ -337,6 +410,106 @@ class Parsing(unittest.TestCase):
         self.assertTrue(pattern.search("_RNvNtCs1_4arxd12trace_marker16arxcovo_trace_p3"))
         self.assertFalse(pattern.search("_ZN4arxd116arxcovo_trace_p3E"))
         self.assertFalse(pattern.search(legacy("arxcovo_trace_p30")))
+
+
+@unittest.skipUnless(os.name == "posix", "the CLI reads and writes through no-follow POSIX walks")
+class Cli(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name).resolve()
+        self.arxd, self.b1 = arxd_image(), b1_image()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def inputs(self):
+        images = {"arxd": self.arxd.build(), "arxcovo_b1": self.b1.build()}
+        for name, data in images.items():
+            (self.dir / name).write_bytes(data)
+        (self.dir / "base.json").write_text(json.dumps(make_base(images)))
+        (self.dir / "plan.json").write_text(json.dumps(plan()))
+        return ["--base", str(self.dir / "base.json"), "--plan", str(self.dir / "plan.json"),
+                "--arxd", str(self.dir / "arxd"), "--arxcovo-b1", str(self.dir / "arxcovo_b1"),
+                "--objdump", OBJDUMP, "--output", str(self.dir / "manifest.json")]
+
+    def generate(self, args, runner=None):
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = gm.main(args, runner or Objdump(self.arxd, self.b1))
+        return code, out.getvalue(), err.getvalue()
+
+    def refused(self, args, reason=None):
+        code, out, err = self.generate(args)
+        self.assertEqual((code, out), (1, ""))
+        if reason:
+            self.assertIn(reason, json.loads(err)["reason"])
+        self.assertFalse((self.dir / "manifest.json").exists())
+
+    def test_private_exclusive_output_from_pinned_snapshot(self):
+        args = self.inputs()
+        original = (self.dir / "arxd").read_bytes()
+
+        def swap(argv):
+            # The caller's path changes while objdump runs; only the snapshot is used.
+            self.assertNotEqual(Path(argv[-1]).parent, self.dir)
+            (self.dir / "arxd").write_bytes(b"\x7fELF" + bytes(len(original) - 4))
+        code, out, err = self.generate(args, Objdump(self.arxd, self.b1, hook=swap))
+        self.assertEqual(code, 0, err)
+        path = self.dir / "manifest.json"
+        raw = path.read_bytes()
+        self.assertEqual(json.loads(out), dict(status="generated", manifest_sha256=record.digest(raw)))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        m = json.loads(raw)
+        self.assertEqual(m["pins"]["arxd"], record.digest(original))
+        # Never replaced.
+        self.assertEqual(self.generate(self.inputs())[0], 1)
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_oversized_inputs(self):
+        args = self.inputs()
+        with open(self.dir / "arxd", "ab") as f:
+            f.write(b"x")
+        self.refused(args, "input size")
+        args = self.inputs()
+        (self.dir / "plan.json").write_text(json.dumps(plan()) + " " * gm.JSON_LIMIT)
+        self.refused(args, "input size")
+
+    def test_links_and_traversal_refuse(self):
+        args = self.inputs()
+        (self.dir / "real").mkdir()
+        (self.dir / "real" / "arxd").write_bytes((self.dir / "arxd").read_bytes())
+        (self.dir / "alias").symlink_to(self.dir / "real")
+        args[args.index("--arxd") + 1] = str(self.dir / "alias" / "arxd")
+        self.refused(args)
+        args = self.inputs()
+        (self.dir / "plan-link.json").symlink_to(self.dir / "plan.json")
+        args[args.index("--plan") + 1] = str(self.dir / "plan-link.json")
+        self.refused(args)
+        args = self.inputs()
+        args[args.index("--base") + 1] = str(self.dir / "real" / ".." / "base.json")
+        self.refused(args, "absolute paths required")
+        args = self.inputs()
+        args[args.index("--output") + 1] = "manifest.json"
+        self.refused(args, "absolute paths required")
+        # The output parent must be owner-private and reached without links.
+        args = self.inputs()
+        args[args.index("--output") + 1] = str(self.dir / "alias" / "manifest.json")
+        self.refused(args)
+        self.assertFalse((self.dir / "real" / "manifest.json").exists())
+        (self.dir / "open").mkdir(mode=0o755)
+        (self.dir / "open").chmod(0o755)
+        args = self.inputs()
+        args[args.index("--output") + 1] = str(self.dir / "open" / "manifest.json")
+        self.refused(args, "directory privacy")
+        args = self.inputs()
+        (self.dir / "target").write_bytes(b"")
+        (self.dir / "manifest.json").symlink_to(self.dir / "target")
+        code, _, _ = self.generate(args)
+        self.assertEqual(code, 1)
+        self.assertEqual((self.dir / "target").read_bytes(), b"")
+        self.assertTrue((self.dir / "manifest.json").is_symlink())
+
+    def test_arguments(self):
+        self.refused(["--base"], "invalid arguments")
 
 
 if __name__ == "__main__":

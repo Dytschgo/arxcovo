@@ -244,12 +244,15 @@ class Guest:
         self.commit(CHILD, self.cred(state), state)
 
     def scenario(self, *, install=True, worker=False, managers=(), helpers=(), held=False, argv=None,
-                 retire=(), late=(), exits=None, xattr=()):
+                 retire=(), late=(), exits=None, xattr=(), prctls=(), actor_calls=(), unreturned=()):
         # Each helper is one argv or a chain of execs on the same PID 1 child task.
         # `worker` births WORKER (and WORKER2 when 2). `retire` workers return with
         # SYS_exit(0) right after birth; `late` workers return between the markers.
         # `exits` maps a retiring TID to its reviewed exit site. `xattr` is a sequence of
-        # (TID, syscall) listener or enrollment ACL writes after the handoff.
+        # (TID, syscall) listener or enrollment ACL writes after the handoff. `prctls` are
+        # (TID, option, pointer) runtime prctl calls after the handoff, `actor_calls` plain
+        # syscalls of the final actor, and `unreturned` (TID, syscall) calls still blocked
+        # in the kernel at P3.
         self.stop("start_kernel", 0)
         self.put(task(0), "task_struct", pid=0, tgid=0, start_time=0)
         self.birth(0, 1, replace(ENTRY, bound=PID1_CAPS))
@@ -295,6 +298,11 @@ class Guest:
                 self.m["sites"][role][str(nr)] = [104]
             self.enter(tid, nr, 0x7000, 0x7100, 0x7200, 44, 0)
             self.leave(tid)
+        for tid, option, pointer in prctls:
+            for role in ("ordinary", "worker"):
+                self.m["sites"][role]["157"] = [104]
+            self.enter(tid, 157, option, pointer, pointer + 8)
+            self.leave(tid, {21: 2, 39: 1}.get(option, 0))  # filtered, NNP set
         for tid in retire:
             self.retire(tid, site=exits.get(tid, 104))
         self.clone(CHILD)
@@ -332,9 +340,16 @@ class Guest:
                 self.mem[addr] = word(7)
             else:
                 self.mem[addr] = bytes.fromhex(self.m["pins"][key])
+        for nr in actor_calls:
+            self.enter(CHILD, nr)
+            self.leave(CHILD)
         self.stop("registered", ORD)
         for tid in late:
             self.retire(tid, site=exits.get(tid, 104))
+        for tid, nr in unreturned:
+            for role in ("ordinary", "worker"):
+                self.m["sites"][role].setdefault(str(nr), [104])
+            self.enter(tid, nr, 0x7000, 0x7100, 0x7200, 44, 0)
         self.stop("p3", ORD)
         return self
 

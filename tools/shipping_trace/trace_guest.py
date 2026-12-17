@@ -291,8 +291,9 @@ def main(argv=None):
         require(sys.platform == "linux", "Linux observer required")
         if args.publish:
             record.hex_pin(args.approval_sha256)
+            # Owner-only (no group or other bits) and single-link, on the same descriptor.
             reviewed = symbols.checked_file(args.approval, evidence.APPROVAL_LIMIT, args.approval_sha256,
-                                            lambda f: f.read(evidence.APPROVAL_LIMIT + 1))
+                                            lambda f: f.read(evidence.APPROVAL_LIMIT + 1), private=True)
             evidence.publish(args.output, reviewed, args.manifest_sha256)
             status = {"status": "published"}
         else:

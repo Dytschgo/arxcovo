@@ -86,7 +86,11 @@ An independent reviewer reviews that bundle against ADR 0101. If they approve
 it, they write a 4 KiB-bounded JSON approval with exactly `version` 1, `kind`
 `shipping-trace-approval`, `decision` `approved`, `bundle_sha256`,
 `manifest_sha256` and `events`, and give its SHA-256 to the deployment
-authority through an independent channel. Only then does `--publish` run. It
+authority through an independent channel. Create the approval file owner-only
+with a single link, for example `(umask 077; cat > "$APPROVAL")`, giving mode
+`0600`. `--publish` refuses it on that same open descriptor if the caller does
+not own it, if any group or other permission bit is set, or if it has more than
+one link. Only then does `--publish` run. It
 reads the private, single-link bundle from the output directory and checks the
 approval against its exact bytes. It checks the header, the event digest and
 count, contiguous sequence numbers, canonical sanitized events and the complete
@@ -243,8 +247,29 @@ of that number into eax) or `"all"` (register-number wrappers such as
 `__syscall_cp_asm`). The tool requires both image pins and sizes. It requires a
 unique function symbol in executable code, the `0f 05` bytes at every listed
 `syscall`, at least one site per entry, the mandatory per-role sites, both ACL
-writes and, when births are allowed, ordinary 56 and worker 60. It runs
-`symbols.validate` and `symbols.inspect_elf`, writes the manifest once and
+writes and, when births are allowed, ordinary 56 and worker 60. Every thread
+birth (56) must be exactly `{"symbol": "__clone", "select": "nr"}`.
+
+musl's assembly functions (`__clone`, `__unmapself`) carry no `.size`. Such a
+symbol ends at the next symbol address in its own executable section, at most
+256 bytes later; a symbol that is last in its section, further away, or inside
+a sized symbol refuses. For `"nr"` the tool follows eax through the reviewed
+loads (`mov`/`movl`/`movq` immediates, `xor %eax,%eax` then `mov $0x38,%al`)
+and selects only the `syscall` with that number, so `__clone`'s second
+`SYS_exit` syscall is never a birth site. Any other write to the accumulator
+(`inc`, `add`, `lea`, `pop`, `xchg`, a call), a branch target inside the
+function and an indirect jump make the number unknown, and the entry refuses.
+
+The command runs only on a POSIX host and takes absolute paths without `..`.
+It reads every input once by a no-follow walk from `/` (no symlink in any
+component), as a regular file whose size is checked before at most that many
+bytes are read. The image bytes must match their pins. They are copied to one
+owner-only snapshot directory, which objdump and the ELF checks read, and which
+is verified unchanged and removed afterwards. Objdump output is capped while it
+is read, and the tool is killed past the cap. `--objdump` names the trusted
+tool itself and may be a link such as `/usr/bin/objdump`. The output parent
+must be an owner-private (`0700`) directory reached without links; the manifest
+is written there exclusively, mode `0600`, never over an existing file. The tool
 prints its SHA-256. Resolution does not replace the independent review of the
 manifest, which approves that SHA-256.
 

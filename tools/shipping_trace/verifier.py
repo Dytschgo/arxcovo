@@ -23,8 +23,9 @@ XATTR = (188, 190)
 EVENT_LIMIT = 1 << 20
 LINE_LIMIT = 512
 LABEL = re.compile("[a-z0-9]{1,16}|[a-f0-9]{64}")
-# Which leading syscall arguments are integers worth keeping. Pointers are never kept.
-LOGGED_ARGS = {157: (0, 1), 317: (0, 1), 116: (0,), 117: (0, 1, 2), 119: (0, 1, 2),
+# Which syscall arguments are checked integers worth keeping. Pointers are never kept;
+# prctl arguments are chosen per option (`prctl_args`).
+LOGGED_ARGS = {317: (0, 1), 116: (0,), 117: (0, 1, 2), 119: (0, 1, 2),
                56: (0,), 435: (1,), 60: (0,), 322: (0, 4)}
 B1_FLAGS = 0x200001000
 THREAD_FLAGS = (0x7d0f00, 0x3d0f00)  # pthread variants, never new namespaces
@@ -118,9 +119,15 @@ class History:
         detail = dict(nr=call.nr)
         if site:
             detail["site"] = call.ip - t.base
-        if call.nr in LOGGED_ARGS:
+        if call.nr == PRCTL:
+            detail["args"] = prctl_args(a)
+        elif call.nr in LOGGED_ARGS:
             detail["args"] = [a[i] for i in LOGGED_ARGS[call.nr]]
         self.log(t, "enter", **detail)
+
+    def acl_open(self):
+        # An ACL write that has not returned has not had its credential check.
+        return any(t.plain and t.plain_nr in XATTR for t in self.threads.values())
 
     def add(self, task, role, state, phase):
         require(task.start and task.tid > 1 and task.address not in self.threads
@@ -393,6 +400,7 @@ class History:
             else:
                 require(label == "p3" and self.registered and not self.p3, "P3 order")
                 require(self.required(), "required roster")
+                require(not self.acl_open(), "outstanding ACL write")
                 self.p3 = True
         self.log(t, "marker", label=label, actor=actor_pid or 0)
 
@@ -402,6 +410,7 @@ class History:
                 and self.sweep_index == len(BOUND_SWEEP) and self.next_drop is None,
                 "incomplete trace")
         require(self.required(), "required roster")
+        require(not self.acl_open(), "outstanding ACL write")
         workers = [t for t in self.threads.values() if t.role == "worker"]
         require(len(workers) + len(self.retired) == self.births, "retired worker history")
         for thread in self.threads.values():
@@ -412,6 +421,16 @@ class History:
             require(thread.role == "worker" and thread.phase == "retired" and not thread.pending
                     and not thread.plain and thread.state == self.ordinary_final()
                     and (reused is None or reused.task != thread.task), "retired worker history")
+
+
+def prctl_args(a):
+    """Only the checked scalars of an accepted option. Names (15/16) and getters keep none."""
+    option = a[0]
+    if option in (8, 23, 24, 38):  # KEEP_CAPS clear, bounding read/drop, NNP
+        return [option, a[1]]
+    if option == 47:  # ambient: CLEAR_ALL, or IS_SET with its capability
+        return [option, a[1], a[2]] if a[1] == 1 else [option, a[1]]
+    return [option]
 
 
 def held(call):
