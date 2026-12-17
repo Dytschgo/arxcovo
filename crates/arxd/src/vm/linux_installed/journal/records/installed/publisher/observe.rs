@@ -11,6 +11,7 @@ use crate::{unix_ffi::storage, vm::linux_test_admission::StorageGrowth};
 use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags, StatVfsMountFlags};
 use std::{
     io,
+    mem::MaybeUninit,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
@@ -50,6 +51,9 @@ struct Reading {
     read_only: bool,
     fsid: Option<[u8; 16]>,
     bytes: Option<u64>,
+    /// `f_files`, `f_ffree` and `f_favail`.
+    files: u64,
+    files_free: u64,
     inodes: u64,
 }
 
@@ -72,9 +76,20 @@ fn open(path: &str) -> Option<OwnedFd> {
     .ok()
 }
 
-/// Only `.` and `..`; any other entry or a read error fails closed.
+/// Only `.` and `..`; any other entry or any read error fails closed.
+/// `RawDir` keeps every `getdents` error: `Dir` reports `ENOENT` from a
+/// removed directory as the end of an empty listing.
 fn empty(dir: BorrowedFd<'_>) -> Option<bool> {
-    for entry in fs::Dir::read_from(dir).ok()? {
+    let fresh = fs::openat(
+        dir,
+        c".",
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut buf = [MaybeUninit::uninit(); 4096];
+    let mut entries = fs::RawDir::new(&fresh, &mut buf);
+    while let Some(entry) = entries.next() {
         if !matches!(entry.ok()?.file_name().to_bytes(), b"." | b"..") {
             return Some(false);
         }
@@ -106,8 +121,22 @@ fn read(
         read_only: v.f_flag.contains(StatVfsMountFlags::RDONLY),
         fsid,
         bytes: v.f_bavail.checked_mul(v.f_frsize),
+        files: v.f_files,
+        files_free: v.f_ffree,
         inodes: v.f_favail,
     })
+}
+
+/// Inode headroom. Btrfs allocates inodes on demand and its `statfs` reports
+/// the all-zero tuple. Only the authenticated outer subvolume may carry it;
+/// as in the native storage sample it then bounds no inode growth. Any other
+/// zero or incoherent tuple fails closed.
+fn inode_headroom(volume: Volume, r: &Reading) -> Option<u64> {
+    match (volume, r.files, r.files_free, r.inodes) {
+        (Volume::Outer(_), 0, 0, 0) => Some(u64::MAX),
+        (_, 0 | u64::MAX, _, _) => None,
+        (_, files, free, available) => (available <= free && free <= files).then_some(available),
+    }
 }
 
 fn accept(volume: Volume, r: &Reading) -> Option<StorageGrowth> {
@@ -124,15 +153,17 @@ fn accept(volume: Volume, r: &Reading) -> Option<StorageGrowth> {
     {
         return None;
     }
+    // `accept` has authenticated the outer filesystem id before this runs.
     Some(StorageGrowth {
         bytes: r.bytes?,
-        inodes: r.inodes,
+        inodes: inode_headroom(volume, r)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm::linux_test_admission::{Cpus, Peak, StorageSample};
 
     const FSID: [u8; 16] = [0x74; 16];
     const DEVICE: (u32, u32) = (7, 3);
@@ -158,7 +189,92 @@ mod tests {
                 Volume::Workspace(_) => None,
             },
             bytes: Some(4096 * 1000),
+            files: 1000,
+            files_free: 100,
             inodes: 77,
+        }
+    }
+
+    /// The publisher's own admission: full peak growth still pending.
+    fn admitted(workspace: Reading, outer: Reading) -> bool {
+        let peak = Peak {
+            vcpus: 1,
+            cpus: Cpus::parse(b"0").unwrap(),
+            guest_bytes: 1 << 30,
+            leaf_overhead: None,
+            external_overhead: None,
+            tasks: 1,
+            disk_bytes: 1 << 20,
+            inodes: 10,
+        };
+        let (Some(workspace), Some(outer)) = (
+            accept(Volume::Workspace(DEVICE), &workspace),
+            accept(Volume::Outer(FSID), &outer),
+        ) else {
+            return false;
+        };
+        let pending = StorageGrowth {
+            bytes: peak.disk_bytes,
+            inodes: peak.inodes,
+        };
+        StorageSample {
+            workspace,
+            outer,
+            pending,
+        }
+        .check(&peak)
+        .is_ok()
+    }
+
+    #[test]
+    fn only_the_authenticated_btrfs_outer_may_report_dynamic_inodes() {
+        let (workspace, outer) = (
+            anchor(Volume::Workspace(DEVICE)),
+            anchor(Volume::Outer(FSID)),
+        );
+        let dynamic = |r: Reading| Reading {
+            files: 0,
+            files_free: 0,
+            inodes: 0,
+            ..r
+        };
+        assert!(admitted(workspace, outer));
+        // Btrfs statfs: f_files = f_ffree = f_favail = 0, ample bytes.
+        assert!(admitted(workspace, dynamic(outer)));
+        let growth = accept(Volume::Outer(FSID), &dynamic(outer)).unwrap();
+        assert_eq!(growth.inodes, u64::MAX);
+        // Exhausted ext4 workspace inodes, or the zero tuple on ext4.
+        let exhausted = |r: Reading| Reading {
+            files_free: 0,
+            inodes: 0,
+            ..r
+        };
+        assert!(!admitted(exhausted(workspace), outer));
+        assert!(!admitted(dynamic(workspace), outer));
+        assert!(!admitted(dynamic(workspace), dynamic(outer)));
+        // A nonzero outer inode count with nothing available stays a limit.
+        assert!(!admitted(workspace, exhausted(outer)));
+        assert!(!admitted(workspace, Reading { inodes: 9, ..outer }));
+        // Bytes still bound the dynamic outer.
+        let short = Reading {
+            bytes: Some((1 << 20) - 1),
+            ..dynamic(outer)
+        };
+        assert!(!admitted(workspace, short));
+        assert!(!admitted(
+            workspace,
+            Reading {
+                bytes: None,
+                ..dynamic(outer)
+            }
+        ));
+        // Partial or incoherent tuples fail closed on either volume.
+        for volume in [Volume::Outer(FSID), Volume::Workspace(DEVICE)] {
+            assert!(refused(volume, |r| r.files = 0));
+            assert!(refused(volume, |r| (r.files, r.inodes) = (0, 0)));
+            assert!(refused(volume, |r| r.files = u64::MAX));
+            assert!(refused(volume, |r| r.inodes = r.files_free + 1));
+            assert!(refused(volume, |r| r.files_free = r.files + 1));
         }
     }
 
@@ -218,12 +334,16 @@ mod tests {
         assert_eq!(reading.file_type, FileType::Directory);
         assert_eq!(reading.fsid, Some(FSID));
         // Unprivileged CI cannot mount Btrfs or own files as root: lend the
-        // real descriptor reading only those two properties.
+        // real descriptor reading only those properties, and coherent inode
+        // counters in case the runner's temporary filesystem reports none.
         let lent = |reading: Reading| Reading {
             inode: SUBVOLUME_ROOT,
             owner: (0, 0),
             mode: reading.mode & !0o022,
             read_only: true,
+            files: 1000,
+            files_free: 100,
+            inodes: 77,
             ..reading
         };
         assert!(accept(outer, &lent(reading)).is_some());
@@ -240,6 +360,14 @@ mod tests {
         std::fs::create_dir(dir.join("nested")).unwrap();
         assert!(!read(path, outer, |_| Ok(FSID)).unwrap().empty);
         std::fs::remove_dir(dir.join("nested")).unwrap();
+        assert_eq!(empty(open(path).unwrap().as_fd()), Some(true));
+        // A directory removed after it was opened is dead, never empty:
+        // getdents reports ENOENT and the reader fails closed.
+        let gone = temp.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let held = open(gone.to_str().unwrap()).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        assert_eq!(empty(held.as_fd()), None);
 
         let link = temp.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
