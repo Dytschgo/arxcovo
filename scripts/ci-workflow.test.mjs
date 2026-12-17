@@ -873,6 +873,16 @@ test('Rust retains every native, Python and package validation with exact comman
           TMP: \${{ runner.temp }}
           TEMP: \${{ runner.temp }}
         run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_release.py'`,
+    `name: Check the Linux writer manifest renderer with offline fixtures
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: python -I -B -m unittest discover -s scripts -p 'test_render_linux_writer_manifest.py'`,
+    `name: Check the Linux trace guest image builder with offline fixtures
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_trace_guest_image.py'`,
     `name: Check static SQLite staging and reporter offline
         env:
           TMP: \${{ runner.temp }}
