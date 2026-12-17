@@ -437,13 +437,7 @@ pub(in crate::vm) fn qualifier_capacity() -> Option<u64> {
 /// and the paused-qualifier plan read from the held asset anchors (a JSON `Plan`).
 pub(crate) trait QualifierCustody: Send + Sync {
     fn journal_permit(&self, directory: &Path) -> anyhow::Result<()>;
-    /// The current-writer exclusivity check alone, without a journal directory (ADR 0100 X05
-    /// addendum, X06 `permit`).
-    fn writer_permit(&self) -> anyhow::Result<()>;
     fn plan(&self) -> anyhow::Result<Vec<u8>>;
-    /// A fresh read-only descriptor of the held SeaBIOS file and its enrollment generation
-    /// (ADR 0100 X05 addendum, X06 `Media` role 7).
-    fn held_seabios(&self) -> anyhow::Result<(std::fs::File, u64)>;
 }
 /// The writer permit, checked by the producers' custody on every journal open.
 struct CustodyPermit(Arc<dyn QualifierCustody>);

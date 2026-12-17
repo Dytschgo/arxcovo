@@ -52,17 +52,9 @@ impl QualifierCustody for Calls {
         self.qualification.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("unexpected permit")
     }
-    fn writer_permit(&self) -> Result<()> {
-        self.qualification.fetch_add(1, Ordering::SeqCst);
-        anyhow::bail!("unexpected writer permit")
-    }
     fn plan(&self) -> Result<Vec<u8>> {
         self.qualification.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("unexpected qualification")
-    }
-    fn held_seabios(&self) -> Result<(std::fs::File, u64)> {
-        self.qualification.fetch_add(1, Ordering::SeqCst);
-        anyhow::bail!("unexpected held SeaBIOS")
     }
 }
 

@@ -31,7 +31,6 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
     os::unix::fs::FileExt,
     sync::{Arc, Mutex, OnceLock, mpsc},
 };
@@ -133,9 +132,7 @@ fn refuses_all(qualifier: &dyn QualifierCustody, directory: &Path, case: &str) {
         qualifier.journal_permit(directory).is_err(),
         "{case}: permit"
     );
-    assert!(qualifier.writer_permit().is_err(), "{case}: writer");
     assert!(qualifier.plan().is_err(), "{case}: plan");
-    assert!(qualifier.held_seabios().is_err(), "{case}: SeaBIOS");
 }
 
 struct Fx {
@@ -242,7 +239,6 @@ fn the_production_qualifier_plans_the_held_assets_into_a_valid_plan() {
     let fx = Fx::bound();
     let qualifier = fx.qualifier();
     qualifier.journal_permit(fx.directory.path()).unwrap();
-    qualifier.writer_permit().unwrap();
     let root = fx.assets.path();
     let budget = derived_budget().unwrap();
     let first = decode(&qualifier.plan().unwrap());
@@ -274,24 +270,6 @@ fn the_production_qualifier_plans_the_held_assets_into_a_valid_plan() {
     assert_ne!(first.attempt, second.attempt, "fresh attempt");
     assert_ne!(first.claim, second.claim, "fresh claim");
     assert_ne!(first.challenge, second.challenge, "fresh challenge");
-
-    // X06 `Media` role 7: a fresh read-only descriptor of the planned SeaBIOS inode at
-    // offset zero, with the enrollment generation.
-    let (mut bios, generation) = qualifier.held_seabios().unwrap();
-    assert_eq!(generation, GENERATION);
-    let st = rustix::fs::fstat(&bios).unwrap();
-    assert_eq!(
-        FileKey {
-            device: st.st_dev,
-            inode: st.st_ino,
-        },
-        first.bios.file
-    );
-    let access = rustix::fs::fcntl_getfl(&bios).unwrap() & OFlags::ACCMODE;
-    assert_eq!(access, OFlags::RDONLY);
-    let mut bytes = Vec::new();
-    bios.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes, BIOS_BYTES);
 }
 
 /// Stale-writer refusal: a store row that names another writer, a turnover the store does not
@@ -343,7 +321,6 @@ fn an_interrupted_recovery_refuses_until_its_successor_writer_is_current() {
 
     fx.writer.turn_over(Some((successor, live()))).unwrap();
     qualifier.journal_permit(directory).unwrap();
-    qualifier.writer_permit().unwrap();
     let after = decode(&qualifier.plan().unwrap());
     assert!(after.valid());
     assert_eq!((after.qemu, after.bios), (before.qemu, before.bios));
@@ -476,13 +453,16 @@ fn a_staged_budget_that_differs_from_the_reviewed_argv_refuses() {
     fx.qualifier().plan().unwrap();
 }
 
+/// One edit that makes otherwise valid stage pins unverifiable.
+type PinEdit = fn(&mut QualifierPins);
+
 /// Any unverified pin refuses at construction. A leaf substituted after construction refuses
 /// every plan until the held inode is named again.
 #[test]
 fn mismatched_or_substituted_assets_refuse() {
     let fx = Fx::bound();
     let root = fx.assets.path();
-    let cases: [(&str, fn(&mut QualifierPins)); 10] = [
+    let cases: [(&str, PinEdit); 10] = [
         ("full digest", |p| p.qemu.1.sha256[0] ^= 1),
         ("size", |p| p.seabios.1.size += 1),
         ("fs-verity", |p| p.seabios.2[0] ^= 1),
@@ -513,7 +493,6 @@ fn mismatched_or_substituted_assets_refuse() {
     std::fs::rename(root.join(QEMU), &held).unwrap();
     std::fs::write(root.join(QEMU), QEMU_BYTES).unwrap();
     assert!(qualifier.plan().is_err(), "same bytes, new inode");
-    assert!(qualifier.held_seabios().is_err(), "same bytes, new inode");
     std::fs::remove_file(root.join(QEMU)).unwrap();
     std::fs::rename(&held, root.join(QEMU)).unwrap();
     assert!(decode(&qualifier.plan().unwrap()).valid());

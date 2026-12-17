@@ -2313,7 +2313,9 @@ privilege. No database handle, directory descriptor or key crosses the lane.
 
 - A `permit` request: the current-writer exclusivity check. The service
   answers it with `QualifierCustody::writer_permit`, which runs the same check
-  as `journal_permit` without the directory. It requires the following:
+  as `journal_permit` without the directory. W7-A2 adds `writer_permit` to
+  `QualifierCustody` together with its production caller. The check requires
+  the following:
   - This incarnation's published writer is current and unfenced, and its helper
     and manager are live.
   - The store's `linux_test_writer_v1` row names that writer's journal, boot,
@@ -2326,8 +2328,8 @@ privilege. No database handle, directory descriptor or key crosses the lane.
   writer-helper wire effect, which this addendum does not add.
 - `Media` role 7, `held_immutable(SeaBios)`: one read-only descriptor of the
   held SeaBIOS file plus its `enrollment_generation`, within the existing
-  `MAX_FDS = 6`. `QualifierCustody::held_seabios` serves it. It rechecks the
-  writer and the held assets, then returns a fresh read-only descriptor of the
-  held inode.
+  `MAX_FDS = 6`. W7-A2 adds `QualifierCustody::held_seabios` together with its
+  production caller. That method rechecks the writer and the held assets, then
+  returns a fresh read-only descriptor of the held inode.
 - `reconcile_anchors` and `release_anchors`, executed by the service's
   custody authority.

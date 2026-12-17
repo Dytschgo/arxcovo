@@ -91,11 +91,15 @@ pub(crate) fn derived_budget() -> Option<QualifierBudget> {
 /// digest.
 pub(crate) type AssetLeaf = (String, ArtifactPin, [u8; 32]);
 
+/// A test stand-in for the fs-verity measurement of a held file.
+#[cfg(test)]
+pub(crate) type VerityMeasure = fn(&File) -> Option<[u8; 32]>;
+
 /// Stage-authenticated inputs of the production qualifier plan (ADR 0100 X05 addendum).
 pub(crate) struct QualifierPins {
     /// Replaces the fs-verity measurement in tests, because hosted CI file systems lack it.
     #[cfg(test)]
-    pub(crate) test_measure: Option<fn(&File) -> Option<[u8; 32]>>,
+    pub(crate) test_measure: Option<VerityMeasure>,
     /// `guest.asset_anchor`.
     pub(crate) asset_root: DirectoryPins,
     /// `guest.leaves.qemu` with `assets.qemu`.
@@ -304,7 +308,7 @@ impl HeldAssets {
 
     /// Rechecks three things. The held anchor keeps its pinned identity. The named anchor is
     /// that same directory. Each named leaf is still its held, unchanged inode.
-    fn recheck(&self) -> Result<File> {
+    fn recheck(&self) -> Result<()> {
         descriptors::check_directory(self.anchor.as_fd(), &self.root)
             .map_err(|_| anyhow!("held qualifier asset anchor changed"))?;
         let named = open_anchor(&self.root)?;
@@ -314,7 +318,7 @@ impl HeldAssets {
             let (_, key) = open_leaf(&named, &held.name, path)?;
             ensure!(key == held.asset.file, "qualifier asset substituted");
         }
-        Ok(named)
+        Ok(())
     }
 }
 
@@ -405,23 +409,10 @@ impl QualifierCustody for CustodyQualifier {
         self.current_writer()
     }
 
-    fn writer_permit(&self) -> Result<()> {
-        self.current_writer()
-    }
-
     fn plan(&self) -> Result<Vec<u8>> {
         self.current_writer()?;
         self.assets.recheck()?;
         mint(&self.assets.inputs)
-    }
-
-    fn held_seabios(&self) -> Result<(File, u64)> {
-        self.current_writer()?;
-        let named = self.assets.recheck()?;
-        let bios = &self.assets.bios;
-        let (file, key) = open_leaf(&named, &bios.name, READ)?;
-        ensure!(key == bios.asset.file, "qualifier asset substituted");
-        Ok((file, self.assets.inputs.firmware_generation))
     }
 }
 
