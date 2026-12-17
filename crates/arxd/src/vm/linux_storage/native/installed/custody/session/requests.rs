@@ -3,7 +3,10 @@
 
 use super::super::{
     QualificationRequest,
-    helper::{WriterLink, effect_wire::Reply},
+    helper::{
+        WriterLink,
+        effect_wire::{Effect, Reply},
+    },
     recovery::{EffectJournal, RecoveryJournal},
     settlement,
 };
@@ -61,6 +64,15 @@ pub(in super::super) enum Request {
         Box<CommittedClone>,
         WriterBinding,
         SyncSender<Result<(File, File)>>,
+    ),
+    /// ADR 0101 B08-B. Read-only: identifiers in, 32 bytes out.
+    MeasureSeed(
+        Box<CommittedClone>,
+        WriterBinding,
+        crate::store::vm::linux_test::BootEpoch,
+        Effect,
+        SyncSender<()>,
+        SyncSender<Result<[u8; 32]>>,
     ),
     #[cfg(test)]
     Settle(OfflineTestVm, SyncSender<Result<(bool, bool)>>),
@@ -200,6 +212,17 @@ impl Custody<'_> {
                         }
                         let result = VmStore::without_waiting(|| {
                             self.birth(&session, binding, &committed, boot, call.by)
+                        });
+                        let retired = self.retire_failed_writer();
+                        let _ = done.try_send(result);
+                        retired?;
+                    }
+                    Request::MeasureSeed(committed, binding, boot, effect, begin, done) => {
+                        if begin.send(()).is_err() {
+                            continue;
+                        }
+                        let result = VmStore::without_waiting(|| {
+                            self.measure_seed(&session, binding, &committed, boot, effect, call.by)
                         });
                         let retired = self.retire_failed_writer();
                         let _ = done.try_send(result);

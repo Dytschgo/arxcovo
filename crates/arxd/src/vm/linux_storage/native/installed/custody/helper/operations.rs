@@ -144,6 +144,45 @@ impl<'a> NativeSession<'a> {
             self.writer.check_scope(work.allocation, scope)?;
             return Ok((Reply::Media, Some(Vec::from(files))));
         }
+        if let Effect::MeasureSeed {
+            generation,
+            volume,
+            file,
+            size,
+        } = work.effect
+        {
+            // ADR 0101 B08-B: read-only, idempotent and descriptor-free. The
+            // name is derived from this lease's own pinned allocation.
+            self.validate(active, scope, &work, descriptors.len())?;
+            let readback = work.prepared.ok_or(UNCONFIRMED)?;
+            ensure!(
+                self.staged.is_none()
+                    && work.owner.is_none()
+                    && generation == work.allocation.generation
+                    && matches!(readback.phase, PreparationPhase::Complete)
+                    && readback
+                        .members
+                        .last()
+                        .is_some_and(|m| m.0 == readback.target),
+                UNCONFIRMED
+            );
+            self.writer.check_scope(work.allocation, scope)?;
+            let verity = Preparation {
+                writer: &self.writer,
+                allocation: work.allocation,
+                scope,
+            }
+            .measure_seed(
+                &readback.members,
+                generation,
+                crate::vm::paths::FileIdentity { volume, file },
+                size,
+                #[cfg(test)]
+                None,
+            )?;
+            self.writer.check_scope(work.allocation, scope)?;
+            return Ok((Reply::Measured { verity }, None));
+        }
         if let Effect::RestartMedia { seed } = work.effect {
             self.validate(active, scope, &work, descriptors.len())?;
             let owner = work.owner.ok_or(UNCONFIRMED)?;

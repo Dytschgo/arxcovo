@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use rustix::{
-    fs::{self, Mode, OFlags, ResolveFlags},
+    fs,
     net::{self, SendFlags, Shutdown, SocketFlags},
 };
 use std::{
@@ -240,7 +240,33 @@ fn export_rejects_writes_before_the_first_fact() {
 }
 
 impl Installed {
-    fn selection(&self, run: &Run, writer: StorageWriterGrant, export: &Export) -> Result<Facts> {
+    /// ADR 0101 B08-B. `arxd` holds no `CAP_DAC_*` and cannot search the owner's
+    /// `2700` preparation slot. It sends only the recorded generation and seed
+    /// identity on the authenticated writer link. The writer resolves and
+    /// measures `prepare-<gen>/cidata.iso` and returns only the 32-byte digest.
+    fn seed_verity(&self, run: &Run, cutoff: Instant) -> Result<[u8; 32]> {
+        let seed = self
+            .custody
+            .measure_seed(
+                run.clone.clone(),
+                run.boot,
+                run.query.subject.generation,
+                run.seed,
+                run.clone.seed.size,
+                cutoff,
+            )
+            .map_err(|_| Refusal::Storage)?;
+        require(seed != [0; 32])?;
+        Ok(seed)
+    }
+
+    fn selection(
+        &self,
+        run: &Run,
+        writer: StorageWriterGrant,
+        export: &Export,
+        cutoff: Instant,
+    ) -> Result<Facts> {
         let p = &self.inputs.profile;
         let scope = self.scope.identity();
         let now = self.now()?;
@@ -257,29 +283,7 @@ impl Installed {
                 .checked_add(Duration::from_millis(left))
                 .ok_or(BAD)?,
         };
-        let seed = p.workspace.join(format!(
-            "prepare-{}/cidata.iso",
-            hex::encode(run.query.subject.generation)
-        ));
-        let file = File::from(
-            fs::openat2(
-                fs::CWD,
-                &seed,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            )
-            .map_err(|_| BAD)?,
-        );
-        let st = fs::fstat(&file).map_err(|_| BAD)?;
-        require(
-            st.st_dev == run.seed.volume
-                && u128::from(st.st_ino).to_le_bytes() == run.seed.file
-                && st.st_nlink == 1
-                && st.st_mode & 0o7777 == 0o400
-                && u64::try_from(st.st_size).ok() == Some(run.clone.seed.size),
-        )?;
-        let seed = p.measure(&file).ok_or(BAD)?;
+        let seed = self.seed_verity(run, cutoff)?;
         let pins = &export.pins;
         let peak = Peak {
             vcpus: p.workload.0,
@@ -339,7 +343,7 @@ impl Installed {
             }) {
                 state.selected = None;
                 state.selected = Some(Selected {
-                    facts: self.selection(&run, writer, export)?,
+                    facts: self.selection(&run, writer, export, cutoff)?,
                     peer: None,
                 });
             }
@@ -384,4 +388,114 @@ fn pause(cutoff: Instant) {
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(20)),
     );
+}
+
+#[cfg(test)]
+impl Installed {
+    /// ADR 0101 B08-B positive path, run by `exercise_installed`. The export's
+    /// seed digest comes from the writer link for exactly the recorded
+    /// identifiers, and the supervisor never searches the owner's slot.
+    pub(super) fn exercise_seed_measurement(&self, q: &ReplayQuery) {
+        use crate::vm::linux_storage::native::installed::InstalledStorageCustody;
+        use std::fs::{Permissions, create_dir, remove_dir, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+        let run = self.current(q.subject.vm).unwrap();
+        let generation = run.query.subject.generation;
+        let expected = InstalledStorageCustody::fixture_seed_measurement(
+            generation,
+            run.seed,
+            run.clone.seed.size,
+        );
+        let slot = self
+            .inputs
+            .profile
+            .workspace
+            .join(format!("prepare-{}", hex::encode(generation)));
+        create_dir(&slot).unwrap();
+        let cutoff = Instant::now() + Duration::from_secs(5);
+        // The owner's slot mode. The root supervisor holds no CAP_DAC_* to search it.
+        set_permissions(&slot, Permissions::from_mode(0o2700)).unwrap();
+        assert_eq!(self.seed_verity(&run, cutoff).unwrap(), expected);
+        // A same-user test models that refusal by revoking all access. The old
+        // supervisor-side openat2 of `prepare-<gen>/cidata.iso` failed here.
+        set_permissions(&slot, Permissions::from_mode(0o000)).unwrap();
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert!(File::open(slot.join("cidata.iso")).is_err());
+        }
+        let measured = self.seed_verity(&run, cutoff).unwrap();
+        assert_eq!(measured.len(), 32);
+        assert_eq!(measured, expected);
+        // Malformed identifiers refuse at the facade, before the queue: the
+        // fixture writer would accept any device or inode, and a later call
+        // still succeeds on the same writer.
+        let mut wide = run.seed;
+        wide.file[8] = 1;
+        for seed in [
+            crate::vm::paths::FileIdentity {
+                volume: 0,
+                ..run.seed
+            },
+            wide,
+        ] {
+            let malformed = self.custody.measure_seed(
+                run.clone.clone(),
+                run.boot,
+                generation,
+                seed,
+                run.clone.seed.size,
+                cutoff,
+            );
+            assert!(malformed.is_err());
+        }
+        assert_eq!(self.seed_verity(&run, cutoff).unwrap(), expected);
+        // A writer refusal is a refusal, never a local fallback.
+        let unrecorded = self.custody.measure_seed(
+            run.clone.clone(),
+            run.boot,
+            [0x99; 16],
+            run.seed,
+            run.clone.seed.size,
+            cutoff,
+        );
+        assert!(unrecorded.is_err());
+        set_permissions(&slot, Permissions::from_mode(0o700)).unwrap();
+        remove_dir(&slot).unwrap();
+    }
+}
+
+#[test]
+fn seed_measurement_adds_no_dac_capability_to_arxd() {
+    // ADR 0101 B08-B: the export asks the authenticated writer to measure the
+    // seed, so the service bound stays CHOWN, SETGID, SETUID (0xc1) plus the
+    // S1 SETPCAP, and never gains CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH.
+    const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+    const CAP_DAC_READ_SEARCH: u64 = 1 << 2;
+    const CAP_SETPCAP: u64 = 1 << 8;
+    let profile =
+        include_str!("../../../../../../../../packaging/linux/50-arxcovo-standard-rights.conf");
+    let unit = include_str!("../../../../../../../../packaging/linux/arxd.service");
+    let bounds: Vec<_> = profile
+        .lines()
+        .filter_map(|line| line.strip_prefix("CapabilityBoundingSet="))
+        .collect();
+    assert_eq!(bounds.len(), 1);
+    let mut set = 0_u64;
+    for name in bounds[0].split(' ') {
+        set |= match name {
+            "CAP_CHOWN" => 1,
+            "CAP_SETGID" => 1 << 6,
+            "CAP_SETUID" => 1 << 7,
+            "CAP_SETPCAP" => CAP_SETPCAP,
+            other => panic!("unexpected arxd capability {other}"),
+        };
+    }
+    assert_eq!(set & !CAP_SETPCAP, 0xc1);
+    assert_eq!(set, 0x1c1);
+    assert_eq!(set & (CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH), 0);
+    for text in [profile, unit] {
+        assert!(!text.contains("CAP_DAC_"));
+        assert!(!text.contains("AmbientCapabilities"));
+        assert!(!text.contains("CapabilityBoundingSet=~"));
+    }
+    assert!(!unit.contains("CapabilityBoundingSet"));
 }

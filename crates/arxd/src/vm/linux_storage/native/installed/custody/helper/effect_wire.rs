@@ -29,6 +29,7 @@ use std::{
 const HEADER: usize = 208;
 pub(super) const RESTART: u8 = 13;
 pub(super) const BIRTH: u8 = 14;
+pub(super) const MEASURE: u8 = 15;
 const TAG: &[u8; 8] = b"ARXWFX01";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -144,6 +145,15 @@ pub(in crate::vm::linux_storage) enum Effect {
     RestartMedia {
         seed: crate::vm::paths::ArtifactPin,
     },
+    /// ADR 0101 B08-B. Identifiers only, never a path or descriptor. The writer
+    /// resolves `prepare-<generation>/cidata.iso` from its own pinned allocation
+    /// and replies with the 32-byte fs-verity measurement alone.
+    MeasureSeed {
+        generation: Id,
+        volume: u64,
+        file: Id,
+        size: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -189,6 +199,7 @@ impl Effect {
             Self::FinishPrepared => 12,
             Self::RestartMedia { .. } => RESTART,
             Self::BirthMedia { .. } => BIRTH,
+            Self::MeasureSeed { .. } => MEASURE,
         }
     }
 
@@ -228,6 +239,9 @@ impl Effect {
                     UNCONFIRMED
                 );
             }
+            Self::MeasureSeed { .. } => {
+                ensure!(self.seed_identifiers_valid(), UNCONFIRMED);
+            }
             Self::PublishFlat { object } | Self::RemoveFlat { object } => {
                 ensure!(*object != [0; 16], UNCONFIRMED);
             }
@@ -249,9 +263,32 @@ impl Effect {
         Ok(())
     }
 
+    /// `MeasureSeed` identifiers: a nonzero generation and device, a nonzero inode
+    /// that a Linux `u64` `st_ino` can hold (zero-extended little-endian) and a
+    /// bounded seed size. Callers check this before queueing, so a malformed
+    /// request never reaches, or costs, a healthy writer session.
+    pub(in crate::vm::linux_storage) fn seed_identifiers_valid(&self) -> bool {
+        match self {
+            Self::MeasureSeed {
+                generation,
+                volume,
+                file,
+                size,
+            } => {
+                *generation != [0; 16]
+                    && *volume != 0
+                    && file[..8] != [0; 8]
+                    && file[8..] == [0; 8]
+                    && (1..=64 * 1024 * 1024).contains(size)
+            }
+            _ => false,
+        }
+    }
+
     pub(in crate::vm::linux_storage) fn accepts(&self, reply: &Reply) -> bool {
         match (self, reply) {
             (Self::StageFlat, Reply::Staged { object }) => *object != [0; 16],
+            (Self::MeasureSeed { .. }, Reply::Measured { verity }) => *verity != [0; 32],
             (Self::InspectFlat, Reply::Flat { object, .. }) => *object != Some([0; 16]),
             (
                 Self::InspectProbe {
@@ -350,6 +387,9 @@ pub(in crate::vm::linux_storage) enum Reply {
         charged_bytes: u64,
         named_bytes: u64,
     },
+    Measured {
+        verity: [u8; 32],
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -413,7 +453,7 @@ impl Context<'_> {
     ) -> Result<[u8; HEADER]> {
         self.activation.validate()?;
         ensure!(
-            sequence > 1 && (1..=BIRTH).contains(&operation) && len <= wire::MAX_BODY,
+            sequence > 1 && (1..=MEASURE).contains(&operation) && len <= wire::MAX_BODY,
             UNCONFIRMED
         );
         let mut head = [0; HEADER];
@@ -667,5 +707,128 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn measure_seed_carries_identifiers_only_and_accepts_only_a_measurement() {
+        let effect = Effect::MeasureSeed {
+            generation: [1; 16],
+            volume: 2,
+            file: 3_u128.to_le_bytes(),
+            size: 4096,
+        };
+        let active = Activation {
+            epoch: 6,
+            lease: [7; 16],
+            generation: 8,
+            previous_boot: None,
+            cleanup: None,
+        };
+        effect.check(active).unwrap();
+        assert!(effect.seed_identifiers_valid());
+        assert!(!Effect::StageFlat.seed_identifiers_valid());
+        assert_eq!(effect.opcode(), MEASURE);
+        assert!(!effect.takes_input() && !effect.is_preparation());
+        let body = serde_json::to_value(&effect).unwrap();
+        let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["file", "generation", "operation", "size", "volume"]);
+        assert_eq!(body["operation"], "measure_seed");
+        let text = serde_json::to_string(&effect).unwrap();
+        for name in ["/", "prepare", "cidata"] {
+            assert!(!text.contains(name), "{text}");
+        }
+        let with = |generation, volume, file, size| Effect::MeasureSeed {
+            generation,
+            volume,
+            file,
+            size,
+        };
+        let inode = 3_u128.to_le_bytes();
+        for wrong in [
+            with([0; 16], 2, inode, 4096),
+            // A zero device.
+            with([1; 16], 0, inode, 4096),
+            // A zero inode, and inodes no Linux u64 st_ino can hold.
+            with([1; 16], 2, [0; 16], 4096),
+            with([1; 16], 2, (1_u128 << 64).to_le_bytes(), 4096),
+            with([1; 16], 2, ((1_u128 << 64) | 1).to_le_bytes(), 4096),
+            with([1; 16], 2, u128::MAX.to_le_bytes(), 4096),
+            with([1; 16], 2, inode, 0),
+            with([1; 16], 2, inode, 64 * 1024 * 1024 + 1),
+        ] {
+            assert!(!wrong.seed_identifiers_valid());
+            assert!(wrong.check(active).is_err());
+        }
+        assert!(
+            with([1; 16], 2, u128::from(u64::MAX).to_le_bytes(), 4096)
+                .check(active)
+                .is_ok()
+        );
+        // Recovery leases never measure.
+        assert!(
+            effect
+                .check(Activation {
+                    previous_boot: Some([9; 16]),
+                    ..active
+                })
+                .is_err()
+        );
+        assert!(effect.accepts(&Reply::Measured { verity: [5; 32] }));
+        for reply in [
+            Reply::Measured { verity: [0; 32] },
+            Reply::Complete,
+            Reply::Media,
+            Reply::Refused,
+        ] {
+            assert!(!effect.accepts(&reply));
+        }
+        assert!(!Effect::StageFlat.accepts(&Reply::Measured { verity: [5; 32] }));
+
+        let qualification = wire::Qualification {
+            supervisor: [1; 16],
+            helper: [2; 16],
+            scope: ClaimScope {
+                id: [3; 16],
+                gid: 3001,
+                anchor: [4; 16],
+                baseline_objects: 1,
+                baseline_bytes: 4096,
+            },
+            anchor: DirectoryIdentity {
+                mount: 9,
+                device: (7, 2),
+                inode: 10,
+            },
+        };
+        let context = Context {
+            qualification: &qualification,
+            activation: active,
+        };
+        let record = Record {
+            operation: MEASURE,
+            sequence: 2,
+            deadline: deadline(Instant::now() + Duration::from_secs(4)).unwrap(),
+            body: effect.clone(),
+        };
+        let packet = context.encode(&record, false).unwrap();
+        assert_eq!(
+            context.decode::<Effect>(&packet, false, 2).unwrap().body,
+            effect
+        );
+        let reply = Record {
+            operation: record.operation,
+            sequence: record.sequence,
+            deadline: record.deadline,
+            body: Reply::Measured { verity: [5; 32] },
+        };
+        let packet = context.encode(&reply, true).unwrap();
+        assert_eq!(
+            context.decode::<Reply>(&packet, true, 2).unwrap().body,
+            Reply::Measured { verity: [5; 32] }
+        );
+        let mut unknown = packet;
+        unknown[8] = MEASURE + 1;
+        assert!(context.decode::<Reply>(&unknown, true, 2).is_err());
     }
 }

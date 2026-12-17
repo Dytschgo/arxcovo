@@ -341,6 +341,38 @@ impl InstalledStorageCustody {
         Ok(files)
     }
 
+    /// ADR 0101 B08-B: the fs-verity measurement of the recorded seed, measured by
+    /// the authenticated writer. The supervisor passes identifiers only, never a
+    /// path, and receives 32 bytes, never a descriptor. No row is written.
+    pub(in crate::vm) fn measure_seed(
+        &self,
+        committed: CommittedClone,
+        boot: crate::store::vm::linux_test::BootEpoch,
+        generation: Id,
+        seed: crate::vm::paths::FileIdentity,
+        size: u64,
+        by: Instant,
+    ) -> Result<[u8; 32]> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        let binding = bound.writer.get()?;
+        let effect = helper::effect_wire::Effect::MeasureSeed {
+            generation,
+            volume: seed.volume,
+            file: seed.file,
+            size,
+        };
+        // Malformed identifiers refuse here, before the queue and the writer link.
+        ensure!(effect.seed_identifiers_valid(), UNCONFIRMED);
+        let verity = self.guest_request(by, |begin, done| {
+            Request::MeasureSeed(Box::new(committed), binding, boot, effect, begin, done)
+        })?;
+        ensure!(
+            verity != [0; 32] && bound.writer.get()? == binding && Instant::now() < by,
+            UNCONFIRMED
+        );
+        Ok(verity)
+    }
+
     pub(in crate::vm) fn owns_store(&self, store: &Arc<VmStore>) -> bool {
         self.bound
             .get()

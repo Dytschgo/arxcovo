@@ -402,6 +402,12 @@ impl ServiceLedger {
             |sampled, available| observations(path, &ledger, &q, epoch, first, sampled, available);
         publish(first, 1234);
         let binding = records.binding(&q).unwrap();
+        ledger
+            .sources
+            .selected
+            .as_ref()
+            .unwrap()
+            .exercise_seed_measurement(&q);
         assert_eq!(records.host(&binding).unwrap().mem_available_kib, 1234);
         let next = Instant::now();
         publish(next, 5678);

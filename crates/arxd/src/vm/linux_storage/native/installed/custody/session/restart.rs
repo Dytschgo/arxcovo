@@ -34,6 +34,15 @@ use std::{
     time::Instant,
 };
 
+/// Which caller reads the snapshot. Birth and the read-only seed measurement
+/// both require the current unreleased boot. Only birth needs its open attempt.
+#[derive(Clone, Copy)]
+enum Media {
+    Restart,
+    Birth(crate::store::vm::linux_test::BootEpoch),
+    Measure(crate::store::vm::linux_test::BootEpoch),
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     pub(super) grant: GrantRecord,
@@ -112,7 +121,7 @@ impl Custody<'_> {
             UNCONFIRMED
         );
         let _admission = self.store.storage_admission()?;
-        let before = self.media_snapshot(session, committed, Some(boot), by)?;
+        let before = self.media_snapshot(session, committed, Media::Birth(boot), by)?;
         let work = Work {
             effect: Effect::BirthMedia {
                 seed: committed.seed,
@@ -138,7 +147,7 @@ impl Custody<'_> {
             ensure!(
                 before.members[2].0 == Checkpoint::Leaf(PreparationLeaf::Seed, identity(&seed)?)
                     && fs::fcntl_getfl(&seed)? & OFlags::ACCMODE == OFlags::RDONLY
-                    && self.media_snapshot(session, committed, Some(boot), by)? == before,
+                    && self.media_snapshot(session, committed, Media::Birth(boot), by)? == before,
                 UNCONFIRMED
             );
             self.slot.current()?.check()?;
@@ -158,14 +167,88 @@ impl Custody<'_> {
         committed: &CommittedClone,
         by: Instant,
     ) -> Result<Snapshot> {
-        self.media_snapshot(session, committed, None, by)
+        self.media_snapshot(session, committed, Media::Restart, by)
+    }
+
+    /// ADR 0101 B08-B: ask the authenticated writer to measure the recorded seed.
+    /// Only identifiers cross the link. The supervisor opens no workspace path,
+    /// receives no descriptor and changes no row.
+    pub(super) fn measure_seed(
+        &mut self,
+        session: &Session,
+        binding: WriterBinding,
+        committed: &CommittedClone,
+        boot: crate::store::vm::linux_test::BootEpoch,
+        effect: Effect,
+        by: Instant,
+    ) -> Result<[u8; 32]> {
+        // Refuse malformed identifiers before any link use, so the writer is not fenced.
+        ensure!(effect.seed_identifiers_valid(), UNCONFIRMED);
+        let Effect::MeasureSeed {
+            generation,
+            volume,
+            file,
+            size,
+        } = effect
+        else {
+            return Err(UNCONFIRMED.into());
+        };
+        ensure!(
+            binding == session.binding
+                && session.activation.epoch == binding.epoch.number
+                && session.activation.previous_boot.is_none()
+                && session.activation.cleanup.is_none()
+                && generation == committed.slots.disk.generation
+                && size == committed.seed.size,
+            UNCONFIRMED
+        );
+        let _admission = self.store.storage_admission()?;
+        let before = self.media_snapshot(session, committed, Media::Measure(boot), by)?;
+        let Checkpoint::Leaf(PreparationLeaf::Seed, recorded) = before.members[2].0 else {
+            return Err(UNCONFIRMED.into());
+        };
+        ensure!(
+            (recorded.volume, recorded.file) == (volume, file),
+            UNCONFIRMED
+        );
+        let work = Work {
+            effect,
+            allocation: session.target.allocation.ok_or(UNCONFIRMED)?,
+            grant: before.grant.facts,
+            owner: None,
+            prepared: Some(PreparedReadback {
+                phase: PreparationPhase::Complete,
+                target: before.members[4].0,
+                members: before.members.to_vec(),
+            }),
+        };
+        let verity = self.slot.current_mut()?.measure_seed(
+            session.target.scope,
+            &session.activation,
+            work,
+            by,
+        )?;
+        let result = (|| {
+            ensure!(
+                verity != [0; 32]
+                    && self.media_snapshot(session, committed, Media::Measure(boot), by)? == before,
+                UNCONFIRMED
+            );
+            self.slot.current()?.check()?;
+            ensure!(Instant::now() < by, UNCONFIRMED);
+            Ok(verity)
+        })();
+        if result.is_err() {
+            self.slot.current_mut()?.fence();
+        }
+        result
     }
 
     fn media_snapshot(
         &self,
         session: &Session,
         committed: &CommittedClone,
-        birth: Option<crate::store::vm::linux_test::BootEpoch>,
+        media: Media,
         by: Instant,
     ) -> Result<Snapshot> {
         let (scope, clock) = self.installed.ok_or(UNCONFIRMED)?;
@@ -190,7 +273,7 @@ impl Custody<'_> {
         );
         let journal = SupervisorJournal(self.store);
         self.store.read_only(|db| {
-            if birth.is_none() {
+            if matches!(media, Media::Restart) {
                 no_open_attempt(db)?;
             }
             let vm = load_scoped_vm(db, scope, committed.vm)?.ok_or(UNCONFIRMED)?;
@@ -219,7 +302,7 @@ impl Custody<'_> {
                         == grant.pin.generation.checked_add(1).ok_or(UNCONFIRMED)?,
                 UNCONFIRMED
             );
-            let owner = if let Some(run) = birth {
+            let owner = if let Media::Birth(run) | Media::Measure(run) = media {
                 use crate::store::vm::linux_test::current_boot_with_release;
                 ensure!(
                     current_boot_with_release(db, committed.scope)? == Some((run, None))
@@ -233,7 +316,9 @@ impl Custody<'_> {
                         )?
                         .as_ref()
                             == Some(committed)
-                        && db.query_row(
+                        // A pre-reserve measurement has no attempt row yet.
+                        && (matches!(media, Media::Measure(_))
+                            || db.query_row(
                             "SELECT count(*) FROM linux_test_guest_attempt_v1
                         WHERE active_slot=1 AND vm_id=?1 AND generation=?2 AND principal=?3
                         AND operation_id=?4 AND boot_id=?5 AND phase=0 AND revision=1
@@ -246,7 +331,7 @@ impl Custody<'_> {
                                 run.request.boot
                             ],
                             |r| r.get::<_, i64>(0)
-                        )? == 1,
+                        )? == 1),
                     UNCONFIRMED
                 );
                 None

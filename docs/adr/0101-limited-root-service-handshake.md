@@ -2278,6 +2278,35 @@ The babysitter approved one narrow fix to a frozen file before the Step 5 freeze
 
 This is not a standing exception. Any further frozen change needs a new approval.
 
+### Read-only `MeasureSeed` on the writer link — B08-B (2026-12-17)
+
+The babysitter approved B08-B on 2026-12-17 under standing pre-approval. It fixes Step 5
+finding B08: the export path in
+[`export.rs`](../../crates/arxd/src/vm/linux_installed/journal/records/installed/export.rs)
+opened `prepare-<gen>/cidata.iso` as `arxd`. That slot is the owner's `2700` directory, and
+`arxd` holds no `CAP_DAC_*`, so the open fails.
+
+- **One request, no new authority.** `MeasureSeed` is one read-only effect on the existing
+  authenticated `StorageWriterGrant` writer link. It adds no socket, grant, credential or
+  descriptor passing. `arxd`'s capabilities are unchanged: effective within `0xc1`, bound
+  `0x1c1`, and no `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH`.
+- **Identifiers only.** `arxd` sends the recorded prepare generation and seed identity
+  (`st_dev`, `st_ino` and size), never a path. The custody thread checks them read-only
+  against the committed clone, the current unreleased boot and the recorded preparation
+  members.
+- **The writer resolves the seed.** The writer accepts only the generation of its own pinned
+  allocation. It opens `prepare-<gen>/cidata.iso` beneath its held anchor using `openat2`
+  with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` and
+  `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`. It requires a regular file
+  with the recorded `st_dev`/`st_ino`, `st_nlink == 1`, mode `0400`, the recorded size and
+  the recorded checkpoint. Any mismatch or unexpected error refuses.
+- **Reply.** Only the 32-byte `FS_IOC_MEASURE_VERITY` digest. A reply that carries a
+  descriptor or a zero digest refuses. Neither side writes a database row, and the writer
+  measures no other file.
+
+Real fs-verity, the installed writer and the Sentinel path remain
+**unverified on real hardware**.
+
 ## Prior decisions
 
 Ranges use the same base as the unfreeze list.

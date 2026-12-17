@@ -369,6 +369,12 @@ fn released_clone_reopens_through_the_queue_without_holding_sqlite() -> Result<(
     files[1].set_len(1)?;
     assert!(snapshot.check_files(&committed, &files).is_err());
     files[1].set_len(committed.pair[1].pin.size)?;
+    // Scoped threads may borrow only what outlives the scope.
+    let seed = identity(&File::open(dir.path().join("seed"))?)?;
+    let seed = FileIdentity {
+        volume: seed.volume,
+        file: seed.file,
+    };
     thread::scope(|threads| -> Result<()> {
         let mut custody = custody;
         let peer = threads.spawn(|| {
@@ -379,6 +385,12 @@ fn released_clone_reopens_through_the_queue_without_holding_sqlite() -> Result<(
                     Effect::BirthMedia { .. } => {
                         assert!(work.owner.is_none());
                         media.push(File::open(dir.path().join("seed"))?);
+                    }
+                    // Identifiers only: no media is ever returned for a measurement.
+                    Effect::MeasureSeed { generation, .. } => {
+                        assert!(work.owner.is_none());
+                        assert_eq!(generation, work.allocation.generation);
+                        media.clear();
                     }
                     _ => panic!("unexpected helper effect"),
                 }
@@ -397,7 +409,7 @@ fn released_clone_reopens_through_the_queue_without_holding_sqlite() -> Result<(
             |_| Ok(()),
             || Ok(link),
         )?;
-        let client = threads.spawn(|| restart(&setup, facade, &committed));
+        let client = threads.spawn(|| restart(&setup, facade, &committed, seed));
         custody.serve_requests(session, None, &queue)?;
         custody
             .slot
@@ -411,6 +423,7 @@ fn restart(
     setup: &Setup,
     facade: InstalledStorageCustody,
     committed: &CommittedClone,
+    seed: FileIdentity,
 ) -> Result<()> {
     let store = setup.ctrl.share_native_store();
     refusals(&facade, &store, committed)?;
@@ -433,6 +446,57 @@ fn restart(
         )?
         .unwrap();
     assert_eq!(intent.tentative.epoch, 2);
+    let generation = committed.slots.disk.generation;
+    let size = committed.seed.size;
+    let measure = |generation, seed, size| {
+        facade.measure_seed(
+            committed.clone(),
+            intent.tentative,
+            generation,
+            seed,
+            size,
+            deadline(),
+        )
+    };
+    let expected = InstalledStorageCustody::fixture_seed_measurement(generation, seed, size);
+    let changes = || store.read_only(|db| Ok(db.total_changes()));
+    // ADR 0101 B08-B: a pre-reserve export measures through the writer link.
+    let before = changes()?;
+    assert_eq!(measure(generation, seed, size)?, expected);
+    assert_eq!(measure(generation, seed, size)?, expected);
+    // Unrecorded identifiers refuse before any writer record and never fence it.
+    let mut other = generation;
+    other[0] ^= 1;
+    let mut inode = seed;
+    inode.file[0] ^= 1;
+    let device = FileIdentity {
+        volume: seed.volume ^ 1,
+        ..seed
+    };
+    // Malformed identifiers: a zero device, or an inode wider than a u64 st_ino.
+    let zero_device = FileIdentity { volume: 0, ..seed };
+    let mut wide = seed;
+    wide.file[8] = 1;
+    for (generation, seed, size) in [
+        (other, seed, size),
+        (generation, inode, size),
+        (generation, device, size),
+        (generation, seed, size + 1),
+        (generation, zero_device, size),
+        (generation, wide, size),
+        ([0; 16], seed, size),
+    ] {
+        assert!(measure(generation, seed, size).is_err());
+    }
+    let mut stale = intent.tentative;
+    stale.epoch += 1;
+    assert!(
+        facade
+            .measure_seed(committed.clone(), stale, generation, seed, size, deadline())
+            .is_err()
+    );
+    assert_eq!(measure(generation, seed, size)?, expected);
+    assert_eq!(changes()?, before, "a seed measurement changed the store");
     let birth = || facade.guest_files(committed.clone(), intent.tentative, deadline());
     assert!(birth().is_err(), "missing guest reservation");
     let binding = facade.bound.get().unwrap().writer.get()?;
@@ -448,6 +512,8 @@ fn restart(
     req.query.subject.operation = plan.operation.id;
     let ledger = GuestLedger::open_private(&store).unwrap();
     let attempt = ledger.reserve(&req, &auth).unwrap();
+    // The same read-only request is valid once the attempt row exists.
+    assert_eq!(measure(generation, seed, size)?, expected);
     let [disk, vars, seed] = birth()?;
     assert_eq!(identity(&disk)?.file, committed.pair[0].identity.file);
     assert_eq!(identity(&vars)?.file, committed.pair[1].identity.file);
