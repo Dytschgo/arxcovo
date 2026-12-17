@@ -22,7 +22,7 @@ use crate::vm::{
             effects::owner_authority::contract::Assignment,
             installed::{DirectoryPins, KernelVolume},
             lease::{GrantFacts, VolumeFacts, VolumeProbe, require_volume},
-            provisioning::mounts::QuotaViewPin,
+            provisioning::mounts::{MountSource, QuotaViewPin},
             stock::trim::StockTrimPolicy,
         },
     },
@@ -176,11 +176,14 @@ impl Host for Storage {
             pins.trim.mount_unit.clone(),
             pins.trim.unit_sha256,
             pins.authority_revision,
-            self.view.try_clone()?,
-            QuotaViewPin {
-                identity: descriptors::directory(&pins.quota_view),
-                path: pins.quota_view.path.clone(),
-            },
+            MountSource::open(rustix::process::getpid()).map_err(|_| UNCONFIRMED)?,
+            (
+                self.view.try_clone()?,
+                QuotaViewPin {
+                    identity: descriptors::directory(&pins.quota_view),
+                    path: pins.quota_view.path.clone(),
+                },
+            ),
             move || inventory.subjects().map_err(|_| UNKNOWN),
         )
         .map_err(|_| UNCONFIRMED)?

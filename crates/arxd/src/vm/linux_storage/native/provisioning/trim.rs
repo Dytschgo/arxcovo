@@ -7,6 +7,8 @@ use std::os::fd::BorrowedFd;
 /// Inspect the effective installed policy for the held mount. The issuer must
 /// cover the loaded timer/job, explicit FITRIM authority, and remount policy.
 pub(in crate::vm::linux_storage) trait TrimPolicy {
+    /// A fresh table from the task that opened the enrolled descriptors.
+    fn mountinfo(&self) -> Result<Vec<u8>, NativeRefusal>;
     fn observe(&self, workspace: BorrowedFd<'_>) -> Result<TrimEvidence, NativeRefusal>;
     fn quota_mount(&self, workspace: BorrowedFd<'_>) -> Result<QuotaMount<'_>, NativeRefusal>;
 }

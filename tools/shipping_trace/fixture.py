@@ -213,7 +213,7 @@ class Guest:
         self.enter(CHILD, nr, *args)
         self.commit(CHILD, self.cred(state), state)
 
-    def scenario(self, *, install=True, worker=False, managers=(), held=False, argv=None):
+    def scenario(self, *, install=True, worker=False, managers=(), helpers=(), held=False, argv=None):
         self.stop("start_kernel", 0)
         self.put(task(0), "task_struct", pid=0, tgid=0, start_time=0)
         self.birth(0, 1, replace(ENTRY, bound=PID1_CAPS))
@@ -224,6 +224,10 @@ class Guest:
             del self.events[-2:]
         self.birth(1, MAIN, replace(ENTRY, dumpable=self.m["entry_dumpable"]))
         self.execute(MAIN, 0, ROOT, argv=argv, held=held)
+        # Socket activations remain visible after the service hooks are armed.
+        for tid, helper in enumerate(helpers, 2 + len(managers)):
+            self.birth(1, tid, ENTRY)
+            self.execute(tid, 0, ROOT, argv=helper, held=held)
         self.capset(MAIN, PARENT)
         if install:
             self.enter(MAIN, 317, 2, 0)  # SECCOMP_GET_ACTION_AVAIL

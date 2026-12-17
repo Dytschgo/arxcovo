@@ -237,21 +237,44 @@ class Policy(unittest.TestCase):
         g = Guest().scenario(held=True)
         self.assertEqual(record.encode(trace_guest.Trace(Replay(g), g.m).run()), GOLDEN)
 
-    def test_only_packaged_service_selected_after_both_managers(self):
+    def test_only_daemon_selected_across_packaged_producer_sequence(self):
         units = Path(__file__).resolve().parents[2] / "packaging/linux"
-        for name, argv in zip(("arxd", "arxcovo-p0-manager", "arxcovo-writer-manager"),
-                              (record.ARGV[0], *record.MANAGERS), strict=True):
-            lines = (units / (name + ".service")).read_bytes().splitlines()
-            self.assertEqual([line for line in lines if line.startswith(b"ExecStart=")],
-                             [b"ExecStart=" + b" ".join(argv)])
+        starts = [(unit.stem, line.removeprefix(b"ExecStart="))
+                  for directory in (units, units / "guest-publisher")
+                  for unit in directory.glob("*.service") for line in unit.read_bytes().splitlines()
+                  if line.startswith(b"ExecStart=")]
+        names = ("arxd", "arxcovo-p0-manager", "arxcovo-writer-manager", "arxcovo-writer-provision@",
+                 "arxcovo-linux-test-writer@", "arxcovo-linux-test-quota-observer")
+        expected = [(name, b" ".join(argv)) for name, argv in
+                    zip(names, (record.ARGV[0], *record.PRODUCERS), strict=True)]
+        for name in ("arx-lookup", "arxcovo-guest-publisher"):
+            expected.append((name, b"/usr/local/libexec/arxcovo/" + name.encode()))
+        self.assertCountEqual(starts, expected)
         for held in (False, True):
             with self.subTest(held=held):
-                g = Guest().scenario(managers=record.MANAGERS, held=held)
+                g = Guest().scenario(managers=record.MANAGERS, helpers=record.HELPERS, held=held)
                 trace = trace_guest.Trace(Replay(g), symbols.validate(g.m))
                 history = trace.run()
                 self.assertEqual(history.main.task.tid, MAIN)
                 self.assertEqual(record.encode(history), GOLDEN)
                 self.assertFalse(trace.fd_execs)
+
+    def test_pid1_helpers_after_selection_require_exact_argv_and_single_daemon(self):
+        for held in (False, True):
+            for argv in ((record.SERVICE, b"linux-test-rogue"),
+                         (record.SERVICE, b"linux-test-writer-helper@123"),
+                         (record.SERVICE, b"arx-lookup"),
+                         *((*cmd, extra) for cmd in record.PRODUCERS
+                           for extra in (b"", b"%i", b"../bad", b"0"*32))):
+                with self.subTest(held=held, argv=argv):
+                    self.refused(Guest().scenario(held=held, helpers=(argv,)), "service argv")
+            self.refused(Guest().scenario(held=held, helpers=(record.ARGV[0],)), "service origin")
+
+    def test_held_helper_argc_must_agree_with_null_terminated_argv(self):
+        g = Guest().scenario(held=True, helpers=record.HELPERS)
+        e = event(g, "cap_bprm_creds_from_file", 1)
+        e.memory[e.regs["di"] + g.m["offsets"]["linux_binprm"]["argc"]] = word(3, 4)
+        self.refused(g, "service argc")
 
     def test_managers_alone_and_unknown_commands_cannot_publish(self):
         for held in (False, True):

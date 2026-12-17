@@ -11,6 +11,7 @@ fn needs_a_matching_digest_and_an_unambiguous_mount_nodiscard_option() {
     assert!(validate_unit(valid, [0; 32]).is_err());
     for text in [
         "[Mount]\nOptions=rw\n",
+        "[Mount]\nOptions=rw,nodev,nosuid,noexec,grpquota\n",
         "[Mount]\nOptions=discard,nodiscard\n",
         "[Mount]\nOptions=nodiscard,discard=async\n",
         "[Mount]\nOptions=nodiscard, discard\n",
