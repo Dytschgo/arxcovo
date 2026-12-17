@@ -1,11 +1,12 @@
-//! R2-07A and R2-08A: root-only Path A recovery operations (ADR 0101 addendum, 2026-12-17).
+//! R2-07A, R2-08A and R3-05A: root-only Path A recovery operations (ADR 0101 addendum,
+//! 2026-12-17).
 //!
-//! `arxd service sign-activation` and `arxd service sign-revocation` read one exact
-//! payload object on stdin, validate it with the same decoder the daemon uses, sign the
-//! domain-separated bytes with the installer's recovery seed and print only the
-//! signature. `arxd service withdraw-stage` proves every staged unit stopped (ADR 0104),
-//! removes the one-use preparation through the installer's own withdrawal and prints a
-//! bounded receipt. The daemon (`arxd service run`) never reaches this module: nothing
+//! `arxd service sign-activation`, `arxd service sign-revocation` and
+//! `arxd service sign-readback` read one exact payload object on stdin, validate it with the
+//! same decoder the daemon uses, sign the domain-separated bytes with the installer's recovery
+//! seed and print only the signature. `arxd service withdraw-stage` proves every staged unit
+//! stopped (ADR 0104), removes the one-use preparation through the installer's own withdrawal
+//! and prints a bounded receipt. The daemon (`arxd service run`) never reaches this module: nothing
 //! here is a socket, RPC or service privilege, and only these root CLI processes open
 //! the seed. No error, receipt or log carries seed bytes.
 #![forbid(unsafe_code)]
@@ -18,7 +19,9 @@ use super::{
     Dir, Error, File, Layout, Manager, NAMES, Policy, Result, Systemd, checked, flock,
     host_boot_id, lock, named, require_owner, verify_parent,
 };
-use crate::service::owner_cli::linux_test::{ClockReading, LIMIT, Purpose, SignedRecord, Verb};
+use crate::service::owner_cli::linux_test::{
+    ClockReading, LIMIT, Purpose, ReadbackRequest, SignedRecord, Verb,
+};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -39,17 +42,64 @@ const UNCONFIRMED: i32 = 8;
 /// Placeholder used only to run the real envelope decoder before the seed is opened.
 const PROBE: &str = "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101";
 
+/// What a signing verb signs: a final release record, or a recovery readback request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Signed {
+    Release(Purpose),
+    Readback,
+}
+
+impl Signed {
+    fn verb(self) -> Verb {
+        match self {
+            Self::Release(Purpose::Activate) => Verb::Activate,
+            Self::Release(Purpose::Revoke) => Verb::Revoke,
+            Self::Readback => Verb::Readback,
+        }
+    }
+
+    /// The daemon's own envelope decoder, size bound and purpose/verb rule.
+    fn decode(self, envelope: &[u8]) -> bool {
+        match self {
+            Self::Release(_) => SignedRecord::parse(envelope).is_ok(),
+            Self::Readback => ReadbackRequest::parse(envelope).is_ok(),
+        }
+    }
+
+    /// The domain-separated bytes the verifier checks.
+    fn message(self, payload: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::Release(purpose) => purpose.signing_bytes(payload),
+            Self::Readback => ReadbackRequest::signing_bytes(payload),
+        }
+        .ok()
+    }
+
+    /// The daemon's real verifier at live clocks, including each verb's expiry rule.
+    fn verify(self, envelope: &[u8], public: &[u8; 32], now: ClockReading) -> bool {
+        match self {
+            Self::Release(purpose) => SignedRecord::parse(envelope)
+                .and_then(|record| record.verify(purpose, public, now).map(|_| ())),
+            Self::Readback => {
+                ReadbackRequest::parse(envelope).and_then(|request| request.verify(public, now))
+            }
+        }
+        .is_ok()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
-    Sign(Purpose),
+    Sign(Signed),
     Withdraw,
 }
 
 impl Operation {
     fn word(self) -> &'static str {
         match self {
-            Self::Sign(Purpose::Activate) => "sign-activation",
-            Self::Sign(Purpose::Revoke) => "sign-revocation",
+            Self::Sign(Signed::Release(Purpose::Activate)) => "sign-activation",
+            Self::Sign(Signed::Release(Purpose::Revoke)) => "sign-revocation",
+            Self::Sign(Signed::Readback) => "sign-readback",
             Self::Withdraw => "withdraw-stage",
         }
     }
@@ -153,7 +203,8 @@ impl Host for Native {
     }
 }
 
-/// `arxd service sign-activation|sign-revocation|withdraw-stage`, root only, no arguments.
+/// `arxd service sign-activation|sign-revocation|sign-readback|withdraw-stage`, root only, no
+/// arguments.
 /// Every other argv returns `None`.
 pub(in crate::service) fn recovery_entry(args: &[OsString]) -> Option<i32> {
     let [service, verb, rest @ ..] = args else {
@@ -163,8 +214,9 @@ pub(in crate::service) fn recovery_entry(args: &[OsString]) -> Option<i32> {
         return None;
     }
     let operation = match verb.to_str()? {
-        "sign-activation" => Operation::Sign(Purpose::Activate),
-        "sign-revocation" => Operation::Sign(Purpose::Revoke),
+        "sign-activation" => Operation::Sign(Signed::Release(Purpose::Activate)),
+        "sign-revocation" => Operation::Sign(Signed::Release(Purpose::Revoke)),
+        "sign-readback" => Operation::Sign(Signed::Readback),
         "withdraw-stage" => Operation::Withdraw,
         _ => return None,
     };
@@ -175,13 +227,9 @@ pub(in crate::service) fn recovery_entry(args: &[OsString]) -> Option<i32> {
     }
     let mut out = std::io::stdout().lock();
     Some(match operation {
-        Operation::Sign(purpose) => sign_command(
-            purpose,
-            &Native,
-            std::io::stdin().lock(),
-            &mut out,
-            &mut err,
-        ),
+        Operation::Sign(signed) => {
+            sign_command(signed, &Native, std::io::stdin().lock(), &mut out, &mut err)
+        }
         Operation::Withdraw => withdraw_command(&Native, &mut out, &mut err),
     })
 }
@@ -198,13 +246,13 @@ fn refuse(err: &mut impl Write, operation: Operation, refusal: Refusal) -> i32 {
 
 /// Prints exactly 128 lowercase hex digits and a newline on success.
 fn sign_command(
-    purpose: Purpose,
+    signed: Signed,
     host: &impl Host,
     input: impl Read,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> i32 {
-    match sign(purpose, host, input) {
+    match sign(signed, host, input) {
         Ok(signature) => {
             if writeln!(out, "{signature}")
                 .and_then(|()| out.flush())
@@ -215,19 +263,12 @@ fn sign_command(
                 UNCONFIRMED
             }
         }
-        Err(refusal) => refuse(err, Operation::Sign(purpose), refusal),
-    }
-}
-
-fn verb(purpose: Purpose) -> Verb {
-    match purpose {
-        Purpose::Activate => Verb::Activate,
-        Purpose::Revoke => Verb::Revoke,
+        Err(refusal) => refuse(err, Operation::Sign(signed), refusal),
     }
 }
 
 /// The exact control request the owner CLI sends: verb, verbatim payload, signature.
-fn envelope(purpose: Purpose, payload: &RawValue, signature: &str) -> Option<Vec<u8>> {
+fn envelope(signed: Signed, payload: &RawValue, signature: &str) -> Option<Vec<u8>> {
     #[derive(Serialize)]
     struct Wire<'a> {
         verb: Verb,
@@ -235,7 +276,7 @@ fn envelope(purpose: Purpose, payload: &RawValue, signature: &str) -> Option<Vec
         signature: &'a str,
     }
     serde_json::to_vec(&Wire {
-        verb: verb(purpose),
+        verb: signed.verb(),
         payload,
         signature,
     })
@@ -262,18 +303,20 @@ fn read_payload(input: impl Read) -> Option<Box<RawValue>> {
 }
 
 fn sign(
-    purpose: Purpose,
+    signed: Signed,
     host: &impl Host,
     input: impl Read,
 ) -> std::result::Result<String, Refusal> {
     host.owner().map_err(|_| Refusal::Owner)?;
     let payload = read_payload(input).ok_or(Refusal::Input)?;
     // The daemon's own decoder, envelope bound and purpose/verb rule run before any key use.
-    let probe = envelope(purpose, &payload, PROBE).ok_or(Refusal::Input)?;
-    SignedRecord::parse(&probe).map_err(|_| Refusal::Input)?;
-    let message = purpose
-        .signing_bytes(payload.get().as_bytes())
-        .map_err(|_| Refusal::Input)?;
+    let probe = envelope(signed, &payload, PROBE).ok_or(Refusal::Input)?;
+    if !signed.decode(&probe) {
+        return Err(Refusal::Input);
+    }
+    let message = signed
+        .message(payload.get().as_bytes())
+        .ok_or(Refusal::Input)?;
     host.owner().map_err(|_| Refusal::Owner)?;
     let (signature, public) = {
         let seed = host.seed().map_err(|_| Refusal::Seed)?;
@@ -285,13 +328,14 @@ fn sign(
             .map_err(|_| Refusal::Seed)?;
         (hex::encode(pair.sign(&message).as_ref()), public)
     };
-    // Self-check through the real verifier and live clocks: an expired or otherwise
-    // unacceptable record is refused here rather than handed to the operator.
+    // Self-check through the real verifier and live clocks: an expired, over-long or otherwise
+    // unacceptable record or readback request is refused here rather than handed to the
+    // operator.
     let now = host.now().map_err(|_| Refusal::Record)?;
-    let wire = envelope(purpose, &payload, &signature).ok_or(Refusal::Record)?;
-    SignedRecord::parse(&wire)
-        .and_then(|record| record.verify(purpose, &public, now).map(|_| ()))
-        .map_err(|_| Refusal::Record)?;
+    let wire = envelope(signed, &payload, &signature).ok_or(Refusal::Record)?;
+    if !signed.verify(&wire, &public, now) {
+        return Err(Refusal::Record);
+    }
     Ok(signature)
 }
 
