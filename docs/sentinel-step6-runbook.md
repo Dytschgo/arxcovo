@@ -40,6 +40,13 @@ synced with [#1046](https://github.com/Dytschgo/arxcovo/pull/1046),
 [#1050](https://github.com/Dytschgo/arxcovo/pull/1050). All of it remains
 **unverified on real hardware**.
 
+**Updated a third time 2026-12-17.** Synced with
+[#1053](https://github.com/Dytschgo/arxcovo/pull/1053) (`sign-readback`),
+[#1054](https://github.com/Dytschgo/arxcovo/pull/1054) (in-process trim verification) and
+[#1055](https://github.com/Dytschgo/arxcovo/pull/1055) (`setpriv` units and shipping-trace
+transitions), with two clarifications on the cold-idle wait and the N1 evidence. All of it
+remains **unverified on real hardware**.
+
 Related: [readiness runbook (LH-06)](sentinel-test-vm-readiness.md),
 [operator evidence](linux-test-operator-evidence.md),
 [Linux hosts plan](linux-hosts-plan.md),
@@ -364,7 +371,8 @@ Create failures differ by when they happen
 
 #### Recovery signing and stage withdrawal (Path A)
 
-[#1049](https://github.com/Dytschgo/arxcovo/pull/1049) added three root-only commands
+[#1049](https://github.com/Dytschgo/arxcovo/pull/1049) added three root-only commands and
+[#1053](https://github.com/Dytschgo/arxcovo/pull/1053) added a fourth, `sign-readback`,
 under the
 [ADR 0101 addendum](adr/0101-limited-root-service-handshake.md#addendum-root-only-path-a-recovery-signing-and-stage-withdrawal--r2-07ar2-08a-2026-12-17).
 Each takes no arguments and runs only as its own Path A card. The daemon never touches
@@ -374,6 +382,7 @@ the seed. None of them has run on a real host.
 | --- | --- | --- |
 | `sudo arxd service sign-activation` | Activation payload | Prints the signature |
 | `sudo arxd service sign-revocation` | Revocation payload | Prints the signature |
+| `sudo arxd service sign-readback` | [Readback payload](#signed-readback) | Prints the signature |
 | `sudo arxd service withdraw-stage` | Ignored | Removes the one-use preparation and prints a receipt |
 
 **Signing input and output.** Stdin is the raw payload JSON object, at most 16,384
@@ -400,9 +409,55 @@ JSON line:
 {"operation":"withdraw-stage","status":"withdrawn"|"absent","file":"linux-test-preparation.json","length":N|null,"sha256":"<hex>"|null,"transaction_id":"<hex>"|null,"host_boot_id":"<hex>","utc_ms":N}
 ```
 
-**Exit codes** for all three: `0` success, `2` usage, `6` refused
+**Exit codes** for all four: `0` success, `2` usage, `6` refused
 (`arxd: service <verb>: refused: <token>` on stderr, with token `owner-required`,
-`input`, `seed`, `record`, `manager` or `stage`), `8` stdout could not be written.
+`input`, `seed`, `record`, `manager` or `stage`; the signers use only the first four),
+`8` stdout could not be written.
+
+##### Signed readback
+
+The receipt ids that activation binds, and the activation digest that revocation binds,
+come only from a signed, read-only readback. It has two steps.
+
+1. **Sign (root, Path A card):** `sudo arxd service sign-readback`. No arguments. Stdin
+   follows the rule above (at most 16,384 bytes including the optional single trailing
+   LF, `{` to `}`, no leading whitespace, CRLF or extra newline):
+
+   ```text
+   {"purpose":"readback","version":1,"challenge":"<64 lowercase hex, nonzero>","expires_utc_ms":<ms>,"expires_monotonic_ms":<ms>}
+   ```
+
+   Both expiries must be later than now and at most 60,000 ms ahead, on UTC and on
+   `CLOCK_MONOTONIC`. Stdout is 128 lowercase hex digits and a newline. Exit codes are
+   `0`, `2`, `6` and `8`, and the refusal tokens are `owner-required`, `input`, `seed`
+   and `record`. The daemon never touches the seed. Because of the 60 s window the
+   payload cannot be a fixed copy reviewed in advance: the card must generate the
+   challenge and both expiries when it runs, and the owner must send the request before
+   they expire. That card is not rendered yet.
+2. **Request (enrolled non-root client, from the directory holding `client.json`):**
+   `arxd service linux-test readback`, with stdin:
+
+   ```text
+   {"verb":"readback","payload":<exact payload bytes>,"signature":"<128 hex>"}
+   ```
+
+   Send the exact signed payload bytes, without the trailing LF. The service answers only
+   from an already-open runtime, so a readback before a qualification is refused.
+
+**Reply:** stdout is `read`, then one JSON line with exit code `0`. The line holds:
+
+| Field | Content |
+| --- | --- |
+| `challenge` | Echoed; the CLI rejects a mismatch |
+| `transaction_id` | Current release transaction |
+| `phase` | `none`, `reserved`, `qualified`, `intent`, `committed`, `published`, `inverse_pending`, `inverse_drained`, `restored` or `unconfirmed` |
+| `candidate_digest`, `service_invocation_id`, `host_boot_id` | Preparation bindings |
+| `lh02_receipt_id`, `lh03_receipt_id` | What `sign-activation` binds |
+| `receipts_expire_utc_ms`, `receipts_expire_monotonic_ms` | Earliest expiry of the pair; activate before it |
+| `activation_digest` | Set once an activation exists; used by `sign-revocation` |
+
+Fields that do not apply yet are `null`. Each challenge is answered once, so every
+readback needs a new challenge and a new `sign-readback` card.
 
 ### 2.5 Shipping P0 manager endpoint
 
@@ -515,6 +570,12 @@ it cannot be prepared before the service runs.
    fsverity measure /usr/local/libexec/arxcovo/arxcovo-b1   # must equal the pinned digest
    ```
 
+   The release's shipping-trace manifest must list reviewed `sites.worker["60"]` exit
+   offsets for any ordinary worker thread that exits with `SYS_exit(0)` before P3
+   ([trace README](../tools/shipping_trace/README.md),
+   [#1055](https://github.com/Dytschgo/arxcovo/pull/1055)); the run refuses an
+   unlisted one.
+
    Leave `arxd.service` disabled. Prepare the stage inputs with **the same
    workload, network and hierarchy policy digests and policy generation** as the
    planned Sentinel stage. Publish **no** stage and install **no** shipping record.
@@ -564,13 +625,15 @@ it cannot be prepared before the service runs.
    absent. A restart or reboot voids the run.
    **Cold idle sampler**
    ([Decision 1A](adr/0101-limited-root-service-handshake.md#decision-1a-addendum-2026-12-17-owner-approved-split-pre-p3-readiness-from-live-test-vm-admission)):
-   a qualify before idle has matured refuses and leaves P0 unconsumed. After
-   `arxd.service` starts, wait at least **10 minutes of observed `systemd-logind`
-   inactivity** before retrying qualify, **without restarting `arxd.service`**: a
-   restart resets the sampler. The sampler starts with the first composition attempt
-   that finds a stage, so if the stage was published after the service started, count
-   from the first, refused qualify. The stage's preparation deadline must cover the
-   wait.
+   a qualify before idle has matured refuses and leaves P0 unconsumed. The sampler
+   starts with the first composition attempt that finds a stage, not when
+   `arxd.service` starts, and the installer restarts the services **before** it
+   publishes the preparation
+   ([`install.rs`](../crates/arxd/src/service/native/linux_test_selection/stage/install.rs)).
+   So count at least **10 minutes of observed `systemd-logind` inactivity from the
+   first refused composition attempt** (the first `qualify` against the published
+   stage), then retry `qualify`, **without restarting `arxd.service`**: a restart
+   resets the sampler. The stage's preparation deadline must cover the wait.
 7. Required order: PID 1 exec and entry validation, P0, P1, B1 first root exec and
    final actor exec, P2, issuer-ready, P3, then `publication_gate()` refuses
    because the record does not exist. No separate non-deploying mode is used.
@@ -647,10 +710,10 @@ Order. `N` steps use no root.
 | 13 | S6-08 observation publisher | card | Audited CI publisher bundle; S6-07 |
 | 14 | S6-09 start and verify the service | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
 | 15 | S6-10 publish the stage (no record) | card | E5 built; [order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
-| 16 | N-closed: qualify on host, expect refusal at the gate | no | 10-minute cold-idle wait |
+| 16 | N-closed: qualify on host, expect refusal at the gate | no | 10-minute cold-idle wait from the first refused attempt |
 | 17 | S6-11 install the shipping record | card | N-trace PASS, N-closed |
 | 18 | S6-12 restart and restage | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
-| 19 | N-LH-07: qualify, activate, first boot | no | 4 GiB TEST VM; D12 memory check; 10-minute cold-idle wait; a [`sign-activation`](#recovery-signing-and-stage-withdrawal-path-a) card (root) |
+| 19 | N-LH-07: qualify, activate, first boot | no | 4 GiB TEST VM; D12 memory check; 10-minute cold-idle wait from the first refused attempt; a [`sign-readback`](#signed-readback) card and a [`sign-activation`](#recovery-signing-and-stage-withdrawal-path-a) card (root) |
 | 20 | S6-13 installed receipt | card | |
 | 21 | N-LH-08: held-VM restart and cleanup | no | |
 | 22 | S6-14 teardown and retained custody | card | |
@@ -1012,6 +1075,19 @@ interrupted. The reboot clears `/run`.
   `systemd-analyze verify` on each unit; `systemctl daemon-reload`; start nothing
   that the design does not require before `arxd`. No new drop-in on `arxd.service`
   beyond what the reviewed release itself verifies.
+- **Writer and quota observer launch
+  ([#1055](https://github.com/Dytschgo/arxcovo/pull/1055),
+  [ADR 0100](adr/0100-linux-test-v1-composition-and-userspace-producers.md)):** both units
+  use one
+  `ExecStart=!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ --groups=@CLAIM_GID@ --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/local/libexec/arxcovo/arxd <entry>`,
+  with `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP` (bound `0x1c0`),
+  `NoNewPrivileges=yes`, an empty `AmbientCapabilities=` and **no
+  `SupplementaryGroups=`**. After reinstalling the stage, run `systemctl daemon-reload`
+  and restart the units.
+- **Trim verification
+  ([#1054](https://github.com/Dytschgo/arxcovo/pull/1054)):** stock trim verification
+  queries `org.freedesktop.systemd1` in process over `/run/dbus/system_bus_socket`. It no
+  longer starts `/usr/bin/timeout` or `/usr/bin/systemctl`.
 - **`/proc` visibility pre-check (read-only):** `arxd` and the quota observer both
   read the P0 manager's `/proc/<p0_pid>/mountinfo` (world-readable, `0444`): the
   mount table of P0's private mount namespace, not their own. Before installing
@@ -1177,6 +1253,11 @@ needs a **Path A stop of all three services first**, with the usual evidence and
 [service state](#service-state-adr-0093). Do not render or run these cards from the draft
 order. Unverified on real hardware.
 
+When the S6-10 and S6-12 cards are rendered, count the 10-minute `systemd-logind`
+cold-idle wait from the **first refused composition attempt** after the installer
+finishes, not from the service start: the installer restarts the services before it
+publishes the preparation.
+
 ### S6-09 — Start the service and verify the loaded unit
 
 - **Purpose:** ordinary READY with TEST closed. Start and stop stay on Path A
@@ -1212,6 +1293,8 @@ order. Unverified on real hardware.
 
 - **Superseded order:** a Path A stop of all three services comes before the installer
   ([see above](#superseded-start-order-in-s6-09-s6-10-and-s6-12)).
+- **Cold-idle wait:** starts at the first refused composition attempt after this card
+  ([N-closed](#n-closed)).
 - **Purpose:** a coherent v3 stage for the running invocation and boot.
 - **Preconditions:** S6-09; reviewed stage inputs with real pins (no fixture
   values); TEST VM enrollment done; no file at
@@ -1231,10 +1314,12 @@ order. Unverified on real hardware.
 Then **N-closed** (owner, no root): `arxd service linux-test qualify` from the
 directory holding the reviewed `client.json`.
 
-- **Cold idle first.** After `arxd.service` starts, wait at least **10 minutes of
-  observed `systemd-logind` inactivity** before qualify, without restarting it (the
-  rule in [3.3 step 6](#33-run)). An early qualify refuses; a restart resets the
-  sampler.
+- **Cold idle first.** The installer restarted the services before it published this
+  preparation, so no composition attempt has found the stage yet. Run a first `qualify`:
+  it refuses and starts the sampler. That expected refusal is not the N-closed result.
+  Count at least **10 minutes of observed `systemd-logind` inactivity from that first
+  refused attempt**, then run `qualify` again, without restarting `arxd.service` (the
+  rule in [3.3 step 6](#33-run)).
 - **Required output**, with exit code `8` (the `<N>` values are milliseconds):
 
   ```text
@@ -1259,6 +1344,11 @@ directory holding the reviewed `client.json`.
   neither necessary nor sufficient. If a non-root read cannot establish this for
   both, record `unknown` and settle it on a reviewed read-only card. S6-11 does not
   open while N1 is `unknown`.
+- **Quota-view validation is not the two-row evidence.** The observer's own check
+  ([`stock/quota.rs:73`](../crates/arxd/src/vm/linux_storage/native/stock/quota.rs))
+  validates only the quota view's mount row, against the pinned workspace device. N1
+  needs independent evidence of **both** mount rows, the workspace and the quota view,
+  so a successful quota readback alone does not pass it.
 
 ### S6-11 — Install the shipping record
 
@@ -1284,14 +1374,17 @@ directory holding the reviewed `client.json`.
   record was never written to this host.
 - **Rollback:** move the file to `<backup-dir>` and sync the directory. The next
   activation refuses publication. If TEST is already public, first `revoke` with a
-  signed record (a
-  [`sign-revocation`](#recovery-signing-and-stage-withdrawal-path-a) card).
+  signed record: take `activation_digest` from a [signed readback](#signed-readback),
+  then use a
+  [`sign-revocation`](#recovery-signing-and-stage-withdrawal-path-a) card.
 
 ### S6-12 — Restart and restage
 
 - **Superseded order:** do not `service start` before restaging. Stop all three
   services under Path A, then run the installer, which starts them
   ([see above](#superseded-start-order-in-s6-09-s6-10-and-s6-12)).
+- **Cold-idle wait:** starts again at the first refused composition attempt after this
+  card, not at the restart (step 1 of N-LH-07 below).
 - **Purpose:** the S6-10 activation spent its launch slot and nonce. A
   [successor-bound stage](adr/0101-limited-root-service-handshake.md#restart-requires-a-successor-bound-stage)
   is required.
@@ -1317,12 +1410,17 @@ Then **N-LH-07** (no root), following the
 [receipts](sentinel-test-vm-readiness.md#installed-acceptance-receipts) and
 [proof order](linux-test-operator-evidence.md#what-each-result-proves):
 
-1. **Cold idle first.** S6-12 restarted `arxd.service`, so the sampler is new: wait
-   at least **10 minutes of observed `systemd-logind` inactivity** before qualify,
-   without restarting it (the rule in [3.3 step 6](#33-run)).
-2. `qualify`: LH-02 paused KVM witness, then LH-03 storage probe. `activate` with
-   the signed record: the owner sends the envelope from a
-   [`sign-activation`](#recovery-signing-and-stage-withdrawal-path-a) card.
+1. **Cold idle first.** S6-12 restarted `arxd.service` and published a fresh
+   preparation after that restart, so the sampler is new and has not started. Run a
+   first `qualify`: it refuses and starts the sampler. Count at least **10 minutes of
+   observed `systemd-logind` inactivity from that first refused attempt**, then run
+   `qualify` again, without restarting `arxd.service` (the rule in
+   [3.3 step 6](#33-run)).
+2. `qualify`: LH-02 paused KVM witness, then LH-03 storage probe. Then take
+   `lh02_receipt_id` and `lh03_receipt_id` from a [signed readback](#signed-readback)
+   (its own `sign-readback` card), put them in the activation payload, and `activate`
+   with the signed record before the receipts expire: the owner sends the envelope from
+   a [`sign-activation`](#recovery-signing-and-stage-withdrawal-path-a) card.
 3. **Supervisor export receipt.** Only after P3 and successful publication, record
    that `facts.sock` is bound and the publisher's export connection is up. A refused
    or failed publication never binds it. If a non-root read cannot establish it,
@@ -1368,9 +1466,10 @@ the publisher running while the boot needs live evidence.
 ### S6-14 — Teardown and retained custody
 
 - **Purpose:** remove TEST activation, keep what custody requires.
-- **Preconditions:** `revoke` accepted (its signature comes from a
-  [`sign-revocation`](#recovery-signing-and-stage-withdrawal-path-a) card, while the
-  service still runs); receipts reviewed; no live guest; claims accounted for. An
+- **Preconditions:** `revoke` accepted (its `activation_digest` comes from a
+  [signed readback](#signed-readback) and its signature from a
+  [`sign-revocation`](#recovery-signing-and-stage-withdrawal-path-a) card, both while
+  the service still runs); receipts reviewed; no live guest; claims accounted for. An
   unresolved claim means keep storage and producers in place.
 - **Outline:** record both unit states; stop the publisher service and socket, then
   `arxd.service`, `arxcovo-p0-manager.service` and `arxcovo-writer-manager.service`;
