@@ -34,6 +34,10 @@ use std::{
 
 use super::production_wire::{self as wire, DRIVER, DRIVER_PATH, Expected, Method, require};
 
+#[cfg(feature = "full")]
+#[path = "system_bus.rs"]
+pub(crate) mod system_bus;
+
 const PATH: &str = "/run/dbus/system_bus_socket";
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 /// D-Bus message type `ERROR`.

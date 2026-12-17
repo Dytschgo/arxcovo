@@ -93,7 +93,7 @@ pub(in crate::service) struct ArxdUnitQuery {
 /// The bus deadline of the absolute `cutoff` on the bus's monotonic clock. `Instant` is
 /// the same monotonic clock and is sampled after it, so the deadline never falls later
 /// than `cutoff`. An expired cutoff refuses here, before any bus call.
-fn until(cutoff: Instant) -> Observation<u64> {
+pub(super) fn until(cutoff: Instant) -> Observation<u64> {
     let now = Monotonic.now()?;
     let left = cutoff.saturating_duration_since(Instant::now());
     require(!left.is_zero())?;

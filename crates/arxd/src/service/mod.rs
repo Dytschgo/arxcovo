@@ -57,7 +57,7 @@ pub use owner_agreement::account_lookup;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(crate) use owner_agreement::guest_bus;
+pub(crate) use owner_agreement::{guest_bus, system_bus};
 #[cfg(all(feature = "full", target_os = "linux"))]
 pub(crate) mod guest_config;
 mod owner_artifacts;

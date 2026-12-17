@@ -411,6 +411,14 @@ const EXEC_SIGNATURE: &[u8] = b"a(sasbttttuii)";
 /// Decode the `ExecStart` property variant, `a(sasbttttuii)`. Timestamps,
 /// PID and status are runtime values and are skipped, not trusted.
 pub(super) fn exec_start(body: &[u8]) -> Observation<Vec<Exec>> {
+    exec_commands(body, wire::MAX, 8)
+}
+
+pub(super) fn exec_commands(
+    body: &[u8],
+    max_bytes: usize,
+    max_records: usize,
+) -> Observation<Vec<Exec>> {
     let mut c = Cursor { body, at: 0 };
     let sig = c.take(1)?[0];
     require(
@@ -420,7 +428,7 @@ pub(super) fn exec_start(body: &[u8]) -> Observation<Vec<Exec>> {
     let bytes = c.len()?;
     c.align(8)?;
     let end = c.at.checked_add(bytes).ok_or(Missing)?;
-    require(end == body.len() && bytes <= wire::MAX)?;
+    require(end == body.len() && bytes <= max_bytes)?;
     let mut records = Vec::new();
     while c.at < end {
         c.align(8)?;
@@ -441,7 +449,7 @@ pub(super) fn exec_start(body: &[u8]) -> Observation<Vec<Exec>> {
         c.take(32)?; // four timestamps
         c.take(12)?; // PID, code, status
         records.push(Exec { path, argv, ignore });
-        require(records.len() <= 8)?;
+        require(records.len() <= max_records)?;
     }
     require(c.at == end)?;
     Ok(records)
