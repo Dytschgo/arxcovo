@@ -12,7 +12,7 @@ mod account_exchange;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(crate) use account_exchange::guest_bus;
+pub(crate) use account_exchange::{bus_production::system_bus, guest_bus};
 #[cfg(all(
     test,
     target_os = "linux",

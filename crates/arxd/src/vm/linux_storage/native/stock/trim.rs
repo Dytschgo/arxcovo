@@ -119,10 +119,13 @@ impl TrimPolicy for StockTrimPolicy {
         if live.read_only || live.path != self.workspace.1.as_os_str().as_encoded_bytes() {
             return Err(UNKNOWN);
         }
-        let manager = Manager::new(started);
+        let manager = Manager::new(started)?;
         let verify_unit = || {
             manager.mount_unit(&self.mount_unit, &live.path, |path| {
-                validate_unit(&read_mount_unit(path, &self.mount_unit)?, self.unit_sha256)
+                validate_unit(
+                    &read_unit_file(path, &self.mount_unit, MOUNT_UNIT_LIMIT)?,
+                    self.unit_sha256,
+                )
             })
         };
         verify_unit()?;
@@ -179,7 +182,7 @@ impl TrimPolicy for StockTrimPolicy {
     }
 }
 
-fn read_mount_unit(path: &Path, name: &str) -> Result<Vec<u8>, NativeRefusal> {
+fn read_unit_file(path: &Path, name: &str, limit: u64) -> Result<Vec<u8>, NativeRefusal> {
     let parent = path.parent().ok_or(UNKNOWN)?;
     if path.file_name().and_then(|leaf| leaf.to_str()) != Some(name) {
         return Err(UNKNOWN);
@@ -206,10 +209,10 @@ fn read_mount_unit(path: &Path, name: &str) -> Result<Vec<u8>, NativeRefusal> {
     }
     let mut bytes = Vec::new();
     let read = File::from(file)
-        .take(MOUNT_UNIT_LIMIT + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| UNKNOWN)?;
-    if u64::try_from(read).map_err(|_| UNKNOWN)? > MOUNT_UNIT_LIMIT {
+    if u64::try_from(read).map_err(|_| UNKNOWN)? > limit {
         return Err(UNKNOWN);
     }
     Ok(bytes)

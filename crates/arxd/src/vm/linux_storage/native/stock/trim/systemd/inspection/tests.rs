@@ -19,14 +19,14 @@ impl Fixture<'_> {
         prove: impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
     ) -> Result<Snapshot, NativeRefusal> {
         observe(
-            &|args| match args.first().copied() {
-                Some("list-unit-files") => Ok(self.enabled.to_owned()),
-                Some("list-units") if args.contains(&"getty@*.service") => {
+            &|request| match request {
+                Request::Enabled => Ok(self.enabled.to_owned()),
+                Request::Instances("getty@*.service") => {
                     Ok("getty@tty1.service loaded active running Getty on tty1\n".to_owned())
                 }
-                Some("list-units") => Ok(self.active.to_owned()),
-                Some("list-jobs") => Ok(self.jobs.to_owned()),
-                Some("cat") if args.last() == Some(&"getty@.service") => Ok(
+                Request::Timers => Ok(self.active.to_owned()),
+                Request::Jobs => Ok(self.jobs.to_owned()),
+                Request::Template("getty@.service") => Ok(
                     "[Service]\nExecStart=/usr/bin/agetty\n[Install]\nDefaultInstance=tty1\n"
                         .to_owned(),
                 ),
@@ -546,10 +546,10 @@ fn enabled_timer_checks_default_service_and_rejects_missing_or_opaque_commands()
 
 #[test]
 fn any_failed_inventory_query_refuses() {
-    for failing in ["list-unit-files", "list-units", "list-jobs"] {
+    for failing in [Request::Enabled, Request::Timers, Request::Jobs] {
         assert!(
             observe(
-                &|args| if args[0] == failing {
+                &|request| if request == failing {
                     Err(UNKNOWN)
                 } else {
                     Ok(String::new())

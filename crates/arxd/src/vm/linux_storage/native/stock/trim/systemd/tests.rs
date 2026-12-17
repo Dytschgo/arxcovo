@@ -52,28 +52,19 @@ fn both_trim_units_are_required_and_active_or_ambiguous_states_refuse() {
 }
 
 #[test]
-fn validates_unit_names_and_typed_timer_command_arrays() {
+fn validates_unit_names_and_object_paths() {
     assert!(unit_name(r"var-lib-arxcovo-linux\x2dtest.mount", ".mount"));
     assert!(!unit_name(r"var-lib-arxcovo-linux\q2dtest.mount", ".mount"));
     assert_eq!(
-        unit_object_path("o \"/org/freedesktop/systemd1/unit/example_2eservice\"\n"),
-        Ok("/org/freedesktop/systemd1/unit/example_2eservice")
+        unit_object_path(r"1-example_a\x2d.mount"),
+        "/org/freedesktop/systemd1/unit/_31_2dexample_5fa_5cx2d_2emount"
     );
-    assert!(unit_object_path("o \"/org/freedesktop/systemd1/job/4\"").is_err());
-    let empty = "a(sasbttttuii) 0\n";
-    for count in [2, 7] {
-        let reply = empty.repeat(count);
-        assert!(no_timer_commands(&reply, count).is_ok());
-        assert!(no_timer_commands(&reply.replacen(") 0", ") 1", 1), count).is_err());
-        assert!(no_timer_commands(&reply.replacen(empty, "", 1), count).is_err());
-        assert!(no_timer_commands(&format!("{reply}{empty}"), count).is_err());
-    }
 }
 
 #[test]
 fn checks_the_loaded_mount_where_options_and_fragment() {
     let text = concat!(
-        "Id=test.mount\nLoadState=loaded\nNeedDaemonReload=no\n",
+        "Id=test.mount\nLoadState=loaded\nActiveState=active\nNeedDaemonReload=no\n",
         "FragmentPath=/etc/systemd/system/test.mount\nOptions=ro,nodiscard\nWhere=/test"
     );
     let parse = |text: &str| {
@@ -88,9 +79,533 @@ fn checks_the_loaded_mount_where_options_and_fragment() {
         text.replace("Where=/test", "Where=/elsewhere"),
         text.replace("Reload=no", "Reload=yes"),
         text.replace("LoadState=loaded", "LoadState=not-found"),
+        text.replace("ActiveState=active", "ActiveState=inactive"),
         text.replace("Id=test.mount", "Id=elsewhere.mount"),
         text.replace("FragmentPath=/etc", "FragmentPath=etc"),
     ] {
         assert!(parse(&invalid).is_err());
+    }
+}
+
+use super::super::TRIM_UNITS;
+use std::{os::unix::net::UnixStream, thread, time::Duration};
+use system_bus::{Call, Style, error, reply, serve_scripted};
+
+const OWNER: &str = ":1.1";
+const CLIENT: &str = ":1.42";
+const MOUNT: &str = "test.mount";
+const TIMER: &str = "sweep.timer";
+const SERVICE: &str = "sweep.service";
+
+fn over_bus<T>(
+    style: Style,
+    answer: impl FnMut(&Call) -> Option<Vec<u8>> + Send,
+    check: impl FnOnce(&mut Manager) -> T,
+) -> T {
+    thread::scope(|scope| {
+        let (client, server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        scope.spawn(move || serve_scripted(style, server, (1, 0), None, answer));
+        let started = Instant::now();
+        let bus = SystemBus::over_socket(client.into(), started + FRESHNESS).unwrap();
+        let mut manager = Manager {
+            started,
+            bus: RefCell::new(bus),
+        };
+        check(&mut manager)
+    })
+}
+
+fn pad(out: &mut Vec<u8>, alignment: usize) {
+    out.resize(out.len().next_multiple_of(alignment), 0);
+}
+
+fn number(out: &mut Vec<u8>, n: usize) {
+    pad(out, 4);
+    out.extend(u32::try_from(n).unwrap().to_le_bytes());
+}
+
+fn text(out: &mut Vec<u8>, s: &str) {
+    number(out, s.len());
+    out.extend(s.as_bytes());
+    out.push(0);
+}
+
+fn strings(out: &mut Vec<u8>, items: &[&str]) {
+    let mut data = Vec::new();
+    for item in items {
+        text(&mut data, item);
+    }
+    number(out, data.len());
+    out.extend(data);
+}
+
+fn string(s: &str) -> Vec<u8> {
+    let mut out = b"\x01s\0".to_vec();
+    text(&mut out, s);
+    out
+}
+
+fn names(items: &[&str]) -> Vec<u8> {
+    let mut out = b"\x02as\0".to_vec();
+    strings(&mut out, items);
+    out
+}
+
+fn exec(path: Option<&str>) -> Vec<u8> {
+    let mut out = b"\x0ea(sasbttttuii)\0".to_vec();
+    let mut data = Vec::new();
+    if let Some(path) = path {
+        text(&mut data, path);
+        strings(&mut data, &[path, "--discard", "/test"]);
+        number(&mut data, 0);
+        pad(&mut data, 8);
+        data.extend([0; 44]);
+    }
+    number(&mut out, data.len());
+    pad(&mut out, 8);
+    out.extend(data);
+    out
+}
+
+fn array(data: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    number(&mut out, data.len());
+    pad(&mut out, 8);
+    out.extend(data);
+    out
+}
+
+fn files(count: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    for i in 0..count {
+        pad(&mut data, 8);
+        text(
+            &mut data,
+            &format!("/usr/lib/systemd/system/task{i}.target"),
+        );
+        text(&mut data, "enabled");
+    }
+    array(data)
+}
+
+fn unit_row() -> Vec<u8> {
+    let mut data = Vec::new();
+    for s in [
+        TIMER,
+        "Sweep",
+        "loaded",
+        "active",
+        "waiting",
+        "",
+        "/org/freedesktop/systemd1/unit/sweep_2etimer",
+    ] {
+        text(&mut data, s);
+    }
+    number(&mut data, 0);
+    text(&mut data, "");
+    text(&mut data, "/");
+    array(data)
+}
+
+fn job(name: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    number(&mut data, 7);
+    for s in [
+        name,
+        "start",
+        "waiting",
+        "/org/freedesktop/systemd1/job/7",
+        &unit_object_path(name),
+    ] {
+        text(&mut data, s);
+    }
+    array(data)
+}
+
+fn property(call: &Call) -> (&'static str, &str) {
+    let unit = [
+        MOUNT,
+        TRIM_UNITS[0],
+        TRIM_UNITS[1],
+        TIMER,
+        SERVICE,
+        "task0.target",
+    ]
+    .into_iter()
+    .find(|name| call.path == unit_object_path(name))
+    .unwrap();
+    let interface = match unit {
+        MOUNT => "org.freedesktop.systemd1.Mount",
+        TIMER => "org.freedesktop.systemd1.Timer",
+        SERVICE => "org.freedesktop.systemd1.Service",
+        _ => "",
+    };
+    let key = std::str::from_utf8(call.body.strip_suffix(&[0]).unwrap())
+        .unwrap()
+        .rsplit('\0')
+        .next()
+        .unwrap();
+    let ty = if key.starts_with("Exec")
+        || matches!(key, "RemainAfterExit" | "Where" | "Options" | "Unit")
+    {
+        interface
+    } else {
+        "org.freedesktop.systemd1.Unit"
+    };
+    let mut expected = Vec::new();
+    text(&mut expected, ty);
+    text(&mut expected, key);
+    assert_eq!(call.body, expected);
+    (unit, key)
+}
+
+fn normal(style: Style, call: &Call) -> Vec<u8> {
+    if call.member != "Get" {
+        assert_eq!(call.path, "/org/freedesktop/systemd1");
+    }
+    let (signature, body) = match call.member.as_str() {
+        "Get" => {
+            let (unit, key) = property(call);
+            let value = match key {
+                "Id" => string(unit),
+                "LoadState" => string("loaded"),
+                "ActiveState" if unit == MOUNT => string("active"),
+                "ActiveState" => string("inactive"),
+                "UnitFileState" => string("disabled"),
+                "NeedDaemonReload" | "StopWhenUnneeded" => vec![1, b'b', 0, 0, 0, 0, 0, 0],
+                "Where" => string("/test"),
+                "Options" => string("rw,nodiscard"),
+                "FragmentPath" => string("/etc/systemd/system/test.mount"),
+                "Names" => names(&[unit]),
+                "Unit" => string(SERVICE),
+                "Triggers" if unit == TIMER => names(&[SERVICE]),
+                "TriggeredBy" if unit == SERVICE => names(&[TIMER]),
+                "RemainAfterExit" => vec![1, b'b', 0, 0, 1, 0, 0, 0],
+                name if name.starts_with("Exec") => exec(None),
+                _ => names(&[]),
+            };
+            ("v", value)
+        }
+        "ListUnitFilesByPatterns" => {
+            let mut args = Vec::new();
+            strings(&mut args, &["enabled", "enabled-runtime"]);
+            strings(&mut args, &[]);
+            assert_eq!(call.body, args);
+            ("a(ss)", files(1))
+        }
+        "ListUnitsByPatterns" => {
+            let mut args = Vec::new();
+            strings(&mut args, &["active", "activating"]);
+            strings(&mut args, &["*.timer"]);
+            assert_eq!(call.body, args);
+            ("a(ssssssouso)", unit_row())
+        }
+        "ListJobs" => {
+            assert!(call.body.is_empty());
+            ("a(usssoo)", job(SERVICE))
+        }
+        "GetUnit" => {
+            let mut args = Vec::new();
+            text(&mut args, SERVICE);
+            assert_eq!(call.body, args);
+            let mut path = Vec::new();
+            text(&mut path, "/org/freedesktop/systemd1/unit/sweep_2eservice");
+            ("o", path)
+        }
+        other => panic!("unexpected method {other}"),
+    };
+    reply(style, call, OWNER, CLIENT, signature, &body)
+}
+
+fn mount(manager: &Manager) -> Result<()> {
+    manager.mount_unit(MOUNT, b"/test", |path| {
+        assert_eq!(path, Path::new("/etc/systemd/system/test.mount"));
+        Ok(())
+    })
+}
+
+#[test]
+fn both_daemons_verify_mount_stock_units_and_stable_scheduled_work() {
+    for style in [Style::Daemon, Style::Broker] {
+        let mut proofs = 0;
+        over_bus(
+            style,
+            |call| {
+                if call.member == "GetUnit" {
+                    proofs += 1;
+                }
+                Some(normal(style, call))
+            },
+            |manager| {
+                mount(manager).unwrap();
+                manager.require_disabled(&TRIM_UNITS).unwrap();
+                let first = manager.trim_snapshot(b"/test").unwrap();
+                assert!(first == manager.trim_snapshot(b"/test").unwrap());
+            },
+        );
+        assert_eq!(proofs, 2);
+    }
+}
+
+#[test]
+fn stock_state_and_mount_mismatches_refuse_on_the_wire() {
+    for (name, key, bad) in [
+        (MOUNT, "Where", "/other"),
+        (MOUNT, "ActiveState", "inactive"),
+        (MOUNT, "Options", "rw,discard"),
+        (MOUNT, "Id", "other.mount"),
+        (MOUNT, "FragmentPath", "relative"),
+        (TRIM_UNITS[0], "ActiveState", "active"),
+        (TRIM_UNITS[0], "ActiveState", "failed"),
+        (TRIM_UNITS[0], "UnitFileState", "enabled"),
+        (TRIM_UNITS[1], "LoadState", "unknown"),
+        (TRIM_UNITS[1], "ActiveState", "activating"),
+        (TRIM_UNITS[1], "Id", "fstrim.timer"),
+    ] {
+        let result = over_bus(
+            Style::Daemon,
+            |call| {
+                if property(call) == (name, key) {
+                    Some(reply(Style::Daemon, call, OWNER, CLIENT, "v", &string(bad)))
+                } else {
+                    Some(normal(Style::Daemon, call))
+                }
+            },
+            |manager| {
+                if name == MOUNT {
+                    mount(manager)
+                } else {
+                    manager.require_disabled(&TRIM_UNITS)
+                }
+            },
+        );
+        assert_eq!(result, Err(UNKNOWN), "{name} {key}");
+    }
+}
+
+#[test]
+fn rejects_wrong_object_queued_trim_and_malformed_or_changing_timer_commands() {
+    for defect in ["path", "trim", "command", "malformed", "changed"] {
+        let mut proving = false;
+        let result = over_bus(
+            Style::Broker,
+            |call| {
+                let replacement = match (call.member.as_str(), defect) {
+                    ("GetUnit", "path") => {
+                        let mut path = Vec::new();
+                        text(&mut path, "/org/freedesktop/systemd1/unit/other_2eservice");
+                        Some(("o", path))
+                    }
+                    ("GetUnit", _) => {
+                        proving = true;
+                        None
+                    }
+                    ("ListJobs", "trim") => Some(("a(usssoo)", job("fstrim.service"))),
+                    ("Get", _) if property(call) == (SERVICE, "ExecStart") => match defect {
+                        "command" => Some(("v", exec(Some("/opt/helper")))),
+                        "malformed" if proving => {
+                            let mut data = exec(None);
+                            data.push(0);
+                            Some(("v", data))
+                        }
+                        "changed" if proving => Some(("v", exec(Some("/usr/bin/true")))),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                Some(match replacement {
+                    Some((sig, data)) => reply(Style::Broker, call, OWNER, CLIENT, sig, &data),
+                    None => normal(Style::Broker, call),
+                })
+            },
+            |manager| manager.trim_snapshot(b"/test"),
+        );
+        assert!(matches!(result, Err(UNKNOWN)), "{defect}");
+    }
+}
+
+#[test]
+fn inventories_allow_large_bounded_frames_and_refuse_bad_counts_or_padding() {
+    for count in [UNIT_LIMIT, UNIT_LIMIT + 1] {
+        let rows = over_bus(
+            Style::Daemon,
+            |call| {
+                Some(reply(
+                    Style::Daemon,
+                    call,
+                    OWNER,
+                    CLIENT,
+                    "a(ss)",
+                    &files(count),
+                ))
+            },
+            |manager| inventory::Inventory::new(manager).read(inspection::Request::Enabled),
+        );
+        if count == UNIT_LIMIT {
+            assert_eq!(rows.unwrap().lines().count(), UNIT_LIMIT);
+        } else {
+            assert_eq!(rows, Err(UNKNOWN));
+        }
+    }
+    for index in [0, 4, 8] {
+        let mut data = files(1);
+        data[index] ^= 1;
+        let result = over_bus(
+            Style::Broker,
+            |call| Some(reply(Style::Broker, call, OWNER, CLIENT, "a(ss)", &data)),
+            |manager| manager.trim_snapshot(b"/test"),
+        );
+        assert!(matches!(result, Err(UNKNOWN)));
+    }
+}
+
+#[test]
+fn transport_refuses_oversize_wrong_serial_malformed_error_eof_and_silence() {
+    for defect in ["oversize", "serial", "framing", "error", "eof", "timeout"] {
+        let mut sent = false;
+        let result = over_bus(
+            Style::Daemon,
+            |call| {
+                assert!(!sent);
+                sent = true;
+                let mut frame = normal(Style::Daemon, call);
+                match defect {
+                    "oversize" => {
+                        frame[4..8].copy_from_slice(
+                            &u32::try_from(OUTPUT_LIMIT + 1).unwrap().to_le_bytes(),
+                        );
+                        frame.truncate(16);
+                    }
+                    "serial" => {
+                        let at = frame.windows(4).position(|s| s == [5, 1, b'u', 0]).unwrap() + 4;
+                        frame[at..at + 4].copy_from_slice(&(call.serial + 1).to_le_bytes());
+                    }
+                    "framing" => frame[3] = 2,
+                    "error" => frame = error(call, OWNER, CLIENT),
+                    "eof" => return None,
+                    "timeout" => return Some(Vec::new()),
+                    _ => unreachable!(),
+                }
+                Some(frame)
+            },
+            |manager| {
+                let start = Instant::now();
+                let result = mount(manager);
+                if defect == "timeout" {
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                }
+                result
+            },
+        );
+        assert!(sent);
+        assert_eq!(result, Err(UNKNOWN), "{defect}");
+    }
+}
+
+#[test]
+fn expired_observation_sends_nothing() {
+    let expired = Instant::now() - FRESHNESS - Duration::from_secs(1);
+    assert!(matches!(Manager::new(expired), Err(UNKNOWN)));
+    over_bus(
+        Style::Broker,
+        |_| panic!("expired call reached the bus"),
+        |manager| {
+            manager.started = expired;
+            assert_eq!(mount(manager), Err(UNKNOWN));
+        },
+    );
+}
+
+#[test]
+fn templates_follow_lookup_precedence_and_refuse_unsafe_roots() {
+    let dirs =
+        inventory::drop_in_dirs("host-job@.service", &["/etc".into(), "/run".into()]).unwrap();
+    assert_eq!(
+        dirs,
+        [
+            "/etc/host-job@.service.d",
+            "/etc/host-.service.d",
+            "/run/host-job@.service.d",
+            "/run/host-.service.d",
+            "/etc/service.d",
+            "/run/service.d",
+        ]
+        .map(std::path::PathBuf::from)
+    );
+    for root in ["relative", "/run/../etc"] {
+        assert_eq!(
+            inventory::drop_in_dirs("host-job@.service", &[root.into()]),
+            Err(UNKNOWN)
+        );
+    }
+}
+
+#[test]
+fn every_activation_or_stop_command_must_be_a_typed_empty_array() {
+    for keys in [
+        &["ExecStop", "ExecStopPost"][..],
+        &[
+            "ExecStart",
+            "ExecCondition",
+            "ExecStartPre",
+            "ExecStartPost",
+            "ExecReload",
+            "ExecReloadPost",
+            "ExecStopPost",
+        ][..],
+    ] {
+        let mut seen = Vec::new();
+        over_bus(
+            Style::Daemon,
+            |call| {
+                if call.member == "Get" {
+                    seen.push(property(call).1.to_owned());
+                }
+                Some(normal(Style::Daemon, call))
+            },
+            |manager| manager.require_no_timer_commands(SERVICE, keys),
+        )
+        .unwrap();
+        assert_eq!(seen, keys);
+        for bad in [
+            names(&[]),
+            exec(Some("/opt/helper")),
+            [exec(None), exec(None)].concat(),
+        ] {
+            let result = over_bus(
+                Style::Daemon,
+                |call| {
+                    if call.member == "Get" && property(call).1 == keys[keys.len() - 1] {
+                        Some(reply(Style::Daemon, call, OWNER, CLIENT, "v", &bad))
+                    } else {
+                        Some(normal(Style::Daemon, call))
+                    }
+                },
+                |manager| manager.require_no_timer_commands(SERVICE, keys),
+            );
+            assert_eq!(result, Err(UNKNOWN));
+        }
+    }
+}
+
+#[test]
+fn production_trim_sources_do_not_launch_programs() {
+    for source in [
+        include_str!("../../trim.rs"),
+        include_str!("../subjects.rs"),
+        include_str!("../systemd.rs"),
+        include_str!("inspection.rs"),
+        include_str!("inventory.rs"),
+        include_str!("properties.rs"),
+    ] {
+        assert!(!source.contains("Command::new"));
+        assert!(!source.contains("process::Command"));
+        for program in ["/usr/bin/timeout", "/usr/bin/systemctl", "/usr/bin/busctl"] {
+            assert!(!source.contains(program));
+        }
     }
 }

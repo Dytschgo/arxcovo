@@ -44,6 +44,15 @@ enum Job {
 type InventoryRows = BTreeMap<String, String>;
 type Jobs = BTreeMap<u32, (String, String, String)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Request<'a> {
+    Enabled,
+    Timers,
+    Jobs,
+    Template(&'a str),
+    Instances(&'a str),
+}
+
 #[derive(PartialEq, Eq)]
 pub(in crate::vm::linux_storage::native::stock::trim) struct Snapshot {
     enabled: InventoryRows,
@@ -54,7 +63,7 @@ pub(in crate::vm::linux_storage::native::stock::trim) struct Snapshot {
 }
 
 pub(super) fn observe(
-    query: &impl Fn(&[&str]) -> Result<String, NativeRefusal>,
+    query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
     show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
     no_timer_commands: &impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
     workspace: &[u8],
@@ -63,19 +72,9 @@ pub(super) fn observe(
     if !workspace.starts_with('/') || workspace.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(UNKNOWN);
     }
-    let enabled = enabled_units(&query(&[
-        "list-unit-files",
-        "--state=enabled,enabled-runtime",
-        "--no-legend",
-    ])?)?;
-    let active_timers = loaded_timers(&query(&[
-        "list-units",
-        "--all",
-        "--type=timer",
-        "--state=active,activating",
-        "--no-legend",
-    ])?)?;
-    let jobs = pending_jobs(&query(&["list-jobs", "--no-legend"])?)?;
+    let enabled = enabled_units(&query(Request::Enabled)?)?;
+    let active_timers = loaded_timers(&query(Request::Timers)?)?;
+    let jobs = pending_jobs(&query(Request::Jobs)?)?;
 
     let (configured, templates) = expand_templates(&enabled, query)?;
     let mut units = BTreeMap::new();
@@ -458,7 +457,7 @@ fn same_unit_type(unit: &str, suffix: &str) -> bool {
     valid_unit(unit) && unit.rsplit_once('.').is_some_and(|(_, ty)| ty == suffix)
 }
 
-fn valid_unit(unit: &str) -> bool {
+pub(super) fn valid_unit(unit: &str) -> bool {
     const SUFFIXES: [&str; 11] = [
         ".service",
         ".timer",
@@ -493,14 +492,14 @@ fn enabled_units(output: &str) -> Result<InventoryRows, NativeRefusal> {
     Ok(units)
 }
 
-fn template_parts(unit: &str) -> Option<(&str, &str)> {
+pub(super) fn template_parts(unit: &str) -> Option<(&str, &str)> {
     let (prefix, suffix) = unit.split_once("@.")?;
     valid_unit(&format!("{prefix}@instance.{suffix}")).then_some((prefix, suffix))
 }
 
 fn expand_templates(
     enabled: &InventoryRows,
-    query: &impl Fn(&[&str]) -> Result<String, NativeRefusal>,
+    query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
 ) -> Result<(BTreeSet<String>, InventoryRows), NativeRefusal> {
     let mut configured = BTreeSet::new();
     let mut templates = BTreeMap::new();
@@ -509,7 +508,7 @@ fn expand_templates(
             configured.insert(name.clone());
             continue;
         };
-        let raw = query(&["cat", "--", name])?;
+        let raw = query(Request::Template(name))?;
         let Some(instance) = default_instance(&raw)? else {
             return Err(UNKNOWN);
         };
@@ -519,7 +518,7 @@ fn expand_templates(
         }
         configured.insert(default);
         let pattern = format!("{prefix}@*.{suffix}");
-        let loaded = query(&["list-units", "--all", "--no-legend", "--", &pattern])?;
+        let loaded = query(Request::Instances(&pattern))?;
         let prefix = format!("{prefix}@");
         for row in nonempty_lines(&loaded) {
             let name = row.split_ascii_whitespace().next().ok_or(UNKNOWN)?;
