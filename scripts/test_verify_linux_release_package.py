@@ -70,12 +70,12 @@ def metadata(*edges):
 class WorkflowTests(unittest.TestCase):
     def test_manual_only_pinned_read_only_and_exact_upload(self):
         self.assertEqual(WORKFLOW.split("\non:\n")[1].split("\npermissions:")[0].strip(), "workflow_dispatch:")
-        self.assertEqual(re.findall(r"permissions:\s+(\w+: \w+)", WORKFLOW), ["contents: read"] * 2)
+        self.assertEqual(re.findall(r"permissions:\s+(\w+: \w+)", WORKFLOW), ["contents: read"] * 3)
         self.assertIn("runs-on: ubuntu-24.04\n    timeout-minutes: 15", WORKFLOW)
         ci = (package.ROOT / ".github/workflows/ci.yml").read_text("utf-8")
         actions = re.findall(r"uses: (.*)", WORKFLOW)
         self.assertEqual([a.split("@")[0] for a in actions],
-                         ["actions/checkout", "dtolnay/rust-toolchain", "actions/upload-artifact"])
+                         ["actions/checkout", "dtolnay/rust-toolchain", "actions/upload-artifact"] * 2)
         for action in actions:
             self.assertRegex(action, r"@[a-f0-9]{40}$")
             self.assertIn(f"uses: {action}\n", ci)
