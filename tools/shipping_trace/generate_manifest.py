@@ -10,8 +10,9 @@ worker birth bound. Every field fails closed, and the result passes `symbols.val
 and `symbols.inspect_elf`. The independent reviewer still approves its SHA-256; this tool
 resolves addresses and does not replace that review.
 
-Inputs are read once, bounded, without following links. The pinned bytes are copied to
-one private snapshot, and objdump and the ELF checks only ever see that snapshot.
+Inputs are read once, bounded, without following links. The pinned bytes are copied into
+one kernel-sealed anonymous file per image (Linux memfd, no write, grow, shrink or further
+seal change), and objdump and the ELF checks only ever read that descriptor.
 """
 
 import argparse
@@ -21,12 +22,9 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
-import stat
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 
 if __name__ == "__main__":
@@ -69,12 +67,22 @@ ACCUMULATOR = {"%rax", "%eax", "%ax", "%al", "%ah"}
 IMMEDIATE = re.compile(r"\$(0x[0-9a-f]+|[0-9]+)")
 TARGET = re.compile(r"([0-9a-f]+)(?:\s+<[^>]*>)?")
 JUMP = re.compile(r"j[a-z]+|loop[a-z]*|jmpq?")
-STOP = re.compile(r"jmpq?|retq?|retf|hlt|ud[012]|iretq?")
-# Instructions that write the accumulator without naming it as their destination.
-IMPLICIT = re.compile(r"call[lq]?|syscall|sysenter|int3?|into|cltq|cwtl|cltd|cqto|cdqe?|cwde?|"
-                      r"cbw|lods[bwlq]?|in[bwl]?|cpuid|rdtscp?|rdpid|rdrand|rdseed|rdpmc|rdmsr|"
-                      r"cmpxchg\w*|xchg\w*|xadd\w*|xgetbv|lahf|i?mul[bwlq]?|i?div[bwlq]?")
-NO_WRITE = re.compile(r"(test|cmp|bt)[bwlq]?|push[wlq]?")
+CALL = re.compile(r"call[lq]?")
+# The accumulator survives only these proven non-writers of rax/eax/ax/al/ah. Every other
+# instruction, including any not listed here, makes it unknown.
+NOP = re.compile(r"nop[wlq]?|endbr64")
+CHECK = re.compile(r"(test|cmp)[bwlq]?")  # flags only
+PUSH = re.compile(r"push[wlq]?")
+POP = re.compile(r"pop[wq]?")
+BRANCH = re.compile(r"j(?!mp)[a-z]+")  # conditional, direct: writes only rip
+# Plain moves and two-operand ALU forms write only their last operand (and flags).
+WRITE = re.compile(r"(mov|and|or|xor|add|sub)[bwlq]?|movabs[bwlq]?|movz[bw][wlq]|movs[bwl][wlq]|lea[wlq]?")
+GPR = {f"%{r}" for n in ("b", "c", "d") for r in (f"r{n}x", f"e{n}x", f"{n}x", f"{n}l", f"{n}h")}
+GPR |= {f"%{r}" for n in ("si", "di", "bp", "sp") for r in (f"r{n}", f"e{n}", n, f"{n}l")}
+GPR |= {f"%r{i}{w}" for i in range(8, 16) for w in ("", "d", "w", "b")}
+MEMORY = re.compile(r"(%[cdefgs]s:)?(-?0x[0-9a-f]+|-?[0-9]+)?\((%[a-z0-9]+)?(,%[a-z0-9]+(,[1248])?)?\)")
+SEALS = 1 | 2 | 4 | 8  # F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE
+F_ADD_SEALS, F_GET_SEALS = 1033, 1034
 
 
 @dataclass(frozen=True)
@@ -87,7 +95,8 @@ class Function:
 
 @dataclass(frozen=True)
 class Image:
-    path: Path
+    fd: int
+    path: str
     data: bytes
     loads: tuple
     base: int
@@ -106,7 +115,7 @@ class Image:
                    for va, filesz, _, flags in self.loads)
 
 
-def parse_elf(path, data):
+def parse_elf(fd, data):
     require(64 <= len(data) <= ELF_LIMIT, "ELF size")
     header = struct.unpack_from("<16sHHIQQQIHHHHHH", data, 0)
     ident, kind, machine, _, _, phoff, shoff, _, _, phsize, phnum, shsize, shnum, shstrndx = header
@@ -143,7 +152,7 @@ def parse_elf(path, data):
         end = names.find(b"\0", name)
         require(end >= 0, "symbol name")
         functions.append(Function(names[name:end].decode("ascii", "replace"), value, length, shndx))
-    return Image(path, data, tuple(loads), min(executable),
+    return Image(fd, f"/proc/self/fd/{fd}", data, tuple(loads), min(executable),
                  tuple((s[1], s[2], s[3], s[5]) for s in sections), tuple(addresses), tuple(functions))
 
 
@@ -184,9 +193,10 @@ def function(image, entry):
 
 
 def listing(image, fn, end, objdump, runner):
+    # objdump reads the sealed descriptor it inherits, never a path name.
     text = runner([str(objdump), "-d", "-w", "--no-show-raw-insn", "-M", "att",
                    f"--start-address=0x{fn.value:x}", f"--stop-address=0x{end:x}",
-                   str(image.path)])
+                   image.path], (image.fd,))
     require(type(text) is str and len(text) <= LISTING_LIMIT, "objdump listing")
     instructions = []
     for line in text.splitlines():
@@ -225,15 +235,29 @@ def decode(text):
     return words[0], operands(" ".join(words[1:]))
 
 
+def keeps(mnemonic, ops):
+    """True only for an instruction proven not to write rax, eax, ax, al or ah."""
+    if NOP.fullmatch(mnemonic):
+        return True
+    if CHECK.fullmatch(mnemonic) or PUSH.fullmatch(mnemonic):
+        return 1 <= len(ops) <= 2
+    if BRANCH.fullmatch(mnemonic):
+        return len(ops) == 1 and TARGET.fullmatch(ops[0]) is not None
+    if POP.fullmatch(mnemonic):
+        return len(ops) == 1 and ops[0] in GPR
+    if WRITE.fullmatch(mnemonic):
+        return len(ops) == 2 and (ops[1] in GPR or MEMORY.fullmatch(ops[1]) is not None)
+    return False
+
+
 def step(eax, mnemonic, ops):
-    """The accumulator after one instruction: a known value, or None once unknown."""
-    if STOP.fullmatch(mnemonic) or IMPLICIT.fullmatch(mnemonic):
-        return None
+    """The accumulator after one instruction: a known value, or None once unknown. Only the
+    reviewed loads set it, and only `keeps` instructions preserve it."""
     if (mnemonic in ("xor", "xorl", "xorq", "sub", "subl", "subq") and len(ops) == 2
             and ops[0] == ops[1] and ops[1] in ("%eax", "%rax")):
         return 0
     immediate = IMMEDIATE.fullmatch(ops[0]) if len(ops) == 2 else None
-    if immediate:
+    if immediate and ops[1] in ACCUMULATOR:
         value = int(immediate.group(1), 0)
         if mnemonic in ("mov", "movl", "movq") and ops[1] in ("%eax", "%rax"):
             return value if value < 1 << 31 else None
@@ -243,21 +267,21 @@ def step(eax, mnemonic, ops):
             if eax is None or value > mask:
                 return None
             return eax & ~(mask << shift) | value << shift
-    if ops and ops[-1] in ACCUMULATOR and not NO_WRITE.fullmatch(mnemonic):
         return None
-    return eax
+    return eax if keeps(mnemonic, ops) else None
 
 
 def accumulators(instructions, start, end):
-    """Accumulator state before each instruction. Branch targets inside the range are joins,
-    and their state is unknown; an indirect jump makes every state unprovable."""
+    """Accumulator state before each instruction. Direct jump and call targets inside the
+    range are joins, and their state is unknown; an indirect jump makes every state
+    unprovable."""
     decoded = [decode(text) for _, text in instructions]
     joins, indirect = set(), False
     for mnemonic, ops in decoded:
-        if JUMP.fullmatch(mnemonic):
+        if JUMP.fullmatch(mnemonic) or CALL.fullmatch(mnemonic):
             target = TARGET.fullmatch(ops[0]) if len(ops) == 1 else None
             if target is None:
-                indirect = True
+                indirect = indirect or JUMP.fullmatch(mnemonic) is not None
             elif start <= int(target.group(1), 16) < end:
                 joins.add(int(target.group(1), 16))
     states, eax = [], None
@@ -341,33 +365,48 @@ def resolve(base, plan, arxd, b1, objdump, runner):
              operands={**base["operands"], **USER_OPERANDS})
     symbols.validate(m)
     for name, image in images.items():
-        with open(image.path, "rb") as stream:
+        with os.fdopen(os.dup(image.fd), "rb") as stream:
+            stream.seek(0)
             symbols.inspect_elf(stream, m, name)
     return m
 
 
-def snapshot(directory, name, data):
-    path = directory / name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags, 0o600), "wb") as out:
-        out.write(data)
-        out.flush()
-        os.fsync(out.fileno())
-    return path
+def sealed(data):
+    """A Linux memfd holding exactly `data`, sealed against write, grow, shrink and any
+    further seal change. Refuses where the kernel offers no sealing."""
+    require(hasattr(os, "memfd_create") and hasattr(os, "MFD_ALLOW_SEALING"),
+            "sealed memory file unavailable")
+    import fcntl
+    fd = os.memfd_create("arxcovo-trace-elf", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", F_ADD_SEALS), SEALS)
+        require(fcntl.fcntl(fd, getattr(fcntl, "F_GET_SEALS", F_GET_SEALS)) & SEALS == SEALS,
+                "sealed memory file")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
-def unchanged(path, data):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, flags)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_size == len(data)
-                and stream.read(len(data) + 1) == data, "snapshot changed")
+def contents(fd, size):
+    """Every byte of `fd` from offset 0, reading at most `size + 1`."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks, total = [], 0
+    while total <= size:
+        block = os.read(fd, min(1 << 20, size + 1 - total))
+        if not block:
+            break
+        chunks.append(block)
+        total += len(block)
+    return b"".join(chunks)
 
 
-def generate(base, plan, images, objdump, runner):
-    """Resolve from `images` (the bytes already read). objdump and the ELF checks see only
-    one private snapshot of exactly those bytes, checked again before returning."""
+def generate(base, plan, images, objdump, runner, seal=sealed):
+    """Resolve from `images` (the bytes already read). objdump and the ELF checks read only
+    one sealed descriptor per image, holding exactly those pinned bytes."""
     check_base(base)
     check_plan(plan)
     require(type(images) is dict and set(images) == set(IMAGES), "release images")
@@ -376,27 +415,30 @@ def generate(base, plan, images, objdump, runner):
         require(type(data) is bytes and len(data) == base["files"][name]["size"]
                 and hashlib.sha256(data).hexdigest() == base["pins"][name],
                 "release image does not match its pin")
-    scratch = Path(tempfile.mkdtemp(prefix="arx-manifest-"))
+    fds = {}
     try:
-        if os.name == "posix":
-            require(stat.S_IMODE(os.lstat(scratch).st_mode) == 0o700, "private snapshot")
-        parsed = {name: parse_elf(snapshot(scratch, name, images[name]), images[name])
-                  for name in IMAGES}
+        for name in IMAGES:
+            fds[name] = seal(images[name])
+            require(contents(fds[name], len(images[name])) == images[name], "sealed image")
+        parsed = {name: parse_elf(fds[name], images[name]) for name in IMAGES}
         m = resolve(base, plan, parsed["arxd"], parsed["arxcovo_b1"], objdump, runner)
         for name in IMAGES:
-            unchanged(parsed[name].path, images[name])
+            require(contents(fds[name], len(images[name])) == images[name], "sealed image changed")
         return m
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        for fd in fds.values():
+            os.close(fd)
 
 
-def run_objdump(argv, limit=LISTING_LIMIT):
-    """Bounded while reading: more than `limit` bytes kills the tool and refuses."""
+def run_objdump(argv, fds=(), limit=LISTING_LIMIT):
+    """Bounded while reading: more than `limit` bytes kills the tool and refuses. Only `fds`
+    (the sealed images) are inherited."""
     env = {"LC_ALL": "C"}
     if os.name == "nt":
         env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "C:\\Windows")
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, env=env)
+                            stderr=subprocess.DEVNULL, env=env, close_fds=True,
+                            pass_fds=tuple(fds))
     timer = threading.Timer(TOOL_TIMEOUT, proc.kill)
     timer.start()
     try:
@@ -446,7 +488,7 @@ def main(argv=None, runner=run_objdump):
         parser.add_argument("--" + name, type=Path, required=True)
     try:
         args = parser.parse_args(argv)
-        require(os.name == "posix", "POSIX host required")
+        require(sys.platform.startswith("linux"), "Linux host required")
         require(all(p.is_absolute() and ".." not in p.parts
                     for p in (args.base, args.plan, args.arxd, args.arxcovo_b1, args.objdump,
                               args.output)), "absolute paths required")

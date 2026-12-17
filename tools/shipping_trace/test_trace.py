@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import os
 import socket
+import stat
 import struct
 import tempfile
 import unittest
@@ -1070,13 +1071,19 @@ class Evidence(unittest.TestCase):
                 self.assertEqual((path / evidence.NAME).read_bytes(), data)
                 self.assertEqual(trace_guest.main([*args, "--approval-sha256", record.digest(reviewed)]), 1)
             (path / record.NAME).unlink()
-            # B6: a group/world-readable or multiply linked approval refuses, record absent.
-            for mode in (0o640, 0o604, 0o620):
+            # B6: anything but exactly 0600 (group/world bits, owner execute, special bits)
+            # or a second link refuses, and the record stays absent.
+            exercised = set()
+            for mode in (0o640, 0o604, 0o620, 0o700, 0o4600, 0o2600, 0o1600, 0o400):
                 (review / "approval").chmod(mode)
+                if stat.S_IMODE((review / "approval").stat().st_mode) != mode:
+                    continue  # a filesystem that drops a special bit leaves nothing to test
+                exercised.add(mode)
                 with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
                     self.assertEqual(trace_guest.main([*args, "--approval-sha256", record.digest(reviewed)]), 1)
                 self.assertIn("input privacy", json.loads(err.getvalue())["reason"])
                 self.assertFalse((path / record.NAME).exists())
+            self.assertLessEqual({0o640, 0o604, 0o620, 0o700, 0o4600, 0o400}, exercised)
             (review / "approval").chmod(0o600)
             os.link(review / "approval", review / "second")
             with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):

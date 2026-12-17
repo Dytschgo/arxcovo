@@ -89,8 +89,9 @@ it, they write a 4 KiB-bounded JSON approval with exactly `version` 1, `kind`
 authority through an independent channel. Create the approval file owner-only
 with a single link, for example `(umask 077; cat > "$APPROVAL")`, giving mode
 `0600`. `--publish` refuses it on that same open descriptor if the caller does
-not own it, if any group or other permission bit is set, or if it has more than
-one link. Only then does `--publish` run. It
+not own it, if its mode is anything but exactly `0600` (a group, other,
+execute, setuid, setgid or sticky bit, or read-only `0400`), or if it has more
+than one link. Only then does `--publish` run. It
 reads the private, single-link bundle from the output directory and checks the
 approval against its exact bytes. It checks the header, the event digest and
 count, contiguous sequence numbers, canonical sanitized events and the complete
@@ -256,16 +257,25 @@ symbol ends at the next symbol address in its own executable section, at most
 a sized symbol refuses. For `"nr"` the tool follows eax through the reviewed
 loads (`mov`/`movl`/`movq` immediates, `xor %eax,%eax` then `mov $0x38,%al`)
 and selects only the `syscall` with that number, so `__clone`'s second
-`SYS_exit` syscall is never a birth site. Any other write to the accumulator
-(`inc`, `add`, `lea`, `pop`, `xchg`, a call), a branch target inside the
-function and an indirect jump make the number unknown, and the entry refuses.
+`SYS_exit` syscall is never a birth site. The number survives only a short
+allowlist of instructions proven not to write rax, eax, ax, al or ah: `nop`,
+`endbr64`, `test`, `cmp`, `push`, conditional direct jumps, `pop` into another
+general register, and `mov`/`lea`/`and`/`or`/`xor`/`add`/`sub` (and the
+`movz`/`movs` extensions) whose destination is another general register or
+memory. Every other instruction, recognized or not (`xlat`, `inc`, `cmov`, a
+call), makes the number unknown, as do a direct jump or call target inside the
+function; an indirect jump refuses the whole entry.
 
-The command runs only on a POSIX host and takes absolute paths without `..`.
+The command runs only on Linux and takes absolute paths without `..`.
 It reads every input once by a no-follow walk from `/` (no symlink in any
 component), as a regular file whose size is checked before at most that many
-bytes are read. The image bytes must match their pins. They are copied to one
-owner-only snapshot directory, which objdump and the ELF checks read, and which
-is verified unchanged and removed afterwards. Objdump output is capped while it
+bytes are read. The image bytes must match their pins. Each image is copied
+into an anonymous memfd sealed with `F_SEAL_WRITE`, `F_SEAL_GROW`,
+`F_SEAL_SHRINK` and `F_SEAL_SEAL`, so nothing, not even objdump or a transient
+swap of a path, can change it; without sealing the tool refuses. objdump
+inherits only that descriptor and reads `/proc/self/fd/<n>`, the ELF checks read
+the same descriptor, and its bytes are compared again before the manifest is
+written. Objdump output is capped while it
 is read, and the tool is killed past the cap. `--objdump` names the trusted
 tool itself and may be a link such as `/usr/bin/objdump`. The output parent
 must be an owner-private (`0700`) directory reached without links; the manifest

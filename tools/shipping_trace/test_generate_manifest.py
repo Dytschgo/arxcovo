@@ -19,6 +19,26 @@ import symbols
 
 CODE = 0x1000  # first executable vaddr, so manifest offsets are vaddr - 0x1000
 OBJDUMP = "/usr/bin/objdump"
+LINUX = sys.platform.startswith("linux")
+MEMFD = LINUX and hasattr(os, "memfd_create") and hasattr(os, "MFD_ALLOW_SEALING")
+
+
+def scratch_seal(data):
+    """A writable, unsealed stand-in for `gm.sealed`, deleted on close. Only where the
+    kernel has no memfd sealing, and to show what sealing prevents."""
+    fd, path = tempfile.mkstemp(prefix="arx-seal-")
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+    if os.name == "nt":
+        os.close(fd)
+        return os.open(path, os.O_RDWR | os.O_BINARY | os.O_TEMPORARY)
+    os.unlink(path)
+    return fd
+
+
+# Ubuntu CI resolves every case through real kernel-sealed descriptors.
+SEAL = gm.sealed if MEMFD else scratch_seal
 
 
 def mov(nr):
@@ -45,6 +65,9 @@ CLONE = [(b"\x31\xc0", "xor    %eax,%eax"), (b"\xb0\x38", "mov    $0x38,%al"),
 CLONE_SITE, CLONE_EXIT = 37, 55  # return offsets of the two syscalls within __clone
 # musl 1.2.5 src/thread/x86_64/__unmapself.s: no `.size`; munmap, then SYS_exit(0).
 UNMAPSELF = [mov(11), SYSCALL, (b"\x48\x31\xff", "xor    %rdi,%rdi"), mov(60), SYSCALL]
+# A call straight onto the syscall skips the 56 load: the call target is a join.
+CALL_OVER = [mov(60), (b"\xe8\x05\x00\x00\x00", lambda start: f"call   {start + 15:x} <__clone+0xf>"),
+             mov(56), SYSCALL, RET]
 # pthread_exit's `for (;;) __syscall(SYS_exit, 0);` loop: the back edge joins at the xor.
 PTHREAD_EXIT = [CALL, XOR_EDI, mov(60), SYSCALL,
                 (b"\xeb\xf5", lambda start: f"jmp    {start + 5:x} <pthread_exit+0x5>")]
@@ -173,19 +196,25 @@ def make_base(images):
 
 
 class Objdump:
+    """Answers from the synthetic listings, for the image held by the one inherited fd."""
+
     def __init__(self, arxd, b1, mutate=None, hook=None):
-        self.listings = {"arxd": arxd.listing, "arxcovo_b1": b1.listing}
+        self.listings = {arxd.build(): arxd.listing, b1.build(): b1.listing}
         self.mutate = mutate
         self.hook = hook
         self.calls = []
+        self.seen = {}  # fd -> listing, from the bytes it held on first use
 
-    def __call__(self, argv):
-        self.calls.append(argv)
+    def __call__(self, argv, fds):
+        self.calls.append((argv, fds))
         assert argv[1:6] == ["-d", "-w", "--no-show-raw-insn", "-M", "att"], argv
+        assert len(fds) == 1 and argv[-1] == f"/proc/self/fd/{fds[0]}", (argv, fds)
+        if fds[0] not in self.seen:
+            self.seen[fds[0]] = self.listings[gm.contents(fds[0], gm.ELF_LIMIT)]
         if self.hook:
-            self.hook(argv)
+            self.hook(argv, fds)
         start = int(re.fullmatch("--start-address=0x([0-9a-f]+)", argv[6]).group(1), 16)
-        lines = list(self.listings[Path(argv[-1]).name][start])
+        lines = list(self.seen[fds[0]][start])
         if self.mutate:
             lines = self.mutate(start, lines)
         body = "".join(f"    {a:x}:\t{t}\n" for a, t in lines)
@@ -203,14 +232,14 @@ class Generate(unittest.TestCase):
     def setUp(self):
         self.arxd, self.b1 = arxd_image(), b1_image()
 
-    def generate(self, base_edit=None, plan_edit=None, arxd=None, runner=None):
+    def generate(self, base_edit=None, plan_edit=None, arxd=None, runner=None, seal=SEAL):
         images = {"arxd": arxd or self.arxd.build(), "arxcovo_b1": self.b1.build()}
         base, p = make_base(images), plan()
         if base_edit:
             base_edit(base)
         if plan_edit:
             plan_edit(p)
-        return gm.generate(base, p, images, OBJDUMP, runner or Objdump(self.arxd, self.b1))
+        return gm.generate(base, p, images, OBJDUMP, runner or Objdump(self.arxd, self.b1), seal)
 
     def refused(self, reason, **kwargs):
         with self.assertRaisesRegex(Refused, reason):
@@ -260,6 +289,15 @@ class Generate(unittest.TestCase):
         # Without the xor, `mov $0x38,%al` leaves the upper bits unknown.
         self.arxd = arxd_image(CLONE[1:])
         self.refused("no reviewed syscall", arxd=self.arxd.build())
+        # An instruction outside the proven non-writers (here xlat, which writes al).
+        for xlat in ((b"\xd7", "xlat   %ds:(%rbx)"), (b"\xd7", "xlatb")):
+            clone = list(CLONE)
+            clone.insert(2, xlat)
+            self.arxd = arxd_image(clone)
+            self.refused("no reviewed syscall", arxd=self.arxd.build())
+        # 60 loaded, then a direct call onto the syscall over `mov $56,%eax`.
+        self.arxd = arxd_image(CALL_OVER)
+        self.refused("no reviewed syscall", arxd=self.arxd.build())
         # An indirect jump anywhere in a reviewed symbol makes the state unprovable.
         clone = list(CLONE)
         clone.insert(13, (b"\xff\xe0", "jmp    *%rax"))
@@ -305,21 +343,55 @@ class Generate(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.refused(reason, runner=Objdump(self.arxd, self.b1, mutate=mutate))
 
-    def test_only_the_private_snapshot_is_inspected(self):
+    def test_tools_read_only_the_sealed_descriptor(self):
         runner = Objdump(self.arxd, self.b1)
         self.generate(runner=runner)
-        paths = {Path(argv[-1]) for argv in runner.calls}
-        self.assertEqual({p.name for p in paths}, {"arxd", "arxcovo_b1"})
-        self.assertEqual(len({p.parent for p in paths}), 1)
-        scratch = next(iter(paths)).parent
-        self.assertTrue(scratch.name.startswith("arx-manifest-"))
-        self.assertFalse(scratch.exists())  # removed afterwards
+        fds = {fds[0] for _, fds in runner.calls}
+        self.assertEqual(len(fds), 2)  # one descriptor per image, every call
+        for fd in fds:  # closed afterwards
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
-        def tamper(argv):
-            with open(argv[-1], "r+b") as f:
-                f.seek(0x1800)
-                f.write(b"\xcc")
-        self.refused("snapshot changed", runner=Objdump(self.arxd, self.b1, hook=tamper))
+        # Without a seal, a lasting change is still caught; a transient one would not be,
+        # which is why the release path uses the kernel seal.
+        def tamper(argv, fds):
+            os.lseek(fds[0], 0x1800, os.SEEK_SET)
+            os.write(fds[0], b"\xcc")
+        self.refused("sealed image changed", runner=Objdump(self.arxd, self.b1, hook=tamper),
+                     seal=scratch_seal)
+
+    @unittest.skipUnless(MEMFD, "Linux memfd sealing")
+    def test_kernel_seal_refuses_every_change(self):
+        import fcntl
+        seen = []
+
+        def tamper(argv, fds):
+            fd = fds[0]
+            self.assertEqual(fcntl.fcntl(fd, gm.F_GET_SEALS) & 0xf, gm.SEALS)
+            with self.assertRaises(PermissionError):
+                os.write(fd, b"\xcc")
+            with self.assertRaises(PermissionError):
+                os.ftruncate(fd, 64)
+            with self.assertRaises(PermissionError):
+                os.ftruncate(fd, 1 << 24)
+            try:  # a fresh writable open of the same file refuses, or its writes do
+                other = open(argv[-1], "r+b", buffering=0)
+            except PermissionError:
+                pass
+            else:
+                with other, self.assertRaises(PermissionError):
+                    other.write(b"\xcc")
+            with self.assertRaises(PermissionError):
+                fcntl.fcntl(fd, gm.F_ADD_SEALS, 0)  # F_SEAL_SEAL: no seal can be removed or added
+            seen.append(fd)
+        m = self.generate(runner=Objdump(self.arxd, self.b1, hook=tamper))
+        self.assertTrue(seen)
+        self.assertEqual(m["sites"]["worker"]["56"], [offsets(self.arxd)["__clone"] + CLONE_SITE])
+
+    @unittest.skipIf(MEMFD, "hosts without memfd sealing")
+    def test_no_seal_refuses(self):
+        with self.assertRaisesRegex(Refused, "sealed memory file unavailable"):
+            gm.sealed(b"\x7fELF")
 
     def test_plan_fails_closed(self):
         for edit, reason in (
@@ -370,8 +442,8 @@ class Generate(unittest.TestCase):
 class Tool(unittest.TestCase):
     """objdump output is capped while it is collected."""
 
-    def run_tool(self, code, limit):
-        return gm.run_objdump([sys.executable, "-I", "-c", code], limit)
+    def run_tool(self, code, limit, fds=()):
+        return gm.run_objdump([sys.executable, "-I", "-c", code], fds, limit)
 
     def test_output_bound_and_status(self):
         self.assertEqual(self.run_tool("print('ok')", 100).strip(), "ok")
@@ -379,6 +451,15 @@ class Tool(unittest.TestCase):
             self.run_tool("import sys\nfor _ in range(64): sys.stdout.write('x' * 65536)", 100000)
         with self.assertRaisesRegex(Refused, "objdump failed"):
             self.run_tool("raise SystemExit(3)", 100)
+
+    @unittest.skipUnless(MEMFD, "Linux memfd sealing")
+    def test_tool_inherits_the_sealed_descriptor(self):
+        fd = gm.sealed(b"sealed-image")
+        try:
+            code = f"import sys; sys.stdout.write(open('/proc/self/fd/{fd}', 'rb').read().decode())"
+            self.assertEqual(self.run_tool(code, 100, (fd,)), "sealed-image")
+        finally:
+            os.close(fd)
 
 
 class Parsing(unittest.TestCase):
@@ -395,9 +476,22 @@ class Parsing(unittest.TestCase):
         for clobber in ("inc    %eax", "dec    %eax", "add    $0x1,%eax", "sub    $0x1,%eax",
                         "lea    0x1(%rax),%rax", "pop    %rax", "xchg   %eax,%edx", "call   *%r9",
                         "cltq", "setne  %al", "mov    %edi,%eax", "cmove  %edx,%eax",
-                        "movabs $0x38,%rax", "lock cmpxchg %ecx,(%rdx)"):
+                        "movabs $0x38,%rax", "lock cmpxchg %ecx,(%rdx)", "xlat   %ds:(%rbx)",
+                        "xlatb", "inc    %ecx", "shl    $0x1,%ecx", "bswap  %ecx", "cpuid",
+                        "jmp    *%rax", "ret", "hlt", "movd   %xmm0,%ecx", "cmove  %edx,%ecx"):
             with self.subTest(clobber=clobber):
                 self.assertIsNone(self.states("mov    $0x38,%eax", clobber, "syscall")[-1])
+        # Only proven non-writers keep the value (musl __clone's own shapes among them).
+        kept = ("mov    %rdi,%r11", "mov    0x8(%rsp),%r10", "and    $0xfffffffffffffff0,%rsi",
+                "sub    $0x8,%rsi", "mov    %rcx,(%rsi)", "lea    0x8(%rsp,%rax,8),%rdx",
+                "movzbl %al,%edi", "nopw   0x0(%rax,%rax,1)", "endbr64", "test   %eax,%eax",
+                "cmp    $0x1,%rdi", "push   %rax", "pop    %rdi", "jne    1000 <g>",
+                "mov    %fs:0x28,%rcx")
+        self.assertEqual(self.states("mov    $0x38,%eax", *kept, "syscall")[-1], 56)
+        # A direct call onto the syscall is a join, like a branch target.
+        listing = [(0, "mov    $0x3c,%eax"), (5, "call   f <f+0xf>"), (10, "mov    $0x38,%eax"),
+                   (15, "syscall")]
+        self.assertIsNone(gm.accumulators(listing, 0, 17)[0][-1])
         # A branch target inside the range is a join: its state is unknown.
         listing = [(0, "mov    $0x38,%eax"), (5, "je     c <f+0xc>"), (7, "mov    $0x3c,%eax"),
                    (12, "syscall")]
@@ -412,7 +506,19 @@ class Parsing(unittest.TestCase):
         self.assertFalse(pattern.search(legacy("arxcovo_trace_p30")))
 
 
-@unittest.skipUnless(os.name == "posix", "the CLI reads and writes through no-follow POSIX walks")
+@unittest.skipIf(LINUX, "Linux hosts run the CLI")
+class OtherHost(unittest.TestCase):
+    def test_cli_needs_linux(self):
+        root = Path(os.path.abspath(os.sep))
+        args = [x for n in ("base", "plan", "arxd", "arxcovo-b1", "objdump", "output")
+                for x in ("--" + n, str(root / n))]
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            self.assertEqual(gm.main(args, None), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(json.loads(err.getvalue())["reason"], "Linux host required")
+
+
+@unittest.skipUnless(LINUX, "the CLI reads through no-follow walks into sealed memfds")
 class Cli(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -448,9 +554,9 @@ class Cli(unittest.TestCase):
         args = self.inputs()
         original = (self.dir / "arxd").read_bytes()
 
-        def swap(argv):
-            # The caller's path changes while objdump runs; only the snapshot is used.
-            self.assertNotEqual(Path(argv[-1]).parent, self.dir)
+        def swap(argv, fds):
+            # The caller's path changes while objdump runs; only the sealed copy is used.
+            self.assertEqual(argv[-1], f"/proc/self/fd/{fds[0]}")
             (self.dir / "arxd").write_bytes(b"\x7fELF" + bytes(len(original) - 4))
         code, out, err = self.generate(args, Objdump(self.arxd, self.b1, hook=swap))
         self.assertEqual(code, 0, err)

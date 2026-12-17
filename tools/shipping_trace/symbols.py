@@ -132,7 +132,8 @@ def validate(m):
 
 def checked_file(path, maximum, expected, inspect, private=False):
     """No-follow walk from `/`, bounded regular file, pinned SHA-256 (unless `expected` is
-    None). `private` also requires the same descriptor to be owner-only and single-link."""
+    None). `private` also requires the same descriptor to be owned by the caller, mode
+    exactly 0600 (no execute, special, group or other bits) and single-link."""
     require(path.is_absolute() and ".." not in path.parts, "absolute file required")
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -143,7 +144,7 @@ def checked_file(path, maximum, expected, inspect, private=False):
             fd = child
         before = os.fstat(fd)
         require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= maximum, "input size")
-        require(not private or before.st_uid == os.getuid() and not before.st_mode & 0o077
+        require(not private or before.st_uid == os.getuid() and stat.S_IMODE(before.st_mode) == 0o600
                 and before.st_nlink == 1, "input privacy")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             h = hashlib.sha256()
