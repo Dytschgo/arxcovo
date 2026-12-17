@@ -290,7 +290,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
     }
 
     /// Reads the sealed golden back from the private VM ledger against the staged pins, through
-    /// `seal_template` publication when the deployment supplies a verified golden.
+    /// storage-only publication when the deployment supplies a verified golden.
     fn bind_store(
         &self,
         controller: &VmController<InstalledClock>,

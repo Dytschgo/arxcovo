@@ -9,7 +9,7 @@
 //! commit the witnesses are re-observed: any identity that moved, or lost custody, refuses. The
 //! runtime spent the one-use preparation before either producer ran; the commit records the pair
 //! under it ([`super::release_store::record_provenance`]); the sealed golden is bound through the
-//! catalog's `seal_template`/read-back path, never seeded.
+//! catalog's storage transaction and read-back path, never seeded.
 #![forbid(unsafe_code)]
 
 use super::{

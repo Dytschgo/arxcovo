@@ -346,7 +346,7 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     #[cfg(test)]
     fn on_store_open(&self, _controller: &VmController<InstalledClock>, _scope: &InstalledScope) {}
     /// Binds the sealed golden from the opened private VM ledger (native effects read it back
-    /// against the staged pins, or publish it through `seal_template`); fixtures bind nothing.
+    /// against the staged pins, or publish it through the controller). Fixtures bind nothing.
     fn bind_store(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
         Ok(())
     }
