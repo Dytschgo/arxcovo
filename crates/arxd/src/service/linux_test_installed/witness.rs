@@ -61,7 +61,7 @@ pub(crate) struct DeploymentRecord {
 
 pub(crate) trait DeploymentFacts: Send + Sync {
     fn current(&self, db: Option<&rusqlite::Connection>) -> Result<DeploymentRecord>;
-    /// A verified golden to publish through the controller's `seal_template` before binding,
+    /// A verified golden to publish through the controller before binding,
     /// or `None` to bind an already sealed row only.
     fn publication(&self) -> Result<Option<GoldenPublication>> {
         Ok(None)
