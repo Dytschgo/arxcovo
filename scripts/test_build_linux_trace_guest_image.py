@@ -19,6 +19,39 @@ image = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(image)
 
 
+# Exact slice contents from Arch's systemd-262.1-1-x86_64 package.
+SYSTEMD_LICENSE_HEADER = b"""#  SPDX-License-Identifier: LGPL-2.1-or-later
+#
+#  This file is part of systemd.
+#
+#  systemd is free software; you can redistribute it and/or modify it
+#  under the terms of the GNU Lesser General Public License as published by
+#  the Free Software Foundation; either version 2.1 of the License, or
+#  (at your option) any later version.
+
+"""
+SYSTEMD_SLICE_FILES = {
+    r"usr/lib/systemd/system/system-systemd\x2dcryptsetup.slice": SYSTEMD_LICENSE_HEADER + b"""[Unit]
+Description=Encrypted Volume Units Service Slice
+Documentation=man:systemd-cryptsetup@.service(8)
+DefaultDependencies=no
+""",
+    r"usr/lib/systemd/system/system-systemd\x2dmute\x2dconsole.slice": SYSTEMD_LICENSE_HEADER + b"""[Unit]
+Description=Console Output Muting Service Slice
+Documentation=man:systemd-mute-console(8)
+
+[Slice]
+# Serialize requests to mute the console.
+ConcurrencySoftMax=1
+""",
+    r"usr/lib/systemd/system/system-systemd\x2dveritysetup.slice": SYSTEMD_LICENSE_HEADER + b"""[Unit]
+Description=Verity Protection Service Slice
+Documentation=man:systemd-cryptsetup@.service(8)
+DefaultDependencies=no
+""",
+}
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -33,7 +66,7 @@ def package(name, version, entries):
     metadata = f"pkgname = {name}\npkgver = {version}\narch = x86_64\n".encode()
     with tarfile.open(fileobj=data, mode="w") as archive:
         for path, content in [(".PKGINFO", metadata), *entries]:
-            info = tarfile.TarInfo(path)
+            info = path if isinstance(path, tarfile.TarInfo) else tarfile.TarInfo(path)
             info.mode = 0o755
             if isinstance(content, str):
                 info.type = tarfile.SYMTYPE
@@ -322,6 +355,8 @@ class TraceImage(unittest.TestCase):
         cases = [
             ([("../escape", b"bad")], "unsafe archive"),
             ([("/etc/file", b"bad")], "unsafe archive"),
+            ([(r"usr/lib/systemd/system/other\x2d.slice", b"bad")], "unsafe archive path"),
+            ([(r"foo\bar", b"bad")], "unsafe archive path"),
             ([("link", "../escape")], "escaping guest link"),
             ([("bin/write", b"bad")], "non-directory"),
             ([("etc/arxcovo/arxd.json", b"{}")], "configuration forbidden"),
@@ -334,6 +369,55 @@ class TraceImage(unittest.TestCase):
             with self.subTest(entries=entries):
                 self.arch("fixture0", "1-1", entries)
                 self.build(out=self.root / f"out{index}", error=error)
+        self.assertFalse(self.host.members)
+
+    def test_pinned_systemd_slices(self):
+        self.assertEqual(image.SYSTEMD_SLICES,
+                         {name: sha(data) for name, data in SYSTEMD_SLICE_FILES.items()})
+        for name in SYSTEMD_SLICE_FILES:
+            self.assertEqual(image.guest_path(name).as_posix(), name)
+        self.arch("systemd", "262.1-1", [("usr/lib/systemd/systemd", b"systemd"),
+                                        *SYSTEMD_SLICE_FILES.items()])
+        self.build()
+        for name, data in SYSTEMD_SLICE_FILES.items():
+            with self.subTest(name=name):
+                info, extracted = self.host.members[name]
+                self.assertTrue(info.isreg())
+                self.assertEqual(extracted, data)
+
+    def test_systemd_slice_digest_mismatch(self):
+        name, data = next(iter(SYSTEMD_SLICE_FILES.items()))
+        self.arch("systemd", "262.1-1", [(name, b"!" + data[1:])])
+        self.build(error="systemd slice digest mismatch")
+
+    def test_systemd_slice_from_other_package(self):
+        self.arch("fixture0", "1-1", [next(iter(SYSTEMD_SLICE_FILES.items()))])
+        self.build(error="unexpected systemd slice")
+
+    def test_systemd_slice_type_and_size_refusals(self):
+        name = next(iter(SYSTEMD_SLICE_FILES))
+        for kind, data in ((tarfile.SYMTYPE, b""), (tarfile.LNKTYPE, b""),
+                           (tarfile.DIRTYPE, b""), (tarfile.REGTYPE, bytes(1025))):
+            with self.subTest(kind=kind):
+                info = tarfile.TarInfo(name)
+                info.type = kind
+                if info.issym() or info.islnk():
+                    info.linkname = "usr/lib/systemd/systemd"
+                self.arch("systemd", "262.1-1", [("usr/lib/systemd/systemd", b"systemd"),
+                                                (info, data)])
+                self.build(out=self.root / f"slice-{kind.hex()}", error="unexpected systemd slice")
+        self.assertFalse(self.host.members)
+
+    def test_systemd_slice_link_target_refusals(self):
+        entry = next(iter(SYSTEMD_SLICE_FILES.items()))
+        for kind, error in ((tarfile.SYMTYPE, "invalid guest link"),
+                            (tarfile.LNKTYPE, "unsafe hard link")):
+            with self.subTest(kind=kind):
+                info = tarfile.TarInfo("usr/lib/systemd/system/alias.slice")
+                info.type = kind
+                info.linkname = entry[0]
+                self.arch("systemd", "262.1-1", [entry, (info, b"")])
+                self.build(out=self.root / f"link-{kind.hex()}", error=error)
         self.assertFalse(self.host.members)
 
     def test_metadata_and_generator(self):

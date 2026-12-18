@@ -73,6 +73,14 @@ PACKAGE = re.compile(r"([a-z0-9@_+][a-z0-9@_+.-]*)-((?:[0-9]+:)?[A-Za-z0-9._+~]+
                      r"-(x86_64|any)\.pkg\.tar\.zst")
 GENERATOR = "usr/lib/systemd/system-environment-generators/10-arch"
 GENERATOR_SHA = "ed0cb4f1db4021f8c3b5ce78fdf91d2c0624708f58f36c9cf867f4d93c3bc6da"
+SYSTEMD_SLICES = {
+    r"usr/lib/systemd/system/system-systemd\x2dcryptsetup.slice":
+        "68dc6e85631e077f2bc751352459823844911b93b7ba2afd95d96c893222bb50",
+    r"usr/lib/systemd/system/system-systemd\x2dmute\x2dconsole.slice":
+        "7a5b305d1145f1260f03f1e592f8561ca40aff6e884f1534189ef75e4ac1ba14",
+    r"usr/lib/systemd/system/system-systemd\x2dveritysetup.slice":
+        "1c6d548fc0c321cc8360fa294daaa15e62307a9c396a7d7de0cdfbe438591267",
+}
 QEMU = "qemu-system-x86_64"
 TOOLS = ("bsdtar", "zstd", "fakeroot", "mkfs.ext4", "readelf")
 MASKS = ("fstrim.timer", "getty.target", "getty@.service", "serial-getty@.service",
@@ -280,7 +288,8 @@ def verify(args, work=None):
 def guest_path(name):
     path = PurePosixPath(name)
     require(name and name == path.as_posix() and name != "." and not path.is_absolute()
-            and ".." not in path.parts and "\\" not in name and "\0" not in name,
+            and ".." not in path.parts and "\0" not in name
+            and ("\\" not in name or name in SYSTEMD_SLICES),
             "unsafe archive path")
     return path
 
@@ -312,7 +321,8 @@ class RootArchive:
         if info.issym():
             check_link(path, info.linkname)
         elif info.islnk():
-            require(self.entries.get(guest_path(info.linkname)) == tarfile.REGTYPE,
+            require("\\" not in info.linkname
+                    and self.entries.get(guest_path(info.linkname)) == tarfile.REGTYPE,
                     "unsafe hard link")
         else:
             require(info.isdir() or info.type in (tarfile.REGTYPE, tarfile.AREGTYPE),
@@ -345,15 +355,23 @@ class RootArchive:
                                     for part in path.parts if not part.endswith(".wants"))
                             or (info.issym() and path.parent.name.endswith(".wants")),
                             "guest login override forbidden")
-                source = package.extractfile(info) if info.isreg() else None
                 self.total += info.size
                 require(self.total <= capacity, "guest payload exceeds root capacity")
-                if path.parent.name == "system-environment-generators" and not info.isdir():
+                if info.name in SYSTEMD_SLICES:
+                    require(filename == "systemd-262.1-1-x86_64.pkg.tar.zst"
+                            and info.isreg() and 0 <= info.size <= 1024,
+                            "unexpected systemd slice")
+                    data = package.extractfile(info).read()
+                    require(digest(data) == SYSTEMD_SLICES[info.name], "systemd slice digest mismatch")
+                    source = io.BytesIO(data)
+                elif path.parent.name == "system-environment-generators" and not info.isdir():
                     require(info.name == GENERATOR and info.isreg() and info.mode & 0o111
                             and info.size <= 65536, "unexpected environment generator")
-                    data = source.read()
+                    data = package.extractfile(info).read()
                     require(digest(data) == GENERATOR_SHA, "10-arch digest mismatch")
                     source = io.BytesIO(data)
+                else:
+                    source = package.extractfile(info) if info.isreg() else None
                 self.add(info, source)
         match = PACKAGE.fullmatch(filename)
         for key, value in zip(("pkgname", "pkgver", "arch"), match.groups()):
