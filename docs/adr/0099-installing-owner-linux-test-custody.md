@@ -207,9 +207,12 @@ its supervisor, so an actor exit does not stop the unit. "Owns attempt
 containment across a request or actor failure" therefore means this:
 
 - On actor loss, including after an acknowledged generation revocation, the
-  supervisor runs its existing retirement teardown within a bound. The
-  teardown kills the root-owned `actor/` subtree through its held pin and
-  requires the reap and recursive `populated 0`.
+  supervisor runs its existing retirement teardown. The teardown kills the
+  root-owned `actor/` subtree through its held pin and requires the reap and
+  recursive `populated 0`. It is a sequence of bounded waits, not one
+  deadline. ADR 0100 contract 6 enumerates them: the kill is written within
+  about 4.1 s, and the reap and drains are confirmed or refused within about
+  18.1 s.
 - Until that is proven, the attempt stays charged.
 - systemd's unit stop is only a backstop.
 
@@ -226,9 +229,15 @@ No privileged watchdog helper exists, and no authority is added.
   writer. These are immutable issuance evidence and are never compared against
   current values.
 
-Before the prior-boot charge is released, `reconcile_anchors` confirms durable
-absence and `release_anchors` marks the row released, in the existing new-boot
-intent order. On the same boot, a row is released only in one of three cases:
+For an attempt still open across a reboot, `reconcile_anchors` confirms
+durable absence and `release_anchors` marks the row released before the
+prior-boot charge is released, in the existing new-boot intent order. Some
+rows stay `issued` after their attempt's terminal commit: a crash before
+housekeeping, or a terminal quarantine, which recovery never revisits. P3
+settles those rows itself, but only when the journal record is terminal and
+matches the row, and the row's boot differs from the current boot. This path
+keeps a quarantine's charge and grants no authority over the old leaf. On the
+same boot, a row is released only in one of three cases:
 
 - the live peer has closed every copy of the descriptors;
 - the peer's retirement teardown proved its reap;
@@ -248,6 +257,10 @@ requires that no `issued` row remains.
 - It holds a `QualifierTurnoverGuard` against writer turnover for the whole
   RPC. The same guard, bound to the run's recorded writer, is the journal
   permit held through every journal commit. A turnover returns `GateClosed`.
+  The custody thread never clears or drains the writer while a guard is
+  held. If its final clear times out, it stays fenced, reports the
+  retirement as incomplete, and defers the clear until every guard is
+  released.
 - It receives QEMU, SeaBIOS and bootstrap through one Option B asset response,
   within `MAX_FDS = 6`.
 - No database handle or lock crosses to the actor.
