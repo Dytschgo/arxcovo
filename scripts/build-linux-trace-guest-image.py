@@ -492,8 +492,8 @@ def measure(args):
                  "-no-user-config", "-display", "none", "-nic", "none", "-monitor", "none", "-serial", "stdio",
                  "-no-reboot", "-drive", "file=root.ext4,if=virtio,format=raw,snapshot=on",
                  "-kernel", "vmlinuz", "-initrd", "initramfs", "-append",
-                 "nokaslr root=/dev/vda rw init=/usr/lib/systemd/systemd console=ttyS0 quiet "
-                 f"systemd.unit=arx-clock@{args.probe_seconds}.service",
+                 "nokaslr systemd.firstboot=no root=/dev/vda rw init=/usr/lib/systemd/systemd "
+                 f"console=ttyS0 quiet systemd.unit=arx-clock@{args.probe_seconds}.service",
                  cwd=base, timeout=min(args.timeout, args.budget), executable=args.qemu_bin)
     wall = time.monotonic() - start
     samples = re.findall(rb"^ARX_CLOCK ([0-9]+\.[0-9]{2}) ([0-9]+\.[0-9]{2})\r?$", output, re.M)
