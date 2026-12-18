@@ -114,7 +114,23 @@ fn ioctl(fd: BorrowedFd<'_>, query: Query<'_>) -> io::Result<()> {
     };
     // SAFETY: each closed request is paired with its writable ABI type.
     // The FIEMAP and Btrfs buffers supply the full advertised array capacity.
-    status(unsafe { libc::ioctl(fd.as_raw_fd(), request, out) })
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request, out) };
+    ioctl_status(request, rc)
+}
+
+fn ioctl_status(command: libc::Ioctl, rc: libc::c_int) -> io::Result<()> {
+    if rc <= 0 || command != request(BTRFS_SUBVOL_INFO) {
+        return status(rc);
+    }
+    // Linux 6.18.57 can return the root backref search's +1 after copying
+    // the complete info for a non-top-level subvolume.
+    if rc == 1 {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "unexpected BTRFS_IOC_GET_SUBVOL_INFO result",
+        ))
+    }
 }
 
 #[repr(C)]
@@ -356,9 +372,16 @@ pub(crate) fn btrfs_identity(fd: BorrowedFd<'_>) -> io::Result<BtrfsIdentity> {
     ioctl(fd, Query::BtrfsSubvolume(&mut subvolume))?;
     Ok(BtrfsIdentity {
         fsid: fs.fsid,
-        tree: subvolume.treeid,
+        tree: checked_tree_id(subvolume.treeid)?,
         uuid: subvolume.uuid,
     })
+}
+
+fn checked_tree_id(tree: u64) -> io::Result<u64> {
+    if tree == 0 {
+        return Err(io::Error::other("missing Btrfs subvolume tree ID"));
+    }
+    Ok(tree)
 }
 
 const SPACE_SLOTS: usize = 16;
@@ -601,6 +624,58 @@ mod quota {
         }
     }
 }
+
+#[cfg(test)]
+mod ioctl_tests {
+    #![forbid(unsafe_code)]
+    use super::*;
+
+    #[test]
+    fn subvolume_info_accepts_zero_and_one_only() {
+        let command = request(BTRFS_SUBVOL_INFO);
+        assert!(ioctl_status(command, 0).is_ok());
+        assert!(ioctl_status(command, 1).is_ok());
+        assert!(
+            ioctl_status(command, -1)
+                .unwrap_err()
+                .raw_os_error()
+                .is_some()
+        );
+        let unexpected = ioctl_status(command, 2).unwrap_err();
+        assert_eq!(unexpected.kind(), io::ErrorKind::Other);
+        assert_eq!(unexpected.raw_os_error(), None);
+    }
+
+    #[test]
+    fn other_storage_queries_require_zero() {
+        for command in [
+            libc::_IOW::<VerityEnable>(u32::from(b'f'), 133),
+            request(0x4C05),
+            request(0xC020_660B),
+            libc::FS_IOC_GETVERSION,
+            libc::FS_IOC_GETFLAGS,
+            request(BTRFS_FS_INFO),
+            request(0xC010_9414),
+        ] {
+            assert!(ioctl_status(command, 0).is_ok());
+            for rc in [-1, 1, 2] {
+                assert!(
+                    ioctl_status(command, rc).is_err(),
+                    "{command:#x} returned {rc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn subvolume_identity_requires_a_populated_tree_id() {
+        assert_eq!(checked_tree_id(0).unwrap_err().kind(), io::ErrorKind::Other);
+        for tree in [5, 256] {
+            assert_eq!(checked_tree_id(tree).unwrap(), tree);
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "unix_ffi_storage/tests.rs"]
 mod tests;
