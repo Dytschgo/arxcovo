@@ -58,6 +58,36 @@ impl PairedSample {
             monotonic_ms: self.monotonic_ms,
         }
     }
+
+    /// The receiver needs the early `Instant`. For sending, keep that socket
+    /// budget but measure the wire remainder *after* the kernel reading.
+    /// Thus even with a run cap, floor(mono) + floor(until - after) <= until.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(crate) fn request_window(
+        &self,
+        timeout: Duration,
+        cap: Option<Instant>,
+    ) -> io::Result<(Instant, u64)> {
+        let wait = self
+            .instant
+            .checked_add(timeout)
+            .ok_or(refused("request timeout"))?;
+        let until = cap.map_or(wait, |limit| wait.min(limit));
+        let remaining = until
+            .checked_duration_since(Instant::now())
+            .ok_or(refused("request expired"))?;
+        let ms = u64::try_from(remaining.as_millis()).map_err(|_| refused("request overflow"))?;
+        let deadline = self
+            .monotonic_ms
+            .checked_add(ms)
+            .ok_or(refused("request deadline"))?;
+        Ok((until, deadline))
+    }
 }
 
 type Hook = Box<dyn Fn(PairedSample) + Send + Sync>;

@@ -45,6 +45,24 @@ pub(super) enum Gate<'a> {
     AfterBirth(&'a Birth),
 }
 
+// A new leaf has unlimited controls. Only the demand comes from the reviewed
+// plan. Keep the sampled usage, materialization and ancestor headroom intact.
+fn install_peak(peak: &mut Peak, limits: Limits) -> Result<(), Error> {
+    let budget =
+        crate::vm::linux_storage::native::installed::derived_budget().ok_or(Error::Invalid)?;
+    if (limits.memory, limits.pids, limits.swap) != (budget.memory, budget.pids, budget.swap) {
+        return Err(Error::Stale);
+    }
+    peak.leaf_overhead = Some(
+        budget
+            .memory
+            .checked_sub(peak.guest_bytes)
+            .ok_or(Error::Invalid)?,
+    );
+    peak.tasks = budget.pids;
+    Ok(())
+}
+
 impl<'a> Gate<'a> {
     pub(super) fn child(self) -> Option<&'a Birth> {
         match self {
@@ -368,38 +386,15 @@ pub(super) fn validate<T>(
     {
         return Err(Error::Stale);
     }
-    let resources = check(&hierarchy)?;
-    if gate.child().is_some() && resources.host.child_affinity.is_none() {
-        return Err(Error::Stale);
-    }
-    let check = ResourceCheck::new(
-        &resources.host,
-        &resources.peak,
-        resources.policy,
-        resources.recipe_ram,
-    )
-    .map_err(|_| Error::Capacity)?;
-    if resources.generation != scope.policy_generation
-        || check.limits.memory != limits.memory
-        || check.limits.tasks != limits.pids
-        || limits.swap != 0
-    {
-        return Err(Error::Stale);
-    }
-    if matches!(gate, Gate::Install) {
-        check
-            .limits
-            .install(&mut controls, identity)
-            .map_err(|_| Error::Stale)?;
-    } else {
-        check
-            .limits
-            .verify(&controls, identity)
-            .map_err(|_| Error::Stale)?;
-    }
-    check
-        .check(&controls, &hierarchy)
-        .map_err(|_| Error::Capacity)?;
+    let mut resources = check(&hierarchy)?;
+    let reserve = admit(
+        &mut resources,
+        scope.policy_generation,
+        limits,
+        gate,
+        &mut controls,
+        &hierarchy,
+    )?;
     controls.verify_path().map_err(|_| Error::Stale)?;
     let mut digest = Sha256::new();
     digest.update(resources.generation.to_le_bytes());
@@ -410,7 +405,7 @@ pub(super) fn validate<T>(
         directory: key(leaf)?,
         limits,
         ancestor_pids_reserve: limits.pids,
-        ancestor_memory_reserve: check.reserve,
+        ancestor_memory_reserve: reserve,
         cpu_policy: Some(digest.finalize().into()),
     })
 }
@@ -444,6 +439,11 @@ impl Leaf {
 
     pub(super) fn foreign(&self) -> bool {
         self.foreign.load(Ordering::Acquire)
+    }
+
+    /// The shared sticky flag, for the watchdog's attribution slot (contract 6).
+    pub(super) fn foreign_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.foreign)
     }
 
     pub(super) fn mark_foreign(&self) {
@@ -503,7 +503,11 @@ fn populated_fd(dir: &File) -> io::Result<bool> {
     }
 }
 
-fn members_fd(dir: &File, foreign: &AtomicBool, pid: Option<u32>) -> io::Result<Members> {
+pub(super) fn members_fd(
+    dir: &File,
+    foreign: &AtomicBool,
+    pid: Option<u32>,
+) -> io::Result<Members> {
     let stat = read_fd(dir, "cgroup.stat")?;
     let descendants = field(&stat, "nr_descendants")?
         .parse::<u64>()
@@ -586,6 +590,54 @@ fn classify_members(pids: &str, exact: Option<u32>) -> io::Result<Members> {
     } else {
         Ok(Members::Foreign)
     }
+}
+
+fn admit(
+    resources: &mut Resources,
+    generation: u64,
+    limits: Limits,
+    gate: Gate<'_>,
+    controls: &mut impl crate::vm::linux_test_admission::HeldControls,
+    hierarchy: &Hierarchy,
+) -> Result<u64, Error> {
+    let identity = hierarchy.scopes().last().ok_or(Error::Stale)?.directory;
+    if matches!(gate, Gate::Install)
+        && (resources.peak.leaf_overhead.is_none() || resources.peak.tasks == u64::MAX)
+    {
+        install_peak(&mut resources.peak, limits)?;
+    }
+    if gate.child().is_some() && resources.host.child_affinity.is_none() {
+        return Err(Error::Stale);
+    }
+    let check = ResourceCheck::new(
+        &resources.host,
+        &resources.peak,
+        resources.policy,
+        resources.recipe_ram,
+    )
+    .map_err(|_| Error::Capacity)?;
+    if resources.generation != generation
+        || check.limits.memory != limits.memory
+        || check.limits.tasks != limits.pids
+        || limits.swap != 0
+    {
+        return Err(Error::Stale);
+    }
+    if matches!(gate, Gate::Install) {
+        check
+            .limits
+            .install(controls, identity)
+            .map_err(|_| Error::Stale)?;
+    } else {
+        check
+            .limits
+            .verify(controls, identity)
+            .map_err(|_| Error::Stale)?;
+    }
+    check
+        .check(controls, hierarchy)
+        .map_err(|_| Error::Capacity)?;
+    Ok(check.reserve)
 }
 
 #[cfg(test)]
@@ -863,5 +915,60 @@ mod tests {
             parent_with(&root_fd, &scope, || Ok(())).unwrap_err(),
             Error::Stale
         );
+    }
+
+    #[test]
+    fn fresh_unlimited_controls_install_finite_demand_and_require_exact_readback() {
+        use crate::vm::linux_test_admission::{Control, tests::qualifier_controls};
+        let budget = crate::vm::linux_storage::native::installed::derived_budget().unwrap();
+        let limits = Limits {
+            pids: budget.pids,
+            memory: budget.memory,
+            swap: budget.swap,
+        };
+        for drift in [
+            None,
+            Some(Control::MemoryMax),
+            Some(Control::PidsMax),
+            Some(Control::SwapMax),
+        ] {
+            qualifier_controls(drift, |controls, hierarchy, host, mut peak| {
+                peak.guest_bytes = budget.memory - (256 << 20);
+                peak.leaf_overhead = None;
+                peak.tasks = u64::MAX;
+                peak.external_overhead = Some(0);
+                peak.vcpus = 1;
+                peak.cpus = crate::vm::linux_test_admission::Cpus::parse(b"0").unwrap();
+                let mut resources = Resources {
+                    generation: 1,
+                    host,
+                    recipe_ram: peak.guest_bytes,
+                    peak,
+                    policy: VmPolicy::default(),
+                };
+                let installed = admit(
+                    &mut resources,
+                    1,
+                    limits,
+                    Gate::Install,
+                    controls,
+                    hierarchy,
+                );
+                assert_eq!(installed.is_ok(), drift.is_none());
+                assert_eq!(resources.peak.tasks, 64);
+                assert_eq!(resources.peak.leaf_overhead, Some(256 << 20));
+                if drift.is_none() {
+                    admit(
+                        &mut resources,
+                        1,
+                        limits,
+                        Gate::BeforeBirth,
+                        controls,
+                        hierarchy,
+                    )
+                    .unwrap();
+                }
+            });
+        }
     }
 }

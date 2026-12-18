@@ -1,16 +1,17 @@
 //! The actor's protected qualifier provider (F-3d). Owner scope, the journal scope, resource
 //! reads, the leaf watchdog, workload observation and termination isolation are real kernel
-//! observations over the actor's held cgroup hierarchy and procfs. The writer permit, the held
-//! asset anchors and anchor reconciliation are storage-custody dependencies (F-3e) and the
-//! permit composition is F-3f; they refuse, so no qualification can run and nothing is spawned.
-//! It never sends guest Resume: the qualifier path stops at the paused child. Every path here is
-//! **unverified on real hardware**.
+//! observations over the actor's held cgroup hierarchy and procfs. The writer permit and anchor
+//! reconciliation are nested `Journal` requests, and the held assets one nested `Media` request,
+//! answered by the service's qualifier step server while a `QualifierStep` is served (ADR 0100
+//! X06 contracts 0, 3 and 4). It never sends guest Resume: the qualifier path stops at the
+//! paused child. Every path here is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use std::{
     collections::HashMap,
     fs::File,
-    io::{Read, Write},
+    io::Read,
+    os::fd::OwnedFd,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -19,7 +20,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 
 use super::super::{
-    AssetEnrollment, Birth, InstalledQualifier, Resources, WorkloadSample, leaf, process,
+    AssetEnrollment, Birth, EnrolledFile, InstalledQualifier, Resources, WatchSlot, WorkloadSample,
+    leaf, process,
 };
 use crate::vm::{
     VmPolicy,
@@ -29,14 +31,18 @@ use crate::vm::{
         native::Enrollment,
     },
     linux_cgroup_controls::{ControlFence, open_component},
-    linux_installed::{ActorCgroup, BootstrapStager, read_at, status_field},
+    linux_installed::{
+        ActorCgroup, ActorChannel, AnchorStep, AssetReply, AssetRequest, BootstrapStager,
+        StepAnswer, StepRequest, enrolled_distribution, read_at, status_field,
+    },
     linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
-    linux_kvm_worker::{Digest, Error, Owner, Plan, Scope, WorkerBinding},
+    linux_kvm_worker::{Asset, Digest, Error, Owner, Plan, Scope, WorkerBinding},
     linux_test_admission::{
         Counts, Cpus, Hierarchy, HostSample, Peak, Rate, Refusal as AdmissionRefusal,
         Result as AdmissionResult, ScopeAccounting,
         owner_custody::{InstalledIssuer, InstalledOwnerScope},
     },
+    paths::ArtifactPin,
     qemu_args::KVM_PAUSED_ARGS,
 };
 
@@ -85,6 +91,18 @@ fn number(dir: &File, name: &str) -> Result<u64, Error> {
         .map_err(|_| Error::Stale)
 }
 
+/// A cgroup v2 limit read afresh: `max` is no limit (`None`), anything else a number.
+fn limit(dir: &File, name: &str) -> Result<Option<u64>, Error> {
+    parse_limit(&read_at(dir, name).map_err(|_| Error::Stale)?)
+}
+
+fn parse_limit(text: &str) -> Result<Option<u64>, Error> {
+    match text.trim() {
+        "max" => Ok(None),
+        value => value.parse().map(Some).map_err(|_| Error::Stale),
+    }
+}
+
 fn child_status(birth: &Birth) -> Result<String, Error> {
     let file =
         process::held(birth.directory(), "status", OFlags::RDONLY).map_err(|_| Error::Stale)?;
@@ -124,9 +142,9 @@ fn host_token() -> Result<[u8; 16], Error> {
     (host != [0; 16]).then_some(host).ok_or(Error::Stale)
 }
 
-/// Kills every member of a held leaf at `deadline` through its own `cgroup.kill`. A removed
-/// leaf has no `cgroup.kill` to open, so a settled attempt is never signalled.
-fn watch_leaf(leaf: &File, deadline: std::time::Instant) {
+/// Sleeps until `deadline`, then runs the slot's deadline sequence against the held leaf
+/// (contract 6). A settled attempt is never sampled or signalled.
+fn watch_leaf(leaf: &File, slot: &WatchSlot, deadline: std::time::Instant) {
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -134,21 +152,7 @@ fn watch_leaf(leaf: &File, deadline: std::time::Instant) {
         }
         std::thread::sleep(deadline - now);
     }
-    let kill = rfs::openat(
-        leaf,
-        "cgroup.kill",
-        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    );
-    if let Ok(kill) = kill {
-        let _ = File::from(kill).write_all(b"1");
-    }
-}
-
-/// The child's BIOS observation: still being read, or consumed (`None` when it has no BIOS).
-enum Bios {
-    Pending,
-    Consumed(Option<ObjectId>),
+    slot.fire(leaf);
 }
 
 /// The actor's protected qualifier provider.
@@ -156,21 +160,78 @@ pub(in crate::vm) struct ActorQualifier {
     issuer: Arc<InstalledIssuer>,
     stager: Arc<dyn BootstrapStager>,
     cgroup: Option<Arc<ActorCgroup>>,
+    channel: ActorChannel,
     digests: Mutex<HashMap<(u64, u64, u64), Digest>>,
 }
 
 impl ActorQualifier {
-    /// Without the held cgroup hierarchy every kernel read refuses.
+    pub(in crate::vm) fn receive_assets(
+        channel: &ActorChannel,
+        plan: &Plan,
+    ) -> Result<AssetEnrollment, Error> {
+        let body = serde_json::to_vec(&AssetRequest {
+            attempt: plan.attempt,
+        })
+        .map_err(|_| Error::Invalid)?;
+        let (reply, rights) = channel.qualifier_media(body).map_err(|_| Error::Stale)?;
+        let reply: AssetReply = serde_json::from_slice(&reply).map_err(|_| Error::Stale)?;
+        let [qemu, bios, bootstrap]: [OwnedFd; 3] = rights.try_into().map_err(|_| Error::Stale)?;
+        if reply.attempt != plan.attempt {
+            return Err(Error::Stale);
+        }
+        for (fd, expected) in [(&qemu, plan.qemu.file), (&bios, plan.bios.file)] {
+            let stat = rfs::fstat(fd).map_err(|_| Error::Stale)?;
+            if (stat.st_dev, stat.st_ino) != (expected.device, expected.inode) {
+                return Err(Error::Stale);
+            }
+        }
+        let distribution = enrolled_distribution(reply.distribution).ok_or(Error::Stale)?;
+        Ok(AssetEnrollment {
+            qemu: enrolled(qemu, pinned(plan.qemu), plan.qemu.verity_sha256),
+            bios: enrolled(bios, pinned(plan.bios), plan.bios.verity_sha256),
+            bootstrap: enrolled(
+                bootstrap,
+                ArtifactPin {
+                    size: reply.bootstrap_length,
+                    sha256: reply.bootstrap_closure,
+                },
+                reply.bootstrap_verity_sha256,
+            ),
+            bootstrap_closure: reply.bootstrap_closure,
+            qemu_closure: reply.qemu_closure,
+            runtime_generation: reply.enrollment_generation,
+            firmware_generation: reply.enrollment_generation,
+            distribution,
+        })
+    }
+
+    /// Without the held cgroup hierarchy every kernel read refuses. `channel` carries the
+    /// nested requests the service's qualifier step server answers.
     pub(in crate::vm) fn new(
         issuer: Arc<InstalledIssuer>,
         stager: Arc<dyn BootstrapStager>,
         cgroup: Option<Arc<ActorCgroup>>,
+        channel: ActorChannel,
     ) -> Self {
         Self {
             issuer,
             stager,
             cgroup,
+            channel,
             digests: Mutex::default(),
+        }
+    }
+
+    /// One byte-only nested `Journal` request; anything but `Granted` refuses.
+    fn ask(&self, request: &StepRequest) -> Result<(), Error> {
+        let body = serde_json::to_vec(request).map_err(|_| Error::Invalid)?;
+        let reply = self
+            .channel
+            .journal(None, body, &[])
+            .map_err(|_| Error::Stale)?;
+        match serde_json::from_slice(&reply) {
+            Ok(StepAnswer::Granted) => Ok(()),
+            _ => Err(Error::Stale),
         }
     }
 
@@ -205,45 +266,78 @@ impl ActorQualifier {
         Ok(digest)
     }
 
-    /// For QEMU, the BIOS on fd 3 has been read to its end (pending until then); for the
-    /// bootstrap helper there is no BIOS observation.
-    fn consumed_bios(birth: &Birth) -> Result<Bios, Error> {
-        let cmdline = process::held(birth.directory(), "cmdline", OFlags::RDONLY)
-            .map_err(|_| Error::Stale)?;
-        let mut argv0 = Vec::new();
-        cmdline
-            .take(256)
-            .read_to_end(&mut argv0)
-            .map_err(|_| Error::Stale)?;
-        if argv0.split(|b| *b == 0).next() != Some(QEMU_ARGV0) {
-            return Ok(Bios::Consumed(None));
-        }
-        let bios =
-            process::held(birth.directory(), "fd/3", OFlags::RDONLY).map_err(|_| Error::Stale)?;
-        let st = rfs::fstat(&bios).map_err(|_| Error::Stale)?;
-        let info = process::held(birth.directory(), "fdinfo/3", OFlags::RDONLY)
-            .map_err(|_| Error::Stale)?;
-        let info = process::read_text(info, 4096).map_err(|_| Error::Stale)?;
-        let pos: i64 = status_field(&info, "pos:")
-            .and_then(|p| p.parse().ok())
-            .ok_or(Error::Stale)?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_size <= 0 {
-            return Err(Error::Stale);
-        }
-        if pos < st.st_size {
-            return Ok(Bios::Pending);
-        }
-        Ok(Bios::Consumed(Some(
-            birth.object("fd/3").map_err(|_| Error::Stale)?,
-        )))
+    #[cfg(test)]
+    pub(in crate::vm) fn check_bios_fixture(proc_dir: &File, pinned: &File) -> bool {
+        use std::os::fd::AsFd;
+        let Ok(expected) = object_id(pinned.as_fd()) else {
+            return false;
+        };
+        let Ok(fd) = process::held(proc_dir, "fd/3", OFlags::PATH) else {
+            return false;
+        };
+        super::super::bios_matches(
+            expected,
+            object_id(fd.as_fd()).ok(),
+            bios_witness(proc_dir).ok().flatten(),
+        )
+    }
+
+    /// For QEMU, the `O_PATH` identity of the regular file installed as fd 3, which the
+    /// supervisor requires to equal the held SeaBIOS before and after the QMP `prelaunch`
+    /// report (ADR 0100 X06 contract 7); for the bootstrap helper there is no BIOS observation.
+    /// No `fdinfo` offset is read: QEMU's `-bios /proc/self/fd/3` opens a new description.
+    fn consumed_bios(birth: &Birth) -> Result<Option<ObjectId>, Error> {
+        bios_witness(birth.directory())
+    }
+}
+
+/// The contract 7 witness over a held proc directory: `None` unless argv0 is the reviewed QEMU;
+/// otherwise fd 3 must be a non-empty regular file, and its identity is taken from the very
+/// `O_PATH` handle that was checked.
+fn bios_witness(dir: &File) -> Result<Option<ObjectId>, Error> {
+    let cmdline = process::held(dir, "cmdline", OFlags::RDONLY).map_err(|_| Error::Stale)?;
+    let mut argv0 = Vec::new();
+    cmdline
+        .take(256)
+        .read_to_end(&mut argv0)
+        .map_err(|_| Error::Stale)?;
+    if argv0.split(|b| *b == 0).next() != Some(QEMU_ARGV0) {
+        return Ok(None);
+    }
+    let bios = process::held(dir, "fd/3", OFlags::PATH).map_err(|_| Error::Stale)?;
+    let st = rfs::fstat(&bios).map_err(|_| Error::Stale)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_size <= 0 {
+        return Err(Error::Stale);
+    }
+    object_id(rustix::fd::AsFd::as_fd(&bios))
+        .map(Some)
+        .map_err(|_| Error::Stale)
+}
+
+/// One enrolled descriptor from the asset reply with the pin it must match.
+fn enrolled(fd: OwnedFd, pin: ArtifactPin, verity_sha256: Digest) -> EnrolledFile {
+    EnrolledFile {
+        file: File::from(fd),
+        pin,
+        verity_sha256,
+    }
+}
+
+fn pinned(asset: Asset) -> ArtifactPin {
+    ArtifactPin {
+        size: asset.size,
+        sha256: asset.sha256,
     }
 }
 
 impl ControlFence for ActorQualifier {
     type Permit<'a> = ();
-    /// The writer permit is composed from the installed storage writer custody (F-3e/F-3f).
+    /// The X05 writer permit as one nested `permit` request, answered under the service's
+    /// turnover guard (ADR 0100 X06 contract 3). Any refusal is `GateClosed`. The permit
+    /// carries no handle, lock or descriptor.
     fn permit(&self) -> AdmissionResult<()> {
-        Err(AdmissionRefusal::GateClosed)
+        self.ask(&StepRequest::Permit)
+            .map_err(|_| AdmissionRefusal::GateClosed)
     }
 }
 
@@ -307,7 +401,7 @@ impl InstalledQualifier for ActorQualifier {
             bytes: number(&leaf, "memory.current")?,
             tasks: number(&leaf, "pids.current")?,
         };
-        let memory_max = number(&leaf, "memory.max")?;
+        let memory_max = limit(&leaf, "memory.max")?;
         let leaf_id = hierarchy.scopes().last().ok_or(Error::Stale)?.directory;
         let accounting = hierarchy
             .scopes()
@@ -347,9 +441,9 @@ impl InstalledQualifier for ActorQualifier {
                 vcpus,
                 cpus: cpus(first)?,
                 guest_bytes,
-                leaf_overhead: memory_max.checked_sub(guest_bytes),
+                leaf_overhead: memory_max.and_then(|max| max.checked_sub(guest_bytes)),
                 external_overhead: Some(0),
-                tasks: number(&leaf, "pids.max")?,
+                tasks: limit(&leaf, "pids.max")?.unwrap_or(u64::MAX),
                 disk_bytes: 0,
                 inodes: 0,
             },
@@ -358,9 +452,12 @@ impl InstalledQualifier for ActorQualifier {
         })
     }
 
-    /// Asset anchors come from the installed storage custody (F-3e).
-    fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
-        Err(Error::Invalid)
+    /// One nested `Media` request naming the step's attempt; the one reply carries QEMU,
+    /// SeaBIOS and the bootstrap, in that order, with their closures, the enrollment
+    /// generation and the distribution (ADR 0100 X06 contract 0). `pin_assets` then checks
+    /// every descriptor against the plan and the reply's bootstrap pin.
+    fn assets(&self, plan: &Plan) -> Result<AssetEnrollment, Error> {
+        Self::receive_assets(&self.channel, plan)
     }
 
     /// Stages the one-use record for the child end's `SO_COOKIE` before `clone3`; the staged
@@ -380,14 +477,24 @@ impl InstalledQualifier for ActorQualifier {
             .map_err(|_| Error::Invalid)
     }
 
-    /// An independent thread holding its own leaf descriptor kills the leaf at `deadline`. If
-    /// the actor dies the manager stops the unit, and the leaf dies with it.
-    fn arm_watchdog(&self, _: WorkerBinding, leaf: &File, deadline: Instant) -> Result<(), Error> {
+    /// An independent thread holding its own leaf descriptor and the attempt's attribution
+    /// slot runs the contract 6 deadline sequence at `deadline`. It dies with the actor; the
+    /// service's retirement teardown then reaps the whole `actor/` subtree.
+    fn arm_watchdog(
+        &self,
+        binding: WorkerBinding,
+        leaf: &File,
+        slot: Arc<WatchSlot>,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        if slot.attempt() != binding.attempt {
+            return Err(Error::Invalid);
+        }
         let held = leaf.try_clone().map_err(|_| Error::Stale)?;
         let deadline = deadline.into_std();
         std::thread::Builder::new()
             .name("arx-qualifier-watchdog".into())
-            .spawn(move || watch_leaf(&held, deadline))
+            .spawn(move || watch_leaf(&held, &slot, deadline))
             .map(drop)
             .map_err(|_| Error::Stale)
     }
@@ -395,9 +502,7 @@ impl InstalledQualifier for ActorQualifier {
     /// The live original child's image digest, its BIOS consumption and its seccomp filter
     /// stack relative to the actor's.
     fn observe_workload(&self, birth: &Birth) -> Result<Option<WorkloadSample>, Error> {
-        let Bios::Consumed(consumed_bios) = Self::consumed_bios(birth)? else {
-            return Ok(None);
-        };
+        let consumed_bios = Self::consumed_bios(birth)?;
         let loaded_closure = self.image_digest(birth)?;
         let filters = |status: &str| -> Result<u32, Error> {
             status_field(status, "Seccomp_filters:")
@@ -424,12 +529,36 @@ impl InstalledQualifier for ActorQualifier {
         })
     }
 
-    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
-        Err(Error::Invalid)
+    /// One nested `reconcile` request under the outer `Reconcile` step (contract 4).
+    fn reconcile_anchors(
+        &self,
+        original: &Scope,
+        current: &Scope,
+        plan: &Plan,
+        holds_none: bool,
+    ) -> Result<(), Error> {
+        self.ask(&StepRequest::Reconcile(AnchorStep {
+            original: original.clone(),
+            current: current.clone(),
+            plan: plan.clone(),
+            holds_none,
+        }))
     }
 
-    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
-        Err(Error::Invalid)
+    /// One nested `release` request, sent after both copies are closed and `Current` cleared.
+    fn release_anchors(
+        &self,
+        original: &Scope,
+        current: &Scope,
+        plan: &Plan,
+        holds_none: bool,
+    ) -> Result<(), Error> {
+        self.ask(&StepRequest::Release(AnchorStep {
+            original: original.clone(),
+            current: current.clone(),
+            plan: plan.clone(),
+            holds_none,
+        }))
     }
 }
 

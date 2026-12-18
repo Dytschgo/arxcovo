@@ -8,9 +8,8 @@ use crate::service::linux_test_installed::{
     peer::wire::PeerStream,
     protocol::{Binding, Role},
 };
-use crate::vm::linux_kvm_worker::{Error as WorkerError, JournalAuthority};
 use lane::{control_reply, link_up};
-use std::{io::Read, path::Path, sync::atomic::AtomicUsize};
+use std::io::Read;
 
 #[test]
 fn revoke_ack_wire_is_strict_little_endian() {
@@ -287,111 +286,6 @@ fn rights_on_any_but_the_first_byte_refuse() {
     a.send_with(&frame, &[x.as_fd()]).unwrap();
     let (_, fds) = recv_frame(&mut b).unwrap();
     assert_eq!(fds.len(), 1, "rights on byte 1");
-}
-
-/// A qualifier journal permit that always refuses.
-struct RefusedPermit;
-
-impl JournalAuthority for RefusedPermit {
-    type Permit<'a> = ();
-    fn journal_permit(&self, _: &Path) -> Result<(), WorkerError> {
-        Err(WorkerError::Invalid)
-    }
-}
-
-/// An actor session that answers nothing; a refused journal permit never reaches it.
-struct SilentActor;
-
-impl ActorRpc for SilentActor {
-    fn call(
-        &self,
-        _: Verb,
-        _: Scope,
-        _: Vec<u8>,
-        _: Duration,
-        _: Option<&dyn JournalServer>,
-    ) -> anyhow::Result<(Verb, Vec<u8>)> {
-        anyhow::bail!("no actor")
-    }
-    fn control(
-        &self,
-        _: Verb,
-        _: Scope,
-        _: Vec<u8>,
-        _: Duration,
-    ) -> anyhow::Result<(Verb, Vec<u8>)> {
-        anyhow::bail!("no actor")
-    }
-    fn alive(&self) -> bool {
-        false
-    }
-}
-
-#[test]
-fn a_retried_qualification_opens_a_fresh_journal_permit_each_time() {
-    let opened = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&opened);
-    let inputs = QualifierInputs::new(
-        move || {
-            count.fetch_add(1, Ordering::SeqCst);
-            RefusedPermit
-        },
-        || Err(WorkerError::Invalid),
-    );
-    let rpc: Arc<dyn ActorRpc> = Arc::new(SilentActor);
-    let cutoff = tokio::time::Instant::now() + Duration::from_secs(1);
-    for attempt in 1..=2 {
-        let retry = Some(inputs.clone());
-        let err = qualify_installed(&rpc, Scope::default(), Path::new("/"), cutoff, retry);
-        let err = err.unwrap_err().to_string();
-        assert_eq!(
-            err, "installed qualification refused: Invalid",
-            "attempt {attempt}"
-        );
-        assert_eq!(opened.load(Ordering::SeqCst), attempt);
-    }
-}
-
-/// Producer custody whose permit opens (counted) and whose plan is malformed.
-struct Custody(AtomicUsize, bool);
-
-impl QualifierCustody for Custody {
-    fn journal_permit(&self, _: &Path) -> anyhow::Result<()> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        anyhow::ensure!(self.1, "writer lease lost");
-        Ok(())
-    }
-    fn plan(&self) -> anyhow::Result<Vec<u8>> {
-        Ok(b"{\"not\":\"a plan\"}".to_vec())
-    }
-}
-
-#[test]
-fn producer_custody_permit_is_consulted_per_attempt_and_bad_plans_refuse() {
-    let rpc: Arc<dyn ActorRpc> = Arc::new(SilentActor);
-    let cutoff = tokio::time::Instant::now() + Duration::from_secs(1);
-    let dir = tempfile::tempdir().unwrap();
-    for granted in [false, true] {
-        let custody = Arc::new(Custody(AtomicUsize::new(0), granted));
-        let inputs = QualifierInputs::from_custody(custody.clone());
-        for attempt in 1..=2 {
-            let run = Some(inputs.clone());
-            let err = qualify_installed(&rpc, Scope::default(), dir.path(), cutoff, run)
-                .unwrap_err()
-                .to_string();
-            // A lost lease refuses at the permit; a granted one still refuses the bad plan
-            // (or the absent actor) without any effect.
-            assert!(err.starts_with("installed qualification refused"), "{err}");
-            if !granted {
-                assert_eq!(err, "installed qualification refused: Invalid");
-            }
-            assert_eq!(
-                custody.0.load(Ordering::SeqCst),
-                attempt,
-                "granted={granted}"
-            );
-        }
-    }
 }
 
 #[test]

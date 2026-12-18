@@ -23,7 +23,6 @@ const WRITER: [u8; 32] = [10; 32];
 #[derive(Default)]
 struct Calls {
     rpc: AtomicUsize,
-    qualification: AtomicUsize,
 }
 
 impl ActorRpc for Calls {
@@ -44,17 +43,6 @@ impl ActorRpc for Calls {
     fn control(&self, _: Verb, _: Scope, _: Vec<u8>, _: Duration) -> Result<(Verb, Vec<u8>)> {
         self.rpc.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("unexpected control call")
-    }
-}
-
-impl QualifierCustody for Calls {
-    fn journal_permit(&self, _: &Path) -> Result<()> {
-        self.qualification.fetch_add(1, Ordering::SeqCst);
-        anyhow::bail!("unexpected permit")
-    }
-    fn plan(&self) -> Result<Vec<u8>> {
-        self.qualification.fetch_add(1, Ordering::SeqCst);
-        anyhow::bail!("unexpected qualification")
     }
 }
 
@@ -105,7 +93,7 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
     let calls = Arc::<Calls>::default();
     let slot = Arc::default();
     let effects = staged(&calls, &slot);
-    let refresh = || P3::refresh(&effects, journal(), calls.clone());
+    let refresh = || P3::refresh(&effects, journal(), QualifierHandle::refusing());
     // Hashing the debug test image can outlast the real five-second issuer-ready
     // proof. Refresh locally before each opening, then bind inside the timed join.
     let p3 = refresh().unwrap();
@@ -139,8 +127,11 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
                 ..expected
             }
     );
-    assert_eq!(calls.rpc.load(Ordering::SeqCst), 0);
-    assert_eq!(calls.qualification.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        calls.rpc.load(Ordering::SeqCst),
+        0,
+        "no actor call, so no qualification"
+    );
     assert!(slot.alive() && effects.custody_ready());
     assert!(effects.listener.lock().unwrap().is_some());
     assert!(effects.qualifier.lock().unwrap().is_some());
@@ -148,6 +139,7 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
     assert!(!grants.closing() && !stop.load(Ordering::SeqCst));
     assert!(!retired.load(Ordering::SeqCst));
     actor.close();
+    assert!(!effects.custody_ready());
     effects.retire_route().unwrap();
     finish_actor();
     assert!(retired.load(Ordering::SeqCst) && grants.closing() && stop.load(Ordering::SeqCst));
@@ -193,7 +185,7 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
                     s,
                     P3 {
                         journal: journal(),
-                        qualifier: calls.clone(),
+                        qualifier: QualifierHandle::refusing(),
                         admission: LiveWitnesses {
                             writer_identity: WRITER,
                             ..first()
@@ -209,7 +201,9 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
             "actor session lock" => poison(&effects.session),
             "qualifier lock" => poison(&effects.qualifier),
             "admission cache lock" => poison(&effects.last_good),
-            "actor route already bound" => slot.bind_after(calls.clone(), || Ok(())).unwrap(),
+            "actor route already bound" => {
+                slot.bind_after(calls.clone(), || Ok(()), || {}).unwrap()
+            }
             "route journal already bound" => effects.live.bind_route_journal(journal()).unwrap(),
             _ => {}
         }
@@ -318,4 +312,204 @@ fn assert_empty(effects: &NativeInstalledEffects) {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_none()
     );
+}
+
+#[test]
+fn p3_hold_refuses_bad_closure_before_slot_or_admission_publication() {
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    let calls = Arc::<Calls>::default();
+    let slot = Arc::default();
+    let effects = staged(&calls, &slot);
+    let original = effects.revocation_witnesses();
+    let tmp = private_temp();
+    let retired = Arc::default();
+    let result = join_for_publication(tmp.path(), Arc::clone(&retired), false, |session| {
+        let handle = InstalledStorageCustody::bad_closure_fixture()?;
+        Witnessed::of(session, P3::refresh(&effects, journal(), handle)?)
+    });
+    let error = result.err().expect("closure mismatch");
+    assert!(format!("{error:#}").contains("closure"), "{error:#}");
+    assert!(retired.load(Ordering::SeqCst));
+    assert!(!slot.is_bound() && !effects.custody_ready());
+    assert!(effects.revocation_witnesses() == original);
+    assert_empty(&effects);
+}
+
+#[test]
+fn final_recovery_reader_outlives_slot_publication_with_a_waiting_successor() {
+    // Tuple fields drop in order. The slot must already be observable when
+    // this probe drops, immediately before the real recovery reader.
+    struct Probe<'a>(&'a ActorSlot, &'a std::thread::JoinHandle<()>);
+    impl Drop for Probe<'_> {
+        fn drop(&mut self) {
+            assert!(self.0.is_bound());
+            assert!(!self.1.is_finished());
+        }
+    }
+
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    InstalledStorageCustody::with_qualifier(None, |dir, handle, custody, _, _| {
+        let slot = Arc::default();
+        let mut effects = staged(&Arc::default(), &slot);
+        effects.qualifier_dir = dir.to_owned();
+        let tmp = private_temp();
+        let (route, joined, finish) =
+            join_for_publication(tmp.path(), Arc::default(), false, |session| {
+                Witnessed::of(
+                    session,
+                    P3 {
+                        journal: journal(),
+                        qualifier: handle,
+                        admission: LiveWitnesses {
+                            writer_identity: WRITER,
+                            ..first()
+                        },
+                    },
+                )
+            })
+            .unwrap();
+        let actor = Arc::clone(&joined.session);
+        let recovery = recover_qualifier(&effects, custody, &joined).unwrap();
+        let successor = std::cell::OnceCell::new();
+        publish(
+            &effects,
+            &slot,
+            route,
+            joined,
+            |_| Ok(()),
+            |parts| {
+                let guard = recovery.publication(&*parts.0)?;
+                let waiting = successor.get_or_init(|| custody.queue_qualifier_successor());
+                Ok((Probe(&slot, waiting), guard))
+            },
+        )
+        .unwrap();
+        successor.into_inner().unwrap().join().unwrap();
+        assert!(slot.is_bound() && actor.alive());
+        assert!(recovery.publication(&*actor).is_err());
+        actor.close();
+        effects.retire_route().unwrap();
+        finish();
+    });
+}
+
+#[test]
+fn cancellation_after_heartbeat_refuses_publication_with_a_live_actor() {
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    InstalledStorageCustody::with_qualifier(None, |dir, handle, custody, _, _| {
+        let slot = Arc::default();
+        let mut effects = staged(&Arc::default(), &slot);
+        effects.qualifier_dir = dir.to_owned();
+        let tmp = private_temp();
+        let retired = Arc::<AtomicBool>::default();
+        let (route, joined, finish) =
+            join_for_publication(tmp.path(), retired.clone(), false, |session| {
+                Witnessed::of(
+                    session,
+                    P3 {
+                        journal: journal(),
+                        qualifier: handle,
+                        admission: LiveWitnesses {
+                            writer_identity: WRITER,
+                            ..first()
+                        },
+                    },
+                )
+            })
+            .unwrap();
+        let recovery = recover_qualifier(&effects, custody, &joined).unwrap();
+        let opening_stop = AtomicBool::new(false);
+        let mut started = None;
+        let error = publish(
+            &effects,
+            &slot,
+            route,
+            joined,
+            |_| {
+                assert!(!opening_stop.load(Ordering::SeqCst));
+                Ok(())
+            },
+            |parts| {
+                heartbeat(parts)?;
+                started = Some(parts.clone());
+                opening_stop.store(true, Ordering::SeqCst);
+                assert!(parts.0.alive());
+                publication_after_heartbeat(parts, &recovery, &opening_stop)
+            },
+        )
+        .unwrap_err();
+        finish();
+        assert_eq!(error.to_string(), "opening stopped");
+        let (actor, grants, stop) = started.unwrap();
+        assert!(stop.load(Ordering::SeqCst) && grants.closing() && !actor.alive());
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(!slot.is_bound() && !effects.live.custody_bound());
+        assert_empty(&effects);
+    });
+}
+
+#[test]
+fn a_short_staged_budget_expiring_between_recovery_and_final_bind_retires_the_join() {
+    use crate::service::linux_test_installed::witness::{DeploymentFacts, DeploymentRecord};
+    struct Short;
+    impl DeploymentFacts for Short {
+        fn current(&self, db: Option<&rusqlite::Connection>) -> Result<DeploymentRecord> {
+            Facts(WRITER).current(db)
+        }
+        fn qualify_budget(&self) -> Option<Duration> {
+            Some(Duration::from_millis(300))
+        }
+    }
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    InstalledStorageCustody::with_qualifier(None, |dir, handle, custody, _, _| {
+        let calls = Arc::<Calls>::default();
+        let slot = Arc::default();
+        let mut effects = staged(&calls, &slot);
+        effects.deployment = Arc::new(Short);
+        effects.qualifier_dir = dir.to_owned();
+        let original = effects.revocation_witnesses();
+        let tmp = private_temp();
+        let retired = Arc::<AtomicBool>::default();
+        let (route, joined, finish) =
+            join_for_publication(tmp.path(), retired.clone(), false, |session| {
+                Witnessed::of(
+                    session,
+                    P3 {
+                        journal: journal(),
+                        qualifier: handle,
+                        admission: LiveWitnesses {
+                            writer_identity: WRITER,
+                            ..first()
+                        },
+                    },
+                )
+            })
+            .unwrap();
+        let recovery = recover_qualifier(&effects, custody, &joined).unwrap();
+        let result = publish(
+            &effects,
+            &slot,
+            route,
+            joined,
+            |_| {
+                std::thread::sleep(Duration::from_millis(310));
+                Ok(())
+            },
+            |parts| recovery.publication(&*parts.0),
+        );
+        finish();
+        assert!(result.is_err_and(|error| error.to_string().contains("Stale")));
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(!slot.is_bound() && !effects.custody_ready());
+        assert!(effects.revocation_witnesses() == original);
+        assert_empty(&effects);
+    });
 }

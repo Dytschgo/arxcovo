@@ -106,6 +106,9 @@ fn apply_migrations(tx: &rusqlite::Transaction<'_>, version: u32) -> Result<()> 
     if version < 24 {
         tx.execute_batch(linux_test::MIGRATE_V24)?;
     }
+    if version < 25 {
+        tx.execute_batch(linux_test::MIGRATE_V25)?;
+    }
     Ok(())
 }
 
@@ -432,6 +435,31 @@ impl VmStore {
         let result = run(&tx)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Acquire the exclusive `SQLite` lock before the caller checks its cutoff.
+    /// In rollback journal mode this moves the wait for readers ahead of the write.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn transact_exclusive<T>(
+        &self,
+        run: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut db = self.transaction_connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let result = run(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_test_busy_handler(&self, callback: Option<fn(i32) -> bool>) -> Result<()> {
+        let db = self.transaction_connection()?;
+        if let Some(handler) = callback {
+            db.busy_handler(Some(handler))?;
+        } else {
+            db.busy_timeout(Duration::from_millis(250))?;
+        }
+        Ok(())
     }
 
     /// Execute a `SQLite` IMMEDIATE transaction while holding the caller-supplied

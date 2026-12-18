@@ -12,6 +12,7 @@ mod grant_cell;
 pub(super) mod p1;
 mod qualification;
 mod settlement;
+mod turnover_gate;
 
 #[test]
 fn gated_acquire_preserves_epoch_for_every_open_phase_including_quarantine() {

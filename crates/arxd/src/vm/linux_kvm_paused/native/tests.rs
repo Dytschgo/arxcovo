@@ -29,13 +29,19 @@ impl InstalledQualifier for AbsentProvider {
     fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
         Err(Error::Invalid)
     }
-    fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
+    fn assets(&self, _: &Plan) -> Result<AssetEnrollment, Error> {
         Err(Error::Invalid)
     }
     fn stage_bootstrap(&self, _: Enrollment) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
+    fn arm_watchdog(
+        &self,
+        _: WorkerBinding,
+        _: &File,
+        _: Arc<WatchSlot>,
+        _: Instant,
+    ) -> Result<(), Error> {
         Err(Error::Invalid)
     }
     fn observe_workload(&self, _: &Birth) -> Result<Option<WorkloadSample>, Error> {
@@ -44,10 +50,10 @@ impl InstalledQualifier for AbsentProvider {
     fn termination_isolated(&self, _: &Birth) -> bool {
         false
     }
-    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan, _: bool) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan, _: bool) -> Result<(), Error> {
         Err(Error::Invalid)
     }
 }
@@ -424,6 +430,7 @@ fn fixture_assets(plan: Plan) -> Assets {
         qemu_closure: [2; 32],
         distribution: crate::vm::qemu_distribution::test_linux_distribution(),
         plan,
+        copy: Arc::new(()),
     }
 }
 
@@ -536,6 +543,7 @@ fn observed_actor_scope(
 
 struct PermittedProvider {
     permits: std::sync::atomic::AtomicUsize,
+    release: Option<ReleaseFixture>,
     scope: Scope,
     owner: InstalledOwnerScope,
 }
@@ -559,13 +567,19 @@ impl InstalledQualifier for PermittedProvider {
     fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
         Err(Error::Invalid)
     }
-    fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
+    fn assets(&self, _: &Plan) -> Result<AssetEnrollment, Error> {
         Err(Error::Invalid)
     }
     fn stage_bootstrap(&self, _: Enrollment) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
+    fn arm_watchdog(
+        &self,
+        _: WorkerBinding,
+        _: &File,
+        _: Arc<WatchSlot>,
+        _: Instant,
+    ) -> Result<(), Error> {
         Err(Error::Invalid)
     }
     fn observe_workload(&self, _: &Birth) -> Result<Option<WorkloadSample>, Error> {
@@ -574,11 +588,33 @@ impl InstalledQualifier for PermittedProvider {
     fn termination_isolated(&self, _: &Birth) -> bool {
         false
     }
-    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan, _: bool) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
-        Err(Error::Invalid)
+    fn release_anchors(
+        &self,
+        original: &Scope,
+        current: &Scope,
+        plan: &Plan,
+        holds_none: bool,
+    ) -> Result<(), Error> {
+        let release = self.release.as_ref().ok_or(Error::Invalid)?;
+        assert_eq!(release.copy.upgrade().is_none(), holds_none);
+        let peer = release.peer.lock().unwrap();
+        release
+            .custody
+            .release_anchors(
+                original,
+                current,
+                plan,
+                crate::vm::linux_installed::AnchorRoute::Step {
+                    peer: *peer,
+                    holds_none,
+                    open_replay: false,
+                },
+                HostInstant::now() + Duration::from_secs(5),
+            )
+            .map_err(|_| Error::Stale)
     }
 }
 
@@ -616,6 +652,7 @@ async fn inconsistent_unit_and_non_root_cgroup_leave_candidate_parent_untouched(
     let mut matching_host = NativeQualifierHost::new(
         PermittedProvider {
             permits: AtomicUsize::new(0),
+            release: None,
             scope: matching_raw,
             owner: matching_owner,
         },
@@ -648,6 +685,7 @@ async fn inconsistent_unit_and_non_root_cgroup_leave_candidate_parent_untouched(
     let mut mismatched_host = NativeQualifierHost::new(
         PermittedProvider {
             permits: AtomicUsize::new(0),
+            release: None,
             scope: mismatched_raw,
             owner: mismatched_owner,
         },
@@ -723,6 +761,11 @@ async fn quarantine_retirement_waits_for_observer_completion_before_freeing_slot
         receipt: Some(receipt),
         wait_done,
         go_sent: true,
+        watch: WatchSlot::new(
+            attempt,
+            File::open("/proc").unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        ),
     }));
 
     // Synchronously calling retire_quarantined aborts the observer task, but
@@ -754,4 +797,209 @@ async fn quarantine_retirement_waits_for_observer_completion_before_freeing_slot
     assert!(host.ready_for_start());
     assert!(matches!(host.process, Process::Empty));
     assert!(host.foreign_leaves.is_empty());
+}
+
+struct ReleaseFixture {
+    custody: Arc<dyn crate::vm::linux_installed::QualifierCustody>,
+    peer: std::sync::Mutex<Option<crate::vm::linux_installed::Peer>>,
+    copy: Weak<()>,
+}
+
+fn observer_host(
+    runtime: &tokio::runtime::Runtime,
+    root: &Path,
+    plan: &Plan,
+    worker: Option<Observation>,
+) -> (NativeQualifierHost<PermittedProvider>, Assets) {
+    let attempt = plan.attempt;
+    let mut child = Child::for_wait_test(
+        attempt.0,
+        std::process::Command::new("/bin/true").spawn().unwrap(),
+    );
+    let key = test_key(&child);
+    let mut cached = None;
+    let mut wait_done = false;
+    let until = HostInstant::now() + Duration::from_secs(3);
+    let receipt = loop {
+        match reap_child(&mut child, key, &mut cached, &mut wait_done) {
+            Wait::Consumed(reap) => break reap,
+            Wait::Pending if HostInstant::now() < until => thread::yield_now(),
+            _ => panic!("fixture reap"),
+        }
+    };
+    let mut base = host(runtime.handle(), root);
+    let leaf = fixture_leaf(&mut base, root, attempt, false);
+    let mut actor = NativeQualifierHost::new(
+        PermittedProvider {
+            permits: std::sync::atomic::AtomicUsize::new(0),
+            release: None,
+            scope: leaf.scope.journal.clone(),
+            owner: leaf.scope.owner,
+        },
+        File::open(root).unwrap(),
+        File::open("/proc").unwrap(),
+        OpenOptions::new().write(true).open("/dev/null").unwrap(),
+        runtime.handle().clone(),
+    )
+    .unwrap();
+    actor.fixture_scope = Some(leaf.scope.clone());
+    let assets = fixture_assets(plan.clone());
+    actor.copies.insert(attempt.0, Arc::downgrade(&assets.copy));
+    actor.process = Process::Child(Box::new(Current {
+        child,
+        birth: None,
+        cutoff: Instant::now() + Duration::from_secs(5),
+        watch: WatchSlot::new(attempt, File::open("/proc").unwrap(), leaf.foreign_flag()),
+        leaf,
+        binding: plan.binding(),
+        assets: assets.duplicate().unwrap(),
+        bootstrap: Bootstrap::Closed,
+        stdio: None,
+        worker,
+        cancel: Shutdown::default(),
+        receipt: Some(receipt),
+        wait_done,
+        go_sent: true,
+    }));
+    (actor, assets)
+}
+
+#[test]
+fn release_drops_both_live_copies_and_current_before_the_custody_decision() {
+    use crate::vm::{
+        linux_installed::Peer, linux_storage::native::installed::InstalledStorageCustody,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    InstalledStorageCustody::with_qualifier(None, |dir, handle, custody, _, _| {
+        for extra in [false, true] {
+            let active = handle.0.plan().unwrap();
+            let plan: Plan = serde_json::from_slice(&active.json).unwrap();
+            let (mut actor, assets) = observer_host(&runtime, dir, &plan, None);
+            let scope = actor.attest_scope().unwrap();
+            let peer = Peer {
+                registration: [0xe3; 16],
+                generation: 43,
+            };
+            drop(
+                handle
+                    .0
+                    .qualifier_assets(
+                        plan.attempt,
+                        &scope,
+                        peer,
+                        HostInstant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap(),
+            );
+            let remaining = extra.then(|| assets.duplicate().unwrap());
+            let copy = Arc::downgrade(&assets.copy);
+            actor.enrolled.release = Some(ReleaseFixture {
+                custody: handle.0.clone(),
+                peer: std::sync::Mutex::new(extra.then_some(peer)),
+                copy: copy.clone(),
+            });
+            let mut held = Some(assets);
+            assert_eq!(copy.strong_count(), 2 + usize::from(extra));
+            assert!(!actor.release_holds(&scope, &scope, &plan, &mut held));
+            assert!(held.is_none() && matches!(actor.process, Process::Empty));
+            assert_eq!(copy.strong_count(), usize::from(extra));
+            assert_eq!(
+                custody.qualifier_anchor_outstanding().unwrap(),
+                Some(plan.attempt.0)
+            );
+            drop(remaining);
+            *actor
+                .enrolled
+                .release
+                .as_ref()
+                .unwrap()
+                .peer
+                .lock()
+                .unwrap() = Some(peer);
+            assert!(actor.release_holds(&scope, &scope, &plan, &mut held));
+            assert_eq!(custody.qualifier_anchor_outstanding().unwrap(), None);
+        }
+    });
+}
+
+#[test]
+fn registered_poll_drives_prelaunch_and_close_confirms_only_finished_observers() {
+    use crate::vm::{linux_installed::drive_native_observer, linux_kvm_worker::observer_peer};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for mode in ["report", "pending", "stuck"] {
+        let root = tempfile::tempdir().unwrap();
+        let plan = fixture_plan(AttemptId([0xb2; 16]));
+        let binding = plan.binding();
+        let (sender, result) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let task = match mode {
+            "report" => runtime.spawn(async move {
+                let (stream, peer) = tokio::io::duplex(4096);
+                let cancel = Shutdown::default();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let (report, ()) = tokio::join!(
+                    observe_prelaunch(
+                        binding,
+                        stream,
+                        crate::vm::qemu_distribution::test_linux_distribution(),
+                        &cancel,
+                        deadline
+                    ),
+                    observer_peer(peer)
+                );
+                let _ = sender.send(report);
+            }),
+            "pending" => runtime.spawn(async move {
+                let _held = sender;
+                std::future::pending::<()>().await;
+            }),
+            _ => runtime.spawn_blocking(move || {
+                let _held = sender;
+                started.send(()).unwrap();
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+            }),
+        };
+        if mode == "stuck" {
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let (actor, assets) = observer_host(
+            &runtime,
+            root.path(),
+            &plan,
+            Some(Observation { result, task }),
+        );
+        let mut opaque = OpaqueHost::new(actor).unwrap();
+        drive_native_observer(
+            &mut opaque,
+            binding,
+            &runtime,
+            mode == "report",
+            mode == "stuck",
+        );
+        let mut actor = opaque.into_inner();
+        let current = actor.current(plan.attempt).unwrap();
+        assert_eq!(current.transports_closed(), mode != "stuck");
+        if mode == "stuck" {
+            let leaf = current.leaf.duplicate().unwrap();
+            let scope = leaf.scope.journal.clone();
+            let mut held = Some(assets);
+            assert_eq!(actor.populated(&leaf, LeafOccupancy::ReapedChild), None);
+            assert!(!actor.release_holds(&scope, &scope, &plan, &mut held));
+            assert!(held.is_some());
+            release.send(()).unwrap();
+            let until = HostInstant::now() + Duration::from_secs(2);
+            while !actor.observers_finished(binding) {
+                assert!(HostInstant::now() < until);
+                thread::yield_now();
+            }
+            assert!(actor.current(plan.attempt).unwrap().transports_closed());
+        }
+    }
 }

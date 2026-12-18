@@ -38,7 +38,15 @@ pub(crate) use journal::{
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
 pub(crate) use lane::{ControlLane, recv_frame, send_frame};
 pub(crate) use leaves::LeafRegistry;
-pub(crate) use qualifier::{QualifierCustody, QualifierInputs, qualify_installed};
+pub(in crate::vm) use qualifier::{
+    ActivePlan, AnchorRoute, AnchorStep, AssetReply, AssetRequest, Peer, QualifierCustody,
+    QualifierTurnoverGuard, RunBinding, StepAnswer, StepRequest, enrolled_distribution,
+    proven_teardown,
+};
+pub(crate) use qualifier::{
+    QualifierHandle, QualifierInputs, Recovery, qualify_installed, record_proven_teardown,
+    recover_installed, step_scope,
+};
 
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
@@ -111,12 +119,33 @@ pub(crate) trait ActorRpc: Send + Sync {
     ) -> Result<(Verb, Vec<u8>)>;
     /// The original actor process is alive and the session has not failed.
     fn alive(&self) -> bool;
+    /// The live actor peer's registration `launch_id` and generation (ADR 0100 X06 contract 4
+    /// issuance evidence); `None` without a published registration.
+    fn peer(&self) -> Option<([u8; 16], u64)> {
+        None
+    }
+    /// An ADR 0100 X06 contract 6 actor-loss trigger holds: the actor is gone or the session
+    /// failed, or its generation was revoked (`Acknowledged` included).
+    fn lost(&self) -> bool {
+        !self.alive()
+    }
+    /// The contract 6 teardown through the supervisor's existing retirement. `Ok` only when it
+    /// proved the reap and recursive `populated 0` of the actor subtree; until then the
+    /// attempt stays charged and TEST stays closed.
+    fn contain_loss(&self) -> Result<()> {
+        bail!("no actor containment authority")
+    }
 }
 
 /// Service side of nested actor journal requests; always answers with a bounded body. `fds`
 /// are the descriptors that arrived with the request; the server decides whether that exact
 /// call may carry them and refuses otherwise.
 pub(crate) trait JournalServer: Send + Sync {
+    /// An enclosing run may expire even while waiting for the request lane.
+    fn run_cutoff(&self) -> Option<std::time::Instant> {
+        None
+    }
+
     /// Nested evidence requests have no inbound rights. The service's original guest call
     /// supplies the target, including the entire offline identity for disposal.
     fn evidence(
@@ -253,6 +282,13 @@ impl ActorChannel {
     ) -> Result<Vec<u8>> {
         self.nested((Verb::Journal, Verb::JournalReply), revision, body, fds, 0)
             .map(|r| r.0)
+    }
+
+    /// The qualifier provider's one nested asset request (ADR 0100 X06 contract 0): the reply
+    /// must carry exactly three descriptors, QEMU, SeaBIOS and bootstrap. An empty refusal, or
+    /// any other count, is an error.
+    pub(in crate::vm) fn qualifier_media(&self, body: Vec<u8>) -> Result<(Vec<u8>, Vec<OwnedFd>)> {
+        self.nested((Verb::Media, Verb::MediaReply), None, body, &[], 3)
     }
 
     fn nested(
@@ -406,8 +442,13 @@ impl ActorDispatcher {
             env,
             (effects.clone(), Arc::clone(&links), cgroup.clone()),
         )?;
-        let qualifier =
-            qualifier::ActorQualifierBridge::open(issuer, env, runtime.handle(), cgroup);
+        let qualifier = qualifier::ActorQualifierBridge::open(
+            issuer,
+            env,
+            runtime.handle(),
+            cgroup,
+            channel.clone(),
+        );
         std::thread::Builder::new()
             .name("arx-actor-control".into())
             .spawn(move || control.serve(&effects, &links))?;
@@ -429,7 +470,7 @@ impl ActorDispatcher {
 
     fn handle(&mut self, frame: &Frame, runtime: &tokio::runtime::Runtime) -> (Verb, Vec<u8>) {
         let outcome = match frame.verb {
-            Verb::QualifierStep => self.qualifier.handle(&frame.body),
+            Verb::QualifierStep => self.qualifier.handle(frame, runtime),
             Verb::GuestStart
             | Verb::GuestReady
             | Verb::GuestStop
@@ -471,6 +512,19 @@ fn effect_kind(code: u8) -> Result<EffectKind> {
         _ => bail!("grant kind"),
     }
 }
+
+#[cfg(test)]
+pub(crate) fn peer_reaped(registration: [u8; 16], generation: u64) -> bool {
+    proven_teardown(Peer {
+        registration,
+        generation,
+    })
+}
+
+#[cfg(test)]
+pub(crate) use qualifier::with_peer_charge;
+#[cfg(test)]
+pub(in crate::vm) use qualifier::{drive_native_observer, late_terminal};
 
 #[cfg(test)]
 mod tests;

@@ -85,7 +85,7 @@ const IDLE_SLICE: Duration = Duration::from_millis(10);
 const RETIRE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The registered pair, shared by the provisional session and its grant responder.
-pub(super) type SharedPair<'c> = Arc<Mutex<Box<dyn PairAuthority + 'c>>>;
+pub(super) type SharedPair<'c> = Arc<Mutex<Option<Box<dyn PairAuthority + 'c>>>>;
 
 /// Runs `f` on the shared pair, taken before the absolute `until` (a poisoned pair refuses).
 fn with_pair<T>(
@@ -94,21 +94,28 @@ fn with_pair<T>(
     f: impl FnOnce(&mut dyn PairAuthority) -> Result<T>,
 ) -> Result<T> {
     let mut held = lock_until(pair, until)?;
-    f(&mut **held)
+    f(held.as_deref_mut().context("registered pair retired")?)
 }
 
 /// Retires the shared pair. Retirement kills, so a poisoned pair is still retired, and the
 /// poison is reported with the outcome.
 pub(super) fn retire_pair(pair: &SharedPair<'_>) -> Result<()> {
-    match lock_until(pair, Instant::now() + RETIRE_DEADLINE) {
-        Ok(mut held) => held.retire(),
+    let (claimed, lock_error) = match lock_until(pair, Instant::now() + RETIRE_DEADLINE) {
+        Ok(mut held) => (held.take(), None),
         Err(error) => {
-            let retired = match pair.lock() {
-                Ok(mut held) => held.retire(),
-                Err(poisoned) => poisoned.into_inner().retire(),
-            };
-            Err(with_cleanup(error.context("registered pair lock"), retired))
+            let mut held = pair
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (held.take(), Some(error))
         }
+    };
+    // The grant responder now sees a retired pair. Joining the watcher must
+    // never hold the mutex that protects its authority.
+    let mut owner = claimed.context("registered pair already retired")?;
+    let result = owner.retire();
+    match lock_error {
+        None => result,
+        Some(error) => Err(with_cleanup(error.context("registered pair lock"), result)),
     }
 }
 
@@ -361,7 +368,7 @@ impl ActorRoute {
         stop: &Arc<AtomicBool>,
         then: impl FnOnce(ProvisionalSession<'c>) -> Result<T>,
     ) -> Result<T> {
-        let pair: SharedPair<'c> = Arc::new(Mutex::new(pair));
+        let pair: SharedPair<'c> = Arc::new(Mutex::new(Some(pair)));
         match self.provisional(scope, &pair, deployment, stop) {
             Ok(session) => then(session),
             Err(error) => Err(with_cleanup(error, retire_pair(&pair))),
@@ -375,7 +382,7 @@ impl ActorRoute {
         deployment: &dyn Fn() -> Result<DeploymentNow>,
         stop: &Arc<AtomicBool>,
     ) -> Result<ProvisionalSession<'c>> {
-        let facts = lock_until(pair, Instant::now() + IO_DEADLINE)?.facts();
+        let facts = with_pair(pair, Instant::now() + IO_DEADLINE, |pair| Ok(pair.facts()))?;
         ensure!(
             facts.coherent()
                 && facts.owner == self.cfg.owner

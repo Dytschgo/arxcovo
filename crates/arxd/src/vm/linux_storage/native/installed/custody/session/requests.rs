@@ -247,7 +247,10 @@ impl Custody<'_> {
 
     fn retire_failed_writer(&mut self) -> Result<()> {
         if !self.slot.is_vacant() && self.slot.validate(WriterLink::check).is_err() {
-            self.published.set(None)?;
+            // ADR 0100 X06 contract 3: the exclusive span covers the clear and the drain.
+            let published = self.published;
+            let _exclusive = published.turn(Instant::now() + super::super::TIMEOUT)?;
+            published.set(None)?;
             self.slot.retire(|link| {
                 self.manager
                     .drain(link, Instant::now() + super::super::TIMEOUT)
@@ -275,7 +278,10 @@ impl Custody<'_> {
                 Selection::Held.check(db, journal, self.probe, target)?;
                 no_open_attempt(db)
             })?;
-            self.published.withdraw(None, by)?;
+            // ADR 0100 X06 contract 3: exclusive until the successor's set or the retirement.
+            let published = self.published;
+            let _exclusive = published.turn(by)?;
+            published.withdraw(None, by)?;
             match self.activate(target, None, Selection::Held, by, None) {
                 Ok(next) => *session = next,
                 Err(error) => {
@@ -394,7 +400,11 @@ impl Custody<'_> {
                     }
                 };
                 let by = edge.as_ref().map_or(by, CloneGrantEdge::deadline);
-                self.published.withdraw(edge.as_ref(), by)?;
+                // ADR 0100 X06 contract 3: exclusive until the successor's set or the
+                // retirement, on error paths too.
+                let published = self.published;
+                let _exclusive = published.turn(by)?;
+                published.withdraw(edge.as_ref(), by)?;
                 match self.activate(target, Some(port), selection, by, edge.as_ref()) {
                     Ok(next) => *session = next,
                     Err(error) => {

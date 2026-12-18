@@ -24,6 +24,15 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm) use tests::observer_peer;
+
 use recovery::{Gate, Phase, Proof, Record, Stop};
 
 const SETUP: Duration = Duration::from_secs(10);
@@ -336,6 +345,13 @@ pub(super) enum Error {
     Busy,
     Capacity,
     Conflict,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    GateClosed,
     Stale,
 }
 
