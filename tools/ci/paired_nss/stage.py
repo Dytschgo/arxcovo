@@ -30,7 +30,7 @@ else:
     import readback
 
 
-# Hosted measurement 50018504757, job 154185636558. These pins authorize
+# Wave 6 measurement 50018504757, job 154185636558. These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
 # The three .service pins are the reviewed RuntimeMaxSec=160s unit text.
 _ROLE_PINS = {
