@@ -358,7 +358,7 @@ fn a_short_staged_budget_expiring_between_recovery_and_final_bind_retires_the_jo
         effects.qualifier_dir = dir.to_owned();
         let original = effects.revocation_witnesses();
         let tmp = private_temp();
-        let retired = Arc::default();
+        let retired = Arc::<AtomicBool>::default();
         let (route, joined, finish) =
             join_for_publication(tmp.path(), retired.clone(), false, |session| {
                 Witnessed::of(

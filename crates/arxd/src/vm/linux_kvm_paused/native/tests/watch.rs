@@ -197,9 +197,9 @@ fn the_kernel_slot_kills_a_proven_original_and_contains_a_stale_birth() {
         assert!(slot.publish(pidfd.as_fd(), key));
         // While the host's waiter holds the reap exclusion, the watchdog waits; while the
         // watchdog holds it, the waiter answers `Pending`.
+        let (sent, started) = std::sync::mpsc::channel();
         let fired = std::thread::scope(|threads| {
             let waiter = slot.try_exclude().unwrap();
-            let (sent, started) = std::sync::mpsc::channel();
             let watchdog = threads.spawn(|| {
                 sent.send(()).unwrap();
                 slot.fire_with(&held, || {
