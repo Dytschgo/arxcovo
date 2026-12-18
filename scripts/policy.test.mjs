@@ -131,12 +131,44 @@ function fencedSample() {
   return data;
 }
 
-test('only PR candidates can omit macOS from the fenced layout and still earn queue credit', () => {
-  const data = fencedSample();
-  data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
-  data.jobs.total_count = data.jobs.jobs.length;
-  assert.equal(data.jobs.total_count, 10);
-  assertSplitInvalid(data, 'main requires all three macOS jobs');
+test('the fenced ten-job Ubuntu and Windows layout earns credit on pushes to main and on PRs', () => {
+  const ten = () => {
+    const data = fencedSample();
+    data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
+    data.jobs.total_count = data.jobs.jobs.length;
+    assert.equal(data.jobs.total_count, 10);
+    return data;
+  };
+  const data = ten();
+  const main = measure(data);
+  assert.deepEqual([main.credit, main.longestJobSeconds], ['applied', 640]);
+  assert.deepEqual(main.jobs.map(job => job.name).sort(), [
+    'authority fence (ubuntu-latest)', 'rust (ubuntu-latest)', 'rust (windows-latest, build)', 'rust (windows-latest, checks)',
+    'rust (windows-latest, shard 1/2)', 'rust (windows-latest, shard 2/2)', 'ui (ubuntu-latest)', 'ui (windows-latest)',
+    'verify (ubuntu-latest)', 'verify (windows-latest)',
+  ]);
+  // Any Ubuntu or Windows worker that fails or is cancelled withholds credit, so a green main baseline cannot hide it.
+  for (const name of main.jobs.map(job => job.name)) {
+    for (const conclusion of ['failure', 'cancelled']) {
+      const broken = ten();
+      broken.jobs.jobs.find(job => job.name === name).conclusion = conclusion;
+      assert.equal(measure(broken).credit, 'withheld:not-green', `${name} ${conclusion}`);
+    }
+  }
+  // The ten-job layout without the fence is the historical macOS layout and still needs all three macOS jobs.
+  const unfenced = ten();
+  unfenced.jobs.jobs = unfenced.jobs.jobs.filter(job => job.name !== 'authority fence (ubuntu-latest)');
+  unfenced.jobs.total_count = 9;
+  assertSplitInvalid(unfenced, 'nine jobs without the fence or macOS');
+  // A macOS job that no longer exists on main is not tolerated as a replacement for a missing worker.
+  const swapped = ten();
+  swapped.jobs.jobs.find(job => job.name === 'ui (windows-latest)').name = 'ui (macos-latest)';
+  assertSplitInvalid(swapped, 'macOS substituted for a Windows worker');
+  // The thirteen-job historical layout with macOS stays measurable on main.
+  const historical = fencedSample();
+  assert.equal(measure(historical).credit, 'applied');
+  historical.jobs.jobs.find(job => job.name === 'ui (macos-latest)').conclusion = 'cancelled';
+  assert.equal(measure(historical).credit, 'withheld:not-green', 'historical cancelled macOS replays as not green');
 
   Object.assign(data.run, { event: 'pull_request', head_repository: { id: 7 } });
   const candidate = () => measure(data, data.run, 'candidate', 7);
