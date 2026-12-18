@@ -2651,10 +2651,11 @@ gains a turnover gate: a `Mutex` over `{ readers: u32, turning: bool }` with a
   no lock that the waiting thread holds (lock ordering below), and the waiting
   thread holds none.
 
-  Each holder's own work is bounded: an RPC by its frame deadline, a journal
-  operation by `busy_timeout(0)` (`recovery.rs:536`). The wait outlasts those
-  bounds only when a holder's thread is stalled, and deferral is then the
-  safe direction.
+  An RPC holder is bounded by its frame deadline. A journal holder uses
+  `busy_timeout(0)` (`recovery.rs:536`), which disables SQLite lock retries
+  but imposes no I/O deadline. The deferred wait is safe either way: it
+  outlasts a holder only while that holder's operation is still running or
+  stalled, and deferral is then the safe direction.
 
   **Process exit.** If `arxd` exits while the drain is deferred, the
   undrained link is left as a crash leaves it today. X06 adds no cleanup for
@@ -2669,9 +2670,14 @@ gains a turnover gate: a `Mutex` over `{ readers: u32, turning: bool }` with a
   - the probe turnover (`qualification.rs:563-564`).
 
   A `turn` that times out returns its error before any `set`, `withdraw` or
-  `retire`, so that path drains nothing. The loop then returns, and this
-  final clear handles the publication. The final clear is therefore the only
-  path that could drain without exclusive ownership, and step 4 closes it.
+  `retire`, so that path drains nothing. Two kinds of error differ here:
+  - **Request errors.** These go back through the request's reply channel,
+    and the loop continues (for example `session/requests.rs:130-140`).
+  - **Loop-fatal errors.** A `retired?` or the health check ends the loop,
+    and this final clear then handles the publication.
+
+  The final clear is therefore the only path that could drain without
+  exclusive ownership, and step 4 closes it.
 
 **Run binding.** A qualifier run is one `InstalledQualification::qualify` call
 or one P3 recovery pass (contract 4). When a run opens, before
@@ -2998,8 +3004,9 @@ It then runs these steps:
    with `CustodyPermit` and capacity `qualifier_capacity()`. This records the
    run binding (contract 3).
 2. If `open_attempt()` is `Some(id)`, call `replay(id)`. This is the only
-   step in which the service answers the actor's new-boot `reconcile` or
-   `release`.
+   step in which the service decides the actor's new-boot `reconcile` or
+   `release` for an `issued` row. Step 4 still acknowledges an
+   already-released row idempotently.
 3. Run the P3 terminal settlement, as above, for every `issued` row. This
    covers both prior-boot terminal cases and both same-boot ones.
 4. Starting from `after = None`, call `next_housekeeping(after)`. For each
@@ -3240,12 +3247,33 @@ The worst case is `MANAGER_BUDGET` + 3 × `REVOKE_DRAIN` + 2 × `DRAIN_WINDOW`
 
 `refuse` then runs `retire_listeners` (`launch.rs:624-631`), which can wait
 up to `DRAIN_WINDOW` for its lock. That wait is not part of containment, but
-`LivePair::retire` returns only after it. So the caller has its answer within
-about 23.1 s, below the backstop's `TimeoutStopSec=30s`.
+`LivePair::retire` returns only after it. The configured wait budget to an
+answer is therefore about 23.1 s.
 
-These figures bound the time to an answer, not containment itself. Any
-expired wait returns an error. The charge then stays, TEST stays closed, and
-the systemd backstop remains.
+The 4.1 s, 18.1 s and 23.1 s figures are configured wait budgets. They
+assume prompt scheduling and system calls, so they are not wall-clock return
+bounds, and they do not guarantee a successful kill. Listener retirement also
+unlinks and syncs outside its lock deadline (`service/linux_test_installed/filesystem.rs:657-662`,
+`:687-688`). systemd's `TimeoutStopSec=30s` stays a unit-stop backstop only.
+
+**Outcome.**
+
+- **Intermediate timeouts are not fatal.** An intermediate timeout escalates
+  to fencing or to the next confirmation attempt. Examples:
+  - the first drain expires, and `revoke` fences (`peer/generation.rs:228-233`);
+  - a second drain expires, and `settle` confirms later (`:557-566`);
+  - the watch discards its fence poll and its outcome before the normal join
+    (`launch.rs:1313-1322`, `:1498-1506`).
+
+  Retirement still returns `Ok(())` when the later reap, drain and `settle`
+  prove containment.
+- **Missing proof.** While proof is missing, the attempt stays charged and
+  TEST stays closed.
+- **Terminal confirmation failures** fail closed: they return an error, keep
+  the charge and keep TEST closed. These are a failed reap, an unconfirmed
+  final drain, a failed `settle` and a cleanup error.
+
+X06 adds no new propagation that makes an intermediate timeout fatal.
 
 This adds no privileged watchdog helper, unit or grant.
 
@@ -3325,7 +3353,7 @@ It needs these tests:
 
   Each settles only with a terminal, journal-matched record and a different
   current boot. The quarantine keeps its charge. Neither touches the old leaf,
-  and a new-boot `release` outside P3 step 2 refuses;
+  and a new-boot `release` of an `issued` row outside P3 step 2 refuses;
 - contract 5: an observer still pending at its timeout is driven to
   `is_finished()` through `Close` and cleanup, and stays charged in cleanup
   when it does not finish;
@@ -3333,10 +3361,13 @@ It needs these tests:
   membership samples means no `cgroup.kill` write. Also actor loss while the
   supervisor survives, including after an `Acknowledged` revocation: the
   retirement teardown runs, and the charge is kept until it proves the reap.
-  Also a fenced, stalled-drain case with a surviving supervisor: a held
-  shared section stalls both drains. The kill is written within the
-  initiation bound, and an unconfirmed drain returns an error within the
-  confirmation bound. The charge is kept and TEST stays closed.
+  Also two cases with a surviving supervisor:
+  - **First timeout, then success.** The first 2 s drain expires and the
+    fence runs. A later drain or `settle` then proves containment, and
+    retirement returns `Ok(())`.
+  - **Persistent stall.** A held shared section stalls every drain. The kill
+    is written within the initiation budget. The unconfirmed final drain
+    returns an error, the charge is kept and TEST stays closed.
 
 Hosted CI can verify parsing, ordering, refusal mapping, the schema and the
 fences only. Every kernel, KVM, QEMU and Sentinel path above stays

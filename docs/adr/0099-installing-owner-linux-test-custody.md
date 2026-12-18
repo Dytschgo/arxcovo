@@ -210,9 +210,10 @@ containment across a request or actor failure" therefore means this:
   supervisor runs its existing retirement teardown. The teardown kills the
   root-owned `actor/` subtree through its held pin and requires the reap and
   recursive `populated 0`. It is a sequence of bounded waits, not one
-  deadline. ADR 0100 contract 6 enumerates them: the kill is written within
-  about 4.1 s, and the reap and drains are confirmed or refused within about
-  18.1 s.
+  deadline. ADR 0100 contract 6 enumerates them. Their configured wait
+  budgets are about 4.1 s to the kill and about 18.1 s to confirmation; these
+  are not wall-clock guarantees. An intermediate timeout escalates, while a
+  terminal confirmation failure returns an error.
 - Until that is proven, the attempt stays charged.
 - systemd's unit stop is only a backstop.
 
