@@ -7,7 +7,9 @@
 //! held files, with the fixture's held asset anchor standing in for P0's. Only the fs-verity
 //! measurement is replaced, because hosted CI file systems lack it. The cases cover positive
 //! qualification, stale-writer refusal, interrupted recovery, release, budget drift, the held
-//! anchor's pin and asset substitution.
+//! anchor's pin and asset substitution. ADR 0100 X06 adds the bootstrap leaf and the closure
+//! check at hold (contracts 0 and 1), the turnover guard (contract 3), the Option B asset
+//! answer and the durable anchor decisions (contracts 0 and 4).
 #![forbid(unsafe_code)]
 
 use super::{
@@ -22,18 +24,21 @@ use crate::{
     service::application::tests::private_temp,
     store::vm::VmStore,
     vm::{
-        linux_installed::WriterGrants,
+        linux_installed::{WriterGrants, record_proven_teardown},
+        linux_kvm_worker::{DirectoryKey, Owner},
         linux_storage::{clone::writer::WriterEpoch, native::directory_identity},
         linux_test_admission::native::{
             StorageWriterGrant,
             tests::{NOW_MS, seed_writer},
         },
+        qemu_distribution::test_linux_distribution,
     },
 };
 use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::FileExt,
     sync::{Arc, Mutex, OnceLock, mpsc},
+    time::{Duration, Instant},
 };
 
 const JOURNAL: [u8; 32] = [0x11; 32];
@@ -42,6 +47,8 @@ const QEMU: &str = "qemu-system-x86_64";
 const BIOS: &str = "bios.bin";
 const QEMU_BYTES: &[u8] = b"\x7fELF fixture qemu-system-x86_64 image";
 const BIOS_BYTES: &[u8] = b"fixture SeaBIOS firmware";
+const BOOTSTRAP: &str = "arx-linux-test-bootstrap";
+const BOOTSTRAP_BYTES: &[u8] = b"\x7fELF fixture static bootstrap image";
 const GENERATION: u64 = 7;
 
 fn binding(seed: u8, number: i64) -> WriterBinding {
@@ -104,6 +111,9 @@ fn pins(root: &Path) -> QualifierPins {
         },
         qemu: leaf(QEMU, QEMU_BYTES),
         seabios: leaf(BIOS, BIOS_BYTES),
+        bootstrap: leaf(BOOTSTRAP, BOOTSTRAP_BYTES),
+        qualifier_closure: Sha256::digest(QEMU_BYTES).into(),
+        distribution: test_linux_distribution(),
         enrollment_generation: GENERATION,
         budget: derived_budget().unwrap(),
     }
@@ -123,8 +133,15 @@ fn planned(root: &Path, name: &str, bytes: &[u8]) -> Asset {
     }
 }
 
-fn decode(bytes: &[u8]) -> Plan {
-    serde_json::from_slice(bytes).unwrap()
+fn decode(active: ActivePlan) -> Plan {
+    serde_json::from_slice(&active.json).unwrap()
+}
+
+/// Writes the three fixture assets into `root`.
+fn write_assets(root: &Path) {
+    std::fs::write(root.join(QEMU), QEMU_BYTES).unwrap();
+    std::fs::write(root.join(BIOS), BIOS_BYTES).unwrap();
+    std::fs::write(root.join(BOOTSTRAP), BOOTSTRAP_BYTES).unwrap();
 }
 
 /// Every production qualifier effect refuses.
@@ -169,8 +186,7 @@ impl Fx {
             endpoint: [0; 32],
         });
         let assets = private_temp();
-        std::fs::write(assets.path().join(QEMU), QEMU_BYTES).unwrap();
-        std::fs::write(assets.path().join(BIOS), BIOS_BYTES).unwrap();
+        write_assets(assets.path());
         Self {
             _state: state,
             directory: private_temp(),
@@ -194,6 +210,7 @@ impl Fx {
         self.custody
             .qualifier_with_anchor(self.directory.path(), self.anchor(), self.pins())
             .unwrap()
+            .0
     }
 
     fn hold(&self, writer: [u8; 32], pins: QualifierPins) -> Result<CustodyQualifier> {
@@ -270,8 +287,8 @@ fn the_production_qualifier_plans_the_held_assets_into_a_valid_plan() {
     qualifier.journal_permit(fx.directory.path()).unwrap();
     let root = fx.assets.path();
     let budget = derived_budget().unwrap();
-    let first = decode(&qualifier.plan().unwrap());
-    let second = decode(&qualifier.plan().unwrap());
+    let first = decode(qualifier.plan().unwrap());
+    let second = decode(qualifier.plan().unwrap());
     for plan in [&first, &second] {
         assert!(plan.valid(), "the supervisor admits the production plan");
         assert_eq!(plan.qemu, planned(root, QEMU, QEMU_BYTES));
@@ -320,7 +337,7 @@ fn a_stale_writer_refuses_every_production_qualifier_effect() {
     fx.writer.turn_over(Some((binding(2, 2), live()))).unwrap();
     refuses_all(&*qualifier, directory, "unrecorded turnover");
     seed_writer(&fx.store, 2, binding(2, 2).epoch.binding);
-    assert!(decode(&qualifier.plan().unwrap()).valid());
+    assert!(decode(qualifier.plan().unwrap()).valid());
 
     let foreign = fx.hold([9; 32], fx.pins()).unwrap();
     refuses_all(&foreign, directory, "another P1 writer incarnation");
@@ -334,7 +351,7 @@ fn an_interrupted_recovery_refuses_until_its_successor_writer_is_current() {
     let fx = Fx::bound();
     let qualifier = fx.qualifier();
     let directory = fx.directory.path();
-    let before = decode(&qualifier.plan().unwrap());
+    let before = decode(qualifier.plan().unwrap());
 
     fx.writer.turn_over(None).unwrap();
     refuses_all(&*qualifier, directory, "writer withdrawn for recovery");
@@ -350,7 +367,7 @@ fn an_interrupted_recovery_refuses_until_its_successor_writer_is_current() {
 
     fx.writer.turn_over(Some((successor, live()))).unwrap();
     qualifier.journal_permit(directory).unwrap();
-    let after = decode(&qualifier.plan().unwrap());
+    let after = decode(qualifier.plan().unwrap());
     assert!(after.valid());
     assert_eq!((after.qemu, after.bios), (before.qemu, before.bios));
     assert_ne!(
@@ -491,7 +508,7 @@ type PinEdit = fn(&mut QualifierPins);
 fn mismatched_or_substituted_assets_refuse() {
     let fx = Fx::bound();
     let root = fx.assets.path();
-    let cases: [(&str, PinEdit); 10] = [
+    let cases: [(&str, PinEdit); 14] = [
         ("full digest", |p| p.qemu.1.sha256[0] ^= 1),
         ("size", |p| p.seabios.1.size += 1),
         ("fs-verity", |p| p.seabios.2[0] ^= 1),
@@ -502,6 +519,10 @@ fn mismatched_or_substituted_assets_refuse() {
         ("absent leaf", |p| p.seabios.0 = "absent.bin".into()),
         ("one file for both roles", |p| p.seabios = p.qemu.clone()),
         ("zero generation", |p| p.enrollment_generation = 0),
+        ("bootstrap digest", |p| p.bootstrap.1.sha256[0] ^= 1),
+        ("bootstrap fs-verity", |p| p.bootstrap.2[0] ^= 1),
+        ("absent bootstrap", |p| p.bootstrap.0 = "absent".into()),
+        ("bootstrap is QEMU", |p| p.bootstrap = p.qemu.clone()),
     ];
     for (case, edit) in cases {
         let mut pins = fx.pins();
@@ -564,8 +585,7 @@ fn a_held_anchor_without_the_full_pin_refuses() {
     assert!(fx.hold([1; 32], pins).is_err(), "held mount differs");
 
     let other = private_temp();
-    std::fs::write(other.path().join(QEMU), QEMU_BYTES).unwrap();
-    std::fs::write(other.path().join(BIOS), BIOS_BYTES).unwrap();
+    write_assets(other.path());
     let foreign: OwnedFd = File::open(other.path()).unwrap().into();
     assert!(
         fx.hold_beneath([1; 32], foreign, fx.pins()).is_err(),
@@ -588,8 +608,7 @@ fn a_substituted_local_anchor_or_leaf_refuses() {
     let moved = root.with_extension("held");
     std::fs::rename(&root, &moved).unwrap();
     std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join(QEMU), QEMU_BYTES).unwrap();
-    std::fs::write(root.join(BIOS), BIOS_BYTES).unwrap();
+    write_assets(&root);
     assert!(qualifier.plan().is_err(), "substituted local anchor");
     assert!(
         fx.hold_beneath([1; 32], original, pins).is_err(),
@@ -597,7 +616,7 @@ fn a_substituted_local_anchor_or_leaf_refuses() {
     );
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::rename(&moved, &root).unwrap();
-    assert!(decode(&qualifier.plan().unwrap()).valid());
+    assert!(decode(qualifier.plan().unwrap()).valid());
 
     let held = root.join("held");
     std::fs::rename(root.join(QEMU), &held).unwrap();
@@ -605,7 +624,7 @@ fn a_substituted_local_anchor_or_leaf_refuses() {
     assert!(qualifier.plan().is_err(), "same bytes, new inode");
     std::fs::remove_file(root.join(QEMU)).unwrap();
     std::fs::rename(&held, root.join(QEMU)).unwrap();
-    assert!(decode(&qualifier.plan().unwrap()).valid());
+    assert!(decode(qualifier.plan().unwrap()).valid());
 }
 
 #[test]
@@ -780,5 +799,529 @@ impl InstalledStorageCustody {
             }
         });
         custody
+    }
+}
+
+// ---- ADR 0100 X06 contracts 0, 1, 3 and 4 ----
+
+fn scope() -> Scope {
+    Scope {
+        host: [2; 16],
+        boot: [3; 16],
+        policy_generation: 1,
+        unit: "arxcovo.service".into(),
+        invocation: [4; 16],
+        delegation: "system.slice/arxcovo.service".into(),
+        parent: DirectoryKey {
+            mount: 5,
+            device: 6,
+            inode: 7,
+        },
+        cgroup_namespace: 31,
+        pid_namespace: 50,
+        owner_provenance: Some([0x44; 32]),
+        owner: Owner {
+            uid: 1000,
+            gid: 1000,
+        },
+    }
+}
+
+/// The live actor peer of these cases; its generation is above `i64::MAX`.
+fn peer() -> Peer {
+    Peer {
+        registration: [0x61; 16],
+        generation: 1 << 63,
+    }
+}
+
+fn step(peer: Option<Peer>, holds_none: bool, open_replay: bool) -> AnchorRoute {
+    AnchorRoute::Step {
+        peer,
+        holds_none,
+        open_replay,
+    }
+}
+
+impl Fx {
+    fn outstanding(&self) -> Option<[u8; 16]> {
+        self.custody.qualifier_anchor_outstanding().unwrap()
+    }
+
+    fn row(&self, attempt: AttemptId) -> Option<QualifierAnchor> {
+        self.store
+            .read_only(|db| anchors::get(db, attempt.0))
+            .unwrap()
+    }
+}
+
+/// An active plan, kept active while the returned holder lives.
+fn activate(qualifier: &CustodyQualifier) -> (ActivePlan, Plan) {
+    let active = qualifier.plan().unwrap();
+    let plan = serde_json::from_slice(&active.json).unwrap();
+    (active, plan)
+}
+
+/// Contract 1: hold refuses unless the staged QEMU closure equals the QEMU pin.
+#[test]
+fn a_qemu_closure_that_differs_from_the_qemu_pin_refuses_at_hold() {
+    let fx = Fx::bound();
+    let mut pins = fx.pins();
+    pins.qualifier_closure[0] ^= 1;
+    let error = fx
+        .custody
+        .qualifier_with_anchor(fx.directory.path(), fx.anchor(), pins)
+        .err()
+        .expect("a closure mismatch refuses at P3");
+    assert!(format!("{error:#}").contains("closure"), "{error:#}");
+    let mut pins = fx.pins();
+    pins.qualifier_closure = Sha256::digest(BIOS_BYTES).into();
+    assert!(fx.hold([1; 32], pins).is_err(), "the SeaBIOS digest");
+    fx.qualifier().plan().unwrap();
+}
+
+/// Contract 0: one answer for the active plan's attempt. The body names the held bootstrap's
+/// pin, the QEMU closure, the generation and the distribution; exactly three fresh open file
+/// descriptions of the held inodes ride with it, in the fixed order. The `issued` row commits
+/// first and carries the issuance evidence; the same attempt is never answered twice.
+#[test]
+fn the_asset_answer_serves_the_active_plan_with_three_fresh_descriptions() {
+    let fx = Fx::bound();
+    let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
+    let (_active, plan) = activate(&qualifier);
+    let (body, rights) = qualifier
+        .qualifier_assets(plan.attempt, &scope(), peer())
+        .unwrap();
+    let reply: AssetReply = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        reply,
+        AssetReply {
+            attempt: plan.attempt,
+            bootstrap_closure: Sha256::digest(BOOTSTRAP_BYTES).into(),
+            qemu_closure: Sha256::digest(QEMU_BYTES).into(),
+            enrollment_generation: GENERATION,
+            distribution: test_linux_distribution().pin().distribution.to_owned(),
+            bootstrap_length: u64::try_from(BOOTSTRAP_BYTES.len()).unwrap(),
+            bootstrap_verity_sha256: verity_of(BOOTSTRAP_BYTES),
+        }
+    );
+    assert_eq!(rights.len(), 3, "exactly three descriptors");
+    let root = fx.assets.path();
+    for (fd, name) in rights.iter().zip([QEMU, BIOS, BOOTSTRAP]) {
+        let (held, named) = (
+            fstat(fd).unwrap(),
+            rustix::fs::stat(root.join(name)).unwrap(),
+        );
+        assert_eq!(
+            (held.st_dev, held.st_ino),
+            (named.st_dev, named.st_ino),
+            "{name}"
+        );
+    }
+    // A fresh open file description: moving its offset leaves the held one alone.
+    let mut sent = File::from(rights.into_iter().next().unwrap());
+    sent.seek(SeekFrom::End(0)).unwrap();
+    assert_eq!((&qualifier.assets.qemu.file).stream_position().unwrap(), 0);
+
+    let row = fx.row(plan.attempt).unwrap();
+    let held = |asset: &HeldAsset| (asset.asset.file.device, asset.asset.file.inode);
+    assert_eq!(
+        (row.host, row.boot, row.invocation),
+        (scope().host, scope().boot, scope().invocation)
+    );
+    assert_eq!((row.claim, row.challenge), (plan.claim, plan.challenge));
+    assert_eq!(row.worker_generation, GENERATION);
+    assert_eq!(
+        (row.qemu, row.bios, row.bootstrap),
+        (
+            held(&qualifier.assets.qemu),
+            held(&qualifier.assets.bios),
+            held(&qualifier.assets.bootstrap)
+        )
+    );
+    assert_eq!(
+        (row.peer_registration, row.peer_generation),
+        (peer().registration, peer().generation),
+        "2^63 survives issuance"
+    );
+    let writer = binding(1, 1);
+    assert_eq!(
+        (row.writer_journal, row.writer_binding, row.writer_epoch),
+        (writer.journal, writer.epoch.binding, 1)
+    );
+    assert_eq!(row.released_boot, None);
+    assert_eq!(fx.outstanding(), Some(plan.attempt.0));
+    assert!(
+        qualifier
+            .qualifier_assets(plan.attempt, &scope(), peer())
+            .is_err(),
+        "never a second answer"
+    );
+}
+
+/// Contract 0 refusals, each with no row and no descriptor: no active plan, a plan no longer
+/// held active, another attempt, held assets that differ from the plan's pins, a generation
+/// that differs from the enrollment generation and an invalid scope.
+#[test]
+fn the_asset_answer_refuses_without_the_active_plan_or_on_any_mismatch() {
+    let fx = Fx::bound();
+    let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
+    let ask = |attempt| qualifier.qualifier_assets(attempt, &scope(), peer());
+    assert!(ask(AttemptId([9; 16])).is_err(), "no active plan");
+
+    let (active, plan) = activate(&qualifier);
+    assert!(ask(AttemptId([9; 16])).is_err(), "another attempt");
+    drop(active);
+    assert!(ask(plan.attempt).is_err(), "the run returned");
+
+    type PlanEdit = fn(&mut Plan);
+    let edits: [(&str, PlanEdit); 5] = [
+        ("QEMU inode", |p| p.qemu.file.inode += 1),
+        ("SeaBIOS device", |p| p.bios.file.device ^= 1),
+        ("runtime generation", |p| p.runtime_generation += 1),
+        ("firmware generation", |p| p.firmware_generation += 1),
+        ("worker generation", |p| p.worker_generation += 1),
+    ];
+    for (case, edit) in edits {
+        let holder = Arc::new(());
+        let mut edited = plan.clone();
+        edit(&mut edited);
+        *qualifier.active.lock().unwrap() = Some((edited, Arc::downgrade(&holder)));
+        assert!(ask(plan.attempt).is_err(), "{case}");
+    }
+
+    let (_active, plan) = activate(&qualifier);
+    let mut invalid = scope();
+    invalid.invocation = [0; 16];
+    assert!(
+        qualifier
+            .qualifier_assets(plan.attempt, &invalid, peer())
+            .is_err(),
+        "invalid scope"
+    );
+    let root = fx.assets.path();
+    let held = root.join("held");
+    std::fs::rename(root.join(BOOTSTRAP), &held).unwrap();
+    std::fs::write(root.join(BOOTSTRAP), BOOTSTRAP_BYTES).unwrap();
+    assert!(ask(plan.attempt).is_err(), "a substituted bootstrap");
+    std::fs::remove_file(root.join(BOOTSTRAP)).unwrap();
+    std::fs::rename(&held, root.join(BOOTSTRAP)).unwrap();
+    assert_eq!(fx.outstanding(), None, "no refusal issued a row");
+    ask(plan.attempt).unwrap();
+}
+
+/// Contract 3: the guard takes the shared side and binds the run's writer. A turnover in
+/// progress or done refuses `GateClosed`, and the writer permit refuses under a guard whose
+/// binding is no longer published.
+#[test]
+fn the_turnover_guard_binds_the_run_writer_and_refuses_after_turnover() {
+    let fx = Fx::bound();
+    let qualifier = fx.qualifier();
+    let gate_closed = |result: Result<QualifierTurnoverGuard>| {
+        result
+            .err()
+            .is_some_and(|error| error.downcast_ref::<GateClosed>().is_some())
+    };
+    let guard = qualifier.turnover_guard(None).unwrap();
+    let run = guard.binding();
+    assert_eq!(run.boot(), BOOT);
+    qualifier.writer_permit(&guard).unwrap();
+    let again = qualifier.turnover_guard(Some(run)).unwrap();
+    assert!(
+        fx.writer
+            .turn(Instant::now() + Duration::from_millis(50))
+            .is_err(),
+        "held guards time the turnover out"
+    );
+    drop((guard, again));
+
+    let exclusive = fx
+        .writer
+        .turn(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    assert!(gate_closed(qualifier.turnover_guard(Some(run))), "turning");
+    drop(exclusive);
+
+    let held = qualifier.turnover_guard(Some(run)).unwrap();
+    let successor = binding(2, 2);
+    fx.writer.turn_over(Some((successor, live()))).unwrap();
+    seed_writer(&fx.store, 2, successor.epoch.binding);
+    let refused = qualifier.writer_permit(&held).err().unwrap();
+    assert!(
+        refused.downcast_ref::<GateClosed>().is_some(),
+        "{refused:#}"
+    );
+    drop(held);
+    assert!(
+        gate_closed(qualifier.turnover_guard(Some(run))),
+        "turned over"
+    );
+    assert_ne!(qualifier.turnover_guard(None).unwrap().binding(), run);
+}
+
+/// Contract 4 absence, case by case, for an `issued` row.
+#[test]
+fn durable_absence_holds_only_in_the_listed_cases() {
+    let current = scope();
+    let issued = QualifierAnchor {
+        attempt: [1; 16],
+        host: current.host,
+        boot: current.boot,
+        invocation: current.invocation,
+        claim: [5; 16],
+        challenge: [6; 16],
+        worker_generation: 7,
+        qemu: (1, 2),
+        bios: (1, 3),
+        bootstrap: (1, 4),
+        peer_registration: peer().registration,
+        peer_generation: peer().generation,
+        writer_journal: [8; 32],
+        writer_binding: [9; 32],
+        writer_epoch: 1,
+        released_boot: None,
+    };
+    let other = Peer {
+        registration: [0x62; 16],
+        generation: 3,
+    };
+    let terminal = AnchorRoute::Terminal;
+    let cases = [
+        // Same boot, the live peer: only once it holds none.
+        (
+            "live peer holding none",
+            step(Some(peer()), true, false),
+            false,
+            false,
+            true,
+        ),
+        (
+            "live peer still holding",
+            step(Some(peer()), false, false),
+            false,
+            false,
+            false,
+        ),
+        (
+            "another peer",
+            step(Some(other), true, false),
+            false,
+            false,
+            false,
+        ),
+        ("no peer", step(None, true, false), false, false, false),
+        (
+            "proven teardown",
+            step(None, false, false),
+            true,
+            false,
+            true,
+        ),
+        (
+            "same invocation with exit",
+            step(None, false, false),
+            false,
+            true,
+            false,
+        ),
+        ("same-boot terminal", terminal, true, true, false),
+    ];
+    for (case, route, proven, exit, want) in cases {
+        assert_eq!(
+            absent(&issued, &current, route, proven, exit),
+            want,
+            "{case}"
+        );
+    }
+    let predecessor = QualifierAnchor {
+        invocation: [0x40; 16],
+        ..issued.clone()
+    };
+    for route in [step(None, false, false), terminal] {
+        assert!(absent(&predecessor, &current, route, false, true));
+        assert!(
+            !absent(&predecessor, &current, route, false, false),
+            "no verified exit"
+        );
+    }
+    let prior = QualifierAnchor {
+        boot: [0x30; 16],
+        ..issued.clone()
+    };
+    assert!(
+        absent(&prior, &current, step(None, false, true), false, false),
+        "P3 step 2"
+    );
+    assert!(
+        absent(&prior, &current, terminal, false, false),
+        "P3 terminal settlement"
+    );
+    assert!(
+        !absent(
+            &prior,
+            &current,
+            step(Some(peer()), true, false),
+            true,
+            true
+        ),
+        "any other new-boot request"
+    );
+    let released = QualifierAnchor {
+        released_boot: Some(current.boot),
+        ..prior
+    };
+    for route in [step(None, false, false), terminal] {
+        assert!(
+            absent(&released, &current, route, false, false),
+            "idempotent"
+        );
+    }
+}
+
+/// Contract 4 decisions through the production custody: a row needs its journal identity and
+/// an absence case; reconcile writes nothing; release marks the row once and is idempotent.
+#[test]
+fn reconcile_and_release_require_the_journal_identity_and_an_absence_case() {
+    let fx = Fx::bound();
+    let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
+    let (_active, plan) = activate(&qualifier);
+    let original = scope();
+    let none = |route| qualifier.reconcile_anchors(&original, &original, &plan, route);
+    // No row: nothing was issued.
+    none(step(None, false, false)).unwrap();
+    qualifier
+        .qualifier_assets(plan.attempt, &original, peer())
+        .unwrap();
+
+    let refused = [
+        ("still holding", step(Some(peer()), false, false)),
+        ("another peer", step(None, true, false)),
+        ("same-boot terminal", AnchorRoute::Terminal),
+    ];
+    for (case, route) in refused {
+        assert!(none(route).is_err(), "reconcile {case}");
+        assert!(
+            qualifier
+                .release_anchors(&original, &original, &plan, route)
+                .is_err(),
+            "release {case}"
+        );
+    }
+    let live = step(Some(peer()), true, false);
+    let mut claim = plan.clone();
+    claim.claim[0] ^= 1;
+    assert!(
+        qualifier
+            .reconcile_anchors(&original, &original, &claim, live)
+            .is_err(),
+        "journal plan differs"
+    );
+    let mut moved = original.clone();
+    moved.invocation[0] ^= 1;
+    assert!(
+        qualifier
+            .reconcile_anchors(&moved, &original, &plan, live)
+            .is_err(),
+        "journal scope differs"
+    );
+    let mut host = original.clone();
+    host.host[0] ^= 1;
+    assert!(
+        qualifier
+            .reconcile_anchors(&original, &host, &plan, live)
+            .is_err(),
+        "another host"
+    );
+    assert_eq!(fx.outstanding(), Some(plan.attempt.0), "no refusal wrote");
+
+    none(live).unwrap();
+    assert_eq!(
+        fx.outstanding(),
+        Some(plan.attempt.0),
+        "reconcile writes nothing"
+    );
+    qualifier
+        .release_anchors(&original, &original, &plan, live)
+        .unwrap();
+    assert_eq!(fx.outstanding(), None);
+    assert_eq!(
+        fx.row(plan.attempt).unwrap().released_boot,
+        Some(original.boot)
+    );
+    for route in [step(None, false, false), AnchorRoute::Terminal] {
+        qualifier
+            .release_anchors(&original, &original, &plan, route)
+            .unwrap();
+    }
+}
+
+/// Contract 4 case (b): a proven teardown of the row's peer in this invocation is absence.
+#[test]
+fn a_proven_teardown_of_the_row_peer_is_absence() {
+    let fx = Fx::bound();
+    let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
+    let (_active, plan) = activate(&qualifier);
+    let torn = Peer {
+        registration: [0xb7; 16],
+        generation: u64::MAX - 1,
+    };
+    qualifier
+        .qualifier_assets(plan.attempt, &scope(), torn)
+        .unwrap();
+    assert_eq!(fx.row(plan.attempt).unwrap().peer_generation, u64::MAX - 1);
+    let later = step(None, false, false);
+    assert!(
+        qualifier
+            .release_anchors(&scope(), &scope(), &plan, later)
+            .is_err(),
+        "registration loss alone proves nothing"
+    );
+    record_proven_teardown(torn.registration, torn.generation);
+    qualifier
+        .release_anchors(&scope(), &scope(), &plan, later)
+        .unwrap();
+    assert_eq!(fx.outstanding(), None);
+}
+
+/// Contract 4 new boot: only P3 step 2's open replay or the P3 terminal settlement decides a
+/// prior boot's row; housekeeping (P3 step 4) and any other request refuse. A same-boot
+/// crash-cut row stays `issued` without a verified predecessor exit.
+#[test]
+fn a_prior_boot_row_is_released_only_by_the_open_replay_or_the_terminal_settlement() {
+    let fx = Fx::bound();
+    let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
+    let mut rebooted = scope();
+    rebooted.boot = [0x30; 16];
+    let mut predecessor = scope();
+    predecessor.invocation = [0x40; 16];
+
+    for settle in [step(None, false, true), AnchorRoute::Terminal] {
+        let (_active, plan) = activate(&qualifier);
+        qualifier
+            .qualifier_assets(plan.attempt, &scope(), peer())
+            .unwrap();
+        for refused in [step(None, false, false), step(Some(peer()), true, false)] {
+            assert!(
+                qualifier
+                    .release_anchors(&scope(), &rebooted, &plan, refused)
+                    .is_err(),
+                "a new-boot request outside step 2 or the settlement"
+            );
+        }
+        assert!(
+            qualifier
+                .release_anchors(&scope(), &predecessor, &plan, AnchorRoute::Terminal)
+                .is_err(),
+            "same-boot crash cut without a verified predecessor exit"
+        );
+        assert_eq!(fx.outstanding(), Some(plan.attempt.0));
+        qualifier
+            .release_anchors(&scope(), &rebooted, &plan, settle)
+            .unwrap();
+        assert_eq!(
+            fx.row(plan.attempt).unwrap().released_boot,
+            Some(rebooted.boot)
+        );
+        assert_eq!(fx.outstanding(), None);
     }
 }

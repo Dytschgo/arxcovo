@@ -18,7 +18,9 @@ use super::{
 };
 use crate::{
     service::launch::issuer_ready,
-    vm::linux_installed::{ActorRpc, JournalServer, recv_frame, send_frame},
+    vm::linux_installed::{
+        ActorRpc, JournalServer, record_proven_teardown, recv_frame, send_frame,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -503,6 +505,58 @@ impl ActorRpc for ActorSession<'_> {
         }
         let mut fds = [PollFd::from_borrowed_fd(self.pidfd.as_fd(), PollFlags::IN)];
         poll(&mut fds, Some(&Timespec::default())).is_ok_and(|n| n == 0)
+    }
+
+    fn peer(&self) -> Option<([u8; 16], u64)> {
+        Some((
+            self.registered().ok()?.launch_id,
+            self.readiness().ok()?.generation,
+        ))
+    }
+
+    fn lost(&self) -> bool {
+        !self.alive() || self.generation_lost()
+    }
+
+    /// ADR 0100 X06 contract 6: the supervisor's existing retirement teardown of the adopted
+    /// pair. `Ok` only when the pair's retirement proved the reap and recursive `populated 0`
+    /// of the actor subtree, which this invocation then records for that peer.
+    fn contain_loss(&self) -> Result<()> {
+        let peer = self.peer();
+        ensure!(
+            self.pair
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some(),
+            "no adopted actor pair to retire"
+        );
+        self.close_checked()?;
+        if let Some((registration, generation)) = peer {
+            record_proven_teardown(registration, generation);
+        }
+        Ok(())
+    }
+}
+
+impl ActorSession<'_> {
+    /// The adopted pair's generation is no longer live. A busy pair lock, an unadopted pair
+    /// or a pair without live authorization reports no loss here; pidfd exit and transport
+    /// failure still trigger through `alive`.
+    fn generation_lost(&self) -> bool {
+        let pair = self
+            .pair
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(pair, _)| Arc::clone(pair));
+        let Some(pair) = pair else {
+            return false;
+        };
+        let Ok(mut held) = pair.try_lock() else {
+            return false;
+        };
+        held.live_authorization()
+            .is_ok_and(|authorization| authorization.lost_generation())
     }
 }
 

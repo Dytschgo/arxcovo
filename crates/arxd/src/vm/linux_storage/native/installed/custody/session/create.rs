@@ -109,8 +109,11 @@ impl Custody<'_> {
             allocation: None,
         };
         if session.target != target || self.slot.is_vacant() {
-            let turnover =
-                turnover::Turnover::withdraw(self.published, session.binding, authority, by)?;
+            // ADR 0100 X06 contract 3: exclusive before the turnover takes `current`, until
+            // the successor's set completes or fails.
+            let published = self.published;
+            let _exclusive = published.turn(by)?;
+            let turnover = turnover::Turnover::withdraw(published, session.binding, authority, by)?;
             *session = self.activate(target, None, Selection::Admission(&turnover), by, None)?;
         }
         let grant = self

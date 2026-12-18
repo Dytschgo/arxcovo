@@ -144,6 +144,7 @@ fn v18_upgrade_preserves_v17_rows_and_infers_no_static_custody() -> Result<()> {
     drop(store);
 
     let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(crate::store::vm::linux_test::DROP_V25)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V24)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
@@ -199,6 +200,7 @@ fn v17_upgrade_preserves_v16_custody_without_inventing_writer_provenance() -> Re
     drop(store);
 
     let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(crate::store::vm::linux_test::DROP_V25)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V24)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
@@ -249,6 +251,7 @@ fn v16_upgrade_preserves_v15_rows_and_infers_no_native_binding() -> Result<()> {
     // Run recovery once before taking the baseline for the upgrade.
     let before = VmStore::open(dir.path(), NOW)?.transact(|db| dump(db))?;
     let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(crate::store::vm::linux_test::DROP_V25)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V24)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;

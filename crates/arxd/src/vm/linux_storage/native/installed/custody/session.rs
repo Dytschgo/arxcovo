@@ -46,7 +46,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     os::fd::OwnedFd,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         mpsc::{Receiver, SyncSender},
     },
     time::Instant,
@@ -88,9 +88,108 @@ struct WriterPublication {
     fenced: std::sync::atomic::AtomicBool,
     current: Mutex<Option<(WriterBinding, WriterHealth)>>,
     bootstrap: OnceLock<[u8; 32]>,
+    /// The qualifier turnover gate (ADR 0100 X06 contract 3).
+    gate: Mutex<Gate>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Gate {
+    readers: u32,
+    turning: bool,
+}
+
+/// A writer turnover is in progress or has happened: the qualifier step or journal commit
+/// refuses (ADR 0100 X06 contract 3).
+#[derive(Debug)]
+pub(in crate::vm) struct GateClosed;
+
+impl std::fmt::Display for GateClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Linux TEST qualifier refused: writer turnover gate closed")
+    }
+}
+
+impl std::error::Error for GateClosed {}
+
+/// One held shared side of the turnover gate. It never waits to be taken; dropping it
+/// releases the reader and wakes a waiting turnover.
+pub(in crate::vm) struct SharedTurnover(PublishedWriter);
+
+impl Drop for SharedTurnover {
+    fn drop(&mut self) {
+        let mut gate = self.0.gate();
+        gate.readers = gate.readers.saturating_sub(1);
+        drop(gate);
+        self.0.0.changed.notify_all();
+    }
+}
+
+/// The custody thread's exclusive side. It is held until the successor's publication or the
+/// retirement completes, on error paths too; dropping it reopens the gate.
+pub(super) struct ExclusiveTurnover<'a>(&'a PublishedWriter);
+
+impl Drop for ExclusiveTurnover<'_> {
+    fn drop(&mut self) {
+        self.0.gate().turning = false;
+        self.0.0.changed.notify_all();
+    }
 }
 
 impl PublishedWriter {
+    fn gate(&self) -> MutexGuard<'_, Gate> {
+        self.0
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The shared side: never waits, refuses while a turnover is in progress.
+    pub(in crate::vm) fn qualifier_shared(&self) -> Result<SharedTurnover> {
+        let mut gate = self.gate();
+        ensure!(!gate.turning, GateClosed);
+        gate.readers = gate.readers.checked_add(1).ok_or(GateClosed)?;
+        Ok(SharedTurnover(self.clone()))
+    }
+
+    /// The exclusive side, taken only by the custody thread: new shared acquisitions refuse
+    /// from now on, and it waits until no shared holder remains or `by` passes. A timeout
+    /// reopens the gate and refuses with no publication change.
+    pub(super) fn turn(&self, by: Instant) -> Result<ExclusiveTurnover<'_>> {
+        if self.close(by)? {
+            return Ok(ExclusiveTurnover(self));
+        }
+        self.gate().turning = false;
+        self.0.changed.notify_all();
+        Err(UNCONFIRMED.into())
+    }
+
+    /// `turn` without the reset: sets `turning`, waits for the readers until `by`, and never
+    /// clears `turning`. `true` once no shared holder remains.
+    fn close(&self, by: Instant) -> Result<bool> {
+        let mut gate = self.gate();
+        gate.turning = true;
+        let wait = by.saturating_duration_since(Instant::now());
+        let (gate, _) = self
+            .0
+            .changed
+            .wait_timeout_while(gate, wait, |gate| gate.readers > 0)
+            .map_err(|_| UNCONFIRMED)?;
+        Ok(gate.readers == 0)
+    }
+
+    /// The final clear's deferred wait: no bound, holding no other lock.
+    fn wait_readers(&self) -> Result<()> {
+        let gate = self.gate();
+        drop(
+            self.0
+                .changed
+                .wait_while(gate, |gate| gate.readers > 0)
+                .map_err(|_| UNCONFIRMED)?,
+        );
+        Ok(())
+    }
+
     // A failed create can revoke liveness from its worker. Only the custody
     // thread publishes or retires the writer itself.
     fn fence(&self) {
@@ -254,15 +353,49 @@ pub(super) fn serve(
                 installed: Some(installed),
             };
             let outcome = custody.run(None, ready, queue, by);
-            let cleared = published.set(None);
-            let drained = custody
-                .slot
-                .retire(|link| host.drain(link, Instant::now() + super::TIMEOUT));
-            outcome.and(cleared).and(drained)
+            outcome.and(final_clear(
+                published,
+                Instant::now() + super::TIMEOUT,
+                || {
+                    custody
+                        .slot
+                        .retire(|link| host.drain(link, Instant::now() + super::TIMEOUT))
+                },
+            ))
         });
     if let Err(error) = result {
         let _ = ready.try_send(Err(error));
     }
+}
+
+/// ADR 0100 X06 contract 3 final clear: fence, then close the gate until `by` (`TIMEOUT` from
+/// now in `serve`). Clear and drain only once no shared holder exists. On a timeout neither
+/// runs: the fence and `turning` stay set, the deferral is reported, and the custody thread
+/// waits without a bound for the last reader before it clears, drains and reports the result.
+fn final_clear(
+    published: &PublishedWriter,
+    by: Instant,
+    drain: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    published.fence();
+    let closed = published.close(by)?;
+    if !closed {
+        eprintln!(
+            "arxd: Linux TEST writer retirement incomplete; a qualifier holder is still \
+             inside its operation, clear and drain deferred"
+        );
+        published.wait_readers()?;
+    }
+    let result = published.set(None).and_then(|()| drain());
+    if !closed {
+        match &result {
+            Ok(()) => eprintln!("arxd: deferred Linux TEST writer clear and drain completed"),
+            Err(error) => {
+                eprintln!("arxd: deferred Linux TEST writer clear and drain failed: {error:#}");
+            }
+        }
+    }
+    result
 }
 
 struct Custody<'a> {
@@ -726,10 +859,17 @@ impl Custody<'_> {
             };
             witness.stamp()?;
         }
+        // The P1 bootstrap set precedes every qualifier guard; it still takes the exclusive
+        // turnover side immediately before the set (ADR 0100 X06 contract 3). Every other
+        // activation runs inside its caller's exclusive span.
+        let published = self.published;
+        let _exclusive = matches!(selection, Selection::Bootstrap)
+            .then(|| published.turn(by))
+            .transpose()?;
         let _held = turnover
             .map(|t| t.sample(binding, Some(&link.health()), |a| a.checkpoint(None, by)))
             .transpose()?;
-        self.published.set(Some((binding, link.health())))?;
+        published.set(Some((binding, link.health())))?;
         Ok(session)
     }
 }

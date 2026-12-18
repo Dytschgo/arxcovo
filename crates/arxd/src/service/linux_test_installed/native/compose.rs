@@ -21,8 +21,8 @@ use super::{
         shipping_record,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
-    ActorSession, InstalledClock, LiveWitnesses, NativeInstalledEffects, QualifierCustody,
-    SessionParts, VmController,
+    ActorSession, InstalledClock, LiveWitnesses, NativeInstalledEffects, QUALIFY_BUDGET,
+    QualifierHandle, SessionParts, VmController,
     actor_slot::ActorSlot,
     deployment::{StagedDeployment, profile_pins, qualify_storage},
 };
@@ -42,9 +42,12 @@ use crate::{
         trace_marker,
         unix::bootstrap::require_actor_launch,
     },
-    vm::linux_installed::{
-        ActorBackendProxy, ActorRpc, GrantIssuer, JournalServer, LeafRegistry, LedgerView,
-        LiveAuthorization, ServiceLedger, guest_journal_server,
+    vm::{
+        linux_installed::{
+            ActorBackendProxy, ActorRpc, GrantIssuer, JournalServer, LeafRegistry, LedgerView,
+            LiveAuthorization, ServiceLedger, guest_journal_server, recover_installed,
+        },
+        linux_storage::native::installed::InstalledStorageCustody,
     },
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -294,6 +297,12 @@ impl StagedRoute {
             },
         );
         let joined = joined.map_err(|error| with_cleanup(join_failure(error), route.retire()))?;
+        // ADR 0100 X06 contract 4: installed P3 qualifier recovery after the issuer-ready
+        // acknowledgment and before TEST publication, tool registration and dispatch.
+        if let Err(error) = recover_qualifier(effects, self.deployment.custody(), &joined) {
+            let closed = joined.session.close_checked();
+            return Err(with_cleanup(error, both(closed, route.retire())));
+        }
         let actor_pid = joined.session.actor_pid();
         let custody = route.listener_custody();
         publish(
@@ -367,12 +376,30 @@ impl StagedRoute {
     }
 }
 
+/// Installed P3 qualifier recovery over the joined session (ADR 0100 X06 contract 4): replay
+/// the open attempt, settle terminal anchors, run housekeeping and require that no `issued`
+/// anchor row remains, within the qualify budget. Any failure keeps TEST closed.
+fn recover_qualifier(
+    effects: &NativeInstalledEffects,
+    custody: &InstalledStorageCustody,
+    joined: &Joined<'static, P3>,
+) -> Result<()> {
+    let cutoff = tokio::time::Instant::now() + QUALIFY_BUDGET;
+    recover_installed(
+        &joined.session,
+        &effects.qualifier_dir,
+        cutoff,
+        &joined.witness.qualifier,
+        &|| custody.qualifier_anchor_outstanding(),
+    )
+}
+
 /// P3 of one joined session: the attested ledger's journal server and the custody
 /// qualifier and the refreshed admission sample. Nothing in it is published yet.
 struct P3 {
     admission: LiveWitnesses,
     journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
-    qualifier: Arc<dyn QualifierCustody>,
+    qualifier: QualifierHandle,
 }
 
 /// What P3 needs besides the assembled session.
@@ -382,7 +409,8 @@ struct P3Inputs<'a> {
     custody: Arc<crate::vm::linux_storage::native::installed::InstalledStorageCustody>,
     live: Arc<dyn LiveAuthorization>,
     guest: crate::vm::linux_installed::GuestInputs,
-    /// The staged QEMU and SeaBIOS pins, generation and budget the custody qualifier holds.
+    /// The staged QEMU, SeaBIOS and bootstrap pins, closure, distribution, generation and
+    /// budget the custody qualifier holds.
     qualifier: crate::vm::linux_storage::native::installed::QualifierPins,
     boot: [u8; 16],
 }
@@ -429,7 +457,7 @@ impl P3 {
     fn refresh(
         effects: &NativeInstalledEffects,
         journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
-        qualifier: Arc<dyn QualifierCustody>,
+        qualifier: QualifierHandle,
     ) -> Result<Self> {
         let admission = effects.acquire(Phase::Admission, None)?;
         ensure!(

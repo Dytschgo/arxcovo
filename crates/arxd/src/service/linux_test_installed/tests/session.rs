@@ -345,3 +345,57 @@ impl ActorSession<'static> {
         (service, channel)
     }
 }
+
+/// ADR 0100 X06 contract 6: actor-loss containment is the adopted pair's own retirement.
+/// Without a pair it refuses with no effect; a retirement that cannot prove containment (for
+/// example a fenced drain that stays stalled) fails closed; a retirement that proves it,
+/// however many intermediate timeouts it escalated through, returns `Ok`. Either way the
+/// session ends and the pair is retired exactly once.
+#[test]
+fn actor_loss_containment_retires_the_adopted_pair_and_fails_closed_without_proof() {
+    use crate::service::linux_test_installed::peer::registered::PairAuthority;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Pair(Arc<AtomicUsize>, bool);
+
+    impl PairAuthority for Pair {
+        fn facts(&self) -> PairFacts {
+            panic!("retirement reads no pair facts")
+        }
+        fn check_lane(&mut self, _: BorrowedFd<'_>, _: Instant) -> Result<OwnedFd> {
+            anyhow::bail!("no lanes")
+        }
+        fn check_pidfd(&mut self, _: BorrowedFd<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn revalidate(&mut self, _: Instant) -> Result<()> {
+            Ok(())
+        }
+        fn retire(&mut self) -> Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ensure!(self.1, "final drain unconfirmed");
+            Ok(())
+        }
+    }
+
+    let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+    for proven in [false, true] {
+        let (service, _request, _control) = session(&clock);
+        assert!(!service.lost(), "a live actor");
+        assert!(service.contain_loss().is_err(), "no adopted pair");
+        assert!(!service.lost(), "a refused containment has no effect");
+
+        let retired = Arc::new(AtomicUsize::new(0));
+        let pair: Box<dyn PairAuthority> = Box::new(Pair(Arc::clone(&retired), proven));
+        service.adopt(Arc::new(Mutex::new(pair)), None);
+        assert!(
+            !service.lost(),
+            "an adopted pair without live authorization"
+        );
+        assert_eq!(service.contain_loss().is_ok(), proven);
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        assert!(service.lost(), "the session ended");
+        assert!(service.contain_loss().is_err(), "retired once");
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+    }
+}

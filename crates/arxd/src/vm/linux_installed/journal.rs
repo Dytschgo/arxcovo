@@ -309,6 +309,12 @@ pub(crate) trait LiveAuthorization: Send + Sync {
     ) -> bool {
         self.authorize(until, apply)
     }
+
+    /// The generation is no longer live: closing, revoked (`Acknowledged` included) or
+    /// fenced. One of the ADR 0100 X06 contract 6 actor-loss triggers.
+    fn lost_generation(&self) -> bool {
+        false
+    }
 }
 
 impl LiveAuthorization
@@ -316,6 +322,10 @@ impl LiveAuthorization
 {
     fn authorize(&self, until: Instant, apply: &mut dyn FnMut()) -> bool {
         Self::authorize(self, until, apply).is_ok()
+    }
+
+    fn lost_generation(&self) -> bool {
+        !self.live()
     }
 }
 

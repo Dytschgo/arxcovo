@@ -446,6 +446,11 @@ impl Leaf {
         self.foreign.load(Ordering::Acquire)
     }
 
+    /// The shared sticky flag, for the watchdog's attribution slot (contract 6).
+    pub(super) fn foreign_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.foreign)
+    }
+
     pub(super) fn mark_foreign(&self) {
         self.foreign.store(true, Ordering::Release);
     }
@@ -503,7 +508,11 @@ fn populated_fd(dir: &File) -> io::Result<bool> {
     }
 }
 
-fn members_fd(dir: &File, foreign: &AtomicBool, pid: Option<u32>) -> io::Result<Members> {
+pub(super) fn members_fd(
+    dir: &File,
+    foreign: &AtomicBool,
+    pid: Option<u32>,
+) -> io::Result<Members> {
     let stat = read_fd(dir, "cgroup.stat")?;
     let descendants = field(&stat, "nr_descendants")?
         .parse::<u64>()

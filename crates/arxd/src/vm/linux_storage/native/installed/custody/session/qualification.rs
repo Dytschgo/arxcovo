@@ -450,13 +450,18 @@ impl Custody<'_> {
             clock,
             by,
         };
-        self.published.withdraw(None, by)?;
+        // ADR 0100 X06 contract 3: each turnover and failed-writer clear is one exclusive span.
+        let published = self.published;
+        let exclusive = published.turn(by)?;
+        published.withdraw(None, by)?;
         *session =
             self.activate_with_probe(target, None, Selection::PlannedProbe, by, None, Some(&live))?;
+        drop(exclusive);
         ensure!(session.binding.epoch.number > before, UNCONFIRMED);
         let result = self.run_flat_probe(session, &mut live, &plan, now);
         if result.is_err() {
-            self.published.set(None)?;
+            let _exclusive = published.turn(Instant::now() + super::super::TIMEOUT)?;
+            published.set(None)?;
             self.slot.retire(|link| {
                 self.manager
                     .drain(link, Instant::now() + super::super::TIMEOUT)
@@ -560,7 +565,9 @@ impl Custody<'_> {
             UNCONFIRMED
         );
         let epoch = session.binding.epoch;
-        self.published.withdraw(None, live.by)?;
+        let published = self.published;
+        let exclusive = published.turn(live.by)?;
+        published.withdraw(None, live.by)?;
         self.slot.retire(|link| self.manager.drain(link, live.by))?;
         *session = self.activate_with_probe(
             target,
@@ -570,6 +577,7 @@ impl Custody<'_> {
             None,
             Some(live),
         )?;
+        drop(exclusive);
         ensure!(
             session.binding.epoch.binding == epoch.binding
                 && session.binding.epoch.number > epoch.number

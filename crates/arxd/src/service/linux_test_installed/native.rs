@@ -78,8 +78,8 @@ use crate::{
         DiskClaim, FailureReason, HostObservation, Id, InstalledCreatePlan, Resources,
         VmController,
         linux_installed::{
-            ActorBackendProxy, ActorRpc, CatalogBinding, QualifierCustody, QualifierInputs,
-            qualify_installed,
+            ActorBackendProxy, ActorRpc, CatalogBinding, QualifierHandle, QualifierInputs,
+            qualify_installed, step_scope,
         },
     },
 };
@@ -120,7 +120,7 @@ pub(crate) struct NativeInstalledEffects {
     last_good: Mutex<LiveWitnesses>,
     live: Arc<ActorBackendProxy>,
     qualifier_dir: PathBuf,
-    qualifier: Mutex<Option<Arc<dyn QualifierCustody>>>,
+    qualifier: Mutex<Option<QualifierHandle>>,
 }
 
 impl NativeInstalledEffects {
@@ -477,10 +477,10 @@ impl InstalledTestEffects for NativeInstalledEffects {
                 .qualify_budget()
                 .map_or(QUALIFY_BUDGET, |b| b.min(QUALIFY_BUDGET));
             let cutoff = tokio::time::Instant::now() + budget;
-            let scope = super::protocol::Scope::default();
+            let scope = step_scope();
             let lh02_event = async move {
                 tokio::task::spawn_blocking(move || {
-                    qualify_installed(&rpc, scope, &dir, cutoff, inputs)
+                    qualify_installed(&*rpc, scope, &dir, cutoff, inputs)
                 })
                 .await?
             };

@@ -7,6 +7,10 @@ pub(crate) mod qualification;
 #[cfg(test)]
 pub(crate) use qualification::DROP_V24;
 pub(super) use qualification::MIGRATE_V24;
+pub(crate) mod qualifier_anchor;
+#[cfg(test)]
+pub(crate) use qualifier_anchor::DROP_V25;
+pub(super) use qualifier_anchor::MIGRATE_V25;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")]

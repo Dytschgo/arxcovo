@@ -29,13 +29,19 @@ impl InstalledQualifier for AbsentProvider {
     fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
         Err(Error::Invalid)
     }
-    fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
+    fn assets(&self, _: &Plan) -> Result<AssetEnrollment, Error> {
         Err(Error::Invalid)
     }
     fn stage_bootstrap(&self, _: Enrollment) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
+    fn arm_watchdog(
+        &self,
+        _: WorkerBinding,
+        _: &File,
+        _: Arc<WatchSlot>,
+        _: Instant,
+    ) -> Result<(), Error> {
         Err(Error::Invalid)
     }
     fn observe_workload(&self, _: &Birth) -> Result<Option<WorkloadSample>, Error> {
@@ -44,10 +50,10 @@ impl InstalledQualifier for AbsentProvider {
     fn termination_isolated(&self, _: &Birth) -> bool {
         false
     }
-    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan, _: bool) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan, _: bool) -> Result<(), Error> {
         Err(Error::Invalid)
     }
 }
@@ -424,6 +430,7 @@ fn fixture_assets(plan: Plan) -> Assets {
         qemu_closure: [2; 32],
         distribution: crate::vm::qemu_distribution::test_linux_distribution(),
         plan,
+        copy: Arc::new(()),
     }
 }
 
@@ -559,13 +566,19 @@ impl InstalledQualifier for PermittedProvider {
     fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
         Err(Error::Invalid)
     }
-    fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
+    fn assets(&self, _: &Plan) -> Result<AssetEnrollment, Error> {
         Err(Error::Invalid)
     }
     fn stage_bootstrap(&self, _: Enrollment) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
+    fn arm_watchdog(
+        &self,
+        _: WorkerBinding,
+        _: &File,
+        _: Arc<WatchSlot>,
+        _: Instant,
+    ) -> Result<(), Error> {
         Err(Error::Invalid)
     }
     fn observe_workload(&self, _: &Birth) -> Result<Option<WorkloadSample>, Error> {
@@ -574,10 +587,10 @@ impl InstalledQualifier for PermittedProvider {
     fn termination_isolated(&self, _: &Birth) -> bool {
         false
     }
-    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan, _: bool) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan, _: bool) -> Result<(), Error> {
         Err(Error::Invalid)
     }
 }
@@ -723,6 +736,11 @@ async fn quarantine_retirement_waits_for_observer_completion_before_freeing_slot
         receipt: Some(receipt),
         wait_done,
         go_sent: true,
+        watch: WatchSlot::new(
+            attempt,
+            File::open("/proc").unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        ),
     }));
 
     // Synchronously calling retire_quarantined aborts the observer task, but

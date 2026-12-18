@@ -42,7 +42,7 @@ use crate::{
     },
     vm::{
         HostObservation, Id, InstalledCreatePlan, Resources,
-        linux_installed::{CatalogBinding, QualifierCustody, StorageSettlement},
+        linux_installed::{CatalogBinding, QualifierHandle, StorageSettlement},
         linux_storage::clone::enrollment::LiveProvisioning,
     },
 };
@@ -231,16 +231,17 @@ impl InstalledStorageCustody {
         Ok(Arc::new(WriterGrantCell::new(bound.writer.clone())))
     }
 
-    /// P3 only (ADR 0100 Step 3c-2 and its X05 addendum): the production qualifier custody.
-    /// It covers the service's held `directory`, this incarnation's P1 writer and the staged
-    /// QEMU and SeaBIOS assets that `pins` names beneath a duplicate of P0's held guest asset
-    /// anchor. Refuses before P0 and P1, on any unverified asset and on a staged budget that
-    /// differs from the derived one.
+    /// P3 only (ADR 0100 Step 3c-2 and its X05 and X06 addenda): the production qualifier
+    /// custody. It covers the service's held `directory`, this incarnation's P1 writer and the
+    /// staged QEMU, SeaBIOS and bootstrap assets that `pins` names beneath a duplicate of P0's
+    /// held guest asset anchor. Refuses before P0 and P1, on any unverified asset, on a staged
+    /// budget that differs from the derived one and on a QEMU closure that differs from the
+    /// QEMU pin.
     pub(crate) fn qualifier(
         self: &Arc<Self>,
         directory: &Path,
         pins: QualifierPins,
-    ) -> Result<Arc<dyn QualifierCustody>> {
+    ) -> Result<QualifierHandle> {
         let [_, _, anchor] = self.guest_directories()?;
         self.qualifier_with_anchor(directory, anchor, pins)
     }
@@ -251,16 +252,27 @@ impl InstalledStorageCustody {
         directory: &Path,
         anchor: OwnedFd,
         pins: QualifierPins,
-    ) -> Result<Arc<dyn QualifierCustody>> {
+    ) -> Result<QualifierHandle> {
         let writer = self.writer_identity().ok_or(UNCONFIRMED)?;
         self.current_writer(writer)?;
-        Ok(Arc::new(qualifier::CustodyQualifier::hold(
-            Arc::downgrade(self),
-            directory,
-            writer,
-            anchor,
-            pins,
-        )?))
+        Ok(QualifierHandle(Arc::new(
+            qualifier::CustodyQualifier::hold(
+                Arc::downgrade(self),
+                directory,
+                writer,
+                anchor,
+                pins,
+            )?,
+        )))
+    }
+
+    /// The attempt of the one `issued` qualifier anchor row, if any (ADR 0100 X06 contract 4,
+    /// P3 readiness). Refuses before P1.
+    pub(crate) fn qualifier_anchor_outstanding(&self) -> Result<Option<[u8; 16]>> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        bound
+            .store
+            .read_only(|db| crate::store::vm::linux_test::qualifier_anchor::outstanding(db))
     }
 
     /// The current writer session still passes its store check, under this incarnation's P1

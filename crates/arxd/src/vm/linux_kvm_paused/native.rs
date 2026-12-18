@@ -7,6 +7,7 @@ mod leaf;
 mod process;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use std::{
     collections::HashMap,
@@ -17,7 +18,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Weak, atomic::AtomicBool},
     task::Poll,
     time::{Duration, Instant as HostInstant},
 };
@@ -55,8 +56,8 @@ use crate::{
         linux_kvm_worker::{
             Asset, AttemptId, Digest, DirectoryKey, Error, ExecIdentity, GoDelivery, Kill,
             LeafBinding, LeafCreation, LeafKey, LeafOccupancy, Limits, Plan, ProcessKey,
-            ProcessState, Ready, Reap, Scope, Spawn, SupervisorQualifierHost, Wait, WaitCode,
-            WorkerBinding, WorkerPoll, WorkerReport, observe_prelaunch,
+            ProcessState, Ready, Reap, Scope, Spawn, SupervisorQualifierHost, Token, Wait,
+            WaitCode, WorkerBinding, WorkerPoll, WorkerReport, observe_prelaunch,
         },
         linux_test_admission::{
             Hierarchy,
@@ -71,6 +72,7 @@ pub(in crate::vm) use leaf::Resources;
 use leaf::{Gate, Leaf, Members};
 pub(in crate::vm) use process::Birth;
 use process::{birth_id, check_namespaces, invalid, live, pid_directory, pid_u32, read_stat};
+pub(in crate::vm) use watch::WatchSlot;
 
 /// The protected provider owns the manager-started actor enrollment, loaded
 /// policies, durable asset anchors and independent live observations. No
@@ -87,7 +89,7 @@ pub(in crate::vm) trait InstalledQualifier: ControlFence {
         hierarchy: &Hierarchy,
         child: Option<&Birth>,
     ) -> Result<Resources, Error>;
-    fn assets(&self, plan: &Plan) -> Result<AssetEnrollment<'_>, Error>;
+    fn assets(&self, plan: &Plan) -> Result<AssetEnrollment, Error>;
     /// Stage a private, one-use enrollment before cloning. The early helper
     /// consumes it through protected installed state bound to fd 0's cookie.
     fn stage_bootstrap(&self, enrollment: Enrollment) -> Result<(), Error>;
@@ -96,12 +98,18 @@ pub(in crate::vm) trait InstalledQualifier: ControlFence {
         None
     }
     /// Arm the installed watchdog with independent execution before any
-    /// birth. The protected provider retains its exact containment authority
-    /// through an actor crash and refuses to signal foreign members.
+    /// birth (ADR 0100 X06 contract 6). The host publishes the original
+    /// pidfd and key into `slot` right after `clone3`, before `Go`. At the
+    /// deadline the watchdog writes `cgroup.kill` only when the leaf provably
+    /// holds exactly the original; otherwise it latches `foreign` and signals
+    /// only the original pidfd. The watchdog is an actor thread and dies with
+    /// the actor; containment after actor loss is the service's retirement
+    /// teardown, which reaps the whole `actor/` subtree.
     fn arm_watchdog(
         &self,
         binding: WorkerBinding,
         leaf: &File,
+        slot: Arc<WatchSlot>,
         deadline: Instant,
     ) -> Result<(), Error>;
     /// Bound this sample to the live original process and current loaded
@@ -115,19 +123,47 @@ pub(in crate::vm) trait InstalledQualifier: ControlFence {
     /// The original scope identifies the durable anchors. The current one
     /// authorizes the writer, including prior-boot release after a restart.
     /// Reconciliation accepts proved, synced absence on an idempotent retry.
+    /// `holds_none` states that this actor holds no copy of the attempt's
+    /// descriptors and no `Current` for it (ADR 0100 X06 contract 4 (a)).
     fn reconcile_anchors(
         &self,
         original: &Scope,
         current: &Scope,
         plan: &Plan,
+        holds_none: bool,
     ) -> Result<(), Error>;
-    fn release_anchors(&self, original: &Scope, current: &Scope, plan: &Plan) -> Result<(), Error>;
+    fn release_anchors(
+        &self,
+        original: &Scope,
+        current: &Scope,
+        plan: &Plan,
+        holds_none: bool,
+    ) -> Result<(), Error>;
 }
 
-pub(in crate::vm) struct AssetEnrollment<'a> {
-    pub(in crate::vm) qemu: EnrolledAsset<'a>,
-    pub(in crate::vm) bios: EnrolledAsset<'a>,
-    pub(in crate::vm) bootstrap: EnrolledAsset<'a>,
+/// One enrolled descriptor the provider owns, with its pin.
+pub(in crate::vm) struct EnrolledFile {
+    pub(in crate::vm) file: File,
+    pub(in crate::vm) pin: ArtifactPin,
+    pub(in crate::vm) verity_sha256: [u8; 32],
+}
+
+impl EnrolledFile {
+    fn enrolled(&self) -> EnrolledAsset<'_> {
+        EnrolledAsset {
+            anchor: &self.file,
+            pin: self.pin,
+            verity_sha256: self.verity_sha256,
+        }
+    }
+}
+
+/// The provider's one asset answer (ADR 0100 X06 contract 0): QEMU, SeaBIOS and the
+/// bootstrap, with the closures, generations and distribution delivered with them.
+pub(in crate::vm) struct AssetEnrollment {
+    pub(in crate::vm) qemu: EnrolledFile,
+    pub(in crate::vm) bios: EnrolledFile,
+    pub(in crate::vm) bootstrap: EnrolledFile,
     pub(in crate::vm) bootstrap_closure: Digest,
     pub(in crate::vm) qemu_closure: Digest,
     pub(in crate::vm) runtime_generation: u64,
@@ -150,6 +186,9 @@ pub(in crate::vm) struct Assets {
     qemu_closure: Digest,
     distribution: EnrolledLinuxDistribution,
     plan: Plan,
+    // Every copy shares this token; the host's weak reference tells whether any copy of the
+    // attempt's descriptors is still open (contract 4 (a)).
+    copy: Arc<()>,
 }
 
 struct Stdio {
@@ -211,6 +250,7 @@ struct Current {
     receipt: Option<Reap>,
     wait_done: bool,
     go_sent: bool,
+    watch: Arc<WatchSlot>,
 }
 
 type ForeignLeafKey = (String, u64, u64, u64);
@@ -230,6 +270,7 @@ pub(in crate::vm) struct NativeQualifierHost<E: InstalledQualifier> {
     attempt_cancel: Shutdown,
     never_created: Option<AttemptId>,
     foreign_leaves: HashMap<ForeignLeafKey, Arc<AtomicBool>>,
+    copies: HashMap<Token, Weak<()>>,
     poisoned: bool,
 }
 
@@ -263,6 +304,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             attempt_cancel: Shutdown::default(),
             never_created: None,
             foreign_leaves: HashMap::new(),
+            copies: HashMap::new(),
             poisoned: false,
         })
     }
@@ -673,6 +715,7 @@ impl Assets {
             qemu_closure: self.qemu_closure,
             distribution: self.distribution,
             plan: self.plan.clone(),
+            copy: Arc::clone(&self.copy),
         })
     }
 }
@@ -723,8 +766,8 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     fn pin_assets(&mut self, plan: &Plan) -> Result<Assets, Error> {
         let _permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
         let enrolled = self.enrolled.assets(plan)?;
-        if !matches_asset(&enrolled.qemu, plan.qemu)
-            || !matches_asset(&enrolled.bios, plan.bios)
+        if !matches_asset(&enrolled.qemu.enrolled(), plan.qemu)
+            || !matches_asset(&enrolled.bios.enrolled(), plan.bios)
             || enrolled.bootstrap_closure == [0; 32]
             || enrolled.qemu_closure == [0; 32]
             || enrolled.runtime_generation != plan.runtime_generation
@@ -734,22 +777,22 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         }
         let pinned = PinnedAssets::verify_held(
             (
-                enrolled.qemu.anchor.try_clone().map_err(|_| Error::Stale)?,
-                enrolled.qemu,
+                enrolled.qemu.file.try_clone().map_err(|_| Error::Stale)?,
+                enrolled.qemu.enrolled(),
             ),
             (
-                enrolled.bios.anchor.try_clone().map_err(|_| Error::Stale)?,
-                enrolled.bios,
+                enrolled.bios.file.try_clone().map_err(|_| Error::Stale)?,
+                enrolled.bios.enrolled(),
             ),
         )
         .map_err(|_| Error::Stale)?;
         let bootstrap = enrolled
             .bootstrap
-            .anchor
+            .file
             .try_clone()
             .map_err(|_| Error::Stale)?;
         if object_id(bootstrap.as_fd()).ok() == object_id(pinned.image.as_fd()).ok()
-            || check_held(&bootstrap, &enrolled.bootstrap).is_none()
+            || check_held(&bootstrap, &enrolled.bootstrap.enrolled()).is_none()
             || !enrolled
                 .bootstrap
                 .pin
@@ -758,6 +801,9 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         {
             return Err(Error::Stale);
         }
+        let copy = Arc::new(());
+        self.copies.retain(|_, weak| weak.strong_count() > 0);
+        self.copies.insert(plan.attempt.0, Arc::downgrade(&copy));
         Ok(Assets {
             pinned,
             bootstrap,
@@ -765,6 +811,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             qemu_closure: enrolled.qemu_closure,
             plan: plan.clone(),
             distribution: enrolled.distribution,
+            copy,
         })
     }
 
@@ -819,8 +866,13 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             let held_leaf = leaf.duplicate().ok()?;
             let assets = assets.duplicate().ok()?;
             let (exec, io) = self.prepare_launch(&assets, scope, leaf, binding).ok()?;
+            let watch = WatchSlot::new(
+                binding.attempt,
+                self.procfs.try_clone().ok()?,
+                leaf.foreign_flag(),
+            );
             self.enrolled
-                .arm_watchdog(binding, &leaf.fd, deadline)
+                .arm_watchdog(binding, &leaf.fd, Arc::clone(&watch), deadline)
                 .ok()?;
             let cancelled = self.attempt_cancel.cancel_state();
             if *cancelled || Instant::now() >= deadline {
@@ -830,15 +882,22 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             // PreparedExec owns a child socket duplicate. It must disappear
             // before the actor waits for Ready or expects EOF on cancellation.
             drop(exec);
-            Some((outcome, held_leaf, assets, io))
+            Some((
+                outcome,
+                held_leaf,
+                assets,
+                io,
+                watch,
+                (scope.boot, scope.pid_namespace),
+            ))
         })();
-        let Some((outcome, leaf, assets, io)) = prepared else {
+        let Some((outcome, leaf, assets, io, watch, namespace)) = prepared else {
             if !leaf.foreign() {
                 self.never_created = Some(binding.attempt);
             }
             return Spawn::NeverCreated;
         };
-        self.record_spawn(outcome, binding.attempt, |child, cancel| Current {
+        let spawned = self.record_spawn(outcome, binding.attempt, |child, cancel| Current {
             child,
             birth: None,
             cutoff: deadline,
@@ -852,7 +911,10 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             receipt: None,
             wait_done: false,
             go_sent: false,
-        })
+            watch,
+        });
+        self.publish_original(binding.attempt, namespace);
+        spawned
     }
 
     fn identify(&mut self, attempt: &AttemptId) -> Option<ProcessKey> {
@@ -886,6 +948,10 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             .as_ref()
             .is_some_and(|previous| previous.key() != key)
         {
+            return None;
+        }
+        // The key published right after clone must be this birth (contract 6).
+        if !current.watch.publish(current.child.pidfd(), key) {
             return None;
         }
         current.birth = Some(birth);
@@ -1214,6 +1280,12 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         }
         self.current_mut(*attempt)
             .map_or(Wait::LostCustody, |current| {
+                // The watchdog's reap exclusion: while it samples, the original cannot be
+                // reaped and its PID cannot be reused (contract 6).
+                let watch = Arc::clone(&current.watch);
+                let Some(_exclusion) = watch.try_exclude() else {
+                    return Wait::Pending;
+                };
                 let Some(birth) = &current.birth else {
                     // A successful clone returned an original waitable handle
                     // even when identity classification failed. Keep polling on
@@ -1296,6 +1368,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         {
             current.close();
             if current.transports_closed() {
+                current.watch.retire();
                 self.process = Process::Empty;
             }
         }
@@ -1329,10 +1402,11 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         let Ok(_permit) = self.enrolled.permit() else {
             return false;
         };
+        let holds_none = self.holds_none(plan.attempt);
         self.can_access_anchors(original, current)
             && self
                 .enrolled
-                .reconcile_anchors(original, current, plan)
+                .reconcile_anchors(original, current, plan, holds_none)
                 .is_ok()
     }
 
@@ -1362,15 +1436,22 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             }
             _ => {}
         }
+        // Contract 4 (a): close both copies and clear `Current` first, then forward the
+        // release stating what is held. A refused release leaves nothing open, and a retry
+        // meets the same case again.
+        if let Process::Child(child) = &self.process {
+            child.watch.retire();
+        }
+        *assets = None;
+        self.process = Process::Empty;
+        let holds_none = self.holds_none(plan.attempt);
         if self
             .enrolled
-            .release_anchors(original, current, plan)
+            .release_anchors(original, current, plan, holds_none)
             .is_err()
         {
             return false;
         }
-        *assets = None;
-        self.process = Process::Empty;
         self.never_created = None;
         true
     }
@@ -1500,6 +1581,53 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
                 self.process = Process::Unknown(unknown);
                 Spawn::Unknown
             }
+        }
+    }
+
+    /// Every observer task of `binding` has finished (ADR 0100 X06 contract 5): the bridge
+    /// drives the runtime after `Close` until this holds or its cutoff passes.
+    pub(in crate::vm) fn observers_finished(&self, binding: WorkerBinding) -> bool {
+        match &self.process {
+            Process::Child(current) if current.binding == binding => current
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.task.is_finished()),
+            _ => true,
+        }
+    }
+
+    /// No `Current` for the attempt and no open copy of its descriptors anywhere in this actor.
+    fn holds_none(&mut self, attempt: AttemptId) -> bool {
+        self.copies.retain(|_, weak| weak.strong_count() > 0);
+        !self.copies.contains_key(&attempt.0)
+            && !matches!(&self.process, Process::Child(current) if current.binding.attempt == attempt)
+            && !matches!(self.process, Process::Unknown(_))
+    }
+
+    /// Right after `clone3`, publish the original pidfd and its key into the attempt's
+    /// watchdog slot. An unreadable birth leaves the slot empty; the watchdog then never
+    /// writes `cgroup.kill`.
+    fn publish_original(&self, attempt: AttemptId, (boot, pid_namespace): (Token, u64)) {
+        let Process::Child(current) = &self.process else {
+            return;
+        };
+        if current.binding.attempt != attempt {
+            return;
+        }
+        let key = (|| {
+            let dir = pid_directory(&self.procfs, current.child.pid()).ok()?;
+            let stat = read_stat(&dir).ok()?;
+            (stat.parent == pid_u32(rustix::process::getpid()).ok()?).then_some(ProcessKey {
+                attempt,
+                boot,
+                pid_namespace,
+                pid: pid_u32(current.child.pid()).ok()?,
+                start_ticks: stat.start,
+                leaf: current.leaf.key.directory,
+            })
+        })();
+        if let Some(key) = key {
+            current.watch.publish(current.child.pidfd(), key);
         }
     }
 

@@ -144,8 +144,9 @@ impl super::super::PrivateStage {
         }
     }
 
-    /// The custody qualifier's stage inputs: the held asset anchor, the QEMU and SeaBIOS
-    /// leaves with their pins, the enrollment generation and the staged `qualifier` budget.
+    /// The custody qualifier's stage inputs: the held asset anchor, the QEMU, SeaBIOS and
+    /// bootstrap leaves with their pins, the QEMU closure, the authenticated distribution, the
+    /// enrollment generation and the staged `qualifier` budget (ADR 0100 X05 and X06).
     pub(in crate::service) fn qualifier_pins(
         &self,
     ) -> crate::vm::linux_storage::native::installed::QualifierPins {
@@ -175,6 +176,9 @@ impl super::super::PrivateStage {
             },
             qemu: asset(&guest.leaves.qemu, a.qemu),
             seabios: asset(&guest.leaves.seabios, a.seabios),
+            bootstrap: asset(&guest.leaves.bootstrap, a.bootstrap),
+            qualifier_closure: a.qualifier_closure.0,
+            distribution: self.0.distribution,
             enrollment_generation: self.0.host.1,
             budget: QualifierBudget {
                 charge_bytes: q.charge_bytes,

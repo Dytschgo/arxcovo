@@ -73,6 +73,18 @@ impl ActorRpc for ActorSlot {
     fn alive(&self) -> bool {
         self.actor().is_ok_and(|actor| actor.alive())
     }
+
+    fn peer(&self) -> Option<([u8; 16], u64)> {
+        self.actor().ok()?.peer()
+    }
+
+    fn lost(&self) -> bool {
+        self.actor().ok().is_none_or(|actor| actor.lost())
+    }
+
+    fn contain_loss(&self) -> Result<()> {
+        self.actor()?.contain_loss()
+    }
 }
 
 #[cfg(test)]

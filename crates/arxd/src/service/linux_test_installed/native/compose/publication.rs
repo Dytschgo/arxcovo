@@ -23,7 +23,6 @@ const WRITER: [u8; 32] = [10; 32];
 #[derive(Default)]
 struct Calls {
     rpc: AtomicUsize,
-    qualification: AtomicUsize,
 }
 
 impl ActorRpc for Calls {
@@ -44,17 +43,6 @@ impl ActorRpc for Calls {
     fn control(&self, _: Verb, _: Scope, _: Vec<u8>, _: Duration) -> Result<(Verb, Vec<u8>)> {
         self.rpc.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("unexpected control call")
-    }
-}
-
-impl QualifierCustody for Calls {
-    fn journal_permit(&self, _: &Path) -> Result<()> {
-        self.qualification.fetch_add(1, Ordering::SeqCst);
-        anyhow::bail!("unexpected permit")
-    }
-    fn plan(&self) -> Result<Vec<u8>> {
-        self.qualification.fetch_add(1, Ordering::SeqCst);
-        anyhow::bail!("unexpected qualification")
     }
 }
 
@@ -105,7 +93,7 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
     let calls = Arc::<Calls>::default();
     let slot = Arc::default();
     let effects = staged(&calls, &slot);
-    let refresh = || P3::refresh(&effects, journal(), calls.clone());
+    let refresh = || P3::refresh(&effects, journal(), QualifierHandle::refusing());
     // Hashing the debug test image can outlast the real five-second issuer-ready
     // proof. Refresh locally before each opening, then bind inside the timed join.
     let p3 = refresh().unwrap();
@@ -139,8 +127,11 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
                 ..expected
             }
     );
-    assert_eq!(calls.rpc.load(Ordering::SeqCst), 0);
-    assert_eq!(calls.qualification.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        calls.rpc.load(Ordering::SeqCst),
+        0,
+        "no actor call, so no qualification"
+    );
     assert!(slot.alive() && effects.custody_ready());
     assert!(effects.listener.lock().unwrap().is_some());
     assert!(effects.qualifier.lock().unwrap().is_some());
@@ -193,7 +184,7 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
                     s,
                     P3 {
                         journal: journal(),
-                        qualifier: calls.clone(),
+                        qualifier: QualifierHandle::refusing(),
                         admission: LiveWitnesses {
                             writer_identity: WRITER,
                             ..first()

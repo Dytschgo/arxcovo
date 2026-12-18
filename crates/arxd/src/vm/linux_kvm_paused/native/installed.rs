@@ -109,6 +109,11 @@ impl<H: SupervisorQualifierHost> OpaqueHost<H> {
         })
     }
 
+    /// The wrapped host, for the bridge's read-only runtime-driving checks (contract 5).
+    pub(in crate::vm) fn inner(&self) -> &H {
+        &self.inner
+    }
+
     fn mint(&mut self) -> Ref {
         self.next += 1;
         Ref {

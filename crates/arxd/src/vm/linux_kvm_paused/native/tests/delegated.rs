@@ -200,9 +200,9 @@ impl SealedAsset {
         Self(file, asset)
     }
 
-    fn enroll(&self) -> EnrolledAsset<'_> {
-        EnrolledAsset {
-            anchor: &self.0,
+    fn enroll(&self) -> EnrolledFile {
+        EnrolledFile {
+            file: self.0.try_clone().unwrap(),
             pin: ArtifactPin {
                 size: self.1.size,
                 sha256: self.1.sha256,
@@ -438,7 +438,7 @@ impl InstalledQualifier for Provider {
         })
     }
 
-    fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
+    fn assets(&self, _: &Plan) -> Result<AssetEnrollment, Error> {
         Ok(AssetEnrollment {
             qemu: self.qemu.enroll(),
             bios: self.bios.enroll(),
@@ -482,7 +482,13 @@ impl InstalledQualifier for Provider {
         Some(CString::new(env).unwrap())
     }
 
-    fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
+    fn arm_watchdog(
+        &self,
+        _: WorkerBinding,
+        _: &File,
+        _: Arc<WatchSlot>,
+        _: Instant,
+    ) -> Result<(), Error> {
         self.switches.watchdog_armed.set(true);
         Ok(())
     }
@@ -531,6 +537,7 @@ impl InstalledQualifier for Provider {
         original: &Scope,
         current: &Scope,
         plan: &Plan,
+        _: bool,
     ) -> Result<(), Error> {
         if self.switches.ambiguous_anchor.get() || current.boot != self.owner.boot {
             return Err(Error::Stale);
@@ -543,8 +550,14 @@ impl InstalledQualifier for Provider {
         Ok(())
     }
 
-    fn release_anchors(&self, original: &Scope, current: &Scope, plan: &Plan) -> Result<(), Error> {
-        self.reconcile_anchors(original, current, plan)?;
+    fn release_anchors(
+        &self,
+        original: &Scope,
+        current: &Scope,
+        plan: &Plan,
+        holds_none: bool,
+    ) -> Result<(), Error> {
+        self.reconcile_anchors(original, current, plan, holds_none)?;
         self.switches.prior_anchor.borrow_mut().take();
         if self.switches.release_ack_lost.replace(false) {
             return Err(Error::Stale);

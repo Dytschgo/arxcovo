@@ -1393,6 +1393,33 @@ fn quarantine_retains_charge_across_restart_and_fences_capacity() {
     fx.assert_no_release();
 }
 
+/// ADR 0100 X06 contract 4: the P3 settlement reads the journal identity only of a terminal
+/// record. An open record and an unknown attempt answer `None`; a terminal quarantine answers
+/// its scope and plan.
+#[test]
+fn terminal_binding_answers_only_for_a_terminal_record() {
+    let mut fx = Fixture::new();
+    assert_eq!(fx.actor().terminal_binding(ID).unwrap(), None, "no record");
+    fx.start();
+    fx.to(Phase::SpawnIntent);
+    assert_eq!(
+        fx.actor().terminal_binding(ID).unwrap(),
+        None,
+        "open record"
+    );
+    fx.restart(false);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(
+        fx.actor().terminal_binding(ID).unwrap(),
+        Some((scope(), plan()))
+    );
+    assert_eq!(
+        fx.actor().terminal_binding(AttemptId([2; 16])).unwrap(),
+        None
+    );
+}
+
 #[test]
 fn lost_terminal_acknowledgement_requires_hold_release_on_restart() {
     let mut fx = Fixture::new();

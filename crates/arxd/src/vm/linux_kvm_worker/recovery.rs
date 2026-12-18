@@ -831,6 +831,20 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         self.journal.read_access(Journal::open_attempt)
     }
 
+    /// ADR 0100 X06 contract 4: the journal `scope` and `plan` of `id`, only when its record is
+    /// terminal (phase 10). Read-only, under the journal permit.
+    pub(in crate::vm) fn terminal_binding(
+        &self,
+        id: AttemptId,
+    ) -> Result<Option<(Scope, Plan)>, Error> {
+        self.journal.read_access(|journal| {
+            Ok(journal
+                .get(id)?
+                .filter(|record| record.phase == Phase::Terminal)
+                .map(|record| (record.scope, record.plan)))
+        })
+    }
+
     /// The caller can enumerate bounded post-commit retries by attempt ID.
     pub(in crate::vm) fn next_housekeeping(
         &self,
