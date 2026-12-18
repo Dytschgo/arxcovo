@@ -58,75 +58,75 @@ fn every_u64_column_round_trips_two_to_the_63_and_max_minus_one() -> Result<()> 
 fn reserved_values_and_a_second_outstanding_row_are_refused() -> Result<()> {
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
-    let base = anchor(1, 7);
-    let refused: [(&str, QualifierAnchor); 7] = [
+    let valid = anchor(1, 7);
+    let reserved: [(&str, QualifierAnchor); 7] = [
         (
             "zero generation",
             QualifierAnchor {
                 worker_generation: 0,
-                ..base.clone()
+                ..valid.clone()
             },
         ),
         (
             "zero inode",
             QualifierAnchor {
                 qemu: (7, 0),
-                ..base.clone()
+                ..valid.clone()
             },
         ),
         (
             "zero epoch",
             QualifierAnchor {
                 writer_epoch: 0,
-                ..base.clone()
+                ..valid.clone()
             },
         ),
         (
             "max peer generation",
             QualifierAnchor {
                 peer_generation: u64::MAX,
-                ..base.clone()
+                ..valid.clone()
             },
         ),
         (
             "zero peer generation",
             QualifierAnchor {
                 peer_generation: 0,
-                ..base.clone()
+                ..valid.clone()
             },
         ),
         (
             "zero attempt",
             QualifierAnchor {
                 attempt: [0; 16],
-                ..base.clone()
+                ..valid.clone()
             },
         ),
         (
             "zero bootstrap inode",
             QualifierAnchor {
                 bootstrap: (7, 0),
-                ..base.clone()
+                ..valid.clone()
             },
         ),
     ];
-    for (case, row) in refused {
-        assert!(store.transact(|db| issue(db, &row)).is_err(), "{case}");
+    for (label, row) in reserved {
+        assert!(store.transact(|db| issue(db, &row)).is_err(), "{label}");
     }
     // Device numbers have no reserved value.
     let zero_device = QualifierAnchor {
         qemu: (0, 7),
-        ..base.clone()
+        ..valid.clone()
     };
     store.transact(|db| issue(db, &zero_device))?;
     // One outstanding row at a time, and a challenge is never reused.
     assert!(store.transact(|db| issue(db, &anchor(2, 8))).is_err());
-    assert!(store.transact(|db| release(db, base.attempt, [9; 16]))?);
-    let reused = QualifierAnchor {
-        challenge: base.challenge,
+    assert!(store.transact(|db| release(db, valid.attempt, [9; 16]))?);
+    let repeated_challenge = QualifierAnchor {
+        challenge: valid.challenge,
         ..anchor(3, 8)
     };
-    assert!(store.transact(|db| issue(db, &reused)).is_err());
+    assert!(store.transact(|db| issue(db, &repeated_challenge)).is_err());
     store.transact(|db| issue(db, &anchor(2, 8)))?;
     // A 7-byte value, an INTEGER and an inconsistent state/boot pair refuse at the schema.
     for sql in [

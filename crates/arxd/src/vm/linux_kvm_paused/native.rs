@@ -1402,7 +1402,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         let Ok(_permit) = self.enrolled.permit() else {
             return false;
         };
-        let holds_none = self.holds_none(plan.attempt);
+        let holds_none = Self::holds_none(&mut self.copies, &self.process, plan.attempt);
         self.can_access_anchors(original, current)
             && self
                 .enrolled
@@ -1444,7 +1444,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         }
         *assets = None;
         self.process = Process::Empty;
-        let holds_none = self.holds_none(plan.attempt);
+        let holds_none = Self::holds_none(&mut self.copies, &self.process, plan.attempt);
         if self
             .enrolled
             .release_anchors(original, current, plan, holds_none)
@@ -1597,11 +1597,17 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
     }
 
     /// No `Current` for the attempt and no open copy of its descriptors anywhere in this actor.
-    fn holds_none(&mut self, attempt: AttemptId) -> bool {
-        self.copies.retain(|_, weak| weak.strong_count() > 0);
-        !self.copies.contains_key(&attempt.0)
-            && !matches!(&self.process, Process::Child(current) if current.binding.attempt == attempt)
-            && !matches!(self.process, Process::Unknown(_))
+    /// It borrows only the copies and the process, so the caller keeps the enrolled permit
+    /// held across the answer.
+    fn holds_none(
+        copies: &mut HashMap<Token, Weak<()>>,
+        process: &Process,
+        attempt: AttemptId,
+    ) -> bool {
+        copies.retain(|_, weak| weak.strong_count() > 0);
+        !copies.contains_key(&attempt.0)
+            && !matches!(process, Process::Child(current) if current.binding.attempt == attempt)
+            && !matches!(process, Process::Unknown(_))
     }
 
     /// Right after `clone3`, publish the original pidfd and its key into the attempt's
