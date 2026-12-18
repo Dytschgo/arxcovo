@@ -55,9 +55,13 @@ remains **unverified on real hardware**.
 [#1062](https://github.com/Dytschgo/arxcovo/pull/1062) (shipping-trace evidence and manifest),
 [#1063](https://github.com/Dytschgo/arxcovo/pull/1063) (LH-02 assets and the `qualifier` pin) and
 [#1064](https://github.com/Dytschgo/arxcovo/pull/1064) (their Python tests in CI), with the
-runbook blockers `X04` and `X13` to `X18` of the pre-freeze review. `X06` is **still
-pending** (Wave 7A, part 7 of 7) and is not covered here. No card has been rendered or
-run, and all of it remains **unverified on real hardware**.
+runbook blockers `X04` and `X13` to `X18` of the pre-freeze review.
+
+**Updated 2026-12-18.** [#1067](https://github.com/Dytschgo/arxcovo/pull/1067) settled
+the `X06` contracts for Wave 7A, part 7 of 7. The Rust implementation is
+**still pending**. This runbook includes the pinned qualifier closure and the BIOS
+rehearsal gate. No card has been rendered or run, and all of it remains
+**unverified on real hardware**.
 
 Related: [readiness runbook (LH-06)](sentinel-test-vm-readiness.md),
 [operator evidence](linux-test-operator-evidence.md),
@@ -516,6 +520,11 @@ come only from a signed, read-only readback. It has two steps.
 
 Fields that do not apply yet are `null`. Each challenge is answered once, so every
 readback needs a new challenge and a new `sign-readback` card.
+
+Before using the receipt IDs, confirm in the reviewed installed stage record that
+`assets.qualifier_closure` is the `exe`-only SHA-256 of the installed pinned
+`qemu-system-x86_64` and equals `assets.qemu.sha256`. Use the S6-08 digest evidence
+alongside the signed readback.
 
 ### 2.5 Shipping P0 manager endpoint
 
@@ -1304,7 +1313,8 @@ the pinned mount unit has `nodiscard`, its digest matches and no `discard` is pr
   [#1063](https://github.com/Dytschgo/arxcovo/pull/1063)):
 
   - `--stage-pins`: the complete v4 `linux-test-host.json`, **including** `qualifier` and the
-    installer-filled fields;
+    installer-filled fields. The renderer refuses unless `assets.qualifier_closure`
+    equals `assets.qemu.sha256`.
   - `--candidate`: `linux-test-candidate.json`;
   - `--objects`: the renderer's strict descriptor of the S6-05 measurements
     (`version`, `workspace`, `vm`, `probe`; see its `--help`), taken on the same boot as
@@ -1391,6 +1401,12 @@ Each pin gives **length, SHA-256 and fs-verity** digest, so the filesystem needs
 each file has it enabled; record `stat`, `sha256sum` and `fsverity measure`. The golden
 disk is sealed the same way before its read-only mount.
 
+- **Qualifier closure.** Set `assets.qualifier_closure` to the lowercase `exe`-only
+  SHA-256 of the exact `usr/bin/qemu-system-x86_64` member of the pinned Arch QEMU
+  package. Compute it offline. Verify that the installed pinned QEMU leaf has that
+  same SHA-256 and record it as `assets.qemu.sha256`, so the two pins are equal
+  ([stage manifest](../packaging/linux/test-private/stage-manifest.md#linux-test-hostjson),
+  [ADR 0100, 2026-12-18, contract 1](adr/0100-linux-test-v1-composition-and-userspace-producers.md#1-loaded-executable-closures-exe-only-pinned-rule)).
 - **Modes:** install all of them `root:root`, not group or other writable. `probe.kernel` and
   `probe.initramfs` must have **no write bit at all** (for example `0444`); the publisher
   binary is exactly `0755`
@@ -1399,6 +1415,19 @@ disk is sealed the same way before its read-only mount.
   so use a copy of the reviewed release `arxd`, executable and not writable. The stage
   code does not tie `assets.bootstrap` to `expected_elf`, so the card must require its
   SHA-256 to equal the reviewed `arxd`.
+
+The non-root Sentinel dress rehearsal must pass both
+[ADR 0100, contract 7](adr/0100-linux-test-v1-composition-and-userspace-producers.md#7-bios-consumption-witness-objectid-plus-qmp-prelaunch)
+checks with the pinned QEMU and SeaBIOS before freeze.
+
+- **Positive qualifier path.** The same QEMU process must hold the pinned SeaBIOS
+  `ObjectId` at `fd/3` before and after QMP reports `prelaunch`, with
+  `running: false` and KVM present and enabled.
+- **Empty-fd-3 negative.** Run the pinned QEMU with the reviewed `KVM_PAUSED_ARGS`
+  and an empty regular file on fd 3. QEMU must exit before any `prelaunch` reply.
+
+Stop and report to the owner if either check fails. The witness is **unverified on
+real hardware**.
 
 #### S6-08 storage observation anchors
 
@@ -1646,6 +1675,9 @@ publishes the preparation.
   overhead), `swap` `0`, `pids` `64`. Any mismatch keeps TEST closed at P3
   ([stage manifest](../packaging/linux/test-private/stage-manifest.md),
   [#1063](https://github.com/Dytschgo/arxcovo/pull/1063)).
+- **Qualifier closure pin.** Require `assets.qualifier_closure == assets.qemu.sha256`
+  in the reviewed host record, using the [S6-08 digest](#s6-08-held-asset-set).
+  Storage custody refuses a mismatch at P3.
 - **Before the run:** verify the current public selection (absent or disabled) against the
   reviewed expectation, since the installer records whatever it finds as the preimage; and
   keep a verified root-only backup, with digests, of any existing stage siblings.
