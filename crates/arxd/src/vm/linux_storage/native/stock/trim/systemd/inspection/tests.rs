@@ -384,6 +384,79 @@ fn arch_timers_check_effective_commands_without_restarting_base_units() {
 }
 
 #[test]
+fn active_arch_maintenance_timers_require_proof_for_both_canonical_services() {
+    let mut fixture = stock_services();
+    fixture.enabled = "archlinux-keyring-wkd-sync.timer enabled enabled\nplocate-updatedb.timer enabled enabled\n";
+    fixture.active = "archlinux-keyring-wkd-sync.timer loaded active waiting\nplocate-updatedb.timer loaded active waiting\n";
+    let cases = [
+        (
+            "archlinux-keyring-wkd-sync.timer",
+            "archlinux-keyring-wkd-sync.service",
+            "/usr/bin/archlinux-keyring-wkd-sync",
+            "",
+        ),
+        (
+            "plocate-updatedb.timer",
+            "plocate-updatedb.service",
+            "/usr/bin/updatedb",
+            " --prune-bind-mounts=no --add-prunepaths=/.snapshots",
+        ),
+    ];
+    for (timer, service, program, args) in cases {
+        fixture.units.insert(
+            timer,
+            unit(
+                timer,
+                timer,
+                &format!("Unit=\nTriggers={service}\nTriggeredBy=\n"),
+            )
+            .replace("ActiveState=inactive", "ActiveState=active"),
+        );
+        fixture.units.insert(
+            service,
+            unit(
+                service,
+                service,
+                &format!(
+                    "Triggers=\nTriggeredBy={timer}\nExecStart={{ path={program} ; argv[]={program}{args} ; }}\n"
+                ),
+            )
+            // An active timer target must still be verified.
+            .replace("ActiveState=inactive", "ActiveState=active"),
+        );
+    }
+    let verified = std::cell::RefCell::new(Vec::new());
+    assert!(
+        fixture
+            .run(|name, keys| {
+                assert_eq!(keys, ACTIVATION_COMMANDS);
+                verified.borrow_mut().push(name.to_owned());
+                Ok(())
+            })
+            .is_ok()
+    );
+    let expected = cases.map(|(_, service, _, _)| service.to_owned());
+    assert_eq!(verified.into_inner(), expected);
+
+    for (_, service, _, _) in cases {
+        assert!(matches!(
+            fixture.run(|name, _| if name == service {
+                Err(UNKNOWN)
+            } else {
+                Ok(())
+            }),
+            Err(UNKNOWN)
+        ));
+        let original = fixture.units[service].clone();
+        fixture
+            .units
+            .insert(service, original.replace("ExecStart=", "ExecStartPre="));
+        assert!(matches!(fixture.run(|_, _| Ok(())), Err(UNKNOWN)));
+        fixture.units.insert(service, original);
+    }
+}
+
+#[test]
 fn active_timers_still_resolve_the_trigger_and_reject_wrappers_and_trim() {
     for (path, arguments) in [
         ("/usr/bin/fstrim", "--all"),

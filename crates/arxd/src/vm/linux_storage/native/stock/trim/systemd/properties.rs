@@ -12,6 +12,13 @@ const MOUNT: &str = "org.freedesktop.systemd1.Mount";
 const TIMER: &str = "org.freedesktop.systemd1.Timer";
 const PATH: &str = "org.freedesktop.systemd1.Path";
 const SOCKET: &str = "org.freedesktop.systemd1.Socket";
+const ARCH_KEYRING: &str = "archlinux-keyring-wkd-sync.service";
+const ARCH_KEYRING_SYNC: &str = "/usr/bin/archlinux-keyring-wkd-sync";
+const PLOCATE: &str = "plocate-updatedb.service";
+const CAP_SYS_ADMIN: u64 = 1 << 21;
+// A variant containing zero a(ssbt) records. Its 7-byte signature ends at
+// byte 9, the array length starts at byte 12, and structs align to byte 16.
+const EMPTY_BIND_PATHS: &[u8] = b"\x07a(ssbt)\0\0\0\0\0\0\0\0";
 
 fn interface(unit: &str, key: &str) -> Option<&'static str> {
     match key {
@@ -90,19 +97,159 @@ impl Manager {
             if commands(&body, Some((unit, property)))? != previous {
                 return Err(UNKNOWN);
             }
+            if matches!(unit, ARCH_KEYRING | PLOCATE) && property == "ExecStart" {
+                let extended = self.property(&path, SERVICE_INTERFACE, "ExecStartEx")?;
+                unprefixed_exec_start(&body, &extended)?;
+            }
+        }
+        self.verify_timer_confinement(unit, &path)
+    }
+
+    fn verify_timer_confinement(&self, unit: &str, path: &str) -> Result<()> {
+        let forbidden_caps = match unit {
+            ARCH_KEYRING => u64::MAX,
+            PLOCATE => CAP_SYS_ADMIN,
+            _ => return Ok(()),
+        };
+        let property = |key| self.property(path, SERVICE_INTERFACE, key);
+        // FITRIM requires CAP_SYS_ADMIN. BLKDISCARD requires a writable block
+        // device fd, so check the effective device policy as well as /dev.
+        if variant(&property("PrivateDevices")?) != Some(Value::Bool(true))
+            || capability_mask(&property("CapabilityBoundingSet")?)? & forbidden_caps != 0
+            || !matches!(
+                string_variant(&property("DevicePolicy")?).as_deref(),
+                Some("closed" | "strict")
+            )
+            || !only_rtc_device_allow(&property("DeviceAllow")?)
+        {
+            return Err(UNKNOWN);
+        }
+        // A bind can expose a device or replace the stock program, even if
+        // the bind is read-only. Require the host root and no bind overrides.
+        for key in ["BindPaths", "BindReadOnlyPaths"] {
+            if property(key)? != EMPTY_BIND_PATHS {
+                return Err(UNKNOWN);
+            }
+        }
+        for key in ["RootDirectory", "RootImage"] {
+            if string_variant(&property(key)?).as_deref() != Some("") {
+                return Err(UNKNOWN);
+            }
+        }
+        // InaccessiblePaths only hides paths. MountAPIVFS manages API mounts
+        // independently of PrivateDevices' private /dev setup.
+        if !matches!(
+            variant(&property("InaccessiblePaths")?),
+            Some(Value::Strs(_))
+        ) || !matches!(variant(&property("MountAPIVFS")?), Some(Value::Bool(_)))
+        {
+            return Err(UNKNOWN);
+        }
+        if unit == ARCH_KEYRING {
+            if variant(&property("NoNewPrivileges")?) != Some(Value::Bool(true))
+                || string_variant(&property("ProtectSystem")?).as_deref() != Some("strict")
+            {
+                return Err(UNKNOWN);
+            }
+            match variant(&property("ReadWritePaths")?) {
+                Some(Value::Strs(paths))
+                    if paths.is_empty() || paths == ["/etc/pacman.d/gnupg"] => {}
+                _ => return Err(UNKNOWN),
+            }
         }
         Ok(())
     }
 }
 
-// Only direct, understood maintenance invocations are transparent. In
-// particular a familiar basename, a script, or a general shell is not proof.
+fn string_variant(body: &[u8]) -> Option<String> {
+    // The shared decoder represents both D-Bus strings and object paths
+    // with Value::Str. These properties specifically require strings.
+    match variant(body)? {
+        Value::Str(value) if body.starts_with(b"\x01s\0") => Some(value),
+        _ => None,
+    }
+}
+
+fn only_rtc_device_allow(body: &[u8]) -> bool {
+    // a(ss) has an aligned u32 length at byte 8 and structs at byte 16.
+    // Match the only permitted row in canonical wire form. Two zero bytes
+    // are required before each subsequent row, with no trailing padding.
+    const RTC_ROW: &[u8] = b"\x08\0\0\0char-rtc\0\0\0\0\x01\0\0\0r\0";
+    let Some((length, rows)) = body
+        .strip_prefix(b"\x05a(ss)\0\0")
+        .and_then(<[u8]>::split_first_chunk::<4>)
+    else {
+        return false;
+    };
+    let Some(rows) = rows.strip_prefix(b"\0\0\0\0") else {
+        return false;
+    };
+    if usize::try_from(u32::from_le_bytes(*length)) != Ok(rows.len()) {
+        return false;
+    }
+    if rows.is_empty() {
+        return true;
+    }
+    let Some(preceding) = rows.strip_suffix(RTC_ROW) else {
+        return false;
+    };
+    let mut rows = preceding.chunks_exact(RTC_ROW.len().next_multiple_of(8));
+    rows.remainder().is_empty() && rows.all(|row| row.strip_suffix(b"\0\0") == Some(RTC_ROW))
+}
+
+fn capability_mask(body: &[u8]) -> Result<u64> {
+    let bytes = body.strip_prefix(b"\x01t\0\0\0\0\0\0").ok_or(UNKNOWN)?;
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| UNKNOWN)?))
+}
+
+fn unprefixed_exec_start(legacy: &[u8], extended: &[u8]) -> Result<()> {
+    // ExecStart exposes only IgnoreFailure. ExecStartEx replaces that bool
+    // with an array of flags, including prefixes that bypass the sandbox.
+    // An empty flags array has the same wire layout as a false bool. Both
+    // variants start their command records at byte 24.
+    let (header, records) = legacy.split_at_checked(24).ok_or(UNKNOWN)?;
+    let extended_records = extended
+        .strip_prefix(b"\x0fa(sasasttttuii)\0\0\0\0")
+        .and_then(|body| body.strip_prefix(&header[16..20]))
+        .ok_or(UNKNOWN)?;
+    if extended_records != records {
+        return Err(UNKNOWN);
+    }
+
+    // Only one start record is permitted. Use its decoded string lengths to
+    // locate the flags slot after the path and argv array.
+    let mut commands = system_bus::commands(legacy).ok_or(UNKNOWN)?;
+    let (path, argv) = commands.next().ok_or(UNKNOWN)?;
+    if commands.next().is_some() {
+        return Err(UNKNOWN);
+    }
+    let mut offset = (4 + path.len() + 1).next_multiple_of(4) + 4;
+    for arg in argv {
+        offset = offset.next_multiple_of(4) + 4 + arg.len() + 1;
+    }
+    let flags = offset.next_multiple_of(4);
+    (records.get(flags..flags + 4) == Some(&[0; 4]))
+        .then_some(())
+        .ok_or(UNKNOWN)
+}
+
+// Admit understood invocations only. The Arch rules also need the live
+// confinement proof above before the timer transaction can pass.
 pub(super) fn timer_command(unit: &str, key: &str, path: &str, argv: &[&str]) -> Result<()> {
     let Some((&program, args)) = argv.split_first() else {
         return Err(UNKNOWN);
     };
     if program != path {
         return Err(UNKNOWN);
+    }
+    // These units use a fixed service profile. Any populated ancillary
+    // array (including stop hooks) or substitute start fails the proof.
+    if matches!(unit, ARCH_KEYRING | PLOCATE) {
+        return match (unit, key, path, args) {
+            (ARCH_KEYRING, "ExecStart", ARCH_KEYRING_SYNC, []) => Ok(()),
+            (PLOCATE, "ExecStart", "/usr/bin/updatedb", args) if updatedb_args(args) => Ok(()),
+            _ => Err(UNKNOWN),
+        };
     }
     match (path, args) {
         ("/usr/bin/true" | "/bin/true", []) => Ok(()),
@@ -133,6 +280,37 @@ pub(super) fn timer_command(unit: &str, key: &str, path: &str, argv: &[&str]) ->
         ) if unit == "shadow.service" && key == "ExecStart" => Ok(()),
         _ => Err(UNKNOWN),
     }
+}
+
+fn updatedb_args(mut args: &[&str]) -> bool {
+    while let Some((&arg, rest)) = args.split_first() {
+        args = rest;
+        if arg == "--prune-bind-mounts" {
+            let Some((&("yes" | "no"), remaining)) = args.split_first() else {
+                return false;
+            };
+            args = remaining;
+            continue;
+        }
+        let Some((flag, value)) = arg.split_once('=') else {
+            return false;
+        };
+        let allowed = match flag {
+            "--prune-bind-mounts" => matches!(value, "yes" | "no"),
+            "--require-visibility" => matches!(value, "0" | "1" | "yes" | "no"),
+            "--add-prunepaths" | "--prunepaths" | "--prunefs" | "--prunenames" => {
+                !value.trim().is_empty()
+                    && !value
+                        .chars()
+                        .any(|c| c.is_control() || "\\\"'`$;&|<>*?()[]{}~!#".contains(c))
+            }
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
 }
 
 fn value(key: &str, body: &[u8]) -> Result<String> {
