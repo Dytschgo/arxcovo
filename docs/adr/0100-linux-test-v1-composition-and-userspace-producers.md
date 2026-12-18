@@ -2345,10 +2345,1030 @@ privilege. No database handle, directory descriptor or key crosses the lane.
   published writer, so every later permit refuses. X06 holds that exclusion
   through the protected operation it permits. No new writer-helper message is
   needed.
-- `Media` role 7, `held_immutable(SeaBios)`: one read-only descriptor of the
-  held SeaBIOS file plus its `enrollment_generation`, within the existing
-  `MAX_FDS = 6`. W7-A2 adds `QualifierCustody::held_seabios` together with its
-  production caller. That method rechecks the writer and the held assets, then
-  returns a fresh read-only descriptor of the held inode.
+- **Option B asset response (clarified 2026-12-18; replaces the former
+  `Media` role 7 `SeaBios`).** One dedicated atomic qualifier asset response
+  on this existing lane carries three read-only descriptors (QEMU, SeaBIOS
+  and bootstrap) plus authenticated metadata (`bootstrap_closure`,
+  `qemu_closure`, `enrollment_generation` and `distribution`), within
+  `3 <= MAX_FDS = 6`, bound to the active service-issued qualifier plan and
+  the held stage pins. `Media` role 7 is dropped so SeaBIOS has a single path,
+  `GuestCall`, `Media` roles 1 and 4 and `Produce` kind 10 stay untouched, and
+  the response refuses with no active plan, a stage-pin mismatch or a
+  generation mismatch ([2026-12-18 X06 addendum](#x06-addendum-2026-12-18-installed-qualifier-contracts), contract 0).
 - `reconcile_anchors` and `release_anchors`, executed by the service's
   custody authority.
+
+## X06 addendum (2026-12-18): installed qualifier contracts
+
+> **Owner decision (2026-12-18).** The owner approved Option 1: one addendum
+> settles the seven X06 (`ActorQualifier`) contracts below and the Option B
+> clarification. It is the last batched expansion before the X06 Rust
+> implementation PR. These invariants do not change:
+>
+> - No new daemon privilege, grant or socket.
+>   `packaging/linux/50-arxcovo-standard-rights.conf` is unchanged.
+> - No database handle, database directory, socket, writer-mount descriptor or
+>   key crosses to the actor. `MAX_FDS = 6`.
+> - `GuestCall`, `Media` roles 1 and 4, and `Produce` kind 10 are untouched.
+
+Source locations refer to `8e859ba2a`. Rust paths are relative to
+`crates/arxd/src`. [ADR 0099](0099-installing-owner-linux-test-custody.md#x06-addendum-2026-12-18)
+carries the matching cross-reference. Every path below is **unverified on real
+hardware** until Sentinel runs it.
+
+At X06, `QualifierCustody` (`vm/linux_installed/qualifier.rs:438`) has
+exactly these methods, each with its production caller:
+
+| Method | Contract |
+|---|---|
+| `journal_permit(directory)`, `plan()` | Unchanged (Decision 2, X05). `plan()` also records the minted plan as the active plan (contract 0). |
+| `writer_permit()` | X05 `permit`, answered under the turnover guard (contract 3). |
+| `turnover_guard(expected)` | Contract 3. It is also `CustodyPermit`'s journal `Permit`. |
+| `qualifier_assets(attempt)` | Contract 0. It replaces the X05 `held_seabios`. |
+| `reconcile_anchors(original, current, plan)`, `release_anchors(original, current, plan)` | Contract 4. |
+
+Nested actor requests made while one `QualifierStep` is served are answered
+by a new qualifier step server. It implements `JournalServer`
+(`vm/linux_installed.rs:119`), and `RemoteQualifierHost` passes it to
+`ActorRpc::call` in place of today's `None` (`qualifier.rs:131`). It runs on
+the same service thread as the outer call, under the outer frame's scope and
+deadline, exactly as `ActorSession::call` serves nested `Journal` and `Media`
+frames (`service/linux_test_installed/session.rs:281-350`). It answers only
+when the outer verb is `QualifierStep`. Byte-only requests (`permit`,
+`reconcile`, `release`) use nested `Verb::Journal`. The asset response uses
+nested `Verb::Media` and `Verb::MediaReply`, whose existing rule is that an
+empty body with no rights is the sole refusal. The guest records server and
+`media::Role` never see these requests.
+
+**Outer header.** Nested frames repeat the outer frame's scope. The actor
+refuses any nested request other than `Journal` unless
+`writer_generation == 1` and `expected_revision == 1`
+(`vm/linux_installed.rs:273-282`). That is the
+[Step 3d header rule](#step-3d-actor-wire-contract-guestmediasource-and-guestproducers)
+for `Produce` and `Media` frames. The qualify path passes
+`Scope::default()` today (`service/linux_test_installed/native.rs:480`). Its
+zero values would make the actor refuse the asset request. X06 therefore
+sends every `QualifierStep` frame with `writer_generation = 1` and
+`expected_revision = 1`, so the nested requests exercise the actual installed
+scope. The service still refuses any nested frame whose header differs from
+the outer frame's.
+
+### 0. Option B asset transport
+
+`ActorQualifier::assets(&Plan)` (`vm/linux_kvm_paused/native/installed/provider.rs:362`)
+sends one nested `Media` request naming the step's attempt. The service answers
+with one `MediaReply` that carries exactly three `SCM_RIGHTS` descriptors in
+this fixed order: QEMU, SeaBIOS, bootstrap. Its JSON body (`deny_unknown_fields`)
+holds:
+
+- `attempt`;
+- `bootstrap_closure = assets.bootstrap.sha256` and
+  `qemu_closure = assets.qualifier_closure` (contract 1);
+- `enrollment_generation = HostRecord.enrollment_generation`;
+- `distribution`, the service's authenticated `EnrolledLinuxDistribution`;
+- `bootstrap_length` and `bootstrap_verity_sha256` from `assets.bootstrap`.
+  `Plan` pins only QEMU and SeaBIOS, and `pin_assets`
+  (`vm/linux_kvm_paused/native.rs:746-760`) verifies the bootstrap's size,
+  full SHA-256 and fs-verity digest. This is the bootstrap descriptor's own
+  pin, not a new stage field.
+
+The actor builds `AssetEnrollment` (`native.rs:127`) from that one reply.
+`runtime_generation = firmware_generation = enrollment_generation`. The
+existing `pin_assets` checks then run unchanged. There is no second request
+and no partial answer.
+
+`custody.qualifier()` also holds `guest.leaves.bootstrap` beneath the verified
+`guest.asset_anchor`, by the X05 rules for the QEMU and SeaBIOS leaves: no
+symlinks, no mount crossing, a single-link regular file, and the size, full
+SHA-256 and fs-verity digest of `assets.bootstrap`. Every `plan()` and every
+asset response rechecks all three leaves. `QualifierPins` gains the existing
+`assets.bootstrap`, `assets.qualifier_closure` and `distribution`. No stage
+field is added.
+
+Under the guard of contract 3, the service answers in this order. Any failed
+step returns the empty refusal and sends no descriptor.
+
+1. **Active plan.** `plan()` records the plan it mints as the custody's single
+   active plan. The `QualifierInputs` run clears it when
+   `InstalledQualification::qualify` returns, whether it succeeds or not.
+   Refuse when there is no active plan, or when its `attempt` differs from the
+   request or from the step's attempt (contract 2).
+2. **Stage pins.** Run `HeldAssets::recheck()`. Require the held QEMU and
+   SeaBIOS `(st_dev, st_ino)` to equal `plan.qemu.file` and `plan.bios.file`,
+   and the held bootstrap to equal its hold-time identity. Refuse on any
+   mismatch.
+3. **Generations.** Require `plan.runtime_generation`,
+   `plan.firmware_generation` and `plan.worker_generation` to equal the staged
+   `enrollment_generation`. Refuse on any mismatch.
+4. **Anchor row.** Commit the `issued` anchor row (contract 4) in one immediate
+   VmStore transaction before any descriptor leaves the service.
+5. **Send.** Open a fresh read-only open file description of each held inode by
+   reopening through the held descriptor, then `fstat` it against the held
+   `(st_dev, st_ino)`. Never use a `dup` that shares the held offset. Deliver
+   the reply once. A partial send is never retried.
+
+### 1. Loaded executable closures: `exe` only (pinned rule)
+
+**Rule.** A child's `loaded_closure` is the SHA-256 of the bytes read from its
+`/proc/<pid>/exe`, opened `O_RDONLY` beneath the child's held procfs directory.
+The rule requires three things:
+
+- Before reading, `object_id` of that descriptor equals `birth.image()`
+  `(device, inode, mount)`.
+- The read stops at `IMAGE_MAX = 512 MiB`. A copy of `IMAGE_MAX + 1` bytes
+  refuses `Stale`.
+- The digest is over the whole file from offset 0.
+
+This is `ActorQualifier::image_digest` (`provider.rs:181-206`) as it stands, so X06 keeps
+it unchanged. `NativeQualifierHost::workload` (`native.rs:422-467`) also
+requires `birth.image()` to equal the `object_id` of the held, fs-verity-measured
+asset descriptor. It requires the digest to equal:
+
+- `bootstrap_closure = assets.bootstrap.sha256` in `BeforeReady` and
+  `AfterReady`. The bootstrap is a static musl image, so its executable is its
+  whole loaded image;
+- `qemu_closure = assets.qualifier_closure` in `Qemu`.
+
+**Offline value.** S6-08 sets `assets.qualifier_closure` to the lowercase hex
+SHA-256 of the exact `usr/bin/qemu-system-x86_64` member of the pinned Arch
+QEMU package, the same bytes staged as the held QEMU leaf. It is therefore
+byte-equal to `assets.qemu.sha256` and computable offline with no runtime
+input. `custody.qualifier()` refuses at hold, and TEST stays closed at P3,
+unless `assets.qualifier_closure == assets.qemu.sha256` and
+`assets.bootstrap.sha256` is nonzero. No stage field is added.
+[`stage-manifest.md`](../../packaging/linux/test-private/stage-manifest.md#linux-test-hostjson)
+records the equality.
+
+**Trust boundary.** The rule does not hash shared libraries, the dynamic
+loader, QEMU modules or data files other than SeaBIOS at run time. Those come
+from the root-owned, read-only pinned host package install (`/usr/lib`,
+`/usr/share/qemu`). The service already runs with `ProtectSystem=full`. The
+bootstrap execs QEMU with an empty environment (`handoff::reviewed` requires
+`envp.is_empty()`), so `LD_PRELOAD` and `LD_LIBRARY_PATH` cannot redirect the
+loader. NoNewPrivs is set. A root compromise that replaces those files is
+outside v1's threat model, the same boundary ADR 0101 accepts for system
+glibc and NSS ([ADR 0101 account lookup](0101-limited-root-service-handshake.md#owner-decision-2026-12-12-d2-2-account-lookup-option-a), rejected option 1B).
+For v1 this narrows ADR 0095's proof of the approved "loader, libraries,
+modules, and ancillary firmware" to that boundary. SeaBIOS remains
+independently witnessed (contract 7).
+
+**Rejected alternatives:**
+
+- Hashing each mapping through `/proc/<pid>/map_files` needs
+  `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN`. The actor's bounding set is
+  empty, and `arxd.service`'s bounding set is only `CAP_SETUID CAP_SETGID
+  CAP_CHOWN CAP_SETPCAP`. Granting either is a new privilege.
+- Reopening the paths listed in `/proc/<pid>/maps` is a time-of-check to
+  time-of-use read of a name that can change after mapping. It also resolves
+  in `arxd`'s private mount namespace rather than the child's.
+- Either per-mapping digest depends on the loader's run-time choices
+  (`ld.so.cache`, module loading, `dlopen`), so S6-08 could not compute it
+  deterministically offline.
+
+### 2. Attempt-bound `OperationContext` for `QualifierStep`
+
+Issuer exchanges (`ChannelLink::begin`, `service/linux_test_installed/peer/registered.rs:492`)
+require an entered `OperationContext` when a registered link is published.
+Today `ActorQualifierBridge::handle` (`qualifier.rs:491`) enters none. The
+first issuer read, `attest_scope` through `InstalledIssuer::scope`, would
+therefore refuse and retire the channel.
+
+**Service issues the attempt.** The `QualifierStep` body becomes
+`QStep { attempt: AttemptId, call: QCall }` (`deny_unknown_fields`).
+`RemoteQualifierHost` holds the attempt it is driving:
+
+- `plan.attempt`, set before `Supervisor::start(plan, ..)` and kept through
+  the gate's `Qualified` call;
+- the record's `plan.attempt`, set before each `Supervisor::replay(id)`
+  (contract 4).
+
+The host clears it afterwards. With no attempt set, `q()` sends nothing and
+returns `None`, the existing conservative answer.
+
+**Actor enters it.** `ActorQualifierBridge::handle` takes the frame:
+
+1. It parses `QStep`. It requires a nonzero `attempt`. It also requires
+   `attempt` to equal every attempt the `QCall` itself names: the `Pin`,
+   `Reconcile` or `Release` plan's `attempt`, `WorkerBinding.attempt`,
+   `ProcessKey.attempt`, or a bare `AttemptId`. A mismatch answers
+   `QReply::Fail(Invalid)` before any context or effect.
+2. It builds the context with the existing
+   `use_time::operation(request = attempt.0, attempt = attempt.0, cutoff)`
+   (`peer/use_time.rs:45-74`). The result is
+   `OperationBinding { registration: facts.launch_id, generation:
+   facts.generation, request: attempt, attempt, purpose: Purpose::Operation,
+   issuer: link.issuer_view() }`. The service chooses only the attempt. The
+   registration, generation and issuer view come from the actor's own
+   published link and channel pin, as for guest operations
+   (`vm/linux_test_live/native.rs:97-101`).
+3. `cutoff` is the frame's `deadline_mono_ms` mapped onto the actor's
+   `Instant`, capped at receipt plus `NESTED` (5 s). It is never later than
+   the service's wait for the reply.
+4. It enters the context (`OperationContext::enter`) for the synchronous
+   `serve` call. The `ScopeGuard` drops on return or unwind and restores the
+   previous state, which is none on the dispatcher thread.
+
+**Lifetime.** There is one context per frame. Its binding is identical for
+every step of one attempt, from `Attest` through `Qualified` or `Release`, so
+attestation and all later issuer reads are attributed to that attempt.
+Contexts are per frame because `begin` lowers a context's shared cutoff to
+`min(enclosing, entry + 2 s)`. A context spanning several steps would expire
+two seconds after its first exchange.
+
+**Failure.** Every `QCall` is served inside an entered context, so the
+missing-context refusal in `PendingExchange::admit` (`registered.rs:519-546`) is no longer
+reachable from this path. These cases still refuse there, and retire the
+channel as today:
+
+- a malformed binding, such as an unpinned issuer view, which `check` reports
+  as `Cancelled`;
+- a registration or generation mismatch;
+- a revoked, cancelled or expired context.
+
+A failed `enter` (`ScopeFault::Replaced`) answers `Fail(Invalid)` with no
+exchange. Without a published link, `operation()` returns `None`. Production
+then answers `Fail(Invalid)`. Only `#[cfg(test)]` socket-only channels serve
+without a context, as `ChannelLink::bind` already permits.
+
+### 3. Writer exclusion: `QualifierTurnoverGuard`
+
+**Gate.** `WriterPublication` (`vm/linux_storage/native/installed/custody/session.rs:87`)
+gains a turnover gate: a `Mutex` over `{ readers: u32, turning: bool }` with a
+`Condvar`.
+
+- **Shared side.** `PublishedWriter::qualifier_shared()` never waits. It
+  refuses `GateClosed` while `turning` is set. Otherwise it increments
+  `readers`. Drop decrements it and notifies.
+- **Exclusive side.** Only the custody thread takes it, through
+  `PublishedWriter::turn(by)`. It sets `turning`, so new shared acquisitions
+  refuse from then on, and waits with `wait_timeout_while(readers > 0)` until
+  `by`. On timeout it clears `turning`, notifies and refuses `UNCONFIRMED`
+  with no publication change.
+- **Exclusive span.** The custody thread takes the exclusive side before every
+  `withdraw` (`session/requests.rs:278`, `:397`;
+  `session/qualification.rs:453`, `:563`), before the create turnover's
+  `Turnover::withdraw` (`session/create.rs:113`, which takes `current` at
+  `session/create/turnover.rs:62-77`) and before every failed-writer
+  `set(None)` (`requests.rs:250`, `qualification.rs:459`). It holds it until
+  the successor's `set(Some(..))`, or the retirement, completes, on error paths
+  too. The P1 bootstrap `set` precedes P3, and so precedes any guard. It takes
+  the exclusive side immediately before that `set`. `fence()`, an atomic
+  revocation, is not a turnover and is not gated.
+- **Final clear.** When the custody loop returns, `serve` clears the
+  publication and drains the slot unconditionally (`session.rs:256-260`). The
+  loop returns on a closed queue (`session/requests.rs:239`) or on any error,
+  including a failed health check (`requests.rs:241-244`). X06 replaces that
+  step with this sequence:
+  1. Call `fence()`, so every later permit and guard refuses.
+  2. Call `PublishedWriter::close(by)` with `by = Instant::now() + TIMEOUT`
+     (5 s, `custody.rs:59`). `close` is `turn` without the reset: it sets
+     `turning`, waits for `readers == 0` until `by`, and never clears
+     `turning`.
+  3. If `close` obtains the exclusive side, clear and drain as today.
+  4. If `by` expires, a shared holder is still inside its operation. For
+     example, a journal flush may hold its permit (`vm/linux_kvm_worker/recovery.rs:489-495`)
+     and not yet have committed its `UPDATE`, which can change the charge
+     (`recovery.rs:714-741`). The custody thread then neither clears nor
+     drains. The fence and `turning` stay set, so no new permit or guard is
+     admitted. It reports the retirement as incomplete, then waits on the
+     gate's `Condvar` with no bound until `readers` is zero. Only then does it
+     clear and drain, and it reports the outcome. No clear or drain ever runs
+     while a shared holder exists, so a suspended commit that resumes after
+     `TIMEOUT` still commits under the binding it was admitted for, and the
+     writer is not drained beneath it.
+
+  **Report.** `serve` writes a diagnostic to stderr, as `LivePair`'s drop does
+  for an incomplete pair cleanup (`service/linux_test_installed/launch.rs:1520-1526`).
+  It writes one when it defers and one with the final clear-and-drain result.
+  The result stays an error, as today. Meanwhile every publication read
+  refuses on the fence, so TEST admission and every qualifier step refuse.
+
+  **No deadlock.** The custody thread is detached. `bind_store`
+  (`custody.rs:161-176`) drops its `JoinHandle` and waits only for the
+  startup result, so no caller joins it. While it waits, `submit` can still
+  queue one call, which nothing serves. That caller's `request` times out at
+  `TIMEOUT` with `UNCONFIRMED` (`custody.rs:440-459`). A shared holder takes
+  no lock that the waiting thread holds (lock ordering below), and the waiting
+  thread holds none.
+
+  An RPC holder is bounded by its frame deadline. A journal holder uses
+  `busy_timeout(0)` (`recovery.rs:536`), which disables SQLite lock retries
+  but imposes no I/O deadline. The deferred wait is safe either way: it
+  outlasts a holder only while that holder's operation is still running or
+  stalled, and deferral is then the safe direction.
+
+  **Process exit.** If `arxd` exits while the drain is deferred, the
+  undrained link is left as a crash leaves it today. X06 adds no cleanup for
+  that case.
+
+  **Other clears and drains.** Every other clear or drain on the custody
+  thread runs inside an exclusive span, so no shared holder exists when it
+  drains:
+  - `retire_failed_writer` (`requests.rs:248-257`);
+  - the drains after a failed successor (`requests.rs:282-285`, `:403-406`);
+  - the failed flat probe (`qualification.rs:458-464`);
+  - the probe turnover (`qualification.rs:563-564`).
+
+  A `turn` that times out returns its error before any `set`, `withdraw` or
+  `retire`, so that path drains nothing. Two kinds of error differ here:
+  - **Request errors.** These go back through the request's reply channel,
+    and the loop continues (for example `session/requests.rs:130-140`).
+  - **Loop-fatal errors.** A `retired?` or the health check ends the loop,
+    and this final clear then handles the publication.
+
+  The final clear is therefore the only path that could drain without
+  exclusive ownership, and step 4 closes it.
+
+**Run binding.** A qualifier run is one `InstalledQualification::qualify` call
+or one P3 recovery pass (contract 4). When a run opens, before
+`Supervisor::open`, the service takes the guard once and records its
+`WriterBinding` (identity, epoch, journal and boot) in a run cell. The run's
+`CustodyPermit`, the supervisor's `RemoteQualifierHost` and the separate
+`gate` host that sends `Qualified` share that one cell. Nothing re-records it
+within a run.
+
+**Guard.** `QualifierCustody::turnover_guard(expected)` takes the shared side,
+then runs `current_writer()` (`custody.rs:268-276`). It also requires
+`PublishedWriter::get()` to equal `expected`, the run's recorded binding. It
+returns `QualifierTurnoverGuard { shared, binding }`. If the shared side is
+unavailable or the binding differs, a writer turnover has happened, and the
+guard refuses `GateClosed`.
+
+**Held through every step and every journal commit.**
+
+- **RPC.** `RemoteQualifierHost::q`, on both the supervisor host and the gate
+  host, takes a guard before writing the frame. It holds the guard until it
+  returns, and every nested request answered on that thread runs under it.
+  After the reply arrives, it runs the binding check again. A failure
+  discards the reply and returns `None`, the conservative answer.
+- **Journal.** `CustodyPermit`'s `Permit<'a>` becomes `QualifierTurnoverGuard`
+  instead of `()`. `CustodyPermit::journal_permit` runs the X05 directory
+  check, then the guard, and returns the guard. `JournalStore::read_access`
+  and `write_access` (`vm/linux_kvm_worker/recovery.rs:481-495`) already hold
+  `_permit` across the whole journal operation. So the shared side, and the
+  binding check, cover each commit, including `flush_pending`'s write
+  (`vm/linux_kvm_worker.rs:854-857`).
+- **Reply to flush.** The supervisor stages a transition from a step's reply
+  (`linux_kvm_worker.rs:810-816`) and writes it on a later tick. If a turnover
+  happens in between, the flush's permit sees a different binding and refuses
+  `GateClosed`. The journal keeps its previous record and the attempt is left
+  for recovery. No result obtained under one writer is committed under
+  another.
+- **Placement.** Every guard is service-side. Neither the guard nor the
+  binding crosses to the actor.
+
+**Actor permit.** `ActorQualifier::permit()` (`provider.rs:245-247`) sends the
+X05 nested `permit` request. The qualifier step server answers with
+`writer_permit()`. It runs the X05 snapshot checks and also requires the held
+guard's binding to equal `PublishedWriter::get()`. A refusal maps to
+`AdmissionRefusal::GateClosed` on the actor. `ControlFence::Permit<'a>` stays
+`()`. The actor's permit carries no database handle, connection, lock guard
+or descriptor.
+
+**Lock ordering.** The custody thread acquires in this order:
+
+1. `storage_admission`;
+2. the exclusive turnover side;
+3. `WriterPublication.current`, the VmStore connection and any
+   `hold_authority` or admission-sample checkpoint, as those paths take them
+   today.
+
+It never requests the exclusive side while it holds `current`, a VmStore
+connection or transaction, or a checkpoint.
+
+While it holds the shared side, the guard holder (an RPC or a journal
+operation) takes only these, each released before return:
+
+- `current`, inside `get()`;
+- read-only VmStore transactions;
+- the anchor transactions of contracts 0 and 4;
+- the qualifier journal's own file I/O.
+
+It never takes `storage_admission`, the exclusive side or a checkpoint. The
+shared side never blocks. The one blocking wait, for the exclusive side, is
+never made while holding a lock the shared holder needs. It is bounded,
+except for the final clear's deferred wait, which the custody thread makes
+holding no lock at all. No cycle is possible.
+
+### 4. Durable anchor store and P3 qualifier recovery
+
+**Schema.** The next VmStore schema version (25 at `8e859ba2a`) adds
+`MIGRATE_V25` beside `MIGRATE_V24` in `store/vm/linux_test/qualification.rs`.
+It also adds a matching `#[cfg(test)] DROP_V25`, and `VM_SCHEMA_VERSION`
+moves to 25. The migration runs in the existing upgrade transaction and
+follows the V24 conventions: `STRICT, WITHOUT ROWID` and nonzero fixed-length
+`BLOB` checks.
+
+**u64 encoding.** Every Rust `u64` value is stored losslessly as an 8-byte
+big-endian `BLOB`, never as a SQLite `INTEGER`. An `INTEGER` is a signed
+64-bit value and cannot hold `2^63` or above. Registration generations are
+random `u64`s that exclude only `0` and `u64::MAX`
+(`service/linux_test_installed/launch.rs:978-985`, `peer/generation.rs:89-92`),
+and device, inode, generation and epoch values are `u64` too. This covers
+every `u64` in the row: `worker_generation`, the three device and inode
+pairs, `peer_generation` and `writer_epoch`. The 16- and 32-byte identifiers
+are already fixed-length `BLOB`s.
+
+`CHECK` constraints enforce `length = 8` and refuse the reserved values:
+
+- `0` for every generation, epoch and inode;
+- also `u64::MAX` for `peer_generation`.
+
+Device numbers have no reserved value. `mount` is not stored.
+
+```sql
+CREATE TABLE linux_test_qualifier_anchor_v1 (
+    attempt BLOB PRIMARY KEY CHECK (length(attempt)=16 AND attempt<>zeroblob(16)),
+    host BLOB NOT NULL CHECK (length(host)=16 AND host<>zeroblob(16)),
+    boot BLOB NOT NULL CHECK (length(boot)=16 AND boot<>zeroblob(16)),
+    invocation BLOB NOT NULL CHECK (length(invocation)=16 AND invocation<>zeroblob(16)),
+    claim BLOB NOT NULL CHECK (length(claim)=16 AND claim<>zeroblob(16)),
+    challenge BLOB NOT NULL UNIQUE CHECK (length(challenge)=16 AND challenge<>zeroblob(16)),
+    worker_generation BLOB NOT NULL CHECK (length(worker_generation)=8
+        AND worker_generation<>zeroblob(8)),
+    qemu_device BLOB NOT NULL CHECK (length(qemu_device)=8),
+    qemu_inode BLOB NOT NULL CHECK (length(qemu_inode)=8 AND qemu_inode<>zeroblob(8)),
+    bios_device BLOB NOT NULL CHECK (length(bios_device)=8),
+    bios_inode BLOB NOT NULL CHECK (length(bios_inode)=8 AND bios_inode<>zeroblob(8)),
+    bootstrap_device BLOB NOT NULL CHECK (length(bootstrap_device)=8),
+    bootstrap_inode BLOB NOT NULL CHECK (length(bootstrap_inode)=8
+        AND bootstrap_inode<>zeroblob(8)),
+    peer_registration BLOB NOT NULL CHECK (length(peer_registration)=16
+        AND peer_registration<>zeroblob(16)),
+    peer_generation BLOB NOT NULL CHECK (length(peer_generation)=8
+        AND peer_generation<>zeroblob(8)
+        AND peer_generation<>X'FFFFFFFFFFFFFFFF'),
+    writer_journal BLOB NOT NULL CHECK (length(writer_journal)=32
+        AND writer_journal<>zeroblob(32)),
+    writer_binding BLOB NOT NULL CHECK (length(writer_binding)=32
+        AND writer_binding<>zeroblob(32)),
+    writer_epoch BLOB NOT NULL CHECK (length(writer_epoch)=8 AND writer_epoch<>zeroblob(8)),
+    state TEXT NOT NULL CHECK (state IN ('issued','released')),
+    released_boot BLOB CHECK (released_boot IS NULL
+        OR (length(released_boot)=16 AND released_boot<>zeroblob(16))),
+    CHECK ((state='released') = (released_boot IS NOT NULL))
+) STRICT, WITHOUT ROWID;
+
+CREATE UNIQUE INDEX linux_test_qualifier_anchor_outstanding
+    ON linux_test_qualifier_anchor_v1 ((1)) WHERE state='issued';
+```
+
+This DDL was checked in an in-memory SQLite 3.49.1 database:
+
+- `2^63` and `u64::MAX - 1` round-trip unchanged in every `u64` column.
+- These are refused: `0`, `u64::MAX` for `peer_generation`, a 7-byte value,
+  an `INTEGER` bound to a `BLOB` column, a duplicate `challenge`, and either
+  inconsistent `state`/`released_boot` pair.
+- A second `issued` row is refused until the first is released.
+
+The outstanding index admits one `issued` row, matching the journal capacity
+of one charged attempt. Only the service's custody authority opens these
+transactions. No handle crosses to the actor.
+
+**Identity classes.** The row's columns fall into two classes.
+
+- **Journal identity.** These are compared on every `reconcile_anchors` and
+  `release_anchors` against the supervisor's journal record. They are exactly
+  the `original` scope and `plan` that `recover_new_boot`
+  (`vm/linux_kvm_worker/recovery.rs:928-960`) passes, and that `Scope` and
+  `Plan` (`vm/linux_kvm_worker.rs:57-70`, `:173-184`) carry:
+  - from the scope: `host`, `boot` and `invocation`;
+  - from the plan: `attempt`, `claim`, `challenge`, `worker_generation`,
+    `qemu_device`/`qemu_inode` and `bios_device`/`bios_inode`.
+
+  A mismatch refuses.
+- **Issuance evidence.** These are immutable and recorded at issuance. They
+  are never compared against current values:
+  - `bootstrap_device`/`bootstrap_inode`;
+  - `peer_registration`/`peer_generation`;
+  - `writer_journal`, `writer_binding` and `writer_epoch`.
+
+  On a new boot they are not consulted. On the same boot only the peer
+  columns are used, to decide absence below. The current writer and the
+  current registration never replace them.
+
+**Absence.** Durable absence holds only in these cases:
+
+- **No row.** The row commits before any descriptor is sent, so this proves
+  that none was issued.
+- **Released.** The row is `released` (idempotent, on any route).
+- **New boot.** The row is `issued` and `row.boot != current.boot`. The prior
+  boot's processes, and every descriptor they held, no longer exist. This
+  case is decided on exactly two routes:
+  - **Open attempt.** Inside `recover_new_boot`'s existing order
+    (`vm/linux_kvm_worker/recovery.rs:928-971`). The service answers a
+    new-boot `reconcile` or `release` from the actor only while the run is
+    replaying the attempt that `open_attempt()` returned (P3 step 2 below).
+    That record is not terminal. At any other time the service refuses it.
+  - **Terminal attempt.** The P3 terminal settlement below.
+- **Same boot.** The row is `issued` and `row.boot == current.boot`. Absence
+  holds only on one of the following:
+  - **(a) Live-peer closure.** The step comes from the row's peer (the live
+    session's registration `launch_id` and `generation`), and that actor has
+    closed every copy of the attempt's descriptors. These are the outer
+    `Assets` slot and the duplicate held in `Current.assets`
+    (`vm/linux_kvm_paused/native.rs:819-847`). It also holds no `Current` for
+    the attempt. Today `release_holds` (`native.rs:1339-1374`) calls
+    `release_anchors` before it drops those copies. X06 reverses this: it
+    closes both copies and clears `Current` first, then forwards `release`
+    stating that it holds none. A refused `release` leaves nothing open; a
+    retry then meets this case again.
+  - **(b) Proven peer teardown.** In this service invocation, the row's peer
+    was retired by the contract 6 teardown, and that teardown proved the reap
+    and recursive `populated 0` of the `actor/` subtree. Losing the
+    registration alone (`service/launch/registration.rs:224-237`) proves
+    nothing.
+  - **(c) Prior invocation.** The row's `invocation` is a predecessor service
+    invocation on this boot, and ADR 0101's verified predecessor exit holds
+    for this activation. That exit covers the predecessor's whole
+    `arxd.service` cgroup, including its actor and `actor/workloads`.
+- **Otherwise refuse.** Every other case is ambiguous persistence and refuses
+  with no write.
+
+**`reconcile_anchors(original, current, plan)`.** The actor provider's
+`reconcile_anchors` (`provider.rs:427`) forwards one nested `reconcile` request
+under its outer `Reconcile` step. Under the guard, the service:
+
+1. requires `current.valid()` and `current.host == original.host`;
+2. checks the journal identity of any row;
+3. requires one of the absence cases above.
+
+It writes nothing.
+
+**`release_anchors(original, current, plan)`.** The service rechecks every
+`reconcile_anchors` condition. Then, in one immediate VmStore transaction, it
+sets `state='released'` and `released_boot = current.boot`. An already
+released row or an absent row succeeds with no write. No helper or actor call
+happens inside the transaction.
+
+**Terminal anchors.** Phase 10 (`Terminal`) is the only terminal phase
+(`recovery.rs:52-64`). Every terminal commit goes through `Record::finish`
+(`recovery.rs:231-242`):
+
+- the live terminal (`vm/linux_kvm_worker.rs:1150`) and live quarantine
+  (`:1279`);
+- replay's issuer-mismatch quarantine (`recovery.rs:884`) and its `recover`
+  result (`:912`);
+- `recover_new_boot`'s `RecoveredRelease` (`:955`). That path releases the
+  anchors before it commits, and clears `cleanup` (`:962`).
+
+`housekeep` clears `cleanup` only after `release_holds` succeeds
+(`recovery.rs:1077-1118`, cleared at `:1111`). So a terminal record with its
+`cleanup` bit clear and no quarantine has no `issued` row. Two cuts remain,
+and on them a row stays `issued` after its attempt's terminal commit:
+
+- **Crash before housekeeping.** `finish` sets `cleanup` for every
+  disposition except `Quarantined` (`recovery.rs:241`), and housekeeping then
+  calls `release_holds`. If the service crashes in between, a later `replay`
+  returns the terminal receipt from its receipt branch
+  (`recovery.rs:851-862`). It discards any housekeeping failure and never
+  reaches `recover_new_boot` (`:874-878`). On the same boot,
+  `can_access_anchors` (`native.rs:1506-1514`) refuses a record from another
+  invocation. After a reboot, the actor's new-boot `release` is refused,
+  because it does not come from P3 step 2.
+- **Terminal quarantine after issuance.** `finish` never sets `cleanup` for
+  `Quarantined`, and the schema forbids it (`recovery.rs:40-42`; verdict 5 at
+  `:263-272`). `open_attempt` selects `phase <> 10` and `next_housekeeping`
+  selects `cleanup = 1` (`recovery.rs:578-590`). So recovery never visits a
+  quarantined attempt again, and its row stays `issued` on the same boot and
+  across a reboot.
+
+Either row would block every later issuance through the outstanding index.
+
+**P3 terminal settlement.** P3 settles both cuts itself, on the same boot and
+across a reboot (step 3 below). For each `issued` row, under the run's guard,
+the service runs these steps:
+
+1. **Read the journal.** It reads the journal record for `row.attempt`
+   through a new read-only accessor, `Supervisor::terminal_binding(id)`. The
+   accessor runs under `read_access` and returns the record's `scope` and
+   `plan` only when the record is terminal (phase 10).
+2. **Match the journal.** It requires `Some`, and requires the row's journal
+   identity columns (above) to equal that scope and plan.
+3. **Attest the current scope.** It sends `QCall::Attest` through the run's
+   `gate` host, bound to `row.attempt` (contract 2). It requires
+   `current.valid()`, `current.host == row.host`, and `current.boot` equal to
+   the run binding's `boot` (contract 3), which `WriterBinding::check`
+   verifies against `linux_test_writer_v1.boot_id`.
+4. **Require absence.** One of these must hold:
+   - **Prior boot.** `row.boot != current.boot`. The reboot ended every
+     process and descriptor of that boot.
+   - **Same-boot predecessor.** `row.boot == current.boot`, `row.invocation`
+     is not the current service invocation, and ADR 0101's verified
+     predecessor exit holds (absence case (c)).
+5. **Release.** In one immediate VmStore transaction, it sets
+   `state='released'` and `released_boot = current.boot`.
+
+Any other result leaves the row `issued`, and readiness then fails.
+
+This settlement:
+
+- touches no journal record, charge, leaf or `cleanup` bit. A quarantined
+  attempt stays journaled, charged (`charged` covers verdicts 0 and 5,
+  `recovery.rs:274-276`) and quarantined, and a later `qualify` still refuses
+  for capacity;
+- grants no authority over the old leaf, which keeps its existing treatment;
+- never settles an open record. A non-terminal record that crosses a reboot
+  still goes through `recover_new_boot`'s intent and release order,
+  unchanged.
+
+After settlement, a prior-boot crash-cut record still has `cleanup` set. The
+housekeeping pass (step 4) replays it. Its `release_holds` meets a released
+row and succeeds, and `housekeep` then skips leaf removal because the boot
+differs (`recovery.rs:1094-1106`) and clears `cleanup`. A same-boot crash-cut
+record keeps its `cleanup` bit, because `can_access_anchors` still refuses it.
+That record carries no charge, since `charged` is clear for verdicts 1–4.
+
+**Order against the charge.** Across a reboot, `recover_new_boot` calls
+`reconcile_holds` before it commits `boot_release_intent`, and
+`release_holds` before it commits `RecoveredRelease`, which releases the
+charge. Persistent absence of the prior boot's exact anchors is therefore
+confirmed and marked before that charge is released. That new-boot intent and
+release order is unchanged. On the original boot, the existing housekeeping
+retries `release_holds` after the terminal commit. The P3 terminal settlement
+acts only on records whose charge transition is already committed and
+immutable, so it cannot release a charge early. This addendum does not
+change when the supervisor commits a terminal or clears a charge.
+
+**P3 replay and housekeeping.** Installed P3 recovery runs once these
+conditions hold:
+
+- P3 steps 1–4 have succeeded;
+- the actor's issuer-ready acknowledgment has been accepted ([ADR 0101](0101-limited-root-service-handshake.md#ordering-service-readiness-and-test-admission),
+  ordering step 4);
+- TEST publication, tool registration and dispatch have not yet happened.
+
+It then runs these steps:
+
+1. Open `InstalledQualification` over the held `linux-test-qualifier` journal
+   with `CustodyPermit` and capacity `qualifier_capacity()`. This records the
+   run binding (contract 3).
+2. If `open_attempt()` is `Some(id)`, call `replay(id)`. This is the only
+   step in which the service decides the actor's new-boot `reconcile` or
+   `release` for an `issued` row. Step 4 still acknowledges an
+   already-released row idempotently.
+3. Run the P3 terminal settlement, as above, for every `issued` row. This
+   covers both prior-boot terminal cases and both same-boot ones.
+4. Starting from `after = None`, call `next_housekeeping(after)`. For each
+   returned `id`, call `replay(id)` once and set `after = Some(id)`. Stop at
+   `None`.
+5. Require that no `issued` anchor row remains.
+
+The qualify budget bounds the whole run. Each replay runs with
+`RemoteQualifierHost` bound to that `id` (contract 2). A `Quarantined` receipt
+is a resolved outcome. A later `qualify` then refuses for capacity, as today.
+
+This readiness step fails on any of the following:
+
+- any `Err`;
+- `Ok(None)` for an unresolved attempt;
+- a remaining `issued` row.
+
+On failure, provisional state retires and TEST stays closed, as for a failed
+P3. The next activation retries.
+
+### 5. QMP runtime driving
+
+The actor's dispatcher is synchronous. The observer that `handoff_qmp` spawns
+(`native.rs:1094-1105`) runs on the actor's existing `current_thread` runtime
+(`service/linux_test_installed/actor.rs:666-669`). A `current_thread` runtime
+runs tasks only inside `block_on`, and no qualifier path drives it today. The
+observer therefore never progresses.
+
+`ActorQualifierBridge::handle` now takes the dispatcher's
+`&tokio::runtime::Runtime`, as `ActorGuest::handle` already does. Every drive
+is written as `runtime.block_on(async move { tokio::time::sleep(d).await })`.
+The `sleep` is created inside the future, so it is constructed within the
+runtime context. The `runtime.enter()` guard in `ActorDispatcher::open`
+(`vm/linux_installed.rs:402-424`) ends when `open` returns, so a `sleep` built
+outside `block_on` would panic.
+
+- **Polling.** Before it answers `QCall::Report` or `QCall::WorkerAlive`, the
+  bridge drives one slice with `d` equal to the smaller of `STEP_POLL` (20 ms)
+  and the time left before the context cutoff. It then evaluates the call as
+  today, so the observer progresses within the step deadline.
+- **Cancellation.** `close_channels` aborts the observer (`native.rs:700-706`).
+  `JoinHandle::abort` takes effect only when the runtime next runs that task,
+  and `transports_closed` (`native.rs:691-698`) requires `is_finished()`.
+  Cleaning phases never send `WorkerAlive` or `Report`
+  (`vm/linux_kvm_worker.rs:781-785`, `:906`). So, after it serves
+  `QCall::Close`, the bridge drives 1 ms slices until every observer task of
+  that binding reports `is_finished()` or the context cutoff passes. Every
+  `QualifierStep` also starts with one 1 ms slice. That slice gives an abort
+  left pending another opportunity to progress. It does not guarantee
+  completion, and the next step may never come: the installed `qualify` loop
+  returns `Error::Stale` at its outer cutoff (`vm/linux_installed/qualifier.rs:375-383`),
+  which leaves recovery (contract 4) to finish the attempt.
+- **Timeout.** If the task is still unfinished, `transports_closed()` stays
+  false. `populated` then answers `None` and `release_holds` answers `false`
+  (`native.rs:1260-1267`, `:1339-1374`), so the supervisor keeps the attempt in
+  cleanup with its charge. After `CLEANUP` (2 s), the supervisor detaches only
+  the caller's result (`linux_kvm_worker.rs:745-751`) and keeps driving. The
+  attempt settles on a later tick or at recovery (contract 4), never by
+  assuming the task finished.
+
+This adds no thread, no second runtime and no change to the observer's own
+`after(ms)` deadline.
+
+### 6. Watchdog attribution
+
+`watch_leaf` (`provider.rs:127-146`) currently writes `cgroup.kill` blindly
+at the deadline.
+
+**Attribution slot and reap exclusion.** `arm_watchdog` creates a slot keyed by
+`WorkerBinding.attempt`. Right after `clone3` returns the child, and before
+`Go`, the native host publishes into it a duplicate of the original
+`CLONE_PIDFD` and the child's `ProcessKey`. The watchdog also shares the
+leaf's sticky `foreign` flag.
+
+The slot holds a reap-exclusion lock shared with the host's sole waiter:
+
+- `try_reap` (`native.rs:1204`) takes it with `try_lock`. While the watchdog
+  holds it, `try_reap` answers `Wait::Pending` for that tick.
+- The watchdog holds it from its first membership sample through the
+  `cgroup.kill` write, and never sleeps while holding it.
+
+While it is held, the original child cannot be reaped, so its PID cannot be
+reused, even after the child exits.
+
+**Deadline sequence.** At the deadline the watchdog does the following:
+
+1. **Empty slot.** No birth is attributable. Run
+   `members_fd(leaf, foreign, None)` (`native/leaf.rs:506-523`). Any member,
+   descendant or read error latches `foreign`. Never write `cgroup.kill`.
+2. **Proven exclusive.** Take the reap exclusion, then:
+   1. `members_fd(leaf, foreign, Some(key.pid))` must report `Members::Exact`.
+   2. Validate identity: the held pidfd is live, and the PID's start time
+      equals `key.start_ticks`, read from the procfs directory opened for that
+      PID and checked against the pidfd. These are the facts `Birth::check`
+      verifies in `kill_leaf`.
+   3. `members_fd` must report `Exact` again, with `foreign` unset.
+   4. Validate the pidfd identity again, **after** this last sample.
+      `members_fd` reads only numeric PIDs, so the sample alone proves nothing
+      about identity. `kill_leaf` likewise rechecks `birth` after its last
+      sample (`native.rs:1183-1186`).
+   5. Only then write `1` to the held leaf's `cgroup.kill`, and release the
+      reap exclusion.
+3. **Any other result.** This covers `Members::Foreign`, `Members::Empty`
+   with the original live, descendants, an unreadable fact, or a failed
+   identity check or recheck. Do **not** write `cgroup.kill`. Latch `foreign`,
+   which closes release gates and quarantines the leaf (ADR 0099). Signal the
+   original only with `pidfd_send_signal(original pidfd, SIGKILL)`, ignoring
+   `ESRCH`. Release the reap exclusion. This matches `contain_child`
+   (`native.rs:681-685`) and `kill_leaf` (`native.rs:1133-1194`).
+4. **`Members::Empty` with the original gone.** Do nothing.
+
+**What the write excludes.** `cgroup.kill` acts on the whole leaf, so the
+watchdog uses it only in step 2's proven case. Whenever exclusivity is
+uncertain, it uses only the original pidfd and quarantines. Between the last
+check and the write:
+
+- **Reaping and PID reuse.** Excluded by the reap exclusion.
+- **The original forks.** Not excluded. A task the original forks after the
+  last sample is its own descendant, so the kill stays attributable to the
+  attempt.
+- **Another principal migrates a task into the leaf.** Excluded by cgroup v2
+  delegation containment. Migration needs write access to the destination
+  `cgroup.procs` and to the common ancestor's `cgroup.procs`. The workload
+  branch is owner-owned beneath the root-owned `actor` node
+  (`packaging/linux/test-private/actors.md:36-49`).
+- **The installing owner moves its own process in.** Not excluded by the
+  kernel. ADR 0099 already trusts the owner to refrain from deliberate
+  interference, and this case relies on that trust.
+- **`cgroup.freeze`.** Not used. A task migrated into a frozen cgroup becomes
+  frozen rather than being refused, so freezing would not close the migration
+  window, and it would add a thaw step to every path.
+
+**Actor crash.** The watchdog is a thread of the actor, so it dies with the
+actor. The actor and its supervisor share `arxd.service`:
+
+- the supervisor is in `<unit>/supervisor`;
+- the actor is in `<unit>/actor/process`;
+- workloads, including the qualifier leaf, are beneath
+  `<unit>/actor/workloads`.
+
+See `packaging/linux/arxd.service:9-20` and `actors.md:36-49`. An actor exit
+therefore does not stop the unit. The doc comment on `arm_watchdog`
+(`native.rs:98-106`) is reconciled as follows.
+
+- **Authority.** Containment uses the supervisor's existing retirement
+  teardown. The service enters it through `LivePair::retire`
+  (`service/linux_test_installed/launch.rs:1494-1516`). That trips and joins
+  the loss watch, then calls `RegisteredPair::cleanup`
+  (`service/launch/registration.rs:235-238`), which calls `refuse`
+  (`launch.rs:1037-1060`). `refuse` calls `generation::retire`
+  (`peer/generation.rs:546-570`), which always calls `reap_held`. That writes
+  the root-owned `actor/cgroup.kill` through the held pin, drains the pidfds
+  and requires recursive `populated 0` (`actors.md:76-80`). No new authority
+  is added.
+- **Trigger.** The service starts that teardown on actor loss: the actor's
+  original pidfd reports exit, `ActorRpc::alive()` is false, a
+  `QualifierStep` RPC fails on transport or times out at `NESTED`, or the
+  generation watch returns any `Revoked` outcome. An `Acknowledged`
+  revocation returns without fencing (`peer/generation.rs:228-233`), so it
+  is a trigger and never ends the obligation. During a step, the trigger
+  fires within one `NESTED` (5 s) of the loss. Independently, the loss watch
+  probes the actor pidfd every round (`peer/generation.rs:516-536`). The
+  teardown's own timing is enumerated below.
+- **Charge.** Until the teardown proves the reap and recursive
+  `populated 0`, the attempt stays journaled and charged. An unproven step
+  keeps the charge and keeps TEST closed. A proven teardown is absence case
+  (b) of contract 4.
+- **Backstop.** systemd's stop of `arxd.service` (`KillMode=mixed`,
+  `TimeoutStopSec=30s`) remains only a backstop.
+
+**Teardown timing.** The teardown has no single overall deadline. It is a
+fixed sequence of individually bounded waits. These constants apply:
+
+- `REVOKE_DRAIN` (2 s), `DRAIN_WINDOW` (5 s) and `WATCH_TICK` (100 ms), at
+  `launch.rs:77-81`;
+- `MANAGER_BUDGET` (2 s), at `peer/registered.rs:50`.
+
+The waits are these:
+
+- **One drain.** `drain_both` (`peer/generation.rs:253-268`) waits for the
+  serial lock (`serial_until`, `:195-206`), then for `LOCK_EX` (`drain`,
+  `:283`). Both wait against one deadline, polling every 1 ms (`SLICE`,
+  `:55`). So one drain takes at most `REVOKE_DRAIN`.
+- **Revoke.** `revoke` (`peer/generation.rs:214-233`) runs one drain. If that
+  succeeds, it returns `Acknowledged` with no fence. If it times out, it calls
+  `fence`, runs a second drain and returns `Fenced`. It takes its `owner`
+  lock without a bound. Only the watch (`:531`) and `generation::retire`
+  (`:557`, `:563`) take that lock, and `LivePair::retire` joins the watch
+  first, so the lock is uncontended.
+- **The watch's fence.** The fence (`launch.rs:1313-1322`) calls
+  `actor_leaf::kill`, then polls `drained` every 10 ms for up to
+  `DRAIN_WINDOW`.
+- **The reap.** `reap_held` (`launch.rs:445-455`, `launch/reap.rs:46-72`)
+  writes `cgroup.kill` first. It then waits for the birth child and the
+  recursive drain, both against one `DRAIN_WINDOW` deadline counted from the
+  kill. Each child wait takes up to 50 ms (`launch.rs:407`), with 10 ms
+  pauses (`:440-442`). So the reap takes at most about `DRAIN_WINDOW` plus
+  60 ms.
+- **Retire.** `generation::retire` runs `revoke`, whose fence is the reap.
+  It then reaps if `revoke` did not, and after `Fenced` calls
+  `settle(REVOKE_DRAIN)`. `settle` returns at once if a drain has already
+  succeeded.
+- **The watch join.** The watch checks `stop` only at the top of each round
+  (`peer/generation.rs:526-534`). One round can spend up to `MANAGER_BUDGET`
+  in the manager probe (`launch.rs:1300-1311`) and `WATCH_TICK` asleep. A
+  round that sees the loss runs its own `revoke` before it returns.
+
+Times below are measured from the service's call to `LivePair::retire`.
+
+**Time to initiate containment**, meaning until the `cgroup.kill` write. The
+join and the first drain come first:
+
+- If the watch is idle, the join takes at most `MANAGER_BUDGET` plus
+  `WATCH_TICK`. `retire`'s first drain follows, and the kill is written either
+  by its fence on timeout or by its reap after `Acknowledged`.
+- If the watch sees the loss, its probe and first drain come first. A
+  `Fenced` watch writes the kill itself. After `Acknowledged`, `retire`
+  returns the recorded outcome at once and its reap writes the kill.
+
+Either way the kill is written within `MANAGER_BUDGET` + `WATCH_TICK` +
+`REVOKE_DRAIN`, about 4.1 s plus millisecond polling slices.
+
+**Time to confirm containment**, meaning until the reap, recursive
+`populated 0` and both drains are proven.
+
+- **Watch idle.** The join takes at most 2.1 s. Then `retire` runs the first
+  drain (2 s), the reap (about 5.06 s), the second drain (2 s) and `settle`
+  (2 s). That totals about 13.2 s, or about 9.2 s when the first drain is
+  acknowledged.
+- **Watch revoking.** The join waits for the watch's round: the manager
+  probe (2 s), its first drain (2 s), its fence (5 s) and its second drain
+  (2 s), 11 s in all. `retire` then reaps (about 5.06 s) and settles (2 s).
+  That totals about 18.1 s.
+
+The worst case is `MANAGER_BUDGET` + 3 × `REVOKE_DRAIN` + 2 × `DRAIN_WINDOW`
+(18 s), plus at most one 50 ms child wait and the polling slices: about
+18.1 s.
+
+`refuse` then runs `retire_listeners` (`launch.rs:624-631`), which can wait
+up to `DRAIN_WINDOW` for its lock. That wait is not part of containment, but
+`LivePair::retire` returns only after it. The configured wait budget to an
+answer is therefore about 23.1 s.
+
+The 4.1 s, 18.1 s and 23.1 s figures are configured wait budgets. They
+assume prompt scheduling and system calls, so they are not wall-clock return
+bounds, and they do not guarantee a successful kill. Listener retirement also
+unlinks and syncs outside its lock deadline (`service/linux_test_installed/filesystem.rs:657-662`,
+`:687-688`). systemd's `TimeoutStopSec=30s` stays a unit-stop backstop only.
+
+**Outcome.**
+
+- **Intermediate timeouts are not fatal.** An intermediate timeout escalates
+  to fencing or to the next confirmation attempt. Examples:
+  - the first drain expires, and `revoke` fences (`peer/generation.rs:228-233`);
+  - a second drain expires, and `settle` confirms later (`:557-566`);
+  - the watch discards its fence poll and its outcome before the normal join
+    (`launch.rs:1313-1322`, `:1498-1506`).
+
+  Retirement still returns `Ok(())` when the later reap, drain and `settle`
+  prove containment.
+- **Missing proof.** While proof is missing, the attempt stays charged and
+  TEST stays closed.
+- **Terminal confirmation failures** fail closed: they return an error, keep
+  the charge and keep TEST closed. These are a failed reap, an unconfirmed
+  final drain, a failed `settle` and a cleanup error.
+
+X06 adds no new propagation that makes an intermediate timeout fatal.
+
+This adds no privileged watchdog helper, unit or grant.
+
+### 7. BIOS consumption witness: `ObjectId` plus QMP `prelaunch`
+
+**Why the current check fails.** `consumed_bios` (`provider.rs:208-239`)
+waits for `fdinfo/3` `pos` to reach EOF. On Linux, QEMU's
+`open("/proc/self/fd/3")` for `-bios` creates a new open file description at
+offset 0. Fd 3's own offset never moves, so the check stays `Pending`.
+
+**Replacement.** X06 removes the `fdinfo/3` read and `Bios::Pending`. For the
+QEMU image, `consumed_bios` is `Some(birth.object("fd/3"))`. This is the
+`O_PATH` `ObjectId`, which must be a regular file. The supervisor's existing
+checks (`native.rs:452-458`) require it to equal `stdio.bios`. That is the
+`ObjectId` of the held SeaBIOS descriptor installed as fd 3, whose device,
+inode, mount, size, full SHA-256 and fs-verity digest `PinnedAssets::verify_held`
+measured. They require it in both `exec_before` and `exec_after`.
+
+**Consumption.** Consumption is witnessed by the QMP observer's `prelaunch`
+result (`observe_prelaunch`, `vm/linux_kvm_worker.rs:433-450`). It covers the
+handshake, `query-status` reporting `running: false` and `status: "prelaunch"`,
+and KVM present and enabled. The witness is the conjunction that
+`linux_kvm_worker.rs:1025-1040` already forms before `Cause::Witness`:
+
+1. fd 3's identity before the QMP handoff;
+2. an `Ok` `prelaunch` report;
+3. the same process and fd 3 identity after the report.
+
+**Assumption to prove.** The rule relies on QEMU answering in-band QMP only
+after machine initialization, which loads `-bios /proc/self/fd/3` or exits.
+This is behavior of the pinned QEMU build. It is **unverified on real
+hardware**.
+
+The Sentinel dress rehearsal must prove the witness with the pinned QEMU and
+SeaBIOS:
+
+- the positive qualifier path;
+- a direct run of the pinned QEMU with the reviewed `KVM_PAUSED_ARGS` and an
+  empty regular file on fd 3. It must exit before any `prelaunch` reply.
+
+If the rehearsal fails either case, stop and send the owner a memo. Do not
+weaken the check: no `fdinfo` offset, mapping scan or `prelaunch` reply without
+the fd 3 identity may substitute.
+
+### X06 implementation PR
+
+The X06 PR also carries the already-scoped fixes:
+
+- **Deadline equality.** Exact deadline equality across `Clone`, `Go` and
+  `Qmp`, which today each compute `after(ms)` afresh (`qualifier.rs:498-500`, `:524-546`;
+  `native.rs:1086`).
+- **cgroup v2 `"max"`.** Fresh parsing of `"max"` in `memory.max` and
+  `pids.max` (`provider.rs:80-86`, `:310`, `:352`).
+
+It needs these tests:
+
+- the four production-constructor integration tests;
+- regressions for contract 5 (the observer report arrives within the step
+  deadline) and contract 7 (fd 3 identity plus `prelaunch`, with no `fdinfo`);
+- refusal tests for contract 3 (writer turnover returns `GateClosed`) and
+  contract 6 (a foreign cgroup member means no `cgroup.kill` write);
+- Option B refusal tests: no active plan, stage-pin mismatch and generation
+  mismatch;
+- contract 3: a turnover between a step's reply and the supervisor's
+  `flush_pending` refuses the flush and leaves the journal record unchanged.
+  Also a paused commit across the final-clear timeout: a journal flush holds
+  its permit past `TIMEOUT`, and the custody thread neither clears nor drains
+  until it ends. The fence refuses every new permit meanwhile, the deferral
+  is reported, and the clear and drain follow the reader's exit;
+- contract 4: `2^63` and `u64::MAX - 1` in every `u64` column through
+  issuance and replay. Also the same-boot crash cut between terminal commit
+  and housekeeping: it settles only with verified predecessor exit, grants no
+  authority over the old leaf, and readiness fails while any `issued` row
+  remains. Also both prior-boot terminal cases across a reboot:
+  - a normal terminal commit before housekeeping;
+  - a terminal quarantine after issuance.
+
+  Each settles only with a terminal, journal-matched record and a different
+  current boot. The quarantine keeps its charge. Neither touches the old leaf,
+  and a new-boot `release` of an `issued` row outside P3 step 2 refuses;
+- contract 5: an observer still pending at its timeout is driven to
+  `is_finished()` through `Close` and cleanup, and stays charged in cleanup
+  when it does not finish;
+- contract 6: identity loss (pidfd death or start-tick mismatch) between the
+  membership samples means no `cgroup.kill` write. Also actor loss while the
+  supervisor survives, including after an `Acknowledged` revocation: the
+  retirement teardown runs, and the charge is kept until it proves the reap.
+  Also two cases with a surviving supervisor:
+  - **First timeout, then success.** The first 2 s drain expires and the
+    fence runs. A later drain or `settle` then proves containment, and
+    retirement returns `Ok(())`.
+  - **Persistent stall.** A held shared section stalls every drain. The kill
+    is written within the initiation budget. The unconfirmed final drain
+    returns an error, the charge is kept and TEST stays closed.
+
+Hosted CI can verify parsing, ordering, refusal mapping, the schema and the
+fences only. Every kernel, KVM, QEMU and Sentinel path above stays
+**unverified on real hardware**.

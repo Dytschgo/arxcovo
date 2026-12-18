@@ -85,6 +85,7 @@ CPU and 16 GiB RAM for the owner. Bind the checked CPU policy to the journal
 generation. Pin QEMU and SeaBIOS with both byte and fs-verity evidence under
 [ADR 0095](0095-held-qemu-assets-for-linux-qualification.md).
 Independently pin the bootstrap and both loaded executable closures.
+[Clarified by ADR 0100 (X06, 2026-12-18)](#x06-addendum-2026-12-18).
 
 Inherit one unnamed `SOCK_SEQPACKET` endpoint as bootstrap fd 0. The
 authenticated record path binds its socket cookie, original pidfd, kernel
@@ -105,6 +106,7 @@ still effective, confirm KVM is present and enabled and QEMU is paused
 in prelaunch. Re-observe the original process and its execution evidence
 after the QMP result. A guest still needs its own paused QMP and guarded
 resume gate under [ADR 0098](0098-linux-test-custody-adapter-prerequisites.md).
+[Clarified by ADR 0100 (X06, 2026-12-18)](#x06-addendum-2026-12-18).
 
 The independent installed watchdog owns attempt containment across a
 request or actor failure. Hold ambiguous spawn outcomes and any pidfd.
@@ -121,6 +123,7 @@ reboot, commit a release intent under separately authenticated current
 custody, confirm durable absence of the previous attempt's exact anchors,
 then release its charge. A prior-boot leaf name confers no authority on
 the current boot.
+[Clarified by ADR 0100 (X06, 2026-12-18)](#x06-addendum-2026-12-18).
 
 ## Installed acceptance
 
@@ -149,3 +152,119 @@ to a disposable cgroup2 parent with all four controllers delegated and
 `TMPDIR` to executable fs-verity storage with `cc` and `fsverity` on
 `PATH`. The new-boot case seeds prior-boot evidence and checks it against
 the machine's actual current boot without rebooting the fixture.
+
+## X06 addendum (2026-12-18)
+
+> **Owner decision (2026-12-18, Option 1).**
+> [ADR 0100's X06 addendum](0100-linux-test-v1-composition-and-userspace-producers.md#x06-addendum-2026-12-18-installed-qualifier-contracts)
+> settles the installed qualifier contracts that this ADR states in general
+> terms. Where the wording above is less specific, ADR 0100 governs. Nothing
+> here adds a daemon privilege, grant or socket.
+> `packaging/linux/50-arxcovo-standard-rights.conf` is unchanged.
+
+**Loaded executable closures.** Each closure follows one pinned rule:
+`exe` only.
+
+- **Measurement.** The SHA-256 of the child's verified `/proc/<pid>/exe`. Its
+  `ObjectId` equals the held, fs-verity-measured image, and the read is
+  bounded by `IMAGE_MAX` (512 MiB).
+- **Pins.** The bootstrap closure is `assets.bootstrap.sha256`. The QEMU
+  closure is `assets.qualifier_closure`, which must equal
+  `assets.qemu.sha256`.
+- **Trust boundary.** The loader, shared libraries, QEMU modules and data
+  files other than SeaBIOS rely on the root-owned, read-only pinned package
+  install. They are not hashed per mapping.
+
+**BIOS consumption.** Observing BIOS consumption means two things:
+
+- fd 3's `ObjectId` equals the held SeaBIOS identity before and after the QMP
+  result;
+- the QMP observer reports `prelaunch`.
+
+The `fdinfo` offset is not evidence. The Sentinel dress rehearsal must prove
+this witness. If it fails, work stops and goes to the owner as a memo. The
+check is not weakened.
+
+**Watchdog.** The watchdog writes `cgroup.kill` only when it can prove
+exclusivity. It holds a reap exclusion shared with the sole waiter, so the
+original child cannot be reaped and its PID cannot be reused. Under that
+exclusion it requires all of the following:
+
+- `cgroup.procs` holds only the original child, with no descendants, on two
+  samples;
+- the original pidfd is live and its start ticks match, checked again after
+  the last sample.
+
+Otherwise it writes nothing, quarantines the leaf, and signals the original
+child only through `pidfd_send_signal` on the original pidfd.
+
+`cgroup.freeze` is not used, because it does not refuse migration into the
+leaf. Cgroup v2 delegation excludes migration by other principals. Migration
+by the installing owner is outside the trust boundary stated above.
+
+The watchdog thread dies with the actor. The actor shares `arxd.service` with
+its supervisor, so an actor exit does not stop the unit. "Owns attempt
+containment across a request or actor failure" therefore means this:
+
+- On actor loss, including after an acknowledged generation revocation, the
+  supervisor runs its existing retirement teardown. The teardown kills the
+  root-owned `actor/` subtree through its held pin and requires the reap and
+  recursive `populated 0`. It is a sequence of bounded waits, not one
+  deadline. ADR 0100 contract 6 enumerates them. Their configured wait
+  budgets are about 4.1 s to the kill and about 18.1 s to confirmation; these
+  are not wall-clock guarantees. An intermediate timeout escalates, while a
+  terminal confirmation failure returns an error.
+- Until that is proven, the attempt stays charged.
+- systemd's unit stop is only a backstop.
+
+No privileged watchdog helper exists, and no authority is added.
+
+**Reboot anchors.** The "previous attempt's exact anchors" are its
+`linux_test_qualifier_anchor_v1` row. Every `u64` in the row is stored as an
+8-byte big-endian `BLOB`. The row has two classes of column:
+
+- **Compared.** The scope (`host`, `boot`, `invocation`) and plan fields that
+  the supervisor journal holds. These are compared against the journal
+  record.
+- **Not compared.** The bootstrap identity, the receiving peer and the issuing
+  writer. These are immutable issuance evidence and are never compared against
+  current values.
+
+For an attempt still open across a reboot, `reconcile_anchors` confirms
+durable absence and `release_anchors` marks the row released before the
+prior-boot charge is released, in the existing new-boot intent order. Some
+rows stay `issued` after their attempt's terminal commit: a crash before
+housekeeping, or a terminal quarantine, which recovery never revisits. P3
+settles those rows itself, but only when the journal record is terminal and
+matches the row, and the row's boot differs from the current boot. This path
+keeps a quarantine's charge and grants no authority over the old leaf. On the
+same boot, a row is released only in one of three cases:
+
+- the live peer has closed every copy of the descriptors;
+- the peer's retirement teardown proved its reap;
+- ADR 0101's verified predecessor exit holds for a prior service invocation.
+
+Losing a registration alone proves nothing. The third case settles the crash
+cut between a terminal commit and housekeeping, and grants no authority over
+the old leaf.
+
+Installed P3 replays the qualifier journal and its housekeeping after P3 and
+the actor's issuer-ready acknowledgment, and before TEST publication. It
+requires that no `issued` row remains.
+
+**Route.** Each `QualifierStep` meets four conditions:
+
+- It runs inside an attempt-bound `OperationContext`.
+- It holds a `QualifierTurnoverGuard` against writer turnover for the whole
+  RPC. The same guard, bound to the run's recorded writer, is the journal
+  permit held through every journal commit. A turnover returns `GateClosed`.
+  The custody thread never clears or drains the writer while a guard is
+  held. If its final clear times out, it stays fenced, reports the
+  retirement as incomplete, and defers the clear until every guard is
+  released.
+- It receives QEMU, SeaBIOS and bootstrap through one Option B asset response,
+  within `MAX_FDS = 6`.
+- No database handle or lock crosses to the actor.
+
+Every path in this addendum is **unverified on real hardware** until Sentinel
+runs it.
