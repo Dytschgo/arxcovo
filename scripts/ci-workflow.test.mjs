@@ -73,7 +73,22 @@ const hostedC14Step = `name: Hosted C14 target-authorized delegated build
           echo "::\${level} title=Quarantined hosted C14 probe::outcome=\${outcome} exit=\${status}; non-blocking (docs/ROADMAP.md)"
           exit "$status"`;
 
-function assertHostedC14Quarantine(workflowText) {
+// The only other non-blocking switch: macOS legs of the main-only rust and ui matrices.
+const macAdvisory = "    continue-on-error: ${{ matrix.os == 'macos-latest' }}\n";
+
+function assertHostedC14Quarantine(fullWorkflowText) {
+  // Allow exactly the two job-level macOS advisory lines, each inside the header of rust or ui;
+  // every other continue-on-error guard below then runs on the text without them.
+  assert.equal(fullWorkflowText.split(macAdvisory).length, 3);
+  const doc = yaml.load(fullWorkflowText, { schema: yaml.CORE_SCHEMA });
+  for (const [id, job] of Object.entries(doc.jobs)) {
+    assert.equal(job['continue-on-error'], ['rust', 'ui'].includes(id) ? "${{ matrix.os == 'macos-latest' }}" : undefined, id);
+  }
+  for (const id of ['rust', 'ui']) {
+    const body = fullWorkflowText.split('\njobs:\n')[1].split(new RegExp(`^ {2}${id}:\\n`, 'm'))[1].split(/^ {2}\w+:\n/m)[0];
+    assert.equal(body.split('    steps:\n')[0].split(macAdvisory).length, 2, `${id} header`);
+  }
+  const workflowText = fullWorkflowText.split(macAdvisory).join('');
   const keys = workflowText.match(/^[ \t]*continue-on-error\s*:\s*\S+/gm) ?? [];
   assert.deepEqual(keys, ['        continue-on-error: true']);
   // Whole-workflow token guard: exactly one spelling anywhere (quoted, flow-style or any case),
@@ -117,7 +132,10 @@ function assertParsedHostedC14Quarantine(workflowText) {
     if (Array.isArray(node)) node.forEach((item, i) => walk(item, `${path}[${i}]`));
     else if (node && typeof node === 'object') {
       for (const [key, value] of Object.entries(node)) {
-        if (/^continue[\s_-]*on[\s_-]*error$/i.test(key.trim())) hits.push({ path, node });
+        if (/^continue[\s_-]*on[\s_-]*error$/i.test(key.trim())) {
+          // The two job-level macOS advisory switches are checked by assertHostedC14Quarantine.
+          if (!(/^\$\.jobs\.(?:rust|ui)$/.test(path) && key === 'continue-on-error' && value === "${{ matrix.os == 'macos-latest' }}")) hits.push({ path, node });
+        }
         walk(value, `${path}.${key}`);
       }
     }
@@ -143,6 +161,37 @@ test('only pushes to main expand macOS workers and verification, never PRs or ma
   }
 });
 
+test('main-only macOS legs are advisory while Ubuntu and Windows legs stay blocking with unchanged timeouts', () => {
+  const advisory = "${{ matrix.os == 'macos-latest' }}";
+  // Only the matrix legs named macos-latest (rust and ui) may be non-blocking.
+  assert.equal(ci.jobs.rust['continue-on-error'], advisory);
+  assert.equal(ci.jobs.ui['continue-on-error'], advisory);
+  for (const id of ['authority_fence', 'windows_build', 'windows_test', 'verify']) {
+    assert.equal(ci.jobs[id]['continue-on-error'], undefined, id);
+  }
+  // The verify gate still requires every dependency to succeed, so Ubuntu and Windows failures keep verify red.
+  assert.deepEqual(ci.jobs.verify.needs, ['rust', 'authority_fence', 'ui', 'windows_build', 'windows_test']);
+  assert.equal(ci.jobs.verify.steps[0].run.match(/-ne 'success'/g).length, 5);
+  // Required check names are unchanged and no timeout was raised for the advisory legs.
+  assert.equal(ci.jobs.rust.name, "rust (${{ matrix.os }}${{ matrix.os == 'windows-latest' && ', checks' || '' }})");
+  assert.equal(ci.jobs.ui.name, 'ui (${{ matrix.os }})');
+  assert.equal(ci.jobs.verify.name, 'verify (${{ matrix.os }})');
+  assert.equal(ci.jobs.rust['timeout-minutes'], "${{ matrix.os == 'windows-latest' && 25 || 20 }}");
+  assert.equal(ci.jobs.ui['timeout-minutes'], 12);
+  assert.equal(ci.jobs.verify['timeout-minutes'], 12);
+  // Mutants: advisory on a blocking OS, on another job, or made unconditional must all be rejected.
+  const mutants = [
+    workflow.replace(macAdvisory, '    continue-on-error: true\n'),
+    workflow.replace(macAdvisory, "    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}\n"),
+    workflow.replace(macAdvisory, ''),
+    workflow.replace('    needs: [rust, authority_fence, ui, windows_build, windows_test]\n', `    needs: [rust, authority_fence, ui, windows_build, windows_test]\n${macAdvisory}`),
+  ];
+  for (const mutant of mutants) {
+    assert.notEqual(mutant, workflow);
+    assert.throws(() => assertHostedC14Quarantine(mutant), assert.AssertionError);
+  }
+});
+
 test('CI runs the independent workers in parallel and requires all Windows build and test jobs', () => {
   assert.deepEqual(workflow.split('\n').filter(line => /^\S/.test(line)), ['name: CI', 'on:', 'concurrency:', 'permissions:', 'jobs:']);
   assert.deepEqual(Object.keys(jobs), ['rust', 'authority_fence', 'windows_build', 'windows_test', 'ui', 'verify']);
@@ -154,7 +203,7 @@ test('CI runs the independent workers in parallel and requires all Windows build
     const timeout = id === 'rust' ? rustTimeout : '    timeout-minutes: 12';
     const workerMatrix = id === 'rust' ? rustMatrix : matrix;
     const name = id === 'rust' ? rustName : '${{ matrix.os }}';
-    assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (${name})\n${workerMatrix}    runs-on: ${runner}\n${timeout}\n${env}`);
+    assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (${name})\n${workerMatrix}    runs-on: ${runner}\n${macAdvisory}${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
   assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, authority_fence, ui, windows_build, windows_test]\n    if: \${{ always() }}\n    permissions:\n      actions: read\n      contents: read\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}` + `      - name: Check out Windows nextest verifier
