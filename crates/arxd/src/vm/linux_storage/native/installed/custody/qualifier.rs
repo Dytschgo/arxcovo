@@ -50,6 +50,7 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, Weak},
+    time::Instant,
 };
 
 /// Memory the paused-qualifier leaf allows above the guest RAM that its reviewed argv
@@ -563,6 +564,11 @@ pub(super) struct CustodyQualifier {
     verified_exit: Option<[u8; 16]>,
 }
 
+fn check_cutoff(cutoff: Instant) -> Result<()> {
+    ensure!(Instant::now() < cutoff, "qualifier anchor cutoff elapsed");
+    Ok(())
+}
+
 impl CustodyQualifier {
     fn predecessor_exit(&self, _original: &Scope) -> bool {
         #[cfg(test)]
@@ -645,7 +651,13 @@ impl CustodyQualifier {
     }
 
     /// The asset answer's checks and the anchor row, in the contract 0 order.
-    fn issue(&self, attempt: AttemptId, scope: &Scope, peer: Peer) -> Result<AssetReply> {
+    fn issue(
+        &self,
+        attempt: AttemptId,
+        scope: &Scope,
+        peer: Peer,
+        cutoff: Instant,
+    ) -> Result<AssetReply> {
         let plan = self.active_plan(attempt)?;
         self.assets.recheck()?;
         ensure!(
@@ -683,7 +695,12 @@ impl CustodyQualifier {
             released_boot: None,
         };
         let store = &custody.bound.get().ok_or(UNCONFIRMED)?.store;
-        store.transact(|db| anchors::issue(db, &row))?;
+        check_cutoff(cutoff)?;
+        store.transact(|db| {
+            check_cutoff(cutoff)?;
+            anchors::issue(db, &row)?;
+            check_cutoff(cutoff)
+        })?;
         let bootstrap = &self.assets.bootstrap.asset;
         Ok(AssetReply {
             attempt,
@@ -742,8 +759,10 @@ impl QualifierCustody for CustodyQualifier {
         attempt: AttemptId,
         scope: &Scope,
         peer: Peer,
+        cutoff: Instant,
     ) -> Result<(Vec<u8>, Vec<OwnedFd>)> {
-        let reply = self.issue(attempt, scope, peer)?;
+        let reply = self.issue(attempt, scope, peer, cutoff)?;
+        check_cutoff(cutoff)?;
         let rights = [&self.assets.qemu, &self.assets.bios, &self.assets.bootstrap]
             .into_iter()
             .map(HeldAsset::reopen)
@@ -786,6 +805,7 @@ impl QualifierCustody for CustodyQualifier {
         current: &Scope,
         plan: &Plan,
         route: AnchorRoute,
+        cutoff: Instant,
     ) -> Result<()> {
         let (custody, _) = self.binding()?;
         let store = &custody.bound.get().ok_or(UNCONFIRMED)?.store;
@@ -793,7 +813,9 @@ impl QualifierCustody for CustodyQualifier {
             !matches!(route, AnchorRoute::Match),
             "read-only anchor match"
         );
+        check_cutoff(cutoff)?;
         store.transact(|db| {
+            check_cutoff(cutoff)?;
             let row = anchors::get(db, plan.attempt.0)?;
             if matches!(route, AnchorRoute::Terminal) {
                 ensure!(row.is_some(), "terminal anchor disappeared");
@@ -807,12 +829,13 @@ impl QualifierCustody for CustodyQualifier {
                 self.predecessor_exit(original),
             )?;
             if row.is_some_and(|row| row.released_boot.is_none()) {
+                check_cutoff(cutoff)?;
                 ensure!(
                     anchors::release(db, plan.attempt.0, current.boot)?,
                     "qualifier anchor release"
                 );
             }
-            Ok(())
+            check_cutoff(cutoff)
         })
     }
 }

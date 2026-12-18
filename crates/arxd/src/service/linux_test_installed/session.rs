@@ -324,20 +324,8 @@ impl<'c> ActorSession<'c> {
     ) -> Result<Frame> {
         ensure!(self.alive(), "actor session lost");
         let start = self.clock.sample()?;
-        let mut until = start
-            .vm()
-            .monotonic
-            .checked_add(timeout)
-            .context("request timeout")?;
-        if let Some(cap) = journal.and_then(JournalServer::run_cutoff) {
-            until = until.min(cap);
-        }
-        let remaining = until.saturating_duration_since(start.vm().monotonic);
-        let deadline = start
-            .release()
-            .monotonic_ms
-            .checked_add(u64::try_from(remaining.as_millis())?)
-            .context("request deadline")?;
+        let (until, deadline) =
+            start.request_window(timeout, journal.and_then(JournalServer::run_cutoff))?;
         let mut lane = loop {
             ensure!(Instant::now() < until, "request lane timeout");
             match self.request_lane.try_lock() {

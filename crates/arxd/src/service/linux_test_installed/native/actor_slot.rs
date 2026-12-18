@@ -17,26 +17,30 @@ pub(super) struct ActorSlot(Mutex<Option<Arc<dyn ActorRpc>>>);
 impl ActorSlot {
     /// Hold the slot closed through the final journal commit. A refused commit leaves
     /// it empty, and a bound actor can never be replaced, even after it fails.
-    pub(super) fn bind_after(
+    pub(super) fn bind_after<G>(
         &self,
         actor: Arc<dyn ActorRpc>,
-        commit: impl FnOnce() -> Result<()>,
+        commit: impl FnOnce() -> Result<G>,
+        finish: impl FnOnce(),
     ) -> Result<()> {
         let mut held = self.0.lock().map_err(|_| anyhow!("actor slot lock"))?;
         anyhow::ensure!(held.is_none(), "actor route already bound");
-        commit()?;
+        let publication = commit()?;
         *held = Some(actor);
+        finish();
+        drop(held);
+        drop(publication);
         Ok(())
     }
 
     #[cfg(test)]
     fn bind(&self, actor: Arc<dyn ActorRpc>) -> Result<()> {
-        self.bind_after(actor, || Ok(()))
+        self.bind_after(actor, || Ok(()), || {})
     }
 
     #[cfg(test)]
     pub(super) fn is_bound(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.0.try_lock().unwrap().is_some()
     }
 
     fn actor(&self) -> Result<Arc<dyn ActorRpc>> {

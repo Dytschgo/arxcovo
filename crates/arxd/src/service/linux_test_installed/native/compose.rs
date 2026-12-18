@@ -553,16 +553,21 @@ fn commit<G>(
         .last_good
         .lock()
         .map_err(|_| anyhow!("admission cache lock"))?;
-    slot.bind_after(parts.0.clone(), || {
-        let _publication = start(parts)?;
-        ensure!(!parts.0.lost(), "actor lost before publication");
-        effects.live.bind_route_journal(p3.journal)?;
-        *session = Some(parts.clone());
-        *qualifier = Some(p3.qualifier);
-        *cached = p3.admission;
-        *listener = route.take();
-        Ok(())
-    })
+    slot.bind_after(
+        parts.0.clone(),
+        || {
+            let publication = start(parts)?;
+            ensure!(!parts.0.lost(), "actor lost before publication");
+            effects.live.bind_route_journal(p3.journal)?;
+            Ok(publication)
+        },
+        || {
+            *session = Some(parts.clone());
+            *qualifier = Some(p3.qualifier);
+            *cached = p3.admission;
+            *listener = route.take();
+        },
+    )
 }
 
 /// Stage pins are inputs only. Only a registered, manager-revalidated pair

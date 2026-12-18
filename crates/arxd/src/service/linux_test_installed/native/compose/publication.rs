@@ -201,7 +201,9 @@ fn refusal_at_each_preparation_and_final_bind_retires_without_publication() {
             "actor session lock" => poison(&effects.session),
             "qualifier lock" => poison(&effects.qualifier),
             "admission cache lock" => poison(&effects.last_good),
-            "actor route already bound" => slot.bind_after(calls.clone(), || Ok(())).unwrap(),
+            "actor route already bound" => {
+                slot.bind_after(calls.clone(), || Ok(()), || {}).unwrap()
+            }
             "route journal already bound" => effects.live.bind_route_journal(journal()).unwrap(),
             _ => {}
         }
@@ -333,6 +335,66 @@ fn p3_hold_refuses_bad_closure_before_slot_or_admission_publication() {
     assert!(!slot.is_bound() && !effects.custody_ready());
     assert!(effects.revocation_witnesses() == original);
     assert_empty(&effects);
+}
+
+#[test]
+fn final_recovery_reader_outlives_slot_publication_with_a_waiting_successor() {
+    // Tuple fields drop in order. The slot must already be observable when
+    // this probe drops, immediately before the real recovery reader.
+    struct Probe<'a>(&'a ActorSlot, &'a std::thread::JoinHandle<()>);
+    impl Drop for Probe<'_> {
+        fn drop(&mut self) {
+            assert!(self.0.is_bound());
+            assert!(!self.1.is_finished());
+        }
+    }
+
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    InstalledStorageCustody::with_qualifier(None, |dir, handle, custody, _, _| {
+        let slot = Arc::default();
+        let mut effects = staged(&Arc::default(), &slot);
+        effects.qualifier_dir = dir.to_owned();
+        let tmp = private_temp();
+        let (route, joined, finish) =
+            join_for_publication(tmp.path(), Arc::default(), false, |session| {
+                Witnessed::of(
+                    session,
+                    P3 {
+                        journal: journal(),
+                        qualifier: handle,
+                        admission: LiveWitnesses {
+                            writer_identity: WRITER,
+                            ..first()
+                        },
+                    },
+                )
+            })
+            .unwrap();
+        let actor = Arc::clone(&joined.session);
+        let recovery = recover_qualifier(&effects, custody, &joined).unwrap();
+        let successor = std::cell::OnceCell::new();
+        publish(
+            &effects,
+            &slot,
+            route,
+            joined,
+            |_| Ok(()),
+            |parts| {
+                let guard = recovery.publication(&*parts.0)?;
+                let waiting = successor.get_or_init(|| custody.queue_qualifier_successor());
+                Ok((Probe(&slot, waiting), guard))
+            },
+        )
+        .unwrap();
+        successor.into_inner().unwrap().join().unwrap();
+        assert!(slot.is_bound() && actor.alive());
+        assert!(recovery.publication(&*actor).is_err());
+        actor.close();
+        effects.retire_route().unwrap();
+        finish();
+    });
 }
 
 #[test]

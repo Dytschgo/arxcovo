@@ -178,6 +178,7 @@ fn issued_plan(handle: &QualifierHandle, original: &Scope) -> Plan {
                     registration: [0x91; 16],
                     generation: 1 << 63,
                 },
+                later(),
             )
             .unwrap(),
     );
@@ -335,7 +336,7 @@ fn open_replay_is_the_only_new_boot_step_allowed_to_release_an_issued_row() {
                 holds_none: true,
             });
             assert_eq!(
-                server.answer(&serde_json::to_vec(&request).unwrap()),
+                server.answer(&serde_json::to_vec(&request).unwrap(), later()),
                 StepAnswer::Refused
             );
         }
@@ -930,7 +931,7 @@ pub(crate) fn with_peer_charge(
         drop(
             handle
                 .0
-                .qualifier_assets(plan.attempt, &original, peer)
+                .qualifier_assets(plan.attempt, &original, peer, later())
                 .unwrap(),
         );
         test(&|| {

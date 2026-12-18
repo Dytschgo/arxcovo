@@ -154,7 +154,7 @@ fn refuses_all(qualifier: &dyn QualifierCustody, directory: &Path, case: &str) {
 }
 
 struct Fx {
-    _state: tempfile::TempDir,
+    state: tempfile::TempDir,
     directory: tempfile::TempDir,
     assets: tempfile::TempDir,
     store: Arc<VmStore>,
@@ -188,7 +188,7 @@ impl Fx {
         let assets = private_temp();
         write_assets(assets.path());
         Self {
-            _state: state,
+            state,
             directory: private_temp(),
             assets,
             store,
@@ -880,6 +880,75 @@ fn a_qemu_closure_that_differs_from_the_qemu_pin_refuses_at_hold() {
     fx.qualifier().plan().unwrap();
 }
 
+fn anchor_cutoff() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+#[test]
+fn expiry_while_waiting_for_immediate_refuses_issue_and_prior_boot_release() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // The busy handler proves that the writer check passed and BEGIN IMMEDIATE is blocked.
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    let fx = Fx::bound();
+    let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
+    let (_active, plan) = activate(&qualifier);
+    let original = scope();
+    let mut current = original.clone();
+    current.boot = [0x30; 16];
+    let mut blocker = rusqlite::Connection::open(fx.state.path().join("activity.sqlite3")).unwrap();
+    fx.store
+        .read_only(|db| {
+            db.busy_handler(Some(|count| {
+                WAITING.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+                count < 2000
+            }))?;
+            Ok(())
+        })
+        .unwrap();
+    for release in [false, true] {
+        if release {
+            qualifier
+                .qualifier_assets(plan.attempt, &original, peer(), anchor_cutoff())
+                .unwrap();
+        }
+        let before = fx.row(plan.attempt);
+        assert_eq!(before.is_some(), release);
+        let held = blocker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        WAITING.store(false, Ordering::SeqCst);
+        let cutoff = Instant::now() + Duration::from_millis(200);
+        std::thread::scope(|threads| {
+            let request = threads.spawn(|| {
+                if release {
+                    qualifier.release_anchors(
+                        &original,
+                        &current,
+                        &plan,
+                        step(None, false, true),
+                        cutoff,
+                    )
+                } else {
+                    qualifier
+                        .qualifier_assets(plan.attempt, &original, peer(), cutoff)
+                        .map(drop)
+                }
+            });
+            while !WAITING.load(Ordering::SeqCst) {
+                assert!(!request.is_finished() && Instant::now() < cutoff);
+                std::thread::yield_now();
+            }
+            std::thread::sleep(cutoff.saturating_duration_since(Instant::now()));
+            held.rollback().unwrap();
+            let error = request.join().unwrap().unwrap_err();
+            assert_eq!(error.to_string(), "qualifier anchor cutoff elapsed");
+        });
+        assert_eq!(fx.row(plan.attempt), before);
+    }
+}
+
 /// Contract 0: one answer for the active plan's attempt. The body names the held bootstrap's
 /// pin, the QEMU closure, the generation and the distribution; exactly three fresh open file
 /// descriptions of the held inodes ride with it, in the fixed order. The `issued` row commits
@@ -890,7 +959,7 @@ fn the_asset_answer_serves_the_active_plan_with_three_fresh_descriptions() {
     let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
     let (_active, plan) = activate(&qualifier);
     let (body, rights) = qualifier
-        .qualifier_assets(plan.attempt, &scope(), peer())
+        .qualifier_assets(plan.attempt, &scope(), peer(), anchor_cutoff())
         .unwrap();
     let reply: AssetReply = serde_json::from_slice(&body).unwrap();
     assert_eq!(
@@ -953,7 +1022,7 @@ fn the_asset_answer_serves_the_active_plan_with_three_fresh_descriptions() {
     assert_eq!(fx.outstanding(), Some(plan.attempt.0));
     assert!(
         qualifier
-            .qualifier_assets(plan.attempt, &scope(), peer())
+            .qualifier_assets(plan.attempt, &scope(), peer(), anchor_cutoff())
             .is_err(),
         "never a second answer"
     );
@@ -966,7 +1035,7 @@ fn the_asset_answer_serves_the_active_plan_with_three_fresh_descriptions() {
 fn the_asset_answer_refuses_without_the_active_plan_or_on_any_mismatch() {
     let fx = Fx::bound();
     let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
-    let ask = |attempt| qualifier.qualifier_assets(attempt, &scope(), peer());
+    let ask = |attempt| qualifier.qualifier_assets(attempt, &scope(), peer(), anchor_cutoff());
     assert!(ask(AttemptId([9; 16])).is_err(), "no active plan");
 
     let (active, plan) = activate(&qualifier);
@@ -995,7 +1064,7 @@ fn the_asset_answer_refuses_without_the_active_plan_or_on_any_mismatch() {
     invalid.invocation = [0; 16];
     assert!(
         qualifier
-            .qualifier_assets(plan.attempt, &invalid, peer())
+            .qualifier_assets(plan.attempt, &invalid, peer(), anchor_cutoff())
             .is_err(),
         "invalid scope"
     );
@@ -1190,7 +1259,7 @@ fn reconcile_and_release_require_the_journal_identity_and_an_absence_case() {
     // No row: nothing was issued.
     none(step(None, false, false)).unwrap();
     qualifier
-        .qualifier_assets(plan.attempt, &original, peer())
+        .qualifier_assets(plan.attempt, &original, peer(), anchor_cutoff())
         .unwrap();
 
     let refused = [
@@ -1202,7 +1271,7 @@ fn reconcile_and_release_require_the_journal_identity_and_an_absence_case() {
         assert!(none(route).is_err(), "reconcile {case}");
         assert!(
             qualifier
-                .release_anchors(&original, &original, &plan, route)
+                .release_anchors(&original, &original, &plan, route, anchor_cutoff())
                 .is_err(),
             "release {case}"
         );
@@ -1241,7 +1310,7 @@ fn reconcile_and_release_require_the_journal_identity_and_an_absence_case() {
         "reconcile writes nothing"
     );
     qualifier
-        .release_anchors(&original, &original, &plan, live)
+        .release_anchors(&original, &original, &plan, live, anchor_cutoff())
         .unwrap();
     assert_eq!(fx.outstanding(), None);
     assert_eq!(
@@ -1250,7 +1319,7 @@ fn reconcile_and_release_require_the_journal_identity_and_an_absence_case() {
     );
     for route in [step(None, false, false), AnchorRoute::Terminal] {
         qualifier
-            .release_anchors(&original, &original, &plan, route)
+            .release_anchors(&original, &original, &plan, route, anchor_cutoff())
             .unwrap();
     }
 }
@@ -1266,19 +1335,19 @@ fn a_proven_teardown_of_the_row_peer_is_absence() {
         generation: u64::MAX - 1,
     };
     qualifier
-        .qualifier_assets(plan.attempt, &scope(), torn)
+        .qualifier_assets(plan.attempt, &scope(), torn, anchor_cutoff())
         .unwrap();
     assert_eq!(fx.row(plan.attempt).unwrap().peer_generation, u64::MAX - 1);
     let later = step(None, false, false);
     assert!(
         qualifier
-            .release_anchors(&scope(), &scope(), &plan, later)
+            .release_anchors(&scope(), &scope(), &plan, later, anchor_cutoff())
             .is_err(),
         "registration loss alone proves nothing"
     );
     record_proven_teardown(torn.registration, torn.generation);
     qualifier
-        .release_anchors(&scope(), &scope(), &plan, later)
+        .release_anchors(&scope(), &scope(), &plan, later, anchor_cutoff())
         .unwrap();
     assert_eq!(fx.outstanding(), None);
 }
@@ -1298,25 +1367,31 @@ fn a_prior_boot_row_is_released_only_by_the_open_replay_or_the_terminal_settleme
     for settle in [step(None, false, true), AnchorRoute::Terminal] {
         let (_active, plan) = activate(&qualifier);
         qualifier
-            .qualifier_assets(plan.attempt, &scope(), peer())
+            .qualifier_assets(plan.attempt, &scope(), peer(), anchor_cutoff())
             .unwrap();
         for refused in [step(None, false, false), step(Some(peer()), true, false)] {
             assert!(
                 qualifier
-                    .release_anchors(&scope(), &rebooted, &plan, refused)
+                    .release_anchors(&scope(), &rebooted, &plan, refused, anchor_cutoff())
                     .is_err(),
                 "a new-boot request outside step 2 or the settlement"
             );
         }
         assert!(
             qualifier
-                .release_anchors(&scope(), &predecessor, &plan, AnchorRoute::Terminal)
+                .release_anchors(
+                    &scope(),
+                    &predecessor,
+                    &plan,
+                    AnchorRoute::Terminal,
+                    anchor_cutoff(),
+                )
                 .is_err(),
             "same-boot crash cut without a verified predecessor exit"
         );
         assert_eq!(fx.outstanding(), Some(plan.attempt.0));
         qualifier
-            .release_anchors(&scope(), &rebooted, &plan, settle)
+            .release_anchors(&scope(), &rebooted, &plan, settle, anchor_cutoff())
             .unwrap();
         assert_eq!(
             fx.row(plan.attempt).unwrap().released_boot,
@@ -1327,6 +1402,25 @@ fn a_prior_boot_row_is_released_only_by_the_open_replay_or_the_terminal_settleme
 }
 
 impl InstalledStorageCustody {
+    /// Queue a real exclusive successor behind the final recovery reader.
+    pub(crate) fn queue_qualifier_successor(&self) -> std::thread::JoinHandle<()> {
+        let bound = self.bound.get().unwrap();
+        let writer = bound.writer.clone();
+        let store = Arc::clone(&bound.store);
+        let by = anchor_cutoff();
+        let task = std::thread::spawn(move || {
+            let _exclusive = writer.turn(by).unwrap();
+            let next = binding(2, 2);
+            seed_writer(&store, 2, next.epoch.binding);
+            writer.turn_over(Some((next, live()))).unwrap();
+        });
+        while bound.writer.qualifier_shared().is_ok() {
+            assert!(Instant::now() < by);
+            std::thread::yield_now();
+        }
+        task
+    }
+
     pub(crate) fn with_qualifier(
         predecessor: Option<([u8; 16], std::process::ExitStatus)>,
         test: impl FnOnce(

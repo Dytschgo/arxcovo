@@ -314,6 +314,7 @@ pub(in crate::vm) trait QualifierCustody: Send + Sync {
         attempt: AttemptId,
         scope: &Scope,
         peer: Peer,
+        cutoff: std::time::Instant,
     ) -> anyhow::Result<(Vec<u8>, Vec<OwnedFd>)>;
     fn reconcile_anchors(
         &self,
@@ -328,6 +329,7 @@ pub(in crate::vm) trait QualifierCustody: Send + Sync {
         current: &Scope,
         plan: &Plan,
         route: AnchorRoute,
+        cutoff: std::time::Instant,
     ) -> anyhow::Result<()>;
 }
 
@@ -366,6 +368,7 @@ impl QualifierCustody for Refusing {
         _: AttemptId,
         _: &Scope,
         _: Peer,
+        _: std::time::Instant,
     ) -> anyhow::Result<(Vec<u8>, Vec<OwnedFd>)> {
         anyhow::bail!("refusing qualifier custody")
     }
@@ -384,6 +387,7 @@ impl QualifierCustody for Refusing {
         _: &Scope,
         _: &Plan,
         _: AnchorRoute,
+        _: std::time::Instant,
     ) -> anyhow::Result<()> {
         anyhow::bail!("refusing qualifier custody")
     }
@@ -533,21 +537,21 @@ struct StepServer<'s> {
 }
 
 impl StepServer<'_> {
-    fn answer(&self, body: &[u8]) -> StepAnswer {
+    fn answer(&self, body: &[u8], cutoff: std::time::Instant) -> StepAnswer {
         let granted = match serde_json::from_slice(body) {
             Ok(StepRequest::Permit) => self.run.custody.writer_permit(self.guard).is_ok(),
-            Ok(StepRequest::Reconcile(step)) => self.anchors(&step, false),
-            Ok(StepRequest::Release(step)) => self.anchors(&step, true),
+            Ok(StepRequest::Reconcile(step)) => self.anchors(&step, false, cutoff),
+            Ok(StepRequest::Release(step)) => self.anchors(&step, true, cutoff),
             Err(_) => false,
         };
-        if granted {
+        if granted && std::time::Instant::now() < cutoff {
             StepAnswer::Granted
         } else {
             StepAnswer::Refused
         }
     }
 
-    fn anchors(&self, step: &AnchorStep, release: bool) -> bool {
+    fn anchors(&self, step: &AnchorStep, release: bool, cutoff: std::time::Instant) -> bool {
         let (original, current, plan) = match (self.call, release) {
             (QCall::Reconcile(original, current, plan), false)
             | (QCall::Release(original, current, plan, _), true) => (original, current, plan),
@@ -559,6 +563,7 @@ impl StepServer<'_> {
             || &step.current != current
             || &step.plan != plan
             || self.run.custody.writer_permit(self.guard).is_err()
+            || std::time::Instant::now() >= cutoff
         {
             return false;
         }
@@ -569,7 +574,7 @@ impl StepServer<'_> {
         };
         let custody = &self.run.custody;
         if release {
-            custody.release_anchors(original, current, plan, route)
+            custody.release_anchors(original, current, plan, route, cutoff)
         } else {
             custody.reconcile_anchors(original, current, plan, route)
         }
@@ -607,10 +612,16 @@ impl JournalServer for StepServer<'_> {
         if attempt != self.attempt
             || scope.boot != self.run.binding.boot()
             || self.run.custody.writer_permit(self.guard).is_err()
+            || std::time::Instant::now() >= cutoff
         {
             return;
         }
-        if let Ok((body, rights)) = self.run.custody.qualifier_assets(attempt, &scope, peer) {
+        if let Ok((body, rights)) = self
+            .run
+            .custody
+            .qualifier_assets(attempt, &scope, peer, cutoff)
+            && std::time::Instant::now() < cutoff
+        {
             deliver(body, rights);
         }
     }
@@ -624,7 +635,7 @@ impl JournalServer for StepServer<'_> {
     ) -> Vec<u8> {
         let answer =
             if *scope == step_scope() && fds.is_empty() && std::time::Instant::now() < cutoff {
-                self.answer(body)
+                self.answer(body, cutoff)
             } else {
                 StepAnswer::Refused
             };
@@ -1088,8 +1099,13 @@ impl<'r> InstalledQualification<'r> {
         self.check()?;
         run.custody.writer_permit(&guard)?;
         self.check()?;
-        run.custody
-            .release_anchors(&scope, &current, &plan, AnchorRoute::Terminal)?;
+        run.custody.release_anchors(
+            &scope,
+            &current,
+            &plan,
+            AnchorRoute::Terminal,
+            run.cutoff.into_std(),
+        )?;
         self.check()
     }
 
@@ -1143,6 +1159,13 @@ impl Recovery {
             .0
             .guard()
             .map_err(|e| anyhow!("qualifier publication refused: {e:?}"))?;
+        // Check the live fence under this reader, without admitting another
+        // reader ahead of a queued turnover. The store check can block.
+        self.0.custody.writer_permit(&guard)?;
+        ensure!(
+            lock(&self.0.teardown).is_none(),
+            "actor retirement unconfirmed before publication"
+        );
         ensure!(!rpc.lost(), "actor lost before publication");
         self.0
             .remaining()

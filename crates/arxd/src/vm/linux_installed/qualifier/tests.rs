@@ -142,6 +142,7 @@ impl QualifierCustody for Fake {
         attempt: AttemptId,
         _: &Scope,
         _: Peer,
+        _: std::time::Instant,
     ) -> anyhow::Result<(Vec<u8>, Vec<OwnedFd>)> {
         self.assets.fetch_add(1, Ordering::SeqCst);
         Ok((attempt.0.to_vec(), Vec::new()))
@@ -162,6 +163,7 @@ impl QualifierCustody for Fake {
         _: &Scope,
         plan: &Plan,
         route: AnchorRoute,
+        _: std::time::Instant,
     ) -> anyhow::Result<()> {
         self.anchor(true, plan, route);
         Ok(())
@@ -773,6 +775,44 @@ fn registered_steps_enter_fresh_local_operations_and_restore_on_every_exit() {
             QReply::Unit
         },
     );
+}
+
+#[test]
+fn sender_sample_gap_cannot_extend_the_actor_past_the_socket_or_run_cap() {
+    use crate::service::linux_test_installed::clock::{
+        ClockDomain, ClockSource, KernelClock, RawSample,
+    };
+
+    struct Delayed;
+    impl ClockSource for Delayed {
+        fn domain(&self) -> std::io::Result<ClockDomain> {
+            KernelClock.domain()
+        }
+
+        fn read(&self) -> std::io::Result<RawSample> {
+            let instant = std::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(8));
+            Ok(RawSample {
+                instant,
+                ..KernelClock.read()?
+            })
+        }
+    }
+
+    let sender = PairedClock::open(Box::new(Delayed)).unwrap().last_good();
+    let actor = PairedClock::open(Box::new(KernelClock)).unwrap();
+    let start = sender.vm().monotonic;
+    let wait = Duration::from_secs(2);
+    for cap in [None, Some(start + Duration::from_secs(1))] {
+        let (until, deadline) = sender.request_window(wait, cap).unwrap();
+        assert_eq!(until, cap.unwrap_or(start + wait));
+        let mut frame = request(A, QCall::Report(worker(A)));
+        frame.deadline_mono_ms = deadline;
+        let receipt = std::time::Instant::now();
+        let mapped = ActorQualifierBridge::map_cutoff(&frame, receipt, actor.sample().unwrap())
+            .expect("live actor deadline");
+        assert!(mapped <= until);
+    }
 }
 
 #[test]

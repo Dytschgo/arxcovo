@@ -612,6 +612,7 @@ impl InstalledQualifier for PermittedProvider {
                     holds_none,
                     open_replay: false,
                 },
+                HostInstant::now() + Duration::from_secs(5),
             )
             .map_err(|_| Error::Stale)
     }
@@ -885,7 +886,12 @@ fn release_drops_both_live_copies_and_current_before_the_custody_decision() {
             drop(
                 handle
                     .0
-                    .qualifier_assets(plan.attempt, &scope, peer)
+                    .qualifier_assets(
+                        plan.attempt,
+                        &scope,
+                        peer,
+                        HostInstant::now() + Duration::from_secs(5),
+                    )
                     .unwrap(),
             );
             let remaining = extra.then(|| assets.duplicate().unwrap());
