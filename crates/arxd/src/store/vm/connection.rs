@@ -451,6 +451,17 @@ impl VmStore {
         Ok(result)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_test_busy_handler(&self, callback: Option<fn(i32) -> bool>) -> Result<()> {
+        let db = self.transaction_connection()?;
+        if let Some(handler) = callback {
+            db.busy_handler(Some(handler))?;
+        } else {
+            db.busy_timeout(Duration::from_millis(250))?;
+        }
+        Ok(())
+    }
+
     /// Execute a `SQLite` IMMEDIATE transaction while holding the caller-supplied
     /// commit guard ACROSS `tx.commit()` so release revocation/expiry/selection turnover
     /// cannot interleave between the final authorization check and durable commit.

@@ -949,6 +949,43 @@ fn expiry_while_waiting_for_immediate_refuses_issue_and_prior_boot_release() {
     }
 }
 
+thread_local! {
+    static BUSY_SIGNAL: std::cell::RefCell<Option<mpsc::SyncSender<Instant>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn signal_busy(retries: i32) -> bool {
+    BUSY_SIGNAL.with(|slot| {
+        if let Some(tx) = slot.borrow_mut().take() {
+            let _ = tx.send(Instant::now());
+        }
+    });
+    if retries >= 200 {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    true
+}
+
+struct BusySignalGuard<'a>(&'a VmStore);
+
+impl<'a> BusySignalGuard<'a> {
+    fn install(store: &'a VmStore, tx: mpsc::SyncSender<Instant>) -> Self {
+        BUSY_SIGNAL.with(|slot| *slot.borrow_mut() = Some(tx));
+        store.set_test_busy_handler(Some(signal_busy)).unwrap();
+        Self(store)
+    }
+}
+
+impl Drop for BusySignalGuard<'_> {
+    fn drop(&mut self) {
+        BUSY_SIGNAL.with(|slot| {
+            drop(slot.borrow_mut().take());
+        });
+        let _ = self.0.set_test_busy_handler(None);
+    }
+}
+
 #[test]
 fn shared_reader_past_cutoff_prevents_issue_and_prior_boot_release() {
     let fx = Fx::bound();
@@ -968,32 +1005,49 @@ fn shared_reader_past_cutoff_prevents_issue_and_prior_boot_release() {
         assert_eq!(before.is_some(), release);
         std::thread::scope(|threads| {
             let (locked, acquired) = mpsc::sync_channel(0);
+            let (cutoff_tx, cutoff_rx) = mpsc::sync_channel(1);
+            let (busy_tx, busy_rx) = mpsc::sync_channel(1);
             let connection = &mut reader;
             let attempt = plan.attempt.0;
             let blocker = threads.spawn(move || {
                 let held = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
                     .unwrap();
-                // The SELECT takes SHARED, which permits BEGIN IMMEDIATE but blocks COMMIT.
+                // The SELECT takes SHARED, which permits BEGIN IMMEDIATE but blocks COMMIT and BEGIN EXCLUSIVE.
                 assert_eq!(anchors::get(&held, attempt).unwrap().is_some(), release);
-                let cutoff = Instant::now() + Duration::from_millis(40);
-                locked.send(cutoff).unwrap();
-                std::thread::sleep(Duration::from_millis(90));
+                locked.send(()).unwrap();
+                let cutoff = cutoff_rx.recv().unwrap();
+                let busy_at = busy_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("writer must hit SQLite lock contention before cutoff");
+                assert!(
+                    busy_at < cutoff,
+                    "writer hit SQLite lock contention after cutoff"
+                );
+                let sleep_for = cutoff
+                    .saturating_duration_since(Instant::now())
+                    .saturating_add(Duration::from_millis(20));
+                std::thread::sleep(sleep_for);
                 held.rollback().unwrap();
             });
-            let cutoff = acquired.recv().unwrap();
-            let result = if release {
-                qualifier.release_anchors(
-                    &original,
-                    &current,
-                    &plan,
-                    step(None, false, true),
-                    cutoff,
-                )
-            } else {
-                qualifier
-                    .qualifier_assets(plan.attempt, &original, peer(), cutoff)
-                    .map(drop)
+            acquired.recv().unwrap();
+            let cutoff = Instant::now() + Duration::from_millis(120);
+            cutoff_tx.send(cutoff).unwrap();
+            let result = {
+                let _busy = BusySignalGuard::install(&fx.store, busy_tx);
+                if release {
+                    qualifier.release_anchors(
+                        &original,
+                        &current,
+                        &plan,
+                        step(None, false, true),
+                        cutoff,
+                    )
+                } else {
+                    qualifier
+                        .qualifier_assets(plan.attempt, &original, peer(), cutoff)
+                        .map(drop)
+                }
             };
             blocker.join().unwrap();
             assert_eq!(
