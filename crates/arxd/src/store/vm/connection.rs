@@ -437,6 +437,20 @@ impl VmStore {
         Ok(result)
     }
 
+    /// Acquire the exclusive `SQLite` lock before the caller checks its cutoff.
+    /// In rollback journal mode this moves the wait for readers ahead of the write.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn transact_exclusive<T>(
+        &self,
+        run: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut db = self.transaction_connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let result = run(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Execute a `SQLite` IMMEDIATE transaction while holding the caller-supplied
     /// commit guard ACROSS `tx.commit()` so release revocation/expiry/selection turnover
     /// cannot interleave between the final authorization check and durable commit.

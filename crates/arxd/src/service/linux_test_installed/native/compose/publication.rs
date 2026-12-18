@@ -398,6 +398,63 @@ fn final_recovery_reader_outlives_slot_publication_with_a_waiting_successor() {
 }
 
 #[test]
+fn cancellation_after_heartbeat_refuses_publication_with_a_live_actor() {
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    InstalledStorageCustody::with_qualifier(None, |dir, handle, custody, _, _| {
+        let slot = Arc::default();
+        let mut effects = staged(&Arc::default(), &slot);
+        effects.qualifier_dir = dir.to_owned();
+        let tmp = private_temp();
+        let retired = Arc::<AtomicBool>::default();
+        let (route, joined, finish) =
+            join_for_publication(tmp.path(), retired.clone(), false, |session| {
+                Witnessed::of(
+                    session,
+                    P3 {
+                        journal: journal(),
+                        qualifier: handle,
+                        admission: LiveWitnesses {
+                            writer_identity: WRITER,
+                            ..first()
+                        },
+                    },
+                )
+            })
+            .unwrap();
+        let recovery = recover_qualifier(&effects, custody, &joined).unwrap();
+        let opening_stop = AtomicBool::new(false);
+        let mut started = None;
+        let error = publish(
+            &effects,
+            &slot,
+            route,
+            joined,
+            |_| {
+                assert!(!opening_stop.load(Ordering::SeqCst));
+                Ok(())
+            },
+            |parts| {
+                heartbeat(parts)?;
+                started = Some(parts.clone());
+                opening_stop.store(true, Ordering::SeqCst);
+                assert!(parts.0.alive());
+                publication_after_heartbeat(parts, &recovery, &opening_stop)
+            },
+        )
+        .unwrap_err();
+        finish();
+        assert_eq!(error.to_string(), "opening stopped");
+        let (actor, grants, stop) = started.unwrap();
+        assert!(stop.load(Ordering::SeqCst) && grants.closing() && !actor.alive());
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(!slot.is_bound() && !effects.live.custody_bound());
+        assert_empty(&effects);
+    });
+}
+
+#[test]
 fn a_short_staged_budget_expiring_between_recovery_and_final_bind_retires_the_join() {
     use crate::service::linux_test_installed::witness::{DeploymentFacts, DeploymentRecord};
     struct Short;

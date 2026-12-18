@@ -337,7 +337,7 @@ impl StagedRoute {
             },
             |parts| {
                 heartbeat(parts)?;
-                recovery.publication(&*parts.0)
+                publication_after_heartbeat(parts, &recovery, opening_stop)
             },
         )?;
         // Only the completely published P3 generation can own this third name.
@@ -519,6 +519,16 @@ fn publish<G>(
 
 fn heartbeat((actor, grants, stop): &SessionParts) -> Result<()> {
     actor.spawn_heartbeat(Arc::clone(grants), Arc::clone(stop))
+}
+
+fn publication_after_heartbeat(
+    parts: &SessionParts,
+    recovery: &Recovery,
+    opening_stop: &AtomicBool,
+) -> Result<impl Send + use<>> {
+    let publication = recovery.publication(&*parts.0)?;
+    ensure!(!opening_stop.load(Ordering::SeqCst), "opening stopped");
+    Ok(publication)
 }
 
 /// The journal is the sole irreversible, fallible write. The slot and every other

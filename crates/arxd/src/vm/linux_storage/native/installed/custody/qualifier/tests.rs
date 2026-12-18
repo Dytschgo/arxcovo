@@ -888,7 +888,7 @@ fn anchor_cutoff() -> Instant {
 fn expiry_while_waiting_for_immediate_refuses_issue_and_prior_boot_release() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // The busy handler proves that the writer check passed and BEGIN IMMEDIATE is blocked.
+    // The busy handler proves that the writer check passed and BEGIN EXCLUSIVE is blocked.
     static WAITING: AtomicBool = AtomicBool::new(false);
     let fx = Fx::bound();
     let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
@@ -944,6 +944,62 @@ fn expiry_while_waiting_for_immediate_refuses_issue_and_prior_boot_release() {
             held.rollback().unwrap();
             let error = request.join().unwrap().unwrap_err();
             assert_eq!(error.to_string(), "qualifier anchor cutoff elapsed");
+        });
+        assert_eq!(fx.row(plan.attempt), before);
+    }
+}
+
+#[test]
+fn shared_reader_past_cutoff_prevents_issue_and_prior_boot_release() {
+    let fx = Fx::bound();
+    let qualifier = fx.hold([1; 32], fx.pins()).unwrap();
+    let (_active, plan) = activate(&qualifier);
+    let original = scope();
+    let mut current = original.clone();
+    current.boot = [0x30; 16];
+    let mut reader = rusqlite::Connection::open(fx.state.path().join("activity.sqlite3")).unwrap();
+    for release in [false, true] {
+        if release {
+            qualifier
+                .qualifier_assets(plan.attempt, &original, peer(), anchor_cutoff())
+                .unwrap();
+        }
+        let before = fx.row(plan.attempt);
+        assert_eq!(before.is_some(), release);
+        std::thread::scope(|threads| {
+            let (locked, acquired) = mpsc::sync_channel(0);
+            let connection = &mut reader;
+            let attempt = plan.attempt.0;
+            let blocker = threads.spawn(move || {
+                let held = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+                    .unwrap();
+                // The SELECT takes SHARED, which permits BEGIN IMMEDIATE but blocks COMMIT.
+                assert_eq!(anchors::get(&held, attempt).unwrap().is_some(), release);
+                let cutoff = Instant::now() + Duration::from_millis(40);
+                locked.send(cutoff).unwrap();
+                std::thread::sleep(Duration::from_millis(90));
+                held.rollback().unwrap();
+            });
+            let cutoff = acquired.recv().unwrap();
+            let result = if release {
+                qualifier.release_anchors(
+                    &original,
+                    &current,
+                    &plan,
+                    step(None, false, true),
+                    cutoff,
+                )
+            } else {
+                qualifier
+                    .qualifier_assets(plan.attempt, &original, peer(), cutoff)
+                    .map(drop)
+            };
+            blocker.join().unwrap();
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "qualifier anchor cutoff elapsed"
+            );
         });
         assert_eq!(fx.row(plan.attempt), before);
     }

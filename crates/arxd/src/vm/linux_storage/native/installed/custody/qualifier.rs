@@ -696,7 +696,7 @@ impl CustodyQualifier {
         };
         let store = &custody.bound.get().ok_or(UNCONFIRMED)?.store;
         check_cutoff(cutoff)?;
-        store.transact(|db| {
+        store.transact_exclusive(|db| {
             check_cutoff(cutoff)?;
             anchors::issue(db, &row)?;
             check_cutoff(cutoff)
@@ -814,7 +814,7 @@ impl QualifierCustody for CustodyQualifier {
             "read-only anchor match"
         );
         check_cutoff(cutoff)?;
-        store.transact(|db| {
+        store.transact_exclusive(|db| {
             check_cutoff(cutoff)?;
             let row = anchors::get(db, plan.attempt.0)?;
             if matches!(route, AnchorRoute::Terminal) {
