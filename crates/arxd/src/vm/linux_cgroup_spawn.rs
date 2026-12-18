@@ -312,6 +312,25 @@ pub(crate) mod native {
     }
 
     impl Child {
+        // The native observer and descriptor tests need real direct-parent
+        // wait custody even on hosted runners that disable clone3. The process
+        // has never been waited, so its PID is still reserved by the kernel.
+        #[cfg(test)]
+        pub(in crate::vm) fn for_wait_test(attempt: Id, mut process: std::process::Child) -> Self {
+            use rustix::process::{PidfdFlags, pidfd_open};
+            let pid = Pid::from_raw(i32::try_from(process.id()).unwrap()).unwrap();
+            let pidfd = pidfd_open(pid, PidfdFlags::empty()).unwrap_or_else(|err| {
+                let _ = process.wait();
+                panic!("fixture pidfd: {err}");
+            });
+            Self {
+                attempt,
+                pid,
+                pidfd,
+                receipt: None,
+            }
+        }
+
         pub(crate) fn attempt(&self) -> Id {
             self.attempt
         }

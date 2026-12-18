@@ -44,8 +44,8 @@ pub(in crate::vm) use qualifier::{
     proven_teardown,
 };
 pub(crate) use qualifier::{
-    QualifierHandle, QualifierInputs, qualify_installed, record_proven_teardown, recover_installed,
-    step_scope,
+    QualifierHandle, QualifierInputs, Recovery, qualify_installed, record_proven_teardown,
+    recover_installed, step_scope,
 };
 
 use crate::{
@@ -141,6 +141,11 @@ pub(crate) trait ActorRpc: Send + Sync {
 /// are the descriptors that arrived with the request; the server decides whether that exact
 /// call may carry them and refuses otherwise.
 pub(crate) trait JournalServer: Send + Sync {
+    /// An enclosing run may expire even while waiting for the request lane.
+    fn run_cutoff(&self) -> Option<std::time::Instant> {
+        None
+    }
+
     /// Nested evidence requests have no inbound rights. The service's original guest call
     /// supplies the target, including the entire offline identity for disposal.
     fn evidence(
@@ -507,6 +512,19 @@ fn effect_kind(code: u8) -> Result<EffectKind> {
         _ => bail!("grant kind"),
     }
 }
+
+#[cfg(test)]
+pub(crate) fn peer_reaped(registration: [u8; 16], generation: u64) -> bool {
+    proven_teardown(Peer {
+        registration,
+        generation,
+    })
+}
+
+#[cfg(test)]
+pub(crate) use qualifier::with_peer_charge;
+#[cfg(test)]
+pub(in crate::vm) use qualifier::{drive_native_observer, late_terminal};
 
 #[cfg(test)]
 mod tests;

@@ -78,10 +78,10 @@ fn cgroup_v2_max_limits_parse_freshly_as_unbounded() {
     }
     let leaf = private_temp();
     fs::write(leaf.path().join("memory.max"), b"max\n").unwrap();
-    fs::write(leaf.path().join("pids.max"), b"64\n").unwrap();
+    fs::write(leaf.path().join("pids.max"), b"max\n").unwrap();
     let held = File::open(leaf.path()).unwrap();
     assert_eq!(limit(&held, "memory.max").unwrap(), None);
-    assert_eq!(limit(&held, "pids.max").unwrap(), Some(64));
+    assert_eq!(limit(&held, "pids.max").unwrap(), None);
     // The next read is fresh: a limit written later is seen.
     fs::write(leaf.path().join("memory.max"), b"1048576\n").unwrap();
     assert_eq!(limit(&held, "memory.max").unwrap(), Some(1_048_576));

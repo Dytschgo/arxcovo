@@ -191,6 +191,14 @@ pub(in crate::vm) struct Assets {
     copy: Arc<()>,
 }
 
+fn bios_matches(
+    pinned: ObjectId,
+    descriptor: Option<ObjectId>,
+    observed: Option<ObjectId>,
+) -> bool {
+    descriptor == Some(pinned) && observed == Some(pinned)
+}
+
 struct Stdio {
     qmp_peer: Option<UnixStream>,
     qmp: ObjectId,
@@ -272,6 +280,8 @@ pub(in crate::vm) struct NativeQualifierHost<E: InstalledQualifier> {
     foreign_leaves: HashMap<ForeignLeafKey, Arc<AtomicBool>>,
     copies: HashMap<Token, Weak<()>>,
     poisoned: bool,
+    #[cfg(test)]
+    fixture_scope: Option<ReservationScope>,
 }
 
 impl<E: InstalledQualifier> NativeQualifierHost<E> {
@@ -306,10 +316,16 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             foreign_leaves: HashMap::new(),
             copies: HashMap::new(),
             poisoned: false,
+            #[cfg(test)]
+            fixture_scope: None,
         })
     }
 
     fn scope(&self) -> Result<ReservationScope, Error> {
+        #[cfg(test)]
+        if let Some(scope) = &self.fixture_scope {
+            return Ok(scope.clone());
+        }
         self.scope_with(leaf::verify_cgroup_root)
     }
 
@@ -495,8 +511,11 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             let stdio = current.stdio.as_ref().ok_or(Error::Stale)?;
             if birth.object("fd/0").ok() != Some(stdio.qmp)
                 || birth.object("fd/1").ok() != Some(stdio.qmp)
-                || birth.object("fd/3").ok() != Some(stdio.bios)
-                || observed.consumed_bios != Some(stdio.bios)
+                || !bios_matches(
+                    stdio.bios,
+                    birth.object("fd/3").ok(),
+                    observed.consumed_bios,
+                )
             {
                 return Err(Error::Stale);
             }
@@ -878,7 +897,8 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             if *cancelled || Instant::now() >= deadline {
                 return None;
             }
-            let outcome = spawn(&target, &exec, binding.attempt.0);
+            let outcome =
+                watch.before_birth(deadline, || spawn(&target, &exec, binding.attempt.0))?;
             // PreparedExec owns a child socket duplicate. It must disappear
             // before the actor waits for Ready or expects EOF on cancellation.
             drop(exec);
@@ -913,7 +933,11 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             go_sent: false,
             watch,
         });
-        self.publish_original(binding.attempt, namespace);
+        // Even a failed arm has a real child. Keep its handle for the sole
+        // waiter. The failed slot is fenced and identify must quarantine it.
+        if matches!(spawned, Spawn::Child(_)) {
+            self.publish_original(binding.attempt, namespace);
+        }
         spawned
     }
 
@@ -925,7 +949,10 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         let Process::Child(current) = &mut self.process else {
             return None;
         };
-        if current.binding.attempt != *attempt || !current.matches_scope(&actual) {
+        if !current.watch.active()
+            || current.binding.attempt != *attempt
+            || !current.matches_scope(&actual)
+        {
             return None;
         }
         current
@@ -951,7 +978,10 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             return None;
         }
         // The key published right after clone must be this birth (contract 6).
-        if !current.watch.publish(current.child.pidfd(), key) {
+        if !current
+            .watch
+            .arm(current.child.pidfd(), Some(key), current.cutoff)
+        {
             return None;
         }
         current.birth = Some(birth);
@@ -1070,7 +1100,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         else {
             return GoDelivery::NeverSent;
         };
-        if Instant::now() >= deadline {
+        if !current.watch.active() || Instant::now() >= deadline {
             return GoDelivery::NeverSent;
         }
         let wait = ChannelWait::new(deadline.into_std(), &|| false).immediate();
@@ -1083,6 +1113,8 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             let birth = current.birth.as_ref().ok_or_else(invalid)?;
             if current.leaf.members(Some(birth.key().pid))? != Members::Exact
                 || current.leaf.foreign()
+                || !current.watch.active()
+                || Instant::now() >= deadline
             {
                 return Err(invalid());
             }
@@ -1327,6 +1359,13 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         if leaf.scope != actual {
             return None;
         }
+        if occupancy == LeafOccupancy::ReapedChild
+            && let Process::Child(current) = &self.process
+            && current.leaf.key == leaf.key
+            && !current.transports_closed()
+        {
+            return None;
+        }
         leaf.rebind(&self.cgroup, &self.procfs, &actual.journal)
             .ok()?;
         let members = if occupancy == LeafOccupancy::NoAuthorizedMember {
@@ -1334,9 +1373,6 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         } else if let Process::Child(current) = &self.process
             && current.leaf.key == leaf.key
         {
-            if !current.transports_closed() {
-                return None;
-            }
             let pid = if current.receipt.is_some() {
                 None
             } else {
@@ -1617,9 +1653,6 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         let Process::Child(current) = &self.process else {
             return;
         };
-        if current.binding.attempt != attempt {
-            return;
-        }
         let key = (|| {
             let dir = pid_directory(&self.procfs, current.child.pid()).ok()?;
             let stat = read_stat(&dir).ok()?;
@@ -1632,8 +1665,11 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
                 leaf: current.leaf.key.directory,
             })
         })();
-        if let Some(key) = key {
-            current.watch.publish(current.child.pidfd(), key);
+        if !current
+            .watch
+            .arm(current.child.pidfd(), key, current.cutoff)
+        {
+            current.leaf.mark_foreign();
         }
     }
 

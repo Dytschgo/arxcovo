@@ -165,6 +165,46 @@ pub(in crate::vm) struct ActorQualifier {
 }
 
 impl ActorQualifier {
+    pub(in crate::vm) fn receive_assets(
+        channel: &ActorChannel,
+        plan: &Plan,
+    ) -> Result<AssetEnrollment, Error> {
+        let body = serde_json::to_vec(&AssetRequest {
+            attempt: plan.attempt,
+        })
+        .map_err(|_| Error::Invalid)?;
+        let (reply, rights) = channel.qualifier_media(body).map_err(|_| Error::Stale)?;
+        let reply: AssetReply = serde_json::from_slice(&reply).map_err(|_| Error::Stale)?;
+        let [qemu, bios, bootstrap]: [OwnedFd; 3] = rights.try_into().map_err(|_| Error::Stale)?;
+        if reply.attempt != plan.attempt {
+            return Err(Error::Stale);
+        }
+        for (fd, expected) in [(&qemu, plan.qemu.file), (&bios, plan.bios.file)] {
+            let stat = rfs::fstat(fd).map_err(|_| Error::Stale)?;
+            if (stat.st_dev, stat.st_ino) != (expected.device, expected.inode) {
+                return Err(Error::Stale);
+            }
+        }
+        let distribution = enrolled_distribution(reply.distribution).ok_or(Error::Stale)?;
+        Ok(AssetEnrollment {
+            qemu: enrolled(qemu, pinned(plan.qemu), plan.qemu.verity_sha256),
+            bios: enrolled(bios, pinned(plan.bios), plan.bios.verity_sha256),
+            bootstrap: enrolled(
+                bootstrap,
+                ArtifactPin {
+                    size: reply.bootstrap_length,
+                    sha256: reply.bootstrap_closure,
+                },
+                reply.bootstrap_verity_sha256,
+            ),
+            bootstrap_closure: reply.bootstrap_closure,
+            qemu_closure: reply.qemu_closure,
+            runtime_generation: reply.enrollment_generation,
+            firmware_generation: reply.enrollment_generation,
+            distribution,
+        })
+    }
+
     /// Without the held cgroup hierarchy every kernel read refuses. `channel` carries the
     /// nested requests the service's qualifier step server answers.
     pub(in crate::vm) fn new(
@@ -224,6 +264,22 @@ impl ActorQualifier {
         }
         digests.insert(key, digest);
         Ok(digest)
+    }
+
+    #[cfg(test)]
+    pub(in crate::vm) fn check_bios_fixture(proc_dir: &File, pinned: &File) -> bool {
+        use std::os::fd::AsFd;
+        let Ok(expected) = object_id(pinned.as_fd()) else {
+            return false;
+        };
+        let Ok(fd) = process::held(proc_dir, "fd/3", OFlags::PATH) else {
+            return false;
+        };
+        super::super::bios_matches(
+            expected,
+            object_id(fd.as_fd()).ok(),
+            bios_witness(proc_dir).ok().flatten(),
+        )
     }
 
     /// For QEMU, the `O_PATH` identity of the regular file installed as fd 3, which the
@@ -401,37 +457,7 @@ impl InstalledQualifier for ActorQualifier {
     /// generation and the distribution (ADR 0100 X06 contract 0). `pin_assets` then checks
     /// every descriptor against the plan and the reply's bootstrap pin.
     fn assets(&self, plan: &Plan) -> Result<AssetEnrollment, Error> {
-        let body = serde_json::to_vec(&AssetRequest {
-            attempt: plan.attempt,
-        })
-        .map_err(|_| Error::Invalid)?;
-        let (reply, rights) = self
-            .channel
-            .qualifier_media(body)
-            .map_err(|_| Error::Stale)?;
-        let reply: AssetReply = serde_json::from_slice(&reply).map_err(|_| Error::Stale)?;
-        let [qemu, bios, bootstrap]: [OwnedFd; 3] = rights.try_into().map_err(|_| Error::Stale)?;
-        if reply.attempt != plan.attempt {
-            return Err(Error::Stale);
-        }
-        let distribution = enrolled_distribution(reply.distribution).ok_or(Error::Stale)?;
-        Ok(AssetEnrollment {
-            qemu: enrolled(qemu, pinned(plan.qemu), plan.qemu.verity_sha256),
-            bios: enrolled(bios, pinned(plan.bios), plan.bios.verity_sha256),
-            bootstrap: enrolled(
-                bootstrap,
-                ArtifactPin {
-                    size: reply.bootstrap_length,
-                    sha256: reply.bootstrap_closure,
-                },
-                reply.bootstrap_verity_sha256,
-            ),
-            bootstrap_closure: reply.bootstrap_closure,
-            qemu_closure: reply.qemu_closure,
-            runtime_generation: reply.enrollment_generation,
-            firmware_generation: reply.enrollment_generation,
-            distribution,
-        })
+        Self::receive_assets(&self.channel, plan)
     }
 
     /// Stages the one-use record for the child end's `SO_COOKIE` before `clone3`; the staged

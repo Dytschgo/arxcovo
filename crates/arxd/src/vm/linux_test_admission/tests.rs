@@ -292,7 +292,7 @@ impl Machine {
 }
 
 #[derive(Clone)]
-struct Fence(Arc<Mutex<Machine>>);
+pub(in crate::vm) struct Fence(Arc<Mutex<Machine>>);
 
 impl Fence {
     fn state(&self) -> MutexGuard<'_, Machine> {
@@ -300,7 +300,7 @@ impl Fence {
     }
 }
 
-struct HeldChild(Id);
+pub(in crate::vm) struct HeldChild(Id);
 
 impl ChildCustody for HeldChild {
     fn identity(&self) -> Id {
@@ -1755,5 +1755,58 @@ fn fresh_but_regressed_host_utc_prevents_resume_even_across_a_missing_utc_sample
         assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::Freshness));
         assert_eq!(LinuxTest::ready(&mut session), Ok(false));
         fixture.fence.state().assert_effects(1, 1, 0);
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm) fn qualifier_controls(
+    drift: Option<Control>,
+    check: impl FnOnce(&mut Fence, &Hierarchy, HostSample, Peak),
+) {
+    let mut fixture = Fixture::new();
+    let host = {
+        let mut state = fixture.fence.state();
+        state.set(2, Control::PidsMax, "128");
+        state.set(4, Control::MemoryMax, "max");
+        state.set(4, Control::PidsMax, "max");
+        state.bad_readback = drift;
+        state.snapshot.host.clone()
+    };
+    check(
+        &mut fixture.fence,
+        &fixture.binding.hierarchy,
+        host,
+        fixture.binding.peak,
+    );
+    if drift.is_none() {
+        let budget = crate::vm::linux_storage::native::installed::derived_budget().unwrap();
+        for (control, value) in [
+            (Control::MemoryMax, budget.memory),
+            (Control::PidsMax, budget.pids),
+            (Control::SwapMax, 0),
+        ] {
+            assert_eq!(
+                read_control(&fixture.fence, file(4), control).unwrap(),
+                value.to_string()
+            );
+            let installed = Limits {
+                cpus: cpus("0"),
+                quota: Rate {
+                    quota: PERIOD,
+                    period: PERIOD,
+                },
+                memory: budget.memory,
+                tasks: budget.pids,
+            };
+            installed.verify(&fixture.fence, file(4)).unwrap();
+            fixture.fence.state().set(4, control, "max");
+            assert!(installed.verify(&fixture.fence, file(4)).is_err());
+            fixture.fence.state().set(4, control, &value);
+        }
     }
 }

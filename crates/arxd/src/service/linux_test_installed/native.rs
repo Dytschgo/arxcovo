@@ -124,6 +124,14 @@ pub(crate) struct NativeInstalledEffects {
 }
 
 impl NativeInstalledEffects {
+    fn qualify_cutoff(&self) -> tokio::time::Instant {
+        let budget = self
+            .deployment
+            .qualify_budget()
+            .map_or(QUALIFY_BUDGET, |b| b.min(QUALIFY_BUDGET));
+        tokio::time::Instant::now() + budget
+    }
+
     /// Composes the effects from acquired parts and the first acquired witness set. A bound
     /// `catalog` fixes the golden pins; otherwise the deployment's staged pins stand until
     /// `bind_store` reads the sealed row back against them.
@@ -191,7 +199,7 @@ impl NativeInstalledEffects {
     ) -> Result<LiveWitnesses> {
         ensure!(self.catalog.get().is_some(), "sealed golden not bound");
         ensure!(
-            self.live.custody_bound(),
+            self.custody_ready(),
             "guest ledger or storage settlement unavailable"
         );
         self.acquire(phase, db)
@@ -329,6 +337,11 @@ impl InstalledTestEffects for NativeInstalledEffects {
 
     fn custody_ready(&self) -> bool {
         self.live.custody_bound()
+            && self.session.lock().is_ok_and(|parts| {
+                parts
+                    .as_ref()
+                    .is_none_or(|(actor, _, stop)| !stop.load(Ordering::SeqCst) && !actor.lost())
+            })
     }
 
     fn bind_route(
@@ -352,7 +365,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
             .lock()
             .map_err(|_| anyhow::anyhow!("actor listener lock"))?;
         if let Some(listener) = listener.as_mut() {
-            if let Some((session, grants, stop)) = self
+            let cleanup = if let Some((session, grants, stop)) = self
                 .session
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -360,9 +373,11 @@ impl InstalledTestEffects for NativeInstalledEffects {
             {
                 stop.store(true, Ordering::SeqCst);
                 let _ = session.revoke(&grants);
-                session.close();
-            }
-            listener.retire()?;
+                session.close_checked()
+            } else {
+                Ok(())
+            };
+            super::authority::both(cleanup, listener.retire())?;
         }
         listener.take();
         Ok(())
@@ -472,11 +487,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
                 u64::try_from(preparation.deadline_utc_ms)?,
                 u64::try_from(preparation.deadline_monotonic_ms)?,
             );
-            let budget = self
-                .deployment
-                .qualify_budget()
-                .map_or(QUALIFY_BUDGET, |b| b.min(QUALIFY_BUDGET));
-            let cutoff = tokio::time::Instant::now() + budget;
+            let cutoff = self.qualify_cutoff();
             let scope = step_scope();
             let lh02_event = async move {
                 tokio::task::spawn_blocking(move || {

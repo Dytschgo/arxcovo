@@ -139,6 +139,7 @@ fn refresh_is_local_and_only_a_published_join_replaces_p0() {
     assert!(!grants.closing() && !stop.load(Ordering::SeqCst));
     assert!(!retired.load(Ordering::SeqCst));
     actor.close();
+    assert!(!effects.custody_ready());
     effects.retire_route().unwrap();
     finish_actor();
     assert!(retired.load(Ordering::SeqCst) && grants.closing() && stop.load(Ordering::SeqCst));
@@ -309,4 +310,87 @@ fn assert_empty(effects: &NativeInstalledEffects) {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_none()
     );
+}
+
+#[test]
+fn p3_hold_refuses_bad_closure_before_slot_or_admission_publication() {
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    let calls = Arc::<Calls>::default();
+    let slot = Arc::default();
+    let effects = staged(&calls, &slot);
+    let original = effects.revocation_witnesses();
+    let tmp = private_temp();
+    let retired = Arc::default();
+    let result = join_for_publication(tmp.path(), Arc::clone(&retired), false, |session| {
+        let handle = InstalledStorageCustody::bad_closure_fixture()?;
+        Witnessed::of(session, P3::refresh(&effects, journal(), handle)?)
+    });
+    let error = result.err().expect("closure mismatch");
+    assert!(format!("{error:#}").contains("closure"), "{error:#}");
+    assert!(retired.load(Ordering::SeqCst));
+    assert!(!slot.is_bound() && !effects.custody_ready());
+    assert!(effects.revocation_witnesses() == original);
+    assert_empty(&effects);
+}
+
+#[test]
+fn a_short_staged_budget_expiring_between_recovery_and_final_bind_retires_the_join() {
+    use crate::service::linux_test_installed::witness::{DeploymentFacts, DeploymentRecord};
+    struct Short;
+    impl DeploymentFacts for Short {
+        fn current(&self, db: Option<&rusqlite::Connection>) -> Result<DeploymentRecord> {
+            Facts(WRITER).current(db)
+        }
+        fn qualify_budget(&self) -> Option<Duration> {
+            Some(Duration::from_millis(300))
+        }
+    }
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    InstalledStorageCustody::with_qualifier(None, |dir, handle, custody, _, _| {
+        let calls = Arc::<Calls>::default();
+        let slot = Arc::default();
+        let mut effects = staged(&calls, &slot);
+        effects.deployment = Arc::new(Short);
+        effects.qualifier_dir = dir.to_owned();
+        let original = effects.revocation_witnesses();
+        let tmp = private_temp();
+        let retired = Arc::default();
+        let (route, joined, finish) =
+            join_for_publication(tmp.path(), retired.clone(), false, |session| {
+                Witnessed::of(
+                    session,
+                    P3 {
+                        journal: journal(),
+                        qualifier: handle,
+                        admission: LiveWitnesses {
+                            writer_identity: WRITER,
+                            ..first()
+                        },
+                    },
+                )
+            })
+            .unwrap();
+        let recovery = recover_qualifier(&effects, custody, &joined).unwrap();
+        let result = publish(
+            &effects,
+            &slot,
+            route,
+            joined,
+            |_| {
+                std::thread::sleep(Duration::from_millis(310));
+                Ok(())
+            },
+            |parts| recovery.publication(&*parts.0),
+        );
+        finish();
+        assert!(result.is_err_and(|error| error.to_string().contains("Stale")));
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(!slot.is_bound() && !effects.custody_ready());
+        assert!(effects.revocation_witnesses() == original);
+        assert_empty(&effects);
+    });
 }

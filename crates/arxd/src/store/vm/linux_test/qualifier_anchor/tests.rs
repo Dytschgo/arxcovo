@@ -18,8 +18,8 @@ fn anchor(attempt: u8, wide: u64) -> QualifierAnchor {
         challenge: [attempt.wrapping_add(100); 16],
         worker_generation: wide,
         qemu: (wide, wide),
-        bios: (wide, wide - 1),
-        bootstrap: (wide, wide - 2),
+        bios: (wide, wide),
+        bootstrap: (wide, wide),
         peer_registration: [6; 16],
         peer_generation: wide,
         writer_journal: [7; 32],
@@ -32,10 +32,12 @@ fn anchor(attempt: u8, wide: u64) -> QualifierAnchor {
 #[test]
 fn every_u64_column_round_trips_two_to_the_63_and_max_minus_one() -> Result<()> {
     let dir = private_temp();
-    let store = VmStore::open(dir.path(), NOW)?;
     for (n, wide) in [(1_u8, 1_u64 << 63), (2, u64::MAX - 1)] {
         let row = anchor(n, wide);
+        let store = VmStore::open(dir.path(), NOW)?;
         store.transact(|db| issue(db, &row))?;
+        drop(store);
+        let store = VmStore::open(dir.path(), NOW)?;
         assert_eq!(
             store.read_only(|db| get(db, row.attempt))?,
             Some(row.clone())
@@ -59,7 +61,7 @@ fn reserved_values_and_a_second_outstanding_row_are_refused() -> Result<()> {
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     let valid = anchor(1, 7);
-    let reserved: [(&str, QualifierAnchor); 7] = [
+    let reserved: [(&str, QualifierAnchor); 8] = [
         (
             "zero generation",
             QualifierAnchor {
@@ -99,6 +101,13 @@ fn reserved_values_and_a_second_outstanding_row_are_refused() -> Result<()> {
             "zero attempt",
             QualifierAnchor {
                 attempt: [0; 16],
+                ..valid.clone()
+            },
+        ),
+        (
+            "zero BIOS inode",
+            QualifierAnchor {
+                bios: (7, 0),
                 ..valid.clone()
             },
         ),

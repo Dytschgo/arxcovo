@@ -502,6 +502,7 @@ fn absent(
     }
     let predecessor = row.invocation != current.invocation && predecessor_exit;
     match route {
+        AnchorRoute::Match => false,
         AnchorRoute::Terminal => predecessor,
         AnchorRoute::Step {
             peer, holds_none, ..
@@ -523,6 +524,7 @@ fn decide(
     current: &Scope,
     plan: &Plan,
     route: AnchorRoute,
+    predecessor_exit: bool,
 ) -> Result<()> {
     ensure!(
         current.valid() && current.host == original.host,
@@ -540,7 +542,7 @@ fn decide(
         generation: row.peer_generation,
     });
     ensure!(
-        absent(row, current, route, proven, PREDECESSOR_EXIT_VERIFIED),
+        absent(row, current, route, proven, predecessor_exit),
         "qualifier anchor absence is not proven"
     );
     Ok(())
@@ -557,9 +559,18 @@ pub(super) struct CustodyQualifier {
     assets: HeldAssets,
     /// The single active plan, while its [`ActivePlan`] is held (X06 contract 0).
     active: Mutex<Option<(Plan, Weak<()>)>>,
+    #[cfg(test)]
+    verified_exit: Option<[u8; 16]>,
 }
 
 impl CustodyQualifier {
+    fn predecessor_exit(&self, _original: &Scope) -> bool {
+        #[cfg(test)]
+        if self.verified_exit == Some(_original.invocation) {
+            return true;
+        }
+        PREDECESSOR_EXIT_VERIFIED
+    }
     /// The production constructor. Holds `directory` for `custody`'s P1 `writer`, and the
     /// staged QEMU and SeaBIOS assets beneath P0's held asset `anchor` for its plans. Refuses
     /// on any unverified pin or a staged budget that differs from the derived one.
@@ -581,6 +592,8 @@ impl CustodyQualifier {
             writer,
             assets,
             active: Mutex::new(None),
+            #[cfg(test)]
+            verified_exit: None,
         })
     }
 
@@ -598,7 +611,7 @@ impl CustodyQualifier {
     /// This incarnation's custody is live and its current writer session passes its store
     /// check.
     fn current_writer(&self) -> Result<()> {
-        self.custody()?.current_writer(self.writer)
+        self.binding().map(drop)
     }
 
     fn custody(&self) -> Result<Arc<InstalledStorageCustody>> {
@@ -608,8 +621,15 @@ impl CustodyQualifier {
     /// The current writer passes its store check, and its binding.
     fn binding(&self) -> Result<(Arc<InstalledStorageCustody>, WriterBinding)> {
         let custody = self.custody()?;
-        custody.current_writer(self.writer)?;
-        let binding = custody.bound.get().ok_or(UNCONFIRMED)?.writer.get()?;
+        let bound = custody.bound.get().ok_or(UNCONFIRMED)?;
+        ensure!(
+            bound.writer.bootstrap_identity() == Some(self.writer),
+            GateClosed
+        );
+        let binding = bound.writer.qualifier_binding()?;
+        let checked = bound.store.read_only(|db| binding.check(db));
+        ensure!(bound.writer.qualifier_binding()? == binding, GateClosed);
+        checked?;
         Ok((custody, binding))
     }
 
@@ -741,7 +761,23 @@ impl QualifierCustody for CustodyQualifier {
         let (custody, _) = self.binding()?;
         let store = &custody.bound.get().ok_or(UNCONFIRMED)?.store;
         let row = store.read_only(|db| anchors::get(db, plan.attempt.0))?;
-        decide(row.as_ref(), original, current, plan, route)
+        if matches!(route, AnchorRoute::Match) {
+            ensure!(
+                row.is_some_and(
+                    |row| row.released_boot.is_none() && journal_identity(&row, original, plan)
+                ),
+                "issued anchor journal mismatch"
+            );
+            return Ok(());
+        }
+        decide(
+            row.as_ref(),
+            original,
+            current,
+            plan,
+            route,
+            self.predecessor_exit(original),
+        )
     }
 
     fn release_anchors(
@@ -753,9 +789,23 @@ impl QualifierCustody for CustodyQualifier {
     ) -> Result<()> {
         let (custody, _) = self.binding()?;
         let store = &custody.bound.get().ok_or(UNCONFIRMED)?.store;
+        ensure!(
+            !matches!(route, AnchorRoute::Match),
+            "read-only anchor match"
+        );
         store.transact(|db| {
             let row = anchors::get(db, plan.attempt.0)?;
-            decide(row.as_ref(), original, current, plan, route)?;
+            if matches!(route, AnchorRoute::Terminal) {
+                ensure!(row.is_some(), "terminal anchor disappeared");
+            }
+            decide(
+                row.as_ref(),
+                original,
+                current,
+                plan,
+                route,
+                self.predecessor_exit(original),
+            )?;
             if row.is_some_and(|row| row.released_boot.is_none()) {
                 ensure!(
                     anchors::release(db, plan.attempt.0, current.boot)?,

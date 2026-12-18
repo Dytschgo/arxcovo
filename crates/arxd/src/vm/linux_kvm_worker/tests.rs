@@ -199,6 +199,13 @@ struct Kernel {
     audit: Vec<Audit>,
     faults: Vec<Fault>,
     execs: u32,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    bios: Option<(std::fs::File, std::fs::File)>,
 }
 
 impl Kernel {
@@ -212,6 +219,13 @@ impl Kernel {
             audit: Vec::new(),
             faults: Vec::new(),
             execs: 0,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_pointer_width = "64",
+                any(target_env = "gnu", target_env = "musl")
+            ))]
+            bios: None,
         }
     }
 
@@ -443,6 +457,19 @@ impl SupervisorQualifierHost for Host {
         assert_eq!(task.process, child.process);
         let owner = scope().owner;
         let mut image = plan().qemu;
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        ))]
+        if let Some((directory, pin)) = &self.kernel.borrow().bios
+            && !crate::vm::linux_kvm_paused::native::ActorQualifier::check_bios_fixture(
+                directory, pin,
+            )
+        {
+            return Poll::Ready(None);
+        }
         if self.fault(Fault::ReplacedImage) {
             image.file.inode += 1;
         }
@@ -562,7 +589,7 @@ impl SupervisorQualifierHost for Host {
             self.leaf_foreign.set(true);
             return Some(true);
         }
-        if self.fault(Fault::EventsMalformed) {
+        if self.fault(Fault::EventsMalformed) || self.fault(Fault::ObserverPending) {
             return None;
         }
         Some(self.kernel.borrow().task.is_some_and(|task| !task.zombie))
@@ -612,7 +639,7 @@ impl SupervisorQualifierHost for Host {
                 .as_ref()
                 .is_none_or(|assets| assets.0 == requested.attempt)
         );
-        if self.fault(Fault::ReleaseBlocked) {
+        if self.fault(Fault::ReleaseBlocked) || self.fault(Fault::ObserverPending) {
             return false;
         }
         let anchor = self.kernel.borrow_mut().asset_anchor.take();
@@ -1630,4 +1657,116 @@ async fn cleanup_timeout_returns_unconfirmed_and_leaves_parent_custody_running()
     assert_eq!(fx.finish().disposition(), Disposition::Failed);
     fx.assert_count(Effect::Release, 1);
     fx.assert_count(Effect::Remove, 1);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[tokio::test(start_paused = true)]
+async fn both_pinned_bios_observations_and_kvm_prelaunch_are_required() {
+    use std::{
+        fs::{self, File},
+        io::{Seek, SeekFrom},
+        os::unix::fs::symlink,
+    };
+    for (cut, peer) in [
+        ("valid", Peer::Valid),
+        ("before", Peer::Valid),
+        ("after", Peer::Valid),
+        ("qmp", Peer::Malformed),
+        ("tcg", Peer::Tcg),
+    ] {
+        let mut fx = Fixture::new();
+        let root = private_temp();
+        fs::create_dir(root.path().join("fd")).unwrap();
+        let bios = root.path().join("bios");
+        let wrong = root.path().join("replacement");
+        let link = root.path().join("fd/3");
+        fs::write(&bios, b"firmware").unwrap();
+        fs::write(&wrong, b"firmware").unwrap();
+        fs::write(root.path().join("cmdline"), b"qemu-system-x86_64\0").unwrap();
+        symlink(if cut == "before" { &wrong } else { &bios }, &link).unwrap();
+        let mut pin = File::open(&bios).unwrap();
+        pin.seek(SeekFrom::Start(1)).unwrap();
+        fx.kernel.borrow_mut().bios = Some((File::open(root.path()).unwrap(), pin));
+        fx.start();
+        if cut != "before" {
+            fx.report(peer).await;
+            if cut == "after" {
+                fs::remove_file(&link).unwrap();
+                symlink(&wrong, &link).unwrap();
+            }
+        }
+        let receipt = fx.finish();
+        assert_eq!(
+            receipt.disposition() == Disposition::Qualified,
+            cut == "valid",
+            "{cut}"
+        );
+        if matches!(cut, "before" | "after") {
+            assert_eq!(receipt.cause(), Cause::ProcessIdentity);
+        }
+        fx.assert_count(Effect::Handoff, usize::from(cut != "before"));
+        assert_eq!(
+            fx.kernel
+                .borrow_mut()
+                .bios
+                .as_mut()
+                .unwrap()
+                .1
+                .stream_position()
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm) async fn observer_peer(stream: tokio::io::DuplexStream) {
+    serve(stream, Peer::Valid).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unfinished_observer_blocks_empty_and_release_across_cleanup_timeout() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Observing);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::ObserverPending);
+    fx.to(Phase::Reaped);
+    tokio::time::advance(CLEANUP).await;
+    assert!(fx.step().is_none());
+    assert_eq!(fx.observer.take().unwrap().wait().await, None);
+    assert_eq!(fx.record().phase, Phase::Reaped);
+    fx.assert_no_release();
+    fx.clear(Fault::ObserverPending);
+    assert_eq!(fx.finish().disposition(), Disposition::Failed);
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[tokio::test]
+async fn late_qualified_receipt_cannot_authorize_a_live_success_or_reverse_commit() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.report(Peer::Valid).await;
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Qualified);
+    crate::vm::linux_installed::late_terminal(receipt);
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(!fx.charged());
 }

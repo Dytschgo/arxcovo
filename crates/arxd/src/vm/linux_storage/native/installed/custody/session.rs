@@ -198,6 +198,15 @@ impl PublishedWriter {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    pub(super) fn qualifier_binding(&self) -> Result<WriterBinding> {
+        let binding = self.get().map_err(|_| GateClosed)?;
+        ensure!(
+            !self.0.fenced.load(std::sync::atomic::Ordering::Acquire),
+            GateClosed
+        );
+        Ok(binding)
+    }
+
     pub(super) fn get(&self) -> Result<WriterBinding> {
         ensure!(
             !self.0.fenced.load(std::sync::atomic::Ordering::Acquire),
@@ -353,15 +362,17 @@ pub(super) fn serve(
                 installed: Some(installed),
             };
             let outcome = custody.run(None, ready, queue, by);
-            outcome.and(final_clear(
-                published,
-                Instant::now() + super::TIMEOUT,
-                || {
-                    custody
-                        .slot
-                        .retire(|link| host.drain(link, Instant::now() + super::TIMEOUT))
-                },
-            ))
+            let retirement = final_clear(published, Instant::now() + super::TIMEOUT, || {
+                custody
+                    .slot
+                    .retire(|link| host.drain(link, Instant::now() + super::TIMEOUT))
+            });
+            match (outcome, retirement) {
+                (Err(error), Err(retirement)) => {
+                    Err(error.context(format!("writer retirement failed: {retirement:#}")))
+                }
+                (outcome, retirement) => outcome.and(retirement),
+            }
         });
     if let Err(error) = result {
         let _ = ready.try_send(Err(error));
@@ -377,23 +388,38 @@ fn final_clear(
     by: Instant,
     drain: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    clear_reporting(published, by, drain, |message| eprintln!("{message}"))
+}
+
+fn clear_reporting(
+    published: &PublishedWriter,
+    by: Instant,
+    drain: impl FnOnce() -> Result<()>,
+    report: impl Fn(&str),
+) -> Result<()> {
     published.fence();
     let closed = published.close(by)?;
     if !closed {
-        eprintln!(
+        report(
             "arxd: Linux TEST writer retirement incomplete; a qualifier holder is still \
-             inside its operation, clear and drain deferred"
+             inside its operation, clear and drain deferred",
         );
         published.wait_readers()?;
     }
-    let result = published.set(None).and_then(|()| drain());
+    let result = match (published.set(None), drain()) {
+        (Err(clear), Err(drain)) => Err(clear.context(format!("writer drain failed: {drain:#}"))),
+        (clear, drain) => clear.and(drain),
+    };
     if !closed {
         match &result {
-            Ok(()) => eprintln!("arxd: deferred Linux TEST writer clear and drain completed"),
+            Ok(()) => report("arxd: deferred Linux TEST writer clear and drain completed"),
             Err(error) => {
-                eprintln!("arxd: deferred Linux TEST writer clear and drain failed: {error:#}");
+                report(&format!(
+                    "arxd: deferred Linux TEST writer clear and drain failed: {error:#}"
+                ));
             }
         }
+        return result.and(Err(UNCONFIRMED.into()));
     }
     result
 }

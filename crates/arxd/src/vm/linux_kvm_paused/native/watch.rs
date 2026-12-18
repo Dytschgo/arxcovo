@@ -46,6 +46,7 @@ pub(in crate::vm) struct WatchSlot {
     original: Mutex<Option<Original>>,
     exclusion: Mutex<()>,
     foreign: Arc<AtomicBool>,
+    fired: AtomicBool,
     retired: AtomicBool,
 }
 
@@ -72,6 +73,7 @@ impl WatchSlot {
             original: Mutex::new(None),
             exclusion: Mutex::new(()),
             foreign,
+            fired: AtomicBool::new(false),
             retired: AtomicBool::new(false),
         })
     }
@@ -80,19 +82,76 @@ impl WatchSlot {
         self.attempt
     }
 
+    pub(super) fn active(&self) -> bool {
+        !self.fired.load(Ordering::Acquire) && !self.retired.load(Ordering::Acquire)
+    }
+
+    // Serialize clone admission with expiry. A deadline racing the syscall may
+    // still win before publication, so the birth must also pass arm().
+    pub(super) fn before_birth<T>(
+        &self,
+        deadline: tokio::time::Instant,
+        spawn: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _slot = self.original.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.active() && tokio::time::Instant::now() < deadline).then(spawn)
+    }
+
+    pub(super) fn arm(
+        &self,
+        pidfd: BorrowedFd<'_>,
+        key: Option<ProcessKey>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        self.arm_with(pidfd, key, deadline, || pidfd.try_clone_to_owned())
+    }
+
+    fn arm_with(
+        &self,
+        pidfd: BorrowedFd<'_>,
+        key: Option<ProcessKey>,
+        deadline: tokio::time::Instant,
+        duplicate: impl FnOnce() -> io::Result<OwnedFd>,
+    ) -> bool {
+        if key.is_some_and(|key| self.publish_with(key, Some(deadline), duplicate)) {
+            return true;
+        }
+        self.fired.store(true, Ordering::Release);
+        self.foreign.store(true, Ordering::Release);
+        let _ = pidfd_send_signal(pidfd, Signal::KILL);
+        false
+    }
+
     /// Publish the original child once. A key for another attempt, or a second different
     /// birth, refuses and leaves the first publication in place.
-    pub(super) fn publish(&self, pidfd: BorrowedFd<'_>, key: ProcessKey) -> bool {
+    #[cfg(test)]
+    fn publish(&self, pidfd: BorrowedFd<'_>, key: ProcessKey) -> bool {
+        self.publish_with(key, None, || pidfd.try_clone_to_owned())
+    }
+
+    fn publish_with(
+        &self,
+        key: ProcessKey,
+        deadline: Option<tokio::time::Instant>,
+        duplicate: impl FnOnce() -> io::Result<OwnedFd>,
+    ) -> bool {
         if key.attempt != self.attempt {
             return false;
         }
         let mut original = self.original.lock().unwrap_or_else(PoisonError::into_inner);
+        let timely = || self.active() && deadline.is_none_or(|at| tokio::time::Instant::now() < at);
+        if !timely() {
+            return false;
+        }
         if let Some(previous) = original.as_ref() {
             return previous.key == key;
         }
-        let Ok(pidfd) = pidfd.try_clone_to_owned() else {
+        let Ok(pidfd) = duplicate() else {
             return false;
         };
+        if !timely() {
+            return false;
+        }
         *original = Some(Original { pidfd, key });
         true
     }
@@ -114,6 +173,10 @@ impl WatchSlot {
 
     /// The deadline sequence against the held leaf.
     pub(in crate::vm) fn fire(&self, leaf: &File) -> Fired {
+        self.fire_with(leaf, || {})
+    }
+
+    fn fire_with(&self, leaf: &File, after_write: impl FnOnce()) -> Fired {
         let _exclusion = self
             .exclusion
             .lock()
@@ -122,17 +185,20 @@ impl WatchSlot {
             return Fired::Retired;
         }
         let original = self.original.lock().unwrap_or_else(PoisonError::into_inner);
+        self.fired.store(true, Ordering::Release);
         let facts = Kernel {
             leaf,
             procfs: &self.procfs,
             foreign: &self.foreign,
             pidfd: original.as_ref().map(|original| original.pidfd.as_fd()),
         };
-        sequence(
+        let fired = sequence(
             &facts,
             &self.foreign,
             original.as_ref().map(|original| original.key),
-        )
+        );
+        after_write();
+        fired
     }
 }
 

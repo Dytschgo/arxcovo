@@ -447,7 +447,7 @@ fn grant() -> [u8; AUTH_PAYLOAD] {
 }
 
 /// Both ends stay live through the entire exchange, including the final refusal.
-struct Channel {
+pub(crate) struct Channel {
     link: ChannelLink,
     request: (UnixStream, UnixStream),
     authority: UnixStream,
@@ -455,7 +455,11 @@ struct Channel {
 }
 
 impl Channel {
-    fn opened(link: &TestLink) -> Self {
+    pub(crate) fn read_grant(&self) {
+        assert!(self.exchange(Cut::None).unwrap());
+    }
+
+    pub(crate) fn opened(link: &TestLink) -> Self {
         let (request, authority, service) = sockets();
         let channel = Self {
             link: ChannelLink::bind(&authority, &request.0).unwrap(),

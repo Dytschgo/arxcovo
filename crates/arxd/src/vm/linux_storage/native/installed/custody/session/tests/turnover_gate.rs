@@ -153,7 +153,86 @@ fn a_shared_holder_past_the_final_clear_timeout_defers_the_clear_and_drain() {
     assert!(!clear.is_finished(), "the clear waits for the holder");
 
     drop(holder);
-    clear.join().unwrap().unwrap();
+    assert!(clear.join().unwrap().is_err());
     assert!(drained.load(Ordering::SeqCst));
     assert!(current(&published).is_none());
+}
+
+impl crate::vm::linux_storage::native::installed::InstalledStorageCustody {
+    pub(in crate::vm) fn wait_for_turn(&self) -> std::thread::JoinHandle<()> {
+        let writer = self.bound.get().unwrap().writer.clone();
+        let copy = writer.clone();
+        let by = Instant::now() + TIMEOUT;
+        let task = std::thread::spawn(move || {
+            let _exclusive = copy.turn(by).unwrap();
+        });
+        while !writer.gate().turning {
+            assert!(Instant::now() < by);
+            std::thread::yield_now();
+        }
+        task
+    }
+
+    pub(in crate::vm) fn defer_at_commit(
+        &self,
+        complete: std::sync::mpsc::Sender<String>,
+    ) -> impl FnOnce() + Send + 'static + use<> {
+        let writer = self.bound.get().unwrap().writer.clone();
+        let before = writer.get().unwrap();
+        move || {
+            let copy = writer.clone();
+            let (send, recv) = std::sync::mpsc::channel();
+            let task = std::thread::spawn(move || {
+                let outcome = clear_reporting(
+                    &copy,
+                    Instant::now() + Duration::from_millis(20),
+                    || {
+                        assert!(current(&copy).is_none());
+                        send.send("drained".to_owned()).unwrap();
+                        Ok(())
+                    },
+                    |message| send.send(message.to_owned()).unwrap(),
+                );
+                assert!(outcome.is_err());
+            });
+            assert!(recv.recv_timeout(TIMEOUT).unwrap().contains("deferred"));
+            assert!(current(&writer) == Some(before));
+            assert!(writer.get().is_err() && gate_closed(writer.qualifier_shared()));
+            assert!(recv.try_recv().is_err());
+            // The caller owns the journal permit until commit, so joining here
+            // would deadlock. The returned receiver is checked after that permit.
+            std::thread::spawn(move || {
+                task.join().unwrap();
+                assert_eq!(recv.recv().unwrap(), "drained");
+                let message = recv.recv().unwrap();
+                assert!(recv.recv().is_err());
+                assert!(current(&writer).is_none() && gate_closed(writer.qualifier_shared()));
+                complete.send(message).unwrap();
+            });
+        }
+    }
+}
+
+#[test]
+fn a_failed_clear_still_drains_and_retains_both_failures() {
+    let published = published();
+    let other = published.clone();
+    assert!(
+        std::thread::spawn(move || {
+            let _held = other.0.current.lock().unwrap();
+            panic!("poison publication");
+        })
+        .join()
+        .is_err()
+    );
+    let drained = AtomicBool::new(false);
+    let error = final_clear(&published, Instant::now() + TIMEOUT, || {
+        assert!(!drained.swap(true, Ordering::SeqCst));
+        anyhow::bail!("unconfirmed drain")
+    })
+    .unwrap_err();
+    assert!(drained.load(Ordering::SeqCst));
+    assert!(error.to_string().contains("unconfirmed drain"));
+    assert!(error.chain().count() >= 2);
+    assert!(published.get().is_err() && gate_closed(published.qualifier_shared()));
 }

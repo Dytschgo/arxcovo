@@ -452,6 +452,14 @@ pub(super) struct Journal {
     generation: i64,
     uncertain: bool,
     _issuer_lock: File,
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pause: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     pub(super) fault: Option<(Phase, CommitFault)>,
 }
@@ -570,6 +578,14 @@ impl Journal {
             generation,
             uncertain: false,
             _issuer_lock: lock,
+            #[cfg(all(
+                test,
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_pointer_width = "64",
+                any(target_env = "gnu", target_env = "musl")
+            ))]
+            pause: None,
             #[cfg(test)]
             fault: None,
         })
@@ -738,6 +754,16 @@ impl Journal {
             tx.rollback()?;
             return Err(Error::Storage);
         }
+        #[cfg(all(
+            test,
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        ))]
+        if let Some(pause) = self.pause.take() {
+            pause();
+        }
         let commit = tx.commit();
         #[cfg(test)]
         match fault {
@@ -843,6 +869,51 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 .filter(|record| record.phase == Phase::Terminal)
                 .map(|record| (record.scope, record.plan)))
         })
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(in crate::vm) fn seed_cut(
+        &mut self,
+        plan: Plan,
+        scope: Scope,
+        quarantine: Option<bool>,
+    ) -> Result<(), Error> {
+        self.journal.write_access(|journal| {
+            let record = journal.reserve(plan, scope, self.capacity)?;
+            if let Some(quarantine) = quarantine {
+                let mut next = record.clone();
+                if quarantine {
+                    next.finish(
+                        Disposition::Quarantined,
+                        Cause::RecoveryIdentity,
+                        Proof::Unresolved,
+                    );
+                } else {
+                    next.empty = true;
+                    next.finish(Disposition::Undispatched, Cause::Recovered, Proof::NoClone);
+                }
+                next.bump()?;
+                journal.write(&record, &next)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(in crate::vm) fn pause_update(&mut self, pause: impl FnOnce() + Send + 'static) {
+        self.journal.inner.pause = Some(Box::new(pause));
     }
 
     /// The caller can enumerate bounded post-commit retries by attempt ID.

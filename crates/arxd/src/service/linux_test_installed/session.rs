@@ -19,7 +19,7 @@ use super::{
 use crate::{
     service::launch::issuer_ready,
     vm::linux_installed::{
-        ActorRpc, JournalServer, record_proven_teardown, recv_frame, send_frame,
+        ActorRpc, JournalServer, LiveAuthorization, record_proven_teardown, recv_frame, send_frame,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -27,7 +27,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -119,7 +119,14 @@ pub(crate) struct ActorSession<'c> {
     /// The registered pair (and its retained registration channel) a join hands over: the
     /// actor subtree lives exactly as long as this session, and closing or dropping the
     /// session retires it.
-    pair: Mutex<Option<Adopted<'c>>>,
+    pair: OnceLock<Retirement<'c>>,
+    generation: OnceLock<Arc<dyn LiveAuthorization>>,
+}
+
+struct Retirement<'c> {
+    peer: Option<([u8; 16], u64)>,
+    adopted: Mutex<Option<Adopted<'c>>>,
+    outcome: OnceLock<Result<(), String>>,
 }
 
 type Adopted<'c> = (
@@ -148,7 +155,8 @@ impl<'c> ActorSession<'c> {
             actor_pid,
             authority: None,
             published: None,
-            pair: Mutex::new(None),
+            pair: OnceLock::new(),
+            generation: OnceLock::new(),
         }
     }
 
@@ -158,18 +166,61 @@ impl<'c> ActorSession<'c> {
         pair: SharedPair<'c>,
         registration: Option<Box<dyn issuer_ready::Channel + Send>>,
     ) {
-        *self.pair.lock().unwrap_or_else(PoisonError::into_inner) = Some((pair, registration));
+        let retirement = Retirement {
+            peer: self.peer(),
+            adopted: Mutex::new(Some((pair, registration))),
+            outcome: OnceLock::new(),
+        };
+        assert!(self.pair.set(retirement).is_ok(), "pair already adopted");
     }
 
-    /// Retires the adopted pair, if any (its subtree is killed, drained and reaped), then
-    /// releases its registration channel.
+    // The generation watch must never join itself. Observe its shared closing
+    // latch and the original pidfd independently of RPCs and the pair lock.
+    pub(super) fn supervise(self: &Arc<Self>, generation: Arc<dyn LiveAuthorization>) -> Result<()>
+    where
+        'c: 'static,
+    {
+        ensure!(
+            self.pair.get().is_some() && self.generation.set(generation).is_ok(),
+            "invalid actor supervision"
+        );
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("arx-actor-retirement".into())
+            .spawn(move || {
+                while let Some(session) = weak.upgrade() {
+                    if session.lost() {
+                        session.close();
+                        break;
+                    }
+                    drop(session);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })?;
+        Ok(())
+    }
+
+    // Claim exactly once, release the adoption mutex before joining the
+    // generation watch, and give every closer the same terminal result.
     pub(super) fn retire_pair(&self) -> Result<()> {
-        let adopted = self
-            .pair
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        adopted.map_or(Ok(()), |(pair, _registration)| retire_pair(&pair))
+        let Some(state) = self.pair.get() else {
+            return Ok(());
+        };
+        let result = state.outcome.get_or_init(|| {
+            let adopted = state
+                .adopted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let (pair, _registration) =
+                adopted.ok_or_else(|| "actor pair already consumed".to_owned())?;
+            retire_pair(&pair).map_err(|error| format!("{error:#}"))?;
+            if let Some((registration, generation)) = state.peer {
+                record_proven_teardown(registration, generation);
+            }
+            Ok(())
+        });
+        result.clone().map_err(anyhow::Error::msg)
     }
 
     /// Inspection during the unpublished join, before either lane can carry an RPC.
@@ -272,33 +323,67 @@ impl<'c> ActorSession<'c> {
         journal: Option<&dyn JournalServer>,
     ) -> Result<Frame> {
         ensure!(self.alive(), "actor session lost");
-        let mut lane = lock(&self.request_lane);
+        let start = self.clock.sample()?;
+        let mut until = start
+            .vm()
+            .monotonic
+            .checked_add(timeout)
+            .context("request timeout")?;
+        if let Some(cap) = journal.and_then(JournalServer::run_cutoff) {
+            until = until.min(cap);
+        }
+        let remaining = until.saturating_duration_since(start.vm().monotonic);
+        let deadline = start
+            .release()
+            .monotonic_ms
+            .checked_add(u64::try_from(remaining.as_millis())?)
+            .context("request deadline")?;
+        let mut lane = loop {
+            ensure!(Instant::now() < until, "request lane timeout");
+            match self.request_lane.try_lock() {
+                Ok(lane) => break lane,
+                Err(TryLockError::Poisoned(_)) => anyhow::bail!("request lane poisoned"),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(
+                    Duration::from_millis(1).min(until.saturating_duration_since(Instant::now())),
+                ),
+            }
+        };
+        ensure!(self.alive() && Instant::now() < until, "request expired");
         let Lane { stream, session } = &mut *lane;
-        // One fresh absolute deadline, installed before the write and kept through the
-        // reply; never one left over from an earlier call.
-        stream.set_until(Some(Instant::now() + timeout));
-        let deadline = self.deadline(timeout)?;
+        stream.set_until(Some(until));
         let outer = session.next(verb, scope, deadline, body)?;
         write_frame(stream, &outer)?;
         loop {
             let (frame, fds) = recv_frame(stream)?;
             let sample = self.clock.sample()?;
             session.accept(&frame, sample.release().monotonic_ms)?;
+            ensure!(Instant::now() < until, "request expired");
             if !matches!(frame.verb, Verb::Journal | Verb::Produce | Verb::Media) {
                 ensure!(fds.is_empty(), "actor reply carried descriptors");
                 return Ok(frame);
             }
-            // ADR 0101 A.5: a nested journal request repeats this request's scope (its own
-            // expected revision aside) and never outlives this request's deadline.
-            let bound = Scope {
-                expected_revision: scope.expected_revision,
-                ..frame.scope
-            } == scope;
+            // Only guest journals can advance their expected revision.
+            let guest = matches!(
+                verb,
+                Verb::GuestStart
+                    | Verb::GuestStop
+                    | Verb::GuestForce
+                    | Verb::GuestRecover
+                    | Verb::GuestDispose
+                    | Verb::GuestReady
+            );
+            let bound = frame.scope == scope
+                || guest
+                    && frame.verb == Verb::Journal
+                    && Scope {
+                        expected_revision: scope.expected_revision,
+                        ..frame.scope
+                    } == scope;
             ensure!(
                 bound && frame.deadline_mono_ms <= deadline,
                 "nested journal outside its request"
             );
-            let cutoff = journal_cutoff(sample, frame.deadline_mono_ms)?;
+            let cutoff = journal_cutoff(sample, frame.deadline_mono_ms)?.min(until);
             if frame.verb == Verb::Journal {
                 let answer = journal.map_or_else(Vec::new, |j| {
                     j.serve(&frame.scope, cutoff, &frame.body, fds)
@@ -438,13 +523,14 @@ impl<'c> ActorSession<'c> {
 
     pub(super) fn close_checked(&self) -> Result<()> {
         self.failed.store(true, Ordering::SeqCst);
+        let retirement = self.retire_pair();
         if let Some(authority) = &self.authority {
             authority.shutdown();
         }
         for lane in [&self.request_lane, &self.control_lane] {
             lock(lane).stream.shutdown();
         }
-        self.retire_pair()
+        retirement
     }
 
     /// `Revoke(epoch)` over the control lane and accounting of the actor's ACK; no ACK leaves
@@ -500,7 +586,12 @@ impl ActorRpc for ActorSession<'_> {
     }
 
     fn alive(&self) -> bool {
-        if self.failed.load(Ordering::SeqCst) {
+        if self.failed.load(Ordering::SeqCst)
+            || self
+                .generation
+                .get()
+                .is_some_and(|live| live.lost_generation())
+        {
             return false;
         }
         let mut fds = [PollFd::from_borrowed_fd(self.pidfd.as_fd(), PollFlags::IN)];
@@ -514,49 +605,9 @@ impl ActorRpc for ActorSession<'_> {
         ))
     }
 
-    fn lost(&self) -> bool {
-        !self.alive() || self.generation_lost()
-    }
-
-    /// ADR 0100 X06 contract 6: the supervisor's existing retirement teardown of the adopted
-    /// pair. `Ok` only when the pair's retirement proved the reap and recursive `populated 0`
-    /// of the actor subtree, which this invocation then records for that peer.
     fn contain_loss(&self) -> Result<()> {
-        let peer = self.peer();
-        ensure!(
-            self.pair
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some(),
-            "no adopted actor pair to retire"
-        );
-        self.close_checked()?;
-        if let Some((registration, generation)) = peer {
-            record_proven_teardown(registration, generation);
-        }
-        Ok(())
-    }
-}
-
-impl ActorSession<'_> {
-    /// The adopted pair's generation is no longer live. A busy pair lock, an unadopted pair
-    /// or a pair without live authorization reports no loss here; pidfd exit and transport
-    /// failure still trigger through `alive`.
-    fn generation_lost(&self) -> bool {
-        let pair = self
-            .pair
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|(pair, _)| Arc::clone(pair));
-        let Some(pair) = pair else {
-            return false;
-        };
-        let Ok(mut held) = pair.try_lock() else {
-            return false;
-        };
-        held.live_authorization()
-            .is_ok_and(|authorization| authorization.lost_generation())
+        ensure!(self.pair.get().is_some(), "no adopted actor pair to retire");
+        self.close_checked()
     }
 }
 

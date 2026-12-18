@@ -9,6 +9,7 @@ mod pins;
 mod qualifier;
 pub(in crate::vm::linux_storage) mod recovery;
 mod session;
+pub(in crate::vm) use session::GateClosed;
 mod settlement;
 mod store_recovery;
 #[cfg(test)]

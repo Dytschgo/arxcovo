@@ -21,8 +21,8 @@ use super::{
         shipping_record,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
-    ActorSession, InstalledClock, LiveWitnesses, NativeInstalledEffects, QUALIFY_BUDGET,
-    QualifierHandle, SessionParts, VmController,
+    ActorSession, InstalledClock, LiveWitnesses, NativeInstalledEffects, QualifierHandle,
+    SessionParts, VmController,
     actor_slot::ActorSlot,
     deployment::{StagedDeployment, profile_pins, qualify_storage},
 };
@@ -45,7 +45,7 @@ use crate::{
     vm::{
         linux_installed::{
             ActorBackendProxy, ActorRpc, GrantIssuer, JournalServer, LeafRegistry, LedgerView,
-            LiveAuthorization, ServiceLedger, guest_journal_server, recover_installed,
+            LiveAuthorization, Recovery, ServiceLedger, guest_journal_server, recover_installed,
         },
         linux_storage::native::installed::InstalledStorageCustody,
     },
@@ -278,7 +278,7 @@ impl StagedRoute {
                 directories: directories.into(),
             },
             qualifier: self.deployment.stage().qualifier_pins(),
-            live,
+            live: Arc::clone(&live),
             boot,
         };
         // Provisional P2 publication over the registered pair, Phase 2 (`issuer-ready`,
@@ -299,10 +299,13 @@ impl StagedRoute {
         let joined = joined.map_err(|error| with_cleanup(join_failure(error), route.retire()))?;
         // ADR 0100 X06 contract 4: installed P3 qualifier recovery after the issuer-ready
         // acknowledgment and before TEST publication, tool registration and dispatch.
-        if let Err(error) = recover_qualifier(effects, self.deployment.custody(), &joined) {
-            let closed = joined.session.close_checked();
-            return Err(with_cleanup(error, both(closed, route.retire())));
-        }
+        let recovery = joined
+            .session
+            .supervise(live)
+            .and_then(|()| recover_qualifier(effects, self.deployment.custody(), &joined))
+            .map_err(|error| {
+                with_cleanup(error, both(joined.session.close_checked(), route.retire()))
+            })?;
         let actor_pid = joined.session.actor_pid();
         let custody = route.listener_custody();
         publish(
@@ -332,7 +335,10 @@ impl StagedRoute {
                 ensure!(!opening_stop.load(Ordering::SeqCst), "opening stopped");
                 Ok(())
             },
-            heartbeat,
+            |parts| {
+                heartbeat(parts)?;
+                recovery.publication(&*parts.0)
+            },
         )?;
         // Only the completely published P3 generation can own this third name.
         // A refused bind leaves TEST without a usable evidence source.
@@ -383,10 +389,10 @@ fn recover_qualifier(
     effects: &NativeInstalledEffects,
     custody: &InstalledStorageCustody,
     joined: &Joined<'static, P3>,
-) -> Result<()> {
-    let cutoff = tokio::time::Instant::now() + QUALIFY_BUDGET;
+) -> Result<Recovery> {
+    let cutoff = effects.qualify_cutoff();
     recover_installed(
-        &joined.session,
+        &*joined.session,
         &effects.qualifier_dir,
         cutoff,
         &joined.witness.qualifier,
@@ -474,13 +480,13 @@ impl P3 {
 
 /// Keep the listener local until the gate, all locks and heartbeat startup succeed.
 /// Every refusal retires both the joined pair and the listener, reporting both outcomes.
-fn publish(
+fn publish<G>(
     effects: &NativeInstalledEffects,
     slot: &ActorSlot,
     route: ActorRoute,
     joined: Joined<'static, P3>,
     gate: impl FnOnce(QualifyEvidence) -> Result<()>,
-    start: impl FnOnce(&SessionParts) -> Result<()>,
+    start: impl FnOnce(&SessionParts) -> Result<G>,
 ) -> Result<()> {
     let ms = |elapsed: std::time::Duration| u16::try_from(elapsed.as_millis()).unwrap_or(u16::MAX);
     let refusal = QualifyEvidence::PublicationGateRefused {
@@ -488,7 +494,7 @@ fn publish(
         issuer_ready_to_p3_ms: ms(joined.issuer_ready_to_p3),
         join_to_p3_ms: ms(joined.join_to_p3),
     };
-    let session = Arc::new(joined.session);
+    let session = joined.session;
     let mut route = Some(route);
     let result = gate(refusal).and_then(|()| {
         let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
@@ -517,13 +523,13 @@ fn heartbeat((actor, grants, stop): &SessionParts) -> Result<()> {
 
 /// The journal is the sole irreversible, fallible write. The slot and every other
 /// reader stay locked through that write. On refusal no value (including P0) changed.
-fn commit(
+fn commit<G>(
     effects: &NativeInstalledEffects,
     slot: &ActorSlot,
     route: &mut Option<ActorRoute>,
     parts: &SessionParts,
     p3: P3,
-    start: impl FnOnce(&SessionParts) -> Result<()>,
+    start: impl FnOnce(&SessionParts) -> Result<G>,
 ) -> Result<()> {
     let mut listener = effects
         .listener
@@ -548,7 +554,8 @@ fn commit(
         .lock()
         .map_err(|_| anyhow!("admission cache lock"))?;
     slot.bind_after(parts.0.clone(), || {
-        start(parts)?;
+        let _publication = start(parts)?;
+        ensure!(!parts.0.lost(), "actor lost before publication");
         effects.live.bind_route_journal(p3.journal)?;
         *session = Some(parts.clone());
         *qualifier = Some(p3.qualifier);

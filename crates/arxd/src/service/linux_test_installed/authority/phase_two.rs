@@ -258,7 +258,7 @@ impl<T> Witnessed<T> {
 /// A joined session and its P3 result. The session owns the registered pair: closing or
 /// dropping it retires the actor subtree. Nothing is published yet.
 pub(crate) struct Joined<'c, T> {
-    pub(crate) session: ActorSession<'c>,
+    pub(crate) session: Arc<ActorSession<'c>>,
     pub(crate) witness: T,
     pub(crate) provisional_to_p3: Duration,
     pub(crate) issuer_ready_to_p3: Duration,
@@ -328,7 +328,7 @@ impl ActorRoute {
                 session.authority = p.authority.take();
                 session.adopt(pair, p.registration.take());
                 Ok(Joined {
-                    session,
+                    session: Arc::new(session),
                     witness: value,
                     provisional_to_p3: completed.duration_since(p.until - super::PROVISIONAL),
                     issuer_ready_to_p3: completed.duration_since(issuer_ready_at),

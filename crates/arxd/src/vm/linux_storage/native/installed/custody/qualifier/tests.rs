@@ -1325,3 +1325,58 @@ fn a_prior_boot_row_is_released_only_by_the_open_replay_or_the_terminal_settleme
         assert_eq!(fx.outstanding(), None);
     }
 }
+
+impl InstalledStorageCustody {
+    pub(crate) fn with_qualifier(
+        predecessor: Option<([u8; 16], std::process::ExitStatus)>,
+        test: impl FnOnce(
+            &Path,
+            crate::vm::linux_installed::QualifierHandle,
+            &Self,
+            &VmStore,
+            &(dyn Fn(bool) + Sync),
+        ),
+    ) {
+        let fx = Fx::bound();
+        let mut held = fx.hold([1; 32], fx.pins()).unwrap();
+        if let Some((invocation, status)) = predecessor {
+            assert!(status.success());
+            held.verified_exit = Some(invocation);
+        }
+        // Distinct nonzero offsets expose a duplicate of any held file
+        // description in the authenticated three-rights test.
+        let held = Arc::new(held);
+        let originals = [
+            &held.assets.qemu.file,
+            &held.assets.bios.file,
+            &held.assets.bootstrap.file,
+        ];
+        for (mut file, offset) in originals.into_iter().zip(1_u64..) {
+            file.seek(SeekFrom::Start(offset)).unwrap();
+        }
+        let writer = fx.writer.clone();
+        let publish = |available: bool| {
+            writer
+                .turn_over(available.then(|| (binding(1, 1), live())))
+                .unwrap();
+        };
+        test(
+            fx.directory.path(),
+            crate::vm::linux_installed::QualifierHandle(held.clone()),
+            &fx.custody,
+            &fx.store,
+            &publish,
+        );
+        for (mut file, offset) in originals.into_iter().zip(1_u64..) {
+            assert_eq!(file.stream_position().unwrap(), offset);
+        }
+    }
+
+    pub(crate) fn bad_closure_fixture() -> Result<crate::vm::linux_installed::QualifierHandle> {
+        let fx = Fx::bound();
+        let mut pins = fx.pins();
+        pins.qualifier_closure[0] ^= 1;
+        fx.custody
+            .qualifier_with_anchor(fx.directory.path(), fx.anchor(), pins)
+    }
+}

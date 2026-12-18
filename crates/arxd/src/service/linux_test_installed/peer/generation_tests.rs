@@ -521,3 +521,19 @@ fn a_link_revocation_reads_its_latch_and_the_shared_state() {
     writer.revoke(Duration::from_secs(1), &mut || panic!("no fence"));
     assert!(other.revoked());
 }
+
+#[test]
+fn one_retirement_escalates_a_first_drain_timeout_then_confirms() {
+    let (writer, reader) = pair();
+    let mut held = Some(reader.section().unwrap());
+    let by = Instant::now() + Duration::from_millis(40);
+    retire(Some(&writer), Duration::from_millis(40), || {
+        assert!(Instant::now() >= by);
+        assert_eq!(writer.state(), Some(GenerationState::Closing));
+        drop(held.take().unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(writer.revoked(), Some(Revoked::Fenced));
+    assert_eq!(writer.state(), Some(GenerationState::Retired));
+}

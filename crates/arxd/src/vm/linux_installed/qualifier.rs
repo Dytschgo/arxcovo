@@ -26,13 +26,14 @@ use crate::{
     },
     vm::{
         linux_kvm_paused::native::{
-            ActorQualifier, NativeQualifierHost, OpaqueHost, Ref, open_installed,
+            ActorQualifier, InstalledQualifier, NativeQualifierHost, OpaqueHost, Ref,
+            open_installed,
         },
         linux_kvm_worker::{
             AttemptId, Digest, Disposition, Error, ExecIdentity, GoDelivery, JournalAuthority,
             Kill, LeafBinding, LeafCreation, LeafKey, LeafOccupancy, Limits, Plan, ProcessKey,
-            ProcessState, Ready, Reap, Scope, Spawn, Supervisor, SupervisorQualifierHost, Token,
-            Wait, WorkerBinding, WorkerPoll, WorkerReport,
+            ProcessState, Ready, Reap, Receipt, Scope, Spawn, Supervisor, SupervisorQualifierHost,
+            Token, Wait, WorkerBinding, WorkerPoll, WorkerReport,
         },
         linux_test_admission::owner_custody::InstalledIssuer,
         qemu_distribution::EnrolledLinuxDistribution,
@@ -129,13 +130,14 @@ enum QReply {
     Released(bool, Option<Slot>),
 }
 
-const ERRORS: [Error; 6] = [
+const ERRORS: [Error; 7] = [
     Error::Invalid,
     Error::Storage,
     Error::Busy,
     Error::Capacity,
     Error::Conflict,
     Error::Stale,
+    Error::GateClosed,
 ];
 
 fn error_code(e: Error) -> u8 {
@@ -243,6 +245,8 @@ pub(in crate::vm) enum AnchorRoute {
         holds_none: bool,
         open_replay: bool,
     },
+    /// Read-only journal match, before requesting a terminal attestation.
+    Match,
     /// The P3 terminal settlement, after the journal match and the gate's attestation.
     Terminal,
 }
@@ -413,6 +417,9 @@ pub(in crate::vm) fn proven_teardown(peer: Peer) -> bool {
 /// One qualifier run's shared cell: the custody, the binding recorded when the run opened, the
 /// attempt being driven, the last attested scope and the P3 step 2 replay.
 struct Run {
+    cutoff: Instant,
+    failure: Mutex<Option<Error>>,
+    teardown: Mutex<Option<anyhow::Error>>,
     custody: Arc<dyn QualifierCustody>,
     binding: RunBinding,
     attempt: Mutex<Option<AttemptId>>,
@@ -434,14 +441,58 @@ impl Drop for Bound<'_> {
     }
 }
 
+fn custody_error(error: anyhow::Error) -> Error {
+    if error.is::<crate::vm::linux_storage::native::installed::GateClosed>() {
+        Error::GateClosed
+    } else {
+        Error::Invalid
+    }
+}
+
 impl Run {
+    fn remaining(&self) -> Result<Duration, Error> {
+        let remaining = self.cutoff.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Stale);
+        }
+        if let Some(error) = *lock(&self.failure) {
+            return Err(error);
+        }
+        Ok(remaining)
+    }
+
+    fn poll_live(
+        &self,
+        mut step: impl FnMut() -> Result<Option<Receipt>, Error>,
+    ) -> Result<Receipt, Error> {
+        loop {
+            self.remaining()?;
+            let outcome = step();
+            let left = self.remaining()?;
+            if let Some(receipt) = outcome? {
+                return Ok(receipt);
+            }
+            std::thread::sleep(STEP_POLL.min(left));
+        }
+    }
+
+    fn fail(&self, error: Error) {
+        lock(&self.failure).get_or_insert(error);
+    }
+
     /// Takes the guard once and records its binding (contract 3).
-    fn open(custody: Arc<dyn QualifierCustody>) -> Result<Arc<Self>, Error> {
+    fn open(custody: Arc<dyn QualifierCustody>, cutoff: Instant) -> Result<Arc<Self>, Error> {
+        if Instant::now() >= cutoff {
+            return Err(Error::Stale);
+        }
         let binding = custody
             .turnover_guard(None)
-            .map_err(|_| Error::Invalid)?
+            .map_err(custody_error)?
             .binding();
         Ok(Arc::new(Self {
+            cutoff,
+            failure: Mutex::new(None),
+            teardown: Mutex::new(None),
             custody,
             binding,
             attempt: Mutex::new(None),
@@ -460,14 +511,21 @@ impl Run {
         self.bind(attempt)
     }
 
-    fn guard(&self) -> Option<QualifierTurnoverGuard> {
-        self.custody.turnover_guard(Some(self.binding)).ok()
+    fn guard(&self) -> Result<QualifierTurnoverGuard, Error> {
+        self.remaining()?;
+        let guard = self
+            .custody
+            .turnover_guard(Some(self.binding))
+            .map_err(custody_error)?;
+        self.remaining()?;
+        Ok(guard)
     }
 }
 
 /// Service side of the nested requests made while one `QualifierStep` is served. It answers
 /// only for that outer verb, under the step's guard, attempt and peer.
 struct StepServer<'s> {
+    call: &'s QCall,
     run: &'s Run,
     guard: &'s QualifierTurnoverGuard,
     attempt: AttemptId,
@@ -490,7 +548,18 @@ impl StepServer<'_> {
     }
 
     fn anchors(&self, step: &AnchorStep, release: bool) -> bool {
-        if step.plan.attempt != self.attempt {
+        let (original, current, plan) = match (self.call, release) {
+            (QCall::Reconcile(original, current, plan), false)
+            | (QCall::Release(original, current, plan, _), true) => (original, current, plan),
+            _ => return false,
+        };
+        if plan.attempt != self.attempt
+            || current.boot != self.run.binding.boot()
+            || &step.original != original
+            || &step.current != current
+            || &step.plan != plan
+            || self.run.custody.writer_permit(self.guard).is_err()
+        {
             return false;
         }
         let route = AnchorRoute::Step {
@@ -500,15 +569,19 @@ impl StepServer<'_> {
         };
         let custody = &self.run.custody;
         if release {
-            custody.release_anchors(&step.original, &step.current, &step.plan, route)
+            custody.release_anchors(original, current, plan, route)
         } else {
-            custody.reconcile_anchors(&step.original, &step.current, &step.plan, route)
+            custody.reconcile_anchors(original, current, plan, route)
         }
         .is_ok()
     }
 }
 
 impl JournalServer for StepServer<'_> {
+    fn run_cutoff(&self) -> Option<std::time::Instant> {
+        Some(self.run.cutoff.into_std())
+    }
+
     fn evidence(
         &self,
         outer: &Frame,
@@ -517,6 +590,9 @@ impl JournalServer for StepServer<'_> {
         deliver: &mut dyn FnMut(Vec<u8>, Vec<OwnedFd>),
     ) {
         if outer.verb != Verb::QualifierStep
+            || !matches!(self.call, QCall::Pin(plan) if plan.attempt == self.attempt)
+            || outer.scope != step_scope()
+            || request.scope != outer.scope
             || request.verb != Verb::Media
             || std::time::Instant::now() >= cutoff
         {
@@ -528,7 +604,10 @@ impl JournalServer for StepServer<'_> {
         let (Some(peer), Some(scope)) = (self.peer, lock(&self.run.attested).clone()) else {
             return;
         };
-        if attempt != self.attempt {
+        if attempt != self.attempt
+            || scope.boot != self.run.binding.boot()
+            || self.run.custody.writer_permit(self.guard).is_err()
+        {
             return;
         }
         if let Ok((body, rights)) = self.run.custody.qualifier_assets(attempt, &scope, peer) {
@@ -538,16 +617,17 @@ impl JournalServer for StepServer<'_> {
 
     fn serve(
         &self,
-        _: &WireScope,
+        scope: &WireScope,
         cutoff: std::time::Instant,
         body: &[u8],
         fds: Vec<OwnedFd>,
     ) -> Vec<u8> {
-        let answer = if fds.is_empty() && std::time::Instant::now() < cutoff {
-            self.answer(body)
-        } else {
-            StepAnswer::Refused
-        };
+        let answer =
+            if *scope == step_scope() && fds.is_empty() && std::time::Instant::now() < cutoff {
+                self.answer(body)
+            } else {
+                StepAnswer::Refused
+            };
         serde_json::to_vec(&answer).unwrap_or_default()
     }
 }
@@ -586,13 +666,18 @@ impl<'r> RemoteQualifierHost<'r> {
     /// changed while the step ran discards the reply (contract 3).
     fn q(&self, call: &QCall) -> Option<QReply> {
         let attempt = (*lock(&self.run.attempt))?;
-        let guard = self.run.guard()?;
         if self.rpc.lost() {
-            let _ = self.rpc.contain_loss();
+            self.contain();
             return None;
         }
+        let guard = self
+            .run
+            .guard()
+            .inspect_err(|error| self.run.fail(*error))
+            .ok()?;
         let body = serde_json::to_vec(&QStepRef { attempt, call }).ok()?;
         let server = StepServer {
+            call,
             run: &self.run,
             guard: &guard,
             attempt,
@@ -601,21 +686,47 @@ impl<'r> RemoteQualifierHost<'r> {
                 generation,
             }),
         };
-        let outcome = self
-            .rpc
-            .call(Verb::QualifierStep, self.scope, body, NESTED, Some(&server));
-        let Ok((verb, reply)) = outcome else {
-            let _ = self.rpc.contain_loss();
+        let outcome = self.rpc.call(
+            Verb::QualifierStep,
+            self.scope,
+            body,
+            NESTED.min(self.run.remaining().ok()?),
+            Some(&server),
+        );
+        let Some(reply) = outcome.ok().and_then(|(verb, bytes)| {
+            (verb == Verb::Status).then_some(())?;
+            serde_json::from_slice::<QReply>(&bytes).ok()
+        }) else {
+            self.contain();
             return None;
         };
-        // The guard stays held until return; the binding is checked again after the reply.
-        self.run.guard()?;
-        (verb == Verb::Status).then_some(())?;
-        let reply: QReply = serde_json::from_slice(&reply).ok()?;
+        // A waiting writer cannot replace our binding. Validate the existing
+        // reader instead of trying to admit a second one behind the writer.
+        let invalid = self.run.custody.writer_permit(&guard).err();
+        let malformed_pin =
+            matches!(call, QCall::Pin(_)) && !matches!(reply, QReply::Slot(_) | QReply::Fail(_));
+        if self.rpc.lost() || invalid.is_some() || malformed_pin || self.run.remaining().is_err() {
+            if let Some(error) = invalid {
+                self.run.fail(custody_error(error));
+            }
+            self.contain();
+            return None;
+        }
         if let (QCall::Attest, QReply::Scope(scope)) = (call, &reply) {
             *lock(&self.run.attested) = Some(scope.clone());
         }
         Some(reply)
+    }
+
+    fn contain(&self) {
+        let error = match self.rpc.contain_loss() {
+            Ok(()) => Error::Stale,
+            Err(failure) => {
+                lock(&self.run.teardown).get_or_insert(failure);
+                Error::Storage
+            }
+        };
+        self.run.fail(error);
     }
 
     fn flag(&self, call: &QCall, otherwise: bool) -> bool {
@@ -852,11 +963,12 @@ struct CustodyPermit(Arc<Run>);
 impl JournalAuthority for CustodyPermit {
     type Permit<'a> = QualifierTurnoverGuard;
     fn journal_permit(&self, directory: &Path) -> Result<QualifierTurnoverGuard, Error> {
+        self.0.remaining()?;
         self.0
             .custody
             .journal_permit(directory)
-            .map_err(|_| Error::Invalid)?;
-        self.0.guard().ok_or(Error::Invalid)
+            .map_err(custody_error)?;
+        self.0.guard()
     }
 }
 
@@ -876,8 +988,9 @@ impl<'r> InstalledQualification<'r> {
         custody: Arc<dyn QualifierCustody>,
         directory: &Path,
         capacity: u64,
+        cutoff: Instant,
     ) -> Result<Self, Error> {
-        let run = Run::open(custody)?;
+        let run = Run::open(custody, cutoff)?;
         let host = RemoteQualifierHost::new(rpc, scope, Arc::clone(&run));
         let permit = CustodyPermit(Arc::clone(&run));
         Ok(Self {
@@ -894,21 +1007,40 @@ impl<'r> InstalledQualification<'r> {
         let attempt = plan.attempt;
         let run = Arc::clone(&self.run);
         let _bound = run.bind(attempt);
-        let _observer = self.supervisor.start(plan, cutoff)?;
-        let receipt = loop {
-            if let Some(receipt) = self.supervisor.step()? {
-                break receipt;
-            }
-            if Instant::now() >= cutoff {
-                return Err(Error::Stale);
-            }
-            std::thread::sleep(STEP_POLL);
-        };
+        run.remaining()?;
+        let started = self.supervisor.start(plan, cutoff);
+        run.remaining()?;
+        let _observer = started?;
+        let receipt = run.poll_live(|| self.supervisor.step())?;
         if receipt.attempt() != attempt || receipt.disposition() != Disposition::Qualified {
             return Err(Error::Invalid);
         }
-        self.gate
-            .unit(&QCall::Qualified(attempt, Disposition::Qualified))
+        self.confirm(attempt)
+    }
+
+    fn confirm(&self, attempt: AttemptId) -> Result<(), Error> {
+        let run = &self.run;
+        run.remaining()?;
+        let result = self
+            .gate
+            .unit(&QCall::Qualified(attempt, Disposition::Qualified));
+        run.remaining()?;
+        result
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        if self.gate.rpc.lost() && lock(&self.run.failure).is_none() {
+            self.gate.contain();
+        }
+        if let Some(error) = lock(&self.run.teardown).take() {
+            return Err(
+                error.context("qualifier recovery failed: Storage, actor retirement unconfirmed")
+            );
+        }
+        self.run
+            .remaining()
+            .map(drop)
+            .map_err(|e| anyhow!("qualifier recovery failed: {e:?}"))
     }
 
     /// One replay bound to `id`; `Ok(None)` is an unresolved attempt.
@@ -919,8 +1051,10 @@ impl<'r> InstalledQualification<'r> {
         } else {
             run.bind(id)
         };
-        self.supervisor
-            .replay(id)
+        self.check()?;
+        let result = self.supervisor.replay(id);
+        self.check()?;
+        result
             .map_err(|e| anyhow!("qualifier replay refused: {e:?}"))?
             .map(drop)
             .ok_or_else(|| anyhow!("qualifier attempt unresolved"))
@@ -930,55 +1064,90 @@ impl<'r> InstalledQualification<'r> {
     /// the gate's attestation bound to the row's attempt, then absence and release.
     fn settle(&mut self, id: AttemptId) -> anyhow::Result<()> {
         let run = Arc::clone(&self.run);
-        let _guard = run
+        self.check()?;
+        let guard = run
             .guard()
-            .ok_or_else(|| anyhow!("qualifier turnover gate closed"))?;
+            .map_err(|e| anyhow!("qualifier settlement refused: {e:?}"))?;
         let (scope, plan) = self
             .supervisor
             .terminal_binding(id)
             .map_err(|e| anyhow!("qualifier journal refused: {e:?}"))?
             .ok_or_else(|| anyhow!("issued qualifier anchor without a terminal record"))?;
+        self.check()?;
+        run.custody
+            .reconcile_anchors(&scope, &scope, &plan, AnchorRoute::Match)?;
+        self.check()?;
         let _bound = run.bind(id);
-        let current = self
-            .gate
-            .attest()
-            .map_err(|e| anyhow!("qualifier attestation refused: {e:?}"))?;
+        let attested = self.gate.attest();
+        self.check()?;
+        let current = attested.map_err(|e| anyhow!("qualifier attestation refused: {e:?}"))?;
         ensure!(
             current.valid() && current.host == scope.host && current.boot == run.binding.boot(),
             "qualifier attestation is not this writer's boot"
         );
+        self.check()?;
+        run.custody.writer_permit(&guard)?;
+        self.check()?;
         run.custody
-            .release_anchors(&scope, &current, &plan, AnchorRoute::Terminal)
+            .release_anchors(&scope, &current, &plan, AnchorRoute::Terminal)?;
+        self.check()
     }
 
     /// ADR 0100 X06 contract 4, P3 steps 2-5.
     fn recover(
         &mut self,
-        cutoff: Instant,
         issued: &dyn Fn() -> anyhow::Result<Option<[u8; 16]>>,
     ) -> anyhow::Result<()> {
+        self.check()?;
         let open = self
             .supervisor
             .open_attempt()
             .map_err(|e| anyhow!("qualifier journal refused: {e:?}"))?;
+        self.check()?;
         if let Some(id) = open {
             self.replay(id, true)?;
         }
-        if let Some(attempt) = issued()? {
+        let outstanding = issued()?;
+        self.check()?;
+        if let Some(attempt) = outstanding {
             self.settle(AttemptId(attempt))?;
         }
         let mut after = None;
-        while let Some(id) = self
-            .supervisor
-            .next_housekeeping(after)
-            .map_err(|e| anyhow!("qualifier journal refused: {e:?}"))?
-        {
-            ensure!(Instant::now() < cutoff, "qualifier recovery budget spent");
+        loop {
+            self.check()?;
+            let next = self
+                .supervisor
+                .next_housekeeping(after)
+                .map_err(|e| anyhow!("qualifier journal refused: {e:?}"))?;
+            self.check()?;
+            let Some(id) = next else { break };
             self.replay(id, false)?;
             after = Some(id);
         }
         ensure!(issued()?.is_none(), "an issued qualifier anchor remains");
-        Ok(())
+        self.check()?;
+        self.run
+            .guard()
+            .map_err(|e| anyhow!("qualifier writer changed: {e:?}"))?;
+        self.check()
+    }
+}
+
+/// The recovery run's original binding and absolute cutoff survive the shipping
+/// gate. Hold its final reader through publication.
+pub(crate) struct Recovery(Arc<Run>);
+
+impl Recovery {
+    pub(crate) fn publication(&self, rpc: &dyn ActorRpc) -> anyhow::Result<impl Send + use<>> {
+        let guard = self
+            .0
+            .guard()
+            .map_err(|e| anyhow!("qualifier publication refused: {e:?}"))?;
+        ensure!(!rpc.lost(), "actor lost before publication");
+        self.0
+            .remaining()
+            .map_err(|e| anyhow!("qualifier publication refused: {e:?}"))?;
+        Ok(guard)
     }
 }
 
@@ -1003,8 +1172,11 @@ impl QualifierInputs {
                 Arc::clone(&custody.0),
                 directory,
                 capacity,
+                cutoff,
             )?;
-            let active = custody.0.plan().map_err(|_| Error::Invalid)?;
+            run.run.remaining()?;
+            let active = custody.0.plan().map_err(custody_error)?;
+            run.run.remaining()?;
             let plan = serde_json::from_slice(&active.json).map_err(|_| Error::Invalid)?;
             let result = run.qualify(plan, cutoff);
             drop(active);
@@ -1027,7 +1199,13 @@ pub(crate) fn qualify_installed(
     cutoff: Instant,
     inputs: Option<QualifierInputs>,
 ) -> anyhow::Result<()> {
-    let refused = |e: Error| anyhow!("installed qualification refused: {e:?}");
+    let refused = |e: Error| match e {
+        Error::GateClosed => {
+            anyhow::Error::new(crate::vm::linux_storage::native::installed::GateClosed)
+                .context("installed qualification refused: GateClosed")
+        }
+        _ => anyhow!("installed qualification refused: {e:?}"),
+    };
     let QualifierInputs(run) = inputs.ok_or_else(|| {
         anyhow!("installed qualification refused: no journal permit or asset plan")
     })?;
@@ -1044,7 +1222,7 @@ pub(crate) fn recover_installed(
     cutoff: Instant,
     custody: &QualifierHandle,
     issued: &dyn Fn() -> anyhow::Result<Option<[u8; 16]>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Recovery> {
     let capacity = qualifier_capacity().ok_or_else(|| anyhow!("qualifier capacity"))?;
     let mut run = InstalledQualification::open(
         rpc,
@@ -1052,9 +1230,11 @@ pub(crate) fn recover_installed(
         Arc::clone(&custody.0),
         directory,
         capacity,
+        cutoff,
     )
     .map_err(|e| anyhow!("installed qualifier recovery refused: {e:?}"))?;
-    run.recover(cutoff, issued)
+    run.recover(issued)?;
+    Ok(Recovery(run.run))
 }
 
 type ActorHost = OpaqueHost<NativeQualifierHost<ActorQualifier>>;
@@ -1143,25 +1323,55 @@ impl ActorQualifierBridge {
 
     /// The frame's deadline mapped onto this actor's clock, capped at receipt plus `NESTED`.
     fn cutoff(&self, frame: &Frame, receipt: std::time::Instant) -> Option<std::time::Instant> {
-        let now = self.clock.sample().ok()?.release().monotonic_ms;
-        let left = frame
+        Self::map_cutoff(frame, receipt, self.clock.sample().ok()?)
+    }
+
+    fn map_cutoff(
+        frame: &Frame,
+        receipt: std::time::Instant,
+        sample: crate::service::linux_test_installed::clock::PairedSample,
+    ) -> Option<std::time::Instant> {
+        let remaining = frame
             .deadline_mono_ms
-            .checked_sub(now)
-            .filter(|left| *left > 0)?;
-        let at = std::time::Instant::now() + Duration::from_millis(left);
-        Some(at.min(receipt + NESTED))
+            .checked_sub(sample.release().monotonic_ms)?
+            .checked_sub(1)?;
+        let at = sample
+            .vm()
+            .monotonic
+            .checked_add(Duration::from_millis(remaining))?
+            .min(receipt + NESTED);
+        (std::time::Instant::now() < at).then_some(at)
     }
 }
 
 /// One `QualifierStep` on the actor (contracts 2 and 5): the attempt must be nonzero and equal
 /// every attempt the call names, and the call is served inside an entered operation context
 /// bound to that attempt. Only `#[cfg(test)]` serves without a published link.
-fn step(
-    host: &mut ActorHost,
+fn step<P: InstalledQualifier>(
+    host: &mut OpaqueHost<NativeQualifierHost<P>>,
     deadlines: &mut HashMap<Token, (u64, Instant)>,
     frame: &Frame,
     cutoff: Option<std::time::Instant>,
     runtime: &tokio::runtime::Runtime,
+) -> QReply {
+    dispatch(frame, cutoff, runtime, |call, cutoff| {
+        let closed = match &call {
+            QCall::Close(binding, _) => Some(*binding),
+            _ => None,
+        };
+        let reply = serve(host, deadlines, call);
+        if let Some(binding) = closed {
+            drive_until(runtime, cutoff, || host.inner().observers_finished(binding));
+        }
+        reply
+    })
+}
+
+fn dispatch(
+    frame: &Frame,
+    cutoff: Option<std::time::Instant>,
+    runtime: &tokio::runtime::Runtime,
+    effect: impl FnOnce(QCall, std::time::Instant) -> QReply,
 ) -> QReply {
     let invalid = QReply::Fail(error_code(Error::Invalid));
     let Ok(QStep { attempt, call }) = serde_json::from_slice(&frame.body) else {
@@ -1170,7 +1380,7 @@ fn step(
     let Some(cutoff) = cutoff else {
         return invalid;
     };
-    if attempt.0 == [0; 16] || !names_only(&call, attempt) {
+    if std::time::Instant::now() >= cutoff || attempt.0 == [0; 16] || !names_only(&call, attempt) {
         return invalid;
     }
     let context = use_time::operation(attempt.0, attempt.0, cutoff);
@@ -1184,15 +1394,10 @@ fn step(
         let left = cutoff.saturating_duration_since(std::time::Instant::now());
         drive(runtime, STEP_POLL.min(left));
     }
-    let closed = match &call {
-        QCall::Close(binding, _) => Some(*binding),
-        _ => None,
-    };
-    let reply = serve(host, deadlines, call);
-    if let Some(binding) = closed {
-        drive_until(runtime, cutoff, || host.inner().observers_finished(binding));
+    if std::time::Instant::now() >= cutoff {
+        return invalid;
     }
-    reply
+    effect(call, cutoff)
 }
 
 fn after(ms: u64) -> Instant {
@@ -1230,7 +1435,11 @@ fn coded<T>(r: Result<T, Error>, ok: impl FnOnce(T) -> QReply) -> QReply {
 }
 
 /// One step on the actor's opaque host; every handle is re-validated by `OpaqueHost`.
-fn serve(h: &mut ActorHost, deadlines: &mut HashMap<Token, (u64, Instant)>, call: QCall) -> QReply {
+fn serve<P: InstalledQualifier>(
+    h: &mut OpaqueHost<NativeQualifierHost<P>>,
+    deadlines: &mut HashMap<Token, (u64, Instant)>,
+    call: QCall,
+) -> QReply {
     let r = Ref::from_wire;
     match call {
         QCall::Attest => coded(h.attest_scope(), QReply::Scope),
@@ -1338,6 +1547,11 @@ fn serve(h: &mut ActorHost, deadlines: &mut HashMap<Token, (u64, Instant)>, call
         QCall::Qualified(a, d) => coded(h.qualified(a, d), |()| QReply::Unit),
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::with_peer_charge;
+#[cfg(test)]
+pub(in crate::vm) use tests::{drive_native_observer, late_terminal};
 
 #[cfg(test)]
 #[path = "qualifier/tests.rs"]

@@ -197,8 +197,24 @@ fn the_kernel_slot_kills_a_proven_original_and_contains_a_stale_birth() {
         assert!(slot.publish(pidfd.as_fd(), key));
         // While the host's waiter holds the reap exclusion, the watchdog waits; while the
         // watchdog holds it, the waiter answers `Pending`.
-        drop(slot.try_exclude().unwrap());
-        let fired = slot.fire(&held);
+        let fired = std::thread::scope(|threads| {
+            let waiter = slot.try_exclude().unwrap();
+            let (sent, started) = std::sync::mpsc::channel();
+            let watchdog = threads.spawn(|| {
+                sent.send(()).unwrap();
+                slot.fire_with(&held, || {
+                    assert!(slot.try_exclude().is_none());
+                    if !stale {
+                        assert_eq!(fs::read(dir.path().join("cgroup.kill")).unwrap(), b"1");
+                    }
+                })
+            });
+            started.recv().unwrap();
+            assert!(!watchdog.is_finished());
+            drop(waiter);
+            watchdog.join().unwrap()
+        });
+        assert!(slot.try_exclude().is_some());
         let killed = fs::read(dir.path().join("cgroup.kill")).unwrap();
         if stale {
             assert_eq!(fired, Fired::Contained);
@@ -214,5 +230,45 @@ fn the_kernel_slot_kills_a_proven_original_and_contains_a_stale_birth() {
             child.kill().unwrap();
             child.wait().unwrap();
         }
+    }
+}
+
+#[test]
+fn expiry_before_clone_or_publication_and_failed_dup_never_leave_a_live_original() {
+    use tokio::time::Instant;
+    for fault in ["expired", "dup", "key", "late"] {
+        let foreign = Arc::new(AtomicBool::new(false));
+        let slot = WatchSlot::new(key().attempt, File::open("/proc").unwrap(), foreign.clone());
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let pidfd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        let (dir, held) = leaf_with(child.id());
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        if fault == "expired" {
+            assert_eq!(slot.fire(&held), Fired::Unattributed);
+            assert!(
+                slot.before_birth(deadline, || panic!("late clone"))
+                    .is_none()
+            );
+        }
+        let identity = (fault != "key").then_some(ProcessKey {
+            pid: child.id(),
+            ..key()
+        });
+        let cutoff = if fault == "late" {
+            Instant::now()
+        } else {
+            deadline
+        };
+        assert!(!slot.arm_with(pidfd.as_fd(), identity, cutoff, || {
+            if fault == "dup" {
+                Err(io::Error::other("dup failed"))
+            } else {
+                pidfd.as_fd().try_clone_to_owned()
+            }
+        }));
+        assert!(foreign.load(Ordering::Acquire));
+        assert!(!child.wait().unwrap().success());
+        assert!(fs::read(dir.path().join("cgroup.kill")).unwrap().is_empty());
     }
 }

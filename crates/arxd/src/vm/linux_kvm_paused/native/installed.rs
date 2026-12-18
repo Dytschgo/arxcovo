@@ -114,6 +114,11 @@ impl<H: SupervisorQualifierHost> OpaqueHost<H> {
         &self.inner
     }
 
+    #[cfg(test)]
+    pub(in crate::vm) fn into_inner(self) -> H {
+        self.inner
+    }
+
     fn mint(&mut self) -> Ref {
         self.next += 1;
         Ref {

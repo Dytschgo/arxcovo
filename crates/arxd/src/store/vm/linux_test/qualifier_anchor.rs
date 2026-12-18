@@ -1,7 +1,7 @@
 //! Durable qualifier asset anchors (ADR 0100 X06 addendum, contract 4). One row is committed
 //! `issued` in an immediate transaction before any qualifier descriptor leaves the service, and
 //! becomes `released` only when absence is proven. Every Rust `u64` is an 8-byte big-endian
-//! `BLOB`, never a signed SQLite `INTEGER`, so `2^63` and above round-trip unchanged.
+//! `BLOB`, never a signed `SQLite` `INTEGER`, so `2^63` and above round-trip unchanged.
 
 #[cfg(any(
     test,

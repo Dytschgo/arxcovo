@@ -43,7 +43,7 @@ fn plan(attempt: AttemptId) -> Plan {
         bios: asset(11),
         runtime_generation: 7,
         firmware_generation: 7,
-        policy_sha256: [6; 32],
+        policy_sha256: crate::vm::linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
         worker_generation: 7,
         challenge: [8; 16],
     }
@@ -87,6 +87,7 @@ struct Fake {
     epoch: Mutex<u8>,
     guards: AtomicUsize,
     permits: AtomicUsize,
+    writer_checks: AtomicUsize,
     plans: AtomicUsize,
     assets: AtomicUsize,
     /// `(release, attempt, route)` of every anchor decision.
@@ -95,7 +96,7 @@ struct Fake {
 
 impl Fake {
     fn binding(&self) -> RunBinding {
-        RunBinding::new([*lock(&self.epoch); 32], [2; 16])
+        RunBinding::new([*lock(&self.epoch); 32], scope().boot)
     }
 
     fn turn_over(&self) {
@@ -120,6 +121,7 @@ impl QualifierCustody for Fake {
         })
     }
     fn writer_permit(&self, guard: &QualifierTurnoverGuard) -> anyhow::Result<()> {
+        self.writer_checks.fetch_add(1, Ordering::SeqCst);
         ensure!(guard.binding() == self.binding(), "turned over");
         Ok(())
     }
@@ -129,7 +131,10 @@ impl QualifierCustody for Fake {
     ) -> anyhow::Result<QualifierTurnoverGuard> {
         self.guards.fetch_add(1, Ordering::SeqCst);
         let binding = self.binding();
-        ensure!(expected.is_none_or(|run| run == binding), "GateClosed");
+        ensure!(
+            expected.is_none_or(|run| run == binding),
+            crate::vm::linux_storage::native::installed::GateClosed
+        );
         Ok(QualifierTurnoverGuard::new((), binding))
     }
     fn qualifier_assets(
@@ -186,7 +191,7 @@ impl ActorRpc for Rpc {
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(verb, Verb::QualifierStep);
         assert_eq!(scope, step_scope(), "the installed producer header");
-        assert_eq!(timeout, NESTED);
+        assert!(!timeout.is_zero() && timeout <= NESTED);
         assert!(journal.is_some(), "nested requests are answered");
         if let Some(fake) = &self.turn {
             fake.turn_over();
@@ -323,7 +328,7 @@ fn go_and_qmp_meet_exactly_the_instant_clone_fixed() {
 #[test]
 fn the_service_sends_one_token_per_deadline_instant() {
     let fake = Arc::new(Fake::default());
-    let run = Run::open(fake).unwrap();
+    let run = Run::open(fake, later().into()).unwrap();
     let rpc = Rpc::default();
     let host = RemoteQualifierHost::new(&rpc, step_scope(), run);
     let at = Instant::now() + Duration::from_secs(3);
@@ -339,16 +344,16 @@ fn the_service_sends_one_token_per_deadline_instant() {
 #[test]
 fn a_writer_turnover_refuses_the_run_guard_and_its_journal_permit() {
     let fake = Arc::new(Fake::default());
-    let run = Run::open(fake.clone()).unwrap();
+    let run = Run::open(fake.clone(), later().into()).unwrap();
     assert_eq!(fake.guards.load(Ordering::SeqCst), 1, "recorded once");
     let permit = CustodyPermit(Arc::clone(&run));
     let held = permit.journal_permit(Path::new("/qualifier")).unwrap();
     assert_eq!(held.binding(), fake.binding());
     fake.turn_over();
-    assert!(run.guard().is_none(), "GateClosed");
+    assert!(run.guard().is_err(), "GateClosed");
     assert_eq!(
         permit.journal_permit(Path::new("/qualifier")).err(),
-        Some(Error::Invalid),
+        Some(Error::GateClosed),
         "the flush after a turnover refuses"
     );
 }
@@ -358,7 +363,7 @@ fn a_writer_turnover_refuses_the_run_guard_and_its_journal_permit() {
 #[test]
 fn a_step_is_guarded_bound_and_contains_actor_loss() {
     let fake = Arc::new(Fake::default());
-    let run = Run::open(fake.clone()).unwrap();
+    let run = Run::open(fake.clone(), later().into()).unwrap();
     let rpc = Rpc::default();
     let host = RemoteQualifierHost::new(&rpc, step_scope(), Arc::clone(&run));
     assert!(host.q(&QCall::Attest).is_none(), "no bound attempt");
@@ -375,10 +380,20 @@ fn a_step_is_guarded_bound_and_contains_actor_loss() {
         (0, 1),
         "a lost actor gets no step, only the teardown"
     );
+    drop(bound);
+    assert_eq!(run.remaining(), Err(Error::Storage));
+    let run = Run::open(fake.clone(), later().into()).unwrap();
+    let host = RemoteQualifierHost::new(&rpc, step_scope(), Arc::clone(&run));
+    let bound = run.bind(A);
     rpc.lost.store(false, Ordering::SeqCst);
     rpc.fail.store(true, Ordering::SeqCst);
     assert!(host.q(&QCall::Attest).is_none());
     assert_eq!(rpc.contained.load(Ordering::SeqCst), 2, "transport failure");
+    drop(bound);
+    assert_eq!(run.remaining(), Err(Error::Storage));
+    let run = Run::open(fake.clone(), later().into()).unwrap();
+    let host = RemoteQualifierHost::new(&rpc, step_scope(), Arc::clone(&run));
+    let bound = run.bind(A);
     rpc.fail.store(false, Ordering::SeqCst);
     assert!(matches!(host.attest(), Ok(s) if s == scope()));
     assert_eq!(lock(&run.attested).clone(), Some(scope()));
@@ -402,7 +417,7 @@ fn a_step_is_guarded_bound_and_contains_actor_loss() {
 #[test]
 fn the_asset_request_is_answered_only_for_the_steps_attempt_and_peer() {
     let fake = Arc::new(Fake::default());
-    let run = Run::open(fake.clone()).unwrap();
+    let run = Run::open(fake.clone(), later().into()).unwrap();
     let guard = run.guard().unwrap();
     let peer = Peer {
         registration: [0x61; 16],
@@ -431,6 +446,7 @@ fn the_asset_request_is_answered_only_for_the_steps_attempt_and_peer() {
         guard: &guard,
         attempt: A,
         peer: Some(peer),
+        call: &QCall::Pin(plan(A)),
     };
     assert!(
         ask(&server, Verb::QualifierStep, media(A), later()).is_empty(),
@@ -491,12 +507,13 @@ fn the_asset_request_is_answered_only_for_the_steps_attempt_and_peer() {
 #[test]
 fn nested_requests_are_answered_under_the_steps_guard_and_attempt() {
     let fake = Arc::new(Fake::default());
-    let run = Run::open(fake.clone()).unwrap();
+    let run = Run::open(fake.clone(), later().into()).unwrap();
     let guard = run.guard().unwrap();
     let server = StepServer {
         run: &run,
         guard: &guard,
         attempt: A,
+        call: &QCall::Reconcile(scope(), scope(), plan(A)),
         peer: None,
     };
     let answer = |request: &StepRequest, fds: Vec<OwnedFd>, cutoff| {
@@ -545,7 +562,7 @@ fn nested_requests_are_answered_under_the_steps_guard_and_attempt() {
         let _replay = run.bind_open(A);
         assert_eq!(
             answer(&StepRequest::Release(anchor(A)), Vec::new(), later()),
-            StepAnswer::Granted
+            StepAnswer::Refused
         );
     }
     let decisions: Vec<_> = lock(&fake.anchors)
@@ -556,10 +573,10 @@ fn nested_requests_are_answered_under_the_steps_guard_and_attempt() {
                 open_replay,
                 ..
             } => (*release, *attempt, *holds_none, *open_replay),
-            AnchorRoute::Terminal => panic!("a step never settles terminally"),
+            AnchorRoute::Terminal | AnchorRoute::Match => panic!("a step never settles terminally"),
         })
         .collect();
-    assert_eq!(decisions, [(false, A, true, false), (true, A, true, true)]);
+    assert_eq!(decisions, [(false, A, true, false)]);
 
     fake.turn_over();
     assert_eq!(
@@ -577,7 +594,7 @@ fn p3_recovery_refuses_while_an_issued_anchor_remains() {
     let rpc = Rpc::default();
     let cutoff = Instant::now() + Duration::from_secs(5);
     let recover = |issued: &dyn Fn() -> anyhow::Result<Option<[u8; 16]>>| {
-        recover_installed(&rpc, directory.path(), cutoff, &custody, issued)
+        recover_installed(&rpc, directory.path(), cutoff, &custody, issued).map(drop)
     };
     let error = recover(&|| Ok(Some(A.0))).unwrap_err();
     assert!(
@@ -661,4 +678,179 @@ fn the_actor_drives_a_pending_observer_through_cleanup_inside_block_on() {
         "bounded by the cutoff"
     );
     assert!(std::time::Instant::now() >= cutoff);
+}
+
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
+pub(crate) use recovery_tests::with_peer_charge;
+
+fn request(attempt: AttemptId, call: QCall) -> Frame {
+    frame(
+        Verb::QualifierStep,
+        serde_json::to_vec(&QStep { attempt, call }).unwrap(),
+    )
+}
+
+#[test]
+fn registered_steps_enter_fresh_local_operations_and_restore_on_every_exit() {
+    use crate::service::linux_test_installed::peer::{
+        Purpose,
+        registered::{LinkAuthority, install_test_link},
+        use_time::tests::{Channel, TestLink, VIEW},
+    };
+    let link = TestLink::new();
+    let _installed = install_test_link(link.clone());
+    let channel = Channel::opened(&link);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut prior = None;
+    for call in [
+        QCall::Attest,
+        QCall::WorkerAlive(worker(A)),
+        QCall::Qualified(A, Disposition::Qualified),
+    ] {
+        let cutoff = later();
+        let reply = dispatch(&request(A, call), Some(cutoff), &runtime, |call, _| {
+            let context = OperationContext::current().unwrap();
+            let binding = context.binding();
+            assert_eq!(binding.registration, link.facts().launch_id);
+            assert_eq!(binding.generation, link.facts().generation);
+            assert_eq!(binding.issuer, Some(VIEW));
+            assert_eq!(binding.purpose, Purpose::Operation);
+            assert_eq!((binding.request, binding.attempt), (A.0, A.0));
+            assert_eq!(context.cutoff(), cutoff);
+            if let Some(short) = prior {
+                assert!(context.cutoff() > short);
+            }
+            channel.read_grant();
+            prior = Some(context.cutoff());
+            if matches!(call, QCall::WorkerAlive(_)) {
+                return QReply::Fail(1);
+            }
+            QReply::Unit
+        });
+        assert!(matches!(reply, QReply::Unit | QReply::Fail(1)));
+        assert!(OperationContext::current().is_none());
+    }
+    let before = link.census_trace();
+    let refuse = |frame| {
+        assert!(matches!(
+            dispatch(&frame, Some(later()), &runtime, |_, _| panic!(
+                "unexpected effect"
+            )),
+            QReply::Fail(_)
+        ))
+    };
+    refuse(request(AttemptId([0; 16]), QCall::Attest));
+    refuse(request(A, QCall::Retire(B)));
+    {
+        let prior = link.operation(B.0, later());
+        let _entered = prior.enter().unwrap();
+        refuse(request(A, QCall::Attest));
+        prior.expect_current().unwrap();
+    }
+    assert_eq!(before, link.census_trace());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch(
+            &request(A, QCall::Attest),
+            Some(later()),
+            &runtime,
+            |_, _| {
+                channel.read_grant();
+                panic!("issuer unwind")
+            },
+        );
+    }));
+    assert!(panic.is_err() && OperationContext::current().is_none());
+    dispatch(
+        &request(A, QCall::Attest),
+        Some(later()),
+        &runtime,
+        |_, _| {
+            channel.read_grant();
+            QReply::Unit
+        },
+    );
+}
+
+#[test]
+fn paired_mapping_charges_delay_and_the_fractional_millisecond_before_dispatch() {
+    use crate::service::linux_test_installed::clock::KernelClock;
+    let clock = PairedClock::open(Box::new(KernelClock)).unwrap();
+    let sample = clock.sample().unwrap();
+    let receipt = sample.vm().monotonic;
+    let mut frame = request(A, QCall::Report(worker(A)));
+    frame.deadline_mono_ms = sample.release().monotonic_ms + 101;
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        ActorQualifierBridge::map_cutoff(&frame, receipt, sample),
+        Some(receipt + Duration::from_millis(100))
+    );
+    frame.deadline_mono_ms -= 100;
+    assert!(ActorQualifierBridge::map_cutoff(&frame, receipt, sample).is_none());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let cutoff = std::time::Instant::now() + Duration::from_millis(5);
+    assert!(matches!(
+        dispatch(&frame, Some(cutoff), &runtime, |_, _| panic!("late poll")),
+        QReply::Fail(_)
+    ));
+}
+
+pub(in crate::vm) fn drive_native_observer<P: InstalledQualifier>(
+    actor: &mut OpaqueHost<NativeQualifierHost<P>>,
+    binding: WorkerBinding,
+    runtime: &tokio::runtime::Runtime,
+    report: bool,
+    stuck: bool,
+) {
+    use crate::service::linux_test_installed::peer::{
+        registered::install_test_link, use_time::tests::TestLink,
+    };
+    let _registered = install_test_link(TestLink::new());
+    let mut deadlines = HashMap::new();
+    let mut run = |call, timeout| {
+        let frame = request(binding.attempt, call);
+        let cutoff = std::time::Instant::now() + timeout;
+        let reply = step(actor, &mut deadlines, &frame, Some(cutoff), runtime);
+        assert!(OperationContext::current().is_none());
+        reply
+    };
+    assert!(matches!(
+        run(QCall::WorkerAlive(binding), NESTED),
+        QReply::Flag(true)
+    ));
+    let answer = run(QCall::Report(binding), NESTED);
+    if report {
+        assert!(matches!(answer,QReply::Report(2,Some((actual,Ok(())))) if actual==binding));
+    } else {
+        assert!(matches!(answer, QReply::Report(0, None)));
+    }
+    let timeout = if stuck {
+        Duration::from_millis(40)
+    } else {
+        NESTED
+    };
+    assert!(matches!(
+        run(QCall::Close(binding, None), timeout),
+        QReply::Unit
+    ));
+    assert_eq!(actor.inner().observers_finished(binding), !stuck);
+}
+
+pub(in crate::vm) fn late_terminal(receipt: Receipt) {
+    let cutoff = Instant::now() + Duration::from_millis(50);
+    let run = Run::open(Arc::new(Fake::default()), cutoff).unwrap();
+    let mut polls = 0;
+    let result = run.poll_live(|| {
+        polls += 1;
+        std::thread::sleep(cutoff.saturating_duration_since(Instant::now()));
+        Ok(Some(receipt))
+    });
+    assert_eq!(result, Err(Error::Stale));
+    assert_eq!(polls, 1);
 }
