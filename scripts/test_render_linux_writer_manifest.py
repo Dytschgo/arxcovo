@@ -75,9 +75,10 @@ def fixture():
 
     # Use the independent golden launch vector from service/launch/closure.rs.
     elf = bytes(range(32, 64)).hex()
-    assets = dict(qemu=asset(0xa1), seabios=asset(0xa3), ovmf_code=asset(0xa5), bootstrap=asset(0xa7),
+    qemu = asset(0xa1)
+    assets = dict(qemu=qemu, seabios=asset(0xa3), ovmf_code=asset(0xa5), bootstrap=asset(0xa7),
                   b1_attestor=dict(asset(0xab), sha256=bytes(range(32)).hex()),
-                  qualifier_closure="a9"*32, guest_closure="aa"*32,
+                  qualifier_closure=qemu["sha256"], guest_closure="aa"*32,
                   launch_closure="5f40233a51788cda09da5cf8acc47d5bf50644dfa32825a7eb915340533373e5",
                   publisher=publisher, p0_manager=dict(sha256=elf, capability_bounding_set=0x80005),
                   writer_manager=dict(sha256=elf, capability_bounding_set=0x80004))
@@ -224,6 +225,12 @@ class Rendering(unittest.TestCase):
             objects["probe"]["runtime"] = dict(objects["vm"]["runtime"], **{key: value})
             with self.subTest(key=key), self.assertRaises(renderer.Refusal):
                 renderer.render(host, candidate, objects)
+
+    def test_qualifier_closure_must_match_qemu_sha256(self):
+        host, candidate, objects = fixture()
+        host["assets"]["qualifier_closure"] = "a9"*32
+        with self.assertRaisesRegex(renderer.Refusal, r"\Aqualifier_closure mismatch\Z"):
+            renderer.render(host, candidate, objects)
 
     def test_qualifier_budget_must_fit_i64(self):
         host, candidate, objects = fixture()

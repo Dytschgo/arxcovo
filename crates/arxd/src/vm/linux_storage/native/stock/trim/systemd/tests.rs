@@ -134,6 +134,21 @@ const CLIENT: &str = ":1.42";
 const MOUNT: &str = "test.mount";
 const TIMER: &str = "sweep.timer";
 const SERVICE: &str = "sweep.service";
+const KEYRING_SERVICE: &str = "archlinux-keyring-wkd-sync.service";
+const KEYRING_PROGRAM: &str = "/usr/bin/archlinux-keyring-wkd-sync";
+const PLOCATE_SERVICE: &str = "plocate-updatedb.service";
+const UPDATEDB_PROGRAM: &str = "/usr/bin/updatedb";
+const ACTIVATION_KEYS: &[&str] = &[
+    "ExecStart",
+    "ExecCondition",
+    "ExecStartPre",
+    "ExecStartPost",
+    "ExecReload",
+    "ExecReloadPost",
+    "ExecStop",
+    "ExecStopPost",
+];
+const STOP_KEYS: &[&str] = &["ExecStop", "ExecStopPost"];
 
 fn over_bus<T>(
     style: Style,
@@ -199,12 +214,28 @@ fn exec(path: Option<&str>) -> Vec<u8> {
 }
 
 fn exec_argv(path: Option<&str>, args: &[&str]) -> Vec<u8> {
-    let mut out = b"\x0ea(sasbttttuii)\0".to_vec();
+    exec_variant(path, args, None)
+}
+
+fn exec_variant(path: Option<&str>, args: &[&str], flags: Option<&[&str]>) -> Vec<u8> {
+    exec_records(path.map(|path| (path, args)).as_slice(), flags)
+}
+
+fn exec_records(records: &[(&str, &[&str])], flags: Option<&[&str]>) -> Vec<u8> {
+    let mut out = match flags {
+        None => b"\x0ea(sasbttttuii)\0".to_vec(),
+        Some(_) => b"\x0fa(sasasttttuii)\0".to_vec(),
+    };
     let mut data = Vec::new();
-    if let Some(path) = path {
+    for &(path, args) in records {
+        pad(&mut data, 8);
         text(&mut data, path);
         strings(&mut data, &[&[path][..], args].concat());
-        number(&mut data, 0);
+        if let Some(flags) = flags {
+            strings(&mut data, flags);
+        } else {
+            number(&mut data, 0);
+        }
         pad(&mut data, 8);
         data.extend([0; 44]);
     }
@@ -276,6 +307,8 @@ fn property(call: &Call) -> (&'static str, &str) {
         TRIM_UNITS[1],
         TIMER,
         SERVICE,
+        KEYRING_SERVICE,
+        PLOCATE_SERVICE,
         "task0.target",
     ]
     .into_iter()
@@ -284,7 +317,7 @@ fn property(call: &Call) -> (&'static str, &str) {
     let interface = match unit {
         MOUNT => "org.freedesktop.systemd1.Mount",
         TIMER => "org.freedesktop.systemd1.Timer",
-        SERVICE => "org.freedesktop.systemd1.Service",
+        SERVICE | KEYRING_SERVICE | PLOCATE_SERVICE => "org.freedesktop.systemd1.Service",
         _ => "",
     };
     let key = std::str::from_utf8(call.body.strip_suffix(&[0]).unwrap())
@@ -292,7 +325,26 @@ fn property(call: &Call) -> (&'static str, &str) {
         .rsplit('\0')
         .next()
         .unwrap();
-    let ty = if key.starts_with("Exec") || matches!(key, "Where" | "Options" | "Unit") {
+    let ty = if key.starts_with("Exec")
+        || matches!(
+            key,
+            "Where"
+                | "Options"
+                | "Unit"
+                | "PrivateDevices"
+                | "CapabilityBoundingSet"
+                | "NoNewPrivileges"
+                | "ProtectSystem"
+                | "DevicePolicy"
+                | "DeviceAllow"
+                | "BindPaths"
+                | "BindReadOnlyPaths"
+                | "RootDirectory"
+                | "RootImage"
+                | "InaccessiblePaths"
+                | "MountAPIVFS"
+                | "ReadWritePaths"
+        ) {
         interface
     } else {
         "org.freedesktop.systemd1.Unit"
@@ -463,6 +515,441 @@ fn shadow_integrity_check_is_one_literal_argument_on_the_canonical_start_only() 
         &["other", "-c", script],
     ] {
         assert!(check("shadow.service", "ExecStart", args).is_err());
+    }
+}
+
+#[test]
+fn arch_maintenance_commands_are_scoped_to_the_exact_service_and_start() {
+    for (unit, program) in [
+        (KEYRING_SERVICE, KEYRING_PROGRAM),
+        (PLOCATE_SERVICE, UPDATEDB_PROGRAM),
+    ] {
+        let check = |unit, key, argv: &[&str]| properties::timer_command(unit, key, program, argv);
+        assert_eq!(check(unit, "ExecStart", &[program]), Ok(()));
+        for (unit, key) in [
+            (SERVICE, "ExecStart"),
+            ("snapper-cleanup.service", "ExecStart"),
+            (unit, "ExecStop"),
+            (unit, "ExecStartPre"),
+        ] {
+            assert_eq!(check(unit, key, &[program]), Err(UNKNOWN));
+        }
+        assert_eq!(check(unit, "ExecStart", &["different-argv0"]), Err(UNKNOWN));
+        assert_eq!(check(unit, "ExecStart", &[program, ""]), Err(UNKNOWN));
+    }
+    assert_eq!(
+        properties::timer_command(
+            KEYRING_SERVICE,
+            "ExecStart",
+            KEYRING_PROGRAM,
+            &[KEYRING_PROGRAM, "--extra"],
+        ),
+        Err(UNKNOWN)
+    );
+}
+
+#[test]
+fn updatedb_accepts_only_the_scoped_prune_and_visibility_options() {
+    let check = |args: &[&str]| {
+        let argv = [&[UPDATEDB_PROGRAM][..], args].concat();
+        properties::timer_command(PLOCATE_SERVICE, "ExecStart", UPDATEDB_PROGRAM, &argv)
+    };
+    for args in [
+        &["--prune-bind-mounts=yes"][..],
+        &["--prune-bind-mounts", "no"],
+        &["--prune-bind-mounts", "yes", "--prunepaths=/tmp /var/tmp"],
+        &[
+            "--prunefs=nfs nfs4",
+            "--prunenames=.git",
+            "--require-visibility=0",
+        ],
+        &[
+            "--require-visibility=1",
+            "--require-visibility=yes",
+            "--require-visibility=no",
+        ],
+    ] {
+        assert_eq!(check(args), Ok(()), "{args:?}");
+    }
+    for args in [
+        &["--output=/tmp/x"][..],
+        &["-o", "/tmp/x"],
+        &["-U", "/tmp"],
+        &["--database-root=/tmp"],
+        &["-f", "nfs"],
+        &["--unknown"],
+        &["--"],
+        &["--prune-bind-mounts"],
+        &["--prune-bind-mounts", "--require-visibility=1"],
+        &["--prune-bind-mounts=1"],
+        &["--require-visibility", "yes"],
+        &["--require-visibility=2"],
+        &["--prunefs="],
+        &["--prunefs= "],
+        &["--prunenames=a\0b"],
+        &["--prunenames=a\u{85}b"],
+        &["--prunepaths=/tmp;true"],
+        &["--prunepaths=$HOME"],
+        &["--prune-bind-mounts=no --add-prunepaths=/.snapshots"],
+    ] {
+        assert_eq!(check(args), Err(UNKNOWN), "{args:?}");
+    }
+}
+
+fn bus_u64(value: u64) -> Vec<u8> {
+    let mut body = b"\x01t\0\0\0\0\0\0".to_vec();
+    body.extend(value.to_le_bytes());
+    body
+}
+
+fn struct_array(signature: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut body = vec![u8::try_from(signature.len()).unwrap()];
+    body.extend(signature);
+    body.push(0);
+    number(&mut body, data.len());
+    pad(&mut body, 8);
+    body.extend(data);
+    body
+}
+
+fn device_allow(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for &(path, permissions) in entries {
+        pad(&mut data, 8);
+        text(&mut data, path);
+        text(&mut data, permissions);
+    }
+    struct_array(b"a(ss)", &data)
+}
+
+fn bind_path(source: &str, destination: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    text(&mut data, source);
+    text(&mut data, destination);
+    number(&mut data, 0);
+    pad(&mut data, 8);
+    data.extend(0_u64.to_le_bytes());
+    struct_array(b"a(ssbt)", &data)
+}
+
+fn stock_isolation_property(key: &str) -> Option<Vec<u8>> {
+    Some(match key {
+        "DevicePolicy" => string("closed"),
+        "DeviceAllow" => device_allow(&[("char-rtc", "r")]),
+        "BindPaths" | "BindReadOnlyPaths" => struct_array(b"a(ssbt)", &[]),
+        "RootDirectory" | "RootImage" => string(""),
+        "InaccessiblePaths" => names(&[]),
+        "MountAPIVFS" => b"\x01b\0\0\0\0\0\0".to_vec(),
+        "ReadWritePaths" => names(&["/etc/pacman.d/gnupg"]),
+        _ => return None,
+    })
+}
+
+fn arch_confinement_over_bus(
+    unit: &str,
+    program: &str,
+    args: &[&str],
+    override_property: Option<(&str, Option<&[u8]>)>,
+) -> Result<()> {
+    arch_commands_over_bus(
+        unit,
+        program,
+        args,
+        ACTIVATION_KEYS,
+        override_property.as_slice(),
+    )
+}
+
+fn arch_commands_over_bus(
+    unit: &str,
+    program: &str,
+    args: &[&str],
+    keys: &[&str],
+    overrides: &[(&str, Option<&[u8]>)],
+) -> Result<()> {
+    let mut canonical = false;
+    over_bus(
+        Style::Broker,
+        |call| {
+            if call.member == "GetUnit" {
+                let mut request = Vec::new();
+                text(&mut request, unit);
+                assert_eq!(call.body, request);
+                assert_eq!(call.path, "/org/freedesktop/systemd1");
+                let mut object = Vec::new();
+                text(&mut object, &unit_object_path(unit));
+                canonical = true;
+                return Some(reply(Style::Broker, call, OWNER, CLIENT, "o", &object));
+            }
+            assert_eq!(call.member, "Get");
+            let (addressed_unit, key) = property(call);
+            assert_eq!(addressed_unit, unit);
+            assert!(keys.contains(&key) || canonical);
+            let value = match overrides.iter().find(|(name, _)| *name == key) {
+                Some((_, Some(body))) => body.to_vec(),
+                Some((_, None)) => return Some(error(call, OWNER, CLIENT)),
+                None => match key {
+                    "ExecStart" => exec_argv(Some(program), args),
+                    "ExecStartEx" => exec_variant(Some(program), args, Some(&[])),
+                    "PrivateDevices" | "NoNewPrivileges" => b"\x01b\0\0\x01\0\0\0".to_vec(),
+                    "ProtectSystem" => string("strict"),
+                    "CapabilityBoundingSet" => bus_u64(if unit == KEYRING_SERVICE { 0 } else { 5 }),
+                    key if keys.contains(&key) => exec_argv(None, &[]),
+                    _ => stock_isolation_property(key)
+                        .unwrap_or_else(|| panic!("unexpected property {key}")),
+                },
+            };
+            assert!(
+                unit == KEYRING_SERVICE
+                    || !matches!(key, "NoNewPrivileges" | "ProtectSystem" | "ReadWritePaths")
+            );
+            Some(reply(Style::Broker, call, OWNER, CLIENT, "v", &value))
+        },
+        |manager| {
+            let observed = manager.show(&keys.join(","), unit)?;
+            let props = fields(&observed)?;
+            let expected: Vec<_> = keys.iter().map(|&key| (key, props[key])).collect();
+            manager.verify_timer_commands(unit, &expected)
+        },
+    )
+}
+
+#[test]
+fn arch_maintenance_requires_typed_confinement_on_the_canonical_object() {
+    for (unit, program, args) in [
+        (KEYRING_SERVICE, KEYRING_PROGRAM, &[][..]),
+        (PLOCATE_SERVICE, UPDATEDB_PROGRAM, &[][..]),
+        (
+            PLOCATE_SERVICE,
+            UPDATEDB_PROGRAM,
+            &["--prune-bind-mounts=no", "--add-prunepaths=/.snapshots"][..],
+        ),
+    ] {
+        assert_eq!(arch_confinement_over_bus(unit, program, args, None), Ok(()));
+    }
+    let false_bool = b"\x01b\0\0\0\0\0\0";
+    let refuse = |unit, program, key, invalid: &[u8], wrong_type: &[u8]| {
+        let mut malformed = invalid.to_vec();
+        malformed.push(0);
+        for value in [None, Some(invalid), Some(wrong_type), Some(&malformed)] {
+            assert_eq!(
+                arch_confinement_over_bus(unit, program, &[], Some((key, value))),
+                Err(UNKNOWN),
+                "{unit} {key}"
+            );
+        }
+    };
+    for (unit, program, caps) in [
+        (KEYRING_SERVICE, KEYRING_PROGRAM, 1 << 40),
+        (PLOCATE_SERVICE, UPDATEDB_PROGRAM, 5 | (1 << 21)),
+    ] {
+        refuse(unit, program, "PrivateDevices", false_bool, &string("yes"));
+        refuse(
+            unit,
+            program,
+            "CapabilityBoundingSet",
+            &bus_u64(caps),
+            b"\x01u\0\0\0\0\0\0",
+        );
+    }
+    refuse(
+        KEYRING_SERVICE,
+        KEYRING_PROGRAM,
+        "NoNewPrivileges",
+        false_bool,
+        &string("yes"),
+    );
+    let mut object_path = string("strict");
+    object_path[1] = b'o';
+    refuse(
+        KEYRING_SERVICE,
+        KEYRING_PROGRAM,
+        "ProtectSystem",
+        &string("full"),
+        &object_path,
+    );
+}
+
+#[test]
+fn arch_maintenance_refuses_missing_prefixed_or_mismatched_extended_start() {
+    for (unit, program) in [
+        (KEYRING_SERVICE, KEYRING_PROGRAM),
+        (PLOCATE_SERVICE, UPDATEDB_PROGRAM),
+    ] {
+        for value in [
+            None,
+            Some(exec_variant(Some(program), &[], Some(&["privileged"]))),
+            Some(exec_variant(Some(program), &[], Some(&["no-setuid"]))),
+            Some(exec_variant(Some("/usr/bin/true"), &[], Some(&[]))),
+            Some(exec_argv(Some(program), &[])),
+        ] {
+            assert_eq!(
+                arch_confinement_over_bus(
+                    unit,
+                    program,
+                    &[],
+                    Some(("ExecStartEx", value.as_deref()))
+                ),
+                Err(UNKNOWN),
+                "{unit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arch_maintenance_requires_one_stock_start_and_no_hooks() {
+    let harmless = exec_argv(Some("/usr/bin/true"), &[]);
+    let privileged = exec_variant(Some("/usr/bin/true"), &[], Some(&["privileged"]));
+    for (unit, program) in [
+        (KEYRING_SERVICE, KEYRING_PROGRAM),
+        (PLOCATE_SERVICE, UPDATEDB_PROGRAM),
+    ] {
+        assert_eq!(
+            arch_commands_over_bus(unit, program, &[], STOP_KEYS, &[]),
+            Ok(())
+        );
+        assert_eq!(
+            arch_commands_over_bus(
+                unit,
+                program,
+                &[],
+                ACTIVATION_KEYS,
+                &[
+                    ("ExecStartPre", Some(&harmless)),
+                    ("ExecStartPreEx", Some(&privileged))
+                ],
+            ),
+            Err(UNKNOWN)
+        );
+        for keys in [ACTIVATION_KEYS, STOP_KEYS] {
+            for &key in keys {
+                assert_eq!(
+                    arch_commands_over_bus(unit, program, &[], keys, &[(key, Some(&harmless))]),
+                    Err(UNKNOWN),
+                    "{unit} {key}"
+                );
+            }
+        }
+        // Both arrays agree in each case. Only the required count rejects
+        // the empty array and two otherwise valid, unprefixed stock starts.
+        let duplicate = [(program, &[][..]); 2];
+        for records in [&[][..], &duplicate[..]] {
+            let legacy = exec_records(records, None);
+            let extended = exec_records(records, Some(&[]));
+            assert_eq!(
+                arch_commands_over_bus(
+                    unit,
+                    program,
+                    &[],
+                    ACTIVATION_KEYS,
+                    &[
+                        ("ExecStart", Some(&legacy)),
+                        ("ExecStartEx", Some(&extended))
+                    ],
+                ),
+                Err(UNKNOWN),
+                "{unit} with {} start records",
+                records.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn arch_maintenance_requires_stock_device_and_mount_isolation() {
+    for (unit, program) in [
+        (KEYRING_SERVICE, KEYRING_PROGRAM),
+        (PLOCATE_SERVICE, UPDATEDB_PROGRAM),
+    ] {
+        for (key, allowed) in [
+            ("DevicePolicy", string("strict")),
+            ("DeviceAllow", device_allow(&[])),
+            ("DeviceAllow", device_allow(&[("char-rtc", "r"); 2])),
+            ("InaccessiblePaths", names(&["/media"])),
+            ("MountAPIVFS", b"\x01b\0\0\x01\0\0\0".to_vec()),
+        ] {
+            assert_eq!(
+                arch_confinement_over_bus(unit, program, &[], Some((key, Some(&allowed)))),
+                Ok(()),
+                "{unit} {key}"
+            );
+        }
+        for (key, denied) in [
+            ("DevicePolicy", string("auto")),
+            (
+                "DeviceAllow",
+                device_allow(&[("block-example", "rw"), ("char-rtc", "r")]),
+            ),
+            ("DeviceAllow", device_allow(&[("char-rtc", "rw")])),
+            ("DeviceAllow", device_allow(&[("char-*", "r")])),
+            ("BindPaths", bind_path("/example", "/mnt")),
+            ("BindReadOnlyPaths", bind_path("/example", "/mnt")),
+            ("RootDirectory", string("/example")),
+            ("RootImage", string("/example.raw")),
+        ] {
+            assert_eq!(
+                arch_confinement_over_bus(unit, program, &[], Some((key, Some(&denied)))),
+                Err(UNKNOWN),
+                "{unit} {key}"
+            );
+        }
+    }
+    let key = "ReadWritePaths";
+    for extra in ["/", "/example"] {
+        let denied = names(&["/etc/pacman.d/gnupg", extra]);
+        assert_eq!(
+            arch_confinement_over_bus(
+                KEYRING_SERVICE,
+                KEYRING_PROGRAM,
+                &[],
+                Some((key, Some(&denied)))
+            ),
+            Err(UNKNOWN)
+        );
+    }
+    assert_eq!(
+        arch_confinement_over_bus(
+            KEYRING_SERVICE,
+            KEYRING_PROGRAM,
+            &[],
+            Some((key, Some(&names(&[]))))
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn arch_maintenance_refuses_missing_malformed_or_wrongly_typed_isolation_properties() {
+    for (unit, program) in [
+        (KEYRING_SERVICE, KEYRING_PROGRAM),
+        (PLOCATE_SERVICE, UPDATEDB_PROGRAM),
+    ] {
+        for key in [
+            "DevicePolicy",
+            "DeviceAllow",
+            "BindPaths",
+            "BindReadOnlyPaths",
+            "RootDirectory",
+            "RootImage",
+            "InaccessiblePaths",
+            "MountAPIVFS",
+            "ReadWritePaths",
+        ] {
+            if unit == PLOCATE_SERVICE && key == "ReadWritePaths" {
+                continue;
+            }
+            let mut malformed = stock_isolation_property(key).unwrap();
+            malformed.push(0);
+            let wrong_type = bus_u64(0);
+            for value in [None, Some(&malformed[..]), Some(&wrong_type[..])] {
+                assert_eq!(
+                    arch_confinement_over_bus(unit, program, &[], Some((key, value))),
+                    Err(UNKNOWN),
+                    "{unit} {key}"
+                );
+            }
+        }
     }
 }
 
@@ -662,19 +1149,7 @@ fn templates_follow_lookup_precedence_and_refuse_unsafe_roots() {
 
 #[test]
 fn every_activation_or_stop_command_must_match_its_typed_array() {
-    for keys in [
-        &["ExecStop", "ExecStopPost"][..],
-        &[
-            "ExecStart",
-            "ExecCondition",
-            "ExecStartPre",
-            "ExecStartPost",
-            "ExecReload",
-            "ExecReloadPost",
-            "ExecStop",
-            "ExecStopPost",
-        ][..],
-    ] {
+    for keys in [STOP_KEYS, ACTIVATION_KEYS] {
         let mut seen = Vec::new();
         let expected: Vec<_> = keys.iter().map(|&key| (key, "")).collect();
         over_bus(
