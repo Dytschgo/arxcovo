@@ -49,11 +49,12 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
   if (!payload || ![3, 9, 10, 12, 13].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
   const split = payload.total_count !== 3;
-  // The historical ten-job layout had macOS and no fence. Current PRs keep
-  // the fence and Windows archive jobs, but omit all three macOS entries.
-  const twoPlatformPR = kind === 'candidate' && payload.total_count === 10 &&
-    payload.jobs.some(job => job?.name === AUTHORITY_FENCE);
-  const platforms = twoPlatformPR ? ['ubuntu-latest', 'windows-latest'] : ['ubuntu-latest', 'windows-latest', 'macos-latest'];
+  // The historical ten-job layout had macOS and no fence. The current layout
+  // keeps the fence and Windows archive jobs but has no macOS entries on PRs or
+  // main (macOS runs advisory in ci-macos.yml), so the fence marks ten jobs as
+  // Ubuntu plus Windows only.
+  const twoPlatform = payload.total_count === 10 && payload.jobs.some(job => job?.name === AUTHORITY_FENCE);
+  const platforms = twoPlatform ? ['ubuntu-latest', 'windows-latest'] : ['ubuntu-latest', 'windows-latest', 'macos-latest'];
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';
     return platforms.map(os => {
@@ -63,8 +64,8 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     });
   }));
   const sharded = payload.total_count >= 10;
-  const archived = twoPlatformPR || payload.total_count >= 12;
-  const fenced = twoPlatformPR || payload.total_count === 13;
+  const archived = twoPlatform || payload.total_count >= 12;
+  const fenced = twoPlatform || payload.total_count === 13;
   if (sharded) {
     names.delete('rust (windows-latest)');
     for (const name of archived ? [...WINDOWS_SHARDS, WINDOWS_BUILD, WINDOWS_CHECKS] : WINDOWS_SHARDS) {

@@ -177,8 +177,8 @@ test('the sharded workflow can retry capacity failures only when Windows coverag
   }
 });
 
-test('PR and manual runs without macOS jobs never trigger a capacity retry', () => {
-  for (const event of ['pull_request', 'workflow_dispatch']) {
+test('PR, main-push and manual runs without macOS jobs never trigger a capacity retry', () => {
+  for (const event of ['pull_request', 'push', 'workflow_dispatch']) {
     const s = shardedSetup(true, 'skipped');
     if (event === 'pull_request') s.openPull();
     else s.run.event = event;

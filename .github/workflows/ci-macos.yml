@@ -1,0 +1,198 @@
+name: CI macOS advisory
+# Advisory only: not a required check, never gates ci.yml, verify or policy.
+# Hosted macOS capacity is scarce, so a leg may be cancelled while waiting for a runner.
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  rust_macos:
+    name: rust (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - name: Cache macOS Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-deps-v1
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Pure Unix experiment guards (no provisioning)
+        run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'
+      - name: Check the shipping credential observer offline
+        run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'
+      - name: Bounded fixed macOS absence observation
+        run: |
+          python3 -B -m unittest discover -s tools/ci -p 'test_observe_launchd_absence.py'
+          python3 -B tools/ci/observe_launchd_absence.py
+      - name: Check static acceptance observers with fake transports
+        run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'
+      - name: Check the open-minimal fixture responder without a guest
+        run: python -I -B -m unittest discover -s tools/acceptance/g3_fixture -v
+      - name: Pin Windows cluster quarantine scope
+        run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine*.py'
+      - name: Pin hosted guest PowerShell quarantine scope
+        run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'
+      - name: Check Sentinel installed-path preflight with offline fixtures
+        run: python -I -B -m unittest discover -s scripts -p 'test_sentinel_installed_paths.py'
+      - name: Check the Linux release build script with offline fixtures
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_release.py'
+      - name: Check the Linux writer manifest renderer with offline fixtures
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s scripts -p 'test_render_linux_writer_manifest.py'
+      - name: Check the Linux trace guest image builder with offline fixtures
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_trace_guest_image.py'
+      - name: Check static SQLite staging and reporter offline
+        env:
+          TMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci -p 'test_linux_static_sqlite.py'
+      - name: Check the Proof 3 entry verifier offline
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry.py'
+      - name: Check the Proof 3 entry lifecycle harness offline
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v
+      - name: Check the privileged B1 refusal harness offline
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/b1_refusals -p 'test_*.py' -v
+      - name: Verify pinned SQLite binding build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $env:TMP = Join-Path $proofRoot 'tmp'
+          $env:TEMP = $env:TMP
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          New-Item -ItemType Directory -Force -Path $proofRoot,$env:TMP | Out-Null
+          foreach ($name in @('TMP','TEMP','CARGO_HOME','CARGO_TARGET_DIR')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value.Contains("`n") -or $value.Contains("`r")) { throw 'Invalid build path' }
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$value"
+            Write-Output "$name=$value"
+          }
+          $metadata = Join-Path $proofRoot 'metadata.json'
+          $messages = Join-Path $proofRoot 'build-messages.jsonl'
+          python -I -B -m unittest discover -s scripts -p 'test_bound_sqlite_loader.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo metadata --locked --format-version 1 > $metadata
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --workspace --all-targets --locked --message-format=json > $messages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $metadata,$messages | Format-List
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preflight loader environment and lint Rust
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Read-only macOS stock-directory observations
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p arxd --locked --lib service::native::stock_directory_observations::fixed_system_directory_observations -- --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preflight loader environment and run workspace tests
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = @(Get-Command -Name python3 -CommandType Application -ErrorAction Stop)[0].Source
+          & $python -I -B -c "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
+          Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
+          cargo nextest run --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsLinux) {
+            $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+            $messages = Join-Path $proofRoot 'build-messages.jsonl'
+            $linkMessages = Join-Path $proofRoot 'arxd-build-messages.jsonl'
+            $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('/')
+            $arxd = Join-Path $targetDir 'debug/arxd'
+            $manifest = Join-Path $env:GITHUB_WORKSPACE 'crates/arxd/Cargo.toml'
+            cargo build --locked -p arxd --bin arxd --message-format=json-render-diagnostics > $linkMessages
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $ErrorActionPreference = 'Stop'
+            $linked = @(Get-Content -LiteralPath $linkMessages | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'arxd' -and ($_.target.kind -contains 'bin') -and $_.manifest_path -eq $manifest -and $_.executable })
+            if ($linked.Count -ne 1 -or $linked[0].executable -ne $arxd) { throw 'Invalid arxd compiler-artifact' }
+            $item = Get-Item -LiteralPath $arxd
+            if (($item.LinkType -and $item.LinkType -ne 'HardLink') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) { throw 'Invalid arxd artifact' }
+            $receipt = [ordered]@{
+              schema = 'arxcovo/r2-artifact/1'
+              head = $env:GITHUB_SHA
+              run = $env:GITHUB_RUN_ID
+              attempt = $env:GITHUB_RUN_ATTEMPT
+              target_dir = $targetDir
+              executable = $arxd
+              sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $arxd).Hash.ToLowerInvariant()
+              bytes = [int64]$item.Length
+              build_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $messages).Hash.ToLowerInvariant()
+              link_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $linkMessages).Hash.ToLowerInvariant()
+            }
+            $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
+          }
+      - name: Read-only service artifact checks
+        run: python -I scripts/test-service-artifacts.py
+  ui_macos:
+    name: ui (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - name: Install Chromium shell with platform dependencies
+        run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run smoke
+      - name: Electron smoke on Windows and macOS
+        run: npm run test:desktop
