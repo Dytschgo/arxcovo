@@ -1016,7 +1016,7 @@ fn shared_reader_past_cutoff_prevents_issue_and_prior_boot_release() {
                 // The SELECT takes SHARED, which permits BEGIN IMMEDIATE but blocks COMMIT and BEGIN EXCLUSIVE.
                 assert_eq!(anchors::get(&held, attempt).unwrap().is_some(), release);
                 locked.send(()).unwrap();
-                let cutoff = cutoff_rx.recv().unwrap();
+                let cutoff: Instant = cutoff_rx.recv().unwrap();
                 let busy_at = busy_rx
                     .recv_timeout(Duration::from_secs(2))
                     .expect("writer must hit SQLite lock contention before cutoff");
