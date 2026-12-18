@@ -148,7 +148,8 @@ No private key belongs in a template, command line, log or deployment record.
 | `identities.actor_leaf` | exactly `"actor/process"`: two fixed components beneath the manager's unit cgroup. Absolute paths, empty, `.` or `..` components, other leaves and the retired `actor_unit` field refuse |
 | `identities.roles` | exactly `qualifier, guest, storage, observer, watchdog`, each once |
 | `assets.{qemu,seabios,ovmf_code,bootstrap,b1_attestor}` | `{length > 0, sha256, verity_sha256}`; `b1_attestor` is the static `arxcovo-b1` image |
-| `assets.{qualifier_closure,guest_closure}` | 32-byte hex |
+| `assets.qualifier_closure` | 32-byte hex. Under the pinned `exe`-only closure rule it is the SHA-256 of the exact `usr/bin/qemu-system-x86_64` member of the pinned Arch QEMU package, so it equals `assets.qemu.sha256`. Compute it offline from that package. Storage custody refuses at P3 unless the two are equal. See the [ADR 0100 X06 addendum](../../../docs/adr/0100-linux-test-v1-composition-and-userspace-producers.md#x06-addendum-2026-12-18-installed-qualifier-contracts), contract 1 |
+| `assets.guest_closure` | 32-byte hex |
 | `assets.p0_manager` | `ManagerPin` with `sha256` equal to the measured release ELF and numeric `capability_bounding_set` 524293 (`0x80005`, CAP_CHOWN, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) |
 | `assets.writer_manager` | `ManagerPin` with the same ELF `sha256` and numeric `capability_bounding_set` 524292 (`0x80004`, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) |
 | `assets.publisher`, `guest.publisher` | The identical strict `PublisherPin` below. The installer copies the supplied assets pin into the standalone publisher's guest view |

@@ -2345,10 +2345,551 @@ privilege. No database handle, directory descriptor or key crosses the lane.
   published writer, so every later permit refuses. X06 holds that exclusion
   through the protected operation it permits. No new writer-helper message is
   needed.
-- `Media` role 7, `held_immutable(SeaBios)`: one read-only descriptor of the
-  held SeaBIOS file plus its `enrollment_generation`, within the existing
-  `MAX_FDS = 6`. W7-A2 adds `QualifierCustody::held_seabios` together with its
-  production caller. That method rechecks the writer and the held assets, then
-  returns a fresh read-only descriptor of the held inode.
+- **Option B asset response (clarified 2026-12-18; replaces the former
+  `Media` role 7 `SeaBios`).** One dedicated atomic qualifier asset response
+  on this existing lane carries three read-only descriptors (QEMU, SeaBIOS
+  and bootstrap) plus authenticated metadata (`bootstrap_closure`,
+  `qemu_closure`, `enrollment_generation` and `distribution`), within
+  `3 <= MAX_FDS = 6`, bound to the active service-issued qualifier plan and
+  the held stage pins. `Media` role 7 is dropped so SeaBIOS has a single path,
+  `GuestCall`, `Media` roles 1 and 4 and `Produce` kind 10 stay untouched, and
+  the response refuses with no active plan, a stage-pin mismatch or a
+  generation mismatch ([2026-12-18 X06 addendum](#x06-addendum-2026-12-18-installed-qualifier-contracts), contract 0).
 - `reconcile_anchors` and `release_anchors`, executed by the service's
   custody authority.
+
+## X06 addendum (2026-12-18): installed qualifier contracts
+
+> **Owner decision (2026-12-18).** The owner approved Option 1: one addendum
+> settles the seven X06 (`ActorQualifier`) contracts below and the Option B
+> clarification. It is the last batched expansion before the X06 Rust
+> implementation PR. These invariants do not change:
+>
+> - No new daemon privilege, grant or socket.
+>   `packaging/linux/50-arxcovo-standard-rights.conf` is unchanged.
+> - No database handle, database directory, socket, writer-mount descriptor or
+>   key crosses to the actor. `MAX_FDS = 6`.
+> - `GuestCall`, `Media` roles 1 and 4, and `Produce` kind 10 are untouched.
+
+Source locations refer to `8e859ba2a`. Rust paths are relative to
+`crates/arxd/src`. [ADR 0099](0099-installing-owner-linux-test-custody.md#x06-addendum-2026-12-18)
+carries the matching cross-reference. Every path below is **unverified on real
+hardware** until Sentinel runs it.
+
+At X06, `QualifierCustody` (`vm/linux_installed/qualifier.rs:438`) has
+exactly these methods, each with its production caller:
+
+| Method | Contract |
+|---|---|
+| `journal_permit(directory)`, `plan()` | Unchanged (Decision 2, X05). `plan()` also records the minted plan as the active plan (contract 0). |
+| `writer_permit()` | X05 `permit`, answered under the turnover guard (contract 3). |
+| `turnover_guard()` | Contract 3. |
+| `qualifier_assets(attempt)` | Contract 0. It replaces the X05 `held_seabios`. |
+| `reconcile_anchors(original, current, plan)`, `release_anchors(original, current, plan)` | Contract 4. |
+
+Nested actor requests made while one `QualifierStep` is served are answered
+by a new qualifier step server. It implements `JournalServer`
+(`vm/linux_installed.rs:119`), and `RemoteQualifierHost` passes it to
+`ActorRpc::call` in place of today's `None` (`qualifier.rs:131`). It runs on
+the same service thread as the outer call, under the outer frame's scope and
+deadline, exactly as `ActorSession::call` serves nested `Journal` and `Media`
+frames (`service/linux_test_installed/session.rs:281-350`). It answers only
+when the outer verb is `QualifierStep`. Byte-only requests (`permit`,
+`reconcile`, `release`) use nested `Verb::Journal`. The asset response uses
+nested `Verb::Media` and `Verb::MediaReply`, whose existing rule is that an
+empty body with no rights is the sole refusal. The guest records server and
+`media::Role` never see these requests.
+
+### 0. Option B asset transport
+
+`ActorQualifier::assets(&Plan)` (`vm/linux_kvm_paused/native/installed/provider.rs:362`)
+sends one nested `Media` request naming the step's attempt. The service answers
+with one `MediaReply` that carries exactly three `SCM_RIGHTS` descriptors in
+this fixed order: QEMU, SeaBIOS, bootstrap. Its JSON body (`deny_unknown_fields`)
+holds:
+
+- `attempt`;
+- `bootstrap_closure = assets.bootstrap.sha256` and
+  `qemu_closure = assets.qualifier_closure` (contract 1);
+- `enrollment_generation = HostRecord.enrollment_generation`;
+- `distribution`, the service's authenticated `EnrolledLinuxDistribution`;
+- `bootstrap_length` and `bootstrap_verity_sha256` from `assets.bootstrap`.
+  `Plan` pins only QEMU and SeaBIOS, and `pin_assets`
+  (`vm/linux_kvm_paused/native.rs:746-760`) verifies the bootstrap's size,
+  full SHA-256 and fs-verity digest. This is the bootstrap descriptor's own
+  pin, not a new stage field.
+
+The actor builds `AssetEnrollment` (`native.rs:127`) from that one reply.
+`runtime_generation = firmware_generation = enrollment_generation`. The
+existing `pin_assets` checks then run unchanged. There is no second request
+and no partial answer.
+
+`custody.qualifier()` also holds `guest.leaves.bootstrap` beneath the verified
+`guest.asset_anchor`, by the X05 rules for the QEMU and SeaBIOS leaves: no
+symlinks, no mount crossing, a single-link regular file, and the size, full
+SHA-256 and fs-verity digest of `assets.bootstrap`. Every `plan()` and every
+asset response rechecks all three leaves. `QualifierPins` gains the existing
+`assets.bootstrap`, `assets.qualifier_closure` and `distribution`. No stage
+field is added.
+
+Under the guard of contract 3, the service answers in this order. Any failed
+step returns the empty refusal and sends no descriptor.
+
+1. **Active plan.** `plan()` records the plan it mints as the custody's single
+   active plan. The `QualifierInputs` run clears it when
+   `InstalledQualification::qualify` returns, whether it succeeds or not.
+   Refuse when there is no active plan, or when its `attempt` differs from the
+   request or from the step's attempt (contract 2).
+2. **Stage pins.** Run `HeldAssets::recheck()`. Require the held QEMU and
+   SeaBIOS `(st_dev, st_ino)` to equal `plan.qemu.file` and `plan.bios.file`,
+   and the held bootstrap to equal its hold-time identity. Refuse on any
+   mismatch.
+3. **Generations.** Require `plan.runtime_generation`,
+   `plan.firmware_generation` and `plan.worker_generation` to equal the staged
+   `enrollment_generation`. Refuse on any mismatch.
+4. **Anchor row.** Commit the `issued` anchor row (contract 4) in one immediate
+   VmStore transaction before any descriptor leaves the service.
+5. **Send.** Open a fresh read-only open file description of each held inode by
+   reopening through the held descriptor, then `fstat` it against the held
+   `(st_dev, st_ino)`. Never use a `dup` that shares the held offset. Deliver
+   the reply once. A partial send is never retried.
+
+### 1. Loaded executable closures: `exe` only (pinned rule)
+
+**Rule.** A child's `loaded_closure` is the SHA-256 of the bytes read from its
+`/proc/<pid>/exe`, opened `O_RDONLY` beneath the child's held procfs directory.
+The rule requires three things:
+
+- Before reading, `object_id` of that descriptor equals `birth.image()`
+  `(device, inode, mount)`.
+- The read stops at `IMAGE_MAX = 512 MiB`. A copy of `IMAGE_MAX + 1` bytes
+  refuses `Stale`.
+- The digest is over the whole file from offset 0.
+
+This is `ActorQualifier::image_digest` (`provider.rs:181-206`) as it stands, so X06 keeps
+it unchanged. `NativeQualifierHost::workload` (`native.rs:422-467`) also
+requires `birth.image()` to equal the `object_id` of the held, fs-verity-measured
+asset descriptor. It requires the digest to equal:
+
+- `bootstrap_closure = assets.bootstrap.sha256` in `BeforeReady` and
+  `AfterReady`. The bootstrap is a static musl image, so its executable is its
+  whole loaded image;
+- `qemu_closure = assets.qualifier_closure` in `Qemu`.
+
+**Offline value.** S6-08 sets `assets.qualifier_closure` to the lowercase hex
+SHA-256 of the exact `usr/bin/qemu-system-x86_64` member of the pinned Arch
+QEMU package, the same bytes staged as the held QEMU leaf. It is therefore
+byte-equal to `assets.qemu.sha256` and computable offline with no runtime
+input. `custody.qualifier()` refuses at hold, and TEST stays closed at P3,
+unless `assets.qualifier_closure == assets.qemu.sha256` and
+`assets.bootstrap.sha256` is nonzero. No stage field is added.
+[`stage-manifest.md`](../../packaging/linux/test-private/stage-manifest.md#linux-test-hostjson)
+records the equality.
+
+**Trust boundary.** The rule does not hash shared libraries, the dynamic
+loader, QEMU modules or data files other than SeaBIOS at run time. Those come
+from the root-owned, read-only pinned host package install (`/usr/lib`,
+`/usr/share/qemu`). The service already runs with `ProtectSystem=full`. The
+bootstrap execs QEMU with an empty environment (`handoff::reviewed` requires
+`envp.is_empty()`), so `LD_PRELOAD` and `LD_LIBRARY_PATH` cannot redirect the
+loader. NoNewPrivs is set. A root compromise that replaces those files is
+outside v1's threat model, the same boundary ADR 0101 accepts for system
+glibc and NSS ([ADR 0101 account lookup](0101-limited-root-service-handshake.md#owner-decision-2026-12-12-d2-2-account-lookup-option-a), rejected option 1B).
+For v1 this narrows ADR 0095's proof of the approved "loader, libraries,
+modules, and ancillary firmware" to that boundary. SeaBIOS remains
+independently witnessed (contract 7).
+
+**Rejected alternatives:**
+
+- Hashing each mapping through `/proc/<pid>/map_files` needs
+  `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN`. The actor's bounding set is
+  empty, and `arxd.service`'s bounding set is only `CAP_SETUID CAP_SETGID
+  CAP_CHOWN CAP_SETPCAP`. Granting either is a new privilege.
+- Reopening the paths listed in `/proc/<pid>/maps` is a time-of-check to
+  time-of-use read of a name that can change after mapping. It also resolves
+  in `arxd`'s private mount namespace rather than the child's.
+- Either per-mapping digest depends on the loader's run-time choices
+  (`ld.so.cache`, module loading, `dlopen`), so S6-08 could not compute it
+  deterministically offline.
+
+### 2. Attempt-bound `OperationContext` for `QualifierStep`
+
+Issuer exchanges (`ChannelLink::begin`, `service/linux_test_installed/peer/registered.rs:492`)
+require an entered `OperationContext` when a registered link is published.
+Today `ActorQualifierBridge::handle` (`qualifier.rs:491`) enters none. The
+first issuer read, `attest_scope` through `InstalledIssuer::scope`, would
+therefore refuse and retire the channel.
+
+**Service issues the attempt.** The `QualifierStep` body becomes
+`QStep { attempt: AttemptId, call: QCall }` (`deny_unknown_fields`).
+`RemoteQualifierHost` holds the attempt it is driving:
+
+- `plan.attempt`, set before `Supervisor::start(plan, ..)` and kept through
+  the gate's `Qualified` call;
+- the record's `plan.attempt`, set before each `Supervisor::replay(id)`
+  (contract 4).
+
+The host clears it afterwards. With no attempt set, `q()` sends nothing and
+returns `None`, the existing conservative answer.
+
+**Actor enters it.** `ActorQualifierBridge::handle` takes the frame:
+
+1. It parses `QStep`. It requires a nonzero `attempt`. It also requires
+   `attempt` to equal every attempt the `QCall` itself names: the `Pin`,
+   `Reconcile` or `Release` plan's `attempt`, `WorkerBinding.attempt`,
+   `ProcessKey.attempt`, or a bare `AttemptId`. A mismatch answers
+   `QReply::Fail(Invalid)` before any context or effect.
+2. It builds the context with the existing
+   `use_time::operation(request = attempt.0, attempt = attempt.0, cutoff)`
+   (`peer/use_time.rs:45-74`). The result is
+   `OperationBinding { registration: facts.launch_id, generation:
+   facts.generation, request: attempt, attempt, purpose: Purpose::Operation,
+   issuer: link.issuer_view() }`. The service chooses only the attempt. The
+   registration, generation and issuer view come from the actor's own
+   published link and channel pin, as for guest operations
+   (`vm/linux_test_live/native.rs:97-101`).
+3. `cutoff` is the frame's `deadline_mono_ms` mapped onto the actor's
+   `Instant`, capped at receipt plus `NESTED` (5 s). It is never later than
+   the service's wait for the reply.
+4. It enters the context (`OperationContext::enter`) for the synchronous
+   `serve` call. The `ScopeGuard` drops on return or unwind and restores the
+   previous state, which is none on the dispatcher thread.
+
+**Lifetime.** There is one context per frame. Its binding is identical for
+every step of one attempt, from `Attest` through `Qualified` or `Release`, so
+attestation and all later issuer reads are attributed to that attempt.
+Contexts are per frame because `begin` lowers a context's shared cutoff to
+`min(enclosing, entry + 2 s)`. A context spanning several steps would expire
+two seconds after its first exchange.
+
+**Failure.** Every `QCall` is served inside an entered context, so the
+missing-context refusal in `PendingExchange::admit` (`registered.rs:519-546`) is no longer
+reachable from this path. These cases still refuse there, and retire the
+channel as today:
+
+- a malformed binding, such as an unpinned issuer view, which `check` reports
+  as `Cancelled`;
+- a registration or generation mismatch;
+- a revoked, cancelled or expired context.
+
+A failed `enter` (`ScopeFault::Replaced`) answers `Fail(Invalid)` with no
+exchange. Without a published link, `operation()` returns `None`. Production
+then answers `Fail(Invalid)`. Only `#[cfg(test)]` socket-only channels serve
+without a context, as `ChannelLink::bind` already permits.
+
+### 3. Writer exclusion: `QualifierTurnoverGuard`
+
+**Gate.** `WriterPublication` (`vm/linux_storage/native/installed/custody/session.rs:87`)
+gains a turnover gate: a `Mutex` over `{ readers: u32, turning: bool }` with a
+`Condvar`.
+
+- **Shared side.** `PublishedWriter::qualifier_shared()` never waits. It
+  refuses `GateClosed` while `turning` is set. Otherwise it increments
+  `readers`. Drop decrements it and notifies.
+- **Exclusive side.** Only the custody thread takes it, through
+  `PublishedWriter::turn(by)`. It sets `turning`, so new shared acquisitions
+  refuse from then on, and waits with `wait_timeout_while(readers > 0)` until
+  `by`. On timeout it clears `turning`, notifies and refuses `UNCONFIRMED`
+  with no publication change.
+- **Exclusive span.** The custody thread takes the exclusive side before every
+  `withdraw` (`session/requests.rs:278`, `:397`;
+  `session/qualification.rs:453`, `:563`) and before the failed-writer
+  `set(None)` (`requests.rs:250`, `qualification.rs:459`). It holds it until
+  the successor's `set(Some(..))`, or the retirement, completes, on error paths
+  too. The P1 bootstrap `set` precedes P3, and so precedes any guard. It takes
+  the exclusive side immediately before that `set`. `fence()`, an atomic
+  revocation, is not a turnover and is not gated.
+
+**Guard.** `QualifierCustody::turnover_guard()` takes the shared side and then
+runs `current_writer()` (`custody.rs:268-276`). It returns
+`QualifierTurnoverGuard { shared, binding: WriterBinding }`. The first step of
+an attempt records that `binding`. Every later step of the same attempt
+requires an equal binding (identity, epoch, journal and boot). A different
+one, or an unavailable shared side, is a writer turnover and refuses
+`GateClosed`.
+
+**Scope.** `RemoteQualifierHost::q` takes the guard before writing the frame
+and holds it across the entire `ActorRpc::call`, including every nested
+request served on that thread. After the reply arrives, and before it
+returns it, the service rechecks the guard. `current_writer()` must pass
+again and `PublishedWriter::get()` must still equal the guard's binding. A
+failed recheck discards the reply and returns `None`, the conservative
+answer. Supervisor journal writes still pass
+`CustodyPermit::journal_permit` (unchanged). So the service rechecks the
+current writer before any step result is committed.
+
+**Actor permit.** `ActorQualifier::permit()` (`provider.rs:245-247`) sends the
+X05 nested `permit` request. The qualifier step server answers with
+`writer_permit()`. It runs the X05 snapshot checks and also requires the held
+guard's binding to equal `PublishedWriter::get()`. A refusal maps to
+`AdmissionRefusal::GateClosed` on the actor. `ControlFence::Permit<'a>` stays
+`()`. The actor's permit carries no database handle, connection, lock guard
+or descriptor.
+
+**Lock ordering.** The custody thread acquires in this order:
+
+1. `storage_admission`;
+2. the exclusive turnover side;
+3. `WriterPublication.current`, the VmStore connection and any
+   `hold_authority` or admission-sample checkpoint, as those paths take them
+   today.
+
+It never requests the exclusive side while it holds `current`, a VmStore
+connection or transaction, or a checkpoint.
+
+While it holds the shared side, the guard holder takes only these locks,
+each released before return:
+
+- `current`, inside `get()`;
+- read-only VmStore transactions;
+- the anchor transactions of contracts 0 and 4.
+
+It never takes `storage_admission`, the exclusive side or a checkpoint. The
+shared side never blocks, and the one blocking wait, for the exclusive side,
+is bounded by `by` and is never made while holding a lock the shared holder
+needs. No cycle is possible.
+
+### 4. Durable anchor store and P3 qualifier recovery
+
+**Schema.** The next VmStore schema version (25 at `8e859ba2a`) adds
+`MIGRATE_V25` beside `MIGRATE_V24` in `store/vm/linux_test/qualification.rs`.
+It also adds a matching `#[cfg(test)] DROP_V25`, and `VM_SCHEMA_VERSION`
+moves to 25. The migration runs in the existing upgrade transaction and
+follows the V24 conventions: `STRICT, WITHOUT ROWID`, nonzero fixed-length
+`BLOB` checks, and `INTEGER` device and inode columns written through
+`i64::try_from`. An overflow refuses and writes no row.
+
+```sql
+CREATE TABLE linux_test_qualifier_anchor_v1 (
+    attempt BLOB PRIMARY KEY CHECK (length(attempt)=16 AND attempt<>zeroblob(16)),
+    host BLOB NOT NULL CHECK (length(host)=16 AND host<>zeroblob(16)),
+    boot BLOB NOT NULL CHECK (length(boot)=16 AND boot<>zeroblob(16)),
+    invocation BLOB NOT NULL CHECK (length(invocation)=16 AND invocation<>zeroblob(16)),
+    claim BLOB NOT NULL CHECK (length(claim)=16 AND claim<>zeroblob(16)),
+    challenge BLOB NOT NULL UNIQUE CHECK (length(challenge)=16 AND challenge<>zeroblob(16)),
+    worker_generation INTEGER NOT NULL CHECK (worker_generation>0),
+    qemu_device INTEGER NOT NULL CHECK (qemu_device>=0),
+    qemu_inode INTEGER NOT NULL CHECK (qemu_inode>0),
+    bios_device INTEGER NOT NULL CHECK (bios_device>=0),
+    bios_inode INTEGER NOT NULL CHECK (bios_inode>0),
+    bootstrap_device INTEGER NOT NULL CHECK (bootstrap_device>=0),
+    bootstrap_inode INTEGER NOT NULL CHECK (bootstrap_inode>0),
+    peer_registration BLOB NOT NULL CHECK (length(peer_registration)=16 AND peer_registration<>zeroblob(16)),
+    peer_generation INTEGER NOT NULL CHECK (peer_generation>0),
+    writer_journal BLOB NOT NULL CHECK (length(writer_journal)=32 AND writer_journal<>zeroblob(32)),
+    writer_binding BLOB NOT NULL CHECK (length(writer_binding)=32 AND writer_binding<>zeroblob(32)),
+    writer_epoch INTEGER NOT NULL CHECK (writer_epoch>0),
+    state TEXT NOT NULL CHECK (state IN ('issued','released')),
+    released_boot BLOB CHECK (released_boot IS NULL
+        OR (length(released_boot)=16 AND released_boot<>zeroblob(16))),
+    CHECK ((state='released') = (released_boot IS NOT NULL))
+) STRICT, WITHOUT ROWID;
+
+CREATE UNIQUE INDEX linux_test_qualifier_anchor_outstanding
+    ON linux_test_qualifier_anchor_v1 ((1)) WHERE state='issued';
+```
+
+The row holds `(attempt, boot, state)` plus the exact identity that
+`recover_new_boot` (`vm/linux_kvm_worker/recovery.rs:928-960`) passes to
+`reconcile_holds` and `release_holds`:
+
+- from the original `Scope`: `host`, `boot` and `invocation`;
+- from the `Plan`: `attempt`, `claim`, `challenge` and `worker_generation`;
+- the asset anchors: the QEMU, SeaBIOS and bootstrap `(st_dev, st_ino)`;
+- the peer anchor: the receiving actor's registration `launch_id` and
+  `generation`;
+- the issuing writer's journal, binding and epoch.
+
+The outstanding index admits one `issued` row. This matches the journal
+capacity, which admits one charged attempt. Only the service's custody
+authority opens these transactions. No handle crosses to the actor.
+
+**`reconcile_anchors(original, current, plan)`.** The actor provider's
+`reconcile_anchors` (`provider.rs:427`) forwards one nested `reconcile` request
+under its outer `Reconcile` step. The service executes it under the guard:
+
+1. **Identity.** `current.valid()` and `current.host == original.host`. Any
+   existing row must equal `original` and `plan` in every identity column.
+   A mismatch refuses.
+2. **Absence.** Durable absence holds when one of these is true:
+   - No row exists. The row commits before any descriptor is sent, so this
+     proves that none was issued.
+   - The row is `released` (idempotent).
+   - The row is `issued` and `row.boot != current.boot`. The prior boot's
+     processes, and every descriptor they held, no longer exist.
+   - The row is `issued`, on the same boot, and either:
+     - the actor answering this step is the row's peer
+       `(peer_registration, peer_generation)` and reports no held asset slot
+       for `plan.attempt`; or
+     - that peer is no longer the live registration, so its process ended
+       and the kernel closed its descriptors.
+3. **Otherwise refuse.** Every other case is ambiguous persistence and refuses
+   with no write.
+
+**`release_anchors(original, current, plan)`.** The actor's `release_holds` path
+first drops its `Assets` slot for the attempt, which closes its descriptors,
+and then forwards `release`. The service rechecks every `reconcile_anchors`
+condition. In one immediate VmStore transaction it then sets
+`state='released'` and `released_boot = current.boot`. An already released row
+or an absent row succeeds with no write. No helper or actor call happens
+inside the transaction.
+
+**Order against the charge.** Across a reboot, `recover_new_boot` calls
+`reconcile_holds` before it commits `boot_release_intent`, and
+`release_holds` before it commits `RecoveredRelease`, which releases the
+charge. Persistent absence of the prior boot's exact anchors is therefore
+confirmed and marked before that charge is released. On the original boot,
+the existing housekeeping retries `release_holds` after the terminal commit.
+This addendum does not change when the supervisor commits a terminal or
+clears a charge.
+
+**P3 replay and housekeeping.** Installed P3 recovery runs once these
+conditions hold:
+
+- P3 steps 1–4 have succeeded;
+- the actor's issuer-ready acknowledgment has been accepted ([ADR 0101](0101-limited-root-service-handshake.md#ordering-service-readiness-and-test-admission),
+  ordering step 4);
+- TEST publication, tool registration and dispatch have not yet happened.
+
+It then runs these steps:
+
+1. Open `InstalledQualification` over the held `linux-test-qualifier` journal
+   with `CustodyPermit` and capacity `qualifier_capacity()`.
+2. If `open_attempt()` is `Some(id)`, call `replay(id)`.
+3. Starting from `after = None`, call `next_housekeeping(after)`. For each
+   returned `id`, call `replay(id)` once and set `after = Some(id)`. Stop at
+   `None`.
+
+The qualify budget bounds the whole run. Each replay runs with
+`RemoteQualifierHost` bound to that `id` (contract 2). A `Quarantined` receipt
+is a resolved outcome. A later `qualify` then refuses for capacity, as today.
+Any `Err`, or `Ok(None)` for an unresolved attempt, fails this readiness step:
+provisional state retires and TEST stays closed, as for a failed P3. The next
+activation retries.
+
+### 5. QMP runtime driving
+
+The actor's dispatcher is synchronous. The observer that `handoff_qmp` spawns
+(`native.rs:1094-1105`) runs on the actor's existing `current_thread` runtime
+(`service/linux_test_installed/actor.rs:666-669`). A `current_thread` runtime
+runs tasks only inside `block_on`, and no qualifier path drives it today. The
+observer therefore never progresses.
+
+`ActorQualifierBridge::handle` now takes the dispatcher's
+`&tokio::runtime::Runtime`, as `ActorGuest::handle` already does. Before it
+answers `QCall::Report` or `QCall::WorkerAlive`, it calls
+`runtime.block_on(tokio::time::sleep(slice))`. `slice` is the smaller of
+`STEP_POLL` (20 ms) and the time left before the context cutoff. Then it
+evaluates the call as today, so the observer progresses within the step
+deadline. It adds no thread, no second runtime and no change to the
+observer's own `after(ms)` deadline.
+
+### 6. Watchdog attribution
+
+`watch_leaf` (`provider.rs:127-146`) currently writes `cgroup.kill` blindly
+at the deadline. Under X06:
+
+- **Attribution slot.** `arm_watchdog` creates a slot keyed by
+  `WorkerBinding.attempt`. Right after `clone3` returns the child, and before
+  `Go`, the native host publishes into it a duplicate of the original
+  `CLONE_PIDFD` and the child's `ProcessKey`. The watchdog also shares the
+  leaf's sticky `foreign` flag.
+- **Deadline sequence.** At the deadline the watchdog does the following:
+  1. **Empty slot.** No birth is attributable. Run
+     `members_fd(leaf, foreign, None)` (`native/leaf.rs:506`). Any member,
+     descendant or read error latches `foreign`. Never write `cgroup.kill`.
+  2. **`Members::Exact`.** `members_fd(leaf, foreign, Some(key.pid))` reports
+     exactly the original PID in `cgroup.procs` with `nr_descendants 0`.
+     Confirm the held pidfd is live and the PID's start time equals
+     `key.start_ticks`. Run `members_fd` again. Only if it is still `Exact`
+     and `foreign` is unset, write `1` to the held leaf's `cgroup.kill`.
+  3. **Any other result.** This covers `Members::Foreign`, `Members::Empty`
+     with the original live, descendants, an unreadable fact, or a failed
+     identity or recheck. Do **not** write `cgroup.kill`. Latch `foreign`,
+     which closes release gates and quarantines the leaf (ADR 0099). Send
+     `SIGKILL` to the original only with
+     `pidfd_send_signal(original pidfd, SIGKILL)`, ignoring `ESRCH`. This
+     matches `contain_child` (`native.rs:681-685`) and `kill_leaf`
+     (`native.rs:1133-1194`).
+  4. **`Members::Empty` with the original gone.** Do nothing.
+- **Signal rule.** The watchdog never signals by PID and never signals a
+  process other than the original.
+
+**Crash survival.** The watchdog is a thread of the actor, so it dies with
+the actor. The doc comment on `arm_watchdog` (`native.rs:98-106`) is
+reconciled as follows:
+
+- **Containment.** After an actor crash, the manager stops the unit whose
+  cgroup subtree holds the actor and its delegated qualifier leaf. systemd
+  then kills that whole subtree.
+- **Service.** The service never had kill authority. It enforces the step
+  deadline: an RPC unanswered by `NESTED` gives the conservative answer, and
+  `InstalledQualification::qualify` refuses at its cutoff. The service keeps
+  the attempt journaled and charged until contract 4 reconciles it.
+
+This adds no privileged watchdog helper, unit or grant.
+
+### 7. BIOS consumption witness: `ObjectId` plus QMP `prelaunch`
+
+**Why the current check fails.** `consumed_bios` (`provider.rs:208-239`)
+waits for `fdinfo/3` `pos` to reach EOF. On Linux, QEMU's
+`open("/proc/self/fd/3")` for `-bios` creates a new open file description at
+offset 0. Fd 3's own offset never moves, so the check stays `Pending`.
+
+**Replacement.** X06 removes the `fdinfo/3` read and `Bios::Pending`. For the
+QEMU image, `consumed_bios` is `Some(birth.object("fd/3"))`. This is the
+`O_PATH` `ObjectId`, which must be a regular file. The supervisor's existing
+checks (`native.rs:452-458`) require it to equal `stdio.bios`. That is the
+`ObjectId` of the held SeaBIOS descriptor installed as fd 3, whose device,
+inode, mount, size, full SHA-256 and fs-verity digest `PinnedAssets::verify_held`
+measured. They require it in both `exec_before` and `exec_after`.
+
+**Consumption.** Consumption is witnessed by the QMP observer's `prelaunch`
+result (`observe_prelaunch`, `vm/linux_kvm_worker.rs:433-450`). It covers the
+handshake, `query-status` reporting `running: false` and `status: "prelaunch"`,
+and KVM present and enabled. The witness is the conjunction that
+`linux_kvm_worker.rs:1025-1040` already forms before `Cause::Witness`:
+
+1. fd 3's identity before the QMP handoff;
+2. an `Ok` `prelaunch` report;
+3. the same process and fd 3 identity after the report.
+
+**Assumption to prove.** The rule relies on QEMU answering in-band QMP only
+after machine initialization, which loads `-bios /proc/self/fd/3` or exits.
+This is behavior of the pinned QEMU build. It is **unverified on real
+hardware**.
+
+The Sentinel dress rehearsal must prove the witness with the pinned QEMU and
+SeaBIOS:
+
+- the positive qualifier path;
+- a direct run of the pinned QEMU with the reviewed `KVM_PAUSED_ARGS` and an
+  empty regular file on fd 3. It must exit before any `prelaunch` reply.
+
+If the rehearsal fails either case, stop and send the owner a memo. Do not
+weaken the check: no `fdinfo` offset, mapping scan or `prelaunch` reply without
+the fd 3 identity may substitute.
+
+### X06 implementation PR
+
+The X06 PR also carries the already-scoped fixes:
+
+- **Deadline equality.** Exact deadline equality across `Clone`, `Go` and
+  `Qmp`, which today each compute `after(ms)` afresh (`qualifier.rs:498-500`, `:524-546`;
+  `native.rs:1086`).
+- **cgroup v2 `"max"`.** Fresh parsing of `"max"` in `memory.max` and
+  `pids.max` (`provider.rs:80-86`, `:310`, `:352`).
+
+It needs these tests:
+
+- the four production-constructor integration tests;
+- regressions for contract 5 (the observer report arrives within the step
+  deadline) and contract 7 (fd 3 identity plus `prelaunch`, with no `fdinfo`);
+- refusal tests for contract 3 (writer turnover returns `GateClosed`) and
+  contract 6 (a foreign cgroup member means no `cgroup.kill` write);
+- Option B refusal tests: no active plan, stage-pin mismatch and generation
+  mismatch.
+
+Hosted CI can verify parsing, ordering, refusal mapping, the schema and the
+fences only. Every kernel, KVM, QEMU and Sentinel path above stays
+**unverified on real hardware**.
