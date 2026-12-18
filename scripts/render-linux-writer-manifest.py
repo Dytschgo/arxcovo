@@ -211,6 +211,8 @@ def check_host(host, workspace):
     require(assets["p0_manager"]["sha256"] == assets["writer_manager"]["sha256"]
             and assets["launch_closure"] == launch_closure(assets),
             "manager image mismatch")
+    require(assets["qualifier_closure"] == assets["qemu"]["sha256"],
+            "qualifier_closure mismatch")
     pub = assets["publisher"]
     require(pub == guest["publisher"] and len(pub["agents"]) <= 32
             and len(guest["launcher_argv"]) <= 16, "invalid guest pins")
