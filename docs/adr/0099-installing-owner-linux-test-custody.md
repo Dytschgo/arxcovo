@@ -185,39 +185,69 @@ The `fdinfo` offset is not evidence. The Sentinel dress rehearsal must prove
 this witness. If it fails, work stops and goes to the owner as a memo. The
 check is not weakened.
 
-**Watchdog.** The watchdog writes `cgroup.kill` only when both hold, rechecked
-immediately before the write:
+**Watchdog.** The watchdog writes `cgroup.kill` only when it can prove
+exclusivity. It holds a reap exclusion shared with the sole waiter, so the
+original child cannot be reaped and its PID cannot be reused. Under that
+exclusion it requires all of the following:
 
-- `cgroup.procs` holds only the original child, matched by PID and start
-  ticks;
-- the leaf has no descendants.
+- `cgroup.procs` holds only the original child, with no descendants, on two
+  samples;
+- the original pidfd is live and its start ticks match, checked again after
+  the last sample.
 
-Otherwise it writes nothing and quarantines the leaf. It signals the original
+Otherwise it writes nothing, quarantines the leaf, and signals the original
 child only through `pidfd_send_signal` on the original pidfd.
 
-The watchdog thread dies with the actor. "Owns attempt containment across a
-request or actor failure" therefore means this:
+`cgroup.freeze` is not used, because it does not refuse migration into the
+leaf. Cgroup v2 delegation excludes migration by other principals. Migration
+by the installing owner is outside the trust boundary stated above.
 
-- After an actor crash, the manager stops the unit that holds the actor and
-  its delegated qualifier leaf, and systemd kills that subtree.
-- The service enforces its own deadline and keeps the attempt charged until
-  reconciliation.
+The watchdog thread dies with the actor. The actor shares `arxd.service` with
+its supervisor, so an actor exit does not stop the unit. "Owns attempt
+containment across a request or actor failure" therefore means this:
 
-No privileged watchdog helper exists.
+- On actor loss, including after an acknowledged generation revocation, the
+  supervisor runs its existing retirement teardown within a bound. The
+  teardown kills the root-owned `actor/` subtree through its held pin and
+  requires the reap and recursive `populated 0`.
+- Until that is proven, the attempt stays charged.
+- systemd's unit stop is only a backstop.
+
+No privileged watchdog helper exists, and no authority is added.
 
 **Reboot anchors.** The "previous attempt's exact anchors" are its
-`linux_test_qualifier_anchor_v1` row. The row records the attempt, boot,
-scope, plan, asset and peer identities and the issuing writer. Before the
-prior-boot charge is released, `reconcile_anchors` confirms durable absence
-and `release_anchors` marks the row released. Installed P3 replays the
-qualifier journal and its housekeeping after P3 and the actor's issuer-ready
-acknowledgment, and before TEST publication.
+`linux_test_qualifier_anchor_v1` row. Every `u64` in the row is stored as an
+8-byte big-endian `BLOB`. The row has two classes of column:
+
+- **Compared.** The scope (`host`, `boot`, `invocation`) and plan fields that
+  the supervisor journal holds. These are compared against the journal
+  record.
+- **Not compared.** The bootstrap identity, the receiving peer and the issuing
+  writer. These are immutable issuance evidence and are never compared against
+  current values.
+
+Before the prior-boot charge is released, `reconcile_anchors` confirms durable
+absence and `release_anchors` marks the row released, in the existing new-boot
+intent order. On the same boot, a row is released only in one of three cases:
+
+- the live peer has closed every copy of the descriptors;
+- the peer's retirement teardown proved its reap;
+- ADR 0101's verified predecessor exit holds for a prior service invocation.
+
+Losing a registration alone proves nothing. The third case settles the crash
+cut between a terminal commit and housekeeping, and grants no authority over
+the old leaf.
+
+Installed P3 replays the qualifier journal and its housekeeping after P3 and
+the actor's issuer-ready acknowledgment, and before TEST publication. It
+requires that no `issued` row remains.
 
 **Route.** Each `QualifierStep` meets four conditions:
 
 - It runs inside an attempt-bound `OperationContext`.
 - It holds a `QualifierTurnoverGuard` against writer turnover for the whole
-  RPC. A turnover returns `GateClosed`.
+  RPC. The same guard, bound to the run's recorded writer, is the journal
+  permit held through every journal commit. A turnover returns `GateClosed`.
 - It receives QEMU, SeaBIOS and bootstrap through one Option B asset response,
   within `MAX_FDS = 6`.
 - No database handle or lock crosses to the actor.
