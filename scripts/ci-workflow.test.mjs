@@ -211,7 +211,13 @@ test('the macOS jobs are exactly the steps of the ci.yml rust and ui jobs that r
   for (const [id, source] of [['rust_macos', 'rust'], ['ui_macos', 'ui']]) {
     const expected = stepBlocks(workflow, source)
       .filter(({ condition }) => condition === null || macosEligibleIf.has(condition))
-      .map(({ text }) => text.replace("${{ runner.os == 'Linux' && 'rustfmt, clippy' || 'clippy' }}", 'clippy'));
+      .map(({ text }) => text
+        .replace("${{ runner.os == 'Linux' && 'rustfmt, clippy' || 'clippy' }}", 'clippy')
+        // The advisory macOS workspace check still uses plain JSON diagnostics.
+        .replace(
+          'cargo check --workspace --all-targets --locked --message-format=json-render-diagnostics > $messages',
+          'cargo check --workspace --all-targets --locked --message-format=json > $messages',
+        ));
     const actual = stepBlocks(macosWorkflow, id);
     assert.ok(actual.every(({ condition }) => condition === null), `${id} steps carry no runner conditions`);
     assert.deepEqual(actual.map(({ text }) => text), expected, id);
@@ -1076,7 +1082,7 @@ test('Rust retains every native, Python and package validation with exact comman
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo check --workspace --all-targets --locked --message-format=json > $messages
+          cargo check --workspace --all-targets --locked --message-format=json-render-diagnostics > $messages
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1294,7 +1300,7 @@ test('Rust retains every native, Python and package validation with exact comman
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The archive and proof messages come from the same Cargo invocation.
           $archive = Join-Path $proofRoot 'workspace.tar.zst'
-          cargo nextest archive --workspace --locked --archive-file $archive --zstd-level 1 --cargo-message-format json > $messages
+          cargo nextest archive --workspace --locked --archive-file $archive --zstd-level 1 --cargo-message-format json-render-diagnostics > $messages
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
