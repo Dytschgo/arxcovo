@@ -612,8 +612,10 @@ Therefore these do **not** qualify, and this runbook does not use them:
   itself. Using KVM with the gdbstub would be a different reading of the ADR and
   needs an owner decision.
 - **Symbols:** `vmlinux` with debug information for that exact kernel build, pinned
-  by build ID and SHA-256. Boot with `nokaslr`, and record the command line; no
-  `locale.*` or `systemd.setenv=` arguments.
+  by build ID and SHA-256.
+- **Kernel command line:** Boot with `nokaslr systemd.firstboot=no` and record
+  the command line. The first-boot flag skips interactive setup on the fresh
+  Arch trace image. Omit `locale.*` and `systemd.setenv=` arguments.
 - **Observer (new tool):** a reviewed, in-repo script or program on the host side
   of the gdbstub, with a pinned SHA-256 for every file of it. Verify that digest
   before each trace and record it with the trace evidence. All-stop breakpoints give a complete ordered record without a ring
