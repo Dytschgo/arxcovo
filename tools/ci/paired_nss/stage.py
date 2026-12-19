@@ -30,6 +30,8 @@ else:
     import readback
 
 
+# W7-P2 measurement target: 119181a77ef8e404fccfe7f18712236668588705
+# crates/ tree: 53eca6ba78095c66962756542d41d247b080e91c
 # Hosted measurement 50423406563, job 155578980962. These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
 # The three .service pins are the reviewed RuntimeMaxSec=160s unit text.
