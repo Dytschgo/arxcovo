@@ -747,7 +747,7 @@ fn rewalk<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>) -> Result<(), Refusal> {
 /// exact ownership contract of `grants`.
 fn verify<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>, grants: Grants) -> Result<(), Refusal> {
     rewalk(t, h)?;
-    for dir in [&h.unit.0, &h.actor.0, &h.workloads.0] {
+    for dir in [&h.unit.0, &h.actor.0] {
         check(
             words(t, dir, "cgroup.subtree_control", Refusal::Controllers)? == four(),
             Refusal::Controllers,
@@ -763,8 +763,14 @@ fn verify<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>, grants: Grants) -> Result
     )?;
     effective(t, &h.unit.0, &h.actor.0)?;
     effective(t, &h.actor.0, p)?;
-    effective(t, &h.actor.0, &h.workloads.0)?;
-    delegation(t, h, grants)
+    // Validate the supervisor's search access before reading through the workloads pin.
+    delegation(t, h, grants)?;
+    let workloads = &h.workloads.0;
+    check(
+        words(t, workloads, "cgroup.subtree_control", Refusal::Controllers)? == four(),
+        Refusal::Controllers,
+    )?;
+    effective(t, &h.actor.0, workloads)
 }
 
 /// Kills every task in the actor subtree through the held, root-owned `actor/cgroup.kill`.
