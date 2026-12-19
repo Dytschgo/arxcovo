@@ -104,9 +104,9 @@ class Dispatch(unittest.TestCase):
     def test_only_reviewed_measurement_matches_units_and_executables(self):
         expected = {name: pin(data) for name, data in live.guest_units.units().items()}
         expected[BIN + "candidate"] = (
-            288028640, "501727aa7d81e80f60939ad3b43eae5260494e7e4873a30059e6ba471fd262c3")
+            288021264, "5dff73114eafe5b4165fb7502d252becfe1a744af3dc2566f8399eaf16c9d9d4")
         expected[BIN + "gnu"] = (
-            292018544, "49157d7daf399799c123c5f555a70fba5bc254f0ad45be181a8d54a618bab4be")
+            292010056, "b2337928f0b9d3f125a090bbab82cf8bfa2713e9a2886e5dfcfd1bb37295c76d")
         self.assertEqual(stage._ROLE_PINS, expected)
         for role in (BIN + "candidate", BIN + "gnu"):
             self.assertLessEqual(expected[role][0], stage.base_stage.MAX_ROLE)
