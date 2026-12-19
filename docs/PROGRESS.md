@@ -1,3 +1,42 @@
+## Docs Batch 79 — main `d95ca3043` (2026-12-19)
+
+**Wave 7 is complete and the mandatory non-root throwaway-VM dress rehearsal passed.** Last merged PR [#1078](https://github.com/Dytschgo/arxcovo/pull/1078) is `d95ca304346409bb695fe9e22774e82ad615c760`, with `crates/` tree `88162a75d5f3643f8db7451c403b191d20738f6e`. Step 5 awaits sign-off. Step 6 remains **CLOSED** pending dual independent pre-freeze reviews, and the round 3 one-off grant remains **0/1 RESERVED**. The two non-blocking [X06 test-polish items](ROADMAP.md#non-blocking-test-polish--later-release) are outside the scored known-issues list, so `known_issue_weight` stays `76`.
+
+### Since Batch 78 (merge order)
+
+Twelve PRs merged after [#1065](https://github.com/Dytschgo/arxcovo/pull/1065) (`ce81fac93`).
+
+| PR | Merge | Content | Builder | Reviewer and outcome |
+| --- | --- | --- | --- | --- |
+| [#1066](https://github.com/Dytschgo/arxcovo/pull/1066) | `8e859ba2aaa8b7e5fa4e16deb28d949f40740e14` | `W7-B2`: separate advisory macOS workflow and ten-job `main` CI | Claude `claude-sonnet-5-5` high | Codex `gpt-6.3-astra` high, R2 PASS. Main CI returned to green. |
+| [#1067](https://github.com/Dytschgo/arxcovo/pull/1067) | `e3289bc57be36e94a351c2f25b47f4d1d57d15b0` | `W7-A2-ADR`: unified ADR 0100/0099 `X06` addendum and Option B | Claude `claude-opus-5-5` high | Codex `gpt-6.3-astra` high, R4 PASS |
+| [#1069](https://github.com/Dytschgo/arxcovo/pull/1069) | `58fd3d35d846284334a4088a5e787c17f37df4c4` | `W7-B3`: executable-only `qualifier_closure` in the writer-manifest renderer and runbook | Codex `gpt-6.2-sol` high | Codex `gpt-6.3-astra` high, R1 PASS |
+| [#1070](https://github.com/Dytschgo/arxcovo/pull/1070) | `a3c5a96e4a5469ec7b5f91cfbf5b8009db14bc6d` | `W7-B4`: scoped systemd 262.1 escaped `\x2d` slice paths in the trace guest builder | Codex `gpt-6.2-sol` high | Codex `gpt-6.3-astra` high, R1 PASS and merge-verify PASS |
+| [#1071](https://github.com/Dytschgo/arxcovo/pull/1071) | `7538f60233a1fe40630285f8e1c421c355ae2a93` | `W7-B5`: `X03A` kernel-confined stock Arch keyring and plocate timers | Codex `gpt-6.2-sol` high | Codex `gpt-6.3-astra` high, R2 PASS |
+| [#1072](https://github.com/Dytschgo/arxcovo/pull/1072) | `854f33ca9686bfcab154780fedb0c5035f3cf1af` | `W7-B6`: render compiler diagnostics on workspace check failure | Codex `gpt-6.2-sol` high | Codex `gpt-6.3-astra` high, R1 PASS |
+| [#1068](https://github.com/Dytschgo/arxcovo/pull/1068) | `b02d2f9000e96246435e69d2a5a86cf5ff48afed` | `W7-A2` / `X06`: installed `ActorQualifier` contracts. Closes the final pre-freeze blocker (18 of 18). | Codex `gpt-6.3-astra` high, standing owner exception and Option A | Codex `gpt-6.2-sol` high, R3 PASS with zero blockers. Ubuntu: 4,807 passed, 47 skipped. Ratchet: zero regressions. |
+| [#1073](https://github.com/Dytschgo/arxcovo/pull/1073) | `a812a220fe4eeb31d8c137ab320fee6505e9f0a9` | Proof 2 role-pin refresh for post-Wave-7 `main` | Codex `gpt-6.3-astra` high | Codex `gpt-6.2-sol` high, R1 PASS |
+| [#1074](https://github.com/Dytschgo/arxcovo/pull/1074) | `454ebb3f1c3ecfe6d66f6fbf7680d1bea397ab95` | `W7-R2`: pass `systemd.firstboot=no` for Arch 262.1 trace guest boots | Codex `gpt-6.2-sol` high | Codex `gpt-6.3-astra` high, R1 PASS |
+| [#1075](https://github.com/Dytschgo/arxcovo/pull/1075) | `c92277809d1671742727c262e8849db307b2b1d7` | `W7-R1`: accept the Linux 6.18 `BTRFS_IOC_GET_SUBVOL_INFO` success return of `+1` | Codex `gpt-6.3-astra` high | Codex `gpt-6.2-sol` high, R1 PASS. 4,810 passed, 47 skipped. |
+| [#1077](https://github.com/Dytschgo/arxcovo/pull/1077) | `034766d6946d7362042c9506ed47343b3a29b4a9` | `W7-R3`: read Linux file creation time via `statx(STATX_BTIME)` for musl | Codex `gpt-6.3-astra` high | Codex `gpt-6.2-sol` high, R1 PASS. 4,815 passed, 47 skipped. |
+| [#1078](https://github.com/Dytschgo/arxcovo/pull/1078) | `d95ca304346409bb695fe9e22774e82ad615c760` | Proof 2 role-pin refresh for post-`W7-R3` `main` ([run `50423406563`, job `155578980962`](https://github.com/Dytschgo/arxcovo/actions/runs/50423406563/job/155578980962)) | Codex `gpt-6.3-astra` high | Codex `gpt-6.2-sol` high, R1 PASS. [Main CI `50423133235`](https://github.com/Dytschgo/arxcovo/actions/runs/50423133235): 899 s wall time, 888 s charged. |
+
+Under Option 2(b), the one-line annotation in [`f9ee145a9`](https://github.com/Dytschgo/arxcovo/commit/f9ee145a9047a298ebbc4c926ba9fd7ee9a93cea) fixed `E0282` at [`qualifier/tests.rs:1019`](../crates/arxd/src/vm/linux_storage/native/installed/custody/qualifier/tests.rs#L1019) for #1068. The annotation was strictly test-only and changed zero production lines.
+
+### Mandatory non-root throwaway-VM dress rehearsal — PASS
+
+The rehearsal passed on `034766d69` with [candidate CI artifacts from run `50423152558`](https://github.com/Dytschgo/arxcovo/actions/runs/50423152558). It caught three blockers and verified all three fixes.
+
+- #1074 brought the Arch 262.1 first-boot timing probe to **1,174 s** against a **3,600 s** budget.
+- #1075 restored the S6-06 Btrfs subvolume check. The ioctl reported tree `256`, `rc=1` and `errno=0` before and after reboot.
+- #1077 passed **35/35** ext4 cases, **35/35** tmpfs cases and **5/5** regressions. Disassembly confirmed musl used `statx(STATX_BTIME)` for creation time.
+
+The rehearsal also verified the one-byte `ret` for `membarrier` (324), with zero occurrences of immediate syscall 324 among 1,910 syscalls, the #1069 renderer, the #1070 Arch 262.1 builder and **48/48** checks for the #1071 `X03A` timers. The nested BIOS witness passed both positive and negative cases on both boots. The eager-formatted 96 GiB ext4 workspace kept all `103,079,215,104` bytes allocated with zero FIEMAP holes across reboot. S6-14 teardown passed and the rehearsal directory was fully removed.
+
+The final unique tally was **482 passed, 0 failed**. Four cases were capacity-gated in the 4 GiB guest by the real 16 GiB owner RAM reserve ([`linux_test_admission.rs:592`](../crates/arxd/src/vm/linux_test_admission.rs#L592)). The verified `SHA256SUMS` digest was `6810c53ef68c5bc83fc007c2675f9e07226f4362e55a3834561ac27bd57748b8`.
+
+**Non-root throwaway-VM dress rehearsal evidence — NOT Sentinel host Step 6 hardware acceptance.** Sentinel's installed host paths remain **unverified on real hardware**. Dual independent pre-freeze whole-path reviews are next. Both must pass before freezing the round 3 verification SHA. The shared auto-continue cap is 2 of 3 used, with 1 remaining.
+
 ## Docs Batch 78 — main `9dbfc5b86` (2026-12-17)
 
 **The dual pre-freeze review of `346c1ce3a` failed, and seven Wave 7 code and CI PRs ([#1058](https://github.com/Dytschgo/arxcovo/pull/1058) to [#1064](https://github.com/Dytschgo/arxcovo/pull/1064)) are merged.** Last merged PR: [#1064](https://github.com/Dytschgo/arxcovo/pull/1064) (`9dbfc5b86738dfcd175508fd2ef073263c04b0d2`). Step 5 is **not signed off**, Step 6 stays closed and nothing has run on Sentinel. `known_issue_weight` stays `76`: neither Wave 7 nor this docs PR changes the [ROADMAP](ROADMAP.md).
