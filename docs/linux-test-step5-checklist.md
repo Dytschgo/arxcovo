@@ -346,7 +346,10 @@ and [(b)](adr/0101-limited-root-service-handshake.md#b-service-listener-and-priv
   refuses a missing record, a mismatched record and a CI-only fixture record.
 - [ ] Every ADR 0100 step row and 3c-3 amendment check maps to a named executed test or
   an open gap.
-- [ ] `verify` passes on all three operating systems and `agent-review` is green.
+- [ ] `verify (ubuntu-latest)` and `verify (windows-latest)` pass, and
+  `agent-review` is green. Record a separate link to the advisory macOS run from
+  [`.github/workflows/ci-macos.yml`](../.github/workflows/ci-macos.yml), which
+  contains the `rust` and `ui` jobs.
 
 ## 5. Step 5 → Step 6 sign-off record
 
@@ -359,7 +362,7 @@ raw observations private.
 | Pre-entry matrix all `Done` at that commit | `unknown` |
 | Product/code review: model family, verdict, link | `unknown` |
 | Security review: model family (different from builder), verdict, link | `unknown` |
-| Hosted checks: `verify` (Linux, Windows, macOS) and `agent-review` links | `unknown` |
+| Hosted checks: `verify` (Linux, Windows), `agent-review`, and advisory macOS (`ci-macos.yml`) links | `unknown` |
 | Executed Linux test count and skipped count | `unknown` |
 | Linux authority-fence probe result | `unknown` |
 | Static SQLite run link | `unknown` |

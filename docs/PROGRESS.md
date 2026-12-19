@@ -1,3 +1,28 @@
+## Docs Batch 80 — main `f13bd39df` (2026-12-19)
+
+**Both independent pre-freeze reviews failed on `04792ed3677bedcd738b143e5c5d34e17798aa7e` ([#1079](https://github.com/Dytschgo/arxcovo/pull/1079)).** This batch records the fixes. The last merged PR, [#1081](https://github.com/Dytschgo/arxcovo/pull/1081), is the base `main` commit `f13bd39df44da9cae5da29779d963b909de42685`, with `crates/` tree `53eca6ba78095c66962756542d41d247b080e91c`.
+
+### Dual independent pre-freeze reviews
+
+- **Review #1 — FAIL.** Codex `gpt-6.3-astra` high found one code blocker. [`actor_leaf.rs:631–643`](../crates/arxd/src/service/launch/actor_leaf.rs#L631-L643) and [`actor_leaf.rs:744`](../crates/arxd/src/service/launch/actor_leaf.rs#L744) lacked `cgroup.subtree_control` enablement and verification on `<unit>/actor/workloads`. #1080 fixed the blocker. The review found zero blockers across `X06`, `X03A`, `W7-R1`, `W7-R3`, publishing and Path A, privacy, and evidence.
+- **Review #2 — FAIL.** Codex `gpt-6.2-sol` high found one docs blocker. The Step 5 checklist at lines 349 and 362 still required macOS `verify` after [#1066](https://github.com/Dytschgo/arxcovo/pull/1066) moved the macOS jobs to a separate advisory workflow. Batch 80 updates the [Step 5 checklist](linux-test-step5-checklist.md#acceptance-coverage). All four Round 3 workflows were preflight-ready, the offline suites reported 1,319 passed, 25 skipped and 0 failed, and `known_issue_weight` was `76`.
+
+### Since Batch 79 (merge order)
+
+| PR | Merge | Content | Builder | Reviewer and outcome |
+| --- | --- | --- | --- | --- |
+| [#1079](https://github.com/Dytschgo/arxcovo/pull/1079) | `04792ed3677bedcd738b143e5c5d34e17798aa7e` | Docs Batch 79 records Wave 7 completion, the dress rehearsal and S6-05 eager ext4 initialization. | Codex `gpt-6.2-sol` high. Coordinator `gemini-4-neon` fixed R1 G1/G15 wording. | Codex `gpt-6.3-astra` high, R1 FAIL with two docs accuracy fixes, R2 PASS with zero blockers ([formal review `6420854709`](https://github.com/Dytschgo/arxcovo/pull/1079#pullrequestreview-6420854709)). |
+| [#1080](https://github.com/Dytschgo/arxcovo/pull/1080) | `119181a77ef8e404fccfe7f18712236668588705` | `W7-P1` enables and verifies M1 subtree controllers (`+cpu +cpuset +memory +pids`) on `actor/workloads`, preserving `delegation()` refusal ordering and controller-free `actor/process`. Three new regressions. Ubuntu CI job `155611975147` reported 4,818 passed and 47 skipped. | Codex `gpt-6.2-sol` high. Fix 1/3 corrected `verify()` check order. | Codex `gpt-6.3-astra` high, R1 PASS with zero blockers ([formal review `6421158865`](https://github.com/Dytschgo/arxcovo/pull/1080#pullrequestreview-6421158865)). |
+| [#1081](https://github.com/Dytschgo/arxcovo/pull/1081) | `f13bd39df44da9cae5da29779d963b909de42685` | `W7-P2` refreshes Proof 2 role pins for post-#1080 `main` ([hosted measurement run `50435392762`, job `155618661560`](https://github.com/Dytschgo/arxcovo/actions/runs/50435392762/job/155618661560)). All four unit pins are unchanged. | Codex `gpt-6.3-astra` high | Codex `gpt-6.2-sol` high, R1 PASS with zero blockers ([formal review `6421260931`](https://github.com/Dytschgo/arxcovo/pull/1081#pullrequestreview-6421260931)). |
+
+The #1081 measurement used `crates/` tree `53eca6ba78095c66962756542d41d247b080e91c`. It pinned `candidate` artifact `288021264` at SHA-256 `5dff73114eafe5b4165fb7502d252becfe1a744af3dc2566f8399eaf16c9d9d4` and `gnu` artifact `292010056` at SHA-256 `b2337928f0b9d3f125a090bbab82cf8bfa2713e9a2886e5dfcfd1bb37295c76d`.
+
+### Current state and next steps
+
+Step 5 awaits sign-off. Step 6 remains **CLOSED**, the Round 3 one-off grant remains **0/1 RESERVED**, and auto-continue is **2/3 used / 1 left**. The `known_issue_weight` remains `76`. Installed Linux and Sentinel paths remain **unverified on real hardware**.
+
+Run dual independent pre-freeze delta re-verification on post-Batch-80 `main`. Once both reviews pass, freeze the Round 3 verification SHA and run Proof 1, Proof 2, Proof 3, Release Package and the independent security review in parallel.
+
 ## Docs Batch 79 — main `d95ca3043` (2026-12-19)
 
 **Wave 7 is complete and the mandatory non-root throwaway-VM dress rehearsal passed.** Last merged PR [#1078](https://github.com/Dytschgo/arxcovo/pull/1078) is `d95ca304346409bb695fe9e22774e82ad615c760`, with `crates/` tree `88162a75d5f3643f8db7451c403b191d20738f6e`. Step 5 awaits sign-off. Step 6 remains **CLOSED** pending dual independent pre-freeze reviews, and the round 3 one-off grant remains **0/1 RESERVED**. The two non-blocking [X06 test-polish items](ROADMAP.md#non-blocking-test-polish--later-release) are outside the scored known-issues list, so `known_issue_weight` stays `76`.
