@@ -1,7 +1,10 @@
 use super::network::{GuestNetwork, Listener};
 use super::owner_custody::fixtures::{child_rights, endpoints, scope};
 use super::*;
-use crate::vm::qemu_args::NETWORK;
+use crate::{
+    service::launch::actor_leaf::{CgroupTree, delegated_workload},
+    vm::qemu_args::NETWORK,
+};
 use std::{
     collections::BTreeMap,
     io::Cursor,
@@ -58,6 +61,94 @@ fn make_hierarchy() -> Hierarchy {
         sharing,
     });
     Hierarchy::from_held_path([28; 16], [29; 16], [30; 16], scopes).unwrap()
+}
+
+#[test]
+fn fresh_m1_workload_leaf_inherits_controls_required_by_admission() {
+    struct M1Controls<T> {
+        tree: T,
+        path: [(FileIdentity, usize); 6],
+    }
+
+    impl<T: CgroupTree<Dir = usize>> HeldControls for M1Controls<T> {
+        fn read(&self, directory: FileIdentity, control: Control) -> Result<impl Read> {
+            let (_, dir) = self
+                .path
+                .iter()
+                .find(|(identity, _)| *identity == directory)
+                .ok_or(Refusal::Hierarchy)?;
+            self.tree
+                .read(dir, control.filename())
+                .map(Cursor::new)
+                .map_err(|_| Refusal::Control)
+        }
+
+        fn write_leaf(&mut self, _: FileIdentity, _: Control, _: &str) -> Result<()> {
+            panic!("resource checks only read controls");
+        }
+    }
+
+    for (subtree, expected) in [
+        (None, Ok(())),
+        (Some(&b"cpuset cpu memory\n"[..]), Err(Refusal::Hierarchy)),
+        (Some(&b""[..]), Err(Refusal::Hierarchy)),
+    ] {
+        let (tree, dirs) = delegated_workload(subtree);
+        let path = dirs.map(|dir| {
+            let node = tree.meta(&dir).unwrap().node;
+            let identity = FileIdentity {
+                volume: node.dev,
+                file: u128::from(node.ino).to_le_bytes(),
+            };
+            (identity, dir)
+        });
+        let controls = M1Controls { tree, path };
+        let roles = [
+            (ScopeRole::HostRoot, Sharing::Owner),
+            (ScopeRole::Slice, Sharing::Owner),
+            (ScopeRole::InstalledUnit, Sharing::VmOnly),
+            (ScopeRole::Delegation, Sharing::VmOnly),
+            (ScopeRole::Delegation, Sharing::VmOnly),
+            (ScopeRole::Leaf, Sharing::VmOnly),
+        ];
+        let mut parent = None;
+        let scopes = path
+            .into_iter()
+            .zip(roles)
+            .map(|((directory, _), (role, sharing))| {
+                let scope = Scope {
+                    directory,
+                    parent,
+                    role,
+                    sharing,
+                };
+                parent = Some(directory);
+                scope
+            });
+        let now = Instant::now() + CLOCK_SHIFT;
+        let mut binding = make_binding(now);
+        binding.hierarchy =
+            Hierarchy::from_held_path([28; 16], [29; 16], [30; 16], scopes).unwrap();
+        let sample = make_snapshot(
+            &binding,
+            ClockReading {
+                monotonic: now,
+                utc_ms: NOW_UTC,
+            },
+        );
+        let check = ResourceCheck::new(
+            &sample.host,
+            &binding.peak,
+            VmPolicy::default(),
+            binding.recipe.max_ram,
+        )
+        .unwrap();
+        assert_eq!(
+            check.check(&controls, &binding.hierarchy),
+            expected,
+            "subtree {subtree:?}"
+        );
+    }
 }
 
 fn make_plan() -> Plan {

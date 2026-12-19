@@ -8,8 +8,8 @@
 //! <unit>/supervisor/      root; DelegateSubgroup, the main PID (never touched here)
 //! <unit>/.control/        root; PID 1's post-stop (never touched here)
 //! <unit>/actor/           root internal node 0711; the same four controllers
-//! <unit>/actor/process/   root domain leaf 0700: empty before birth, childless, no controllers
-//! <unit>/actor/workloads/ root 0700 until handover, then the owner's delegated branch 0711
+//! <unit>/actor/process/   root domain leaf 0700; childless; empty before birth and empty subtree control
+//! <unit>/actor/workloads/ the same four subtree controllers; root 0700, then owner 0711
 //! ```
 //!
 //! Custody has two phases. [`prepare`] builds, pins and verifies the tree with every
@@ -29,9 +29,11 @@
 //! mode set on the held handle and read back: `actor` gives group and other search only,
 //! so the owner reaches its delegated files; `workloads` stays root's while the supervisor
 //! still looks up its files by name, and after handover keeps other search so the
-//! supervisor can re-verify the delegation without read or write access. Ownership changes
-//! use a handle from the same constrained resolution as every other operation, checked for
-//! the pinned mount and device before the change and named again after it.
+//! supervisor can re-verify the delegation without directory read or write access. The
+//! held directory still permits opening readable controls such as `cgroup.subtree_control`.
+//! Ownership changes use a handle from the same constrained resolution as every other
+//! operation, checked for the pinned mount and device before the change and named again
+//! after it.
 //!
 //! Teardown is the root-owned `actor/cgroup.kill` through the held pin, then recursive
 //! `populated 0`; the supervisor never removes a directory in the delegated space and never
@@ -49,6 +51,8 @@ pub(crate) mod kernel;
 #[cfg(test)]
 #[path = "actor_leaf/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::delegated_workload;
 
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeSet;
@@ -640,6 +644,8 @@ pub(crate) fn prepare<T: CgroupTree>(
     let workloads = create(t, &actor, WORKLOADS)?;
     let workloads_node = root_dir(t, &workloads, pin, Refusal::Drift)?;
     set_mode(t, &workloads, workloads_node, PRIVATE_MODE)?;
+    enable(t, &workloads)?;
+    effective(t, &actor, &workloads)?;
     effective(t, &actor, &process)?;
     let held = PreparedActorLeaf(ActorTree {
         unit_path: unit_path.clone(),
@@ -737,11 +743,11 @@ fn rewalk<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>) -> Result<(), Refusal> {
     check(distinct.len() == 5, Refusal::Drift)
 }
 
-/// Identities, controllers, a childless controller-free domain leaf and the exact
-/// ownership contract of `grants`.
+/// Identities, controllers, a childless domain leaf with empty subtree control and the
+/// exact ownership contract of `grants`.
 fn verify<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>, grants: Grants) -> Result<(), Refusal> {
     rewalk(t, h)?;
-    for dir in [&h.unit.0, &h.actor.0] {
+    for dir in [&h.unit.0, &h.actor.0, &h.workloads.0] {
         check(
             words(t, dir, "cgroup.subtree_control", Refusal::Controllers)? == four(),
             Refusal::Controllers,
@@ -757,6 +763,7 @@ fn verify<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>, grants: Grants) -> Result
     )?;
     effective(t, &h.unit.0, &h.actor.0)?;
     effective(t, &h.actor.0, p)?;
+    effective(t, &h.actor.0, &h.workloads.0)?;
     delegation(t, h, grants)
 }
 
