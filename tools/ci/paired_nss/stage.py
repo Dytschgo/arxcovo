@@ -32,7 +32,7 @@ else:
 
 # Hosted measurement 50407477149, job 155525242247. These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
-# The three .service pins are the reviewed RuntimeMaxSec=160s unit text.
+# The three .service pins still cover the reviewed RuntimeMaxSec=160s units after #1075.
 _ROLE_PINS = {
     "etc/systemd/system/arx-candidate.service":
         (632, "ded504e0c80dac656fdc4dc4499fb665d9ba613c47f40d7bb155b971d663c38b"),
