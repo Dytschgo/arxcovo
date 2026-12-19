@@ -92,14 +92,20 @@ enum Chmod {
     Ignore,
 }
 
+#[derive(Clone, Copy)]
+enum EnableFault {
+    Fail,
+    Drop(&'static str),
+}
+
 #[derive(Default)]
 struct State {
     dirs: Vec<Dir>,
     root: usize,
     next_ino: u64,
     umask: u32,
-    /// Controllers silently dropped from a `cgroup.subtree_control` write.
-    drop_on_enable: Option<&'static str>,
+    /// Fail or silently drop a controller from the named child's subtree-control write.
+    enable_fault: Option<(&'static str, EnableFault)>,
     fail_mkdir: bool,
     fail_chown: bool,
     chmod: Chmod,
@@ -259,7 +265,22 @@ impl State {
                     .then(|| self.virtual_file(p, name))
                     .flatten()
             }
-            _ => None,
+            _ => {
+                let (controller, value) = match name {
+                    "cpu.max" => ("cpu", "max 100000"),
+                    "cpuset.cpus.partition" => ("cpuset", "member"),
+                    "memory.max" => ("memory", "max"),
+                    "memory.current" => ("memory", "0"),
+                    "pids.max" => ("pids", "max"),
+                    "pids.current" => ("pids", "0"),
+                    _ => return None,
+                };
+                let parent = self.dirs[dir].parent?;
+                self.subtree(parent)
+                    .iter()
+                    .any(|name| name == controller)
+                    .then(|| value.to_owned())
+            }
         }
     }
 
@@ -481,6 +502,14 @@ impl CgroupTree for Fake {
         let text = std::str::from_utf8(bytes).map_err(|_| err(io::ErrorKind::InvalidInput))?;
         match file {
             "cgroup.subtree_control" => {
+                let fault = s.enable_fault.and_then(|(child, fault)| {
+                    let parent = s.dirs[*dir].parent?;
+                    matches!(s.dirs[parent].children.get(child), Some(Entry::Dir(id)) if id == dir)
+                        .then_some(fault)
+                });
+                if matches!(fault, Some(EnableFault::Fail)) {
+                    return Err(denied());
+                }
                 let have = s
                     .virtual_file(*dir, "cgroup.controllers")
                     .unwrap_or_default();
@@ -494,7 +523,8 @@ impl CgroupTree for Fake {
                     if !have.contains(&name) || busy {
                         return Err(err(io::ErrorKind::InvalidInput));
                     }
-                    if s.drop_on_enable != Some(name) && !now.iter().any(|c| c == name) {
+                    let dropped = matches!(fault, Some(EnableFault::Drop(c)) if c == name);
+                    if !dropped && !now.iter().any(|c| c == name) {
                         now.push(name.to_owned());
                     }
                 }
@@ -585,6 +615,31 @@ fn delegated() -> (Fake, DelegatedActorLeaf<usize>) {
         panic!("handover");
     };
     (fake, held)
+}
+
+/// The held admission path through a freshly prepared and delegated M1 tree, with an
+/// optional owner-side subtree change before the new attempt leaf is created.
+pub(crate) fn delegated_workload(
+    subtree: Option<&[u8]>,
+) -> (impl CgroupTree<Dir = usize>, [usize; 6]) {
+    let (fake, held) = delegated();
+    assert!(fake.owner_can_mkdir(WORKLOADS));
+    if let Some(subtree) = subtree {
+        fake.set_file(WORKLOADS, "cgroup.subtree_control", subtree);
+    }
+    let tree = held.tree();
+    let path = fake.with(|s| {
+        let leaf = s.mkdir(tree.workloads.0, "attempt", PRIVATE_MODE);
+        [
+            s.root,
+            s.path("/system.slice"),
+            tree.unit.0,
+            tree.actor.0,
+            tree.workloads.0,
+            leaf,
+        ]
+    });
+    (fake, path)
 }
 
 /// A handover refusal and the returned tree.
@@ -680,6 +735,7 @@ fn prepare_builds_a_root_only_tree_under_the_packaged_umask() {
     let four = "cpuset cpu memory pids\n";
     assert_eq!(fake.file(UNIT, "cgroup.subtree_control"), four);
     assert_eq!(fake.file(ACTOR, "cgroup.subtree_control"), four);
+    assert_eq!(fake.file(WORKLOADS, "cgroup.subtree_control"), four);
     assert_eq!(fake.file(PROCESS, "cgroup.subtree_control"), "");
     assert_eq!(fake.file(PROCESS, "cgroup.procs"), "");
     fake.with(|s| {
@@ -820,6 +876,16 @@ fn handover_grants_exactly_the_narrow_delegation_and_the_directory_last() {
     assert!(!fake.owner_can_mkdir(ACTOR));
     assert!(!fake.owner_can_mkdir(PROCESS));
     assert!(!fake.owner_can_write(PROCESS, "cgroup.procs"));
+    let workloads = held.tree().workloads.0;
+    assert!(
+        fake.children(&workloads).is_err(),
+        "supervisor cannot list workloads"
+    );
+    assert_eq!(
+        fake.read(&workloads, "cgroup.subtree_control").unwrap(),
+        b"cpuset cpu memory pids\n"
+    );
+    assert_eq!(fake.file(PROCESS, "cgroup.subtree_control"), "");
     held.verify(&fake).unwrap();
 }
 
@@ -961,11 +1027,30 @@ fn prepare_refuses_unavailable_or_unconfirmed_controllers() {
 
     for dropped in ["cpu", "cpuset", "memory", "pids"] {
         let fake = Fake::new();
-        fake.with(|s| s.drop_on_enable = Some(dropped));
+        fake.with(|s| s.enable_fault = Some(("arxd.service", EnableFault::Drop(dropped))));
         assert_eq!(
             prepare(&fake, &unit(), OWNER).err(),
             Some(Refusal::Controllers),
             "{dropped} not read back"
+        );
+        fake.assert_closed();
+    }
+}
+
+#[test]
+fn prepare_refuses_failed_or_partial_workloads_controller_enablement() {
+    for fault in [
+        EnableFault::Fail,
+        EnableFault::Drop("cpu"),
+        EnableFault::Drop("cpuset"),
+        EnableFault::Drop("memory"),
+        EnableFault::Drop("pids"),
+    ] {
+        let fake = Fake::new();
+        fake.with(|s| s.enable_fault = Some(("workloads", fault)));
+        assert_eq!(
+            prepare(&fake, &unit(), OWNER).err(),
+            Some(Refusal::Controllers)
         );
         fake.assert_closed();
     }
@@ -998,6 +1083,19 @@ fn prepare_refuses_empty_malformed_or_divergent_effective_sets() {
         });
     };
     assert_eq!(on_both(narrow), [Some(Refusal::Cpuset); 2]);
+
+    for file in ["cpuset.cpus.effective", "cpuset.mems.effective"] {
+        let narrow_workloads = |f: &Fake| {
+            f.edit_dir(WORKLOADS, |d| {
+                d.stored.insert(file.into(), "1".into());
+            });
+        };
+        assert_eq!(
+            on_both(narrow_workloads),
+            [Some(Refusal::Cpuset); 2],
+            "{file}"
+        );
+    }
 }
 
 #[test]
@@ -1228,6 +1326,14 @@ fn verify_refuses_a_nested_populated_or_controller_bearing_leaf() {
         );
     };
     assert_eq!(on_both(widened), [Some(Refusal::Controllers); 2]);
+}
+
+#[test]
+fn verify_refuses_partial_or_empty_workloads_subtree_controls_in_both_phases() {
+    for subtree in [&b"cpuset cpu memory\n"[..], &b""[..]] {
+        let drift = |f: &Fake| f.set_file(WORKLOADS, "cgroup.subtree_control", subtree);
+        assert_eq!(on_both(drift), [Some(Refusal::Controllers); 2]);
+    }
 }
 
 #[test]
