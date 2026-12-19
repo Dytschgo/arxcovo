@@ -16,6 +16,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     path::Path,
+    time::SystemTime,
 };
 
 impl PreparationLeaf {
@@ -226,8 +227,53 @@ pub(in crate::vm) fn identity(file: &File) -> io::Result<ObjectIdentity> {
     Ok(ObjectIdentity {
         volume: id.volume,
         file: id.file,
-        created: file.metadata()?.created()?,
+        created: file_created(file)?,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn file_created(file: &File) -> io::Result<SystemTime> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+
+    // Metadata::created is unsupported on musl. Read the held descriptor's
+    // birth time with the same flags as the native storage verifier.
+    let stat = statx(
+        file,
+        c"",
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BTIME,
+    )?;
+    btime_from_statx(stat.stx_mask, stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)
+}
+
+#[cfg(target_os = "linux")]
+fn btime_from_statx(mask: u32, seconds: i64, nanos: u32) -> io::Result<SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    if mask & libc::STATX_BTIME == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file creation time unavailable",
+        ));
+    }
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid file creation timestamp",
+        )
+    };
+    let seconds = u64::try_from(seconds).map_err(|_| invalid())?;
+    if nanos >= 1_000_000_000 {
+        return Err(invalid());
+    }
+    UNIX_EPOCH
+        .checked_add(Duration::new(seconds, nanos))
+        .ok_or_else(invalid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn file_created(file: &File) -> io::Result<SystemTime> {
+    file.metadata()?.created()
 }
 
 #[cfg(unix)]
@@ -317,4 +363,67 @@ fn remove_directory(parent: &File, path: &Path) -> Result<(), PrepareError> {
 fn remove_directory(_parent: &File, path: &Path) -> Result<(), PrepareError> {
     fs::remove_dir(path)?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::btime_from_statx;
+    use std::{
+        io::ErrorKind,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn birth_time_preserves_nanoseconds_with_other_mask_bits() {
+        let mask = libc::STATX_BTIME | libc::STATX_INO;
+        assert_eq!(
+            btime_from_statx(mask, 42, 999_999_999).unwrap(),
+            UNIX_EPOCH + Duration::new(42, 999_999_999)
+        );
+    }
+
+    #[test]
+    fn birth_time_requires_the_returned_mask_bit() {
+        assert_eq!(
+            btime_from_statx(libc::STATX_INO, 42, 1).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn birth_time_rejects_invalid_nanoseconds_without_normalizing() {
+        for nanos in [1_000_000_000, u32::MAX] {
+            let error = btime_from_statx(libc::STATX_BTIME, 42, nanos).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn birth_time_rejects_negative_seconds_like_native_storage() {
+        for seconds in [-1, i64::MIN] {
+            let error = btime_from_statx(libc::STATX_BTIME, seconds, 0).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    #[test]
+    fn identity_matches_native_storage_birth_time() {
+        use std::os::fd::AsFd;
+
+        let file = tempfile::tempfile().unwrap();
+        let stat = crate::unix_ffi::storage::statx(file.as_fd(), libc::STATX_BTIME).unwrap();
+        assert_ne!(stat.stx_mask & libc::STATX_BTIME, 0);
+        let created = super::identity(&file).unwrap().created;
+        let since_epoch = created.duration_since(UNIX_EPOCH).unwrap();
+        assert_eq!(
+            since_epoch.as_secs(),
+            u64::try_from(stat.stx_btime.tv_sec).unwrap()
+        );
+        assert_eq!(since_epoch.subsec_nanos(), stat.stx_btime.tv_nsec);
+    }
 }
