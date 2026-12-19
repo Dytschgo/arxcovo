@@ -1173,8 +1173,11 @@ besides it. The ext4 filesystem must have **at least 50 GiB free plus the claim*
 2. allocate the full length (`fallocate`); holes or shared extents refuse;
 3. attach the loop device with **offset 0** and `--sizelimit` equal to the exact image
    length, writable and unencrypted;
-4. `mkfs.ext4` with `nodiscard` (the default discard would punch holes) and the **quota**
-   and **verity** features, with group quota;
+4. run `mkfs.ext4` with `-E nodiscard,lazy_itable_init=0,lazy_journal_init=0` and the
+   **quota** and **verity** features, with group quota. The default discard would punch
+   holes. Backing allocation was lost after reboot with default lazy inode-table and
+   journal initialization in the non-root throwaway-VM rehearsal. Eager initialization
+   retained all `103,079,215,104` bytes with zero FIEMAP holes across reboot;
 5. mount `nodev,nosuid,noexec,nodiscard,grpquota`; set the workspace root to the
    installing owner and primary group, mode `0700`; directly under it create **two** claim
    anchor directories, one for the VM scope (`storage_profile.scope`, directory name
