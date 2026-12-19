@@ -142,6 +142,9 @@ python3 -I -B tools/shipping_trace/trace_guest.py "${inputs[@]}" --dry-run
 In a second terminal with the same private run path and umask, start the
 disposable qualification guest. Supply the audited machine, boot media,
 root device, writable state and remaining kernel arguments for that release.
+Use `systemd.firstboot=no` to skip interactive first-boot setup on fresh Arch
+trace images.
+
 Keep the guest isolated and the root image sealed. Use the shipping service
 under PID 1 with **no installed shipping record**. The publication gate follows P3.
 
@@ -149,7 +152,7 @@ under PID 1 with **no installed shipping record**. The publication gate follows 
 umask 077
 qemu-system-x86_64 -accel tcg -cpu max -smp 1 -S -no-reboot \
   -gdb "unix:$RUN/qemu.sock,server=on,wait=on" \
-  -kernel "$KERNEL" -initrd "$INITRD" -append "nokaslr $APPEND" \
+  -kernel "$KERNEL" -initrd "$INITRD" -append "nokaslr systemd.firstboot=no $APPEND" \
   "${AUDITED_GUEST_ARGS[@]}"
 ```
 

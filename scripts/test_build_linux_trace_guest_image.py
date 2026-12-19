@@ -492,7 +492,9 @@ class TraceImage(unittest.TestCase):
             self.assertIn("tcg", args)
             self.assertEqual(args[args.index("-smp") + 1], "1")
             self.assertIn("snapshot=on", args[args.index("-drive") + 1])
-            self.assertIn("nokaslr", args[-1])
+            cmdline = args[args.index("-append") + 1].split()
+            self.assertIn("nokaslr", cmdline)
+            self.assertIn("systemd.firstboot=no", cmdline)
 
     def test_tampered_boot_media(self):
         self.build()
