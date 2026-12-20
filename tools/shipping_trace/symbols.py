@@ -163,6 +163,37 @@ def checked_file(path, maximum, expected, inspect, private=False):
         os.close(fd)
 
 
+def _contains_init_text(stream, header, size, loads, start_kernel):
+    table = header[6]
+    stride, count, names_index = header[11:14]
+    if table == 0 and count == 0:
+        return False
+
+    section = struct.Struct("<IIQQQQIIQQ")
+    require(stride == section.size and 0 < count <= 4096 and
+            64 <= table <= size - count * stride and names_index < count, "ELF section table")
+    stream.seek(table)
+    headers = stream.read(count * stride)
+    require(len(headers) == count * stride, "ELF section table")
+    _, kind, _, _, offset, length, *_ = section.unpack_from(headers, names_index * stride)
+    require(kind == 3 and 0 < length <= 1 << 20 and offset + length <= size, "ELF section names")
+    stream.seek(offset)
+    names = stream.read(length)
+    require(len(names) == length and names.startswith(b"\0") and names.endswith(b"\0"),
+            "ELF section names")
+
+    contains_start = False
+    for name, kind, flags, address, offset, length, *_ in section.iter_unpack(headers):
+        require(name < len(names), "ELF section name")
+        end = address + length
+        # Compare only the exact NUL-terminated name, without decoding or scanning a suffix.
+        if (names.startswith(b".init.text\0", name) and kind == 1 and flags & 0x6 == 0x6 and
+                length > 0 and offset + length <= size and address <= start_kernel < end and
+                any(load_start <= address and end <= load_end for load_start, load_end in loads)):
+            contains_start = True
+    return contains_start
+
+
 def inspect_elf(stream, manifest, image):
     header = struct.unpack("<16sHHIQQQIHHHHHH", stream.read(64))
     ident, kind, machine, _, _, table = header[:6]
@@ -173,13 +204,16 @@ def inspect_elf(stream, manifest, image):
     size = os.fstat(stream.fileno()).st_size
     if image != "vmlinux":
         require(size == manifest["files"][image]["size"], "ELF size")
-    builds, executable = [], []
+    builds, loads, executable = [], [], []
     for index in range(count):
         stream.seek(table + stride * index)
         tag, flags, offset, va, _, length, _, _ = struct.unpack("<II6Q", stream.read(56))
         require(offset + length <= size and tag != 3, "ELF segment or interpreter")
-        if tag == 1 and flags & 1:
-            executable.append((va, va + length))
+        if tag == 1:
+            bounds = (va, va + length)
+            loads.append(bounds)
+            if flags & 1:
+                executable.append(bounds)
         if tag == 2:
             require(length <= 65536 and length % 16 == 0, "dynamic table")
             stream.seek(offset)
@@ -201,9 +235,12 @@ def inspect_elf(stream, manifest, image):
                 require(pos <= length, "ELF note")
     require(executable, "no executable segment")
     if image == "vmlinux":
-        require(builds == [(manifest["symbols"]["build_id"], manifest["build_id"])], "build ID")
+        symbols = manifest["symbols"]
+        require(builds == [(symbols["build_id"], manifest["build_id"])], "build ID")
+        start_in_init = _contains_init_text(stream, header, size, loads, symbols["start_kernel"])
         for key in HOOKS:
-            require(any(a <= manifest["symbols"][key] < b for a, b in executable), "hook address")
+            require(any(a <= symbols[key] < b for a, b in executable) or
+                    key == "start_kernel" and start_in_init, "hook address")
     else:
         sites = [*manifest["markers"].values()] if image == "arxd" else []
         for role, calls in manifest["sites"].items():

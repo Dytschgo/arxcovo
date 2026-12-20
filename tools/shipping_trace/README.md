@@ -30,6 +30,11 @@ from the reviewed shipping binaries. No guest event log or replay input is
 accepted by the CLI. `--publish` reads only the observer's own private bundle
 and never replays it.
 
+Linux 6.18 can place `start_kernel` in executable `.init.text` within a writable
+`PT_LOAD` segment. The observer accepts this boot hook when the entire section
+is file-backed by one load segment, and requires an executable segment for every
+runtime hook.
+
 Other PID 1 children are not decoded unless they exec the measured daemon path.
 The ADR 0100 writer and quota-observer units start with
 `ExecStart=!/usr/bin/setpriv ... -- /usr/local/libexec/arxcovo/arxd <entry>`.
