@@ -515,20 +515,53 @@ pub(in crate::service) fn verify_stripped_roster() -> Result<()> {
     any(target_env = "gnu", target_env = "musl")
 ))]
 fn verify_service_roster(eligible: bool) -> Result<()> {
-    let tids = roster(64)?;
-    ensure!(tids.contains(&getpid()), "missing service main thread");
-    let main = status(getpid())?;
-    let group = exactly(&main, "Groups:").context("missing service supplementary groups")?;
-    for &tid in &tids {
-        let thread = status(tid)?;
-        ensure!(
-            main_status(&thread, SERVICE_MASK, eligible && tid == getpid())
-                && exactly(&thread, "Groups:") == Some(group),
-            "service roster profile"
-        );
-    }
-    ensure!(roster(64)? == tids, "service thread roster changed");
-    Ok(())
+    service_roster(eligible, getpid(), || roster(64), status)
+}
+
+/// The service roster census, retried only on transient churn (`retry_churn`): a non-main
+/// thread whose status vanished mid-census, or a roster that changed between its two reads.
+/// A profile, main-thread, procfs or roster-bound refusal returns at once, and the accepted
+/// attempt checked every thread of one roster that read back equal.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
+fn service_roster(
+    eligible: bool,
+    main: Pid,
+    mut roster: impl FnMut() -> Result<Vec<Pid>>,
+    mut status: impl FnMut(Pid) -> Result<String>,
+) -> Result<()> {
+    use crate::service::linux_test_installed::peer::{Churn, retry_churn, vanished};
+    retry_churn(|| {
+        let tids = roster()?;
+        ensure!(tids.contains(&main), "missing service main thread");
+        let main_text = status(main)?;
+        let group =
+            exactly(&main_text, "Groups:").context("missing service supplementary groups")?;
+        for &tid in &tids {
+            let thread = match status(tid) {
+                Err(error) if tid != main && vanished(&error) => {
+                    return Err(Churn("service thread exited during the census").into());
+                }
+                thread => thread?,
+            };
+            ensure!(
+                main_status(&thread, SERVICE_MASK, eligible && tid == main)
+                    && exactly(&thread, "Groups:") == Some(group),
+                "service roster profile"
+            );
+        }
+        if roster()? != tids {
+            return Err(Churn("service thread roster changed").into());
+        }
+        Ok(())
+    })
 }
 
 fn status(tid: Pid) -> Result<String> {
@@ -740,6 +773,7 @@ pub(in crate::service) fn stop_profile(bound: u64, nnp: bool) -> LiveProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::linux_test_installed::peer::Churn;
 
     const CLOSED_STATUS: &str = "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\nNoNewPrivs:\t1\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\nCapBnd:\t00000000000001c1\nCapPrm:\t00000000000000c1\nCapEff:\t0000000000000041\n";
 
@@ -934,6 +968,186 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A roster census over planned roster reads (the last one repeats) and per-thread
+    /// status answers; returns the outcome and how many rosters and statuses it read.
+    fn census(
+        reads: &[Vec<Pid>],
+        mut answer: impl FnMut(Pid, usize) -> Result<String>,
+    ) -> (Result<()>, usize, usize) {
+        let main = Pid::from_raw(17).unwrap();
+        let (mut rosters, mut statuses) = (0, 0);
+        let outcome = service_roster(
+            false,
+            main,
+            || {
+                rosters += 1;
+                Ok(reads[(rosters - 1).min(reads.len() - 1)].clone())
+            },
+            |tid| {
+                statuses += 1;
+                answer(tid, statuses)
+            },
+        );
+        (outcome, rosters, statuses)
+    }
+
+    fn gone() -> anyhow::Error {
+        std::io::Error::from(std::io::ErrorKind::NotFound).into()
+    }
+
+    #[test]
+    fn service_roster_churn_retries_then_checks_one_whole_stable_roster() {
+        let (main, a, b) = (
+            Pid::from_raw(17).unwrap(),
+            Pid::from_raw(19).unwrap(),
+            Pid::from_raw(21).unwrap(),
+        );
+        // Attempt 1 sees a thread appear, attempt 2 sees it exit, attempt 3 is stable.
+        let reads = [
+            vec![main, a],
+            vec![main, a, b],
+            vec![main, a, b],
+            vec![main, a],
+            vec![main, a],
+            vec![main, a],
+        ];
+        let (outcome, rosters, statuses) = census(&reads, |_, _| Ok(CLOSED_STATUS.into()));
+        outcome.unwrap();
+        assert_eq!(rosters, 6, "three whole attempts");
+        // Each attempt reads main once, then every thread of its first roster.
+        assert_eq!(statuses, 3 + 4 + 3);
+        // The final attempt still checks every thread: a profile fault there refuses.
+        let (outcome, ..) = census(&reads, |tid, n| {
+            Ok(if n > 7 && tid == a {
+                CLOSED_STATUS.replace("Uid:\t0\t0\t0\t0", "Uid:\t1\t1\t1\t1")
+            } else {
+                CLOSED_STATUS.into()
+            })
+        });
+        assert!(outcome.unwrap_err().downcast_ref::<Churn>().is_none());
+    }
+
+    #[test]
+    fn a_non_main_thread_that_vanished_retries_and_a_vanished_main_refuses() {
+        let (main, a) = (Pid::from_raw(17).unwrap(), Pid::from_raw(19).unwrap());
+        let reads = [vec![main, a]];
+        let mut first = true;
+        let (outcome, rosters, statuses) = census(&reads, |tid, _| {
+            if tid == a && std::mem::take(&mut first) {
+                return Err(gone());
+            }
+            Ok(CLOSED_STATUS.into())
+        });
+        outcome.unwrap();
+        // Attempt 1 stops at the vanished thread; attempt 2 reads both rosters.
+        assert_eq!((rosters, statuses), (1 + 2, 3 + 3));
+        // The main thread's status is never churn.
+        let (outcome, rosters, statuses) = census(&reads, |tid, _| {
+            if tid == main {
+                Err(gone())
+            } else {
+                Ok(CLOSED_STATUS.into())
+            }
+        });
+        assert!(outcome.is_err());
+        assert_eq!((rosters, statuses), (1, 1), "no retry");
+        // Nor is a non-main procfs error other than a vanished entry.
+        let (outcome, rosters, _) = census(&reads, |tid, _| {
+            if tid == a {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            } else {
+                Ok(CLOSED_STATUS.into())
+            }
+        });
+        assert!(outcome.is_err());
+        assert_eq!(rosters, 1, "no retry");
+    }
+
+    #[test]
+    fn persistent_churn_fails_closed_after_eight_attempts() {
+        let (main, a, b) = (
+            Pid::from_raw(17).unwrap(),
+            Pid::from_raw(19).unwrap(),
+            Pid::from_raw(21).unwrap(),
+        );
+        let reads: Vec<_> = (0..64)
+            .map(|n| {
+                if n % 2 == 0 {
+                    vec![main, a]
+                } else {
+                    vec![main, a, b]
+                }
+            })
+            .collect();
+        let (outcome, rosters, _) = census(&reads, |_, _| Ok(CLOSED_STATUS.into()));
+        assert!(outcome.unwrap_err().downcast_ref::<Churn>().is_some());
+        assert_eq!(rosters, 2 * 8);
+        // A thread that keeps vanishing also stops at the eighth attempt.
+        let (outcome, rosters, _) = census(&[vec![main, a]], |tid, _| {
+            if tid == a {
+                Err(gone())
+            } else {
+                Ok(CLOSED_STATUS.into())
+            }
+        });
+        assert!(outcome.is_err());
+        assert_eq!(rosters, 8);
+    }
+
+    #[test]
+    fn a_profile_mismatch_or_roster_refusal_fails_with_zero_retries() {
+        let (main, a) = (Pid::from_raw(17).unwrap(), Pid::from_raw(19).unwrap());
+        let wrong = [
+            CLOSED_STATUS.replace("CapEff:\t0000000000000041", "CapEff:\t0000000000000141"),
+            CLOSED_STATUS.replace("Groups:\t\n", "Groups:\t7\n"),
+        ];
+        for wrong in wrong {
+            let (outcome, rosters, statuses) = census(&[vec![main, a]], |tid, _| {
+                Ok(if tid == a {
+                    wrong.clone()
+                } else {
+                    CLOSED_STATUS.into()
+                })
+            });
+            assert!(outcome.is_err());
+            assert_eq!((rosters, statuses), (1, 3), "no retry");
+        }
+        // A roster without the main thread, and a failed roster read, never retry.
+        let (outcome, rosters, statuses) = census(&[vec![a]], |_, _| Ok(CLOSED_STATUS.into()));
+        assert!(outcome.is_err());
+        assert_eq!((rosters, statuses), (1, 0));
+        let mut rosters = 0;
+        assert!(
+            service_roster(
+                false,
+                main,
+                || {
+                    rosters += 1;
+                    anyhow::bail!("service task roster procfs")
+                },
+                |_| Ok(CLOSED_STATUS.into()),
+            )
+            .is_err()
+        );
+        assert_eq!(rosters, 1);
+        // A roster that only fails its bound on the closing read is not churn either.
+        let mut rosters = 0;
+        assert!(
+            service_roster(
+                false,
+                main,
+                || {
+                    rosters += 1;
+                    anyhow::ensure!(rosters == 1, "service task roster bound");
+                    Ok(vec![main, a])
+                },
+                |_| Ok(CLOSED_STATUS.into()),
+            )
+            .is_err()
+        );
+        assert_eq!(rosters, 2);
     }
 
     #[test]

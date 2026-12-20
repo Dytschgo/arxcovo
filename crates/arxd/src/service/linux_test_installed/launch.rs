@@ -31,14 +31,14 @@ use crate::{
         },
         launch_uapi::{CellKind, SealedCell},
         linux_test_installed::peer::{
-            Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
+            Churn, Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
             generation::{self, GenerationWriter},
             lock_until,
             registered::{
                 MANAGER_BUDGET, PairAuthority, PairFacts, PhaseTwo, manager_confirm,
                 manager_cutoff, socket_live,
             },
-            supervisor_pins, supervisor_task, unit_cgroup,
+            retry_churn, supervisor_pins, supervisor_task, unit_cgroup, vanished,
             wire::peer_credentials,
         },
         owner_agreement::{ArxdUnitQuery, ExpectedUnit, QueryRole},
@@ -1094,6 +1094,38 @@ pub(super) fn register_launch(
     registration::register(Registration::accept(custody, listener, born)?)
 }
 
+/// One supervisor census inside a stable eligibility bracket, retried only on transient
+/// churn (`retry_churn`): a non-main task whose procfs entry vanished mid-census, or a roster
+/// that changed between its two reads. A side census, task, missing-main or placement
+/// refusal returns at once, and an accepted attempt ran every check over one stable roster.
+fn supervisor_census(
+    main: u32,
+    mut side: impl FnMut() -> Result<()>,
+    mut roster: impl FnMut() -> Result<Vec<u32>>,
+    mut task: impl FnMut(u32) -> Result<()>,
+    mut placement: impl FnMut() -> Result<String>,
+    unit: &str,
+) -> Result<()> {
+    retry_churn(|| {
+        side()?;
+        let tids = bracketed_roster(&mut roster, |tid| {
+            task(tid).map_err(|error| {
+                if tid != main && vanished(&error) {
+                    Churn("supervisor task exited during the census").into()
+                } else {
+                    error
+                }
+            })
+        })?;
+        ensure!(tids.contains(&main), "missing pinned supervisor main");
+        ensure!(
+            placement()? == format!("0::{unit}/supervisor\n"),
+            "supervisor placement"
+        );
+        Ok(())
+    })
+}
+
 /// This process's own task IDs, from procfs only.
 fn own_task_ids() -> Result<Vec<u32>> {
     let directory = File::open("/proc/self/task")?;
@@ -1230,25 +1262,25 @@ impl LivePair {
         let main = read.main();
         let unit = expected.control_group.as_str();
         let checked = eligibility::bracket(Some(read), |state| {
-            pair.side()?;
-            let tids = bracketed_roster(own_task_ids, |tid| {
-                let status = proc_text(&format!("/proc/self/task/{tid}/status"))?;
-                let profile = supervisor_status(&status)
-                    || (may_hold_setpcap(state, tid, main) && eligible_main_status(&status));
-                supervisor_task(
-                    &status,
-                    &proc_text(&format!("/proc/self/task/{tid}/cgroup"))?,
-                    profile,
-                    (pins.0.as_str(), pins.1),
-                    unit,
-                )
-            })?;
-            ensure!(tids.contains(&main), "missing pinned supervisor main");
-            ensure!(
-                proc_text("/proc/self/cgroup")? == format!("0::{unit}/supervisor\n"),
-                "supervisor placement"
-            );
-            Ok(())
+            supervisor_census(
+                main,
+                || pair.side().map(drop),
+                own_task_ids,
+                |tid| {
+                    let status = proc_text(&format!("/proc/self/task/{tid}/status"))?;
+                    let profile = supervisor_status(&status)
+                        || (may_hold_setpcap(state, tid, main) && eligible_main_status(&status));
+                    supervisor_task(
+                        &status,
+                        &proc_text(&format!("/proc/self/task/{tid}/cgroup"))?,
+                        profile,
+                        (pins.0.as_str(), pins.1),
+                        unit,
+                    )
+                },
+                || proc_text("/proc/self/cgroup"),
+                unit,
+            )
         });
         if checked.is_err() {
             pair.invalidate();
@@ -1523,6 +1555,120 @@ impl Drop for LivePair {
             eprintln!("arxd: registered pair cleanup incomplete: {error:#}");
         }
     }
+}
+
+#[test]
+fn the_supervisor_census_retries_churn_but_never_a_refusal() {
+    const UNIT: &str = "/system.slice/arxd.service";
+    let placed = || -> Result<String> { Ok(format!("0::{UNIT}/supervisor\n")) };
+    let gone = || -> anyhow::Error { std::io::Error::from(std::io::ErrorKind::NotFound).into() };
+    // A task appears between the reads, then a non-main task vanishes, then a stable census.
+    let (mut rosters, mut sides, mut first) = (0, 0, true);
+    supervisor_census(
+        10,
+        || {
+            sides += 1;
+            Ok(())
+        },
+        || {
+            rosters += 1;
+            Ok(if rosters == 1 {
+                vec![10, 11]
+            } else {
+                vec![10, 11, 12]
+            })
+        },
+        |tid| {
+            if tid == 12 && std::mem::take(&mut first) {
+                return Err(gone());
+            }
+            Ok(())
+        },
+        placed,
+        UNIT,
+    )
+    .unwrap();
+    assert_eq!((rosters, sides), (2 + 1 + 2, 3), "three whole attempts");
+    // A refused supervisor task stops attempt 1 even while the roster keeps churning.
+    let (mut rosters, mut tasks) = (0, 0);
+    let refused = supervisor_census(
+        10,
+        || Ok(()),
+        || {
+            rosters += 1;
+            Ok(if rosters % 2 == 1 {
+                vec![10, 11]
+            } else {
+                vec![10, 11, 12]
+            })
+        },
+        |tid| {
+            tasks += 1;
+            if tid == 11 {
+                supervisor_task("", "", false, ("", 1), UNIT)
+            } else {
+                Ok(())
+            }
+        },
+        placed,
+        UNIT,
+    );
+    assert!(refused.unwrap_err().downcast_ref::<Churn>().is_none());
+    assert_eq!((rosters, tasks), (1, 2), "no retry");
+    // Neither a side refusal, a vanished main, a missing main nor a foreign placement retries.
+    let mut rosters = 0;
+    let mut census = |side: bool, tids: Vec<u32>, main_gone: bool, placement: &str| {
+        rosters = 0;
+        let placement = placement.to_owned();
+        supervisor_census(
+            10,
+            || if side { Ok(()) } else { bail!("pair side") },
+            || {
+                rosters += 1;
+                Ok(tids.clone())
+            },
+            |tid| {
+                if main_gone && tid == 10 {
+                    Err(gone())
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(placement.clone()),
+            UNIT,
+        )
+        .map(|()| rosters)
+        .map_err(|error| (error, rosters))
+    };
+    let ok = format!("0::{UNIT}/supervisor\n");
+    assert_eq!(census(true, vec![10, 11], false, &ok).unwrap(), 2);
+    assert_eq!(census(false, vec![10, 11], false, &ok).unwrap_err().1, 0);
+    assert_eq!(census(true, vec![10, 11], true, &ok).unwrap_err().1, 1);
+    assert_eq!(census(true, vec![11, 12], false, &ok).unwrap_err().1, 2);
+    let foreign = format!("0::{UNIT}/actor\n");
+    assert_eq!(
+        census(true, vec![10, 11], false, &foreign).unwrap_err().1,
+        2
+    );
+    // Persistent churn fails closed after eight whole attempts.
+    let mut rosters = 0;
+    let churn = supervisor_census(
+        10,
+        || Ok(()),
+        || {
+            rosters += 1;
+            Ok(if rosters % 2 == 1 {
+                vec![10]
+            } else {
+                vec![10, 11]
+            })
+        },
+        |_| Ok(()),
+        placed,
+        UNIT,
+    );
+    assert!(churn.unwrap_err().downcast_ref::<Churn>().is_some());
+    assert_eq!(rosters, 2 * 8);
 }
 
 #[test]

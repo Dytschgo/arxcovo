@@ -587,8 +587,55 @@ pub(crate) fn bracketed_roster(
     for tid in &before {
         task(*tid)?;
     }
-    anyhow::ensure!(read()? == before, "task roster changed during the census");
+    if read()? != before {
+        return Err(Churn("task roster changed during the census").into());
+    }
     Ok(before)
+}
+
+/// Transient task churn seen by one roster census: a non-main task that exited mid-census,
+/// or a roster that changed between its two reads. Only [`retry_churn`] ever retries it;
+/// [`bracketed_roster`] itself still refuses it at once.
+#[derive(Debug)]
+pub(crate) struct Churn(pub(crate) &'static str);
+
+impl std::fmt::Display for Churn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Churn {}
+
+/// Whole census attempts before persistent churn fails closed.
+#[cfg(target_os = "linux")]
+pub(crate) const CHURN_ATTEMPTS: u32 = 8;
+#[cfg(target_os = "linux")]
+const CHURN_PAUSE: Duration = Duration::from_millis(2);
+
+/// Runs one whole `census` up to [`CHURN_ATTEMPTS`] times, pausing [`CHURN_PAUSE`] after
+/// each attempt that failed only with [`Churn`]. Every other error, and the last attempt's
+/// churn, returns at once, so an accepted result is always one complete census.
+#[cfg(target_os = "linux")]
+pub(crate) fn retry_churn<T>(mut census: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut attempt = 1;
+    loop {
+        match census() {
+            Err(error) if attempt < CHURN_ATTEMPTS && error.downcast_ref::<Churn>().is_some() => {
+                attempt += 1;
+                std::thread::sleep(CHURN_PAUSE);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// `error` is a procfs entry that no longer exists (`ENOENT`).
+#[cfg(target_os = "linux")]
+pub(crate) fn vanished(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn status_field<'a>(status: &'a str, key: &str) -> Option<&'a str> {

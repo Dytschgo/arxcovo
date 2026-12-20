@@ -24,7 +24,9 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, sync::Arc};
+use std::{fs::File, io::Read, os::fd::AsFd, sync::Arc};
+
+mod golden;
 
 const MEMINFO_MAX: u64 = 64 << 10;
 const PUBLIC_MAX: u64 = 16_384;
@@ -297,21 +299,31 @@ impl DeploymentFacts for StagedDeployment {
     }
 
     /// The staged sealed Ubuntu golden, charged against held storage and bound only when
-    /// the sealed build reads back with exactly these disk and VARS digests.
+    /// the sealed build reads back with exactly these slots, identities and digests. The
+    /// slots and evidence come from P0's held, pin-verified golden directory.
     fn publication(&self) -> Result<Option<GoldenPublication>> {
-        let (recipe, template, _, _) = self.stage.golden();
+        let (recipe, template, generation, media_generation) = self.stage.golden();
         let (_, claim) = self.workload();
         let (_, _, capacity) = self.storage.observation(None)?;
+        let pins = self.stage.custody_pins();
+        let media = self.stage.golden_media();
+        let [_, held, _] = self.storage.guest_directories()?;
+        let (slots, evidence) = golden::inspect(
+            held.as_fd(),
+            &pins.golden_dir,
+            generation,
+            media,
+            pins.hard_bound_bytes,
+            &golden::PRODUCTION,
+        )
+        .context("held golden directory")?;
         Ok(Some(GoldenPublication {
-            template: sealed_golden(
-                template,
-                recipe,
-                {
-                    let [disk, vars] = self.stage.golden_media();
-                    (disk.sha256, vars.sha256)
-                },
-                claim,
-            ),
+            template: sealed_golden(template, recipe, (media[0].sha256, media[1].sha256), claim),
+            generation,
+            media_generation,
+            recipe_id: hex::encode(recipe),
+            slots,
+            evidence,
             capacity: capacity.context("golden storage capacity unavailable")?,
         }))
     }

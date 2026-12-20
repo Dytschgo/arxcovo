@@ -348,6 +348,44 @@ impl Setup {
         })
     }
 
+    /// The fixture on a fresh store that has no catalog rows: `publish` must create the
+    /// sealed golden itself, as the installed route does on a new install.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(in crate::vm) fn open_published(
+        publish: impl FnOnce(&VmController<FakeClock>, &InstalledScope) -> Result<()>,
+    ) -> Result<Self> {
+        let (dir, clock) = (private_temp(), FakeClock(Arc::new(AtomicI64::new(T0))));
+        let ctrl = VmController::open(dir.path(), VmPolicy::default(), clock.clone())?;
+        let scope = ctrl.installed_ensure_enrollment(&EnrollmentInput {
+            principal: "alice",
+            uid: 1000,
+            gid: 1000,
+            credential_incarnation: 1,
+            template_id: [0x10; 16],
+            golden_generation: [0x20; 16],
+            binding_digest: [0x44; 32],
+        })?;
+        anyhow::ensure!(
+            ctrl.installed_catalog_template(&scope)?.is_none()
+                && ctrl.installed_sealed_golden(&scope)?.is_none(),
+            "the fresh store already has a golden"
+        );
+        publish(&ctrl, &scope)?;
+        let golden = ctrl.installed_sealed_golden(&scope)?.expect("golden");
+        Ok(Self {
+            dir,
+            clock,
+            ctrl,
+            scope,
+            golden,
+        })
+    }
+
     /// Request plus typed-custody storage for the fixture writer.
     pub(crate) fn new_req(
         &self,

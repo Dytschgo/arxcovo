@@ -42,13 +42,20 @@ pub(crate) trait GoldenPublisher: GoldenCatalog {
 
 impl<C: Clock> GoldenPublisher for VmController<C> {
     fn seal(&self, golden: &GoldenPublication) -> Result<std::result::Result<(), Refusal>> {
-        self.record_sealed_template(&golden.template, Ok(golden.capacity))
+        self.record_installed_sealed_golden(golden)
     }
 }
 
-/// One verified golden and the capacity observed through its held storage.
+/// One verified golden: its sealed template, the golden generation and its
+/// held artifacts, and the capacity observed through its held storage. The
+/// controller records all of it in one transaction.
 pub(crate) struct GoldenPublication {
     pub(crate) template: SealedTemplate,
+    pub(crate) generation: Id,
+    pub(crate) media_generation: u64,
+    pub(crate) recipe_id: String,
+    pub(crate) slots: PairSlots,
+    pub(crate) evidence: [ArtifactEvidence; 2],
     pub(crate) capacity: Capacity,
 }
 
@@ -138,6 +145,10 @@ impl CatalogBinding {
             t.id == scope.template_id && t.guest == Guest::UbuntuX86_64,
             "published golden is not the enrolled Ubuntu template"
         );
+        ensure!(
+            golden.generation == scope.golden_generation && golden.recipe_id == recipe,
+            "published golden is not the enrolled generation and recipe"
+        );
         match publisher.seal(golden)? {
             Ok(()) | Err(Refusal::Busy) => {}
             Err(refusal) => bail!("golden publication refused: {refusal:?}"),
@@ -147,6 +158,13 @@ impl CatalogBinding {
             bound.pins.disk.pin.sha256 == t.disk_digest
                 && bound.pins.vars.pin.sha256 == t.vars_digest,
             "sealed golden differs from the published template"
+        );
+        // An existing (`Busy`) row must be exactly this golden: the same
+        // object keys, file identities, directories and sizes.
+        let slots = publisher.sealed(scope)?.map(|(slots, _)| slots);
+        ensure!(
+            [bound.pins.disk, bound.pins.vars] == golden.evidence && slots == Some(golden.slots),
+            "sealed golden differs from the published artifacts"
         );
         Ok(bound)
     }
