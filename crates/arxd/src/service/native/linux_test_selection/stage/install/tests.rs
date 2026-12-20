@@ -17,6 +17,8 @@ use std::{
     fs::{self, Permissions},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::PathBuf,
+    sync::mpsc,
+    thread,
 };
 
 const KEY: &str = "linux-test-recovery.seed";
@@ -97,6 +99,15 @@ impl Fixture {
     }
 
     pub(super) fn install(&self, manager: &Fake) -> Result<()> {
+        self.install_with_wait(manager, RESTART_LOCK_TIMEOUT, thread::sleep)
+    }
+
+    fn install_with_wait(
+        &self,
+        manager: &Fake,
+        timeout: Duration,
+        sleep: impl Fn(Duration),
+    ) -> Result<()> {
         let source = File::open(&self.source).unwrap();
         let config = File::open(&self.config.dir).unwrap();
         let units = File::open(&self.units).unwrap();
@@ -114,7 +125,7 @@ impl Fixture {
             boot: [0x1b; 16],
             manifest: &manifest,
         }
-        .publish(manager, || Ok(()))
+        .publish(manager, || Ok(()), timeout, sleep)
     }
 
     pub(super) fn path(&self, i: usize) -> PathBuf {
@@ -126,14 +137,19 @@ impl Fixture {
 pub(super) struct Fake {
     running: bool,
     pid: bool,
-    restarted: Cell<bool>,
+    checked_stopped: Cell<bool>,
+    on_restart: Option<Box<dyn Fn()>>,
+    restarted: Cell<Option<Instant>>,
     observations: Cell<u32>,
     change_invocation: bool,
 }
 
 impl Manager for Fake {
     fn show(&self, name: &'static str) -> Result<Vec<u8>> {
-        let live = self.restarted.get();
+        let live = self.restarted.get().is_some();
+        if !live {
+            self.checked_stopped.set(true);
+        }
         let running = live || (self.running && name == "arxcovo-writer-manager.service");
         let (active, sub, pid) = if running {
             ("active", "running", 42)
@@ -160,9 +176,102 @@ impl Manager for Fake {
     }
 
     fn restart(&self) -> Result<()> {
-        self.restarted.set(true);
+        if let Some(on_restart) = &self.on_restart {
+            on_restart();
+        }
+        self.restarted.set(Some(Instant::now()));
         Ok(())
     }
+}
+
+#[test]
+fn restart_waits_for_the_eager_inventory_reader_before_publishing() {
+    let f = Fixture::new();
+    let config = File::open(&f.config.dir).unwrap();
+    let (start, restarting) = mpsc::channel();
+    let (locked, ready) = mpsc::channel();
+    let (retry, contended) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        restarting.recv().unwrap();
+        flock(config.as_fd(), libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        locked.send(()).unwrap();
+        // Start the hold time only after the writer saw real contention.
+        contended.recv().unwrap();
+        thread::sleep(Duration::from_millis(45));
+        drop(config);
+    });
+    let manager = Fake {
+        on_restart: Some(Box::new(move || {
+            start.send(()).unwrap();
+            ready.recv().unwrap();
+        })),
+        ..Fake::default()
+    };
+    let result = f.install_with_wait(&manager, RESTART_LOCK_TIMEOUT, move |delay| {
+        let _ = retry.send(());
+        thread::sleep(delay);
+    });
+    drop(manager);
+    reader.join().unwrap();
+    result.unwrap();
+    assert!((0..NAMES.len()).all(|i| f.path(i).is_file()));
+    assert!(read(&f.config, &fresh).unwrap().is_some());
+}
+
+#[test]
+fn restart_reader_past_the_deadline_leaves_all_stage_files_absent() {
+    let f = Fixture::new();
+    let config = File::open(&f.config.dir).unwrap();
+    let manager = Fake {
+        on_restart: Some(Box::new(move || {
+            flock(config.as_fd(), libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        })),
+        ..Fake::default()
+    };
+    let timeout = Duration::from_millis(35);
+    assert_eq!(
+        f.install_with_wait(&manager, timeout, thread::sleep),
+        Err(Error::Layout)
+    );
+    assert!(manager.restarted.get().unwrap().elapsed() >= timeout);
+    assert_eq!(manager.observations.get(), 0);
+    assert!((0..NAMES.len()).all(|i| !f.path(i).try_exists().unwrap()));
+}
+
+#[test]
+fn initial_config_contention_neither_waits_nor_contacts_the_manager() {
+    let f = Fixture::new();
+    flock(f.config.parent.as_fd(), libc::LOCK_SH | libc::LOCK_NB).unwrap();
+    let manager = Fake::default();
+    assert_eq!(
+        f.install_with_wait(&manager, RESTART_LOCK_TIMEOUT, |_| panic!(
+            "unexpected wait"
+        )),
+        Err(Error::Layout)
+    );
+    assert!(!manager.checked_stopped.get());
+    assert!(manager.restarted.get().is_none());
+}
+
+#[test]
+fn interrupted_relock_retries_but_permanent_errors_stop_immediately() {
+    let mut attempts = [
+        Err(ErrorKind::Interrupted.into()),
+        Err(ErrorKind::PermissionDenied.into()),
+    ]
+    .into_iter();
+    let waits = Cell::new(0);
+    let result = lock_after_restart(
+        || attempts.next().unwrap(),
+        RESTART_LOCK_TIMEOUT,
+        |delay| {
+            assert_eq!(delay, Duration::from_millis(25));
+            waits.set(waits.get() + 1);
+        },
+    );
+    assert_eq!(result, Err(Error::Layout));
+    assert_eq!(waits.get(), 1);
+    assert_eq!(attempts.len(), 0);
 }
 
 #[test]
@@ -252,7 +361,7 @@ fn running_or_populated_refuses_before_any_write() {
             ..Fake::default()
         };
         assert_eq!(f.install(&manager), Err(Error::Manager));
-        assert!(!manager.restarted.get());
+        assert!(manager.restarted.get().is_none());
         assert_eq!(fs::read_dir(&f.units).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&f.config.dir).unwrap().count(), 3);
         assert!(f.config.read().is_ok());

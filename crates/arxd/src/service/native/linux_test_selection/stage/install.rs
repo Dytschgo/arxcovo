@@ -31,12 +31,20 @@ use crate::service::{
 use files::{Dir, PRIVATE, UNIT};
 use records::Records;
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use std::{ffi::OsString, os::fd::AsFd, path::Path};
+use std::{
+    ffi::OsString,
+    io::{self, ErrorKind},
+    os::fd::AsFd,
+    path::Path,
+    time::{Duration, Instant},
+};
 use systemd::{Manager, Systemd};
 use units::Units;
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Error>;
+
+const RESTART_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(in crate::service) use recovery::recovery_entry;
 
@@ -51,8 +59,34 @@ pub(in crate::service) fn install_entry(args: &[OsString]) -> Option<i32> {
     })
 }
 
+fn try_lock(file: &File) -> io::Result<()> {
+    flock(file.as_fd(), libc::LOCK_EX | libc::LOCK_NB)
+}
+
 fn lock(file: &File) -> Result<()> {
-    flock(file.as_fd(), libc::LOCK_EX | libc::LOCK_NB).map_err(|_| Error::Layout)
+    try_lock(file).map_err(|_| Error::Layout)
+}
+
+fn lock_after_restart(
+    mut attempt: impl FnMut() -> io::Result<()>,
+    timeout: Duration,
+    sleep: impl Fn(Duration),
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let Err(err) = attempt() else {
+            return Ok(());
+        };
+        if !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+            return Err(Error::Layout);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        sleep(remaining.min(Duration::from_millis(25)));
+    }
+    Err(Error::Layout)
 }
 
 fn run() -> Result<()> {
@@ -88,7 +122,7 @@ fn run() -> Result<()> {
         boot: host_boot_id().map_err(|_| Error::Config)?,
         manifest: &release.manifest,
     };
-    install.publish(&Systemd, verify)
+    install.publish(&Systemd, verify, RESTART_LOCK_TIMEOUT, std::thread::sleep)
 }
 
 struct Installer<'a, R> {
@@ -161,7 +195,13 @@ impl<R: Resolver> Installer<'_, R> {
         Ok((seed, true))
     }
 
-    fn publish(&self, manager: &impl Manager, verify: impl Fn() -> Result<()>) -> Result<()> {
+    fn publish(
+        &self,
+        manager: &impl Manager,
+        verify: impl Fn() -> Result<()>,
+        restart_timeout: Duration,
+        sleep: impl Fn(Duration),
+    ) -> Result<()> {
         // Keep a separate installer lock across the startup window. The daemon
         // itself must be able to take the shared inventory lock before READY.
         lock(self.source.file)?;
@@ -199,7 +239,9 @@ impl<R: Resolver> Installer<'_, R> {
         units.install(self.units)?;
         flock(self.config.file.as_fd(), libc::LOCK_UN).map_err(|_| Error::Layout)?;
         manager.restart()?;
-        lock(self.config.file)?;
+        // Eager startup can still hold a shared inventory lock after READY.
+        // The source lock continues to exclude other installers while we wait.
+        lock_after_restart(|| try_lock(self.config.file), restart_timeout, sleep)?;
         verify()?;
         self.config.directory(0o700)?;
         self.units.directory(0o755)?;
