@@ -5,8 +5,9 @@ mod get_all;
 mod inspection;
 mod inventory;
 mod properties;
+mod stability;
 
-pub(super) use inspection::Snapshot;
+use inspection::Snapshot;
 
 use crate::{
     service::system_bus::{self, OUTPUT_LIMIT, Query, SystemBus},

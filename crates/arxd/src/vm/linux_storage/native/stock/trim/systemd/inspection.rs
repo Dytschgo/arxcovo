@@ -66,6 +66,21 @@ pub(in crate::vm::linux_storage::native::stock::trim) struct Snapshot {
     units: InventoryRows,
 }
 
+impl Snapshot {
+    /// Read the active timers and pending jobs again. Both must equal the
+    /// snapshot's own, so no timer activation or job ran while it was read.
+    pub(super) fn same_schedule(
+        &self,
+        query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
+    ) -> Result<(), NativeRefusal> {
+        let timers = loaded_timers(&query(Request::Timers)?)?;
+        let jobs = pending_jobs(&query(Request::Jobs)?)?;
+        (timers == self.active_timers && jobs == self.jobs)
+            .then_some(())
+            .ok_or(UNKNOWN)
+    }
+}
+
 pub(super) fn observe(
     query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
     show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,

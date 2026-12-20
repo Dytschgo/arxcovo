@@ -132,10 +132,10 @@ impl TrimPolicy for StockTrimPolicy {
         manager.require_disabled(&TRIM_UNITS)?;
         let inspect = |state, main| {
             let subjects = self.subjects.require_confined(state, main)?;
-            let scheduled = manager.trim_snapshot(&live.path)?;
-            if scheduled != manager.trim_snapshot(&live.path)?
-                || subjects != self.subjects.require_confined(state, main)?
-            {
+            // One snapshot between two equal configuration brackets, then
+            // the same active timers and jobs. See systemd::stability.
+            manager.stable_trim_snapshot(&live.path)?;
+            if subjects != self.subjects.require_confined(state, main)? {
                 return Err(UNKNOWN);
             }
             Ok(())

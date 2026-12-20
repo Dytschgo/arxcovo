@@ -455,7 +455,7 @@ fn stock(unit: &str, key: &str) -> Vec<u8> {
 
 /// `normal`, except that one GetAll property of one unit is replaced.
 fn replaced(style: Style, call: &Call, target: (&str, &str), value: &[u8]) -> Vec<u8> {
-    if call.member != "GetAll" {
+    if call.member != "GetAll" || call.path == MANAGER_PATH {
         return normal(style, call);
     }
     all(style, call, |unit, key| {
@@ -467,11 +467,67 @@ fn replaced(style: Style, call: &Call, target: (&str, &str), value: &[u8]) -> Ve
     })
 }
 
+const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
+// /proc never gains this entry, so the stock search path is one absent root.
+const ABSENT_UNIT_PATH: &str = "/proc/arx-absent-unit-path";
+
+/// Answer the Manager `GetAll`, including properties the bracket never
+/// reads. `None` omits the property.
+fn manager_all(style: Style, call: &Call, value: impl Fn(&str) -> Option<Vec<u8>>) -> Vec<u8> {
+    assert_eq!(call.path, MANAGER_PATH);
+    let mut expected = Vec::new();
+    text(&mut expected, "org.freedesktop.systemd1.Manager");
+    assert_eq!(call.body, expected);
+    let keys = [
+        "Version",
+        "Progress",
+        "UnitPath",
+        "GeneratorsStartTimestampMonotonic",
+        "GeneratorsFinishTimestampMonotonic",
+        "UnitsLoadStartTimestampMonotonic",
+        "UnitsLoadFinishTimestampMonotonic",
+        "Environment",
+    ];
+    let entries: Vec<_> = keys
+        .into_iter()
+        .filter_map(|key| Some((key, value(key)?)))
+        .collect();
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(key, value)| (*key, value.as_slice()))
+        .collect();
+    reply(
+        style,
+        call,
+        OWNER,
+        CLIENT,
+        "a{sv}",
+        &get_all::dictionary(&entries),
+    )
+}
+
+fn stock_manager(key: &str) -> Vec<u8> {
+    match key {
+        "Version" => string("262.1"),
+        "Progress" => [&b"\x01d\0\0\0\0\0\0"[..], &1.0_f64.to_le_bytes()].concat(),
+        "UnitPath" => names(&[ABSENT_UNIT_PATH]),
+        "GeneratorsStartTimestampMonotonic" => bus_u64(1_000),
+        "GeneratorsFinishTimestampMonotonic" => bus_u64(2_000),
+        "UnitsLoadStartTimestampMonotonic" => bus_u64(3_000),
+        "UnitsLoadFinishTimestampMonotonic" => bus_u64(4_000),
+        "Environment" => names(&["LANG=C.UTF-8"]),
+        other => panic!("unexpected manager property {other}"),
+    }
+}
+
 fn normal(style: Style, call: &Call) -> Vec<u8> {
     if call.member != "GetAll" {
-        assert_eq!(call.path, "/org/freedesktop/systemd1");
+        assert_eq!(call.path, MANAGER_PATH);
     }
     let (signature, body) = match call.member.as_str() {
+        "GetAll" if call.path == MANAGER_PATH => {
+            return manager_all(style, call, |key| Some(stock_manager(key)));
+        }
         "GetAll" => return all(style, call, |unit, key| Some(stock(unit, key))),
         "ListUnitFilesByPatterns" => {
             let mut args = Vec::new();
@@ -531,6 +587,194 @@ fn both_daemons_verify_mount_stock_units_and_stable_scheduled_work() {
             },
         );
         assert_eq!(proofs, 2);
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    manager: usize,
+    enabled: usize,
+    timers: usize,
+    jobs: usize,
+}
+
+/// Run `stable_trim_snapshot`, letting `vary` replace an answer. It sees
+/// the call and how many manager, timer and job reads came before it.
+fn bracketed(
+    mut vary: impl FnMut(&Call, &Counts) -> Option<Vec<u8>> + Send,
+) -> (Result<()>, Counts) {
+    let mut counts = Counts::default();
+    let result = over_bus(
+        Style::Broker,
+        |call| {
+            let answer = vary(call, &counts).unwrap_or_else(|| normal(Style::Broker, call));
+            match call.member.as_str() {
+                "GetAll" if call.path == MANAGER_PATH => counts.manager += 1,
+                "ListUnitFilesByPatterns" => counts.enabled += 1,
+                "ListUnitsByPatterns" => counts.timers += 1,
+                "ListJobs" => counts.jobs += 1,
+                _ => {}
+            }
+            Some(answer)
+        },
+        |manager| manager.stable_trim_snapshot(b"/test"),
+    );
+    (result, counts)
+}
+
+#[test]
+fn one_bracketed_snapshot_replaces_the_second_unit_file_scan() {
+    let (result, counts) = bracketed(|_, _| None);
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        (counts.manager, counts.enabled, counts.timers, counts.jobs),
+        (2, 1, 2, 2)
+    );
+}
+
+#[test]
+fn a_manager_reload_or_search_path_change_refuses_the_snapshot() {
+    for key in [
+        "UnitPath",
+        "GeneratorsStartTimestampMonotonic",
+        "GeneratorsFinishTimestampMonotonic",
+        "UnitsLoadStartTimestampMonotonic",
+        "UnitsLoadFinishTimestampMonotonic",
+    ] {
+        for missing in [false, true] {
+            let (result, _) = bracketed(|call, counts| {
+                (call.member == "GetAll" && call.path == MANAGER_PATH && counts.manager == 1).then(
+                    || {
+                        manager_all(Style::Broker, call, |name| {
+                            if name != key {
+                                Some(stock_manager(name))
+                            } else if missing {
+                                None
+                            } else if name == "UnitPath" {
+                                Some(names(&[ABSENT_UNIT_PATH, "/proc/arx-absent-2"]))
+                            } else {
+                                Some(bus_u64(9_999))
+                            }
+                        })
+                    },
+                )
+            });
+            assert_eq!(result, Err(UNKNOWN), "{key} missing={missing}");
+        }
+    }
+    // A wrongly typed timestamp or search path refuses before the snapshot.
+    for (key, value) in [
+        (
+            "UnitsLoadFinishTimestampMonotonic",
+            b"\x01u\0\0\x01\0\0\0".to_vec(),
+        ),
+        ("UnitPath", string(ABSENT_UNIT_PATH)),
+        ("UnitPath", names(&[])),
+        ("UnitPath", names(&["relative"])),
+    ] {
+        let (result, counts) = bracketed(|call, _| {
+            (call.member == "GetAll" && call.path == MANAGER_PATH).then(|| {
+                manager_all(Style::Broker, call, |name| {
+                    Some(if name == key {
+                        value.clone()
+                    } else {
+                        stock_manager(name)
+                    })
+                })
+            })
+        });
+        assert_eq!(result, Err(UNKNOWN), "{key}");
+        assert_eq!(counts.enabled, 0, "{key}");
+    }
+}
+
+#[test]
+fn a_timer_or_job_change_after_the_snapshot_refuses() {
+    let empty = array(Vec::new());
+    let (result, _) = bracketed(|call, counts| {
+        (call.member == "ListUnitsByPatterns" && counts.timers == 1)
+            .then(|| reply(Style::Broker, call, OWNER, CLIENT, "a(ssssssouso)", &empty))
+    });
+    assert_eq!(result, Err(UNKNOWN), "timer stopped");
+    for jobs in [array(Vec::new()), job("other.service")] {
+        let (result, _) = bracketed(|call, counts| {
+            (call.member == "ListJobs" && counts.jobs == 1)
+                .then(|| reply(Style::Broker, call, OWNER, CLIENT, "a(usssoo)", &jobs))
+        });
+        assert_eq!(result, Err(UNKNOWN), "job changed");
+    }
+}
+
+#[test]
+fn a_search_path_change_during_the_snapshot_refuses() {
+    type Change = fn(&Path);
+    let changes: &[(&str, Option<Change>)] = &[
+        ("unchanged", None),
+        (
+            "add a unit",
+            Some(|base| std::fs::write(base.join("system/new.service"), b"").unwrap()),
+        ),
+        (
+            "remove a unit",
+            Some(|base| std::fs::remove_file(base.join("system/a.service")).unwrap()),
+        ),
+        (
+            "modify a unit",
+            Some(|base| std::fs::write(base.join("system/a.service"), b"[Unit]\n").unwrap()),
+        ),
+        (
+            "add a wants link",
+            Some(|base| {
+                let link = base.join("system/timers.target.wants/a.timer");
+                std::os::unix::fs::symlink("../a.service", link).unwrap();
+            }),
+        ),
+        (
+            "add a drop-in",
+            Some(|base| std::fs::write(base.join("system/a.service.d/x.conf"), b"").unwrap()),
+        ),
+        (
+            "create a transient directory",
+            Some(|base| std::fs::create_dir(base.join("transient")).unwrap()),
+        ),
+    ];
+    for &(label, change) in changes {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        for dir in ["system/timers.target.wants", "system/a.service.d"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("system/a.service"), b"").unwrap();
+        let roots = [
+            base.join("system").to_str().unwrap().to_owned(),
+            base.join("transient").to_str().unwrap().to_owned(),
+        ];
+        let roots: Vec<_> = roots.iter().map(String::as_str).collect();
+        let mut changed = false;
+        let (result, _) = bracketed(|call, _| {
+            // The first job read is inside the snapshot.
+            if call.member == "ListJobs" && !changed {
+                changed = true;
+                if let Some(change) = change {
+                    change(&base);
+                }
+            }
+            (call.member == "GetAll" && call.path == MANAGER_PATH).then(|| {
+                manager_all(Style::Broker, call, |key| {
+                    Some(if key == "UnitPath" {
+                        names(&roots)
+                    } else {
+                        stock_manager(key)
+                    })
+                })
+            })
+        });
+        let expected = if change.is_none() {
+            Ok(())
+        } else {
+            Err(UNKNOWN)
+        };
+        assert_eq!(result, expected, "{label}");
     }
 }
 
@@ -1314,6 +1558,7 @@ fn production_trim_sources_do_not_launch_programs() {
         include_str!("get_all.rs"),
         include_str!("inventory.rs"),
         include_str!("properties.rs"),
+        include_str!("stability.rs"),
     ] {
         assert!(!source.contains("Command::new"));
         assert!(!source.contains("process::Command"));

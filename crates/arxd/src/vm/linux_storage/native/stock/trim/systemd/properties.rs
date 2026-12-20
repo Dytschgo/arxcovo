@@ -55,7 +55,12 @@ impl Manager {
     // not-found units. GetUnit alone only resolves already loaded units.
     // One GetAll per interface replaces a round trip per property. Each
     // returned body is byte-identical to that property's Get reply.
-    fn properties(&self, path: &str, interface: &str, keys: &[&str]) -> Result<Vec<Vec<u8>>> {
+    pub(super) fn properties(
+        &self,
+        path: &str,
+        interface: &str,
+        keys: &[&str],
+    ) -> Result<Vec<Vec<u8>>> {
         let body = self.query(Query::Properties { path, interface })?;
         get_all::properties(&body, keys)
     }
