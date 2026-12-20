@@ -1163,6 +1163,132 @@ def elf(kind, second):
     return data
 
 
+class KernelHookELF(unittest.TestCase):
+    DATA_OFFSET = 4096
+    INIT_OFFSET = DATA_OFFSET + 256
+    INIT_SIZE = 64
+    NAMES_OFFSET = 8192
+    SECTION_TABLE = NAMES_OFFSET + 64
+    NAMES = b"\0.init.text\0.init.data\0.init.text.extra\0.shstrtab\0"
+
+    def setUp(self):
+        self.m = manifest()
+        self.m["symbols"]["start_kernel"] = K + self.INIT_OFFSET
+        self.data = elf(2, 4)
+        self.data.extend(bytes(self.SECTION_TABLE + 3 * 64 - len(self.data)))
+        struct.pack_into("<Q", self.data, 40, self.SECTION_TABLE)
+        struct.pack_into("<4H", self.data, 56, 3, 64, 3, 2)
+        self.set_data_segment(4096)
+        self.data[self.NAMES_OFFSET:self.NAMES_OFFSET + len(self.NAMES)] = self.NAMES
+        self.set_init_section()
+        struct.pack_into("<IIQQQQIIQQ", self.data, self.SECTION_TABLE + 2 * 64,
+                         self.NAMES.index(b".shstrtab"), 3, 0, 0, self.NAMES_OFFSET,
+                         len(self.NAMES), 0, 0, 1, 0)
+
+    def set_data_segment(self, file_size):
+        struct.pack_into("<II6Q", self.data, 64 + 2 * 56, 1, 6, self.DATA_OFFSET,
+                         K + self.DATA_OFFSET, 0, file_size, 4096, 4096)
+
+    def set_init_section(self, name=1, kind=1, flags=0x6, address=K + INIT_OFFSET,
+                         offset=INIT_OFFSET, size=INIT_SIZE):
+        struct.pack_into("<IIQQQQIIQQ", self.data, self.SECTION_TABLE + 64,
+                         name, kind, flags, address, offset, size, 0, 0, 16, 0)
+
+    def inspect_kernel(self):
+        with tempfile.TemporaryFile() as stream:
+            stream.write(self.data)
+            stream.seek(0)
+            symbols.inspect_elf(stream, self.m, "vmlinux")
+
+    def test_linux_618_start_kernel_in_rw_load(self):
+        for offset in (0, self.INIT_SIZE - 1):
+            with self.subTest(offset=offset):
+                self.m["symbols"]["start_kernel"] = K + self.INIT_OFFSET + offset
+                self.inspect_kernel()
+
+    def test_runtime_hooks_still_require_executable_load(self):
+        for hook in symbols.HOOKS:
+            if hook != "start_kernel":
+                with self.subTest(hook=hook), patch.dict(self.m["symbols"], {hook: K + self.INIT_OFFSET + 1}):
+                    with self.assertRaisesRegex(Refused, "hook address"):
+                        self.inspect_kernel()
+
+    def test_start_kernel_requires_qualifying_init_section(self):
+        for section_fields in ({"name": self.NAMES.index(b".init.data")},
+                               {"name": self.NAMES.index(b".init.text.extra")}, {"flags": 0x2},
+                               {"flags": 0x4}, {"kind": 8}, {"size": 0},
+                               {"offset": len(self.data) - self.INIT_SIZE + 1}):
+            with self.subTest(section_fields=section_fields):
+                self.set_init_section(**section_fields)
+                with self.assertRaisesRegex(Refused, "hook address"):
+                    self.inspect_kernel()
+
+    def test_init_section_outside_every_load_segment(self):
+        outside = K + self.NAMES_OFFSET
+        self.m["symbols"]["start_kernel"] = outside
+        self.set_init_section(address=outside)
+        with self.assertRaisesRegex(Refused, "hook address"):
+            self.inspect_kernel()
+
+    def test_init_section_partly_in_zero_filled_segment_tail(self):
+        self.set_data_segment(self.INIT_OFFSET - self.DATA_OFFSET + self.INIT_SIZE - 1)
+        with self.assertRaisesRegex(Refused, "hook address"):
+            self.inspect_kernel()
+
+    def test_start_kernel_just_outside_init_section(self):
+        for offset in (-1, self.INIT_SIZE):
+            with self.subTest(offset=offset):
+                self.m["symbols"]["start_kernel"] = K + self.INIT_OFFSET + offset
+                with self.assertRaisesRegex(Refused, "hook address"):
+                    self.inspect_kernel()
+
+    def test_start_kernel_outside_executable_load_with_no_sections(self):
+        struct.pack_into("<Q", self.data, 40, 0)
+        struct.pack_into("<3H", self.data, 58, 0, 0, 0)
+        with self.assertRaisesRegex(Refused, "hook address"):
+            self.inspect_kernel()
+
+    def test_malformed_section_table(self):
+        original = self.data[:]
+        for field, fmt, offset, value in (("stride", "<H", 58, 63), ("empty", "<H", 60, 0),
+                                          ("name index", "<H", 62, 3),
+                                          ("missing offset", "<Q", 40, 0),
+                                          ("past EOF", "<Q", 40, self.SECTION_TABLE + 1)):
+            with self.subTest(field=field):
+                self.data[:] = original
+                struct.pack_into(fmt, self.data, offset, value)
+                with self.assertRaisesRegex(Refused, "ELF section table"):
+                    self.inspect_kernel()
+
+    def test_malformed_section_names(self):
+        original = self.data[:]
+        names_header = self.SECTION_TABLE + 2 * 64
+        for field, fmt, offset, value in (("type", "<I", names_header + 4, 1),
+                                          ("past EOF", "<Q", names_header + 24, len(self.data)),
+                                          ("missing NUL", "B", self.NAMES_OFFSET + len(self.NAMES) - 1, 65),
+                                          ("name offset", "<I", self.SECTION_TABLE + 64, len(self.NAMES))):
+            with self.subTest(field=field):
+                self.data[:] = original
+                struct.pack_into(fmt, self.data, offset, value)
+                with self.assertRaisesRegex(Refused, "ELF section name"):
+                    self.inspect_kernel()
+
+    def test_section_count_limit_with_table_inside_file(self):
+        count = 4097
+        self.data.extend(bytes((count - 3) * 64))
+        struct.pack_into("<H", self.data, 60, count)
+        with self.assertRaisesRegex(Refused, "ELF section table"):
+            self.inspect_kernel()
+
+    def test_section_names_limit_with_strings_inside_file(self):
+        offset = len(self.data)
+        length = (1 << 20) + 1
+        self.data.extend(self.NAMES + bytes(length - len(self.NAMES)))
+        struct.pack_into("<QQ", self.data, self.SECTION_TABLE + 2 * 64 + 24, offset, length)
+        with self.assertRaisesRegex(Refused, "ELF section names"):
+            self.inspect_kernel()
+
+
 class Files(unittest.TestCase):
     def test_socket_privacy_and_single_use(self):
         with self.assertRaises(Refused):
