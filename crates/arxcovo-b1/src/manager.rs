@@ -58,6 +58,15 @@ pub fn auth_ok(line: &[u8]) -> bool {
 pub const NEGOTIATE_UNIX_FD: &[u8] = b"NEGOTIATE_UNIX_FD\r\n";
 pub const AGREE_UNIX_FD: &[u8] = b"AGREE_UNIX_FD\r\n";
 pub const BEGIN: &[u8] = b"BEGIN\r\n";
+/// `NEGOTIATE_UNIX_FD` and `BEGIN` in one write, as sd-bus's own client sends them
+/// (systemd `bus-socket.c`). PID 1 defers the buffered `BEGIN`, writes `AGREE_UNIX_FD`
+/// and enters `RUNNING` before it reads again. A separate `BEGIN` can share one read
+/// with the first call, whose descriptor then arrives while PID 1 still authenticates;
+/// sd-bus fails that read with `-EIO` and drops the connection.
+pub const NEGOTIATE_AND_BEGIN: &[u8] = b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n";
+/// Unsolicited message bytes (signals PID 1 sends a direct private connection) a
+/// client may skip over one connection before it refuses, as `arx-entry`'s reader.
+pub const SKIP_BUDGET: usize = 4 << 20;
 
 /// One body argument of a method call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

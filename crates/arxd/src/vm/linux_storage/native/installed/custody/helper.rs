@@ -388,31 +388,55 @@ fn require_cgroup(fd: &OwnedFd, name: &str) -> Result<()> {
 }
 
 fn require_empty(cgroup: &OwnedFd) -> Result<()> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     ensure!(
         fs::fstatfs(cgroup)?.f_type == libc::CGROUP2_SUPER_MAGIC,
         UNCONFIRMED
     );
-    let file = match fs::openat(cgroup, c"cgroup.events", flags, Mode::empty()) {
-        Ok(file) => File::from(file),
-        // A cgroup directory retained by our original descriptor can only
-        // be removed after the kernel has drained it. A disappearing events
-        // file alone is not proof.
-        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NODEV)
-            if fs::fstat(cgroup)?.st_nlink == 0 =>
-        {
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(
-        fs::fstatfs(&file)?.f_type == libc::CGROUP2_SUPER_MAGIC,
-        UNCONFIRMED
-    );
+    drained(read_events(cgroup), cgroup)
+}
+
+/// The cgroup's `cgroup.events`, at most 256 bytes, read through the held directory.
+fn read_events(cgroup: &OwnedFd) -> std::io::Result<String> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = File::from(fs::openat(cgroup, c"cgroup.events", flags, Mode::empty())?);
+    if fs::fstatfs(&file)?.f_type != libc::CGROUP2_SUPER_MAGIC {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
     let mut text = String::new();
     file.take(257).read_to_string(&mut text)?;
-    ensure!(text.len() <= 256 && empty_cgroup(&text), UNCONFIRMED);
-    Ok(())
+    Ok(text)
+}
+
+/// One explicit `populated 0`, or the kernel's proof that it removed the held
+/// cgroup. Removal races both the events open (`ENOENT`, or `ENODEV` from a
+/// deactivated kernfs node) and its read (`ENODEV`). A disappearing events file
+/// alone is not proof, and neither is the link count: kernfs keeps `st_nlink`
+/// at two or more on a removed directory.
+fn drained(events: std::io::Result<String>, cgroup: &OwnedFd) -> Result<()> {
+    match events {
+        Ok(text) => {
+            ensure!(text.len() <= 256 && empty_cgroup(&text), UNCONFIRMED);
+            Ok(())
+        }
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => {
+            require_removed(cgroup)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// `rmdir` marks the directory's inode dead (`S_DEAD`), and `getdents64` on any
+/// descriptor of a dead directory fails with exactly `ENOENT`, whatever its
+/// offset. Every other result refuses: a live directory, even an empty one,
+/// lists at least `.` and `..`; an `O_PATH` descriptor fails with `EBADF`.
+fn require_removed(directory: &OwnedFd) -> Result<()> {
+    // The offset is shared with every duplicate of this descriptor.
+    fs::seek(directory, fs::SeekFrom::Start(0))?;
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+    match fs::RawDir::new(directory, &mut buffer).next() {
+        Some(Err(rustix::io::Errno::NOENT)) => Ok(()),
+        _ => Err(UNCONFIRMED.into()),
+    }
 }
 
 fn empty_cgroup(text: &str) -> bool {
@@ -424,6 +448,78 @@ fn empty_cgroup(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Error, ErrorKind};
+
+    fn directory(path: &std::path::Path) -> OwnedFd {
+        fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_kernel_removed_directory_proves_a_vanished_cgroup_drained() {
+        let temp = tempfile::tempdir().unwrap();
+        let removed = temp.path().join("removed");
+        std::fs::create_dir(&removed).unwrap();
+        let held = directory(&removed);
+        let live = directory(temp.path());
+        std::fs::create_dir(temp.path().join("empty")).unwrap();
+        let empty = directory(&temp.path().join("empty"));
+        // Live directories without `cgroup.events` refuse, empty or not.
+        assert!(require_removed(&live).is_err());
+        assert!(require_removed(&empty).is_err());
+        std::fs::remove_dir(&removed).unwrap();
+        // The removed directory keeps its descriptor, and the kernel proves it dead.
+        require_removed(&held).unwrap();
+        // A second look at any offset keeps proving it.
+        require_removed(&held).unwrap();
+        // A renamed directory is still live.
+        std::fs::rename(temp.path().join("empty"), temp.path().join("moved")).unwrap();
+        assert!(require_removed(&empty).is_err());
+        let path = fs::open(
+            temp.path(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert!(require_removed(&path).is_err());
+
+        // Both vanishing errors, from the open or the read, defer to that proof.
+        for errno in [libc::ENOENT, libc::ENODEV] {
+            drained(Err(Error::from_raw_os_error(errno)), &held).unwrap();
+            assert!(drained(Err(Error::from_raw_os_error(errno)), &live).is_err());
+            assert!(drained(Err(Error::from_raw_os_error(errno)), &empty).is_err());
+        }
+        // Any other failure refuses even for a removed directory.
+        for error in [
+            Error::from_raw_os_error(libc::EIO),
+            Error::from_raw_os_error(libc::EACCES),
+            ErrorKind::InvalidData.into(),
+        ] {
+            assert!(drained(Err(error), &held).is_err());
+        }
+        drained(Ok("populated 0\nfrozen 0\n".into()), &live).unwrap();
+        assert!(drained(Ok("populated 1\nfrozen 0\n".into()), &held).is_err());
+    }
+
+    #[test]
+    fn a_live_cgroup_without_one_empty_observation_refuses() {
+        // A tmpfs or ext4 directory is not a cgroup.
+        let temp = tempfile::tempdir().unwrap();
+        assert!(require_empty(&directory(temp.path())).is_err());
+        // The cgroup2 root has no `cgroup.events`, yet it is live: refused, never
+        // mistaken for a removed cgroup. Off cgroup2 the magic check refuses.
+        if let Ok(root) = fs::open(
+            "/sys/fs/cgroup",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            assert!(require_empty(&root).is_err());
+        }
+    }
 
     #[test]
     fn drain_requires_one_explicit_empty_cgroup_observation() {

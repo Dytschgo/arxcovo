@@ -253,9 +253,11 @@ fn dispatch_checked(
 }
 
 fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode> {
-    let by = Instant::now() + TIMEOUT;
     let (main, _main) = entry.pin_main()?;
+    // The P0 probe has its own five-second connect budget. The ordinary handoff
+    // budget starts after it, so a slow probe cannot expire the handoff.
     let mut eligible = entry.launch_eligible();
+    let by = Instant::now() + TIMEOUT;
     let prepare = if eligible {
         clear_effective_setpcap
     } else {

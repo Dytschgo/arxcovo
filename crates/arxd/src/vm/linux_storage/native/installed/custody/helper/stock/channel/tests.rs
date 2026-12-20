@@ -29,6 +29,7 @@ const IMAGE: Image = Image {
     identity: (1, 2),
     changed: 101,
     digest: [4; 32],
+    stamp: (1, 2, 0, 0, 1),
 };
 const MODE: &str = "ARX_SEQPACKET_FIXTURE";
 const BOTH: [Endpoint; 2] = [Endpoint::P0, Endpoint::Writer];
@@ -538,6 +539,99 @@ fn direct(base: &Path, endpoint: Endpoint, child: &Child) -> Result<Connection> 
     };
     check_generation(&connection, child.id())?;
     Ok(connection)
+}
+
+/// Replace the named file with a new inode, as an installer would.
+fn replace(path: &Path) -> Result<()> {
+    let next = path.with_extension("next");
+    std::fs::write(&next, b"other")?;
+    Ok(std::fs::rename(next, path)?)
+}
+
+/// Grow the named file in place: same inode, new length and ctime.
+fn append(path: &Path) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    Ok(file.write_all(b"!")?)
+}
+
+#[test]
+fn image_hashing_stays_outside_the_connect_window_and_swaps_still_refuse() -> Result<()> {
+    type Swap = Option<(usize, fn(&Path) -> Result<()>)>;
+    let cases: [(&str, Swap); 5] = [
+        ("unchanged", None),
+        ("image replaced", Some((0, replace))),
+        ("image grown in place", Some((0, append))),
+        ("fragment replaced", Some((1, replace))),
+        ("fragment grown in place", Some((1, append))),
+    ];
+    for (name, swap) in cases {
+        let temp = tempfile::tempdir()?;
+        let files = [temp.path().join("arxd"), temp.path().join("unit.service")];
+        std::fs::write(&files[0], b"image")?;
+        std::fs::write(&files[1], b"[Service]")?;
+        let names = [files[0].to_str().unwrap(), files[1].to_str().unwrap()];
+        let cutoff = by();
+        let hashed = std::cell::Cell::new(None);
+        let result = Connection::open_with(
+            Endpoint::P0,
+            None,
+            cutoff,
+            names,
+            |path, limit| {
+                // The digest runs under the caller's cutoff, never the window.
+                assert_eq!(limit, cutoff);
+                std::thread::sleep(Duration::from_millis(5));
+                let image = Image {
+                    stamp: stamp(path)?,
+                    ..IMAGE
+                };
+                hashed.set(Some(Instant::now()));
+                Ok(image)
+            },
+            |window| {
+                // The full window starts only after both files were hashed.
+                let last: Instant = hashed.get().expect("hashed before connect");
+                assert!(window >= last + WINDOW && window <= Instant::now() + WINDOW);
+                let (socket, _remote) = pair()?;
+                let peer = LivePeer::pin(sockopt::socket_peercred(&socket)?)?;
+                Ok((socket, peer))
+            },
+            |_, unit, _| {
+                if let Some((index, change)) = swap {
+                    change(&files[index])?;
+                }
+                Ok(facts(unit, std::process::id()))
+            },
+        );
+        assert_eq!(result.is_ok(), swap.is_none(), "{name}");
+    }
+    // A caller's nearer cutoff still bounds the window.
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("arxd");
+    std::fs::write(&path, b"image")?;
+    let name = path.to_str().unwrap();
+    let cutoff = Instant::now() + Duration::from_millis(200);
+    let seen = std::cell::Cell::new(None);
+    assert!(
+        Connection::open_with(
+            Endpoint::Writer,
+            None,
+            cutoff,
+            [name, name],
+            |path, _| Ok(Image {
+                stamp: stamp(path)?,
+                ..IMAGE
+            }),
+            |window| {
+                seen.set(Some(window));
+                Err(UNCONFIRMED.into())
+            },
+            |_, _, _| panic!("observed without a connection"),
+        )
+        .is_err()
+    );
+    assert_eq!(seen.get(), Some(cutoff));
+    Ok(())
 }
 
 #[test]

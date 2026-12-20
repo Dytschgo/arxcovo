@@ -348,6 +348,8 @@ struct Bus {
     socket: OwnedFd,
     buffer: Vec<u8>,
     serial: u32,
+    /// Unsolicited message bytes skipped over this connection.
+    skipped: usize,
 }
 
 impl Bus {
@@ -367,16 +369,23 @@ impl Bus {
         rustix::net::connect(&socket, &SocketAddrUnix::new(manager::PRIVATE_SOCKET).ok()?).ok()?;
         let peer = sockopt::socket_peercred(&socket).ok()?;
         (peer.pid.as_raw_nonzero().get() == 1 && peer.uid.as_raw() == 0).then_some(())?;
+        Self::authenticate(socket)
+    }
+
+    /// SASL `EXTERNAL` as root, then `NEGOTIATE_UNIX_FD` and `BEGIN` in one write
+    /// ([`manager::NEGOTIATE_AND_BEGIN`]) before `AGREE_UNIX_FD` is read. Bytes after
+    /// `AGREE_UNIX_FD` (a signal PID 1 already sent) stay buffered for [`Self::call`].
+    fn authenticate(socket: OwnedFd) -> Option<Self> {
         let mut bus = Self {
             socket,
             buffer: Vec::new(),
             serial: 0,
+            skipped: 0,
         };
         bus.send(&manager::auth_request(0), &[])?;
         manager::auth_ok(&bus.line()?).then_some(())?;
-        bus.send(manager::NEGOTIATE_UNIX_FD, &[])?;
+        bus.send(manager::NEGOTIATE_AND_BEGIN, &[])?;
         (bus.line()? == manager::AGREE_UNIX_FD).then_some(())?;
-        bus.send(manager::BEGIN, &[])?;
         Some(bus)
     }
 
@@ -425,15 +434,23 @@ impl Bus {
         self.serial = self.serial.checked_add(1)?;
         let serial = self.serial;
         self.send(&manager::call(serial, path, interface, member, args), fds)?;
-        // Skip at most a few unsolicited signals; anything else for another serial refuses.
-        for _ in 0..16 {
-            match manager::parse(&self.message()?)? {
+        // PID 1 subscribes a direct private connection to its signals, so any number may
+        // precede the return. Skip them within the connection's byte budget and this
+        // call's receive timeout; an error, another serial or signature, or a malformed
+        // message refuses.
+        let started = std::time::Instant::now();
+        while started.elapsed() < RECEIVE_TIMEOUT {
+            let message = self.message()?;
+            match manager::parse(&message)? {
                 manager::Reply::Return {
                     serial: answered,
                     signature: got,
                     body,
                 } if answered == serial && got == signature => return Some(body),
-                manager::Reply::Other => {}
+                manager::Reply::Other => {
+                    self.skipped = self.skipped.checked_add(message.len())?;
+                    (self.skipped <= manager::SKIP_BUDGET).then_some(())?;
+                }
                 _ => return None,
             }
         }
@@ -767,6 +784,7 @@ pub fn run_role3() -> u8 {
 mod tests {
     use super::*;
     use crate::elf::tests::image;
+    use rustix::net::SendFlags;
 
     /// `PT_INTERP`: the image names a dynamic loader.
     const PT_INTERP: u32 = 3;
@@ -779,6 +797,180 @@ mod tests {
         assert_eq!(rustix::io::write(&fd, bytes).unwrap(), bytes.len());
         fs::seek(&fd, fs::SeekFrom::Start(0)).unwrap();
         fd
+    }
+
+    /// A connected pair with the bus's own receive timeout, so no test can hang.
+    fn bus_pair(kind: SocketType) -> (OwnedFd, OwnedFd) {
+        let (bus, manager) =
+            rustix::net::socketpair(AddressFamily::UNIX, kind, SocketFlags::CLOEXEC, None).unwrap();
+        for socket in [&bus, &manager] {
+            sockopt::set_socket_timeout(socket, sockopt::Timeout::Recv, Some(RECEIVE_TIMEOUT))
+                .unwrap();
+        }
+        (bus, manager)
+    }
+
+    fn ok() -> Vec<u8> {
+        [b"OK ", &[b'a'; 32][..], b"\r\n"].concat()
+    }
+
+    fn receive(socket: &OwnedFd) -> Vec<u8> {
+        let mut chunk = vec![0_u8; 4096];
+        let (read, _) = rustix::net::recv(socket, &mut chunk[..], RecvFlags::empty()).unwrap();
+        chunk.truncate(read);
+        chunk
+    }
+
+    /// One whole little-endian message of `kind` answering `serial`.
+    fn answer(kind: u8, serial: u32, signature: &str, body: &[u8]) -> Vec<u8> {
+        let mut fields = vec![5, 1, b'u', 0];
+        fields.extend(serial.to_le_bytes());
+        fields.extend([8, 1, b'g', 0, u8::try_from(signature.len()).unwrap()]);
+        fields.extend(signature.as_bytes());
+        fields.push(0);
+        let mut out = vec![b'l', kind, 1, 1];
+        out.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+        out.extend(serial.wrapping_add(1000).to_le_bytes());
+        out.extend(u32::try_from(fields.len()).unwrap().to_le_bytes());
+        out.extend(fields);
+        out.resize(out.len().next_multiple_of(8), 0);
+        out.extend(body);
+        out
+    }
+
+    /// A `v` return of `MainPID` 77 for `serial`.
+    fn main_pid(serial: u32) -> Vec<u8> {
+        answer(2, serial, "v", &[1, b'u', 0, 0, 77, 0, 0, 0])
+    }
+
+    /// An unsolicited `PropertiesChanged`-style signal carrying `padding` bytes.
+    fn signal(padding: usize) -> Vec<u8> {
+        let filler = "x".repeat(padding);
+        let mut message = manager::call(
+            9,
+            "/org/freedesktop/systemd1/unit/other_2eservice",
+            manager::PROPERTIES,
+            "PropertiesChanged",
+            &[manager::Arg::Str(&filler)],
+        );
+        message[1] = 4;
+        assert_eq!(manager::parse(&message), Some(manager::Reply::Other));
+        message
+    }
+
+    fn main_pid_query(bus: &mut Bus) -> Option<manager::Value> {
+        bus.property(manager::QUERIED[0])
+    }
+
+    #[test]
+    fn negotiate_and_begin_travel_in_one_write_before_agree_is_read() {
+        // SOCK_SEQPACKET keeps write boundaries: one record is one client write.
+        let (client, manager) = bus_pair(SocketType::SEQPACKET);
+        let server = std::thread::spawn(move || {
+            assert_eq!(receive(&manager), manager::auth_request(0));
+            rustix::net::send(&manager, &ok(), SendFlags::empty()).unwrap();
+            // Nothing has answered NEGOTIATE_UNIX_FD yet, so the whole pipelined
+            // request must already be here, in a single record.
+            assert_eq!(receive(&manager), b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n");
+            rustix::net::send(&manager, manager::AGREE_UNIX_FD, SendFlags::empty()).unwrap();
+            let call = receive(&manager);
+            assert_eq!(call[1], 1, "the first call follows BEGIN");
+            rustix::net::send(&manager, &main_pid(1), SendFlags::empty()).unwrap();
+        });
+        let mut bus = Bus::authenticate(client).expect("pipelined SASL");
+        assert_eq!(main_pid_query(&mut bus), Some(manager::Value::U32(77)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_negotiation_never_reaches_running() {
+        let (client, manager) = bus_pair(SocketType::SEQPACKET);
+        let server = std::thread::spawn(move || {
+            receive(&manager);
+            rustix::net::send(&manager, &ok(), SendFlags::empty()).unwrap();
+            assert_eq!(receive(&manager), manager::NEGOTIATE_AND_BEGIN);
+            rustix::net::send(&manager, b"ERROR\r\n", SendFlags::empty()).unwrap();
+        });
+        assert!(Bus::authenticate(client).is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unsolicited_signals_are_skipped_within_the_connection_budget() {
+        let (client, manager) = bus_pair(SocketType::STREAM);
+        let server = std::thread::spawn(move || {
+            receive(&manager);
+            // AGREE_UNIX_FD and a first signal share one write, then 40 more signals
+            // (beyond the old fixed cap of 16) precede the return.
+            rustix::net::send(&manager, &ok(), SendFlags::empty()).unwrap();
+            receive(&manager);
+            let mut sent = [manager::AGREE_UNIX_FD, &signal(64)].concat();
+            for _ in 0..40 {
+                sent.extend(signal(64));
+            }
+            sent.extend(main_pid(1));
+            rustix::net::send(&manager, &sent, SendFlags::empty()).unwrap();
+            manager
+        });
+        let mut bus = Bus::authenticate(client).expect("SASL");
+        assert_eq!(main_pid_query(&mut bus), Some(manager::Value::U32(77)));
+        assert_eq!(bus.skipped, 41 * signal(64).len());
+        drop(server.join().unwrap());
+    }
+
+    fn bus_with(
+        replies: impl FnOnce() -> Vec<Vec<u8>> + Send + 'static,
+    ) -> (Bus, std::thread::JoinHandle<()>) {
+        let (client, manager) = bus_pair(SocketType::STREAM);
+        let server = std::thread::spawn(move || {
+            receive(&manager);
+            rustix::net::send(&manager, &ok(), SendFlags::empty()).unwrap();
+            receive(&manager);
+            rustix::net::send(&manager, manager::AGREE_UNIX_FD, SendFlags::empty()).unwrap();
+            // The bus refuses partway; its close ends these writes with EPIPE.
+            for reply in replies() {
+                if rustix::net::send(&manager, &reply, SendFlags::NOSIGNAL).is_err() {
+                    break;
+                }
+            }
+        });
+        (Bus::authenticate(client).expect("SASL"), server)
+    }
+
+    #[test]
+    fn exceeding_the_skip_budget_refuses_even_across_calls() {
+        // Each signal stays below the reader's 64 KiB message bound.
+        let size = signal(60_000).len();
+        let within = manager::SKIP_BUDGET / size;
+        let (mut bus, server) = bus_with(move || {
+            let mut replies = vec![signal(60_000); within];
+            replies.push(main_pid(1));
+            // One more signal exceeds the connection's budget before call 2's return.
+            replies.extend([signal(60_000), main_pid(2)]);
+            replies
+        });
+        assert_eq!(main_pid_query(&mut bus), Some(manager::Value::U32(77)));
+        assert_eq!(bus.skipped, within * size);
+        assert_eq!(main_pid_query(&mut bus), None);
+        drop(bus);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn errors_wrong_serials_signatures_and_malformed_messages_still_refuse() {
+        let mut malformed = main_pid(1);
+        malformed[0] = b'B';
+        for (name, bad) in [
+            ("error", answer(3, 1, "", &[])),
+            ("wrong serial", main_pid(2)),
+            ("wrong signature", answer(2, 1, "u", &[77, 0, 0, 0])),
+            ("big-endian", malformed),
+        ] {
+            let (mut bus, server) = bus_with(move || vec![signal(64), bad, main_pid(1)]);
+            assert_eq!(main_pid_query(&mut bus), None, "{name}");
+            drop(bus);
+            server.join().unwrap();
+        }
     }
 
     #[test]
