@@ -54,6 +54,8 @@ const DIR: OFlags = OFlags::DIRECTORY
 const BELOW: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
+/// Only for opening an existing `/run/arxcovo`, always with `same_superblock`.
+const RUNTIME: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
 
 fn proc_path(fd: &OwnedFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
@@ -69,6 +71,16 @@ fn identity(fd: &OwnedFd) -> Result<(u64, u64)> {
         UNCONFIRMED
     );
     Ok((stat.stx_mnt_id, stat.stx_ino))
+}
+
+/// A bind mount keeps its filesystem's device number. Every other filesystem,
+/// including a separate tmpfs, has its own.
+fn same_superblock(parent: &OwnedFd, dir: &OwnedFd) -> Result<()> {
+    ensure!(
+        fs::fstat(parent)?.st_dev == fs::fstat(dir)?.st_dev,
+        UNCONFIRMED
+    );
+    Ok(())
 }
 
 fn socket() -> Result<OwnedFd> {
@@ -164,6 +176,21 @@ impl Tree {
         Ok(dir)
     }
 
+    /// The `run -> arxcovo` hop. `RuntimeDirectory=arxcovo` makes systemd bind
+    /// that directory onto itself in the daemon's private mount namespace, so
+    /// opening it may cross a mount but never leave the `/run` filesystem.
+    /// Creation happens in the host namespace and may not cross any mount.
+    fn runtime(&self, run: &OwnedFd, name: &str, create: bool) -> Result<OwnedFd> {
+        let gid = self.owner().1;
+        if create {
+            return self.child(run, name, 0o755, gid, true);
+        }
+        let dir = fs::openat2(run, name, DIR | OFlags::PATH, Mode::empty(), RUNTIME)?;
+        same_superblock(run, &dir)?;
+        self.check(&dir, FileType::Directory, gid, Some(0o755))?;
+        Ok(dir)
+    }
+
     fn directory(&self, target: Target, create: bool) -> Result<OwnedFd> {
         let root_gid = self.owner().1;
         self.check(&self.root, FileType::Directory, root_gid, None)?;
@@ -173,7 +200,7 @@ impl Tree {
         #[cfg(test)]
         let separate = separate || self.fixture;
         ensure!(separate, UNCONFIRMED);
-        let arxcovo = self.child(&run, "arxcovo", 0o755, root_gid, create)?;
+        let arxcovo = self.runtime(&run, "arxcovo", create)?;
         let base = self.child(&arxcovo, "installed", 0o755, root_gid, create)?;
         let name = match target {
             Target::Direct(endpoint) => endpoint.directory(),
@@ -188,7 +215,7 @@ impl Tree {
     }
 
     fn pin(&self, target: Target, dir: &OwnedFd) -> Result<OwnedFd> {
-        let fd = leaf(dir, target)?;
+        let fd = leaf(dir, target.name())?;
         let (gid, mode) = target.access(self.owner().1);
         self.check(&fd, FileType::Socket, gid, Some(mode))?;
         Ok(fd)
@@ -245,7 +272,7 @@ impl Tree {
         let dir = self.directory(target, true)?;
         fs::flock(&dir, FlockOperation::NonBlockingLockExclusive)?;
         let addr = address(&dir, target)?;
-        match leaf(&dir, target) {
+        match leaf(&dir, target.name()) {
             Ok(pin) => {
                 self.check(&pin, FileType::Socket, gid, Some(mode))?;
                 ensure!(
@@ -260,7 +287,7 @@ impl Tree {
         }
         let fd = socket()?;
         net::bind(&fd, &addr)?;
-        let pin = leaf(&dir, target)?;
+        let pin = leaf(&dir, target.name())?;
         self.check(&pin, FileType::Socket, self.owner().1, None)?;
         if gid != self.owner().1 {
             fs::chown(proc_path(&pin), None, Some(Gid::from_raw(gid)))?;
@@ -285,10 +312,10 @@ fn address(dir: &OwnedFd, target: Target) -> Result<SocketAddrUnix> {
     )?)
 }
 
-fn leaf(dir: &OwnedFd, target: Target) -> rustix::io::Result<OwnedFd> {
+fn leaf(dir: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
     fs::openat2(
         dir,
-        target.name(),
+        name,
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
         BELOW,
@@ -334,5 +361,210 @@ impl Drop for Listener {
         if self.tree.recheck(self.target, &self.dir, &self.pin).is_ok() {
             let _ = fs::unlinkat(&self.dir, self.target.name(), AtFlags::empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Mount boundaries here are real and need no root. `/proc` and `/run` are
+    //! other filesystems mounted below `/`. A second mount namespace gives the
+    //! same files a different mount ID, as systemd's bind mount does.
+    use super::*;
+    use std::{
+        fmt::Debug,
+        io::{Read, Write},
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+        process::{Child, Command, Stdio},
+        time::Duration,
+    };
+
+    const TARGET: Target = Target::Direct(Endpoint::P0);
+
+    fn open(path: &Path) -> Result<OwnedFd> {
+        Ok(fs::open(path, DIR, Mode::empty())?)
+    }
+
+    fn slash() -> Result<OwnedFd> {
+        open(Path::new("/"))
+    }
+
+    fn device(fd: &OwnedFd) -> Result<u64> {
+        Ok(fs::fstat(fd)?.st_dev)
+    }
+
+    /// The kernel refused, rather than one of our own checks.
+    fn errno<T: Debug>(result: Result<T>) -> Option<Errno> {
+        result.unwrap_err().downcast_ref::<Errno>().copied()
+    }
+
+    fn mode(path: &Path, value: u32) -> Result<()> {
+        Ok(std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(value),
+        )?)
+    }
+
+    fn fixture() -> Result<tempfile::TempDir> {
+        let temp = tempfile::tempdir()?;
+        mode(temp.path(), 0o700)?;
+        std::fs::create_dir(temp.path().join("run"))?;
+        mode(&temp.path().join("run"), 0o755)?;
+        Ok(temp)
+    }
+
+    /// A process in its own mount namespace. It exits when its stdin closes.
+    struct Namespace(Child);
+
+    impl Namespace {
+        fn new() -> Result<Self> {
+            // Creating both namespaces together needs no privilege. Ubuntu
+            // withholds later capabilities, so ask for no mapping or mount.
+            let mut child = Command::new("unshare")
+                .args(["--user", "--mount", "--propagation", "unchanged", "cat"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            // An echo proves `cat` runs, and so that the namespace exists.
+            child.stdin.as_mut().unwrap().write_all(b"x")?;
+            child.stdout.as_mut().unwrap().read_exact(&mut [0])?;
+            Ok(Self(child))
+        }
+
+        fn path(&self, path: &Path) -> Result<PathBuf> {
+            Ok(PathBuf::from(format!("/proc/{}/root", self.0.id())).join(path.strip_prefix("/")?))
+        }
+    }
+
+    impl Drop for Namespace {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn runtime_hop_refuses_a_foreign_filesystem_the_kernel_would_open() -> Result<()> {
+        let root = slash()?;
+        let tree = Tree::installed()?;
+        for name in ["proc", "run"] {
+            // Without NO_XDEV the kernel crosses this mount.
+            let foreign = fs::openat2(&root, name, DIR | OFlags::PATH, Mode::empty(), RUNTIME)?;
+            assert_ne!(identity(&foreign)?.0, identity(&root)?.0);
+            assert_ne!(device(&foreign)?, device(&root)?);
+            assert!(same_superblock(&root, &foreign).is_err());
+            let refused = tree.runtime(&root, name, false);
+            assert!(refused.is_err());
+            assert_eq!(errno(refused), None);
+        }
+        // `/run` has the exact type, owner, mode and ACLs that the hop wants.
+        // Its device number is the only thing left to refuse it.
+        let run = open(Path::new("/run"))?;
+        tree.check(&run, FileType::Directory, 0, Some(0o755))?;
+        Ok(())
+    }
+
+    #[test]
+    fn creating_the_runtime_directory_still_refuses_every_mount_crossing() -> Result<()> {
+        let root = slash()?;
+        let tree = Tree::installed()?;
+        for name in ["proc", "run"] {
+            assert_eq!(errno(tree.runtime(&root, name, true)), Some(Errno::XDEV));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn steps_below_the_runtime_directory_still_refuse_every_mount_crossing() -> Result<()> {
+        let root = slash()?;
+        let tree = Tree::installed()?;
+        for name in ["proc", "run"] {
+            for create in [false, true] {
+                assert_eq!(
+                    errno(tree.child(&root, name, 0o755, 0, create)),
+                    Some(Errno::XDEV)
+                );
+            }
+            assert_eq!(leaf(&root, name).unwrap_err(), Errno::XDEV);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_hop_refuses_symlinks_and_wrong_modes() -> Result<()> {
+        assert_eq!(RUNTIME, ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS);
+        assert_eq!(BELOW, RUNTIME | ResolveFlags::NO_XDEV);
+        let temp = fixture()?;
+        let tree = Tree::fixture(temp.path())?;
+        let path = temp.path().join("run");
+        let run = open(&path)?;
+        let made = tree.runtime(&run, "arxcovo", true)?;
+        let found = tree.runtime(&run, "arxcovo", false)?;
+        assert_eq!(identity(&found)?, identity(&made)?);
+
+        mode(&path.join("arxcovo"), 0o775)?;
+        assert!(tree.runtime(&run, "arxcovo", false).is_err());
+        mode(&path.join("arxcovo"), 0o755)?;
+
+        std::fs::rename(path.join("arxcovo"), path.join("moved"))?;
+        symlink("moved", path.join("arxcovo"))?;
+        for create in [false, true] {
+            let refused = errno(tree.runtime(&run, "arxcovo", create));
+            assert!(matches!(refused, Some(Errno::LOOP | Errno::NOTDIR)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn another_mount_of_the_same_filesystem_is_accepted_but_stays_pinned() -> Result<()> {
+        let temp = fixture()?;
+        let here = Tree::fixture(temp.path())?;
+        let _listener = Tree::fixture(temp.path())?.listen(TARGET)?;
+        let namespace = Namespace::new()?;
+        let there = Tree::fixture(&namespace.path(temp.path())?)?;
+
+        // The same inode on the same filesystem, reached through another mount.
+        let run = open(&temp.path().join("run"))?;
+        let other = open(&namespace.path(&temp.path().join("run"))?)?;
+        assert_ne!(identity(&run)?.0, identity(&other)?.0);
+        assert_eq!(identity(&run)?.1, identity(&other)?.1);
+        let arxcovo = there.runtime(&other, "arxcovo", false)?;
+        assert_ne!(identity(&run)?.0, identity(&arxcovo)?.0);
+        same_superblock(&run, &arxcovo)?;
+
+        // Each walk matches itself. Neither the directory nor the socket may
+        // come from the other mount, though both name the same files.
+        let dir = here.directory(TARGET, false)?;
+        let pin = here.pin(TARGET, &dir)?;
+        let other_dir = there.directory(TARGET, false)?;
+        let other_pin = there.pin(TARGET, &other_dir)?;
+        assert_eq!(identity(&dir)?.1, identity(&other_dir)?.1);
+        assert_eq!(identity(&pin)?.1, identity(&other_pin)?.1);
+        here.recheck(TARGET, &dir, &pin)?;
+        there.recheck(TARGET, &other_dir, &other_pin)?;
+        assert!(here.recheck(TARGET, &other_dir, &pin).is_err());
+        assert!(here.recheck(TARGET, &dir, &other_pin).is_err());
+        assert!(there.recheck(TARGET, &dir, &other_pin).is_err());
+        assert!(there.recheck(TARGET, &other_dir, &pin).is_err());
+        there.connect(TARGET, Instant::now() + Duration::from_secs(5))?;
+        Ok(())
+    }
+
+    #[test]
+    fn recheck_refuses_a_replaced_directory_on_the_same_mount() -> Result<()> {
+        let temp = fixture()?;
+        let tree = Tree::fixture(temp.path())?;
+        let _listener = Tree::fixture(temp.path())?.listen(TARGET)?;
+        let dir = tree.directory(TARGET, false)?;
+        let pin = tree.pin(TARGET, &dir)?;
+        tree.recheck(TARGET, &dir, &pin)?;
+        let arxcovo = temp.path().join("run/arxcovo");
+        std::fs::rename(&arxcovo, temp.path().join("run/moved"))?;
+        let _replacement = Tree::fixture(temp.path())?.listen(TARGET)?;
+        let current = tree.directory(TARGET, false)?;
+        assert_eq!(identity(&current)?.0, identity(&dir)?.0);
+        assert_ne!(identity(&current)?.1, identity(&dir)?.1);
+        assert!(tree.recheck(TARGET, &dir, &pin).is_err());
+        Ok(())
     }
 }
