@@ -30,7 +30,7 @@ else:
     import readback
 
 
-# Hosted measurement 50647378263, job 156280939478 (base 3433dea11275640387998e0e5d1aebee10a1092a, crates/ tree ede1680adb26e7b157383cb693d7de90bdf0072b). These pins authorize
+# Hosted measurement 50664198578, job 156333520006 (base 4d06855409e94c09b55a266c55b3a683feac459b, crates/ tree 2120538d3270f5a51a3e3601e9edc2d6d2e21fcc). These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
 # The three .service pins are the reviewed RuntimeMaxSec=160s unit text.
 _ROLE_PINS = {
@@ -43,9 +43,9 @@ _ROLE_PINS = {
     "etc/systemd/system/arx-observer.service":
         (566, "376cf3ab690311811441dfe5afaed38eb9b850551ce0a947e2f4e2f073e83c6b"),
     "usr/libexec/arxcovo/candidate":
-        (288086920, "1ea519313334db9690ff8239bd8edfd0035e625176a403afed579fc1d1a00211"),
+        (288167736, "eaff31402b58f062eca6bfa64432589a68be672ba7a7a83b156aed0674800f37"),
     "usr/libexec/arxcovo/gnu":
-        (292078552, "a0d8dfff712103621cd08be2f38a513ba042a396e24a4f4dcf5193a956255270"),
+        (292138264, "574209544d921db24e157502c6250fe6c27e287307b453d2e5516aba06661df4"),
 }
 
 
