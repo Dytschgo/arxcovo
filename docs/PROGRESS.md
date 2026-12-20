@@ -1,3 +1,56 @@
+## Docs Batch 81 — main `224685c1a` (2026-12-20)
+
+**Step 5 Round 3 PASSED and Step 6 has opened.** The base `main` commit is `224685c1aefcf391b18d64e47f6867ebf8c0b061`, the merge of [#1083](https://github.com/Dytschgo/arxcovo/pull/1083). This batch records the Round 3 evidence, the first Step 6 cards, the `N-trace` Stage 1 and Stage 2B results, the Debian kernel provenance and the Option A fixes. The [Step 6 runbook](sentinel-step6-runbook.md#32-method-on-sentinel-approved-in-d3-not-yet-run) now carries the kernel provenance and the corrected `S6-12` socket wording.
+
+### Step 5 Round 3 — PASS
+
+Verification SHA `b4c6e1c4c57dc76412a19938375caa87f6df883b`. Round 3 grant `1/1` spent.
+
+| Check | Run |
+| --- | --- |
+| Proof 1 | `50440844190` |
+| Proof 2 | `50440847112` |
+| Proof 3 | `50440849862` |
+| Release Package | `50440852732` |
+| Main CI | `50440463263` |
+| Advisory macOS | `50440463316` |
+| Ratchet | `50440463259`, `known_issue_weight=76` |
+
+Dual-family whole-path security reviews both reported **PASS with 0 blockers**: Gemini `gemini-4-neon` high and Codex `gpt-6.3-astra` high.
+
+### Step 6 opening (2026-12-19/20)
+
+- **`N-dry`** PASS.
+- **Card 1 (`S6-01`)** PASSED on real Sentinel hardware: the `IgnorePkg` hold and the Option B 4 GiB trace guest.
+- **Card 2 (`S6-02`)** PASSED on real Sentinel hardware: 19 pinned Arch `2026-10-22` packages installed offline.
+- The legacy service was untouched.
+- Claude `claude-opus-5-5` high re-audited `S6-01`/`S6-02` equivalence: PASS, pending a post-freeze pin diff check.
+
+### `N-trace` before touching the service
+
+- **Stage 1 (non-root) PASS.** A 4 GiB TCG guest booted on Debian `6.18.15+deb13-amd64` with Arch `2026/10/22` userspace. Measured overhead was `227.37 MiB`. Projected runtime was `1,308 s` against the `3,600 s` limit. The Arch `linux-lts` `6.18.57-2` package ships without `.debug_info` and `debuginfod.archlinux.org` returned HTTP 404, so the trace kernel is the signature-verified Debian backports kernel and its matching `-dbg` `vmlinux` (build ID `18349a80333ba7cd9748c558b4cff732311bbb7c`, SHA-256 `dcb94567ae1b6f316ea2cd2134a55e08f6fe2ce8c19a5689a89c56a5dda4ac3d`). See [runbook section 3.2](sentinel-step6-runbook.md#32-method-on-sentinel-approved-in-d3-not-yet-run).
+- **Stage 2B caught two frozen-code blockers** before the run reached Sentinel's service:
+  - `install.rs:202`: after a daemon restart, the `/etc/arxcovo` `flock` returned `EAGAIN`.
+  - `symbols.py:206`: Linux 6.18 places `start_kernel` in `.init.text` inside a `PT_LOAD` segment with `RW` flags, which the checker refused.
+
+### Owner Option A (2026-12-20)
+
+| PR | Merge | Content | Builder | Reviewer and outcome |
+| --- | --- | --- | --- | --- |
+| [#1084](https://github.com/Dytschgo/arxcovo/pull/1084) | `3433dea11275640387998e0e5d1aebee10a1092a` | Retries the stage config lock after a daemon restart. `crates/` tree `ede1680adb26e7b157383cb693d7de90bdf0072b`. | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high, R1 PASS. CI 14/14 green. |
+| [#1083](https://github.com/Dytschgo/arxcovo/pull/1083) | `224685c1aefcf391b18d64e47f6867ebf8c0b061` | `start_kernel` in the Linux 6.18 `.init.text` section (`SHT_PROGBITS`, `SHF_ALLOC \| SHF_EXECINSTR`) inside a `PT_LOAD` segment now validates without aliasing to `rest_init`. | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` high, R1 PASS. CI green. |
+| [#1085](https://github.com/Dytschgo/arxcovo/pull/1085) (in flight) | not merged | Refreshes Proof 2 role pins: `candidate` artifact `288086920` at SHA-256 `1ea519313334db9690ff8239bd8edfd0035e625176a403afed579fc1d1a00211` and `gnu` artifact `292078552` at SHA-256 `a0d8dfff712103621cd08be2f38a513ba042a396e24a4f4dcf5193a956255270`, from hosted job `50647378263` / `156280939478`. | Codex `gpt-6.3-astra` high | Claude `claude-opus-5-5` high, R1 PASS. |
+
+### Current state and next steps
+
+Step 5 Round 3 passed. Step 6 is open only as far as `S6-02`. Every Step 6 path past `S6-02` remains **unverified on real hardware**, including `N-trace` on Sentinel, the legacy retirement and every later card. The authorized Round 4 one-off grant is `0/1` reserved.
+
+1. Merge #1085 and Batch 81.
+2. Run dual independent pre-freeze reviews.
+3. Freeze the Round 4 verification SHA.
+4. Spend the authorized Round 4 one-off grant.
+5. Resume Step 6 autonomously from `N-trace`.
+
 ## Docs Batch 80 — main `f13bd39df` (2026-12-19)
 
 **Both independent pre-freeze reviews failed on `04792ed3677bedcd738b143e5c5d34e17798aa7e` ([#1079](https://github.com/Dytschgo/arxcovo/pull/1079)).** This batch records the fixes. The last merged PR, [#1081](https://github.com/Dytschgo/arxcovo/pull/1081), is the base `main` commit `f13bd39df44da9cae5da29779d963b909de42685`, with `crates/` tree `53eca6ba78095c66962756542d41d247b080e91c`.

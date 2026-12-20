@@ -189,7 +189,9 @@ def _contains_init_text(stream, header, size, loads, start_kernel):
         # Compare only the exact NUL-terminated name, without decoding or scanning a suffix.
         if (names.startswith(b".init.text\0", name) and kind == 1 and flags & 0x6 == 0x6 and
                 length > 0 and offset + length <= size and address <= start_kernel < end and
-                any(load_start <= address and end <= load_end for load_start, load_end in loads)):
+                any(load_start <= address and end <= load_end and offset >= load_offset and
+                    offset - load_offset == address - load_start
+                    for load_start, load_end, load_offset in loads)):
             contains_start = True
     return contains_start
 
@@ -210,10 +212,9 @@ def inspect_elf(stream, manifest, image):
         tag, flags, offset, va, _, length, _, _ = struct.unpack("<II6Q", stream.read(56))
         require(offset + length <= size and tag != 3, "ELF segment or interpreter")
         if tag == 1:
-            bounds = (va, va + length)
-            loads.append(bounds)
+            loads.append((va, va + length, offset))
             if flags & 1:
-                executable.append(bounds)
+                executable.append((va, va + length))
         if tag == 2:
             require(length <= 65536 and length % 16 == 0, "dynamic table")
             stream.seek(offset)
