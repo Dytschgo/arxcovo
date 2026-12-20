@@ -613,6 +613,20 @@ Therefore these do **not** qualify, and this runbook does not use them:
   needs an owner decision.
 - **Symbols:** `vmlinux` with debug information for that exact kernel build, pinned
   by build ID and SHA-256.
+- **Kernel provenance (Debian backports `6.18.15+deb13-amd64`):** the Arch
+  `2026/10/22` `linux-lts` `6.18.57-2` package ships without `.debug_info`, and
+  `debuginfod.archlinux.org` returned HTTP 404 for it, so no matching Arch `vmlinux`
+  with symbols exists. `N-trace` therefore pairs the pinned Arch `2026/10/22` userspace
+  (`systemd 262.1-1`, `systemd-libs 262.1-1`, `filesystem 2025.10.12-1`, audited
+  `10-arch` generator) with the signature-verified Debian backports
+  `linux-image-6.18.15+deb13-amd64` kernel and its matching `-dbg` `vmlinux`: GNU Build
+  ID `18349a80333ba7cd9748c558b4cff732311bbb7c`, `vmlinux` SHA-256
+  `dcb94567ae1b6f316ea2cd2134a55e08f6fe2ce8c19a5689a89c56a5dda4ac3d`. The config was
+  confirmed to have `FS_VERITY=y`, `QFMT_V2=m`, `EXT4_FS=m`, and virtio, cgroups and
+  seccomp support. [#1083](https://github.com/Dytschgo/arxcovo/pull/1083) updated
+  `tools/shipping_trace/symbols.py` so that `start_kernel` in the Linux 6.18 `.init.text`
+  section (`SHT_PROGBITS`, `SHF_ALLOC | SHF_EXECINSTR`), inside a `PT_LOAD` segment,
+  validates without aliasing to `rest_init`.
 - **Kernel command line:** Boot with `nokaslr systemd.firstboot=no` and record
   the command line. The first-boot flag skips interactive setup on the fresh
   Arch trace image. Omit `locale.*` and `systemd.setenv=` arguments.
@@ -1789,7 +1803,9 @@ directory holding the reviewed `client.json`.
   it, and a reboot needs its own card.
 - **Evidence:** new invocation; ordinary READY; masks as S6-09; fresh preparation;
   both unit states unchanged from before the restart; publisher active and its socket
-  listening; the S6-08 [in-namespace anchor check](#s6-08-storage-observation-anchors);
+  active: an `Accept=no` systemd socket (`arxcovo-guest-publisher.socket`) reports
+  `ActiveState=active` and `SubState=running`, not `listening`, once
+  `arxcovo-guest-publisher.service` is running; the S6-08 [in-namespace anchor check](#s6-08-storage-observation-anchors);
   **no `linux-test-guest.v1` exists yet**. A record before any boot is selected is
   premature and fails the card. No connected supervisor export is expected yet:
   `facts.sock` is bound only after P3 and successful publication, so that receipt
