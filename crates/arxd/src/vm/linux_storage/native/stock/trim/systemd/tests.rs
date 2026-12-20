@@ -300,7 +300,29 @@ fn job(name: &str) -> Vec<u8> {
     array(data)
 }
 
-fn property(call: &Call) -> (&'static str, &str) {
+const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
+const MOUNT_INTERFACE: &str = "org.freedesktop.systemd1.Mount";
+const TIMER_INTERFACE: &str = "org.freedesktop.systemd1.Timer";
+const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
+const CONFINEMENT_KEYS: &[&str] = &[
+    "PrivateDevices",
+    "CapabilityBoundingSet",
+    "NoNewPrivileges",
+    "ProtectSystem",
+    "DevicePolicy",
+    "DeviceAllow",
+    "BindPaths",
+    "BindReadOnlyPaths",
+    "RootDirectory",
+    "RootImage",
+    "InaccessiblePaths",
+    "MountAPIVFS",
+    "ReadWritePaths",
+];
+
+/// The unit and interface one `Properties.GetAll` call addresses.
+fn addressed(call: &Call) -> (&'static str, &'static str) {
+    assert_eq!(call.member, "GetAll");
     let unit = [
         MOUNT,
         TRIM_UNITS[0],
@@ -314,76 +336,143 @@ fn property(call: &Call) -> (&'static str, &str) {
     .into_iter()
     .find(|name| call.path == unit_object_path(name))
     .unwrap();
-    let interface = match unit {
-        MOUNT => "org.freedesktop.systemd1.Mount",
-        TIMER => "org.freedesktop.systemd1.Timer",
-        SERVICE | KEYRING_SERVICE | PLOCATE_SERVICE => "org.freedesktop.systemd1.Service",
-        _ => "",
+    let interface = [
+        UNIT_INTERFACE,
+        MOUNT_INTERFACE,
+        TIMER_INTERFACE,
+        SERVICE_INTERFACE,
+    ]
+    .into_iter()
+    .find(|interface| {
+        let mut expected = Vec::new();
+        text(&mut expected, interface);
+        call.body == expected
+    })
+    .unwrap();
+    let specific = match unit.rsplit_once('.').unwrap().1 {
+        "mount" => MOUNT_INTERFACE,
+        "timer" => TIMER_INTERFACE,
+        "service" => SERVICE_INTERFACE,
+        _ => UNIT_INTERFACE,
     };
-    let key = std::str::from_utf8(call.body.strip_suffix(&[0]).unwrap())
-        .unwrap()
-        .rsplit('\0')
-        .next()
-        .unwrap();
-    let ty = if key.starts_with("Exec")
-        || matches!(
-            key,
-            "Where"
-                | "Options"
-                | "Unit"
-                | "PrivateDevices"
-                | "CapabilityBoundingSet"
-                | "NoNewPrivileges"
-                | "ProtectSystem"
-                | "DevicePolicy"
-                | "DeviceAllow"
-                | "BindPaths"
-                | "BindReadOnlyPaths"
-                | "RootDirectory"
-                | "RootImage"
-                | "InaccessiblePaths"
-                | "MountAPIVFS"
-                | "ReadWritePaths"
-        ) {
-        interface
-    } else {
-        "org.freedesktop.systemd1.Unit"
-    };
-    let mut expected = Vec::new();
-    text(&mut expected, ty);
-    text(&mut expected, key);
-    assert_eq!(call.body, expected);
-    (unit, key)
+    assert!(interface == UNIT_INTERFACE || interface == specific);
+    (unit, interface)
+}
+
+/// Every property the interface answers with, including properties the
+/// trim proof never reads (`Description`, `SystemCallFilter`, `CPUWeight`).
+fn interface_keys(interface: &str) -> Vec<&'static str> {
+    match interface {
+        UNIT_INTERFACE => vec![
+            "Id",
+            "Description",
+            "Names",
+            "LoadState",
+            "ActiveState",
+            "UnitFileState",
+            "DefaultDependencies",
+            "NeedDaemonReload",
+            "FragmentPath",
+            "DropInPaths",
+            "Triggers",
+            "TriggeredBy",
+            "Wants",
+            "Requires",
+            "BindsTo",
+            "Upholds",
+            "OnSuccess",
+            "OnFailure",
+            "Conflicts",
+            "ConflictedBy",
+            "RequiredBy",
+            "RequisiteOf",
+            "BoundBy",
+            "ConsistsOf",
+            "PropagatesStopTo",
+        ],
+        MOUNT_INTERFACE => vec!["Where", "Options"],
+        TIMER_INTERFACE => vec!["Unit"],
+        SERVICE_INTERFACE => [
+            ACTIVATION_KEYS,
+            &[
+                "ExecStartEx",
+                "ExecStartPreEx",
+                "SystemCallFilter",
+                "CPUWeight",
+            ],
+            CONFINEMENT_KEYS,
+        ]
+        .concat(),
+        other => panic!("unexpected interface {other}"),
+    }
+}
+
+/// Answer a `GetAll` call with `value` for each of the interface's
+/// properties, as `Properties.Get` bodies. `None` omits the property.
+fn all(style: Style, call: &Call, mut value: impl FnMut(&str, &str) -> Option<Vec<u8>>) -> Vec<u8> {
+    let (unit, interface) = addressed(call);
+    let entries: Vec<_> = interface_keys(interface)
+        .into_iter()
+        .filter_map(|key| Some((key, value(unit, key)?)))
+        .collect();
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(key, value)| (*key, value.as_slice()))
+        .collect();
+    let body = get_all::dictionary(&entries);
+    reply(style, call, OWNER, CLIENT, "a{sv}", &body)
+}
+
+fn stock(unit: &str, key: &str) -> Vec<u8> {
+    match key {
+        "Id" => string(unit),
+        "Description" => string("Stock unit"),
+        "LoadState" => string("loaded"),
+        "ActiveState" if matches!(unit, MOUNT | TIMER) => string("active"),
+        "ActiveState" => string("inactive"),
+        "UnitFileState" if unit == "fstrim.service" => string("static"),
+        "UnitFileState" => string("disabled"),
+        "NeedDaemonReload" => vec![1, b'b', 0, 0, 0, 0, 0, 0],
+        "DefaultDependencies" => vec![1, b'b', 0, 0, 1, 0, 0, 0],
+        "Where" => string("/test"),
+        "Options" => string("rw,relatime,grpquota"),
+        "FragmentPath" => string(&format!("/etc/systemd/system/{unit}")),
+        "Names" => names(&[unit]),
+        "Unit" => string(SERVICE),
+        "Triggers" if unit == TIMER => names(&[SERVICE]),
+        "TriggeredBy" if unit == SERVICE => names(&[TIMER]),
+        "SystemCallFilter" => {
+            let mut value = b"\x05(bas)\0\0\0\0\0\0".to_vec();
+            strings(&mut value, &["@system-service"]);
+            value
+        }
+        "CPUWeight" => bus_u64(100),
+        name if name.ends_with("Ex") => exec_variant(None, &[], Some(&[])),
+        name if name.starts_with("Exec") => exec(None),
+        _ => names(&[]),
+    }
+}
+
+/// `normal`, except that one GetAll property of one unit is replaced.
+fn replaced(style: Style, call: &Call, target: (&str, &str), value: &[u8]) -> Vec<u8> {
+    if call.member != "GetAll" {
+        return normal(style, call);
+    }
+    all(style, call, |unit, key| {
+        Some(if (unit, key) == target {
+            value.to_vec()
+        } else {
+            stock(unit, key)
+        })
+    })
 }
 
 fn normal(style: Style, call: &Call) -> Vec<u8> {
-    if call.member != "Get" {
+    if call.member != "GetAll" {
         assert_eq!(call.path, "/org/freedesktop/systemd1");
     }
     let (signature, body) = match call.member.as_str() {
-        "Get" => {
-            let (unit, key) = property(call);
-            let value = match key {
-                "Id" => string(unit),
-                "LoadState" => string("loaded"),
-                "ActiveState" if matches!(unit, MOUNT | TIMER) => string("active"),
-                "ActiveState" => string("inactive"),
-                "UnitFileState" if unit == "fstrim.service" => string("static"),
-                "UnitFileState" => string("disabled"),
-                "NeedDaemonReload" => vec![1, b'b', 0, 0, 0, 0, 0, 0],
-                "DefaultDependencies" => vec![1, b'b', 0, 0, 1, 0, 0, 0],
-                "Where" => string("/test"),
-                "Options" => string("rw,relatime,grpquota"),
-                "FragmentPath" => string(&format!("/etc/systemd/system/{unit}")),
-                "Names" => names(&[unit]),
-                "Unit" => string(SERVICE),
-                "Triggers" if unit == TIMER => names(&[SERVICE]),
-                "TriggeredBy" if unit == SERVICE => names(&[TIMER]),
-                name if name.starts_with("Exec") => exec(None),
-                _ => names(&[]),
-            };
-            ("v", value)
-        }
+        "GetAll" => return all(style, call, |unit, key| Some(stock(unit, key))),
         "ListUnitFilesByPatterns" => {
             let mut args = Vec::new();
             strings(&mut args, &["enabled", "enabled-runtime"]);
@@ -459,12 +548,8 @@ fn typed_timer_commands_require_stable_transparent_argv_and_readable_files() {
         let result = over_bus(
             Style::Broker,
             |call| {
-                if call.member == "Get" && property(call) == (SERVICE, "ExecStart") {
-                    let data = exec_argv(Some(path), args);
-                    Some(reply(Style::Broker, call, OWNER, CLIENT, "v", &data))
-                } else {
-                    Some(normal(Style::Broker, call))
-                }
+                let data = exec_argv(Some(path), args);
+                Some(replaced(Style::Broker, call, (SERVICE, "ExecStart"), &data))
             },
             |manager| manager.trim_snapshot(b"/test"),
         );
@@ -474,16 +559,12 @@ fn typed_timer_commands_require_stable_transparent_argv_and_readable_files() {
         let result = over_bus(
             Style::Daemon,
             |call| {
-                if call.member == "Get" && property(call) == (SERVICE, missing) {
-                    let data = if missing == "FragmentPath" {
-                        string("/missing")
-                    } else {
-                        names(&["/missing"])
-                    };
-                    Some(reply(Style::Daemon, call, OWNER, CLIENT, "v", &data))
+                let data = if missing == "FragmentPath" {
+                    string("/missing")
                 } else {
-                    Some(normal(Style::Daemon, call))
-                }
+                    names(&["/missing"])
+                };
+                Some(replaced(Style::Daemon, call, (SERVICE, missing), &data))
             },
             |manager| {
                 manager.check_file =
@@ -668,7 +749,8 @@ fn arch_commands_over_bus(
     overrides: &[(&str, Option<&[u8]>)],
 ) -> Result<()> {
     let mut canonical = false;
-    over_bus(
+    let mut reads = [0; 2];
+    let result = over_bus(
         Style::Broker,
         |call| {
             if call.member == "GetUnit" {
@@ -681,29 +763,34 @@ fn arch_commands_over_bus(
                 canonical = true;
                 return Some(reply(Style::Broker, call, OWNER, CLIENT, "o", &object));
             }
-            assert_eq!(call.member, "Get");
-            let (addressed_unit, key) = property(call);
-            assert_eq!(addressed_unit, unit);
-            assert!(keys.contains(&key) || canonical);
-            let value = match overrides.iter().find(|(name, _)| *name == key) {
-                Some((_, Some(body))) => body.to_vec(),
-                Some((_, None)) => return Some(error(call, OWNER, CLIENT)),
-                None => match key {
-                    "ExecStart" => exec_argv(Some(program), args),
-                    "ExecStartEx" => exec_variant(Some(program), args, Some(&[])),
-                    "PrivateDevices" | "NoNewPrivileges" => b"\x01b\0\0\x01\0\0\0".to_vec(),
-                    "ProtectSystem" => string("strict"),
-                    "CapabilityBoundingSet" => bus_u64(if unit == KEYRING_SERVICE { 0 } else { 5 }),
-                    key if keys.contains(&key) => exec_argv(None, &[]),
-                    _ => stock_isolation_property(key)
-                        .unwrap_or_else(|| panic!("unexpected property {key}")),
-                },
-            };
-            assert!(
-                unit == KEYRING_SERVICE
-                    || !matches!(key, "NoNewPrivileges" | "ProtectSystem" | "ReadWritePaths")
-            );
-            Some(reply(Style::Broker, call, OWNER, CLIENT, "v", &value))
+            // One Service GetAll for the observed commands, and one more
+            // for the canonical proof after GetUnit.
+            let (addressed_unit, interface) = addressed(call);
+            assert_eq!((addressed_unit, interface), (unit, SERVICE_INTERFACE));
+            reads[usize::from(canonical)] += 1;
+            Some(all(Style::Broker, call, |_, key| {
+                // The keyring-only properties are absent for plocate, so the
+                // proof must not depend on them there.
+                if unit != KEYRING_SERVICE
+                    && matches!(key, "NoNewPrivileges" | "ProtectSystem" | "ReadWritePaths")
+                {
+                    return None;
+                }
+                Some(match overrides.iter().find(|(name, _)| *name == key) {
+                    Some((_, body)) => return body.map(<[u8]>::to_vec),
+                    None => match key {
+                        "ExecStart" => exec_argv(Some(program), args),
+                        "ExecStartEx" => exec_variant(Some(program), args, Some(&[])),
+                        "PrivateDevices" | "NoNewPrivileges" => b"\x01b\0\0\x01\0\0\0".to_vec(),
+                        "ProtectSystem" => string("strict"),
+                        "CapabilityBoundingSet" => {
+                            bus_u64(if unit == KEYRING_SERVICE { 0 } else { 5 })
+                        }
+                        key if key.starts_with("Exec") => exec_argv(None, &[]),
+                        _ => stock_isolation_property(key).unwrap_or_else(|| stock(unit, key)),
+                    },
+                })
+            }))
         },
         |manager| {
             let observed = manager.show(&keys.join(","), unit)?;
@@ -711,7 +798,11 @@ fn arch_commands_over_bus(
             let expected: Vec<_> = keys.iter().map(|&key| (key, props[key])).collect();
             manager.verify_timer_commands(unit, &expected)
         },
-    )
+    );
+    if result.is_ok() {
+        assert_eq!(reads, [1, 1]);
+    }
+    result
 }
 
 #[test]
@@ -729,8 +820,9 @@ fn arch_maintenance_requires_typed_confinement_on_the_canonical_object() {
     }
     let false_bool = b"\x01b\0\0\0\0\0\0";
     let refuse = |unit, program, key, invalid: &[u8], wrong_type: &[u8]| {
+        // A trailing non-zero byte cannot pass as GetAll entry padding.
         let mut malformed = invalid.to_vec();
-        malformed.push(0);
+        malformed.push(1);
         for value in [None, Some(invalid), Some(wrong_type), Some(&malformed)] {
             assert_eq!(
                 arch_confinement_over_bus(unit, program, &[], Some((key, value))),
@@ -940,7 +1032,7 @@ fn arch_maintenance_refuses_missing_malformed_or_wrongly_typed_isolation_propert
                 continue;
             }
             let mut malformed = stock_isolation_property(key).unwrap();
-            malformed.push(0);
+            malformed.push(1);
             let wrong_type = bus_u64(0);
             for value in [None, Some(&malformed[..]), Some(&wrong_type[..])] {
                 assert_eq!(
@@ -971,13 +1063,7 @@ fn stock_state_and_mount_mismatches_refuse_on_the_wire() {
     ] {
         let result = over_bus(
             Style::Daemon,
-            |call| {
-                if property(call) == (name, key) {
-                    Some(reply(Style::Daemon, call, OWNER, CLIENT, "v", &string(bad)))
-                } else {
-                    Some(normal(Style::Daemon, call))
-                }
-            },
+            |call| Some(replaced(Style::Daemon, call, (name, key), &string(bad))),
             |manager| {
                 if name == MOUNT {
                     mount(manager)
@@ -1008,16 +1094,23 @@ fn rejects_wrong_object_queued_trim_and_malformed_or_changing_timer_commands() {
                         None
                     }
                     ("ListJobs", "trim") => Some(("a(usssoo)", job("fstrim.service"))),
-                    ("Get", _) if property(call) == (SERVICE, "ExecStart") => match defect {
-                        "command" => Some(("v", exec(Some("/opt/helper")))),
-                        "malformed" if proving => {
-                            let mut data = exec(None);
-                            data.push(0);
-                            Some(("v", data))
+                    ("GetAll", _) => {
+                        let start = match defect {
+                            "command" => Some(exec(Some("/opt/helper"))),
+                            "malformed" if proving => {
+                                let mut data = exec(None);
+                                data.push(1);
+                                Some(data)
+                            }
+                            "changed" if proving => Some(exec_argv(Some("/usr/bin/true"), &[])),
+                            _ => None,
+                        };
+                        if let Some(start) = start {
+                            let target = (SERVICE, "ExecStart");
+                            return Some(replaced(Style::Broker, call, target, &start));
                         }
-                        "changed" if proving => Some(("v", exec_argv(Some("/usr/bin/true"), &[]))),
-                        _ => None,
-                    },
+                        None
+                    }
                     _ => None,
                 };
                 Some(match replacement {
@@ -1097,9 +1190,15 @@ fn transport_refuses_oversize_wrong_serial_malformed_error_eof_and_silence() {
             },
             |manager| {
                 let start = Instant::now();
+                if defect == "timeout" {
+                    // The caller's deadline, not a fixed clamp, bounds silence.
+                    manager.started = start - FRESHNESS + Duration::from_millis(1500);
+                }
                 let result = mount(manager);
                 if defect == "timeout" {
-                    assert!(start.elapsed() < Duration::from_secs(3));
+                    let waited = start.elapsed();
+                    assert!(waited >= Duration::from_millis(1400), "{waited:?}");
+                    assert!(waited < Duration::from_secs(3), "{waited:?}");
                 }
                 result
             },
@@ -1107,6 +1206,28 @@ fn transport_refuses_oversize_wrong_serial_malformed_error_eof_and_silence() {
         assert!(sent);
         assert_eq!(result, Err(UNKNOWN), "{defect}");
     }
+}
+
+#[test]
+fn a_reply_slower_than_one_second_is_accepted_within_the_callers_deadline() {
+    let mut delayed = false;
+    let result = over_bus(
+        Style::Daemon,
+        |call| {
+            if !delayed {
+                delayed = true;
+                thread::sleep(Duration::from_millis(1500));
+            }
+            Some(normal(Style::Daemon, call))
+        },
+        |manager| {
+            let start = Instant::now();
+            let result = mount(manager);
+            assert!(start.elapsed() >= Duration::from_millis(1500));
+            result
+        },
+    );
+    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -1155,15 +1276,16 @@ fn every_activation_or_stop_command_must_match_its_typed_array() {
         over_bus(
             Style::Daemon,
             |call| {
-                if call.member == "Get" {
-                    seen.push(property(call).1.to_owned());
+                if call.member == "GetAll" {
+                    seen.push(addressed(call));
                 }
                 Some(normal(Style::Daemon, call))
             },
             |manager| manager.verify_timer_commands(SERVICE, &expected),
         )
         .unwrap();
-        assert_eq!(seen, keys);
+        // Every command comes from one Service GetAll reply.
+        assert_eq!(seen, [(SERVICE, SERVICE_INTERFACE)]);
         for bad in [
             names(&[]),
             exec(Some("/opt/helper")),
@@ -1172,11 +1294,8 @@ fn every_activation_or_stop_command_must_match_its_typed_array() {
             let result = over_bus(
                 Style::Daemon,
                 |call| {
-                    if call.member == "Get" && property(call).1 == keys[keys.len() - 1] {
-                        Some(reply(Style::Daemon, call, OWNER, CLIENT, "v", &bad))
-                    } else {
-                        Some(normal(Style::Daemon, call))
-                    }
+                    let target = (SERVICE, keys[keys.len() - 1]);
+                    Some(replaced(Style::Daemon, call, target, &bad))
                 },
                 |manager| manager.verify_timer_commands(SERVICE, &expected),
             );
@@ -1192,6 +1311,7 @@ fn production_trim_sources_do_not_launch_programs() {
         include_str!("../subjects.rs"),
         include_str!("../systemd.rs"),
         include_str!("inspection.rs"),
+        include_str!("get_all.rs"),
         include_str!("inventory.rs"),
         include_str!("properties.rs"),
     ] {

@@ -36,6 +36,12 @@ pub(crate) use sysfs::confined_open;
 pub(crate) use sysfs::{sysfs_attribute, sysfs_directory, sysfs_root};
 
 #[cfg(feature = "full")]
+#[path = "unix_ffi_storage/walk.rs"]
+mod walk;
+#[cfg(feature = "full")]
+pub(crate) use walk::{open_child_same_mount, open_no_symlinks};
+
+#[cfg(feature = "full")]
 pub(crate) fn btrfs_exclusive_operation(fsid: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
     sysfs_attribute::<64>(fsid, c"exclusive_operation")
 }

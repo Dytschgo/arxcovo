@@ -348,7 +348,12 @@ mod tests {
             assert_eq!(receive(&manager), b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n");
             send(&manager, dbus::AGREE_UNIX_FD, SendFlags::empty()).unwrap();
             assert_eq!(receive(&manager)[1], 1, "the first call follows BEGIN");
-            send(&manager, &main_pid(1), SendFlags::empty()).unwrap();
+            // `Bus::call` reads the 16-byte header, then the rest. A SEQPACKET
+            // record longer than one read would be truncated, so send the
+            // reply as the two records the stream reader asks for.
+            let reply = main_pid(1);
+            send(&manager, &reply[..16], SendFlags::empty()).unwrap();
+            send(&manager, &reply[16..], SendFlags::empty()).unwrap();
         });
         let mut bus = Bus::authenticate(client, deadline()).unwrap();
         assert_eq!(query(&mut bus).unwrap(), Value::U32(77));

@@ -25,12 +25,10 @@ pub(super) struct Stage {
 }
 
 fn fixed(path: &str) -> anyhow::Result<File> {
-    let file = File::from(fs::openat2(
-        fs::CWD,
+    // RestrictSUIDSGID denies openat2: walk the path one directory at a time.
+    let file = File::from(crate::unix_ffi::storage::open_no_symlinks(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
     )?);
     let stat = fs::fstat(&file)?;
     ensure!(

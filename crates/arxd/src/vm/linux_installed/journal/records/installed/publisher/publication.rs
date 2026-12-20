@@ -19,12 +19,10 @@ fn check(file: &File, mode: u32, ids: (u32, u32)) -> anyhow::Result<()> {
 
 impl Directory {
     pub(super) fn lock(path: &std::path::Path, ids: (u32, u32)) -> anyhow::Result<Self> {
-        let held = File::from(fs::openat2(
-            fs::CWD,
+        // RestrictSUIDSGID denies openat2: walk the path one directory at a time.
+        let held = File::from(crate::unix_ffi::storage::open_no_symlinks(
             path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
         )?);
         check(&held, 0o700, ids)?;
         fs::flock(&held, fs::FlockOperation::NonBlockingLockExclusive)?;

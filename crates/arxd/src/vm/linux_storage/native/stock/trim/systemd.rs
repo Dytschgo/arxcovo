@@ -1,6 +1,7 @@
 //! Bounded, read-only queries of the local systemd manager.
 #![forbid(unsafe_code)]
 
+mod get_all;
 mod inspection;
 mod inventory;
 mod properties;
