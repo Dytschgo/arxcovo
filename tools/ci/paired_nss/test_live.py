@@ -103,6 +103,7 @@ class Dispatch(unittest.TestCase):
 
     def test_only_reviewed_measurement_matches_units_and_executables(self):
         expected = {name: pin(data) for name, data in live.guest_units.units().items()}
+        # W9-P2 measurement target: 4d06855409e94c09b55a266c55b3a683feac459b (post-#1088)
         expected[BIN + "candidate"] = (
             288086920, "1ea519313334db9690ff8239bd8edfd0035e625176a403afed579fc1d1a00211")
         expected[BIN + "gnu"] = (

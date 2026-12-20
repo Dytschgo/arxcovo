@@ -30,6 +30,7 @@ else:
     import readback
 
 
+# W9-P2 measurement target: 4d06855409e94c09b55a266c55b3a683feac459b (post-#1088)
 # Hosted measurement 50647378263, job 156280939478 (base 3433dea11275640387998e0e5d1aebee10a1092a, crates/ tree ede1680adb26e7b157383cb693d7de90bdf0072b). These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
 # The three .service pins are the reviewed RuntimeMaxSec=160s unit text.
