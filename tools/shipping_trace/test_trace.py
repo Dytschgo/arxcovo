@@ -1185,9 +1185,9 @@ class KernelHookELF(unittest.TestCase):
                          self.NAMES.index(b".shstrtab"), 3, 0, 0, self.NAMES_OFFSET,
                          len(self.NAMES), 0, 0, 1, 0)
 
-    def set_data_segment(self, file_size):
+    def set_data_segment(self, file_size, address=K + DATA_OFFSET):
         struct.pack_into("<II6Q", self.data, 64 + 2 * 56, 1, 6, self.DATA_OFFSET,
-                         K + self.DATA_OFFSET, 0, file_size, 4096, 4096)
+                         address, 0, file_size, 4096, 4096)
 
     def set_init_section(self, name=1, kind=1, flags=0x6, address=K + INIT_OFFSET,
                          offset=INIT_OFFSET, size=INIT_SIZE):
@@ -1230,6 +1230,27 @@ class KernelHookELF(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "hook address"):
             self.inspect_kernel()
 
+    def test_init_section_accepts_matching_file_and_virtual_displacements(self):
+        load_address = K + self.NAMES_OFFSET
+        init_address = load_address + self.INIT_OFFSET - self.DATA_OFFSET
+        self.set_data_segment(4096, address=load_address)
+        self.set_init_section(address=init_address)
+        self.m["symbols"]["start_kernel"] = init_address
+        self.inspect_kernel()
+
+    def test_init_section_rejects_wrong_file_mapping(self):
+        for offset in (0, self.INIT_OFFSET + 1):
+            with self.subTest(offset=offset):
+                self.set_init_section(offset=offset)
+                with self.assertRaisesRegex(Refused, "hook address"):
+                    self.inspect_kernel()
+
+    def test_init_section_starts_below_its_load_segment(self):
+        self.set_init_section(address=K + self.DATA_OFFSET - 1, offset=self.DATA_OFFSET - 1)
+        self.m["symbols"]["start_kernel"] = K + self.DATA_OFFSET
+        with self.assertRaisesRegex(Refused, "hook address"):
+            self.inspect_kernel()
+
     def test_init_section_partly_in_zero_filled_segment_tail(self):
         self.set_data_segment(self.INIT_OFFSET - self.DATA_OFFSET + self.INIT_SIZE - 1)
         with self.assertRaisesRegex(Refused, "hook address"):
@@ -1265,7 +1286,8 @@ class KernelHookELF(unittest.TestCase):
         names_header = self.SECTION_TABLE + 2 * 64
         for field, fmt, offset, value in (("type", "<I", names_header + 4, 1),
                                           ("past EOF", "<Q", names_header + 24, len(self.data)),
-                                          ("missing NUL", "B", self.NAMES_OFFSET + len(self.NAMES) - 1, 65),
+                                          ("missing leading NUL", "B", self.NAMES_OFFSET, 65),
+                                          ("missing trailing NUL", "B", self.NAMES_OFFSET + len(self.NAMES) - 1, 65),
                                           ("name offset", "<I", self.SECTION_TABLE + 64, len(self.NAMES))):
             with self.subTest(field=field):
                 self.data[:] = original
