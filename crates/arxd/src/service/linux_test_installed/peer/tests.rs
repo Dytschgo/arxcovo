@@ -525,7 +525,7 @@ fn a_supervisor_task_keeps_its_profile_groups_filter_and_placement() {
 fn a_roster_census_keeps_its_tids_and_refuses_churn() {
     let tids = || Ok(vec![12, 10, 11]);
     let mut seen = Vec::new();
-    let kept = bracketed_roster(tids, |tid| {
+    let kept = bracketed_roster(10, tids, |tid| {
         seen.push(tid);
         Ok(())
     })
@@ -536,6 +536,7 @@ fn a_roster_census_keeps_its_tids_and_refuses_churn() {
     for after in [vec![10, 11, 12, 13], vec![10, 11], vec![10, 11, 14]] {
         let mut reads = 0;
         let churn = bracketed_roster(
+            10,
             || {
                 reads += 1;
                 Ok(if reads == 1 {
@@ -546,19 +547,28 @@ fn a_roster_census_keeps_its_tids_and_refuses_churn() {
             },
             |_| Ok(()),
         );
-        assert!(churn.is_err(), "{after:?}");
+        let churn = churn.unwrap_err();
+        assert!(churn.downcast_ref::<Churn>().is_some(), "{after:?}");
     }
-    assert!(
-        bracketed_roster(|| Ok(Vec::new()), |_| Ok(())).is_err(),
-        "empty"
-    );
+    // A main thread missing from either read is a refusal, never churn.
+    for reads in [
+        [vec![11, 12], vec![10, 11, 12]],
+        [vec![10, 11, 12], vec![11, 12]],
+        [vec![10, 11, 12], Vec::new()],
+        [Vec::new(), Vec::new()],
+    ] {
+        let mut next = reads.iter();
+        let refused = bracketed_roster(10, || Ok(next.next().unwrap().clone()), |_| Ok(()));
+        let refused = refused.unwrap_err();
+        assert!(refused.downcast_ref::<Churn>().is_none(), "{reads:?}");
+    }
     let huge: Vec<u32> = (1..=u32::try_from(ROSTER_MAX).unwrap() + 1).collect();
     assert!(
-        bracketed_roster(|| Ok(huge.clone()), |_| Ok(())).is_err(),
+        bracketed_roster(10, || Ok(huge.clone()), |_| Ok(())).is_err(),
         "bound"
     );
     assert!(
-        bracketed_roster(tids, |tid| {
+        bracketed_roster(10, tids, |tid| {
             anyhow::ensure!(tid != 11, "one task refused");
             Ok(())
         })

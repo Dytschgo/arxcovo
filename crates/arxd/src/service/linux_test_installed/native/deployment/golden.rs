@@ -30,11 +30,11 @@ const BENEATH: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
     .union(ResolveFlags::NO_XDEV);
 
-/// Host facts that a unit test on an unprivileged temporary directory
-/// cannot have. Production uses [`PRODUCTION`].
 /// Measures a file's fs-verity digest, `None` without verity.
 type Verity = fn(&File) -> Option<[u8; 32]>;
 
+/// Host facts that a unit test on an unprivileged temporary directory
+/// cannot have. Production uses [`PRODUCTION`].
 pub(super) struct Host {
     /// The golden directory's mount and custody.
     pub(super) mount: fn(BorrowedFd<'_>) -> Result<()>,

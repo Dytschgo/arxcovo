@@ -396,15 +396,15 @@ fn task_text(tid: u32, file: &str) -> anyhow::Result<String> {
 
 /// One actor self-census of every own task, retried only on transient churn (`retry_churn`):
 /// a non-main task whose procfs entry vanished mid-census, or a roster that changed between
-/// its two reads. A task refusal or any main-task error returns at once, and an accepted
-/// attempt checked every task of one stable roster.
+/// its two reads. A task refusal, any main-task error or a roster read without `main`
+/// returns at once, and an accepted attempt checked every task of one stable roster.
 fn actor_roster(
     main: u32,
     mut roster: impl FnMut() -> anyhow::Result<Vec<u32>>,
     mut task: impl FnMut(u32) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     retry_churn(|| {
-        bracketed_roster(&mut roster, |tid| {
+        bracketed_roster(main, &mut roster, |tid| {
             task(tid).map_err(|error| {
                 if tid != main && vanished(&error) {
                     Churn("actor task exited during the census").into()
@@ -891,6 +891,26 @@ mod tests {
         refused(10, &|| gone(libc::ENOENT));
         refused(10, &|| gone(libc::ESRCH));
         refused(11, &|| gone(libc::EACCES));
+        // A main task missing from either read is no churn, whatever else changed.
+        for (reads, expected) in [
+            (vec![vec![11, 12]], (1, 0)),
+            (vec![vec![10, 11], vec![11, 12]], (2, 2)),
+        ] {
+            let (mut rosters, mut tasks) = (0, 0);
+            let refused = actor_roster(
+                10,
+                || {
+                    rosters += 1;
+                    Ok(reads.get(rosters - 1).unwrap_or(&vec![10, 11]).clone())
+                },
+                |_| {
+                    tasks += 1;
+                    Ok(())
+                },
+            );
+            assert!(refused.unwrap_err().downcast_ref::<Churn>().is_none());
+            assert_eq!((rosters, tasks), expected, "no retry");
+        }
         // Persistent churn fails closed after eight whole attempts.
         let mut rosters = 0;
         let churn = actor_roster(

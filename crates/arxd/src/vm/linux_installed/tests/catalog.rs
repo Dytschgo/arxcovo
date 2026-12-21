@@ -147,6 +147,8 @@ struct Publisher {
     rows: Rows,
     answer: std::result::Result<(), Refusal>,
     seals: Cell<u32>,
+    /// What the comparison of the whole record answers.
+    recorded: bool,
 }
 
 impl GoldenCatalog for Publisher {
@@ -163,6 +165,9 @@ impl GoldenPublisher for Publisher {
         self.seals.set(self.seals.get() + 1);
         Ok(self.answer)
     }
+    fn records(&self, _: &GoldenPublication) -> Result<bool> {
+        Ok(self.recorded)
+    }
 }
 
 fn publisher(answer: std::result::Result<(), Refusal>) -> Publisher {
@@ -170,6 +175,7 @@ fn publisher(answer: std::result::Result<(), Refusal>) -> Publisher {
         rows: rows(),
         answer,
         seals: Cell::new(0),
+        recorded: true,
     }
 }
 
@@ -210,6 +216,14 @@ fn publication_seals_once_and_binds_the_identical_read_back_row() {
     let busy = publisher(Err(Refusal::Busy));
     let again = CatalogBinding::publish(&busy, &scope(), "ubuntu-web", &golden()).unwrap();
     assert_eq!((busy.seals.get(), again), (1, bound));
+    // The same artifacts in a record that differs elsewhere are not this golden.
+    for answer in [Ok(()), Err(Refusal::Busy)] {
+        let other = Publisher {
+            recorded: false,
+            ..publisher(answer)
+        };
+        assert!(CatalogBinding::publish(&other, &scope(), "ubuntu-web", &golden()).is_err());
+    }
 }
 
 #[test]
@@ -491,15 +505,29 @@ fn a_fresh_unseeded_store_records_and_binds_the_whole_sealed_golden() -> Result<
         binding
     );
     // Any other golden for the same template refuses and changes nothing.
-    let alterations: [fn(&mut GoldenPublication); 8] = [
+    assert!(ctrl.records(&golden)?);
+    let alterations: [fn(&mut GoldenPublication); 18] = [
+        |g| g.media_generation = 4,
+        |g| g.template.recipe_digest[0] ^= 1,
+        |g| g.template.disk.images += 1,
+        |g| g.template.disk.metadata += 1,
         |g| g.evidence[0].identity.file[0] ^= 1,
+        |g| g.evidence[1].identity.file[0] ^= 1,
+        |g| g.evidence[0].identity.volume += 1,
         |g| g.evidence[1].identity.volume += 1,
         |g| g.evidence[0].directory[0] ^= 1,
+        |g| g.evidence[1].directory[0] ^= 1,
+        |g| g.evidence[0].pin.size += 1,
         |g| g.evidence[1].pin.size += 1,
         |g| g.slots.disk.key[0] ^= 1,
+        |g| g.slots.vars.key[0] ^= 1,
         |g| {
             g.template.disk_digest[0] ^= 1;
             g.evidence[0].pin.sha256[0] ^= 1;
+        },
+        |g| {
+            g.template.vars_digest[0] ^= 1;
+            g.evidence[1].pin.sha256[0] ^= 1;
         },
         |g| g.recipe_id = "ubuntu-other".to_owned(),
         |g| {
@@ -508,10 +536,16 @@ fn a_fresh_unseeded_store_records_and_binds_the_whole_sealed_golden() -> Result<
             g.slots.vars.generation = g.generation;
         },
     ];
-    for alter in alterations {
+    for (index, alter) in alterations.into_iter().enumerate() {
         let mut g = fresh(scope);
         alter(&mut g);
-        assert!(CatalogBinding::publish(ctrl, scope, "ubuntu-test", &g).is_err());
+        // Each one is well formed and meets the existing template, not a validity check.
+        assert_eq!(ctrl.seal(&g)?, Err(Refusal::Busy), "alteration {index}");
+        assert!(!ctrl.records(&g)?, "alteration {index}");
+        assert!(
+            CatalogBinding::publish(ctrl, scope, "ubuntu-test", &g).is_err(),
+            "alteration {index}"
+        );
     }
     assert_eq!(
         ctrl.installed_sealed_golden(scope)?,

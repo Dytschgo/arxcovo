@@ -1159,7 +1159,7 @@ fn supervisor_census(
 ) -> Result<()> {
     retry_churn(|| {
         side()?;
-        let tids = bracketed_roster(&mut roster, |tid| {
+        bracketed_roster(main, &mut roster, |tid| {
             task(tid).map_err(|error| {
                 if tid != main && vanished(&error) {
                     Churn("supervisor task exited during the census").into()
@@ -1168,7 +1168,6 @@ fn supervisor_census(
                 }
             })
         })?;
-        ensure!(tids.contains(&main), "missing pinned supervisor main");
         ensure!(
             placement()? == format!("0::{unit}/supervisor\n"),
             "supervisor placement"
@@ -1697,12 +1696,31 @@ fn the_supervisor_census_retries_churn_but_never_a_refusal() {
     assert_eq!(census(true, vec![10, 11], false, &ok).unwrap(), 2);
     assert_eq!(census(false, vec![10, 11], false, &ok).unwrap_err().1, 0);
     assert_eq!(census(true, vec![10, 11], true, &ok).unwrap_err().1, 1);
-    assert_eq!(census(true, vec![11, 12], false, &ok).unwrap_err().1, 2);
+    assert_eq!(census(true, vec![11, 12], false, &ok).unwrap_err().1, 1);
     let foreign = format!("0::{UNIT}/actor\n");
     assert_eq!(
         census(true, vec![10, 11], false, &foreign).unwrap_err().1,
         2
     );
+    // A main task gone from the second read is no churn, whatever else changed.
+    let mut rosters = 0;
+    let refused = supervisor_census(
+        10,
+        || Ok(()),
+        || {
+            rosters += 1;
+            Ok(if rosters == 2 {
+                vec![11, 12]
+            } else {
+                vec![10, 11]
+            })
+        },
+        |_| Ok(()),
+        placed,
+        UNIT,
+    );
+    assert!(refused.unwrap_err().downcast_ref::<Churn>().is_none());
+    assert_eq!(rosters, 2, "no retry");
     // Persistent churn fails closed after eight whole attempts.
     let mut rosters = 0;
     let churn = supervisor_census(

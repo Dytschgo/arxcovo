@@ -563,13 +563,16 @@ pub(crate) fn unit_cgroup(own: &str, leaf: &str) -> Option<String> {
 pub(crate) const ROSTER_MAX: usize = 64;
 
 /// One bracketed self-census: the task roster is read, every task is read and checked, and
-/// the roster read again must be the same nonempty bounded set. The TIDs are kept and
+/// the roster read again must be the same bounded set. Both reads must list `main`, the
+/// thread-group leader, so its absence is never mistaken for churn. The TIDs are kept and
 /// returned; a task that appears, exits or is replaced in between refuses.
 ///
 /// # Errors
 ///
-/// An unreadable, empty, oversized or changed roster, or any refused task.
+/// An unreadable, oversized or changed roster, one without `main`, or any refused task.
+/// Only a changed roster is [`Churn`].
 pub(crate) fn bracketed_roster(
+    main: u32,
     mut roster: impl FnMut() -> anyhow::Result<Vec<u32>>,
     mut task: impl FnMut(u32) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<u32>> {
@@ -578,9 +581,10 @@ pub(crate) fn bracketed_roster(
         tids.sort_unstable();
         tids.dedup();
         anyhow::ensure!(
-            !tids.is_empty() && tids.len() <= ROSTER_MAX && !tids.contains(&0),
+            tids.len() <= ROSTER_MAX && !tids.contains(&0),
             "task roster bound"
         );
+        anyhow::ensure!(tids.contains(&main), "task roster lacks its main thread");
         Ok(tids)
     };
     let before = read()?;

@@ -1320,7 +1320,8 @@ impl<C: Clock> VmController<C> {
     /// Record the verified installed golden: its template, sealed build, active golden
     /// generation and both sealed artifacts, in one transaction under the normal gate,
     /// headroom, disk policy and template limit. An existing template answers `Busy` and
-    /// writes nothing; the caller then accepts only an exactly identical read-back row.
+    /// writes nothing; the caller then accepts only an exactly identical record
+    /// ([`Self::installed_golden_is_recorded`]).
     pub(crate) fn record_installed_sealed_golden(
         &self,
         golden: &crate::vm::linux_installed::GoldenPublication,
@@ -1410,6 +1411,68 @@ impl<C: Clock> VmController<C> {
             Ok(Ok(()))
         });
         map_full(result)
+    }
+
+    /// Whether the sealed record equals `golden` in every column that
+    /// [`Self::record_installed_sealed_golden`] writes from it, in all four tables.
+    pub(crate) fn installed_golden_is_recorded(
+        &self,
+        golden: &crate::vm::linux_installed::GoldenPublication,
+    ) -> Result<bool> {
+        let Some(rows) = installed_golden_rows(golden) else {
+            return Ok(false);
+        };
+        let template = &golden.template;
+        self.store.read_only(|db| {
+            let record: bool = db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM vm_templates t
+                    JOIN vm_build_intents b ON b.template_id=t.id
+                    JOIN vm_generations g ON g.build_id=b.id
+                    WHERE t.id=?1 AND t.guest=?2 AND t.recipe_digest=?3
+                      AND t.disk_digest=?4 AND t.vars_digest=?5 AND t.bytes=?6
+                      AND b.recipe_id=?7 AND b.recipe_digest=?3 AND b.staging_bytes=0
+                      AND b.health_verified=1 AND b.state='sealed'
+                      AND g.id=?8 AND g.generation=?9 AND g.active=1)",
+                params![
+                    template.id,
+                    template.guest as i64,
+                    template.recipe_digest,
+                    template.disk_digest,
+                    template.vars_digest,
+                    template.disk.persistent(),
+                    golden.recipe_id,
+                    golden.generation,
+                    rows.media_generation
+                ],
+                |row| row.get(0),
+            )?;
+            let mut artifacts = 0;
+            for ((slot, evidence), bytes) in [golden.slots.disk, golden.slots.vars]
+                .into_iter()
+                .zip(golden.evidence)
+                .zip(rows.bytes)
+            {
+                artifacts += store::count(
+                    db,
+                    "SELECT count(*) FROM vm_artifacts
+                     WHERE generation_id=?1 AND role=?2 AND object_key=?3 AND state='sealed'
+                       AND volume_id=?4 AND directory_id=?5 AND file_id=?6
+                       AND content_digest=?7 AND bytes=?8",
+                    params![
+                        golden.generation,
+                        slot.role,
+                        slot.key,
+                        evidence.identity.volume.to_be_bytes(),
+                        evidence.directory,
+                        evidence.identity.file,
+                        evidence.pin.sha256,
+                        bytes
+                    ],
+                )?;
+            }
+            Ok(record && artifacts == 2)
+        })
     }
 }
 

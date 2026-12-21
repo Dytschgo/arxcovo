@@ -557,7 +557,10 @@ fn service_roster(
                 "service roster profile"
             );
         }
-        if roster()? != tids {
+        let again = roster()?;
+        // A missing main thread is never churn, whatever else changed with it.
+        ensure!(again.contains(&main), "missing service main thread");
+        if again != tids {
             return Err(Churn("service thread roster changed").into());
         }
         Ok(())
@@ -1125,6 +1128,15 @@ mod tests {
         let (outcome, rosters, statuses) = census(&[vec![a]], |_, _| Ok(CLOSED_STATUS.into()));
         assert!(outcome.is_err());
         assert_eq!((rosters, statuses), (1, 0));
+        // The same holds when the main thread is gone from the closing read only.
+        for after in [vec![a], vec![a, Pid::from_raw(21).unwrap()]] {
+            let (outcome, rosters, statuses) =
+                census(&[vec![main, a], after, vec![main, a]], |_, _| {
+                    Ok(CLOSED_STATUS.into())
+                });
+            assert!(outcome.unwrap_err().downcast_ref::<Churn>().is_none());
+            assert_eq!((rosters, statuses), (2, 3), "no retry");
+        }
         let mut rosters = 0;
         assert!(
             service_roster(
