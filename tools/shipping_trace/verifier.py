@@ -22,6 +22,10 @@ XATTR = (188, 190)
 # is dropped. Only fixed labels and small integers are kept: no pointer, path or payload.
 EVENT_LIMIT = 1 << 20
 LINE_LIMIT = 512
+# prctl(PR_GET_AUXV): Rust's startup reads its own auxiliary vector into a fixed buffer.
+# (role, phase) pairs of the one reviewed first call; its size retry is never approved.
+PR_GET_AUXV, AUXV_SIZE = 0x41555856, 512
+AUXV_CALLERS = (("main", "filtered"), ("b1", "registering"), ("actor", "actor"))
 LABEL = re.compile("[a-z0-9]{1,16}|[a-f0-9]{64}")
 # Which syscall arguments are checked integers worth keeping. Pointers are never kept;
 # prctl arguments are chosen per option (`prctl_args`).
@@ -58,6 +62,7 @@ class Pending:
     image: int | None = None
     child: str | None = None
     proposed: int | None = None
+    bounded: int | None = None  # accept any result in 1..=bounded instead of `result`
 
 
 @dataclass
@@ -300,6 +305,11 @@ class History:
             require(False, "forbidden dumpability change")
         elif option in (7, 15, 16, 21, 27, 39):
             pending.result = {21: 2 if self.filter else 0, 39: 1}.get(option, 0)
+        elif option == PR_GET_AUXV:
+            require((t.role, t.phase) in AUXV_CALLERS
+                    and (bit, fourth, fifth) == (AUXV_SIZE, 0, 0), "PR_GET_AUXV")
+            # No kernel step is approved, so any credential event during the call refuses.
+            pending.bounded = AUXV_SIZE
         else:
             # Includes PR_SET_SECUREBITS and PR_SET_SECCOMP. The release uses seccomp(2).
             require(False, "forbidden prctl")
@@ -353,7 +363,8 @@ class History:
             t.plain, t.plain_nr = False, -1
             return
         p = t.pending
-        require(p and not p.steps and result == p.result and state == p.after,
+        require(p and not p.steps and state == p.after
+                and (result == p.result if p.bounded is None else 0 < result <= p.bounded),
                 "incomplete evidence, syscall result or post-state")
         if p.call.nr == CAPGET:
             t.readback = True
@@ -430,6 +441,8 @@ def prctl_args(a):
         return [option, a[1]]
     if option == 47:  # ambient: CLEAR_ALL, or IS_SET with its capability
         return [option, a[1], a[2]] if a[1] == 1 else [option, a[1]]
+    if option == PR_GET_AUXV:  # the checked size, never the buffer
+        return [option, a[2]]
     return [option]
 
 

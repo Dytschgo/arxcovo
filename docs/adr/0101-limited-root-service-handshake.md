@@ -2604,3 +2604,20 @@ markers to `arxd`. They grant no daemon privilege, socket, grant or `unsafe` cod
 
 The offline tests use synthetic stops and synthetic ELF images. The live `N-trace` run,
 the real release symbol layout and the live marker PCs are **unverified on real hardware**.
+
+### Clarification: TCG plugin transport for `N-trace` (2026-12-21)
+
+Option 2b. `N-trace` observes with a read-only
+[QEMU TCG plugin](../../tools/shipping_trace/README.md#two-observers-one-judge), the
+instrumentation that the
+[qualification requirement](#privileged-interval-and-independent-evidence) already links,
+in place of the all-stop gdbstub. It runs on one TCG vCPU, without KVM and without
+`-icount`. Only the transport changes. The observer is still outside the guest and starts
+before PID 1. Every observed event, every existing `verifier.py` rule and the event bound
+stay. The verifier additionally recognizes one call that the pinned binaries make and that
+changes no credential: the bounded, read-only `prctl(PR_GET_AUXV)`, at reviewed sites only.
+Trace loss, an unreadable event or an incomplete stream still fails the qualification.
+
+One redundant read is gone: the user-space `execveat` path at syscall entry, which a fresh
+child may not have mapped yet. The kernel-copied filename at `do_execveat_common` stays
+mandatory. The live run with this plugin is **unverified on real hardware**.

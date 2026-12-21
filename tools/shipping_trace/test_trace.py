@@ -1007,6 +1007,177 @@ def split(data):
     return json.loads(head), body[:-1].split(b"\n")
 
 
+def auxv_event(g, name="do_syscall_64", role="main"):
+    """The PR_GET_AUXV entry of `role`, or its return."""
+    calls = [i for i, e in enumerate(g.events) if e.name == "do_syscall_64" and
+             e.memory[frame(e.tid) + g.m["offsets"]["pt_regs"]["di"]] == word(verifier.PR_GET_AUXV)
+             and e.regs["si"] == 157]
+    at = calls[("main", "b1", "actor").index(role)]
+    return g.events[at + (name == "syscall_exit")]
+
+
+class Auxv(unittest.TestCase):
+    """prctl(PR_GET_AUXV): the one reviewed startup read of main, B1 and the actor."""
+    refused = Policy.refused
+    ROLES = ("main", "b1", "actor")
+
+    def scenario(self, **kwargs):
+        return Guest().scenario(auxv=self.ROLES, **kwargs)
+
+    def test_reviewed_callers(self):
+        for result in (1, 416, 512):
+            with self.subTest(result=result):
+                g = self.scenario()
+                for role in self.ROLES:
+                    e = auxv_event(g, "syscall_exit", role)
+                    e.memory[frame(e.tid) + g.m["offsets"]["pt_regs"]["ax"]] = word(result)
+                h = run(g)
+                self.assertEqual(record.encode(h), GOLDEN)
+                calls = [(e["tid"], e["role"], e["args"]) for e in entries(h, event="enter", nr=157)
+                         if e["args"][0] == verifier.PR_GET_AUXV]
+                option = [0x41555856, 512]
+                self.assertEqual(calls, [(MAIN, "main", option), (CHILD, "b1", option),
+                                         (CHILD, "actor", option)])
+                self.assertEqual([e["result"] for e in entries(h, event="return", nr=157)].count(result),
+                                 3 + (3 if result == 1 else 0))  # three positive bounding reads
+                self.assertNotIn(str(0x7000).encode(), evidence.bundle(h, SHA))
+
+    def test_unreviewed_site(self):
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                g = self.scenario()
+                e = auxv_event(g, role=role)
+                e.memory[frame(e.tid) + g.m["offsets"]["pt_regs"]["ip"]] = word(BASE + 106)
+                self.refused(g, "unreviewed syscall site")
+        g = self.scenario()
+        del g.m["sites"]["main"]["157"]
+        self.refused(g, "unreviewed syscall site")
+
+    def test_other_role_or_phase(self):
+        def entry(g, tid, nr, index=0):
+            return [e for e in g.events if e.name == "do_syscall_64" and e.tid == tid
+                    and e.regs["si"] == nr][index]
+
+        picks = {"main eligible": lambda g: entry(g, MAIN, 317),
+                 "main waiting": lambda g: entry(g, MAIN, 435),
+                 "main launched": lambda g: entry(g, MAIN, 126, 1),
+                 "ordinary bootstrap": lambda g: entry(g, ORD, 125),
+                 "ordinary": lambda g: entry(g, ORD, 157), "worker": lambda g: entry(g, WORKER, 157),
+                 "b1 root": lambda g: entry(g, CHILD, 157), "b1 nnp": lambda g: entry(g, CHILD, 116),
+                 "actor uids": lambda g: entry(g, CHILD, 126, -1),
+                 "actor zero": lambda g: entry(g, CHILD, 322, -1)}
+        for case, pick in picks.items():
+            with self.subTest(case=case):
+                g = Guest().scenario(worker=True, prctls=((ORD, 15, 0x7000), (WORKER, 15, 0x7000)))
+                for role in g.m["sites"]:
+                    g.m["sites"][role]["157"] = [104]
+                change_call(g, pick(g), 157, verifier.PR_GET_AUXV, 0x7000, 512, 0, 0)
+                self.refused(g, "PR_GET_AUXV")
+
+    def test_size_and_trailing_arguments(self):
+        for role in self.ROLES:
+            for args in ((0, 0, 0), (511, 0, 0), (513, 0, 0), (1024, 0, 0), (512 + (1 << 32), 0, 0),
+                         (512, 1, 0), (512, 0, 1), (512, 0x7000, 0x7000)):
+                with self.subTest(role=role, args=args):
+                    g = self.scenario()
+                    change_call(g, auxv_event(g, role=role), 157, verifier.PR_GET_AUXV, 0x7000, *args)
+                    self.refused(g, "PR_GET_AUXV")
+
+    def test_result(self):
+        for role in self.ROLES:
+            for result in (0, -22, -1, 513, 1 << 32, 1 << 63):
+                with self.subTest(role=role, result=result):
+                    g = self.scenario()
+                    e = auxv_event(g, "syscall_exit", role)
+                    e.memory[frame(e.tid) + g.m["offsets"]["pt_regs"]["ax"]] = word(result & (1 << 64) - 1)
+                    self.refused(g, "syscall result")
+
+    def test_changed_credentials_filter_or_kernel_event(self):
+        for role in self.ROLES:
+            for key, value in (("cap_effective", 0x80), ("cap_inheritable", 1), ("securebits", 1)):
+                with self.subTest(role=role, key=key):
+                    g = self.scenario()
+                    e = auxv_event(g, "syscall_exit", role)
+                    slot = task(e.tid) + g.m["offsets"]["task_struct"]["cred"]
+                    cred = int.from_bytes(e.memory[slot], "little")
+                    e.memory[cred + g.m["offsets"]["cred"][key]] = word(value, symbols.LAYOUT["cred"][key])
+                    self.refused(g, "post-state")
+            for mode, address in ((0, 0), (2, K + 3)):
+                with self.subTest(role=role, filter=mode):
+                    g = self.scenario()
+                    e = auxv_event(g, "syscall_exit", role)
+                    filter_state(g, e, mode, address, e.tid)
+                    self.refused(g, "filter changed")
+            with self.subTest(role=role, commit=True):
+                g = self.scenario()
+                e = auxv_event(g, "syscall_exit", role)
+                commit = event(g, "commit_creds", 1)
+                slot = task(e.tid) + g.m["offsets"]["task_struct"]["cred"]
+                regs = dict(commit.regs, di=int.from_bytes(e.memory[slot], "little"))
+                g.events.insert(g.events.index(e), type(e)("commit_creds", e.tid, regs, e.memory.copy()))
+                self.refused(g, "missing or unexpected kernel event")
+
+    def test_other_unknown_options(self):
+        for option in (0x41555855, 0x41555857, 0x41555856 | 1 << 32, 1, 3, 28, 53, 0x59616d61):
+            with self.subTest(option=hex(option)):
+                g = self.scenario()
+                change_call(g, auxv_event(g), 157, option, 0x7000, 512, 0, 0)
+                self.refused(g, "forbidden prctl")
+
+
+class ExecPath(unittest.TestCase):
+    """The empty execveat path is judged on the kernel's own copy at `do_execveat_common`."""
+    refused = Policy.refused
+
+    def test_unmapped_user_path_at_entry(self):
+        for index in (0, 1):  # B1, then the actor
+            with self.subTest(index=index):
+                g = Guest().scenario()
+                del syscall(g, 322, index).memory[0x2000]
+                self.assertEqual(record.encode(run(g)), GOLDEN)
+
+    def test_nonempty_kernel_filename(self):
+        for index in (1, 2):
+            with self.subTest(index=index):
+                g = Guest().scenario()
+                event(g, "do_execveat_common", index).memory[K + 0x3500] = b"/"
+                self.refused(g, "exec filename")
+
+    def test_missing_kernel_filename_event(self):
+        for index in (1, 2):
+            with self.subTest(index=index):
+                g = Guest().scenario()
+                g.events.remove(event(g, "do_execveat_common", index))
+                self.refused(g, "unexpected kernel event")  # the bprm step cannot come first
+                # An exec that reaches no kernel step at all refuses at its return.
+                g = Guest().scenario()
+                start = g.events.index(event(g, "do_execveat_common", index))
+                end = next(i for i in range(start, len(g.events)) if g.events[i].name == "syscall_exit")
+                self.assertEqual([e.name for e in g.events[start:end]],
+                                 ["do_execveat_common", "cap_bprm_creds_from_file", "commit_creds"])
+                del g.events[start:end]
+                self.refused(g, "incomplete evidence")
+
+    def test_unreadable_kernel_filename(self):
+        for index in (1, 2):
+            for address in (K + 0x3000, K + 0x3500):
+                with self.subTest(index=index, address=hex(address)):
+                    g = Guest().scenario()
+                    del event(g, "do_execveat_common", index).memory[address]
+                    self.refused(g, "unreadable")
+
+    def test_held_descriptor_checks_remain(self):
+        for args in ((2, 0x2000, 0x5000, 0, 4096), (1 << 31, 0x2000, 0x5000, 0, 4096),
+                     (9, 0x2000, 0x5000, 0, 0), (9, 0x2000, 0x5000, 0, 0x1100)):
+            with self.subTest(args=args):
+                g = Guest().scenario()
+                change_call(g, syscall(g, 322), 322, *args)
+                self.refused(g, "held-fd")
+        g = Guest().scenario()
+        event(g, "do_execveat_common", 1).regs["di"] = 10  # not the entered descriptor
+        self.refused(g, "exec filename")
+
+
 class Evidence(unittest.TestCase):
     """X09: bounded, sanitized ordered history; observation separate from publication."""
     refused = Policy.refused
@@ -1141,6 +1312,22 @@ class Evidence(unittest.TestCase):
                 args += ["--" + name, "/x"]
             self.assertEqual(trace_guest.main(args), 1)
             self.assertIn("conflicting", json.loads(err.getvalue())["reason"])
+        inputs = ["--manifest-sha256", SHA]
+        for name in ("manifest", "vmlinux", "arxd", "arxcovo-b1"):
+            inputs += ["--" + name, "/x"]
+        plugin = ["--plugin", "/p", "--plugin-pins", "/j", "--plugin-pins-sha256", SHA, "--qemu", "/q"]
+        guest = ["--", "-kernel", "/k"]
+        for args in (["--output", "/o", *plugin], ["--output", "/o", *plugin[2:], *guest],
+                     ["--output", "/o", "--socket", "/s", *plugin, *guest],
+                     ["--output", "/o", "--socket", "/s", *guest], [*plugin, *guest],
+                     ["--dry-run", *plugin, *guest], ["--output", "/o"]):
+            with self.subTest(args=args), redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+                self.assertEqual(trace_guest.main([*inputs, *args]), 1)
+                self.assertIn("conflicting", json.loads(err.getvalue())["reason"])
+        # No option names a recorded stream.
+        with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+            self.assertEqual(trace_guest.main([*inputs, "--output", "/o", "--stream", "/s"]), 1)
+            self.assertIn("invalid arguments", json.loads(err.getvalue())["reason"])
 
     @unittest.skipUnless(os.name == "posix" and trace_guest.sys.platform == "linux", "Linux publication")
     def test_reviewed_publication_from_the_private_bundle(self):

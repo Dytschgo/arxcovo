@@ -570,7 +570,7 @@ mount namespace and revalidates all three against their pins.
 > | **E3** | "Owner activity" | Decided (D3) | Interactive owner sessions and input only; agent units excluded |
 > | **E4** | P0 endpoint | Decided (D3) | Pinned root-only `SOCK_SEQPACKET` socket, under ADR 0104 |
 > | **E5** | Private components | Decided (D3) | Provisioner, writer-manager activation, observer and writer units, stage installer and `recovery_key` custody, all in-repo, reviewed and hash-pinned |
-> | **E6** | [Trace tool](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | Decided (D3) | QEMU TCG with a gdbstub observer: in-repo, reviewed, SHA-256 verified before each trace |
+> | **E6** | [Trace tool](#3-outside-guest-kernel-trace-for-the-shipping-credential-history) | Decided (D3) | QEMU TCG with a gdbstub observer: in-repo, reviewed, SHA-256 verified before each trace. *2026-12-21:* the transport is a read-only [TCG plugin](#32-method-on-sentinel-approved-in-d3-not-yet-run); same checks |
 > | **E7** | Freeze order | Decided (D4) | Order A: hold the Proof 2 pin refresh and the one-off Proof 2 and 3 runs until every `arxd`-touching piece lands, then freeze once |
 > | **E8** | [Guest size](#decision-m-guest-memory-e8) | Decided (D2, amended by E11-A and M2) | **1 vCPU and 4 GiB** for the trace guest (M2, 2026-12-17), which stops at P3 before TEST opens; 4 vCPU and **4 GiB** for the `LH-07`/`LH-08` TEST VM. Recorded in [ADR 0101](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16) |
 > | **E9** | [Package path](#decision-p-package-path-e9) | Decided (D1) | Options (b) and (c) |
@@ -606,11 +606,13 @@ Therefore these do **not** qualify, and this runbook does not use them:
   exactly: `systemd 262.1-1` and `systemd-libs`, `filesystem 2025.10.12-1` with the
   audited `10-arch` generator, `LANG=en_US.UTF-8`, `dbus-broker` and userdbd as in
   D11. Sealed, digest-pinned image. No root on Sentinel is needed to run it.
-- **Emulator:** `qemu-system-x86_64 -accel tcg -smp 1` (the
-  [observer](../tools/shipping_trace/README.md) needs one TCG CPU), started paused
-  (`-S`) with the gdbstub on an owner-private Unix socket. No KVM, so the observer is the emulator
-  itself. Using KVM with the gdbstub would be a different reading of the ADR and
-  needs an owner decision.
+- **Emulator:** the pinned `/usr/bin/qemu-system-x86_64` (QEMU 11.1.2), started by the
+  [observer](../tools/shipping_trace/README.md) itself with
+  `-accel tcg,tb-size=512 -cpu max,-la57 -smp 1 -m 4G -plugin ...`. **No KVM and no
+  `-icount`.** The observer runs inside the emulator, as
+  [ADR 0101](adr/0101-limited-root-service-handshake.md#clarification-tcg-plugin-transport-for-n-trace-2026-12-21)
+  describes. The all-stop gdbstub is too slow for the service's own deadlines, so it
+  is not used for `N-trace`.
 - **Symbols:** `vmlinux` with debug information for that exact kernel build, pinned
   by build ID and SHA-256.
 - **Kernel provenance (Debian backports `6.18.15+deb13-amd64`):** the Arch
@@ -630,15 +632,19 @@ Therefore these do **not** qualify, and this runbook does not use them:
 - **Kernel command line:** Boot with `nokaslr systemd.firstboot=no` and record
   the command line. The first-boot flag skips interactive setup on the fresh
   Arch trace image. Omit `locale.*` and `systemd.setenv=` arguments.
-- **Observer (new tool):** a reviewed, in-repo script or program on the host side
-  of the gdbstub, with a pinned SHA-256 for every file of it. Verify that digest
-  before each trace and record it with the trace evidence. All-stop breakpoints give a complete ordered record without a ring
-  buffer. It follows task births and both child execs, and records per original TID
+- **Observer:** the reviewed, in-repo `tools/shipping_trace`: a read-only TCG plugin and
+  the Python verifier that alone decides. Every file has a pinned SHA-256. Verify those
+  digests before each trace and record them with the trace evidence. The plugin numbers
+  every record and passes them through a 256 MiB buffer. A full buffer, a gap, a missing
+  trailer or any internal error fails the run, so nothing can be lost silently. It follows task births and both child execs, and records per original TID
   and image: syscall ABI and number, credential arguments **as copied by the
   kernel** (both capability words for `capset`), results, `prctl`, ID and group
   changes, securebits, credential commits and exec fixups. Candidate probe points
   (`security_capset`, `commit_creds`, `cap_bprm_creds_from_file`, task wake-up and
   syscall entry for every ABI) must be confirmed against the pinned symbols.
+- **Exec filename:** the check is on the **kernel's own copy** at `do_execveat_common`.
+  The path in user memory is not read at syscall entry, because a fresh `clone3` child may
+  not have that page mapped yet.
 - **Fail conditions:** a missed or unreadable event, unknown ABI, unexpected call,
   unverified branch, extra thread or observer restart fails the run.
 
@@ -661,6 +667,26 @@ None of this has produced a shipping trace. The
   [#1062](https://github.com/Dytschgo/arxcovo/pull/1062)): Linux only; reads pinned release
   images into sealed `memfd` copies; bounds musl `__clone` and `__unmapself`, which have no
   size, fail closed; resolves the four `#[inline(never)]` marker functions.
+- **Observer plugin**
+  ([`build_plugin.py`](../tools/shipping_trace/build_plugin.py)): non-root, on Sentinel,
+  with no new packages. It refuses unless these inputs match, builds twice and requires
+  identical bytes:
+
+  | Input | SHA-256 |
+  | --- | --- |
+  | `/usr/bin/gcc` (`16.2.1+r23+gd564253eb6c8-1`) | `8aac907d6fbf40394b424b5fa4a2ad1aa291dac7d3a0315c5b415c1f5ace1287` |
+  | `/usr/bin/ld` (binutils `2.47-4`) | `4d83828f709f0eade25bcae2f4a2508c47db2f01b58daaca5c1c4cefce897847` |
+  | `/usr/include/qemu-plugin.h` (`11.1.2-1`) | `335d4e472067e914add598b60d1f7cf0dc029cd48f62f66656d6a88c54d8d9f9` |
+  | `/usr/include/glib-2.0/glib.h` (glib2 `2.90.1-1`) | `39e27b80c444380f44063a3b24822c70416325c951b33b52a80e8d57d6fe6ca1` |
+  | `/usr/lib/glib-2.0/include/glibconfig.h` | `d429121996bceac5c91cce9e3648cb89f384ac31a6600ae5f1acfd4dd7ca74d3` |
+
+  The digests of the plugin, its source and `/usr/bin/qemu-system-x86_64` are in the pin
+  file the build writes. **Open:** that build has not run on Sentinel, so the plugin and
+  QEMU digests are not recorded here yet. A package update on Sentinel makes the build
+  refuse until the table is reviewed again.
+- **`PR_GET_AUXV`:** the manifest plan needs
+  `{"rust": "pr_get_auxv_dynamic", "select": "all"}` under `"157"` for `main`, `b1` and
+  `actor`. The verifier accepts only the first call, with size 512, at those sites.
 - **Syscalls:** `setxattr` (188) and `fsetxattr` (190) are accepted only from the ordinary
   thread or a worker, after the handoff, at reviewed sites and with unchanged credentials,
   and each must return before P3. `membarrier` (324) is **not** approved; add it only if the
@@ -704,11 +730,14 @@ it cannot be prepared before the service runs.
    Leave `arxd.service` disabled. Prepare the stage inputs with **the same
    workload, network and hierarchy policy digests and policy generation** as the
    planned Sentinel stage. Publish **no** stage and install **no** shipping record.
-2. **Trace first.** Verify the observer against its reviewed digest, without
-   root, and record the digest with the trace evidence:
+2. **Trace first.** Verify every observer file against its reviewed digest, without
+   root, rebuild the plugin and record the digests with the trace evidence:
 
    ```sh
-   echo "<observer-sha256>  <observer>" | sha256sum -c --strict
+   sha256sum -c --strict <observer-files.sha256>
+   umask 077 && mkdir -m 700 "$BUILD"
+   python3 -I -B tools/shipping_trace/build_plugin.py --out-dir "$BUILD" \
+     --expect-pins-sha256 "$APPROVED_PINS_SHA256"
    ```
 
    A mismatch stops the run. Then, **immediately before starting QEMU**, take a
@@ -726,11 +755,14 @@ it cannot be prepared before the service runs.
    The trace runs outside TEST admission, so
    [`VmPolicy`](../crates/arxd/src/vm/policy.rs) cannot enforce the host reserve
    for it; this check is the only guard. The overhead figure is a measured one: fix
-   it before the run and record it with the reading. The trace guest and the TEST VM run one after the
+   it before the run and record it with the reading. Measure it with the plugin loaded:
+   its 256 MiB buffer and the 512 MiB translation cache count. The trace guest and the TEST VM run one after the
    other, never at the same time. Repeat the check before every trace run,
    including each [negative case](#34-negative-cases-separate-runs-modified-non-shipping-bytes).
-   Then start QEMU paused, attach that observer, and
-   let the guest boot. It runs before PID 1 launches `arxd.service`.
+   Then start the
+   [plugin observer](../tools/shipping_trace/README.md#with-the-tcg-plugin). It starts
+   QEMU itself and observes from reset, before PID 1 launches `arxd.service`. Keep about
+   1 GB free for its private stream.
 
    **`N-trace` fails closed on memory (M2).** An out-of-memory event, a boot
    timeout or guest memory pressure, at any point in the run, aborts it. Publish no
@@ -769,7 +801,7 @@ By source reading, the path to P3 does not read `linux-test-guest.v1`. Under
 [E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)
 this run stops at P3 before TEST opens, so it admits no VM. Neither has been
 executed. Record the time from issuer-ready to P3 completion against the 10 s
-`PROVISIONAL` join deadline; emulation and breakpoints may exceed it, which is a
+`PROVISIONAL` join deadline; emulation and observation may exceed it, which is a
 finding to report, not something to patch in the guest. If any extra pre-P3 mode
 or state turns out to be needed, stop and return to Dylan.
 

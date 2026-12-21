@@ -1,8 +1,9 @@
 """Outside-guest shipping qualification.
 
-Observation input is exclusively the QEMU socket; a passing run writes only the owner-private
-evidence bundle. Publication (`--publish`) takes only that bundle and a pinned, independent
-reviewer approval of its exact bytes. No event is ever replayed or imported.
+Observation input is exclusively the TCG plugin stream of a QEMU that this process starts, or
+the QEMU gdbstub socket; a passing run writes only the owner-private evidence bundle.
+Publication (`--publish`) takes only that bundle and a pinned, independent reviewer approval
+of its exact bytes. No event is ever replayed or imported.
 """
 
 import argparse
@@ -15,6 +16,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import evidence
+import plugin_stream
 import record
 import symbols
 from rsp import RSP, Refused, require, connect
@@ -167,8 +169,6 @@ class Trace:
             h.enter(t, call)
             if call.nr in (CAPGET, CAPSET):
                 d.header(call.args[0])
-            if call.nr == EXECAT:
-                require(d.uint(call.args[1], 1) == 0, "nonempty exec path")
         elif event == "do_execveat_common":
             require(p and p.image in (1, 2) and regs["di"] == p.call.args[0]
                     and not d.uint(d.field(regs["si"], "filename", "name"), 1), "exec filename")
@@ -271,23 +271,32 @@ class Parser(argparse.ArgumentParser):
 
 def main(argv=None):
     parser = Parser(allow_abbrev=False)
-    for name in ("manifest", "vmlinux", "arxd", "arxcovo-b1", "socket", "output", "approval"):
+    for name in ("manifest", "vmlinux", "arxd", "arxcovo-b1", "socket", "output", "approval",
+                 "plugin", "plugin-pins", "qemu"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--manifest-sha256")
+    parser.add_argument("--plugin-pins-sha256")
     parser.add_argument("--approval-sha256")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--publish", action="store_true")
     try:
-        args = parser.parse_args(argv)
+        argv = sys.argv[1:] if argv is None else list(argv)
+        # Everything after `--` is the audited guest part of the QEMU command line.
+        guest = argv[argv.index("--") + 1:] if "--" in argv else None
+        args = parser.parse_args(argv if guest is None else argv[:-len(guest) - 1])
         inputs = (args.manifest, args.vmlinux, args.arxd, args.arxcovo_b1)
         approval = (args.approval, args.approval_sha256)
+        plugin = (args.plugin, args.plugin_pins, args.plugin_pins_sha256, args.qemu, guest)
         if args.publish:
             require(args.manifest_sha256 and args.output and all(approval) and not any(inputs)
-                    and not args.socket and not args.dry_run, "missing or conflicting inputs")
+                    and not args.socket and not any(plugin) and not args.dry_run,
+                    "missing or conflicting inputs")
         else:
             require(args.manifest_sha256 and all(inputs) and not any(approval)
-                    and (not args.socket and not args.output if args.dry_run
-                         else args.socket and args.output), "missing or conflicting inputs")
+                    and (not args.socket and not args.output and not any(plugin) if args.dry_run
+                         else args.output and (all(plugin) and not args.socket
+                                               or args.socket and not any(plugin))),
+                    "missing or conflicting inputs")
         require(sys.platform == "linux", "Linux observer required")
         if args.publish:
             record.hex_pin(args.approval_sha256)
@@ -301,8 +310,12 @@ def main(argv=None):
             if args.dry_run:
                 print('{"status":"inputs_checked"}')
                 return 0
-            with connect(args.socket) as sock:
-                history = Trace(RSP(sock), manifest).run()
+            if args.plugin:
+                with plugin_stream.launch(args, manifest, guest) as remote:
+                    history = Trace(remote, manifest).run()
+            else:
+                with connect(args.socket) as sock:
+                    history = Trace(RSP(sock), manifest).run()
             data = evidence.bundle(history, args.manifest_sha256)
             evidence.write(args.output, data)
             # Observation only. The digest record waits for the reviewed publication step.
