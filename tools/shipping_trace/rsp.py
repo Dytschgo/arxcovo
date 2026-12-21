@@ -81,6 +81,9 @@ def unhex(data, size):
     return bytes.fromhex(data.decode())
 
 
+# QEMU 11.1.2 names the CPU by core, not thread, only in its first reply to "?".
+RESET_CORE = (b"T05core:01;", b"T05core:1;")
+
 REGS = "ax bx cx dx si di bp sp r8 r9 r10 r11 r12 r13 r14 r15 ip".split()
 
 
@@ -149,13 +152,19 @@ class RSP:
 
     def resume(self, command="c"):
         # A running guest can be idle for minutes before the next breakpoint.
-        reply = stop(self.request(command, wait=None if command == "c" else 30))
+        self.check_stop(command, self.request(command, wait=None if command == "c" else 30))
+
+    @staticmethod
+    def check_stop(command, packet):
+        reply = stop(packet)
         require(reply.thread == "01" or reply.thread == "1", "unexpected CPU")
         require(reply.reason == "trap" or command == "c" and reply.reason == "swbreak",
                 "unexpected debug event")
 
     def start(self):
-        self.resume("?")
+        reset = self.request("?")
+        if reset not in RESET_CORE:
+            self.check_stop("?", reset)
         require(self.request("qfThreadInfo") in (b"m1", b"m01")
                 and self.request("qsThreadInfo") == b"l", "single CPU required")
         # QEMU enables the individual register packets only after XML negotiation.

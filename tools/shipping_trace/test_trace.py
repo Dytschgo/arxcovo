@@ -184,6 +184,100 @@ class Transport(unittest.TestCase):
             with self.assertRaises(Refused):
                 stop(bad)
 
+    # Exact first replies: QEMU 11.1.2 names a core at reset and a thread afterwards.
+    RESET_WIRE = b"+$T05core:01;#38"
+    STOP_WIRE = b"+$T05thread:01;#07"
+    TARGET = "qXfer:features:read:target.xml:0,800"
+
+    @staticmethod
+    def wire(reply):
+        """Frame a body; pass a captured packet through unchanged."""
+        return reply if reply.startswith(b"+$") else b"+$%s#%02x" % (reply, sum(reply) & 255)
+
+    def scripted(self, *replies):
+        sock = Mock(spec=socket.socket)
+        sock.recv.side_effect = [self.wire(reply) for reply in replies]
+        return RSP(sock), sock
+
+    @staticmethod
+    def commands(sock):
+        sent = [call.args[0] for call in sock.sendall.call_args_list]
+        return [packet[1:-3].decode() for packet in sent if packet != b"+"]
+
+    def reset(self, first, cpus=b"m01", more=b"l", xml=b"l<architecture>i386:x86-64</architecture>",
+              ip=0xfff0):
+        return self.scripted(first, cpus, more, xml, word(ip).hex().encode())
+
+    def test_reset_accepts_core_or_thread_one(self):
+        for first in (self.RESET_WIRE, self.STOP_WIRE, b"T05core:01;", b"T05core:1;",
+                      b"T05thread:01;", b"T05thread:1;"):
+            with self.subTest(first=first):
+                remote, sock = self.reset(first)
+                remote.start()
+                self.assertEqual(self.commands(sock),
+                                 ["?", "qfThreadInfo", "qsThreadInfo", self.TARGET, "p10"])
+
+    def test_core_reply_is_refused_after_continue_and_step(self):
+        for command in ("c", "s"):
+            for core in (self.RESET_WIRE, b"T05core:01;", b"T05core:1;"):
+                with self.subTest(command=command, core=core):
+                    remote, sock = self.reset(self.RESET_WIRE)
+                    remote.start()
+                    sock.recv.side_effect = [self.STOP_WIRE, self.wire(core)]
+                    remote.resume(command)
+                    with self.assertRaisesRegex(Refused, "unexpected stop or signal"):
+                        remote.resume(command)
+        for core in (b"T05core:01;", b"T05core:1;"):
+            with self.assertRaisesRegex(Refused, "unexpected stop or signal"):
+                stop(core)
+
+    def test_step_over_refuses_core_reply_before_reading_ip(self):
+        remote, sock = self.scripted(b"OK", self.RESET_WIRE)
+        with self.assertRaisesRegex(Refused, "unexpected stop or signal"):
+            remote.step_over(0x1000)
+        self.assertEqual(self.commands(sock), ["z0,1000,1", "s"])
+
+    def test_reset_refuses_every_other_first_reply(self):
+        for first in (b"T05core:00;", b"T05core:0;", b"T05core:02;", b"T05core:2;",
+                      b"T05core:001;", b"T05core:11;", b"T05core:;", b"T05core:01",
+                      b"T05core:p01.01;", b"T05core:p1.1;", b"T05core:01;swbreak:;",
+                      b"T05core:01;hwbreak:;", b"T05core:01;watch:1234;",
+                      b"T05core:01;thread:01;", b"T05thread:01;core:01;", b"T05core:01;core:01;",
+                      b"T05core:01; ", b" T05core:01;", b"T05Core:01;", b"T05",
+                      b"T02core:01;", b"T0bcore:01;", b"T00core:01;", b"S05", b"W00", b"OK", b"",
+                      b"T05thread:02;", b"T05thread:p01.01;", b"T05thread:01;swbreak:;"):
+            with self.subTest(first=first):
+                remote, sock = self.reset(first)
+                with self.assertRaises(Refused):
+                    remote.start()
+                self.assertEqual(self.commands(sock), ["?"])
+
+    def test_core_reset_still_requires_one_cpu(self):
+        for cpus, more in ((b"m01,02", b"l"), (b"m1,2", b"l"), (b"m02", b"l"), (b"l", b"l"),
+                           (b"m01", b"m02"), (b"m1", b"m2")):
+            with self.subTest(cpus=cpus, more=more):
+                remote, sock = self.reset(self.RESET_WIRE, cpus=cpus, more=more)
+                with self.assertRaisesRegex(Refused, "single CPU required"):
+                    remote.start()
+                self.assertNotIn(self.TARGET, self.commands(sock))
+
+    def test_core_reset_still_requires_target_xml(self):
+        for xml in (b"l<architecture>i386</architecture>", b"l", b"", b"E00",
+                    b"m<architecture>i386:x86-64</architecture>"):
+            with self.subTest(xml=xml):
+                remote, sock = self.reset(self.RESET_WIRE, xml=xml)
+                with self.assertRaisesRegex(Refused, "QEMU architecture"):
+                    remote.start()
+                self.assertEqual(self.commands(sock)[-1], self.TARGET)
+
+    def test_core_reset_still_requires_reset_ip(self):
+        for ip in (0, 0xffef, 0xfff1, 0xfffffff0, 0xffffffff81000000):
+            with self.subTest(ip=ip):
+                remote, sock = self.reset(self.RESET_WIRE, ip=ip)
+                with self.assertRaisesRegex(Refused, "guest was not stopped at reset"):
+                    remote.start()
+                self.assertEqual(self.commands(sock)[-1], "p10")
+
     def test_read_bounds(self):
         remote = RSP(None)
         for addr, size in ((0, 1), (1, 0), (1, 1025), ((1 << 64)-1, 2)):
