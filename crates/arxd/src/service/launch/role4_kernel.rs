@@ -17,7 +17,7 @@ use crate::service::{
     linux_test_installed::{
         actor::native::serve_registered,
         peer::{
-            IssuerView, Latch, PeerSeen, ROSTER_MAX, Revocation, Sender, actor_task,
+            Churn, IssuerView, Latch, PeerSeen, ROSTER_MAX, Revocation, Sender, actor_task,
             bracketed_roster, check_supervisor_peer, filter_evidence,
             generation::{GenerationReader, link_revocation},
             lock_until,
@@ -25,7 +25,7 @@ use crate::service::{
                 LinkAuthority, LinkFacts, MANAGER_BUDGET, PhaseTwo, manager_cutoff, publish_link,
                 socket_live,
             },
-            unit_cgroup,
+            retry_churn, unit_cgroup, vanished,
             wire::peer_credentials,
         },
     },
@@ -54,14 +54,23 @@ use std::{
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 const TEXT_MAX: u64 = 8192;
 
-fn proc_text(path: &str) -> Option<String> {
+/// One bounded procfs text; an open or read failure keeps its OS error.
+fn proc_read(path: &str) -> anyhow::Result<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path)?;
     #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
-    let magic = fs::fstatfs(&file).ok()?.f_type as u64;
+    let magic = fs::fstatfs(&file)?.f_type as u64;
     let mut text = String::new();
-    file.take(TEXT_MAX + 1).read_to_string(&mut text).ok()?;
-    (magic == PROC_SUPER_MAGIC && text.len() as u64 <= TEXT_MAX).then_some(text)
+    file.take(TEXT_MAX + 1).read_to_string(&mut text)?;
+    anyhow::ensure!(
+        magic == PROC_SUPER_MAGIC && text.len() as u64 <= TEXT_MAX,
+        "procfs text"
+    );
+    Ok(text)
+}
+
+fn proc_text(path: &str) -> Option<String> {
+    proc_read(path).ok()
 }
 
 /// One latched live census of the served link (ADR 0101 (c), D2-2 C3): the shared
@@ -380,10 +389,32 @@ fn task_ids() -> anyhow::Result<Vec<u32>> {
     Ok(tids)
 }
 
-/// One own task's procfs text, or a refusal.
+/// One own task's procfs text, or a refusal that keeps its OS error for [`vanished`].
 fn task_text(tid: u32, file: &str) -> anyhow::Result<String> {
-    proc_text(&format!("/proc/self/task/{tid}/{file}"))
-        .ok_or_else(|| anyhow::anyhow!("task {tid} {file}"))
+    proc_read(&format!("/proc/self/task/{tid}/{file}"))
+}
+
+/// One actor self-census of every own task, retried only on transient churn (`retry_churn`):
+/// a non-main task whose procfs entry vanished mid-census, or a roster that changed between
+/// its two reads. A task refusal or any main-task error returns at once, and an accepted
+/// attempt checked every task of one stable roster.
+fn actor_roster(
+    main: u32,
+    mut roster: impl FnMut() -> anyhow::Result<Vec<u32>>,
+    mut task: impl FnMut(u32) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    retry_churn(|| {
+        bracketed_roster(&mut roster, |tid| {
+            task(tid).map_err(|error| {
+                if tid != main && vanished(&error) {
+                    Churn("actor task exited during the census").into()
+                } else {
+                    error
+                }
+            })
+        })
+        .map(drop)
+    })
 }
 
 impl LiveLink {
@@ -482,9 +513,10 @@ impl LiveLink {
         Ok(link)
     }
 
-    /// Every own task, between two equal roster reads.
+    /// Every own task, between two equal roster reads ([`actor_roster`]).
     fn roster(&self) -> anyhow::Result<()> {
-        bracketed_roster(task_ids, |tid| {
+        let main = getpid().as_raw_nonzero().get().cast_unsigned();
+        actor_roster(main, task_ids, |tid| {
             actor_task(
                 &task_text(tid, "status")?,
                 &task_text(tid, "cgroup")?,
@@ -493,7 +525,6 @@ impl LiveLink {
                 &self.control_group,
             )
         })
-        .map(drop)
     }
 
     /// The kernel half of the live census; the latch and the quiet registration channel
@@ -803,6 +834,79 @@ mod tests {
         assert_eq!(window.channel(actor.as_fd()).unwrap(), Channel::HungUp);
         assert!(latched_census(&latch, actor.as_fd(), &window, || true).is_err());
         assert!(latch.tripped());
+    }
+
+    #[test]
+    fn the_actor_census_retries_churn_but_never_a_refusal() {
+        let gone = |raw| -> anyhow::Error { std::io::Error::from_raw_os_error(raw).into() };
+        // The live task reader keeps the OS error of a task that is not there.
+        assert!(vanished(&task_text(u32::MAX, "status").unwrap_err()));
+        assert!(vanished(&task_text(u32::MAX, "cgroup").unwrap_err()));
+        // The roster changes, then a worker vanishes, then one stable census.
+        for raw in [libc::ENOENT, libc::ESRCH] {
+            let (mut rosters, mut first) = (0, true);
+            actor_roster(
+                10,
+                || {
+                    rosters += 1;
+                    Ok(if rosters == 1 {
+                        vec![10, 11]
+                    } else {
+                        vec![10, 11, 12]
+                    })
+                },
+                |tid| {
+                    if tid == 12 && std::mem::take(&mut first) {
+                        return Err(gone(raw));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(rosters, 2 + 1 + 2, "three whole attempts");
+        }
+        // A refused profile, a vanished main task and a worker's other procfs error each
+        // stop attempt 1, even while the roster keeps churning.
+        let refused = |fails: u32, error: &dyn Fn() -> anyhow::Error| {
+            let mut rosters = 0;
+            let refused = actor_roster(
+                10,
+                || {
+                    rosters += 1;
+                    Ok(if rosters % 2 == 1 {
+                        vec![10, 11]
+                    } else {
+                        vec![10, 11, 12]
+                    })
+                },
+                |tid| if tid == fails { Err(error()) } else { Ok(()) },
+            );
+            assert!(refused.unwrap_err().downcast_ref::<Churn>().is_none());
+            assert_eq!(rosters, 1, "no retry");
+        };
+        let profile = || actor_task("", "", (1000, 1000), 1, "/system.slice/arxd.service");
+        for tid in [10, 11] {
+            refused(tid, &|| profile().unwrap_err());
+        }
+        refused(10, &|| gone(libc::ENOENT));
+        refused(10, &|| gone(libc::ESRCH));
+        refused(11, &|| gone(libc::EACCES));
+        // Persistent churn fails closed after eight whole attempts.
+        let mut rosters = 0;
+        let churn = actor_roster(
+            10,
+            || {
+                rosters += 1;
+                Ok(if rosters % 2 == 1 {
+                    vec![10]
+                } else {
+                    vec![10, 11]
+                })
+            },
+            |_| Ok(()),
+        );
+        assert!(churn.unwrap_err().downcast_ref::<Churn>().is_some());
+        assert_eq!(rosters, 2 * 8);
     }
 
     #[test]

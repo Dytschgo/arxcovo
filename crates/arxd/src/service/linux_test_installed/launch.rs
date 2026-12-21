@@ -64,6 +64,7 @@ use rustix::{
     process::{PidfdFlags, getpid, pidfd_open},
 };
 use std::{
+    collections::BTreeSet,
     ffi::CString,
     fs::File,
     io::Read,
@@ -557,6 +558,45 @@ fn dev_ino(fd: impl AsFd) -> Result<(u64, u64)> {
     Ok((st.st_dev, st.st_ino))
 }
 
+/// `pid` is the only process of its cgroup v2 leaf. The leaf is a plain `domain`, where the
+/// kernel lists every thread under a process of the same `cgroup.procs`, and that file names
+/// exactly `pid` both before and after the thread roster was read. `single_thread` also
+/// requires `pid` to be the only thread; otherwise the roster is 1 to [`ROSTER_MAX`] unique
+/// canonical thread IDs that include `pid`.
+fn leaf_exclusive(
+    kind: &[u8],
+    procs_before: &[u8],
+    threads: &[u8],
+    procs_after: &[u8],
+    pid: u32,
+    single_thread: bool,
+) -> Result<()> {
+    ensure!(kind == b"domain\n", "actor leaf type");
+    let alone = format!("{pid}\n");
+    ensure!(
+        pid != 0 && procs_before == alone.as_bytes() && procs_after == alone.as_bytes(),
+        "actor leaf exclusivity"
+    );
+    if single_thread {
+        ensure!(threads == alone.as_bytes(), "actor leaf single thread");
+        return Ok(());
+    }
+    let roster = std::str::from_utf8(threads)?
+        .strip_suffix('\n')
+        .context("actor leaf thread roster")?;
+    let mut tids = BTreeSet::new();
+    for line in roster.split('\n') {
+        ensure!(
+            line.bytes().all(|b| b.is_ascii_digit()) && !line.starts_with('0'),
+            "actor leaf thread ID"
+        );
+        ensure!(tids.insert(line.parse::<u32>()?), "actor leaf thread twice");
+        ensure!(tids.len() <= ROSTER_MAX, "actor leaf thread bound");
+    }
+    ensure!(tids.contains(&pid), "actor leaf main thread");
+    Ok(())
+}
+
 fn proc_text(path: &str) -> Result<String> {
     let mut text = String::new();
     File::open(path)?.take(8193).read_to_string(&mut text)?;
@@ -724,19 +764,43 @@ impl Registration {
         }
     }
 
-    /// The child is the only process and thread of the leaf, and still the birth task.
-    fn exclusive(&self) -> Result<()> {
+    /// The child is the only process of the leaf, and still the birth task. With
+    /// `single_thread` (every check until registration completes) it is also the leaf's only
+    /// thread; afterwards the actor's own bounded threads are allowed ([`leaf_exclusive`]).
+    fn exclusive(&self, single_thread: bool) -> Result<()> {
         let process = self.process().context("actor leaf custody")?;
-        let pid = format!("{}\n", self.child.pid().as_raw_nonzero());
-        for file in ["cgroup.procs", "cgroup.threads"] {
-            ensure!(
-                KernelTree.read(process, file)? == pid.as_bytes(),
-                "actor leaf exclusivity"
-            );
-        }
+        let read = |file| KernelTree.read(process, file);
+        // The process roster is read on both sides of the thread roster, in this order.
+        let kind = read("cgroup.type")?;
+        let before = read("cgroup.procs")?;
+        let threads = read("cgroup.threads")?;
+        let after = read("cgroup.procs")?;
+        let pid = self.child.pid().as_raw_nonzero().get().cast_unsigned();
+        leaf_exclusive(&kind, &before, &threads, &after, pid, single_thread)?;
         ensure!(
             net::pidfd_live(self.child.pidfd()) && net::pidfd_live(&self.peer),
             "birth task lost"
+        );
+        Ok(())
+    }
+
+    /// The registered pair's side census, with [`Self::exclusive`]'s thread rule.
+    fn census_with(&self, single_thread: bool) -> Result<()> {
+        match &self.leaf {
+            Custody::Delegated(leaf) => leaf
+                .verify(&KernelTree)
+                .map_err(|r| anyhow::anyhow!("delegated leaf: {r:?}"))?,
+            _ => bail!("registered pair custody"),
+        }
+        self.exclusive(single_thread)?;
+        ensure!(self.monitors_live(), "exec monitor invalidated");
+        ensure!(
+            self.generation.as_ref().context("generation")?.live(),
+            "generation not live"
+        );
+        ensure!(
+            net::is_unix_seqpacket(&self.connection),
+            "registration channel"
         );
         Ok(())
     }
@@ -965,7 +1029,7 @@ impl Side for Registration {
                 .map_err(|r| anyhow::anyhow!("actor leaf at {point:?}: {r:?}"))?,
             _ => bail!("actor leaf custody at {point:?}"),
         }
-        self.exclusive()?;
+        self.exclusive(true)?;
         // The supervisor never sits in the actor leaf.
         let own = proc_text("/proc/self/cgroup")?;
         ensure!(
@@ -1009,29 +1073,16 @@ impl Side for Registration {
     }
 
     fn final_check(&mut self, deadline_ms: u64) -> Result<()> {
-        self.census()?;
+        // Still before completion: the actor starts its first thread only after it answered
+        // record 10, which the supervisor sends over the pair this check returns.
+        self.census_with(true)?;
         ensure!(monotonic_ms()? < deadline_ms, "registration deadline");
         Ok(())
     }
 
+    /// Every census of the completed pair: the registered actor runs its own threads.
     fn census(&mut self) -> Result<()> {
-        match &self.leaf {
-            Custody::Delegated(leaf) => leaf
-                .verify(&KernelTree)
-                .map_err(|r| anyhow::anyhow!("delegated leaf: {r:?}"))?,
-            _ => bail!("registered pair custody"),
-        }
-        self.exclusive()?;
-        ensure!(self.monitors_live(), "exec monitor invalidated");
-        ensure!(
-            self.generation.as_ref().context("generation")?.live(),
-            "generation not live"
-        );
-        ensure!(
-            net::is_unix_seqpacket(&self.connection),
-            "registration channel"
-        );
-        Ok(())
+        self.census_with(false)
     }
 
     /// Revokes the generation first (latch `Closing`, bounded drain, `Retired`), fencing by
@@ -1671,6 +1722,103 @@ fn the_supervisor_census_retries_churn_but_never_a_refusal() {
     );
     assert!(churn.unwrap_err().downcast_ref::<Churn>().is_some());
     assert_eq!(rosters, 2 * 8);
+}
+
+/// Every refusal the process half of [`leaf_exclusive`] must make, whatever the thread rule.
+#[cfg(test)]
+fn refuses_every_foreign_process(threads: &[u8], single_thread: bool) {
+    const ALONE: &[u8] = b"4242\n";
+    let check = |kind: &[u8], before: &[u8], after: &[u8]| {
+        leaf_exclusive(kind, before, threads, after, 4242, single_thread)
+    };
+    check(b"domain\n", ALONE, ALONE).unwrap();
+    for kind in [
+        &b"threaded\n"[..],
+        b"domain threaded\n",
+        b"domain invalid\n",
+        b"domain",
+        b"",
+    ] {
+        assert!(check(kind, ALONE, ALONE).is_err(), "{kind:?}");
+    }
+    for procs in [
+        &b"4242\n4243\n"[..],
+        b"4243\n4242\n",
+        b"4242\n4242\n",
+        b"4243\n",
+        b"4242",
+        b"04242\n",
+        b"",
+    ] {
+        assert!(
+            check(b"domain\n", procs, ALONE).is_err(),
+            "before {procs:?}"
+        );
+        assert!(check(b"domain\n", ALONE, procs).is_err(), "after {procs:?}");
+    }
+}
+
+#[test]
+fn until_registration_completes_the_actor_is_one_process_with_one_thread() {
+    refuses_every_foreign_process(b"4242\n", true);
+    for threads in [
+        &b"4242\n4243\n"[..],
+        b"4243\n4242\n",
+        b"4242\n4242\n",
+        b"4243\n",
+        b"4242",
+        b"04242\n",
+        b"+4242\n",
+        b" 4242\n",
+        b"4242 \n",
+        b"4242\n\n",
+        b"\n",
+        b"",
+    ] {
+        assert!(
+            leaf_exclusive(b"domain\n", b"4242\n", threads, b"4242\n", 4242, true).is_err(),
+            "{threads:?}"
+        );
+    }
+}
+
+#[test]
+fn a_registered_actor_may_run_bounded_threads_but_never_a_second_process() {
+    let check =
+        |threads: &[u8]| leaf_exclusive(b"domain\n", b"4242\n", threads, b"4242\n", 4242, false);
+    // The main thread and two workers, in the kernel's unspecified order.
+    refuses_every_foreign_process(b"4242\n4250\n4251\n", false);
+    for threads in [&b"4242\n"[..], b"4251\n4242\n4250\n", b"4294967295\n4242\n"] {
+        check(threads).unwrap();
+    }
+    let roster = |count: u32| {
+        let tids: Vec<String> = (4242..4242 + count).map(|tid| tid.to_string()).collect();
+        tids.join("\n") + "\n"
+    };
+    let bound = u32::try_from(ROSTER_MAX).unwrap();
+    check(roster(bound).as_bytes()).unwrap();
+    assert!(check(roster(bound + 1).as_bytes()).is_err());
+    for threads in [
+        &b"4250\n4251\n"[..],
+        b"4242\n4250\n4250\n",
+        b"4242\n4242\n",
+        b"4242\n0\n",
+        b"4242\n04250\n",
+        b"4242\n+4250\n",
+        b"4242\n-4250\n",
+        b"4242\n 4250\n",
+        b"4242\n4250 \n",
+        b"4242\n4250\r\n",
+        b"4242\n\n4250\n",
+        b"4242\n4250",
+        b"4242\n4294967296\n",
+        b"4242\nworker\n",
+        b"4242\n\xff\n",
+        b"\n",
+        b"",
+    ] {
+        assert!(check(threads).is_err(), "{threads:?}");
+    }
 }
 
 #[test]
