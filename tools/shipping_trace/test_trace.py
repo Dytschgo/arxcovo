@@ -1025,21 +1025,16 @@ class Auxv(unittest.TestCase):
         return Guest().scenario(auxv=self.ROLES, **kwargs)
 
     def test_reviewed_callers(self):
-        for result in (1, 416, 512):
-            with self.subTest(result=result):
-                g = self.scenario()
-                for role in self.ROLES:
-                    e = auxv_event(g, "syscall_exit", role)
-                    e.memory[frame(e.tid) + g.m["offsets"]["pt_regs"]["ax"]] = word(result)
-                h = run(g)
+        for roles in (*((role,) for role in self.ROLES), self.ROLES):
+            with self.subTest(roles=roles):
+                h = run(Guest().scenario(auxv=roles))  # each call returns 416
                 self.assertEqual(record.encode(h), GOLDEN)
                 calls = [(e["tid"], e["role"], e["args"]) for e in entries(h, event="enter", nr=157)
                          if e["args"][0] == verifier.PR_GET_AUXV]
-                option = [0x41555856, 512]
-                self.assertEqual(calls, [(MAIN, "main", option), (CHILD, "b1", option),
-                                         (CHILD, "actor", option)])
-                self.assertEqual([e["result"] for e in entries(h, event="return", nr=157)].count(result),
-                                 3 + (3 if result == 1 else 0))  # three positive bounding reads
+                self.assertEqual(calls, [(MAIN if role == "main" else CHILD, role, [0x41555856, 512])
+                                         for role in roles])
+                results = [e["result"] for e in entries(h, event="return", nr=157)]
+                self.assertEqual(results.count(416), len(roles))
                 self.assertNotIn(str(0x7000).encode(), evidence.bundle(h, SHA))
 
     def test_unreviewed_site(self):
@@ -1085,7 +1080,7 @@ class Auxv(unittest.TestCase):
 
     def test_result(self):
         for role in self.ROLES:
-            for result in (0, -22, -1, 513, 1 << 32, 1 << 63):
+            for result in (0, 1, 415, 417, 512, 513, -22, -1, 416 + (1 << 32), 1 << 63):
                 with self.subTest(role=role, result=result):
                     g = self.scenario()
                     e = auxv_event(g, "syscall_exit", role)

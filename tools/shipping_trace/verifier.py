@@ -23,8 +23,9 @@ XATTR = (188, 190)
 EVENT_LIMIT = 1 << 20
 LINE_LIMIT = 512
 # prctl(PR_GET_AUXV): Rust's startup reads its own auxiliary vector into a fixed buffer.
-# (role, phase) pairs of the one reviewed first call; its size retry is never approved.
-PR_GET_AUXV, AUXV_SIZE = 0x41555856, 512
+# (role, phase) pairs of the one reviewed first call; its size retry is never approved. The
+# result is the kernel's whole saved vector, a fixed 416 bytes on the pinned kernel.
+PR_GET_AUXV, AUXV_SIZE, AUXV_RESULT = 0x41555856, 512, 416
 AUXV_CALLERS = (("main", "filtered"), ("b1", "registering"), ("actor", "actor"))
 LABEL = re.compile("[a-z0-9]{1,16}|[a-f0-9]{64}")
 # Which syscall arguments are checked integers worth keeping. Pointers are never kept;
@@ -62,7 +63,6 @@ class Pending:
     image: int | None = None
     child: str | None = None
     proposed: int | None = None
-    bounded: int | None = None  # accept any result in 1..=bounded instead of `result`
 
 
 @dataclass
@@ -309,7 +309,7 @@ class History:
             require((t.role, t.phase) in AUXV_CALLERS
                     and (bit, fourth, fifth) == (AUXV_SIZE, 0, 0), "PR_GET_AUXV")
             # No kernel step is approved, so any credential event during the call refuses.
-            pending.bounded = AUXV_SIZE
+            pending.result = AUXV_RESULT
         else:
             # Includes PR_SET_SECUREBITS and PR_SET_SECCOMP. The release uses seccomp(2).
             require(False, "forbidden prctl")
@@ -363,8 +363,7 @@ class History:
             t.plain, t.plain_nr = False, -1
             return
         p = t.pending
-        require(p and not p.steps and state == p.after
-                and (result == p.result if p.bounded is None else 0 < result <= p.bounded),
+        require(p and not p.steps and result == p.result and state == p.after,
                 "incomplete evidence, syscall result or post-state")
         if p.call.nr == CAPGET:
             t.readback = True

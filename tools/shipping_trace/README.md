@@ -81,9 +81,10 @@ Rust's standard library calls `prctl(PR_GET_AUXV, buffer, size, 0, 0)` early in 
 image. It copies the process's own auxiliary vector out and changes nothing. It is
 accepted only from main after its filter is installed, from B1 before it registers and
 from the actor, only at a reviewed `sites.<role>["157"]` offset, only with size 512 and
-only with a result from 1 through 512. The call must leave credentials unchanged like
-any other. The evidence keeps the option and size. The larger retry that the library
-makes after a short buffer refuses.
+only with the exact result 416, the size of the pinned kernel's saved vector. Any other
+result refuses, so a kernel change needs a new review of that number. The call must leave
+credentials unchanged like any other. The evidence keeps the option and size. The larger
+retry that the library makes after a short buffer refuses.
 
 Other PID 1 children are not decoded unless they exec the measured daemon path.
 The ADR 0100 writer and quota-observer units start with

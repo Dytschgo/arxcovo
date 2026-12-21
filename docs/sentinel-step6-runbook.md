@@ -686,7 +686,8 @@ None of this has produced a shipping trace. The
   refuse until the table is reviewed again.
 - **`PR_GET_AUXV`:** the manifest plan needs
   `{"rust": "pr_get_auxv_dynamic", "select": "all"}` under `"157"` for `main`, `b1` and
-  `actor`. The verifier accepts only the first call, with size 512, at those sites.
+  `actor`. The verifier accepts only the first call at those sites, with size 512 and the
+  exact result 416 under the pinned kernel.
 - **Syscalls:** `setxattr` (188) and `fsetxattr` (190) are accepted only from the ordinary
   thread or a worker, after the handoff, at reviewed sites and with unchanged credentials,
   and each must return before P3. `membarrier` (324) is **not** approved; add it only if the

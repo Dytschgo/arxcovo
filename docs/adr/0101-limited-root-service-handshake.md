@@ -2615,7 +2615,8 @@ in place of the all-stop gdbstub. It runs on one TCG vCPU, without KVM and witho
 `-icount`. Only the transport changes. The observer is still outside the guest and starts
 before PID 1. Every observed event, every existing `verifier.py` rule and the event bound
 stay. The verifier additionally recognizes one call that the pinned binaries make and that
-changes no credential: the bounded, read-only `prctl(PR_GET_AUXV)`, at reviewed sites only.
+changes no credential: the read-only `prctl(PR_GET_AUXV)`, at reviewed sites only, with
+size 512 and the exact result 416 under the pinned kernel.
 Trace loss, an unreadable event or an incomplete stream still fails the qualification.
 
 One redundant read is gone: the user-space `execveat` path at syscall entry, which a fresh
