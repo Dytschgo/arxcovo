@@ -23,6 +23,14 @@
 
 #include <qemu-plugin.h>
 
+#ifdef ARX_PLUGIN_TEST /* only `plugin/mock_qemu.c`, which injects failures here */
+static int test_fsync(int fd);
+static int test_close(int fd);
+#undef fsync
+#define fsync test_fsync
+#define close test_close
+#endif
+
 #if QEMU_PLUGIN_VERSION != 7
 #error "QEMU plugin API version 7 required"
 #endif
@@ -77,7 +85,8 @@ static const char *const MARKER_NAMES[N_MARKERS] = { "handoff", "closed", "regis
 
 /* Fixed fatal codes, mirrored by `plugin_stream.FATALS`. */
 enum { E_RING = 1, E_RECORD, E_MEMORY, E_REGISTER, E_VCPU, E_MID_INSN, E_TABLE, E_POINTER,
-       E_ORDER, E_TRANSLATE };
+       E_ORDER, E_TRANSLATE, E_STREAM };
+enum { EXIT_STREAM = 70 };
 
 /* `rsp.REGS` order. */
 enum { AX, BX, CX, DX, SI, DI, BP, SP, R8, R9, R10, R11, R12, R13, R14, R15, IP, N_REGS };
@@ -212,6 +221,7 @@ static bool halted(void)
 static uint8_t *ring;
 static _Atomic uint64_t ring_head, ring_tail; /* free-running byte counts */
 static int stream_fd = -1;
+static char *stream_path; /* a copy: QEMU frees the plugin arguments after the install */
 static bool stream_failed; /* writer thread, then the exit callback after joining it */
 static pthread_t writer_thread;
 static bool writer_running;
@@ -236,6 +246,24 @@ static void write_all(const void *data, size_t length)
     }
 }
 
+static bool sync_stream(void)
+{
+    int result;
+    do {
+        result = fsync(stream_fd);
+    } while (result < 0 && errno == EINTR);
+    return !result;
+}
+
+static void write_fatal(uint32_t code, uint64_t address)
+{
+    uint32_t payload[2] = { code, 0 };
+    struct frame f = { atomic_load_explicit(&published, memory_order_acquire), KIND_FATAL,
+                       sizeof payload, address };
+    write_all(&f, sizeof f);
+    write_all(payload, sizeof payload);
+}
+
 static void *writer(void *unused)
 {
     const struct timespec pause = { 0, 1000000 };
@@ -257,11 +285,7 @@ static void *writer(void *unused)
             continue;
         }
         if (failed && !reported) {
-            uint32_t payload[2] = { fatal_code, 0 };
-            struct frame f = { atomic_load_explicit(&published, memory_order_acquire), KIND_FATAL,
-                               sizeof payload, fatal_address };
-            write_all(&f, sizeof f);
-            write_all(payload, sizeof payload);
+            write_fatal(fatal_code, fatal_address);
             reported = true;
         }
         if (stop) {
@@ -1051,6 +1075,14 @@ static void vcpu_init(unsigned int vcpu, void *unused)
     regs_ready = true;
 }
 
+/* The stream did not reach the disk. QEMU must not exit with status 0, because that is
+ * what the launcher accepts. The guest is disposable, so no later exit handler matters. */
+static _Noreturn void refuse_stream(void)
+{
+    fprintf(stderr, "shipping trace: stream write failed\n");
+    _exit(EXIT_STREAM);
+}
+
 static void finish(void *unused)
 {
     (void)unused;
@@ -1062,16 +1094,24 @@ static void finish(void *unused)
     writer_running = false;
     uint64_t events = atomic_load_explicit(&published, memory_order_acquire);
     uint64_t failures = atomic_load_explicit(&fatal, memory_order_acquire) ? 1 : 0;
+    /* Every record is durable before a trailer can call the stream complete. */
+    if (stream_failed || !sync_stream()) {
+        if (!failures) {
+            write_fatal(E_STREAM, 0);
+        }
+        refuse_stream();
+    }
     struct { uint64_t events; uint32_t hooks, clean; uint64_t fatal; } payload = {
         events, atomic_load_explicit(&translated, memory_order_relaxed), !failures, failures };
     _Static_assert(sizeof payload == 24, "trailer layout");
     struct frame f = { events + failures, KIND_TRAILER, sizeof payload, 0 };
     write_all(&f, sizeof f);
     write_all(&payload, sizeof payload);
-    if (stream_failed || fsync(stream_fd)) {
-        fprintf(stderr, "shipping trace: stream write failed\n");
+    bool synced = !stream_failed && sync_stream();
+    if (close(stream_fd) || !synced) { /* closed on both paths, never retried */
+        unlink(stream_path); /* it may already hold a clean trailer */
+        refuse_stream();
     }
-    close(stream_fd);
     stream_fd = -1;
 }
 
@@ -1313,10 +1353,11 @@ static bool open_stream(void)
     memcpy(header.manifest, cfg.manifest, sizeof cfg.manifest);
     memcpy(header.qemu, cfg.qemu, sizeof cfg.qemu);
     stream_fd = open(cfg.stream, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    stream_path = strdup(cfg.stream);
     ring = malloc(cfg.ring);
     reg_buf = g_byte_array_sized_new(64);
     mem_buf = g_byte_array_sized_new(8192);
-    if (stream_fd < 0 || !ring || !reg_buf || !mem_buf) {
+    if (stream_fd < 0 || !stream_path || !ring || !reg_buf || !mem_buf) {
         return false;
     }
     write_all(&header, sizeof header);

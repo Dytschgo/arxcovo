@@ -9,6 +9,7 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import struct
@@ -369,14 +370,18 @@ class Plugin(unittest.TestCase):
     def arguments(self, m, path, ring=1 << 24):
         return ps.plugin_arguments(m, marker_specs(m), stream_path(path), NONCE, SHA, QEMU, ring)
 
-    def run_script(self, script, m=None, ring=1 << 24, binary=None):
+    def run_script(self, script, m=None, ring=1 << 24, binary=None, status=0):
+        """The stream bytes, or None if the plugin removed the stream."""
         type(self).runs += 1
         path = self.root / f"stream-{self.runs}"
         lines = script.lines if isinstance(script, Script) else script
         result = subprocess.run([binary or self.binary, *self.arguments(m or Guest().m, path, ring)],
                                 input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=60,
                                 cwd=self.root, check=False)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, result.stderr.strip()),
+                         (status, "shipping trace: stream write failed" if status else ""))
+        if status and not path.exists():
+            return None
         if LINUX:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.output = result.stdout
@@ -659,17 +664,41 @@ class Plugin(unittest.TestCase):
         data = self.run_script(Script().replay(g), g.m, ring=80)
         self.fatal(data, "buffer overflow", 1)
         self.assertEqual(self.parse(data)[0][3][-20:], b"\1" * 20)
-        # A small ring that the writer drains in time wraps without corruption.
+        # A small ring wraps without corruption. `W` waits until the writer has drained it.
         script = Script()
         for stop in g.events:
             script.hit(stop)
-            script.lines.append("S 14")
-            if script.lines.count("S 14") == 60:
+            script.lines.append("W")
+            if script.lines.count("W") == 60:
                 break
         script.lines.append("Q")
         wrapped, whole = self.run_script(script, g.m, ring=5000), self.run_script(script, g.m)
         self.assertEqual(wrapped, whole)
         self.assertGreater(len(whole), 2 * 5000)
+
+    def test_failed_sync_never_leaves_a_clean_trailer(self):
+        g = Guest().scenario()
+        lines = Script().replay(g).lines
+        # Before the trailer: the records stay for diagnosis and end in FATAL.
+        data = self.run_script(["F 1 EIO", *lines], g.m, status=70)
+        frames = self.parse(data)
+        self.assertEqual(len(frames), len(g.events) + 1)
+        self.assertEqual((frames[-1][0], frames[-1][1]), (len(g.events), ps.FATAL))
+        self.assertEqual(ps.FATALS[struct.unpack("<II", frames[-1][3])[0]], "stream write")
+        self.assertNotIn(ps.END, [f[1] for f in frames])
+        with self.assertRaisesRegex(Refused, "observer fatal: stream write"):
+            judge(data, g.m)
+        # After the trailer: the file is gone and only the exit status is left.
+        for failure in (["F 2 EIO"], ["C"], ["F 2 EIO", "C"]):
+            with self.subTest(failure=failure):
+                self.assertIsNone(self.run_script([*failure, *lines], g.m, status=70))
+        # An earlier fatal record is not repeated, and still gets no trailer.
+        data = self.run_script(["F 1 EIO", *lines], g.m, ring=80, status=70)
+        self.assertEqual([f[1] for f in self.parse(data)], [1, ps.FATAL])
+        # An interrupted sync is retried.
+        whole = self.run_script(lines, g.m)
+        for call in (1, 2):
+            self.assertEqual(self.run_script([f"F {call} EINTR", *lines], g.m), whole)
 
     def test_unreadable_guest_state_is_fatal(self):
         g = Guest().scenario()
@@ -805,6 +834,13 @@ class LiveStream(unittest.TestCase):
         self.assertEqual(record.encode(self.judge(live, g.m)), GOLDEN)
         self.assertEqual(live.process.signals, [signal.SIGTERM])
 
+    def test_failed_final_sync(self):
+        # The plugin wrote a clean trailer, could not make it durable and exited with 70.
+        g = Guest().scenario()
+        body = header() + b"".join(records(g))
+        with self.assertRaisesRegex(Refused, "QEMU exit status"):
+            self.judge(self.live([body, trailer(len(g.events))], code=70), g.m)
+
     def test_exit_status_and_early_exit(self):
         g = Guest().scenario()
         body = header() + b"".join(records(g))
@@ -843,6 +879,9 @@ head = b"ARXTR01\\0" + bytes([1, 0, 0, 0, 7, 0, 0, 0]) + nonce
 head += bytes.fromhex(options["manifest"]) + bytes.fromhex(options["qemu"])
 def stop(*_):
     write(end)
+    if mode == "failed sync":
+        os.unlink(options["stream"])
+        os._exit(70)
     os._exit(3 if mode == "exit status" else 0)
 signal.signal(signal.SIGTERM, stop)
 write(head + open(template, "rb").read())
@@ -924,6 +963,9 @@ class Launch(unittest.TestCase):
     def test_exit_status(self):
         self.refused("QEMU exit status", mode="exit status")
 
+    def test_failed_sync_after_a_clean_trailer(self):
+        self.refused("QEMU exit status", mode="failed sync")
+
     def test_missing_trailer(self):
         self.refused("missing trailer", end=b"")
 
@@ -995,6 +1037,26 @@ class Pins(unittest.TestCase):
                     ["-monitor", "stdio"], ["-kernel", "/second"], ["-no-shutdown"], ["-drive"], ["/image"]):
             with self.subTest(bad=bad), self.assertRaisesRegex(Refused, "guest"):
                 ps.guest_arguments([*guest, *bad])
+        for good in (["-serial", "stdio"], ["-serial", "none"], ["-serial", "null"],
+                     ["-serial", "file:/tmp/out.log"], ["-device", "virtio-rng-pci"],
+                     ["-device", "virtio-blk-pci,drive=root,serial=root"], ["-device", "isa-debug-exit"],
+                     ["-object", "rng-random,id=rng0,filename=/dev/urandom"], ["-display", "none"]):
+            with self.subTest(good=good):
+                self.assertEqual(ps.guest_arguments([*guest, *good]), [*guest, *good])
+        # Each of these opens a QEMU monitor, or changes guest memory or the CPU.
+        for bad in (["-serial", "mon:stdio"], ["-serial", "mon:unix:/tmp/hmp,server=on,wait=off"],
+                    ["-serial", "mon:tcp:127.0.0.1:4444,server=on,wait=off"], ["-serial", "stdio,mux=on"],
+                    ["-serial", "chardev:x"], ["-serial", "unix:/tmp/s"], ["-serial", "tcp::1"],
+                    ["-serial", "telnet::1"], ["-serial", "file:"], ["-serial", "file:/tmp/x,mux=on"],
+                    ["-serial", "none\n"], ["-device", "loader,addr=0x1000,cpu-num=0"],
+                    ["-device", "guest-loader,addr=0x1000"], ["-device", "driver=loader,addr=0x1000"],
+                    ["-device", "virtio-rng-pci,driver=loader"], ["-device", "virtio-rng-pci2"],
+                    ["-device", '{"driver":"loader"}'], ["-device", "vfio-pci"], ["-device", "virtio-rng"],
+                    ["-object", "monitor-hmp,id=m,chardev=c"], ["-object", "monitor-qmp,id=m,chardev=c"],
+                    ["-object", "rng-random,qom-type=monitor-hmp"], ["-object", '{"qom-type":"monitor-hmp"}'],
+                    ["-display", "spice-app"], ["-display", "gtk"], ["-mon", "chardev=c"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(Refused, "guest option"):
+                ps.guest_arguments([*guest, *bad])
         for append in ("console=ttyS0", "nokaslr=0", ""):
             with self.subTest(append=append), self.assertRaisesRegex(Refused, "guest"):
                 ps.guest_arguments(["-kernel", "/k", "-append", append])
@@ -1046,8 +1108,11 @@ class Build(unittest.TestCase):
     def test_plugin_never_writes_guest_state_or_kills_qemu(self):
         source = ps.SOURCE.read_text()
         for pattern in ("write_register", "write_memory", "set_pc", "CB_RW", "g_assert", "uninstall",
-                        r"\b(abort|assert|_?exit|kill|raise)\s*\("):
+                        r"\b(abort|assert|exit|kill|raise)\s*\("):
             self.assertNotRegex(source, pattern)
+        # The one way to end QEMU: the exit callback could not store the stream.
+        self.assertEqual(re.findall(r"\b_exit\s*\(.*", source), ["_exit(EXIT_STREAM);"])
+        self.assertNotIn("ARX_PLUGIN_TEST", " ".join(build_plugin.flags("/src")))
 
 
 if __name__ == "__main__":

@@ -35,7 +35,8 @@ KINDS = (*HOOKS, *MARKERS)
 FATAL, END = 0x100, 0x200
 FATALS = dict(enumerate(("buffer overflow", "record bound", "guest memory read", "register read",
                          "unexpected vCPU", "hook inside an instruction", "tracking table bound",
-                         "invalid guest pointer", "hook before start_kernel", "translation"), 1))
+                         "invalid guest pointer", "hook before start_kernel", "translation",
+                         "stream write"), 1))
 # A 64-bit guest under NNP must never reach the compat entries, so nothing translates them.
 # Every other kernel hook runs in each complete trace.
 UNREACHED = ("int80", "fast32")
@@ -55,6 +56,12 @@ FLAGS = ("-no-reboot", "-no-user-config", "-nodefaults")
 OPTIONS = ("-kernel", "-initrd", "-append", "-drive", "-blockdev", "-device", "-netdev", "-nic",
            "-display", "-serial", "-chardev", "-object", "-L", "-bios", "-machine", "-rtc", "-vga",
            "-uuid", "-smbios", "-monitor")
+# These options can also open a QEMU monitor or write guest memory (`-serial mon:...`,
+# `-object monitor-hmp`, `-display spice-app`, `-device loader`), so their values are listed.
+SERIAL = re.compile("none|null|stdio|file:[^,]+")
+DEVICES = ("virtio-blk-pci", "virtio-rng-pci", "virtio-serial-pci", "virtconsole", "virtserialport",
+           "virtio-net-pci", "isa-debug-exit", "pvpanic")
+OBJECTS = ("rng-random", "rng-builtin")
 
 
 class Registers(dict):
@@ -284,6 +291,12 @@ def plugin_arguments(manifest, codes, stream, nonce, manifest_sha256, qemu_sha25
     return [f"{key}={value}" for key, value in out.items()]
 
 
+def named(value, key, allowed):
+    """`value` starts with a listed name, and no later property replaces that name."""
+    name, *properties = value.split(",")
+    return name in allowed and all(item.split("=")[0] != key for item in properties)
+
+
 def guest_arguments(arguments):
     """Refuse every option outside the reviewed set."""
     seen, rest = {}, list(arguments)
@@ -295,7 +308,10 @@ def guest_arguments(arguments):
         value = rest.pop(0)
         seen.setdefault(option, []).append(value)
         require(value and "\0" not in value, "guest option")
-        require(option != "-monitor" or value == "none", "guest option")
+        require(option not in ("-monitor", "-display") or value == "none", "guest option")
+        require(option != "-serial" or SERIAL.fullmatch(value), "guest option")
+        require(option != "-device" or named(value, "driver", DEVICES), "guest option")
+        require(option != "-object" or named(value, "qom-type", OBJECTS), "guest option")
         require(option != "-machine" or not re.search("accel|smp|cpu|mem", value), "guest option")
     require(len(seen.get("-kernel", ())) == 1 and len(seen.get("-append", ())) == 1
             and "nokaslr" in seen["-append"][0].split(" "), "guest kernel command line")

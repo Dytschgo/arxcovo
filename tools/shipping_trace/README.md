@@ -55,8 +55,10 @@ refuses with `uncaptured guest memory` or `uncaptured register`.
 Every record has a sequence number. Any problem inside the plugin becomes one `FATAL`
 record and ends the observation: a full buffer, an unreadable register or byte, a hook
 that starts in the middle of an instruction, a second vCPU, or a full tracking table.
-The run passes only if QEMU exits with status 0 after a `TRAILER` that confirms the
-exact record count, a clean close and the translation of every expected kernel hook
+The plugin syncs the stream before and after it writes the trailer. If a sync or the
+final close fails, QEMU exits with status 70 and the run refuses, whatever the stream
+holds. The run passes only if QEMU exits with status 0 after a `TRAILER` that confirms
+the exact record count, a clean close and the translation of every expected kernel hook
 (`int80` and `fast32` never run, so they are not expected). The stream header binds
 the launch nonce, manifest digest, QEMU digest and plugin ABI. The CLI takes no stream
 path: it reads only what its own QEMU child writes into a fresh `0700` directory.
@@ -232,7 +234,10 @@ directory and starts exactly the QEMU file it hashed, with
 `-accel tcg,tb-size=512 -cpu max,-la57 -smp 1 -m 4G -plugin ...`. The arguments after
 `--` may only name media and devices from a fixed list. Anything that could change the
 CPU, memory, accelerator, clock (`-icount`), debug stub, plugins or saved state refuses.
-KVM is not possible.
+So does anything that could open a QEMU monitor or load guest memory: `-serial` takes only
+`none`, `null`, `stdio` or `file:<path>` without a comma, `-display` and `-monitor` only
+`none`, and `-device` and `-object` only the names listed in `plugin_stream.py`. KVM is
+not possible.
 
 The buffer between the CPU and the stream writer is 256 MiB and overflowing it refuses
 the run. The stream needs about 1 GB of free space. It holds raw guest memory: it is

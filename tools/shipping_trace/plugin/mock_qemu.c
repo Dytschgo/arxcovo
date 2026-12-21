@@ -7,9 +7,13 @@
  *   R index value       set a register              X index        make its read fail
  *   T vaddr hex...      translate one instruction per hex argument (last block wins)
  *   E cpu index...      execute instructions of the last block
- *   S ms                sleep                       Q              run the exit callback
+ *   W                   wait for an empty ring      Q              run the exit callback
+ *   F n errno           fail fsync call n           C              make close fail
  */
+#define ARX_PLUGIN_TEST
 #include "shipping_trace_plugin.c"
+#undef fsync
+#undef close
 
 #define PAGES 65536
 #define LINE (1 << 20)
@@ -31,6 +35,29 @@ static bool cpu_fail[N_REGS], callback_reads_regs, installing;
 static qemu_plugin_vcpu_udata_cb_t init_cb;
 static qemu_plugin_vcpu_tb_trans_cb_t trans_cb;
 static qemu_plugin_udata_cb_t exit_cb;
+
+static uint64_t fsync_calls, fsync_failure;
+static int fsync_errno;
+static bool close_fails;
+
+static int test_fsync(int fd)
+{
+    if (++fsync_calls == fsync_failure) {
+        errno = fsync_errno;
+        return -1;
+    }
+    return fsync(fd);
+}
+
+static int test_close(int fd)
+{
+    int result = close(fd);
+    if (close_fails) {
+        errno = EIO;
+        return -1;
+    }
+    return result;
+}
 
 static void check(bool ok, const char *what)
 {
@@ -259,11 +286,21 @@ int main(int argc, char **argv)
             }
             break;
         }
-        case 'S': {
-            struct timespec wait = { 0, (long)HEX() * 1000000 };
-            nanosleep(&wait, NULL);
+        case 'W': {
+            const struct timespec pause = { 0, 100000 };
+            while (atomic_load(&ring_tail) != atomic_load(&ring_head)) {
+                nanosleep(&pause, NULL);
+            }
             break;
         }
+        case 'F':
+            fsync_failure = HEX();
+            check(NEXT() != NULL, "script errno");
+            fsync_errno = !strcmp(next, "EINTR") ? EINTR : EIO;
+            break;
+        case 'C':
+            close_fails = true;
+            break;
         case 'Q':
             exit_cb(NULL);
             break;

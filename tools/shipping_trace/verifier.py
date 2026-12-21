@@ -23,7 +23,7 @@ XATTR = (188, 190)
 EVENT_LIMIT = 1 << 20
 LINE_LIMIT = 512
 # prctl(PR_GET_AUXV): Rust's startup reads its own auxiliary vector into a fixed buffer.
-# (role, phase) pairs of the one reviewed first call; its size retry is never approved. The
+# (role, phase) pairs of the one reviewed call shape; its size retry is never approved. The
 # result is the kernel's whole saved vector, a fixed 416 bytes on the pinned kernel.
 PR_GET_AUXV, AUXV_SIZE, AUXV_RESULT = 0x41555856, 512, 416
 AUXV_CALLERS = (("main", "filtered"), ("b1", "registering"), ("actor", "actor"))
