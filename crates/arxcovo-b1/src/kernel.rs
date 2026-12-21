@@ -985,6 +985,8 @@ mod tests {
         malformed[0] = b'B';
         let mut method_call = signal(64);
         method_call[1] = 1;
+        let mut zero_serial = signal(64);
+        zero_serial[8..12].fill(0);
         for (name, bad) in [
             ("error", answer(3, 1, "", &[])),
             ("wrong serial", main_pid(2)),
@@ -994,12 +996,25 @@ mod tests {
             ("no interface", signal_without([2, 1, b's', 0])),
             ("no member", signal_without([3, 1, b's', 0])),
             ("method call", method_call),
+            ("zero serial", zero_serial),
+            ("body without a signature", unsigned_body()),
         ] {
             let (mut bus, server) = bus_with(move || vec![signal(64), bad, main_pid(1)]);
             assert_eq!(main_pid_query(&mut bus), None, "{name}");
             drop(bus);
             server.join().unwrap();
         }
+    }
+
+    /// A signal with a one-byte body that no signature describes.
+    fn unsigned_body() -> Vec<u8> {
+        let mut message = manager::call(9, "/", manager::UNIT, "Changed", &[]);
+        message[1] = 4;
+        assert_eq!(manager::parse(&message), Some(manager::Reply::Other));
+        message[4] = 1;
+        message.push(0);
+        assert_eq!(manager::message_len(&message), Some(message.len()));
+        message
     }
 
     /// A signal whose `field` (code and signature) turned into a sender.
@@ -1039,17 +1054,33 @@ mod tests {
             assert!(started.elapsed() >= WINDOW);
             server.join().unwrap();
         }
-        // The same holds for a dribbled authentication.
-        let (client, manager) = bus_pair(SocketType::STREAM);
-        let server = std::thread::spawn(move || {
-            receive(&manager);
-            for part in ok().chunks(19) {
+    }
+
+    #[test]
+    fn one_cutoff_covers_the_whole_authentication() {
+        const WINDOW: Duration = Duration::from_millis(600);
+        // The peer always completes a valid handshake, with each pause within the short
+        // window but its end after it. Only the cutoff can refuse it.
+        for (window, accepted) in [(WINDOW, false), (RECEIVE_TIMEOUT, true)] {
+            let (client, manager) = bus_pair(SocketType::STREAM);
+            let server = std::thread::spawn(move || {
+                receive(&manager);
                 std::thread::sleep(WINDOW * 2 / 3);
-                let _ = rustix::net::send(&manager, part, SendFlags::NOSIGNAL);
-            }
-        });
-        assert!(Bus::authenticate(client, WINDOW).is_none());
-        server.join().unwrap();
+                rustix::net::send(&manager, &ok(), SendFlags::empty()).unwrap();
+                assert_eq!(receive(&manager), manager::NEGOTIATE_AND_BEGIN);
+                let (first, last) = manager::AGREE_UNIX_FD.split_at(5);
+                rustix::net::send(&manager, first, SendFlags::empty()).unwrap();
+                std::thread::sleep(WINDOW * 2 / 3);
+                let _ = rustix::net::send(&manager, last, SendFlags::NOSIGNAL);
+                // Still open: the client never sees an end of stream.
+                manager
+            });
+            let started = Instant::now();
+            let bus = Bus::authenticate(client, window);
+            assert!(started.elapsed() >= WINDOW);
+            assert_eq!(bus.is_some(), accepted, "{window:?}");
+            drop(server.join().unwrap());
+        }
     }
 
     #[test]

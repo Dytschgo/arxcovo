@@ -268,6 +268,43 @@ fn interface_name(name: &str) -> bool {
     name.len() <= 255 && name.contains('.') && name.split('.').all(member_name)
 }
 
+fn basic_type(code: u8) -> bool {
+    b"ybnqiuxtdhsog".contains(&code)
+}
+
+/// What follows the one complete type that starts `signature`. D-Bus allows 32 nested
+/// arrays and 32 nested structs or dict entries.
+fn complete_type(signature: &[u8], arrays: u8, structs: u8) -> Option<&[u8]> {
+    let (&code, rest) = signature.split_first()?;
+    match (code, rest) {
+        (b'v', _) => Some(rest),
+        (b'a', [b'{', key, value @ ..]) if arrays < 32 && structs < 32 && basic_type(*key) => {
+            complete_type(value, arrays + 1, structs + 1)?.strip_prefix(b"}")
+        }
+        (b'a', _) if arrays < 32 => complete_type(rest, arrays + 1, structs),
+        (b'(', _) if structs < 32 => {
+            let mut rest = complete_type(rest, arrays, structs + 1)?;
+            while *rest.first()? != b')' {
+                rest = complete_type(rest, arrays, structs + 1)?;
+            }
+            Some(&rest[1..])
+        }
+        _ => basic_type(code).then_some(rest),
+    }
+}
+
+/// `signature` frames `body`: valid and nonempty exactly when there is a body.
+fn framed(signature: &str, body: &[u8]) -> bool {
+    let mut rest = signature.as_bytes();
+    while !rest.is_empty() {
+        let Some(next) = complete_type(rest, 0, 0) else {
+            return false;
+        };
+        rest = next;
+    }
+    signature.is_empty() == body.is_empty()
+}
+
 /// One parsed message from the manager.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
@@ -284,18 +321,21 @@ pub enum Reply {
 }
 
 /// Parses one whole message (`bytes.len() == message_len(bytes)`). `None` for anything
-/// malformed, any unknown header field type, descriptors in a reply, a method call, or a
-/// signal without exactly one valid object path, interface and member (all mandatory).
+/// malformed, a zero message serial, a repeated signature, any unknown header field type,
+/// descriptors in a reply, a method call, or a signal without exactly one valid object path,
+/// interface and member (all mandatory) or whose signature does not frame its body.
 #[must_use]
 pub fn parse(bytes: &[u8]) -> Option<Reply> {
     if message_len(bytes)? != bytes.len() {
         return None;
     }
+    // The sender's own serial, not the one a reply answers. D-Bus forbids zero.
+    (le32(bytes, 8)? != 0).then_some(())?;
     let kind = bytes[1];
     let fields_len = usize::try_from(le32(bytes, 12)?).ok()?;
     let fields_end = 16 + fields_len;
     let mut r = In { bytes, at: 16 };
-    let (mut serial, mut signature, mut fds) = (None, String::new(), 0);
+    let (mut serial, mut signature, mut fds) = (None, None, 0);
     let (mut path, mut interface, mut member) = (None, None, None);
     while r.at < fields_end {
         r.align(8)?;
@@ -304,7 +344,7 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
         match (code, field_signature.as_str()) {
             (FIELD_REPLY_SERIAL, "u") => serial = Some(r.u32()?),
             (FIELD_UNIX_FDS, "u") => fds = r.u32()?,
-            (FIELD_SIGNATURE, "g") => signature = r.signature()?,
+            (FIELD_SIGNATURE, "g") => once(&mut signature, r.signature()?)?,
             (FIELD_PATH, "o") => once(&mut path, r.string()?)?,
             (FIELD_INTERFACE, "s") => once(&mut interface, r.string()?)?,
             (FIELD_MEMBER, "s") => once(&mut member, r.string()?)?,
@@ -319,6 +359,7 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
     }
     r.align(8)?;
     let body = bytes.get(r.at..)?.to_vec();
+    let signature = signature.unwrap_or_default();
     match kind {
         METHOD_RETURN if fds == 0 => Some(Reply::Return {
             serial: serial?,
@@ -326,8 +367,11 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
             body,
         }),
         ERROR => Some(Reply::Error { serial: serial? }),
-        SIGNAL => (object_path(&path?) && interface_name(&interface?) && member_name(&member?))
-            .then_some(Reply::Other),
+        SIGNAL => (object_path(&path?)
+            && interface_name(&interface?)
+            && member_name(&member?)
+            && framed(&signature, &body))
+        .then_some(Reply::Other),
         _ => None,
     }
 }

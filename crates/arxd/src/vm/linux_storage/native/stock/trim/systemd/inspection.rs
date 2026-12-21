@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    super::TRIM_UNITS, NativeRefusal, TRIM_UNIT_PROPERTIES, UNIT_LIMIT, UNKNOWN, fields,
+    super::TRIM_UNITS, Fields, NativeRefusal, TRIM_UNIT_PROPERTIES, UNIT_LIMIT, UNKNOWN, fields,
     inactive_trim_unit, unit_name,
 };
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -40,7 +40,7 @@ const STOP_DEPENDENCIES: &[&str] = &[
 // change: PID 1 adds the reverse edges when it loads the unit that declares
 // them. All belong to one D-Bus interface, so one read per unit returns them.
 const LIVE_PROPERTIES: &str = concat!(
-    "LoadState,NeedDaemonReload,Triggers,TriggeredBy,Wants,Requires,BindsTo,Upholds,",
+    "Id,LoadState,NeedDaemonReload,Triggers,TriggeredBy,Wants,Requires,BindsTo,Upholds,",
     "OnSuccess,OnFailure,Conflicts,ConflictedBy,RequiredBy,RequisiteOf,BoundBy,",
     "ConsistsOf,PropagatesStopTo",
 );
@@ -122,6 +122,14 @@ impl Snapshot {
         ))
     }
 
+    /// The snapshot's own properties of the unit that answered `live`. An answer
+    /// that does not carry exactly that unit's canonical ID is not about it.
+    fn held(&self, unit: &str, live: &Fields<'_>) -> Result<Fields<'_>, NativeRefusal> {
+        let held = fields(self.units.get(unit).ok_or(UNKNOWN)?)?;
+        let id = held.get("Id").filter(|id| valid_unit(id)).ok_or(UNKNOWN)?;
+        (live.get("Id") == Some(id)).then_some(held).ok_or(UNKNOWN)
+    }
+
     /// Read again the live state that shaped the walk. `Valid` means that
     /// repeating the walk now would visit the same units, given that the unit
     /// configuration is unchanged.
@@ -132,22 +140,29 @@ impl Snapshot {
         for unit in &self.walk.pruned {
             // Once stopped, a start would pull in the skipped dependencies.
             let raw = show("Id,ActiveState", unit)?;
-            match fields(&raw)?.get("ActiveState") {
+            let live = fields(&raw)?;
+            self.held(unit, &live)?;
+            match live.get("ActiveState") {
                 Some(&"active") => {}
                 Some(state) if known_state(state) => return Ok(Recheck::Changed),
                 _ => return Err(UNKNOWN),
             }
         }
         for unit in &self.walk.followed {
-            let held = fields(self.units.get(unit).ok_or(UNKNOWN)?)?;
             let raw = show(LIVE_PROPERTIES, unit)?;
             let live = fields(&raw)?;
+            let held = self.held(unit, &live)?;
+            // Check the whole answer first: one bad value voids any change in it.
+            let mut unchanged = true;
             for key in LIVE_PROPERTIES.split(',') {
+                let live = live_value(key, live.get(key).ok_or(UNKNOWN)?)?;
                 // A stock trim unit was read for its stop edges only.
-                let Some(held) = held.get(key) else { continue };
-                if words(held) != words(live.get(key).ok_or(UNKNOWN)?) {
-                    return Ok(Recheck::Changed);
+                if let Some(held) = held.get(key) {
+                    unchanged &= live_value(key, held)? == live;
                 }
+            }
+            if !unchanged {
+                return Ok(Recheck::Changed);
             }
         }
         Ok(Recheck::Valid)
@@ -169,8 +184,27 @@ impl Snapshot {
     }
 }
 
-fn words(value: &str) -> BTreeSet<&str> {
-    value.split_ascii_whitespace().collect()
+/// The comparable value of one of [`LIVE_PROPERTIES`]. A scalar is itself, taken
+/// exactly. Only a dependency list is unordered, and each entry must be a unit.
+fn live_value<'a>(key: &str, value: &'a str) -> Result<BTreeSet<&'a str>, NativeRefusal> {
+    let known = match key {
+        "Id" => valid_unit(value),
+        "LoadState" => matches!(
+            value,
+            "loaded" | "stub" | "not-found" | "bad-setting" | "error" | "merged" | "masked"
+        ),
+        "NeedDaemonReload" => matches!(value, "yes" | "no"),
+        _ if value.is_empty() => return Ok(BTreeSet::new()),
+        // `valid_unit` leaves out the root slice, which the walk never follows.
+        _ => {
+            return value
+                .split(' ')
+                .map(|name| (name == "-.slice" || valid_unit(name)).then_some(name))
+                .collect::<Option<_>>()
+                .ok_or(UNKNOWN);
+        }
+    };
+    known.then(|| BTreeSet::from([value])).ok_or(UNKNOWN)
 }
 
 pub(super) fn observe(

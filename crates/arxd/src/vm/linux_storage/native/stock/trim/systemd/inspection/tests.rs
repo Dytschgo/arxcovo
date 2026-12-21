@@ -493,6 +493,41 @@ fn snapshot_reuse_depends_on_every_live_state_that_shaped_the_walk() {
             assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: unknown");
         }
     }
+    // A bad identity, scalar or list entry is neither valid nor a change, even
+    // next to a real one. Each list below is empty in the snapshot.
+    for (unit, from, to) in [
+        ("system.slice", "Id=system.slice", "Id="),
+        ("system.slice", "Id=system.slice", "Id=user.slice"),
+        ("system.slice", "Id=system.slice", "Id= system.slice "),
+        ("man-db.service", "Id=man-db.service", "Id="),
+        ("man-db.service", "Id=man-db.service", "Id=shadow.service"),
+        ("man-db.service", "Id=man-db.service", "Id=man-db.service "),
+        ("system.slice", "ActiveState=active", "ActiveState= active"),
+        ("system.slice", "ActiveState=active", "ActiveState="),
+        ("man-db.service", "LoadState=loaded", "LoadState= loaded "),
+        ("man-db.service", "LoadState=loaded", "LoadState="),
+        ("man-db.service", "LoadState=loaded", "LoadState=other"),
+        ("man-db.service", "NeedDaemonReload=no", "NeedDaemonReload="),
+        ("man-db.service", "BoundBy=", "BoundBy= late.service"),
+        ("man-db.service", "BoundBy=", "BoundBy=a.service  b.service"),
+        ("man-db.service", "BoundBy=", "BoundBy=late"),
+    ] {
+        for changed in [false, true] {
+            let mut fixture = arch_timers();
+            fixture.edit(unit, from, to);
+            if changed && unit == "man-db.service" {
+                fixture.edit(unit, "ConflictedBy=", "ConflictedBy=late.service");
+            }
+            assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: {to:?}");
+        }
+    }
+    let mut fixture = arch_timers();
+    fixture.edit("man-db.service", "LoadState=loaded", "LoadState=masked");
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Changed));
+    // The root slice is a unit too, so a new edge to it is a real change.
+    let mut fixture = arch_timers();
+    fixture.edit("man-db.service", "BoundBy=", "BoundBy=-.slice");
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Changed));
     // The order of a dependency list, and a followed service that starts
     // running, do not add anything to the walk.
     let mut fixture = arch_timers();

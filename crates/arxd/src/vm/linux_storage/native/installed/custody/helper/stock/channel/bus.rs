@@ -332,6 +332,17 @@ mod tests {
         message
     }
 
+    /// A signal with a one-byte body that no signature describes.
+    fn unsigned_body() -> Vec<u8> {
+        let mut message = dbus::call(9, "/", dbus::UNIT, "Changed", &[]);
+        message[1] = 4;
+        assert_eq!(dbus::parse(&message), Some(dbus::Reply::Other));
+        message[4] = 1;
+        message.push(0);
+        assert_eq!(dbus::message_len(&message), Some(message.len()));
+        message
+    }
+
     /// A signal whose `field` (code and signature) turned into a sender.
     fn signal_without(field: [u8; 4]) -> Vec<u8> {
         let mut message = signal(64);
@@ -450,6 +461,8 @@ mod tests {
         malformed[0] = b'B';
         let mut method_call = signal(64);
         method_call[1] = 1;
+        let mut zero_serial = signal(64);
+        zero_serial[8..12].fill(0);
         for (name, bad) in [
             ("error", answer(3, 1, "", &[])),
             ("wrong serial", main_pid(2)),
@@ -459,6 +472,8 @@ mod tests {
             ("no interface", signal_without([2, 1, b's', 0])),
             ("no member", signal_without([3, 1, b's', 0])),
             ("method call", method_call),
+            ("zero serial", zero_serial),
+            ("body without a signature", unsigned_body()),
         ] {
             let (mut bus, server) = bus_with(move || vec![signal(64), bad, main_pid(1)]);
             assert!(query(&mut bus).is_err(), "{name}");

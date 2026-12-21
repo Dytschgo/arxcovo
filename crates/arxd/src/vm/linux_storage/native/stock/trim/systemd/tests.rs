@@ -1014,7 +1014,46 @@ fn one_failed_read_during_reuse_refuses_without_a_full_snapshot() {
                 })
             })
     };
+    let answered = |unit: &'static str, key: &'static str, value: Vec<u8>| -> Vary {
+        Box::new(move |call| {
+            (call.path == unit_object_path(unit))
+                .then(|| units_with(call, &[(unit, key, value.clone())]))
+                .flatten()
+        })
+    };
     let cases: Vec<(&str, Vary)> = vec![
+        (
+            "a followed unit with a padded load state",
+            answered(SERVICE, "LoadState", string(" loaded ")),
+        ),
+        (
+            "a followed unit with an empty load state",
+            answered(SERVICE, "LoadState", string("")),
+        ),
+        (
+            "a followed unit with an unknown load state",
+            answered(SERVICE, "LoadState", string("other")),
+        ),
+        (
+            "a followed unit without a name",
+            answered(SERVICE, "Id", string("")),
+        ),
+        (
+            "a followed unit with an edge to no unit",
+            answered(SERVICE, "ConflictedBy", names(&["late"])),
+        ),
+        (
+            "an active skipped unit without a name",
+            answered(DEPENDENCY, "Id", string("")),
+        ),
+        (
+            "an active skipped unit with another name",
+            answered(DEPENDENCY, "Id", string("other.target")),
+        ),
+        (
+            "an active skipped unit with a padded state",
+            answered(DEPENDENCY, "ActiveState", string(" active")),
+        ),
         (
             "a skipped unit without its state",
             Box::new(move |call| omitted(call, (DEPENDENCY, "ActiveState"))),
@@ -1025,11 +1064,7 @@ fn one_failed_read_during_reuse_refuses_without_a_full_snapshot() {
         ),
         (
             "an unknown unit state",
-            Box::new(|call| {
-                (call.path == unit_object_path(DEPENDENCY)).then(|| {
-                    units_with(call, &[(DEPENDENCY, "ActiveState", string("unknown"))]).unwrap()
-                })
-            }),
+            answered(DEPENDENCY, "ActiveState", string("unknown")),
         ),
         (
             "a malformed timer list",
