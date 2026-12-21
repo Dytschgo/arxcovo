@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    super::TRIM_UNITS, NativeRefusal, TRIM_UNIT_PROPERTIES, UNIT_LIMIT, UNKNOWN, fields,
+    super::TRIM_UNITS, Fields, NativeRefusal, TRIM_UNIT_PROPERTIES, UNIT_LIMIT, UNKNOWN, fields,
     inactive_trim_unit, unit_name,
 };
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -36,6 +36,15 @@ const STOP_DEPENDENCIES: &[&str] = &[
     "PropagatesStopTo",
 ];
 
+// Everything a loaded unit's live state can add to the walk without a unit file
+// change: PID 1 adds the reverse edges when it loads the unit that declares
+// them. All belong to one D-Bus interface, so one read per unit returns them.
+const LIVE_PROPERTIES: &str = concat!(
+    "Id,LoadState,NeedDaemonReload,Triggers,TriggeredBy,Wants,Requires,BindsTo,Upholds,",
+    "OnSuccess,OnFailure,Conflicts,ConflictedBy,RequiredBy,RequisiteOf,BoundBy,",
+    "ConsistsOf,PropagatesStopTo",
+);
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Job {
     // A timer's target anchors a start transaction even if an earlier
@@ -63,7 +72,139 @@ pub(in crate::vm::linux_storage::native::stock::trim) struct Snapshot {
     active_timers: InventoryRows,
     jobs: Jobs,
     templates: InventoryRows,
+    configured: BTreeSet<String>,
+    walk: Walk,
     units: InventoryRows,
+}
+
+/// How the activation walk used each unit's live state.
+#[derive(Default, PartialEq, Eq)]
+struct Walk {
+    /// Already active, so their own dependencies were skipped.
+    pruned: BTreeSet<String>,
+    /// Their dependency edges were followed.
+    followed: BTreeSet<String>,
+}
+
+/// What a second read of a snapshot's live state showed. A read that failed, or
+/// that answered with anything missing or malformed, is an error instead: it
+/// proves neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Recheck {
+    Valid,
+    Changed,
+}
+
+impl Recheck {
+    fn of(unchanged: bool) -> Self {
+        if unchanged {
+            Self::Valid
+        } else {
+            Self::Changed
+        }
+    }
+}
+
+impl Snapshot {
+    /// Read the active timers, pending jobs and loaded template instances
+    /// again. `Valid` means all equal the snapshot's own, so no timer
+    /// activation or job ran while it was read.
+    pub(super) fn same_schedule(
+        &self,
+        query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
+    ) -> Result<Recheck, NativeRefusal> {
+        let timers = loaded_timers(&query(Request::Timers)?)?;
+        let jobs = pending_jobs(&query(Request::Jobs)?)?;
+        // The template text is unit configuration. Only its instances are live.
+        let configured = configured_units(&self.enabled, &self.templates, query)?;
+        Ok(Recheck::of(
+            timers == self.active_timers && jobs == self.jobs && configured == self.configured,
+        ))
+    }
+
+    /// The snapshot's own properties of the unit that answered `live`. An answer
+    /// that does not carry exactly that unit's canonical ID is not about it.
+    fn held(&self, unit: &str, live: &Fields<'_>) -> Result<Fields<'_>, NativeRefusal> {
+        let held = fields(self.units.get(unit).ok_or(UNKNOWN)?)?;
+        let id = held.get("Id").filter(|id| valid_unit(id)).ok_or(UNKNOWN)?;
+        (live.get("Id") == Some(id)).then_some(held).ok_or(UNKNOWN)
+    }
+
+    /// Read again the live state that shaped the walk. `Valid` means that
+    /// repeating the walk now would visit the same units, given that the unit
+    /// configuration is unchanged.
+    pub(super) fn same_walk(
+        &self,
+        show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
+    ) -> Result<Recheck, NativeRefusal> {
+        for unit in &self.walk.pruned {
+            // Once stopped, a start would pull in the skipped dependencies.
+            let raw = show("Id,ActiveState", unit)?;
+            let live = fields(&raw)?;
+            self.held(unit, &live)?;
+            match live.get("ActiveState") {
+                Some(&"active") => {}
+                Some(state) if known_state(state) => return Ok(Recheck::Changed),
+                _ => return Err(UNKNOWN),
+            }
+        }
+        for unit in &self.walk.followed {
+            let raw = show(LIVE_PROPERTIES, unit)?;
+            let live = fields(&raw)?;
+            let held = self.held(unit, &live)?;
+            // Check the whole answer first: one bad value voids any change in it.
+            let mut unchanged = true;
+            for key in LIVE_PROPERTIES.split(',') {
+                let live = live_value(key, live.get(key).ok_or(UNKNOWN)?)?;
+                // A stock trim unit was read for its stop edges only.
+                if let Some(held) = held.get(key) {
+                    unchanged &= live_value(key, held)? == live;
+                }
+            }
+            if !unchanged {
+                return Ok(Recheck::Changed);
+            }
+        }
+        Ok(Recheck::Valid)
+    }
+
+    /// Prove a snapshot from an earlier observation current. The walk takes one
+    /// read per unit, so the schedule is read both before and after it.
+    pub(super) fn still_holds(
+        &self,
+        query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
+        show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
+    ) -> Result<Recheck, NativeRefusal> {
+        if self.same_schedule(query)? == Recheck::Changed
+            || self.same_walk(show)? == Recheck::Changed
+        {
+            return Ok(Recheck::Changed);
+        }
+        self.same_schedule(query)
+    }
+}
+
+/// The comparable value of one of [`LIVE_PROPERTIES`]. A scalar is itself, taken
+/// exactly. Only a dependency list is unordered, and each entry must be a unit.
+fn live_value<'a>(key: &str, value: &'a str) -> Result<BTreeSet<&'a str>, NativeRefusal> {
+    let known = match key {
+        "Id" => valid_unit(value),
+        "LoadState" => matches!(
+            value,
+            "loaded" | "stub" | "not-found" | "bad-setting" | "error" | "merged" | "masked"
+        ),
+        "NeedDaemonReload" => matches!(value, "yes" | "no"),
+        _ if value.is_empty() => return Ok(BTreeSet::new()),
+        // `valid_unit` leaves out the root slice, which the walk never follows.
+        _ => {
+            return value
+                .split(' ')
+                .map(|name| (name == "-.slice" || valid_unit(name)).then_some(name))
+                .collect::<Option<_>>()
+                .ok_or(UNKNOWN);
+        }
+    };
+    known.then(|| BTreeSet::from([value])).ok_or(UNKNOWN)
 }
 
 pub(super) fn observe(
@@ -80,7 +221,9 @@ pub(super) fn observe(
     let active_timers = loaded_timers(&query(Request::Timers)?)?;
     let jobs = pending_jobs(&query(Request::Jobs)?)?;
 
-    let (configured, templates) = expand_templates(&enabled, query)?;
+    let templates = read_templates(&enabled, query)?;
+    let configured = configured_units(&enabled, &templates, query)?;
+    let mut walk = Walk::default();
     let mut units = BTreeMap::new();
     let mut timers: BTreeSet<_> = configured
         .iter()
@@ -93,6 +236,7 @@ pub(super) fn observe(
             timers.insert(unit.clone());
         } else if unit_name(unit, ".service") {
             let service = read_unit(&mut units, show, unit, workspace)?;
+            walk.followed.insert(unit.clone());
             for name in service.required("TriggeredBy")?.split_ascii_whitespace() {
                 if unit_name(name, ".timer") {
                     // The service job can outlive the timer's active state.
@@ -103,7 +247,14 @@ pub(super) fn observe(
             }
         }
     }
-    inspect_activations(&mut units, show, verify_commands, timers, workspace)?;
+    inspect_activations(
+        &mut units,
+        &mut walk,
+        show,
+        verify_commands,
+        timers,
+        workspace,
+    )?;
     for unit in &configured {
         read_unit(&mut units, show, unit, workspace)?;
     }
@@ -113,12 +264,15 @@ pub(super) fn observe(
         active_timers,
         jobs,
         templates,
+        configured,
+        walk,
         units,
     })
 }
 
 fn inspect_activations(
     units: &mut InventoryRows,
+    walk: &mut Walk,
     show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
     verify_commands: &impl Fn(&str, &[(&str, &str)]) -> Result<(), NativeRefusal>,
     timers: BTreeSet<String>,
@@ -146,8 +300,10 @@ fn inspect_activations(
         // Already active timers can still fire. Only ordinary active
         // dependencies can be pruned from the target's transaction.
         if redundant_start && timer.is_none() {
+            walk.pruned.insert(name);
             continue;
         }
+        walk.followed.insert(name.clone());
         // Starting one side of a conflict stops the other. Stopping that unit
         // can propagate the stop or activate its completion units.
         let (start, stop) = match job {
@@ -334,10 +490,7 @@ impl<'a> Unit<'a> {
             || unit.required("LoadState")? != "loaded"
             || unit.required("NeedDaemonReload")? != "no"
             || !matches!(unit.required("DefaultDependencies")?, "yes" | "no")
-            || !matches!(
-                unit.required("ActiveState")?,
-                "active" | "inactive" | "activating" | "deactivating" | "reloading" | "failed"
-            )
+            || !known_state(unit.required("ActiveState")?)
         {
             return Err(UNKNOWN);
         }
@@ -386,6 +539,13 @@ impl<'a> Unit<'a> {
         let value = values.next().ok_or(UNKNOWN)?;
         values.next().is_none().then_some(value).ok_or(UNKNOWN)
     }
+}
+
+fn known_state(state: &str) -> bool {
+    matches!(
+        state,
+        "active" | "inactive" | "activating" | "deactivating" | "reloading" | "failed"
+    )
 }
 
 fn explicit_trim(value: &str) -> bool {
@@ -529,19 +689,32 @@ pub(super) fn template_parts(unit: &str) -> Option<(&str, &str)> {
     valid_unit(&format!("{prefix}@instance.{suffix}")).then_some((prefix, suffix))
 }
 
-fn expand_templates(
+fn read_templates(
     enabled: &InventoryRows,
     query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
-) -> Result<(BTreeSet<String>, InventoryRows), NativeRefusal> {
+) -> Result<InventoryRows, NativeRefusal> {
+    enabled
+        .keys()
+        .filter(|name| template_parts(name).is_some())
+        .map(|name| Ok((name.clone(), query(Request::Template(name))?)))
+        .collect()
+}
+
+/// The enabled units, with each template replaced by its default instance
+/// and every instance loaded now.
+fn configured_units(
+    enabled: &InventoryRows,
+    templates: &InventoryRows,
+    query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
+) -> Result<BTreeSet<String>, NativeRefusal> {
     let mut configured = BTreeSet::new();
-    let mut templates = BTreeMap::new();
     for name in enabled.keys() {
         let Some((prefix, suffix)) = template_parts(name) else {
             configured.insert(name.clone());
             continue;
         };
-        let raw = query(Request::Template(name))?;
-        let Some(instance) = default_instance(&raw)? else {
+        let raw = templates.get(name).ok_or(UNKNOWN)?;
+        let Some(instance) = default_instance(raw)? else {
             return Err(UNKNOWN);
         };
         let default = format!("{prefix}@{instance}.{suffix}");
@@ -559,12 +732,11 @@ fn expand_templates(
             }
             configured.insert(name.to_owned());
         }
-        templates.insert(name.clone(), raw);
     }
     if configured.len() > UNIT_LIMIT {
         return Err(UNKNOWN);
     }
-    Ok((configured, templates))
+    Ok(configured)
 }
 
 fn default_instance(raw: &str) -> Result<Option<&str>, NativeRefusal> {

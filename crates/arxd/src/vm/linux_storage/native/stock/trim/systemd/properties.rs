@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    Manager, OUTPUT_LIMIT, Query, Result, UNKNOWN, inspection, system_bus, unit_object_path,
+    Manager, OUTPUT_LIMIT, Query, Result, UNKNOWN, get_all, inspection, system_bus,
+    unit_object_path,
 };
 use arxcovo_b1::manager::{SERVICE_INTERFACE, UNIT, Value, variant};
 use sha2::{Digest, Sha256};
@@ -34,15 +35,34 @@ fn interface(unit: &str, key: &str) -> Option<&'static str> {
     }
 }
 
+// The confinement properties checked for each Arch maintenance service.
+const CONFINEMENT: &[&str] = &[
+    "PrivateDevices",
+    "CapabilityBoundingSet",
+    "DevicePolicy",
+    "DeviceAllow",
+    "BindPaths",
+    "BindReadOnlyPaths",
+    "RootDirectory",
+    "RootImage",
+    "InaccessiblePaths",
+    "MountAPIVFS",
+];
+const KEYRING_CONFINEMENT: &[&str] = &["NoNewPrivileges", "ProtectSystem", "ReadWritePaths"];
+
 impl Manager {
     // Address the escaped name directly, including unloaded, masked and
     // not-found units. GetUnit alone only resolves already loaded units.
-    fn property(&self, path: &str, interface: &str, name: &str) -> Result<Vec<u8>> {
-        self.query(Query::Property {
-            path,
-            interface,
-            name,
-        })
+    // One GetAll per interface replaces a round trip per property. Each
+    // returned body is byte-identical to that property's Get reply.
+    pub(super) fn properties(
+        &self,
+        path: &str,
+        interface: &str,
+        keys: &[&str],
+    ) -> Result<Vec<Vec<u8>>> {
+        let body = self.query(Query::Properties { path, interface })?;
+        get_all::properties(&body, keys)
     }
 
     pub(super) fn show(&self, properties: &str, unit: &str) -> Result<String> {
@@ -50,15 +70,34 @@ impl Manager {
             return Err(UNKNOWN);
         }
         let path = unit_object_path(unit);
+        let keys: Vec<_> = properties
+            .split(',')
+            .filter_map(|key| Some((key, interface(unit, key)?)))
+            .collect();
+        let mut bodies = vec![Vec::new(); keys.len()];
+        let mut interfaces: Vec<&str> = Vec::new();
+        for &(_, interface) in &keys {
+            if !interfaces.contains(&interface) {
+                interfaces.push(interface);
+            }
+        }
+        for interface in interfaces {
+            let (slots, names): (Vec<_>, Vec<_>) = keys
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, owner))| *owner == interface)
+                .map(|(slot, &(key, _))| (slot, key))
+                .unzip();
+            let values = self.properties(&path, interface, &names)?;
+            for (slot, value) in slots.into_iter().zip(values) {
+                bodies[slot] = value;
+            }
+        }
         let mut output = String::new();
         let mut remaining = OUTPUT_LIMIT;
-        for key in properties.split(',') {
-            let Some(interface) = interface(unit, key) else {
-                continue;
-            };
-            let body = self.property(&path, interface, key)?;
+        for (&(key, _), body) in keys.iter().zip(&bodies) {
             remaining = remaining.checked_sub(body.len()).ok_or(UNKNOWN)?;
-            let value = value(key, &body)?;
+            let value = value(key, body)?;
             // Keep the existing policy's one-property-per-line representation.
             // A D-Bus string must never introduce another field.
             if value.contains(['\r', '\n']) {
@@ -89,76 +128,96 @@ impl Manager {
         if reply != object {
             return Err(UNKNOWN);
         }
-        for &(property, previous) in expected {
-            let body = self.property(&path, SERVICE_INTERFACE, property)?;
+        // Read every command and confinement property of the canonical
+        // service from one Service GetAll reply.
+        let arch = matches!(unit, ARCH_KEYRING | PLOCATE);
+        let mut keys: Vec<_> = expected.iter().map(|&(property, _)| property).collect();
+        if arch && keys.contains(&"ExecStart") {
+            keys.push("ExecStartEx");
+        }
+        if arch {
+            keys.extend(CONFINEMENT);
+        }
+        if unit == ARCH_KEYRING {
+            keys.extend(KEYRING_CONFINEMENT);
+        }
+        let values = self.properties(&path, SERVICE_INTERFACE, &keys)?;
+        let property = |key: &str| lookup(&keys, &values, key);
+        for &(name, previous) in expected {
+            let body = property(name)?;
             // Unit::check screened the effective commands for explicit trim.
             // Bind that observation (including argv boundaries) to the canonical
             // service before accepting any timer-triggered executable.
-            if commands(&body, Some((unit, property)))? != previous {
+            if commands(body, Some((unit, name)))? != previous {
                 return Err(UNKNOWN);
             }
-            if matches!(unit, ARCH_KEYRING | PLOCATE) && property == "ExecStart" {
-                let extended = self.property(&path, SERVICE_INTERFACE, "ExecStartEx")?;
-                unprefixed_exec_start(&body, &extended)?;
+            if arch && name == "ExecStart" {
+                unprefixed_exec_start(body, property("ExecStartEx")?)?;
             }
         }
-        self.verify_timer_confinement(unit, &path)
+        verify_timer_confinement(unit, property)
     }
+}
 
-    fn verify_timer_confinement(&self, unit: &str, path: &str) -> Result<()> {
-        let forbidden_caps = match unit {
-            ARCH_KEYRING => u64::MAX,
-            PLOCATE => CAP_SYS_ADMIN,
-            _ => return Ok(()),
-        };
-        let property = |key| self.property(path, SERVICE_INTERFACE, key);
-        // FITRIM requires CAP_SYS_ADMIN. BLKDISCARD requires a writable block
-        // device fd, so check the effective device policy as well as /dev.
-        if variant(&property("PrivateDevices")?) != Some(Value::Bool(true))
-            || capability_mask(&property("CapabilityBoundingSet")?)? & forbidden_caps != 0
-            || !matches!(
-                string_variant(&property("DevicePolicy")?).as_deref(),
-                Some("closed" | "strict")
-            )
-            || !only_rtc_device_allow(&property("DeviceAllow")?)
-        {
-            return Err(UNKNOWN);
-        }
-        // A bind can expose a device or replace the stock program, even if
-        // the bind is read-only. Require the host root and no bind overrides.
-        for key in ["BindPaths", "BindReadOnlyPaths"] {
-            if property(key)? != EMPTY_BIND_PATHS {
-                return Err(UNKNOWN);
-            }
-        }
-        for key in ["RootDirectory", "RootImage"] {
-            if string_variant(&property(key)?).as_deref() != Some("") {
-                return Err(UNKNOWN);
-            }
-        }
-        // InaccessiblePaths only hides paths. MountAPIVFS manages API mounts
-        // independently of PrivateDevices' private /dev setup.
-        if !matches!(
-            variant(&property("InaccessiblePaths")?),
-            Some(Value::Strs(_))
-        ) || !matches!(variant(&property("MountAPIVFS")?), Some(Value::Bool(_)))
-        {
-            return Err(UNKNOWN);
-        }
-        if unit == ARCH_KEYRING {
-            if variant(&property("NoNewPrivileges")?) != Some(Value::Bool(true))
-                || string_variant(&property("ProtectSystem")?).as_deref() != Some("strict")
-            {
-                return Err(UNKNOWN);
-            }
-            match variant(&property("ReadWritePaths")?) {
-                Some(Value::Strs(paths))
-                    if paths.is_empty() || paths == ["/etc/pacman.d/gnupg"] => {}
-                _ => return Err(UNKNOWN),
-            }
-        }
-        Ok(())
+fn lookup<'a>(keys: &[&str], values: &'a [Vec<u8>], key: &str) -> Result<&'a [u8]> {
+    let at = keys.iter().position(|&name| name == key).ok_or(UNKNOWN)?;
+    values.get(at).map(Vec::as_slice).ok_or(UNKNOWN)
+}
+
+fn verify_timer_confinement<'a>(
+    unit: &str,
+    property: impl Fn(&str) -> Result<&'a [u8]>,
+) -> Result<()> {
+    let forbidden_caps = match unit {
+        ARCH_KEYRING => u64::MAX,
+        PLOCATE => CAP_SYS_ADMIN,
+        _ => return Ok(()),
+    };
+    // FITRIM requires CAP_SYS_ADMIN. BLKDISCARD requires a writable block
+    // device fd, so check the effective device policy as well as /dev.
+    if variant(property("PrivateDevices")?) != Some(Value::Bool(true))
+        || capability_mask(property("CapabilityBoundingSet")?)? & forbidden_caps != 0
+        || !matches!(
+            string_variant(property("DevicePolicy")?).as_deref(),
+            Some("closed" | "strict")
+        )
+        || !only_rtc_device_allow(property("DeviceAllow")?)
+    {
+        return Err(UNKNOWN);
     }
+    // A bind can expose a device or replace the stock program, even if
+    // the bind is read-only. Require the host root and no bind overrides.
+    for key in ["BindPaths", "BindReadOnlyPaths"] {
+        if property(key)? != EMPTY_BIND_PATHS {
+            return Err(UNKNOWN);
+        }
+    }
+    for key in ["RootDirectory", "RootImage"] {
+        if string_variant(property(key)?).as_deref() != Some("") {
+            return Err(UNKNOWN);
+        }
+    }
+    // InaccessiblePaths only hides paths. MountAPIVFS manages API mounts
+    // independently of PrivateDevices' private /dev setup.
+    if !matches!(
+        variant(property("InaccessiblePaths")?),
+        Some(Value::Strs(_))
+    ) || !matches!(variant(property("MountAPIVFS")?), Some(Value::Bool(_)))
+    {
+        return Err(UNKNOWN);
+    }
+    if unit == ARCH_KEYRING {
+        if variant(property("NoNewPrivileges")?) != Some(Value::Bool(true))
+            || string_variant(property("ProtectSystem")?).as_deref() != Some("strict")
+        {
+            return Err(UNKNOWN);
+        }
+        match variant(property("ReadWritePaths")?) {
+            Some(Value::Strs(paths)) if paths.is_empty() || paths == ["/etc/pacman.d/gnupg"] => {}
+            _ => return Err(UNKNOWN),
+        }
+    }
+    Ok(())
 }
 
 fn string_variant(body: &[u8]) -> Option<String> {

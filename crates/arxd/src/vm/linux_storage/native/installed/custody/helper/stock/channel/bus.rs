@@ -24,6 +24,8 @@ struct Bus {
     socket: OwnedFd,
     by: Instant,
     serial: u32,
+    /// Unsolicited message bytes skipped over this connection.
+    skipped: usize,
 }
 
 impl Bus {
@@ -41,20 +43,28 @@ impl Bus {
             cred.pid == Pid::INIT && cred.uid.is_root() && cred.gid.as_raw() == 0,
             UNCONFIRMED
         );
+        Self::authenticate(socket, by)
+    }
+
+    /// SASL `EXTERNAL` as root, then `NEGOTIATE_UNIX_FD` and `BEGIN` in one write
+    /// ([`dbus::NEGOTIATE_AND_BEGIN`]) before the exact `AGREE_UNIX_FD` is read, so PID
+    /// 1's sd-bus is `RUNNING` before the first call's pidfd arrives. Anything after
+    /// `AGREE_UNIX_FD` stays in the socket for [`Self::call`].
+    fn authenticate(socket: OwnedFd, by: Instant) -> Result<Self> {
         let bus = Self {
             socket,
             by,
             serial: 0,
+            skipped: 0,
         };
         net::send(&bus.socket, &dbus::auth_request(0), &[])?;
         let mut ok = [0; 37];
         bus.read(&mut ok)?;
         ensure!(dbus::auth_ok(&ok), UNCONFIRMED);
-        net::send(&bus.socket, dbus::NEGOTIATE_UNIX_FD, &[])?;
+        net::send(&bus.socket, dbus::NEGOTIATE_AND_BEGIN, &[])?;
         let mut agree = [0; dbus::AGREE_UNIX_FD.len()];
         bus.read(&mut agree)?;
         ensure!(agree == dbus::AGREE_UNIX_FD, UNCONFIRMED);
-        net::send(&bus.socket, dbus::BEGIN, &[])?;
         Ok(bus)
     }
 
@@ -84,20 +94,27 @@ impl Bus {
             &dbus::call(self.serial, path, interface, method, args),
             fds,
         )?;
-        let mut message = vec![0; 16];
-        self.read(&mut message)?;
-        message.resize(dbus::message_len(&message).ok_or(UNCONFIRMED)?, 0);
-        self.read(&mut message[16..])?;
-        let Some(dbus::Reply::Return {
-            serial,
-            signature,
-            body,
-        }) = dbus::parse(&message)
-        else {
-            return Err(UNCONFIRMED.into());
-        };
-        ensure!(serial == self.serial && signature == output, UNCONFIRMED);
-        Ok(body)
+        // PID 1 subscribes a direct private connection to its signals, so any number may
+        // precede the return. Skip them within the connection's byte budget and `by`; an
+        // error, a call, another serial or signature, or a malformed message refuses.
+        loop {
+            let mut message = vec![0; 16];
+            self.read(&mut message)?;
+            message.resize(dbus::message_len(&message).ok_or(UNCONFIRMED)?, 0);
+            self.read(&mut message[16..])?;
+            match dbus::parse(&message) {
+                Some(dbus::Reply::Return {
+                    serial,
+                    signature,
+                    body,
+                }) if serial == self.serial && signature == output => return Ok(body),
+                Some(dbus::Reply::Other) => {
+                    self.skipped = self.skipped.saturating_add(message.len());
+                    ensure!(self.skipped <= dbus::SKIP_BUDGET, UNCONFIRMED);
+                }
+                _ => return Err(UNCONFIRMED.into()),
+            }
+        }
     }
 
     fn unit(&mut self, fd: &OwnedFd) -> Result<dbus::UnitOf> {
@@ -246,6 +263,246 @@ pub(super) fn observe(pidfd: &OwnedFd, expected: Unit, by: Instant) -> Result<Fa
 mod tests {
     use super::super::Endpoint;
     use super::*;
+    use rustix::net::{SendFlags, send, socketpair};
+    use std::time::Duration;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    /// `kind` keeps (SEQPACKET) or merges (STREAM) the client's writes.
+    fn bus_pair(kind: SocketType) -> (OwnedFd, OwnedFd) {
+        let (client, manager) =
+            socketpair(AddressFamily::UNIX, kind, SocketFlags::CLOEXEC, None).unwrap();
+        rustix::io::ioctl_fionbio(&client, true).unwrap();
+        sockopt::set_socket_timeout(
+            &manager,
+            sockopt::Timeout::Recv,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        (client, manager)
+    }
+
+    fn receive(socket: &OwnedFd) -> Vec<u8> {
+        let mut chunk = vec![0; 4096];
+        let (read, _) = recv(socket, &mut chunk[..], RecvFlags::empty()).unwrap();
+        chunk.truncate(read);
+        chunk
+    }
+
+    fn ok() -> Vec<u8> {
+        [b"OK ", &[b'a'; 32][..], b"\r\n"].concat()
+    }
+
+    /// One whole little-endian message of `kind` answering `serial`.
+    fn answer(kind: u8, serial: u32, signature: &str, body: &[u8]) -> Vec<u8> {
+        let mut fields = vec![5, 1, b'u', 0];
+        fields.extend(serial.to_le_bytes());
+        fields.extend([8, 1, b'g', 0, u8::try_from(signature.len()).unwrap()]);
+        fields.extend(signature.as_bytes());
+        fields.push(0);
+        let mut out = vec![b'l', kind, 1, 1];
+        out.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+        out.extend(serial.wrapping_add(1000).to_le_bytes());
+        out.extend(u32::try_from(fields.len()).unwrap().to_le_bytes());
+        out.extend(fields);
+        out.resize(out.len().next_multiple_of(8), 0);
+        out.extend(body);
+        out
+    }
+
+    /// A `v` return of `MainPID` 77 for `serial`.
+    fn main_pid(serial: u32) -> Vec<u8> {
+        answer(2, serial, "v", &[1, b'u', 0, 0, 77, 0, 0, 0])
+    }
+
+    /// An unsolicited signal carrying `padding` bytes.
+    fn signal(padding: usize) -> Vec<u8> {
+        let filler = "x".repeat(padding);
+        let mut message = dbus::call(
+            9,
+            "/org/freedesktop/systemd1/unit/other_2eservice",
+            dbus::PROPERTIES,
+            "PropertiesChanged",
+            &[Arg::Str(&filler)],
+        );
+        message[1] = 4;
+        assert_eq!(dbus::parse(&message), Some(dbus::Reply::Other));
+        message
+    }
+
+    /// A signal with a one-byte body that no signature describes.
+    fn unsigned_body() -> Vec<u8> {
+        let mut message = dbus::call(9, "/", dbus::UNIT, "Changed", &[]);
+        message[1] = 4;
+        assert_eq!(dbus::parse(&message), Some(dbus::Reply::Other));
+        message[4] = 1;
+        message.push(0);
+        assert_eq!(dbus::message_len(&message), Some(message.len()));
+        message
+    }
+
+    /// A signal whose `field` (code and signature) turned into a sender.
+    fn signal_without(field: [u8; 4]) -> Vec<u8> {
+        let mut message = signal(64);
+        let at = (16..message.len())
+            .step_by(8)
+            .find(|&at| message[at..].starts_with(&field))
+            .unwrap();
+        message[at..at + 4].copy_from_slice(&[7, 1, b's', 0]);
+        message
+    }
+
+    fn query(bus: &mut Bus) -> Result<Value> {
+        bus.property(dbus::MANAGER_OBJECT, SERVICE_INTERFACE, "MainPID")
+    }
+
+    #[test]
+    fn negotiate_and_begin_travel_in_one_write_before_agree_is_read() {
+        // SOCK_SEQPACKET keeps write boundaries: one record is one client write.
+        let (client, manager) = bus_pair(SocketType::SEQPACKET);
+        let server = std::thread::spawn(move || {
+            assert_eq!(receive(&manager), dbus::auth_request(0));
+            send(&manager, &ok(), SendFlags::empty()).unwrap();
+            // Nothing has answered NEGOTIATE_UNIX_FD yet: the whole pipelined
+            // request is already here, in a single record.
+            assert_eq!(receive(&manager), b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n");
+            send(&manager, dbus::AGREE_UNIX_FD, SendFlags::empty()).unwrap();
+            assert_eq!(receive(&manager)[1], 1, "the first call follows BEGIN");
+            // `Bus::call` reads the 16-byte header, then the rest. A SEQPACKET
+            // record longer than one read would be truncated, so send the
+            // reply as the two records the stream reader asks for.
+            let reply = main_pid(1);
+            send(&manager, &reply[..16], SendFlags::empty()).unwrap();
+            send(&manager, &reply[16..], SendFlags::empty()).unwrap();
+        });
+        let mut bus = Bus::authenticate(client, deadline()).unwrap();
+        assert_eq!(query(&mut bus).unwrap(), Value::U32(77));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_negotiation_never_reaches_running() {
+        let (client, manager) = bus_pair(SocketType::SEQPACKET);
+        let server = std::thread::spawn(move || {
+            receive(&manager);
+            send(&manager, &ok(), SendFlags::empty()).unwrap();
+            assert_eq!(receive(&manager), dbus::NEGOTIATE_AND_BEGIN);
+            send(&manager, b"ERROR\r\n", SendFlags::empty()).unwrap();
+        });
+        assert!(Bus::authenticate(client, deadline()).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unsolicited_signals_are_skipped_within_the_connection_budget() {
+        let (client, manager) = bus_pair(SocketType::STREAM);
+        let server = std::thread::spawn(move || {
+            receive(&manager);
+            send(&manager, &ok(), SendFlags::empty()).unwrap();
+            receive(&manager);
+            // AGREE_UNIX_FD and a first signal share one write, then 40 more
+            // signals (beyond any fixed cap of 16) precede the return.
+            let mut sent = [dbus::AGREE_UNIX_FD, &signal(64)].concat();
+            for _ in 0..40 {
+                sent.extend(signal(64));
+            }
+            sent.extend(main_pid(1));
+            send(&manager, &sent, SendFlags::empty()).unwrap();
+            manager
+        });
+        let mut bus = Bus::authenticate(client, deadline()).unwrap();
+        assert_eq!(query(&mut bus).unwrap(), Value::U32(77));
+        assert_eq!(bus.skipped, 41 * signal(64).len());
+        drop(server.join().unwrap());
+    }
+
+    fn bus_with(
+        replies: impl FnOnce() -> Vec<Vec<u8>> + Send + 'static,
+    ) -> (Bus, std::thread::JoinHandle<()>) {
+        let (client, manager) = bus_pair(SocketType::STREAM);
+        let server = std::thread::spawn(move || {
+            receive(&manager);
+            send(&manager, &ok(), SendFlags::empty()).unwrap();
+            receive(&manager);
+            send(&manager, dbus::AGREE_UNIX_FD, SendFlags::empty()).unwrap();
+            // The bus refuses partway; its close ends these writes with EPIPE.
+            for reply in replies() {
+                if send(&manager, &reply, SendFlags::NOSIGNAL).is_err() {
+                    break;
+                }
+            }
+        });
+        (Bus::authenticate(client, deadline()).unwrap(), server)
+    }
+
+    #[test]
+    fn exceeding_the_skip_budget_refuses_even_across_calls() {
+        let size = signal(60_000).len();
+        let within = dbus::SKIP_BUDGET / size;
+        let (mut bus, server) = bus_with(move || {
+            let mut replies = vec![signal(60_000); within];
+            replies.push(main_pid(1));
+            // One more signal exceeds the connection's budget before call 2's return.
+            replies.extend([signal(60_000), main_pid(2)]);
+            replies
+        });
+        assert_eq!(query(&mut bus).unwrap(), Value::U32(77));
+        assert_eq!(bus.skipped, within * size);
+        assert!(query(&mut bus).is_err());
+        drop(bus);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn errors_wrong_serials_signatures_and_malformed_messages_still_refuse() {
+        let mut malformed = main_pid(1);
+        malformed[0] = b'B';
+        let mut method_call = signal(64);
+        method_call[1] = 1;
+        let mut zero_serial = signal(64);
+        zero_serial[8..12].fill(0);
+        for (name, bad) in [
+            ("error", answer(3, 1, "", &[])),
+            ("wrong serial", main_pid(2)),
+            ("wrong signature", answer(2, 1, "u", &[77, 0, 0, 0])),
+            ("big-endian", malformed),
+            ("no path", signal_without([1, 1, b'o', 0])),
+            ("no interface", signal_without([2, 1, b's', 0])),
+            ("no member", signal_without([3, 1, b's', 0])),
+            ("method call", method_call),
+            ("zero serial", zero_serial),
+            ("body without a signature", unsigned_body()),
+        ] {
+            let (mut bus, server) = bus_with(move || vec![signal(64), bad, main_pid(1)]);
+            assert!(query(&mut bus).is_err(), "{name}");
+            drop(bus);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn signals_cannot_outlast_the_deadline() {
+        let (client, manager) = bus_pair(SocketType::STREAM);
+        let server = std::thread::spawn(move || {
+            receive(&manager);
+            send(&manager, &ok(), SendFlags::empty()).unwrap();
+            receive(&manager);
+            send(&manager, dbus::AGREE_UNIX_FD, SendFlags::empty()).unwrap();
+            receive(&manager);
+            // A trickle of signals and never a return.
+            while send(&manager, &signal(64), SendFlags::NOSIGNAL).is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let by = Instant::now() + Duration::from_millis(300);
+        let mut bus = Bus::authenticate(client, by).unwrap();
+        assert!(query(&mut bus).is_err());
+        assert!(Instant::now() >= by);
+        drop(bus);
+        server.join().unwrap();
+    }
 
     // Independent serialization of the ExecStart property, including the
     // four systemd timestamps and the process and exit fields.

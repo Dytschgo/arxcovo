@@ -1310,6 +1310,232 @@ impl<C: Clock> VmController<C> {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+impl<C: Clock> VmController<C> {
+    /// Record the verified installed golden: its template, sealed build, active golden
+    /// generation and both sealed artifacts, in one transaction under the normal gate,
+    /// headroom, disk policy and template limit. An existing template answers `Busy` and
+    /// writes nothing; the caller then accepts only an exactly identical record
+    /// ([`Self::installed_golden_is_recorded`]).
+    pub(crate) fn record_installed_sealed_golden(
+        &self,
+        golden: &crate::vm::linux_installed::GoldenPublication,
+    ) -> Result<Result<(), Refusal>> {
+        let Some(rows) = installed_golden_rows(golden) else {
+            return Ok(Err(Refusal::Invalid));
+        };
+        let template = &golden.template;
+        let closed = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
+        if closed.rejects_fresh() {
+            return Ok(Err(Refusal::Shutdown));
+        }
+        let result = self.store.transact(|db| {
+            if store::has_failed_clone_cleanup(db)? {
+                return Ok(Err(Refusal::Shutdown));
+            }
+            store::require_headroom(db)?;
+            let now = utc(self.clock.now())?;
+            if let Err(reason) = self.validate_disk(db, golden.capacity, template.disk)? {
+                return Ok(Err(reason));
+            }
+            if store::count(
+                db,
+                "SELECT (SELECT count(*) FROM vm_templates)
+                + (SELECT count(*) FROM vm_build_intents WHERE state<>'sealed')",
+                [],
+            )? >= 4
+            {
+                return Ok(Err(Refusal::TemplateLimit));
+            }
+            let written = db.execute(
+                "INSERT INTO vm_templates(id,guest,recipe_digest,disk_digest,vars_digest,bytes)
+                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING",
+                params![
+                    template.id,
+                    template.guest as i64,
+                    template.recipe_digest,
+                    template.disk_digest,
+                    template.vars_digest,
+                    template.disk.persistent()
+                ],
+            )?;
+            if written == 0 {
+                return Ok(Err(Refusal::Busy));
+            }
+            let build = nonzero_id()?;
+            db.execute(
+                "INSERT INTO vm_build_intents(
+                    id,operation_id,recipe_id,recipe_digest,staging_bytes,template_id,
+                    health_verified,state
+                 ) VALUES(?1,NULL,?2,?3,0,?4,1,'sealed')",
+                params![build, golden.recipe_id, template.recipe_digest, template.id],
+            )?;
+            db.execute(
+                "INSERT INTO vm_generations(id,build_id,vm_id,generation,active)
+                 VALUES(?1,?2,NULL,?3,1)",
+                params![golden.generation, build, rows.media_generation],
+            )?;
+            for ((slot, evidence), bytes) in [golden.slots.disk, golden.slots.vars]
+                .into_iter()
+                .zip(golden.evidence)
+                .zip(rows.bytes)
+            {
+                db.execute(
+                    "INSERT INTO vm_artifacts(
+                        generation_id,role,object_key,state,volume_id,directory_id,file_id,
+                        content_digest,bytes
+                     ) VALUES(?1,?2,?3,'sealed',?4,?5,?6,?7,?8)",
+                    params![
+                        golden.generation,
+                        slot.role,
+                        slot.key,
+                        evidence.identity.volume.to_be_bytes(),
+                        evidence.directory,
+                        evidence.identity.file,
+                        evidence.pin.sha256,
+                        bytes
+                    ],
+                )?;
+            }
+            let id = store::activity(db, "arxd", template.id, Action::SealTemplate, now)?;
+            store::finish(db, id, Status::Succeeded, now, None)?;
+            store::require_headroom(db)?;
+            Ok(Ok(()))
+        });
+        map_full(result)
+    }
+
+    /// Whether the sealed record equals `golden` in every column that
+    /// [`Self::record_installed_sealed_golden`] writes from it, in all four tables.
+    pub(crate) fn installed_golden_is_recorded(
+        &self,
+        golden: &crate::vm::linux_installed::GoldenPublication,
+    ) -> Result<bool> {
+        let Some(rows) = installed_golden_rows(golden) else {
+            return Ok(false);
+        };
+        let template = &golden.template;
+        self.store.read_only(|db| {
+            let record: bool = db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM vm_templates t
+                    JOIN vm_build_intents b ON b.template_id=t.id
+                    JOIN vm_generations g ON g.build_id=b.id
+                    WHERE t.id=?1 AND t.guest=?2 AND t.recipe_digest=?3
+                      AND t.disk_digest=?4 AND t.vars_digest=?5 AND t.bytes=?6
+                      AND b.recipe_id=?7 AND b.recipe_digest=?3 AND b.staging_bytes=0
+                      AND b.health_verified=1 AND b.state='sealed'
+                      AND g.id=?8 AND g.generation=?9 AND g.active=1)",
+                params![
+                    template.id,
+                    template.guest as i64,
+                    template.recipe_digest,
+                    template.disk_digest,
+                    template.vars_digest,
+                    template.disk.persistent(),
+                    golden.recipe_id,
+                    golden.generation,
+                    rows.media_generation
+                ],
+                |row| row.get(0),
+            )?;
+            let mut artifacts = 0;
+            for ((slot, evidence), bytes) in [golden.slots.disk, golden.slots.vars]
+                .into_iter()
+                .zip(golden.evidence)
+                .zip(rows.bytes)
+            {
+                artifacts += store::count(
+                    db,
+                    "SELECT count(*) FROM vm_artifacts
+                     WHERE generation_id=?1 AND role=?2 AND object_key=?3 AND state='sealed'
+                       AND volume_id=?4 AND directory_id=?5 AND file_id=?6
+                       AND content_digest=?7 AND bytes=?8",
+                    params![
+                        golden.generation,
+                        slot.role,
+                        slot.key,
+                        evidence.identity.volume.to_be_bytes(),
+                        evidence.directory,
+                        evidence.identity.file,
+                        evidence.pin.sha256,
+                        bytes
+                    ],
+                )?;
+            }
+            Ok(record && artifacts == 2)
+        })
+    }
+}
+
+/// Checked column values of one installed golden, or `None` when any field is
+/// empty, inconsistent or out of range.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+struct GoldenRows {
+    media_generation: i64,
+    bytes: [i64; 2],
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+fn installed_golden_rows(g: &crate::vm::linux_installed::GoldenPublication) -> Option<GoldenRows> {
+    let t = &g.template;
+    let [disk, vars] = g.evidence;
+    let recipe = g.recipe_id.as_bytes();
+    let valid = t.guest == crate::vm::Guest::UbuntuX86_64
+        && t.id != [0; 16]
+        && t.recipe_digest != [0; 32]
+        && t.disk.images > 0
+        && t.disk.staging == 0
+        && g.generation != [0; 16]
+        && (1..=64).contains(&recipe.len())
+        && recipe
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        && (g.slots.disk.role, g.slots.vars.role) == ("disk", "vars")
+        && g.slots.disk.generation == g.generation
+        && g.slots.vars.generation == g.generation
+        && g.slots.disk.key != [0; 16]
+        && g.slots.vars.key != [0; 16]
+        && g.slots.disk.key != g.slots.vars.key
+        && disk.pin.sha256 == t.disk_digest
+        && vars.pin.sha256 == t.vars_digest
+        && [disk, vars].iter().all(|e| {
+            e.pin.size > 0
+                && e.pin.sha256 != [0; 32]
+                && e.identity.file != [0; 16]
+                && e.directory != [0; 16]
+        })
+        && disk.identity != vars.identity;
+    if !valid {
+        return None;
+    }
+    Some(GoldenRows {
+        media_generation: i64::try_from(g.media_generation).ok().filter(|n| *n > 0)?,
+        bytes: [
+            i64::try_from(disk.pin.size).ok()?,
+            i64::try_from(vars.pin.size).ok()?,
+        ],
+    })
+}
+
 #[derive(Debug)]
 struct InstalledAuthAbort(Refusal);
 

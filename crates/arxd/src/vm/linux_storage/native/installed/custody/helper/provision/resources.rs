@@ -105,17 +105,17 @@ impl Host for Storage {
             let writer = systemd::unit(&scope.unit, by)?;
             // Only the writer manager authenticates a failed predecessor.
             // Here independently require drained kernel resources.
-            ensure!(
-                writer.inactive() || (writer.failed() && writer.drained()),
-                UNCONFIRMED
-            );
+            ensure!(writer.settled(), UNCONFIRMED);
             for bound in [false, true] {
                 let name = observer_name(id, bound);
-                let unit = systemd::unit(&name, by)?;
-                if !unit.inactive() {
-                    systemd::stop(&name, by)?;
-                    ensure!(systemd::unit(&name, by)?.inactive(), UNCONFIRMED);
-                }
+                // An observer that refused on its way out stays failed until its next
+                // start. That is as settled as inactive once it is drained.
+                systemd::require_ended(
+                    &systemd::unit(&name, by)?,
+                    systemd::Unit::settled,
+                    || systemd::request_stop(&name, by),
+                    || systemd::unit(&name, by),
+                )?;
             }
         }
         Ok(())
@@ -187,6 +187,7 @@ impl Host for Storage {
             move || inventory.subjects().map_err(|_| UNKNOWN),
         )
         .map_err(|_| UNCONFIRMED)?
+        .with_cache(self.trim_cache.clone())
         .for_supervisor(Arc::clone(self.reader.get().ok_or(UNCONFIRMED)?));
         Ok(KernelVolume {
             workspace: self.workspace.as_fd(),

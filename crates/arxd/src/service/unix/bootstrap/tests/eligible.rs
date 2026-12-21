@@ -9,6 +9,8 @@ struct Seam {
     main: Pid,
     deny_monitor: bool,
     fail_slot: bool,
+    /// How long the P0 eligibility probe takes.
+    probe: std::time::Duration,
     events: Arc<Mutex<(Vec<String>, Option<Pid>)>>,
     written: Arc<Mutex<Vec<(Pid, CapabilitySets)>>>,
 }
@@ -19,6 +21,7 @@ impl Seam {
             main: gettid(),
             deny_monitor,
             fail_slot: false,
+            probe: std::time::Duration::ZERO,
             events: Arc::default(),
             written: Arc::default(),
         }
@@ -103,6 +106,7 @@ impl Entry for Seam {
         ExitCode::Clean
     }
     fn launch_eligible(&self) -> bool {
+        std::thread::sleep(self.probe);
         true
     }
     fn arm_main_monitor(&self) -> bool {
@@ -151,6 +155,21 @@ fn an_eligible_main_keeps_p8_never_e8_and_serves_the_slot_instead_of_joining() {
             "main:set Ec1 Pc1",
             "main:served",
         ]
+    );
+}
+
+#[test]
+fn a_probe_that_uses_the_whole_handoff_budget_does_not_expire_the_handoff() {
+    // The probe alone outlasts the ordinary five-second handoff deadline.
+    let mut entry = Seam::new(false);
+    entry.probe = TIMEOUT + std::time::Duration::from_millis(100);
+    assert_eq!(
+        handoff(SERVICE_MASK, verified(), entry.clone()).unwrap(),
+        ExitCode::Clean
+    );
+    assert_eq!(
+        entry.events().last().map(String::as_str),
+        Some("main:served")
     );
 }
 

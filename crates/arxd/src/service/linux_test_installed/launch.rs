@@ -31,14 +31,14 @@ use crate::{
         },
         launch_uapi::{CellKind, SealedCell},
         linux_test_installed::peer::{
-            Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
+            Churn, Latch, PeerSeen, ROSTER_MAX, Sender, bracketed_roster, check_actor_peer,
             generation::{self, GenerationWriter},
             lock_until,
             registered::{
                 MANAGER_BUDGET, PairAuthority, PairFacts, PhaseTwo, manager_confirm,
                 manager_cutoff, socket_live,
             },
-            supervisor_pins, supervisor_task, unit_cgroup,
+            retry_churn, supervisor_pins, supervisor_task, unit_cgroup, vanished,
             wire::peer_credentials,
         },
         owner_agreement::{ArxdUnitQuery, ExpectedUnit, QueryRole},
@@ -64,6 +64,7 @@ use rustix::{
     process::{PidfdFlags, getpid, pidfd_open},
 };
 use std::{
+    collections::BTreeSet,
     ffi::CString,
     fs::File,
     io::Read,
@@ -557,6 +558,45 @@ fn dev_ino(fd: impl AsFd) -> Result<(u64, u64)> {
     Ok((st.st_dev, st.st_ino))
 }
 
+/// `pid` is the only process of its cgroup v2 leaf. The leaf is a plain `domain`, where the
+/// kernel lists every thread under a process of the same `cgroup.procs`, and that file names
+/// exactly `pid` both before and after the thread roster was read. `single_thread` also
+/// requires `pid` to be the only thread; otherwise the roster is 1 to [`ROSTER_MAX`] unique
+/// canonical thread IDs that include `pid`.
+fn leaf_exclusive(
+    kind: &[u8],
+    procs_before: &[u8],
+    threads: &[u8],
+    procs_after: &[u8],
+    pid: u32,
+    single_thread: bool,
+) -> Result<()> {
+    ensure!(kind == b"domain\n", "actor leaf type");
+    let alone = format!("{pid}\n");
+    ensure!(
+        pid != 0 && procs_before == alone.as_bytes() && procs_after == alone.as_bytes(),
+        "actor leaf exclusivity"
+    );
+    if single_thread {
+        ensure!(threads == alone.as_bytes(), "actor leaf single thread");
+        return Ok(());
+    }
+    let roster = std::str::from_utf8(threads)?
+        .strip_suffix('\n')
+        .context("actor leaf thread roster")?;
+    let mut tids = BTreeSet::new();
+    for line in roster.split('\n') {
+        ensure!(
+            line.bytes().all(|b| b.is_ascii_digit()) && !line.starts_with('0'),
+            "actor leaf thread ID"
+        );
+        ensure!(tids.insert(line.parse::<u32>()?), "actor leaf thread twice");
+        ensure!(tids.len() <= ROSTER_MAX, "actor leaf thread bound");
+    }
+    ensure!(tids.contains(&pid), "actor leaf main thread");
+    Ok(())
+}
+
 fn proc_text(path: &str) -> Result<String> {
     let mut text = String::new();
     File::open(path)?.take(8193).read_to_string(&mut text)?;
@@ -724,19 +764,43 @@ impl Registration {
         }
     }
 
-    /// The child is the only process and thread of the leaf, and still the birth task.
-    fn exclusive(&self) -> Result<()> {
+    /// The child is the only process of the leaf, and still the birth task. With
+    /// `single_thread` (every check until registration completes) it is also the leaf's only
+    /// thread; afterwards the actor's own bounded threads are allowed ([`leaf_exclusive`]).
+    fn exclusive(&self, single_thread: bool) -> Result<()> {
         let process = self.process().context("actor leaf custody")?;
-        let pid = format!("{}\n", self.child.pid().as_raw_nonzero());
-        for file in ["cgroup.procs", "cgroup.threads"] {
-            ensure!(
-                KernelTree.read(process, file)? == pid.as_bytes(),
-                "actor leaf exclusivity"
-            );
-        }
+        let read = |file| KernelTree.read(process, file);
+        // The process roster is read on both sides of the thread roster, in this order.
+        let kind = read("cgroup.type")?;
+        let before = read("cgroup.procs")?;
+        let threads = read("cgroup.threads")?;
+        let after = read("cgroup.procs")?;
+        let pid = self.child.pid().as_raw_nonzero().get().cast_unsigned();
+        leaf_exclusive(&kind, &before, &threads, &after, pid, single_thread)?;
         ensure!(
             net::pidfd_live(self.child.pidfd()) && net::pidfd_live(&self.peer),
             "birth task lost"
+        );
+        Ok(())
+    }
+
+    /// The registered pair's side census, with [`Self::exclusive`]'s thread rule.
+    fn census_with(&self, single_thread: bool) -> Result<()> {
+        match &self.leaf {
+            Custody::Delegated(leaf) => leaf
+                .verify(&KernelTree)
+                .map_err(|r| anyhow::anyhow!("delegated leaf: {r:?}"))?,
+            _ => bail!("registered pair custody"),
+        }
+        self.exclusive(single_thread)?;
+        ensure!(self.monitors_live(), "exec monitor invalidated");
+        ensure!(
+            self.generation.as_ref().context("generation")?.live(),
+            "generation not live"
+        );
+        ensure!(
+            net::is_unix_seqpacket(&self.connection),
+            "registration channel"
         );
         Ok(())
     }
@@ -965,7 +1029,7 @@ impl Side for Registration {
                 .map_err(|r| anyhow::anyhow!("actor leaf at {point:?}: {r:?}"))?,
             _ => bail!("actor leaf custody at {point:?}"),
         }
-        self.exclusive()?;
+        self.exclusive(true)?;
         // The supervisor never sits in the actor leaf.
         let own = proc_text("/proc/self/cgroup")?;
         ensure!(
@@ -1009,29 +1073,16 @@ impl Side for Registration {
     }
 
     fn final_check(&mut self, deadline_ms: u64) -> Result<()> {
-        self.census()?;
+        // Still before completion: the actor starts its first thread only after it answered
+        // record 10, which the supervisor sends over the pair this check returns.
+        self.census_with(true)?;
         ensure!(monotonic_ms()? < deadline_ms, "registration deadline");
         Ok(())
     }
 
+    /// Every census of the completed pair: the registered actor runs its own threads.
     fn census(&mut self) -> Result<()> {
-        match &self.leaf {
-            Custody::Delegated(leaf) => leaf
-                .verify(&KernelTree)
-                .map_err(|r| anyhow::anyhow!("delegated leaf: {r:?}"))?,
-            _ => bail!("registered pair custody"),
-        }
-        self.exclusive()?;
-        ensure!(self.monitors_live(), "exec monitor invalidated");
-        ensure!(
-            self.generation.as_ref().context("generation")?.live(),
-            "generation not live"
-        );
-        ensure!(
-            net::is_unix_seqpacket(&self.connection),
-            "registration channel"
-        );
-        Ok(())
+        self.census_with(false)
     }
 
     /// Revokes the generation first (latch `Closing`, bounded drain, `Retired`), fencing by
@@ -1092,6 +1143,37 @@ pub(super) fn register_launch(
     // From here the registration's own guard (accept) and refusal (register) reap the
     // child and retire both names.
     registration::register(Registration::accept(custody, listener, born)?)
+}
+
+/// One supervisor census inside a stable eligibility bracket, retried only on transient
+/// churn (`retry_churn`): a non-main task whose procfs entry vanished mid-census, or a roster
+/// that changed between its two reads. A side census, task, missing-main or placement
+/// refusal returns at once, and an accepted attempt ran every check over one stable roster.
+fn supervisor_census(
+    main: u32,
+    mut side: impl FnMut() -> Result<()>,
+    mut roster: impl FnMut() -> Result<Vec<u32>>,
+    mut task: impl FnMut(u32) -> Result<()>,
+    mut placement: impl FnMut() -> Result<String>,
+    unit: &str,
+) -> Result<()> {
+    retry_churn(|| {
+        side()?;
+        bracketed_roster(main, &mut roster, |tid| {
+            task(tid).map_err(|error| {
+                if tid != main && vanished(&error) {
+                    Churn("supervisor task exited during the census").into()
+                } else {
+                    error
+                }
+            })
+        })?;
+        ensure!(
+            placement()? == format!("0::{unit}/supervisor\n"),
+            "supervisor placement"
+        );
+        Ok(())
+    })
 }
 
 /// This process's own task IDs, from procfs only.
@@ -1230,25 +1312,25 @@ impl LivePair {
         let main = read.main();
         let unit = expected.control_group.as_str();
         let checked = eligibility::bracket(Some(read), |state| {
-            pair.side()?;
-            let tids = bracketed_roster(own_task_ids, |tid| {
-                let status = proc_text(&format!("/proc/self/task/{tid}/status"))?;
-                let profile = supervisor_status(&status)
-                    || (may_hold_setpcap(state, tid, main) && eligible_main_status(&status));
-                supervisor_task(
-                    &status,
-                    &proc_text(&format!("/proc/self/task/{tid}/cgroup"))?,
-                    profile,
-                    (pins.0.as_str(), pins.1),
-                    unit,
-                )
-            })?;
-            ensure!(tids.contains(&main), "missing pinned supervisor main");
-            ensure!(
-                proc_text("/proc/self/cgroup")? == format!("0::{unit}/supervisor\n"),
-                "supervisor placement"
-            );
-            Ok(())
+            supervisor_census(
+                main,
+                || pair.side().map(drop),
+                own_task_ids,
+                |tid| {
+                    let status = proc_text(&format!("/proc/self/task/{tid}/status"))?;
+                    let profile = supervisor_status(&status)
+                        || (may_hold_setpcap(state, tid, main) && eligible_main_status(&status));
+                    supervisor_task(
+                        &status,
+                        &proc_text(&format!("/proc/self/task/{tid}/cgroup"))?,
+                        profile,
+                        (pins.0.as_str(), pins.1),
+                        unit,
+                    )
+                },
+                || proc_text("/proc/self/cgroup"),
+                unit,
+            )
         });
         if checked.is_err() {
             pair.invalidate();
@@ -1522,6 +1604,238 @@ impl Drop for LivePair {
         if let Err(error) = self.retire() {
             eprintln!("arxd: registered pair cleanup incomplete: {error:#}");
         }
+    }
+}
+
+#[test]
+fn the_supervisor_census_retries_churn_but_never_a_refusal() {
+    const UNIT: &str = "/system.slice/arxd.service";
+    let placed = || -> Result<String> { Ok(format!("0::{UNIT}/supervisor\n")) };
+    let gone = |raw| -> anyhow::Error { std::io::Error::from_raw_os_error(raw).into() };
+    // A task appears between the reads, then a non-main task vanishes, then a stable census.
+    for raw in [libc::ENOENT, libc::ESRCH] {
+        let (mut rosters, mut sides, mut first) = (0, 0, true);
+        supervisor_census(
+            10,
+            || {
+                sides += 1;
+                Ok(())
+            },
+            || {
+                rosters += 1;
+                Ok(if rosters == 1 {
+                    vec![10, 11]
+                } else {
+                    vec![10, 11, 12]
+                })
+            },
+            |tid| {
+                if tid == 12 && std::mem::take(&mut first) {
+                    return Err(gone(raw));
+                }
+                Ok(())
+            },
+            placed,
+            UNIT,
+        )
+        .unwrap();
+        assert_eq!((rosters, sides), (2 + 1 + 2, 3), "three whole attempts");
+    }
+    // A refused supervisor task stops attempt 1 even while the roster keeps churning.
+    let (mut rosters, mut tasks) = (0, 0);
+    let refused = supervisor_census(
+        10,
+        || Ok(()),
+        || {
+            rosters += 1;
+            Ok(if rosters % 2 == 1 {
+                vec![10, 11]
+            } else {
+                vec![10, 11, 12]
+            })
+        },
+        |tid| {
+            tasks += 1;
+            if tid == 11 {
+                supervisor_task("", "", false, ("", 1), UNIT)
+            } else {
+                Ok(())
+            }
+        },
+        placed,
+        UNIT,
+    );
+    assert!(refused.unwrap_err().downcast_ref::<Churn>().is_none());
+    assert_eq!((rosters, tasks), (1, 2), "no retry");
+    // Neither a side refusal, a vanished main, a missing main nor a foreign placement retries.
+    let mut rosters = 0;
+    let mut census = |side: bool, tids: Vec<u32>, main_gone: bool, placement: &str| {
+        rosters = 0;
+        let placement = placement.to_owned();
+        supervisor_census(
+            10,
+            || if side { Ok(()) } else { bail!("pair side") },
+            || {
+                rosters += 1;
+                Ok(tids.clone())
+            },
+            |tid| {
+                if main_gone && tid == 10 {
+                    Err(gone(libc::ESRCH))
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(placement.clone()),
+            UNIT,
+        )
+        .map(|()| rosters)
+        .map_err(|error| (error, rosters))
+    };
+    let ok = format!("0::{UNIT}/supervisor\n");
+    assert_eq!(census(true, vec![10, 11], false, &ok).unwrap(), 2);
+    assert_eq!(census(false, vec![10, 11], false, &ok).unwrap_err().1, 0);
+    assert_eq!(census(true, vec![10, 11], true, &ok).unwrap_err().1, 1);
+    assert_eq!(census(true, vec![11, 12], false, &ok).unwrap_err().1, 1);
+    let foreign = format!("0::{UNIT}/actor\n");
+    assert_eq!(
+        census(true, vec![10, 11], false, &foreign).unwrap_err().1,
+        2
+    );
+    // A main task gone from the second read is no churn, whatever else changed.
+    let mut rosters = 0;
+    let refused = supervisor_census(
+        10,
+        || Ok(()),
+        || {
+            rosters += 1;
+            Ok(if rosters == 2 {
+                vec![11, 12]
+            } else {
+                vec![10, 11]
+            })
+        },
+        |_| Ok(()),
+        placed,
+        UNIT,
+    );
+    assert!(refused.unwrap_err().downcast_ref::<Churn>().is_none());
+    assert_eq!(rosters, 2, "no retry");
+    // Persistent churn fails closed after eight whole attempts.
+    let mut rosters = 0;
+    let churn = supervisor_census(
+        10,
+        || Ok(()),
+        || {
+            rosters += 1;
+            Ok(if rosters % 2 == 1 {
+                vec![10]
+            } else {
+                vec![10, 11]
+            })
+        },
+        |_| Ok(()),
+        placed,
+        UNIT,
+    );
+    assert!(churn.unwrap_err().downcast_ref::<Churn>().is_some());
+    assert_eq!(rosters, 2 * 8);
+}
+
+/// Every refusal the process half of [`leaf_exclusive`] must make, whatever the thread rule.
+#[cfg(test)]
+fn refuses_every_foreign_process(threads: &[u8], single_thread: bool) {
+    const ALONE: &[u8] = b"4242\n";
+    let check = |kind: &[u8], before: &[u8], after: &[u8]| {
+        leaf_exclusive(kind, before, threads, after, 4242, single_thread)
+    };
+    check(b"domain\n", ALONE, ALONE).unwrap();
+    for kind in [
+        &b"threaded\n"[..],
+        b"domain threaded\n",
+        b"domain invalid\n",
+        b"domain",
+        b"",
+    ] {
+        assert!(check(kind, ALONE, ALONE).is_err(), "{kind:?}");
+    }
+    for procs in [
+        &b"4242\n4243\n"[..],
+        b"4243\n4242\n",
+        b"4242\n4242\n",
+        b"4243\n",
+        b"4242",
+        b"04242\n",
+        b"",
+    ] {
+        assert!(
+            check(b"domain\n", procs, ALONE).is_err(),
+            "before {procs:?}"
+        );
+        assert!(check(b"domain\n", ALONE, procs).is_err(), "after {procs:?}");
+    }
+}
+
+#[test]
+fn until_registration_completes_the_actor_is_one_process_with_one_thread() {
+    refuses_every_foreign_process(b"4242\n", true);
+    for threads in [
+        &b"4242\n4243\n"[..],
+        b"4243\n4242\n",
+        b"4242\n4242\n",
+        b"4243\n",
+        b"4242",
+        b"04242\n",
+        b"+4242\n",
+        b" 4242\n",
+        b"4242 \n",
+        b"4242\n\n",
+        b"\n",
+        b"",
+    ] {
+        assert!(
+            leaf_exclusive(b"domain\n", b"4242\n", threads, b"4242\n", 4242, true).is_err(),
+            "{threads:?}"
+        );
+    }
+}
+
+#[test]
+fn a_registered_actor_may_run_bounded_threads_but_never_a_second_process() {
+    let check =
+        |threads: &[u8]| leaf_exclusive(b"domain\n", b"4242\n", threads, b"4242\n", 4242, false);
+    // The main thread and two workers, in the kernel's unspecified order.
+    refuses_every_foreign_process(b"4242\n4250\n4251\n", false);
+    for threads in [&b"4242\n"[..], b"4251\n4242\n4250\n", b"4294967295\n4242\n"] {
+        check(threads).unwrap();
+    }
+    let roster = |count: u32| {
+        let tids: Vec<String> = (4242..4242 + count).map(|tid| tid.to_string()).collect();
+        tids.join("\n") + "\n"
+    };
+    let bound = u32::try_from(ROSTER_MAX).unwrap();
+    check(roster(bound).as_bytes()).unwrap();
+    assert!(check(roster(bound + 1).as_bytes()).is_err());
+    for threads in [
+        &b"4250\n4251\n"[..],
+        b"4242\n4250\n4250\n",
+        b"4242\n4242\n",
+        b"4242\n0\n",
+        b"4242\n04250\n",
+        b"4242\n+4250\n",
+        b"4242\n-4250\n",
+        b"4242\n 4250\n",
+        b"4242\n4250 \n",
+        b"4242\n4250\r\n",
+        b"4242\n\n4250\n",
+        b"4242\n4250",
+        b"4242\n4294967296\n",
+        b"4242\nworker\n",
+        b"4242\n\xff\n",
+        b"\n",
+        b"",
+    ] {
+        assert!(check(threads).is_err(), "{threads:?}");
     }
 }
 

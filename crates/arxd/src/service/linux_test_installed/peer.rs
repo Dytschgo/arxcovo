@@ -563,13 +563,16 @@ pub(crate) fn unit_cgroup(own: &str, leaf: &str) -> Option<String> {
 pub(crate) const ROSTER_MAX: usize = 64;
 
 /// One bracketed self-census: the task roster is read, every task is read and checked, and
-/// the roster read again must be the same nonempty bounded set. The TIDs are kept and
+/// the roster read again must be the same bounded set. Both reads must list `main`, the
+/// thread-group leader, so its absence is never mistaken for churn. The TIDs are kept and
 /// returned; a task that appears, exits or is replaced in between refuses.
 ///
 /// # Errors
 ///
-/// An unreadable, empty, oversized or changed roster, or any refused task.
+/// An unreadable, oversized or changed roster, one without `main`, or any refused task.
+/// Only a changed roster is [`Churn`].
 pub(crate) fn bracketed_roster(
+    main: u32,
     mut roster: impl FnMut() -> anyhow::Result<Vec<u32>>,
     mut task: impl FnMut(u32) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<u32>> {
@@ -578,17 +581,66 @@ pub(crate) fn bracketed_roster(
         tids.sort_unstable();
         tids.dedup();
         anyhow::ensure!(
-            !tids.is_empty() && tids.len() <= ROSTER_MAX && !tids.contains(&0),
+            tids.len() <= ROSTER_MAX && !tids.contains(&0),
             "task roster bound"
         );
+        anyhow::ensure!(tids.contains(&main), "task roster lacks its main thread");
         Ok(tids)
     };
     let before = read()?;
     for tid in &before {
         task(*tid)?;
     }
-    anyhow::ensure!(read()? == before, "task roster changed during the census");
+    if read()? != before {
+        return Err(Churn("task roster changed during the census").into());
+    }
     Ok(before)
+}
+
+/// Transient task churn seen by one roster census: a non-main task that exited mid-census,
+/// or a roster that changed between its two reads. Only [`retry_churn`] ever retries it;
+/// [`bracketed_roster`] itself still refuses it at once.
+#[derive(Debug)]
+pub(crate) struct Churn(pub(crate) &'static str);
+
+impl std::fmt::Display for Churn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Churn {}
+
+/// Whole census attempts before persistent churn fails closed.
+#[cfg(target_os = "linux")]
+pub(crate) const CHURN_ATTEMPTS: u32 = 8;
+#[cfg(target_os = "linux")]
+const CHURN_PAUSE: Duration = Duration::from_millis(2);
+
+/// Runs one whole `census` up to [`CHURN_ATTEMPTS`] times, pausing [`CHURN_PAUSE`] after
+/// each attempt that failed only with [`Churn`]. Every other error, and the last attempt's
+/// churn, returns at once, so an accepted result is always one complete census.
+#[cfg(target_os = "linux")]
+pub(crate) fn retry_churn<T>(mut census: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut attempt = 1;
+    loop {
+        match census() {
+            Err(error) if attempt < CHURN_ATTEMPTS && error.downcast_ref::<Churn>().is_some() => {
+                attempt += 1;
+                std::thread::sleep(CHURN_PAUSE);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// `error` is a procfs entry whose task is gone: `ENOENT` at the open, or `ESRCH` when the
+/// task exits between the open and the read.
+#[cfg(target_os = "linux")]
+pub(crate) fn vanished(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    })
 }
 
 fn status_field<'a>(status: &'a str, key: &str) -> Option<&'a str> {

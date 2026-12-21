@@ -29,7 +29,11 @@ use std::{
 };
 
 const EXE: &str = "/usr/local/libexec/arxcovo/arxd";
+/// ADR 0104: each connect has one second for the socket and PID 1's answers.
+const WINDOW: Duration = Duration::from_secs(1);
 type Pin = ([u8; 32], u64);
+/// `(dev, ino, ctime, ctime_nsec, len)` of a name, without following it.
+type Stamp = (u64, u64, i64, i64, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Endpoint {
@@ -126,6 +130,18 @@ struct Image {
     identity: (u64, u64),
     changed: u64,
     digest: [u8; 32],
+    /// The name's stamp while it was hashed.
+    stamp: Stamp,
+}
+
+fn stamp_of(m: &std::fs::Metadata) -> Stamp {
+    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
+}
+
+/// The stamp `path` names now. Equal to an [`Image`]'s stamp, the name still is
+/// the file that was hashed, unchanged since.
+fn stamp(path: &str) -> Result<Stamp> {
+    Ok(stamp_of(&std::fs::symlink_metadata(path)?))
 }
 
 fn installed(path: &str, by: Instant) -> Result<Image> {
@@ -158,10 +174,9 @@ fn installed(path: &str, by: Instant) -> Result<Image> {
         hasher.update(&buffer[..n]);
         left -= u64::try_from(n)?;
     }
-    let after = std::fs::symlink_metadata(path)?;
-    let stamp = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len());
+    let named = stamp(path)?;
     ensure!(
-        stamp(&before) == stamp(&after) && Instant::now() < by,
+        stamp_of(&before) == named && Instant::now() < by,
         UNCONFIRMED
     );
     let micros =
@@ -171,6 +186,7 @@ fn installed(path: &str, by: Instant) -> Result<Image> {
         changed: micros(before.ctime(), before.ctime_nsec())?
             .max(micros(before.mtime(), before.mtime_nsec())?),
         digest: hasher.finalize().into(),
+        stamp: named,
     })
 }
 
@@ -208,13 +224,45 @@ pub(super) struct Connection {
 
 impl Connection {
     pub(super) fn open(endpoint: Endpoint, pin: Option<Pin>, cutoff: Instant) -> Result<Self> {
-        let by = cutoff.min(Instant::now() + Duration::from_secs(1));
-        let socket = path::Tree::installed()?.connect(endpoint, by)?;
-        let peer = connected(&socket, (0, 0))?;
+        Self::open_with(
+            endpoint,
+            pin,
+            cutoff,
+            [EXE, &Unit::Manager(endpoint).fragment()],
+            installed,
+            |by| {
+                let socket = path::Tree::installed()?.connect(endpoint, by)?;
+                let peer = connected(&socket, (0, 0))?;
+                Ok((socket, peer))
+            },
+            bus::observe,
+        )
+    }
+
+    /// Hash the installed image and unit fragment under the caller's `cutoff`,
+    /// then open the one-second [`WINDOW`] for the socket and PID 1's answers.
+    /// Before the window closes both names must still carry the stamps they
+    /// had while hashed, so a swapped file refuses without a second read.
+    fn open_with(
+        endpoint: Endpoint,
+        pin: Option<Pin>,
+        cutoff: Instant,
+        [exe, fragment]: [&str; 2],
+        read: impl Fn(&str, Instant) -> Result<Image>,
+        connect: impl FnOnce(Instant) -> Result<(OwnedFd, LivePeer)>,
+        observe: impl FnOnce(&OwnedFd, Unit, Instant) -> Result<Facts>,
+    ) -> Result<Self> {
+        let image = read(exe, cutoff)?;
+        let definition = read(fragment, cutoff)?;
+        let by = cutoff.min(Instant::now() + WINDOW);
+        let (socket, peer) = connect(by)?;
         let start = ticks(&peer)?;
         let unit = Unit::Manager(endpoint);
-        let facts = bus::observe(&peer.pidfd, unit, by)?;
-        let image = installed(EXE, by)?;
+        let facts = observe(&peer.pidfd, unit, by)?;
+        ensure!(
+            stamp(exe)? == image.stamp && stamp(fragment)? == definition.stamp,
+            UNCONFIRMED
+        );
         let connection = Self {
             socket,
             peer,
@@ -223,12 +271,7 @@ impl Connection {
             invocation: facts.invocation,
             image,
         };
-        connection.confirm(
-            &facts,
-            &image,
-            installed(&unit.fragment(), by)?.changed,
-            pin,
-        )?;
+        connection.confirm(&facts, &image, definition.changed, pin)?;
         ensure!(Instant::now() < by, UNCONFIRMED);
         Ok(connection)
     }

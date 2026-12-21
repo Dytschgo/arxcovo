@@ -165,10 +165,24 @@ fn requires_the_first_mainline_release_with_paused_status() {
         Some("5.18.0-"),
         Some("5.18.0-arch 1"),
         Some("4294967296.18.0"),
+        Some("6.18.0+"),
+        Some("6.18.0+rc1"),
+        Some("6.18.0-rc1+deb13"),
+        Some("6.18.15+deb13 amd64"),
+        Some("6.18+deb13-amd64"),
     ] {
         assert!(balance(release, || panic!("must refuse before sysfs read")) == Balance::Unknown);
     }
     assert!(balance(Some("5.18.0"), || Ok(b"none\n".to_vec())) == Balance::Idle);
+    // Arch and Debian distribution kernels carry their suffix after '-' or '+'.
+    for (release, version) in [
+        ("6.18.15+deb13-amd64", (6, 18, 15)),
+        ("6.18.0-arch1-1", (6, 18, 0)),
+        ("6.18.0-1-amd64", (6, 18, 0)),
+    ] {
+        assert_eq!(release_version(release), Some(version), "{release}");
+        assert!(balance(Some(release), || Ok(b"none\n".to_vec())) == Balance::Idle);
+    }
     assert_eq!(
         fsid_name(PIN.fsid).to_bytes(),
         b"abababab-abab-abab-abab-abababababab"

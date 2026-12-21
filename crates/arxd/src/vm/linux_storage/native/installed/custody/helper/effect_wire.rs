@@ -559,6 +559,17 @@ impl Context<'_> {
     }
 }
 
+/// Below the 5 s wire lease, so rounding on either clock stays inside it.
+const WIRE_STEP: Duration = Duration::from_millis(4_950);
+
+/// The deadline of one wire step inside a workflow that ends at `by`.
+/// It never outlives the workflow, and an expired workflow gets no step.
+pub(in super::super) fn wire_step_deadline(by: Instant) -> Result<Instant> {
+    let now = Instant::now();
+    ensure!(now < by, UNCONFIRMED);
+    Ok(by.min(now + WIRE_STEP))
+}
+
 pub(in super::super) fn deadline(by: Instant) -> Result<u64> {
     // Sample the wire clock first. Time spent between samples shortens the lease.
     encode_deadline(by, monotonic_ms()?, Instant::now())
@@ -616,6 +627,22 @@ mod tests {
         };
         assert_eq!(encode(1000, 1_000_800), 1499);
         assert_eq!(encode(1001, 1_001_200), 1500);
+    }
+
+    #[test]
+    fn wire_step_never_outlives_its_workflow_or_the_wire_lease() {
+        assert!(wire_step_deadline(Instant::now()).is_err());
+
+        let near = Instant::now() + Duration::from_secs(4);
+        assert_eq!(wire_step_deadline(near).unwrap(), near);
+
+        let far = Instant::now() + Duration::from_secs(20);
+        assert!(deadline(far).is_err());
+        let before = Instant::now();
+        let step = wire_step_deadline(far).unwrap();
+        assert!(before + WIRE_STEP <= step && step <= Instant::now() + WIRE_STEP);
+        let left = remaining(deadline(step).unwrap()).unwrap();
+        assert!((1..=5_000).contains(&left.as_millis()));
     }
 
     #[test]

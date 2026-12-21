@@ -20,11 +20,15 @@ use anyhow::{Result, ensure};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs,
-    net::{AddressFamily, SocketType, sockopt},
+    net::{
+        AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SocketType, recvmsg, sockopt,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
+    io::IoSliceMut,
+    mem::MaybeUninit,
     os::{fd::AsFd, unix::net::UnixDatagram},
     time::Instant,
 };
@@ -144,23 +148,65 @@ fn run() -> Result<()> {
         )?;
     }
     drop(secret);
-    loop {
-        // EOF, revocation, peer loss or any unexpected traffic retires the
-        // observer before processing another datagram.
-        let mut ready = [
-            PollFd::new(&control.socket, PollFlags::IN),
-            PollFd::new(&endpoint, PollFlags::IN),
-        ];
-        ensure!(
-            poll(&mut ready, None)? == 1
-                && ready[0].revents().is_empty()
-                && ready[1].revents() == PollFlags::IN,
-            UNCONFIRMED
-        );
+    while next(&control.socket, &endpoint)? == Next::Serve {
         control.peer.check()?;
         ensure!(current_writer()? == credentials, UNCONFIRMED);
         endpoint.serve_one(Instant::now() + TIMEOUT)?;
     }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// The manager closed its control end: retire with success, so the unit ends inactive.
+    Retire,
+    /// One quota request is ready and the control end is silent.
+    Serve,
+}
+
+/// Waits for the observer's next step. The control end is judged first, so its close,
+/// revocation or any unexpected traffic retires the observer before another datagram is
+/// served. Only a clean close with no record left is a normal end; all else refuses.
+fn next(control: &impl AsFd, endpoint: &impl AsFd) -> Result<Next> {
+    let mut ready = [
+        PollFd::new(control, PollFlags::IN),
+        PollFd::new(endpoint, PollFlags::IN),
+    ];
+    let count = poll(&mut ready, None)?;
+    let closed = ready[0].revents();
+    if closed.is_empty() {
+        ensure!(
+            count == 1 && ready[1].revents() == PollFlags::IN,
+            UNCONFIRMED
+        );
+        return Ok(Next::Serve);
+    }
+    ensure!(
+        closed.contains(PollFlags::HUP) && !closed.intersects(PollFlags::ERR | PollFlags::NVAL),
+        UNCONFIRMED
+    );
+    ensure!(ended(control)?, UNCONFIRMED);
+    Ok(Next::Retire)
+}
+
+/// The closed control end has no record left. An empty record also reads as zero bytes,
+/// but with `SO_PASSCRED` (set by `manager::root_peer`, checked here) every record carries
+/// its sender's credentials. Only the end of the stream carries no control message.
+fn ended(control: &impl AsFd) -> Result<bool> {
+    ensure!(sockopt::socket_passcred(control)?, UNCONFIRMED);
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1), ScmRights(1))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let received = recvmsg(
+        control,
+        &mut [IoSliceMut::new(&mut [0; 1])],
+        &mut ancillary,
+        RecvFlags::DONTWAIT | RecvFlags::TRUNC | RecvFlags::CMSG_CLOEXEC,
+    )?;
+    Ok(received.bytes == 0
+        && !received
+            .flags
+            .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
+        && ancillary.drain().next().is_none())
 }
 
 #[cfg(test)]
@@ -174,6 +220,69 @@ mod tests {
             observer_entry(&["linux-test-quota-observer".into(), "--gid=42".into()]),
             Some(2)
         );
+    }
+
+    #[test]
+    fn only_a_clean_control_close_retires_the_observer_with_success() -> Result<()> {
+        use rustix::net::{SendFlags, SocketFlags, send, socketpair};
+        let control = || -> Result<_> {
+            let (manager, held) = socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )?;
+            sockopt::set_socket_passcred(&held, true)?;
+            Ok((manager, held))
+        };
+        // A quota request with a silent, open control end is served.
+        let (manager, held) = control()?;
+        let (writer, endpoint) = UnixDatagram::pair()?;
+        writer.send(b"request")?;
+        assert_eq!(next(&held, &endpoint)?, Next::Serve);
+        // A close wins over the waiting request, which stays unread.
+        drop(manager);
+        assert_eq!(next(&held, &endpoint)?, Next::Retire);
+        let mut request = [0; 7];
+        assert_eq!(endpoint.recv(&mut request)?, 7);
+        // A close alone ends the observer too.
+        assert_eq!(next(&held, &endpoint)?, Next::Retire);
+
+        // Any control record refuses, before and after the close, request or not. An
+        // empty record is no end of the stream, alone or ahead of another record.
+        for records in [&[&b"x"[..]][..], &[b""], &[b"", b"x"], &[b"", b""]] {
+            for (close, request) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (manager, held) = control()?;
+                let (writer, endpoint) = UnixDatagram::pair()?;
+                for record in records {
+                    send(&manager, record, SendFlags::empty())?;
+                }
+                if request {
+                    writer.send(b"request")?;
+                }
+                let _open = (!close).then_some(manager);
+                assert!(
+                    next(&held, &endpoint).is_err(),
+                    "{records:?} {close} {request}"
+                );
+            }
+        }
+
+        // Without credentials an empty record could pass for the end, so even a clean
+        // close refuses.
+        let (manager, held) = control()?;
+        let (_writer, endpoint) = UnixDatagram::pair()?;
+        sockopt::set_socket_passcred(&held, false)?;
+        drop(manager);
+        assert!(next(&held, &endpoint).is_err());
+
+        // A manager that closed on an unread record leaves a socket error: not a clean end.
+        let (manager, held) = control()?;
+        let (_writer, endpoint) = UnixDatagram::pair()?;
+        send(&held, b"unread", SendFlags::empty())?;
+        drop(manager);
+        assert!(next(&held, &endpoint).is_err());
+        Ok(())
     }
 
     #[test]

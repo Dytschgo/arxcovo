@@ -7,11 +7,9 @@ use super::{
     super::{manager_production, unit_query::until},
     Bus, Caller, Method, Missing, Observation, connect, geteuid, require, wire,
 };
+use crate::vm::runtime::FRESHNESS;
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
-use std::{
-    os::fd::OwnedFd,
-    time::{Duration, Instant},
-};
+use std::{os::fd::OwnedFd, time::Instant};
 
 pub(crate) const OUTPUT_LIMIT: usize = 256 * 1024;
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
@@ -21,10 +19,16 @@ const ROOT: &str = "/org/freedesktop/systemd1";
 pub(crate) use super::tests::{Call, Style, error, reply, serve_scripted};
 
 pub(crate) enum Query<'a> {
+    /// `Properties.Get` for one property: `v`.
     Property {
         path: &'a str,
         interface: &'a str,
         name: &'a str,
+    },
+    /// `Properties.GetAll` for one interface of one object: `a{sv}`.
+    Properties {
+        path: &'a str,
+        interface: &'a str,
     },
     GetUnit(&'a str),
     Enabled,
@@ -67,6 +71,17 @@ impl Query<'_> {
                     member: "Get",
                     input: "ss",
                     output: "v",
+                });
+            }
+            Self::Properties { path, interface } => {
+                wire::string(body, interface);
+                return Ok(Method {
+                    destination: owner,
+                    path,
+                    interface: "org.freedesktop.DBus.Properties",
+                    member: "GetAll",
+                    input: "s",
+                    output: "a{sv}",
                 });
             }
             Self::GetUnit(name) => {
@@ -114,8 +129,11 @@ fn deadline(fd: &OwnedFd, cutoff: Instant) -> Observation<u64> {
     until(cutoff)
 }
 
+// Honour the caller's deadline, which already ends its observation window.
+// No single call may outlive one FRESHNESS window from now. `deadline`
+// refuses an expired or zero remaining time before anything is sent.
 fn cutoff(by: Instant) -> Instant {
-    by.min(Instant::now() + Duration::from_secs(1))
+    by.min(Instant::now() + FRESHNESS)
 }
 
 impl SystemBus {
@@ -170,4 +188,26 @@ impl SystemBus {
 pub(crate) fn commands(body: &[u8]) -> Option<impl Iterator<Item = (String, Vec<String>)>> {
     let commands = manager_production::exec_commands(body, OUTPUT_LIMIT, OUTPUT_LIMIT / 44).ok()?;
     Some(commands.into_iter().map(|cmd| (cmd.path, cmd.argv)))
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::{os::unix::net::UnixStream, time::Duration};
+
+    #[test]
+    fn a_call_keeps_the_callers_deadline_within_one_freshness_window() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(2500);
+        assert_eq!(cutoff(later), later);
+        let bounded = cutoff(now + Duration::from_secs(60));
+        assert!(bounded <= Instant::now() + FRESHNESS);
+        assert!(bounded >= now + FRESHNESS);
+        let (client, _server) = UnixStream::pair().unwrap();
+        let fd = OwnedFd::from(client);
+        for expired in [now, now - Duration::from_millis(1)] {
+            assert!(deadline(&fd, cutoff(expired)).is_err());
+        }
+        assert!(deadline(&fd, cutoff(later)).is_ok());
+    }
 }

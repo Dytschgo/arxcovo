@@ -10,46 +10,70 @@ struct Fixture<'a> {
     enabled: &'a str,
     active: &'a str,
     jobs: &'a str,
+    instances: &'a str,
     units: BTreeMap<&'a str, String>,
 }
 
 impl Fixture<'_> {
+    fn query(&self, request: Request<'_>) -> String {
+        match request {
+            Request::Enabled => self.enabled.to_owned(),
+            Request::Instances("getty@*.service") => format!(
+                "getty@tty1.service loaded active running Getty on tty1\n{}",
+                self.instances
+            ),
+            Request::Timers => self.active.to_owned(),
+            Request::Jobs => self.jobs.to_owned(),
+            Request::Template("getty@.service") => {
+                "[Service]\nExecStart=/usr/bin/agetty\n[Install]\nDefaultInstance=tty1\n".to_owned()
+            }
+            _ => panic!("unexpected inventory query"),
+        }
+    }
+
+    fn show(&self, properties: &str, unit: &str) -> Result<String, NativeRefusal> {
+        let raw = self.units.get(unit).ok_or(UNKNOWN)?;
+        let mut values = raw
+            .lines()
+            .filter(|line| {
+                line.split_once('=')
+                    .is_some_and(|(key, _)| properties.split(',').any(|p| p == key))
+            })
+            .collect::<Vec<_>>();
+        let empty: Vec<_> = properties
+            .split(',')
+            .filter(|key| key.starts_with("Exec") && unit.ends_with(".service"))
+            .filter(|key| !values.iter().any(|v| v.starts_with(&format!("{key}="))))
+            .map(|key| format!("{key}="))
+            .collect();
+        values.extend(empty.iter().map(String::as_str));
+        Ok(values.join("\n"))
+    }
+
+    /// Reuse `snapshot`, which must never list unit files or read a template.
+    fn recheck(&self, snapshot: &Snapshot) -> Result<Recheck, NativeRefusal> {
+        snapshot.still_holds(
+            &|request| {
+                assert!(!matches!(request, Request::Enabled | Request::Template(_)));
+                Ok(self.query(request))
+            },
+            &|properties, unit| self.show(properties, unit),
+        )
+    }
+
+    fn edit(&mut self, unit: &str, from: &str, to: &str) {
+        let raw = self.units.get_mut(unit).unwrap();
+        assert!(raw.contains(from), "{unit}: {from}");
+        *raw = raw.replacen(from, to, 1);
+    }
+
     fn run(
         &self,
         prove: impl Fn(&str, &[&str]) -> Result<(), NativeRefusal>,
     ) -> Result<Snapshot, NativeRefusal> {
         observe(
-            &|request| match request {
-                Request::Enabled => Ok(self.enabled.to_owned()),
-                Request::Instances("getty@*.service") => {
-                    Ok("getty@tty1.service loaded active running Getty on tty1\n".to_owned())
-                }
-                Request::Timers => Ok(self.active.to_owned()),
-                Request::Jobs => Ok(self.jobs.to_owned()),
-                Request::Template("getty@.service") => Ok(
-                    "[Service]\nExecStart=/usr/bin/agetty\n[Install]\nDefaultInstance=tty1\n"
-                        .to_owned(),
-                ),
-                _ => panic!("unexpected inventory query"),
-            },
-            &|properties, unit| {
-                let raw = self.units.get(unit).ok_or(UNKNOWN)?;
-                let mut values = raw
-                    .lines()
-                    .filter(|line| {
-                        line.split_once('=')
-                            .is_some_and(|(key, _)| properties.split(',').any(|p| p == key))
-                    })
-                    .collect::<Vec<_>>();
-                let empty: Vec<_> = properties
-                    .split(',')
-                    .filter(|key| key.starts_with("Exec") && unit.ends_with(".service"))
-                    .filter(|key| !values.iter().any(|v| v.starts_with(&format!("{key}="))))
-                    .map(|key| format!("{key}="))
-                    .collect();
-                values.extend(empty.iter().map(String::as_str));
-                Ok(values.join("\n"))
-            },
+            &|request| Ok(self.query(request)),
+            &|properties, unit| self.show(properties, unit),
             &|id, commands| {
                 // Fixtures use the short display form. Production verifies
                 // the original typed argv, covered by the bus tests.
@@ -146,6 +170,44 @@ fn resolves_an_ordinary_enabled_template_to_its_default_instance() {
     );
     fixture.units.remove("getty@tty1.service");
     assert!(fixture.run(|_, _| Ok(())).is_err());
+}
+
+#[test]
+fn a_new_or_vanished_template_instance_ends_the_snapshot_reuse() {
+    let mut fixture = stock_services();
+    fixture.enabled = "getty@.service enabled enabled\n";
+    for (name, command) in [
+        ("getty@tty1.service", "/usr/bin/agetty"),
+        ("getty@tty2.service", "/usr/bin/fstrim"),
+    ] {
+        fixture.units.insert(
+            name,
+            unit(
+                name,
+                name,
+                &format!("Triggers=\nTriggeredBy=\nExecStart={{ path={command} ; argv[]={command} tty ; }}\n"),
+            ),
+        );
+    }
+    let snapshot = fixture.run(|_, _| Ok(())).unwrap();
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Valid));
+    fixture.instances = "getty@tty2.service loaded active running Getty on tty2\n";
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Changed));
+    assert!(fixture.run(|_, _| Ok(())).is_err());
+    fixture.edit(
+        "getty@tty2.service",
+        "path=/usr/bin/fstrim",
+        "path=/usr/bin/agetty",
+    );
+    fixture.edit(
+        "getty@tty2.service",
+        "argv[]=/usr/bin/fstrim",
+        "argv[]=/usr/bin/agetty",
+    );
+    let snapshot = fixture.run(|_, _| Ok(())).unwrap();
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Valid));
+    fixture.instances = "";
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Changed));
 }
 
 #[test]
@@ -381,6 +443,105 @@ fn arch_timers_check_effective_commands_without_restarting_base_units() {
         *raw = raw.replace(from, to);
         assert!(fixture.run(|_, _| Ok(())).is_err(), "{name} {to}");
     }
+}
+
+#[test]
+fn snapshot_reuse_depends_on_every_live_state_that_shaped_the_walk() {
+    let snapshot = arch_timers().run(|_, _| Ok(())).unwrap();
+    assert_eq!(arch_timers().recheck(&snapshot), Ok(Recheck::Valid));
+    for (unit, from, to) in [
+        // Skipped because they were active.
+        ("system.slice", "ActiveState=active", "ActiveState=inactive"),
+        ("tmp.mount", "ActiveState=active", "ActiveState=failed"),
+        ("-.mount", "ActiveState=active", "ActiveState=deactivating"),
+        // Reverse edges PID 1 adds when it loads the unit declaring them.
+        (
+            "man-db.service",
+            "ConflictedBy=",
+            "ConflictedBy=late.service",
+        ),
+        ("shadow.service", "TriggeredBy=", "TriggeredBy=late.timer "),
+        (
+            "initrd-switch-root.target",
+            "BoundBy=",
+            "BoundBy=late.service",
+        ),
+        (
+            "shadow.timer",
+            "NeedDaemonReload=no",
+            "NeedDaemonReload=yes",
+        ),
+    ] {
+        let mut fixture = arch_timers();
+        fixture.edit(unit, from, to);
+        assert_eq!(
+            fixture.recheck(&snapshot),
+            Ok(Recheck::Changed),
+            "{unit}: {to}"
+        );
+        // An answer that fails, misses the property or is malformed is no change.
+        let mut fixture = arch_timers();
+        fixture.units.remove(unit);
+        assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: failed");
+        let mut fixture = arch_timers();
+        let key = from.split_once('=').unwrap().0;
+        fixture.edit(unit, &format!("\n{key}="), &format!("\nX{key}="));
+        assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: no {key}");
+        if key == "ActiveState" {
+            let mut fixture = arch_timers();
+            fixture.edit(unit, from, "ActiveState=unknown");
+            assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: unknown");
+        }
+    }
+    // A bad identity, scalar or list entry is neither valid nor a change, even
+    // next to a real one. Each list below is empty in the snapshot.
+    for (unit, from, to) in [
+        ("system.slice", "Id=system.slice", "Id="),
+        ("system.slice", "Id=system.slice", "Id=user.slice"),
+        ("system.slice", "Id=system.slice", "Id= system.slice "),
+        ("man-db.service", "Id=man-db.service", "Id="),
+        ("man-db.service", "Id=man-db.service", "Id=shadow.service"),
+        ("man-db.service", "Id=man-db.service", "Id=man-db.service "),
+        ("system.slice", "ActiveState=active", "ActiveState= active"),
+        ("system.slice", "ActiveState=active", "ActiveState="),
+        ("man-db.service", "LoadState=loaded", "LoadState= loaded "),
+        ("man-db.service", "LoadState=loaded", "LoadState="),
+        ("man-db.service", "LoadState=loaded", "LoadState=other"),
+        ("man-db.service", "NeedDaemonReload=no", "NeedDaemonReload="),
+        ("man-db.service", "BoundBy=", "BoundBy= late.service"),
+        ("man-db.service", "BoundBy=", "BoundBy=a.service  b.service"),
+        ("man-db.service", "BoundBy=", "BoundBy=late"),
+    ] {
+        for changed in [false, true] {
+            let mut fixture = arch_timers();
+            fixture.edit(unit, from, to);
+            if changed && unit == "man-db.service" {
+                fixture.edit(unit, "ConflictedBy=", "ConflictedBy=late.service");
+            }
+            assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: {to:?}");
+        }
+    }
+    let mut fixture = arch_timers();
+    fixture.edit("man-db.service", "LoadState=loaded", "LoadState=masked");
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Changed));
+    // The root slice is a unit too, so a new edge to it is a real change.
+    let mut fixture = arch_timers();
+    fixture.edit("man-db.service", "BoundBy=", "BoundBy=-.slice");
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Changed));
+    // The order of a dependency list, and a followed service that starts
+    // running, do not add anything to the walk.
+    let mut fixture = arch_timers();
+    fixture.edit(
+        "man-db.service",
+        "Requires=sysinit.target system.slice",
+        "Requires=system.slice sysinit.target",
+    );
+    fixture.edit(
+        "shadow.service",
+        "ActiveState=inactive",
+        "ActiveState=active",
+    );
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Valid));
 }
 
 #[test]

@@ -35,7 +35,8 @@ use rustix::{
     event::PollFlags,
     fs::{self, FileType, FlockOperation, Mode, OFlags},
     net::{
-        AddressFamily, RecvFlags, SocketFlags, SocketType, bind, listen, recv, socket_with, sockopt,
+        AddressFamily, RecvFlags, SocketAddrUnix, SocketFlags, SocketType, bind, listen, recv,
+        socket_with, sockopt,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -487,19 +488,12 @@ impl Broker<'_> {
                 || authenticated.is_some_and(|invocation| before.failed_drained(invocation)),
             UNCONFIRMED
         );
-        let listener = socket_with(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-            None,
-        )?;
-        bind(&listener, &manager::bootstrap_address(scope.id)?)?;
-        listen(&listener, 8)?;
+        let listener = bootstrap_listener(&manager::bootstrap_address(scope.id)?)?;
         client.check(self.supervisor.invocation, by)?;
         self.starting = Some(enrolled.unit.clone());
         writer_manager_systemctl(WriterManagerJob::Start(&self.exclusive), &enrolled.unit, by)?;
         let running = unit(&enrolled.unit, by)?;
-        let (startup, (process, boot, live_exe)) = accept_enrolled(&listener, by, |socket| {
+        let (startup, (process, boot, live_exe)) = accept_startup(&listener, by, |socket| {
             let credentials = sockopt::socket_peercred(socket)?;
             ensure!(running.pid == Some(credentials.pid), UNCONFIRMED);
             let process = LivePeer::pin(credentials)?;
@@ -652,9 +646,13 @@ impl Broker<'_> {
                     && current.pid == Some(active.peer.credentials.pid)),
             UNCONFIRMED
         );
-        if !current.inactive() {
-            stop(&active.unit, by)?;
-        }
+        // This lease's own writer may have failed instead of ending inactive.
+        systemd::require_ended(
+            &current,
+            |unit| unit.inactive() || unit.failed_drained(active.boot.invocation),
+            || request_stop(&active.unit, by),
+            || unit(&active.unit, by),
+        )?;
         active.peer.wait_exited(by)?;
         require_empty(&active.cgroup)?;
         if let Some(ticket) = active.ticket {
@@ -674,6 +672,37 @@ impl Broker<'_> {
         }
         Ok(())
     }
+}
+
+/// The writer's bootstrap listener. `SO_PASSCRED` is armed and read back before
+/// `listen`, so every packet the writer queues, even before `accept`, carries
+/// its kernel credentials (Linux 6.16+ copies the flag from the listener).
+fn bootstrap_listener(address: &SocketAddrUnix) -> Result<OwnedFd> {
+    let listener = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    sockopt::set_socket_passcred(&listener, true)?;
+    ensure!(sockopt::socket_passcred(&listener)?, UNCONFIRMED);
+    bind(&listener, address)?;
+    listen(&listener, 8)?;
+    Ok(listener)
+}
+
+/// Accept the enrolled writer's startup socket and arm, then read back, its
+/// own `SO_PASSCRED` before `authenticate` or any receive.
+fn accept_startup<T>(
+    listener: &OwnedFd,
+    by: Instant,
+    authenticate: impl Fn(&OwnedFd) -> Result<T>,
+) -> Result<(OwnedFd, T)> {
+    accept_enrolled(listener, by, |socket| {
+        sockopt::set_socket_passcred(socket, true)?;
+        ensure!(sockopt::socket_passcred(socket)?, UNCONFIRMED);
+        authenticate(socket)
+    })
 }
 
 fn drain_enrolled(name: &str, expected: Option<Id>, by: Instant) -> Result<()> {
@@ -833,5 +862,39 @@ fn activation_accepts_only_a_duplicate_of_the_connected_provision_socket() -> Re
     )?;
     require_null(&socket.try_clone()?, &socket)?;
     assert!(require_null(&other, &socket).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn the_bootstrap_listener_and_startup_socket_deliver_credentials_unaided() -> Result<()> {
+    let mut scope = [0x5a; 16];
+    scope[..4].copy_from_slice(&std::process::id().to_le_bytes());
+    let address = manager::bootstrap_address(scope)?;
+    let listener = bootstrap_listener(&address)?;
+    assert!(sockopt::socket_passcred(&listener)?);
+    // The writer side, as the fixture never arms SO_PASSCRED on it.
+    let writer = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    rustix::net::connect(&writer, &address)?;
+    assert!(!sockopt::socket_passcred(&writer)?);
+    let by = Instant::now() + Duration::from_secs(5);
+    // One packet is queued before the accept, one after it.
+    wire::send_rights(&writer, b"queued", &[], by)?;
+    let (startup, credentials) = accept_startup(&listener, by, |socket| {
+        assert!(sockopt::socket_passcred(socket)?);
+        Ok(sockopt::socket_peercred(socket)?)
+    })?;
+    assert_eq!(credentials.pid, rustix::process::getpid());
+    wire::send_rights(&writer, b"after", &[], by)?;
+    for expected in [&b"queued"[..], b"after"] {
+        let mut body = [0; 16];
+        let (length, fds) = wire::packet(&startup, credentials, &mut body, 0)?;
+        assert_eq!((&body[..length], fds.len()), (expected, 0));
+    }
     Ok(())
 }

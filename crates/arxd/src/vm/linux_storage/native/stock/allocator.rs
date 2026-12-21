@@ -157,8 +157,13 @@ fn kernel_balance(fsid: BorrowedFd<'_>) -> Balance {
 }
 
 fn release_version(release: &str) -> Option<(u32, u32, u32)> {
-    let (version, suffix) = release.split_once('-').unwrap_or((release, ""));
-    if release.contains('-')
+    // A distribution suffix starts at the first '-' (Arch `6.18.0-arch1-1`)
+    // or '+' (Debian `6.18.15+deb13-amd64`).
+    let (version, suffix) = match release.find(['-', '+']) {
+        Some(at) => (&release[..at], Some(&release[at + 1..])),
+        None => (release, None),
+    };
+    if let Some(suffix) = suffix
         && (suffix.is_empty()
             || suffix.starts_with("rc")
             || !suffix

@@ -283,7 +283,7 @@ impl Custody<'_> {
                     anchor: target.scope.anchor,
                     challenge: start.challenge,
                     supervisor: start.supervisor,
-                    deadline: effect_wire::deadline(by)?,
+                    deadline: effect_wire::deadline(effect_wire::wire_step_deadline(by)?)?,
                     owner,
                 });
             }
