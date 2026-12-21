@@ -993,8 +993,11 @@ mod tests {
         (outcome, rosters, statuses)
     }
 
-    fn gone() -> anyhow::Error {
-        std::io::Error::from(std::io::ErrorKind::NotFound).into()
+    /// A thread gone before its status opens, and one gone between the open and the read.
+    const GONE: [i32; 2] = [libc::ENOENT, libc::ESRCH];
+
+    fn errno(raw: i32) -> anyhow::Error {
+        std::io::Error::from_raw_os_error(raw).into()
     }
 
     #[test]
@@ -1033,30 +1036,34 @@ mod tests {
     fn a_non_main_thread_that_vanished_retries_and_a_vanished_main_refuses() {
         let (main, a) = (Pid::from_raw(17).unwrap(), Pid::from_raw(19).unwrap());
         let reads = [vec![main, a]];
-        let mut first = true;
-        let (outcome, rosters, statuses) = census(&reads, |tid, _| {
-            if tid == a && std::mem::take(&mut first) {
-                return Err(gone());
-            }
-            Ok(CLOSED_STATUS.into())
-        });
-        outcome.unwrap();
-        // Attempt 1 stops at the vanished thread; attempt 2 reads both rosters.
-        assert_eq!((rosters, statuses), (1 + 2, 3 + 3));
-        // The main thread's status is never churn.
-        let (outcome, rosters, statuses) = census(&reads, |tid, _| {
-            if tid == main {
-                Err(gone())
-            } else {
+        for raw in GONE {
+            let mut first = true;
+            let (outcome, rosters, statuses) = census(&reads, |tid, _| {
+                if tid == a && std::mem::take(&mut first) {
+                    return Err(errno(raw));
+                }
                 Ok(CLOSED_STATUS.into())
+            });
+            outcome.unwrap();
+            // Attempt 1 stops at the vanished thread; attempt 2 reads both rosters.
+            assert_eq!((rosters, statuses), (1 + 2, 3 + 3));
+            // The main thread's status is never churn, before or inside the thread loop.
+            for nth in [1, 2] {
+                let (outcome, rosters, statuses) = census(&reads, |tid, n| {
+                    if tid == main && n == nth {
+                        Err(errno(raw))
+                    } else {
+                        Ok(CLOSED_STATUS.into())
+                    }
+                });
+                assert!(outcome.is_err());
+                assert_eq!((rosters, statuses), (1, nth), "no retry");
             }
-        });
-        assert!(outcome.is_err());
-        assert_eq!((rosters, statuses), (1, 1), "no retry");
+        }
         // Nor is a non-main procfs error other than a vanished entry.
         let (outcome, rosters, _) = census(&reads, |tid, _| {
             if tid == a {
-                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+                Err(errno(libc::EACCES))
             } else {
                 Ok(CLOSED_STATUS.into())
             }
@@ -1087,7 +1094,7 @@ mod tests {
         // A thread that keeps vanishing also stops at the eighth attempt.
         let (outcome, rosters, _) = census(&[vec![main, a]], |tid, _| {
             if tid == a {
-                Err(gone())
+                Err(errno(libc::ENOENT))
             } else {
                 Ok(CLOSED_STATUS.into())
             }

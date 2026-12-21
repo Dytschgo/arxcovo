@@ -630,12 +630,13 @@ pub(crate) fn retry_churn<T>(mut census: impl FnMut() -> anyhow::Result<T>) -> a
     }
 }
 
-/// `error` is a procfs entry that no longer exists (`ENOENT`).
+/// `error` is a procfs entry whose task is gone: `ENOENT` at the open, or `ESRCH` when the
+/// task exits between the open and the read.
 #[cfg(target_os = "linux")]
 pub(crate) fn vanished(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    })
 }
 
 fn status_field<'a>(status: &'a str, key: &str) -> Option<&'a str> {

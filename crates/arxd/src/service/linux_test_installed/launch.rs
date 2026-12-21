@@ -1561,34 +1561,36 @@ impl Drop for LivePair {
 fn the_supervisor_census_retries_churn_but_never_a_refusal() {
     const UNIT: &str = "/system.slice/arxd.service";
     let placed = || -> Result<String> { Ok(format!("0::{UNIT}/supervisor\n")) };
-    let gone = || -> anyhow::Error { std::io::Error::from(std::io::ErrorKind::NotFound).into() };
+    let gone = |raw| -> anyhow::Error { std::io::Error::from_raw_os_error(raw).into() };
     // A task appears between the reads, then a non-main task vanishes, then a stable census.
-    let (mut rosters, mut sides, mut first) = (0, 0, true);
-    supervisor_census(
-        10,
-        || {
-            sides += 1;
-            Ok(())
-        },
-        || {
-            rosters += 1;
-            Ok(if rosters == 1 {
-                vec![10, 11]
-            } else {
-                vec![10, 11, 12]
-            })
-        },
-        |tid| {
-            if tid == 12 && std::mem::take(&mut first) {
-                return Err(gone());
-            }
-            Ok(())
-        },
-        placed,
-        UNIT,
-    )
-    .unwrap();
-    assert_eq!((rosters, sides), (2 + 1 + 2, 3), "three whole attempts");
+    for raw in [libc::ENOENT, libc::ESRCH] {
+        let (mut rosters, mut sides, mut first) = (0, 0, true);
+        supervisor_census(
+            10,
+            || {
+                sides += 1;
+                Ok(())
+            },
+            || {
+                rosters += 1;
+                Ok(if rosters == 1 {
+                    vec![10, 11]
+                } else {
+                    vec![10, 11, 12]
+                })
+            },
+            |tid| {
+                if tid == 12 && std::mem::take(&mut first) {
+                    return Err(gone(raw));
+                }
+                Ok(())
+            },
+            placed,
+            UNIT,
+        )
+        .unwrap();
+        assert_eq!((rosters, sides), (2 + 1 + 2, 3), "three whole attempts");
+    }
     // A refused supervisor task stops attempt 1 even while the roster keeps churning.
     let (mut rosters, mut tasks) = (0, 0);
     let refused = supervisor_census(
@@ -1629,7 +1631,7 @@ fn the_supervisor_census_retries_churn_but_never_a_refusal() {
             },
             |tid| {
                 if main_gone && tid == 10 {
-                    Err(gone())
+                    Err(gone(libc::ESRCH))
                 } else {
                     Ok(())
                 }

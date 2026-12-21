@@ -432,3 +432,47 @@ fn a_pin_reads_at_most_one_byte_past_its_size_and_surfaces_read_errors() {
         "source failed"
     );
 }
+
+/// Serves `content` in uneven pieces, with an interruption before each one.
+struct Uneven<'a> {
+    content: &'a [u8],
+    interrupt: bool,
+    largest: usize,
+}
+
+impl Read for Uneven<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.interrupt = !self.interrupt;
+        if self.interrupt {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.largest = self.largest.max(buffer.len());
+        let piece = buffer.len().min(100_003);
+        self.content.read(&mut buffer[..piece])
+    }
+}
+
+#[test]
+fn a_pin_larger_than_its_buffer_survives_short_and_interrupted_reads() {
+    const BUFFER: usize = 256 * 1024;
+    let content: Vec<u8> = (0..=250_u8).cycle().take(3 * BUFFER + 17).collect();
+    let pinned = pin(&content);
+    let check = |content: &[u8]| {
+        let mut source = Uneven {
+            content,
+            interrupt: false,
+            largest: 0,
+        };
+        let matched = pinned.verify(&mut source, u64::MAX).unwrap();
+        assert_eq!(source.largest, BUFFER, "one bounded buffer");
+        matched
+    };
+    assert!(check(&content));
+    assert!(!check(&content[..content.len() - 1]));
+    let mut longer = content.clone();
+    longer.push(0);
+    assert!(!check(&longer));
+    let mut altered = content.clone();
+    altered[2 * BUFFER] ^= 1;
+    assert!(!check(&altered));
+}

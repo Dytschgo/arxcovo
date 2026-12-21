@@ -242,9 +242,24 @@ impl ArtifactPin {
         if self.size == 0 || self.size > limit {
             return Ok(false);
         }
-        let mut reader = reader.take(self.size.saturating_add(1));
+        // Larger than the `io::copy` default: a golden disk is gigabytes.
+        const BUFFER: usize = 256 * 1024;
+        let bound = self.size.saturating_add(1);
+        let mut reader = reader.take(bound);
+        let mut buffer = vec![0; usize::try_from(bound).map_or(BUFFER, |n| n.min(BUFFER))];
         let mut digest = Sha256::new();
-        let size = io::copy(&mut reader, &mut digest)?;
+        let mut size = 0_u64;
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    digest.update(&buffer[..read]);
+                    size += read as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(size == self.size && digest.finalize()[..] == self.sha256)
     }
 }
