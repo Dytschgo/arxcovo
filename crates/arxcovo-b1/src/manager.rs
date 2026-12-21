@@ -10,8 +10,8 @@
 //! pending reload and the unit cgroup B1 sits beneath. A sibling in the right unit, a stale
 //! definition or a second drop-in refuses.
 //!
-//! Only little-endian messages, the method-call/return/error/signal types and the few
-//! header and body signatures below are accepted; everything else refuses. Bounded,
+//! Only little-endian method returns, errors and well-formed signals with the few header
+//! and body signatures below are accepted; everything else refuses. Bounded,
 //! allocation-light and portable: the Linux transport lives in `kernel`.
 #![forbid(unsafe_code)]
 
@@ -58,6 +58,15 @@ pub fn auth_ok(line: &[u8]) -> bool {
 pub const NEGOTIATE_UNIX_FD: &[u8] = b"NEGOTIATE_UNIX_FD\r\n";
 pub const AGREE_UNIX_FD: &[u8] = b"AGREE_UNIX_FD\r\n";
 pub const BEGIN: &[u8] = b"BEGIN\r\n";
+/// `NEGOTIATE_UNIX_FD` and `BEGIN` in one write, as sd-bus's own client sends them
+/// (systemd `bus-socket.c`). PID 1 defers the buffered `BEGIN`, writes `AGREE_UNIX_FD`
+/// and enters `RUNNING` before it reads again. A separate `BEGIN` can share one read
+/// with the first call, whose descriptor then arrives while PID 1 still authenticates;
+/// sd-bus fails that read with `-EIO` and drops the connection.
+pub const NEGOTIATE_AND_BEGIN: &[u8] = b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n";
+/// Unsolicited message bytes (signals PID 1 sends a direct private connection) a
+/// client may skip over one connection before it refuses, as `arx-entry`'s reader.
+pub const SKIP_BUDGET: usize = 4 << 20;
 
 /// One body argument of a method call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,6 +240,71 @@ impl<'a> In<'a> {
     }
 }
 
+/// A D-Bus object path: `/`, or `/`-separated nonempty `[A-Za-z0-9_]` elements.
+fn object_path(path: &str) -> bool {
+    path == "/"
+        || path.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/').all(|element| {
+                !element.is_empty()
+                    && element
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        })
+}
+
+/// A D-Bus member name, or one element of an interface name.
+fn member_name(name: &str) -> bool {
+    name.len() <= 255
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A D-Bus interface name: at least two dot-separated elements.
+fn interface_name(name: &str) -> bool {
+    name.len() <= 255 && name.contains('.') && name.split('.').all(member_name)
+}
+
+fn basic_type(code: u8) -> bool {
+    b"ybnqiuxtdhsog".contains(&code)
+}
+
+/// What follows the one complete type that starts `signature`. D-Bus allows 32 nested
+/// arrays and 32 nested structs or dict entries.
+fn complete_type(signature: &[u8], arrays: u8, structs: u8) -> Option<&[u8]> {
+    let (&code, rest) = signature.split_first()?;
+    match (code, rest) {
+        (b'v', _) => Some(rest),
+        (b'a', [b'{', key, value @ ..]) if arrays < 32 && structs < 32 && basic_type(*key) => {
+            complete_type(value, arrays + 1, structs + 1)?.strip_prefix(b"}")
+        }
+        (b'a', _) if arrays < 32 => complete_type(rest, arrays + 1, structs),
+        (b'(', _) if structs < 32 => {
+            let mut rest = complete_type(rest, arrays, structs + 1)?;
+            while *rest.first()? != b')' {
+                rest = complete_type(rest, arrays, structs + 1)?;
+            }
+            Some(&rest[1..])
+        }
+        _ => basic_type(code).then_some(rest),
+    }
+}
+
+/// `signature` frames `body`: valid and nonempty exactly when there is a body.
+fn framed(signature: &str, body: &[u8]) -> bool {
+    let mut rest = signature.as_bytes();
+    while !rest.is_empty() {
+        let Some(next) = complete_type(rest, 0, 0) else {
+            return false;
+        };
+        rest = next;
+    }
+    signature.is_empty() == body.is_empty()
+}
+
 /// One parsed message from the manager.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
@@ -242,22 +316,27 @@ pub enum Reply {
     },
     /// An error for `serial`.
     Error { serial: u32 },
-    /// A signal or an unsolicited call: skipped by the caller.
+    /// A signal naming a valid object path, interface and member: skipped by the caller.
     Other,
 }
 
 /// Parses one whole message (`bytes.len() == message_len(bytes)`). `None` for anything
-/// malformed, any unknown header field type, or descriptors in a reply.
+/// malformed, a zero message serial, a repeated signature, any unknown header field type,
+/// descriptors in a reply, a method call, or a signal without exactly one valid object path,
+/// interface and member (all mandatory) or whose signature does not frame its body.
 #[must_use]
 pub fn parse(bytes: &[u8]) -> Option<Reply> {
     if message_len(bytes)? != bytes.len() {
         return None;
     }
+    // The sender's own serial, not the one a reply answers. D-Bus forbids zero.
+    (le32(bytes, 8)? != 0).then_some(())?;
     let kind = bytes[1];
     let fields_len = usize::try_from(le32(bytes, 12)?).ok()?;
     let fields_end = 16 + fields_len;
     let mut r = In { bytes, at: 16 };
-    let (mut serial, mut signature, mut fds) = (None, String::new(), 0);
+    let (mut serial, mut signature, mut fds) = (None, None, 0);
+    let (mut path, mut interface, mut member) = (None, None, None);
     while r.at < fields_end {
         r.align(8)?;
         let code = r.byte()?;
@@ -265,13 +344,11 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
         match (code, field_signature.as_str()) {
             (FIELD_REPLY_SERIAL, "u") => serial = Some(r.u32()?),
             (FIELD_UNIX_FDS, "u") => fds = r.u32()?,
-            (FIELD_SIGNATURE, "g") => signature = r.signature()?,
-            (FIELD_PATH, "o")
-            | (
-                FIELD_INTERFACE | FIELD_MEMBER | FIELD_ERROR_NAME | FIELD_DESTINATION
-                | FIELD_SENDER,
-                "s",
-            ) => {
+            (FIELD_SIGNATURE, "g") => once(&mut signature, r.signature()?)?,
+            (FIELD_PATH, "o") => once(&mut path, r.string()?)?,
+            (FIELD_INTERFACE, "s") => once(&mut interface, r.string()?)?,
+            (FIELD_MEMBER, "s") => once(&mut member, r.string()?)?,
+            (FIELD_ERROR_NAME | FIELD_DESTINATION | FIELD_SENDER, "s") => {
                 r.string()?;
             }
             _ => return None,
@@ -282,6 +359,7 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
     }
     r.align(8)?;
     let body = bytes.get(r.at..)?.to_vec();
+    let signature = signature.unwrap_or_default();
     match kind {
         METHOD_RETURN if fds == 0 => Some(Reply::Return {
             serial: serial?,
@@ -289,9 +367,18 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
             body,
         }),
         ERROR => Some(Reply::Error { serial: serial? }),
-        METHOD_CALL | SIGNAL => Some(Reply::Other),
+        SIGNAL => (object_path(&path?)
+            && interface_name(&interface?)
+            && member_name(&member?)
+            && framed(&signature, &body))
+        .then_some(Reply::Other),
         _ => None,
     }
+}
+
+/// Stores a header field's value; a second one refuses.
+fn once(field: &mut Option<String>, value: String) -> Option<()> {
+    field.replace(value).is_none().then_some(())
 }
 
 /// One unit as `GetUnitByPIDFD` names it: `(object path, unit ID, invocation ID)`.

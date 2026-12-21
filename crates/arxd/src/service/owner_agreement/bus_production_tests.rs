@@ -271,7 +271,10 @@ pub(crate) fn serve_scripted(
             }
         };
         for frame in frames {
-            stream.write_all(&frame).unwrap();
+            // The client's own deadline may close it before a late answer.
+            if stream.write_all(&frame).is_err() {
+                return;
+            }
         }
         if call.member == "Get"
             && let Some(extra) = extra.as_ref()

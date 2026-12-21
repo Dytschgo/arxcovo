@@ -27,7 +27,7 @@ use renewal::Renewal;
 pub(in crate::vm) use renewal::issue as issue_probe_receipt;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{self, Mode, OFlags, ResolveFlags},
+    fs::{self, Mode, OFlags},
     net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
 };
 use stage::Stage;

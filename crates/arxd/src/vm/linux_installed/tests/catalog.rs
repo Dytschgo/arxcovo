@@ -147,6 +147,8 @@ struct Publisher {
     rows: Rows,
     answer: std::result::Result<(), Refusal>,
     seals: Cell<u32>,
+    /// What the comparison of the whole record answers.
+    recorded: bool,
 }
 
 impl GoldenCatalog for Publisher {
@@ -163,6 +165,9 @@ impl GoldenPublisher for Publisher {
         self.seals.set(self.seals.get() + 1);
         Ok(self.answer)
     }
+    fn records(&self, _: &GoldenPublication) -> Result<bool> {
+        Ok(self.recorded)
+    }
 }
 
 fn publisher(answer: std::result::Result<(), Refusal>) -> Publisher {
@@ -170,11 +175,13 @@ fn publisher(answer: std::result::Result<(), Refusal>) -> Publisher {
         rows: rows(),
         answer,
         seals: Cell::new(0),
+        recorded: true,
     }
 }
 
-/// The enrolled Ubuntu template whose digests are exactly the sealed rows' pins.
+/// The enrolled Ubuntu golden whose slots, evidence and digests are exactly the sealed rows.
 fn golden() -> GoldenPublication {
+    let (slots, evidence) = rows().sealed.unwrap();
     GoldenPublication {
         template: SealedTemplate {
             id: [3; 16],
@@ -184,6 +191,11 @@ fn golden() -> GoldenPublication {
             vars_digest: [11; 32],
             disk: DiskClaim::default(),
         },
+        generation: [4; 16],
+        media_generation: 1,
+        recipe_id: "ubuntu-web".to_owned(),
+        slots,
+        evidence,
         capacity: Capacity {
             free_bytes: 170 << 30,
             managed_bytes: 20 << 30,
@@ -204,6 +216,14 @@ fn publication_seals_once_and_binds_the_identical_read_back_row() {
     let busy = publisher(Err(Refusal::Busy));
     let again = CatalogBinding::publish(&busy, &scope(), "ubuntu-web", &golden()).unwrap();
     assert_eq!((busy.seals.get(), again), (1, bound));
+    // The same artifacts in a record that differs elsewhere are not this golden.
+    for answer in [Ok(()), Err(Refusal::Busy)] {
+        let other = Publisher {
+            recorded: false,
+            ..publisher(answer)
+        };
+        assert!(CatalogBinding::publish(&other, &scope(), "ubuntu-web", &golden()).is_err());
+    }
 }
 
 #[test]
@@ -228,6 +248,11 @@ fn pre_route_golden_uses_held_disk_capacity_even_on_a_single_cpu_host() -> Resul
                 ..DiskClaim::default()
             },
         },
+        generation: scope.golden_generation,
+        media_generation: 1,
+        recipe_id: "ubuntu-test".to_owned(),
+        slots: request.golden.0,
+        evidence: request.golden.1,
         capacity: small.capacity.unwrap(),
     };
     // The general template API still requires full host admission.
@@ -326,7 +351,11 @@ fn another_template_or_guest_refuses_before_any_seal() {
     other_id.template.id = [13; 16];
     let mut windows = golden();
     windows.template.guest = Guest::WindowsX86_64;
-    for g in [other_id, windows] {
+    let mut generation = golden();
+    generation.generation = [13; 16];
+    let mut recipe = golden();
+    recipe.recipe_id = "ubuntu-compose".to_owned();
+    for g in [other_id, windows, generation, recipe] {
         let p = publisher(Ok(()));
         assert!(CatalogBinding::publish(&p, &scope(), "ubuntu-web", &g).is_err());
         assert_eq!(p.seals.get(), 0, "nothing was sealed");
@@ -371,4 +400,187 @@ fn refused_publication_or_a_differing_read_back_binds_nothing() {
         CatalogBinding::publish(&busy_other, &scope(), "ubuntu-web", &golden()).is_err(),
         "a busy row with another recipe is not the published golden"
     );
+    // A busy row with the same digests but other identities, sizes or keys is not this golden.
+    let alterations: [fn(&mut GoldenPublication); 5] = [
+        |g| g.evidence[0].identity.file[0] ^= 1,
+        |g| g.evidence[1].identity.volume += 1,
+        |g| g.evidence[0].directory[0] ^= 1,
+        |g| g.evidence[1].pin.size += 1,
+        |g| g.slots.vars.key[0] ^= 1,
+    ];
+    for alter in alterations {
+        let mut g = golden();
+        alter(&mut g);
+        let busy = publisher(Err(Refusal::Busy));
+        assert!(CatalogBinding::publish(&busy, &scope(), "ubuntu-web", &g).is_err());
+        assert_eq!(busy.seals.get(), 1);
+    }
+}
+
+/// The real Ubuntu golden on a brand-new store, exactly as the route publishes it.
+fn fresh(scope: &InstalledScope) -> GoldenPublication {
+    let evidence = |file: u8, sha: u8| ArtifactEvidence {
+        identity: FileIdentity {
+            volume: 7,
+            file: [file; 16],
+        },
+        directory: [2; 16],
+        pin: ArtifactPin {
+            size: 2048,
+            sha256: [sha; 32],
+        },
+    };
+    let slot = |role, key| ArtifactSlot {
+        generation: scope.golden_generation,
+        role,
+        key,
+    };
+    GoldenPublication {
+        template: SealedTemplate {
+            id: scope.template_id,
+            guest: Guest::UbuntuX86_64,
+            recipe_digest: [0x33; 32],
+            disk_digest: [0x11; 32],
+            vars_digest: [0x22; 32],
+            disk: DiskClaim {
+                images: 4096,
+                ..DiskClaim::default()
+            },
+        },
+        generation: scope.golden_generation,
+        media_generation: 3,
+        recipe_id: "ubuntu-test".to_owned(),
+        slots: PairSlots {
+            disk: slot("disk", [0x5a; 16]),
+            vars: slot("vars", [0x5b; 16]),
+        },
+        evidence: [evidence(3, 0x11), evidence(4, 0x22)],
+        capacity: Capacity {
+            free_bytes: 170 << 30,
+            managed_bytes: 20 << 30,
+        },
+    }
+}
+
+#[test]
+fn a_fresh_unseeded_store_records_and_binds_the_whole_sealed_golden() -> Result<()> {
+    let mut first = None;
+    let setup = crate::vm::installed_linux_tests::Setup::open_published(|ctrl, scope| {
+        let golden = fresh(scope);
+        // Low disk refuses before anything is written.
+        let mut low = fresh(scope);
+        low.capacity.free_bytes = 50 << 30;
+        assert_eq!(ctrl.seal(&low)?, Err(Refusal::Disk));
+        assert!(CatalogBinding::publish(ctrl, scope, "ubuntu-test", &low).is_err());
+        assert!(ctrl.installed_catalog_template(scope)?.is_none());
+        assert!(ctrl.installed_sealed_golden(scope)?.is_none());
+        // The first publication records all four tables and binds on read-back.
+        let binding = CatalogBinding::publish(ctrl, scope, "ubuntu-test", &golden)?;
+        // The second is `Busy`, writes nothing and binds the identical row.
+        assert_eq!(ctrl.seal(&golden)?, Err(Refusal::Busy));
+        assert_eq!(
+            CatalogBinding::publish(ctrl, scope, "ubuntu-test", &golden)?,
+            binding
+        );
+        first = Some(binding);
+        Ok(())
+    })?;
+    let (ctrl, scope) = (&setup.ctrl, &setup.scope);
+    let golden = fresh(scope);
+    assert_eq!(
+        ctrl.installed_catalog_template(scope)?.as_deref(),
+        Some("ubuntu-test")
+    );
+    assert_eq!(
+        ctrl.installed_sealed_golden(scope)?,
+        Some((golden.slots, golden.evidence))
+    );
+    let binding = first.expect("bound");
+    assert_eq!(
+        (binding.pins().disk, binding.pins().vars),
+        (golden.evidence[0], golden.evidence[1])
+    );
+    assert_eq!(
+        CatalogBinding::read_back(ctrl, scope, "ubuntu-test")?,
+        binding
+    );
+    // Any other golden for the same template refuses and changes nothing.
+    assert!(ctrl.records(&golden)?);
+    let alterations: [fn(&mut GoldenPublication); 18] = [
+        |g| g.media_generation = 4,
+        |g| g.template.recipe_digest[0] ^= 1,
+        |g| g.template.disk.images += 1,
+        |g| g.template.disk.metadata += 1,
+        |g| g.evidence[0].identity.file[0] ^= 1,
+        |g| g.evidence[1].identity.file[0] ^= 1,
+        |g| g.evidence[0].identity.volume += 1,
+        |g| g.evidence[1].identity.volume += 1,
+        |g| g.evidence[0].directory[0] ^= 1,
+        |g| g.evidence[1].directory[0] ^= 1,
+        |g| g.evidence[0].pin.size += 1,
+        |g| g.evidence[1].pin.size += 1,
+        |g| g.slots.disk.key[0] ^= 1,
+        |g| g.slots.vars.key[0] ^= 1,
+        |g| {
+            g.template.disk_digest[0] ^= 1;
+            g.evidence[0].pin.sha256[0] ^= 1;
+        },
+        |g| {
+            g.template.vars_digest[0] ^= 1;
+            g.evidence[1].pin.sha256[0] ^= 1;
+        },
+        |g| g.recipe_id = "ubuntu-other".to_owned(),
+        |g| {
+            g.generation[0] ^= 1;
+            g.slots.disk.generation = g.generation;
+            g.slots.vars.generation = g.generation;
+        },
+    ];
+    for (index, alter) in alterations.into_iter().enumerate() {
+        let mut g = fresh(scope);
+        alter(&mut g);
+        // Each one is well formed and meets the existing template, not a validity check.
+        assert_eq!(ctrl.seal(&g)?, Err(Refusal::Busy), "alteration {index}");
+        assert!(!ctrl.records(&g)?, "alteration {index}");
+        assert!(
+            CatalogBinding::publish(ctrl, scope, "ubuntu-test", &g).is_err(),
+            "alteration {index}"
+        );
+    }
+    assert_eq!(
+        ctrl.installed_sealed_golden(scope)?,
+        Some((golden.slots, golden.evidence))
+    );
+    // The clone route admits and publishes a clone of the recorded golden.
+    setup.create_and_publish([0x61; 16], [0x71; 16], 1)?;
+    Ok(())
+}
+
+#[test]
+fn an_inconsistent_golden_is_invalid_and_writes_nothing() -> Result<()> {
+    let alterations: [fn(&mut GoldenPublication); 12] = [
+        |g| g.template.guest = Guest::WindowsX86_64,
+        |g| g.template.disk.images = 0,
+        |g| g.template.disk.staging = 1,
+        |g| g.media_generation = 0,
+        |g| g.media_generation = u64::MAX,
+        |g| g.recipe_id = "Ubuntu_Test".to_owned(),
+        |g| g.slots.vars.key = g.slots.disk.key,
+        |g| g.slots.disk.role = "vars",
+        |g| g.slots.vars.generation = [0x77; 16],
+        |g| g.template.vars_digest = [0x23; 32],
+        |g| g.evidence[1].identity = g.evidence[0].identity,
+        |g| g.evidence[0].pin.size = 0,
+    ];
+    let setup = crate::vm::installed_linux_tests::Setup::open_published(|ctrl, scope| {
+        for alter in alterations {
+            let mut g = fresh(scope);
+            alter(&mut g);
+            assert_eq!(ctrl.seal(&g)?, Err(Refusal::Invalid));
+            assert!(ctrl.installed_catalog_template(scope)?.is_none());
+        }
+        CatalogBinding::publish(ctrl, scope, "ubuntu-test", &fresh(scope)).map(|_| ())
+    })?;
+    assert!(setup.ctrl.installed_sealed_golden(&setup.scope)?.is_some());
+    Ok(())
 }

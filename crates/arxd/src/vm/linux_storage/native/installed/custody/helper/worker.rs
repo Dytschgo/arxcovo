@@ -35,6 +35,9 @@ use std::{
 
 const ENTRY: &str = "linux-test-writer-helper";
 const STARTUP: Duration = Duration::from_secs(5);
+/// Between qualification and the ticket, the supervisor prepares the grant and
+/// observes the volume itself. This wait spans its whole startup workflow.
+const TICKET: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -151,8 +154,14 @@ fn run() -> Result<()> {
         ensure!(roles.check()? == anchor, UNCONFIRMED);
         Ok(())
     })?;
-    let (ticket, fds): (Ticket, _) =
-        manager::receive_record(&startup, &manager, resource::ROLE_COUNT, by)?;
+    let (ticket, fds): (Ticket, _) = manager::receive_record(
+        &startup,
+        &manager,
+        resource::ROLE_COUNT,
+        Instant::now() + TICKET,
+    )?;
+    // Activation is a new step.
+    let by = Instant::now() + STARTUP;
     ensure!(
         boot.activation
             .map_or(ticket.activation.previous_boot.is_none(), |expected| ticket

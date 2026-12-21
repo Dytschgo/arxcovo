@@ -36,6 +36,12 @@ pub(crate) use sysfs::confined_open;
 pub(crate) use sysfs::{sysfs_attribute, sysfs_directory, sysfs_root};
 
 #[cfg(feature = "full")]
+#[path = "unix_ffi_storage/walk.rs"]
+mod walk;
+#[cfg(feature = "full")]
+pub(crate) use walk::{open_child_same_mount, open_no_symlinks};
+
+#[cfg(feature = "full")]
 pub(crate) fn btrfs_exclusive_operation(fsid: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
     sysfs_attribute::<64>(fsid, c"exclusive_operation")
 }
@@ -425,35 +431,64 @@ mod quota {
         os::fd::{AsRawFd, BorrowedFd},
     };
 
-    /// Linux x86-64 struct `if_dqblk`. Limits use 1 KiB blocks, usage uses bytes.
-    #[derive(Default)]
+    const BASIC_BLOCK: u64 = 512;
+
+    /// Linux x86-64 `struct fs_disk_quota` (`<linux/dqblk_xfs.h>`). Space limits and usage
+    /// are 512-byte basic blocks (BBs).
+    #[derive(Clone, Copy, Default)]
     #[repr(C)]
-    struct DiskQuota {
-        block_hard_limit: u64,
-        block_soft_limit: u64,
-        current_space: u64,
-        inode_hard_limit: u64,
-        inode_soft_limit: u64,
-        current_inodes: u64,
-        block_time: u64,
-        inode_time: u64,
-        valid: u32,
-        padding: u32,
+    struct XfsDiskQuota {
+        version: i8,
+        flags: u8,
+        fieldmask: u16,
+        id: u32,
+        blk_hardlimit: u64,
+        blk_softlimit: u64,
+        ino_hardlimit: u64,
+        ino_softlimit: u64,
+        bcount: u64,
+        icount: u64,
+        itimer: i32,
+        btimer: i32,
+        iwarns: u16,
+        bwarns: u16,
+        pad2: i32,
+        rtb_hardlimit: u64,
+        rtb_softlimit: u64,
+        rtbcount: u64,
+        rtbtimer: i32,
+        rtbwarns: u16,
+        pad3: i16,
+        pad4: [u8; 8],
     }
 
     const _: () = {
         use std::mem::{align_of, offset_of, size_of};
-        assert!(size_of::<DiskQuota>() == 72 && align_of::<DiskQuota>() == 8);
-        assert!(offset_of!(DiskQuota, current_space) == 16);
-        assert!(offset_of!(DiskQuota, current_inodes) == 40);
-        assert!(offset_of!(DiskQuota, valid) == 64);
+        assert!(size_of::<XfsDiskQuota>() == 112 && align_of::<XfsDiskQuota>() == 8);
+        assert!(offset_of!(XfsDiskQuota, id) == 4);
+        assert!(offset_of!(XfsDiskQuota, blk_hardlimit) == 8);
+        assert!(offset_of!(XfsDiskQuota, blk_softlimit) == 16);
+        assert!(offset_of!(XfsDiskQuota, ino_hardlimit) == 24);
+        assert!(offset_of!(XfsDiskQuota, ino_softlimit) == 32);
+        assert!(offset_of!(XfsDiskQuota, bcount) == 40);
+        assert!(offset_of!(XfsDiskQuota, icount) == 48);
+        assert!(offset_of!(XfsDiskQuota, rtb_hardlimit) == 72);
+        assert!(offset_of!(XfsDiskQuota, pad4) == 104);
     };
 
     /// The confined observer uses its held filesystem descriptor and enrolled GID.
     pub(crate) fn read_group_quota(fd: BorrowedFd<'_>, gid: u32) -> io::Result<(u64, u64)> {
-        const SPACE_AND_INODES: u32 = (1 << 1) | (1 << 3);
-        let quota = require_quota_fields(group_quota(fd, gid)?, SPACE_AND_INODES)?;
-        Ok((quota.current_inodes, quota.current_space))
+        usage_from_quota(group_quota(fd, gid)?, gid)
+    }
+
+    /// Checked `(inodes, bytes)` usage of the expected group.
+    fn usage_from_quota(quota: XfsDiskQuota, gid: u32) -> io::Result<(u64, u64)> {
+        let quota = validate_group_quota(quota, gid)?;
+        let bytes = quota
+            .bcount
+            .checked_mul(BASIC_BLOCK)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok((quota.icount, bytes))
     }
 
     #[derive(Default)]
@@ -489,7 +524,7 @@ mod quota {
         Format(&'a mut u32),
         Info(&'a mut QuotaInfo),
         Stat(&'a mut QuotaStatV),
-        Group(u32, &'a mut DiskQuota),
+        Group(u32, &'a mut XfsDiskQuota),
     }
 
     fn quota_query(fd: BorrowedFd<'_>, query: QuotaQuery<'_>) -> io::Result<()> {
@@ -499,7 +534,9 @@ mod quota {
                 (0x80_0004, 0, std::ptr::from_mut(out).cast::<libc::c_void>())
             }
             QuotaQuery::Info(out) => (0x80_0005, 0, std::ptr::from_mut(out).cast()),
-            QuotaQuery::Group(id, out) => (0x80_0007, id, std::ptr::from_mut(out).cast()),
+            // `Q_XGETQUOTA`, not `Q_GETQUOTA`: `quotactl_fd` counts the latter as a write
+            // and answers `EROFS` through the observer's read-only quota view.
+            QuotaQuery::Group(id, out) => (0x5803, id, std::ptr::from_mut(out).cast()),
             QuotaQuery::Stat(out) => (0x5808, 0, std::ptr::from_mut(out).cast()),
         };
         // SAFETY: each read-only command is paired with its full writable Linux
@@ -542,18 +579,24 @@ mod quota {
             && stat.flags & GROUP_ACCOUNTING_AND_ENFORCEMENT == GROUP_ACCOUNTING_AND_ENFORCEMENT
     }
 
-    fn group_quota(fd: BorrowedFd<'_>, gid: u32) -> io::Result<DiskQuota> {
-        let mut quota = DiskQuota::default();
+    fn group_quota(fd: BorrowedFd<'_>, gid: u32) -> io::Result<XfsDiskQuota> {
+        let mut quota = XfsDiskQuota::default();
         quota_query(fd, QuotaQuery::Group(gid, &mut quota))?;
         Ok(quota)
     }
 
-    fn require_quota_fields(quota: DiskQuota, fields: u32) -> io::Result<DiskQuota> {
-        (quota.valid & fields == fields)
+    /// Accepts only a version 1 group record of `expected_gid`.
+    fn validate_group_quota(quota: XfsDiskQuota, expected_gid: u32) -> io::Result<XfsDiskQuota> {
+        const FS_DQUOT_VERSION: i8 = 1;
+        const FS_GROUP_QUOTA: u8 = 1 << 2;
+        (quota.version == FS_DQUOT_VERSION
+            && quota.flags == FS_GROUP_QUOTA
+            && quota.id == expected_gid)
             .then_some(quota)
             .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
+    /// Block limits are in 1 KiB units.
     pub(crate) struct GroupQuotaLimits {
         pub(crate) block_hard: u64,
         pub(crate) block_soft: u64,
@@ -565,17 +608,22 @@ mod quota {
         fd: BorrowedFd<'_>,
         gid: u32,
     ) -> io::Result<GroupQuotaLimits> {
-        limits_from_quota(group_quota(fd, gid)?)
+        limits_from_quota(group_quota(fd, gid)?, gid)
     }
 
-    fn limits_from_quota(quota: DiskQuota) -> io::Result<GroupQuotaLimits> {
-        const QIF_BLIMITS_AND_ILIMITS: u32 = (1 << 0) | (1 << 2);
-        let quota = require_quota_fields(quota, QIF_BLIMITS_AND_ILIMITS)?;
+    fn limits_from_quota(quota: XfsDiskQuota, gid: u32) -> io::Result<GroupQuotaLimits> {
+        let quota = validate_group_quota(quota, gid)?;
+        // Ext4 keeps limits in 1 KiB units, so an odd BB count is corrupt.
+        let kib = |blocks: u64| {
+            (blocks.checked_mul(BASIC_BLOCK).is_some() && blocks.is_multiple_of(2))
+                .then_some(blocks / 2)
+                .ok_or(io::ErrorKind::InvalidData)
+        };
         Ok(GroupQuotaLimits {
-            block_hard: quota.block_hard_limit,
-            block_soft: quota.block_soft_limit,
-            inode_hard: quota.inode_hard_limit,
-            inode_soft: quota.inode_soft_limit,
+            block_hard: kib(quota.blk_hardlimit)?,
+            block_soft: kib(quota.blk_softlimit)?,
+            inode_hard: quota.ino_hardlimit,
+            inode_soft: quota.ino_softlimit,
         })
     }
 
@@ -608,18 +656,91 @@ mod quota {
             ));
         }
 
+        const GID: u32 = 2101;
+
+        /// Distinct nonzero limits and usage of one valid group record.
+        fn record() -> XfsDiskQuota {
+            XfsDiskQuota {
+                version: 1,
+                flags: 4,
+                id: GID,
+                blk_hardlimit: 4096,
+                blk_softlimit: 2048,
+                ino_hardlimit: 100,
+                ino_softlimit: 90,
+                bcount: 25,
+                icount: 7,
+                ..XfsDiskQuota::default()
+            }
+        }
+
+        fn limits(quota: XfsDiskQuota) -> io::Result<[u64; 4]> {
+            limits_from_quota(quota, GID)
+                .map(|l| [l.block_hard, l.block_soft, l.inode_hard, l.inode_soft])
+        }
+
+        fn invalid<T: std::fmt::Debug>(result: io::Result<T>) {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+
         #[test]
-        fn group_limit_query_requires_both_validity_bits() {
-            let quota = |valid| DiskQuota {
-                valid,
-                ..DiskQuota::default()
+        fn a_group_record_converts_exactly_from_basic_blocks() {
+            assert_eq!(usage_from_quota(record(), GID).unwrap(), (7, 25 * 512));
+            assert_eq!(limits(record()).unwrap(), [2048, 1024, 100, 90]);
+            // The largest representable values, and an unlimited empty group.
+            let most = u64::MAX / 512;
+            let quota = XfsDiskQuota {
+                blk_hardlimit: most - 1,
+                bcount: most,
+                ..record()
             };
-            assert!(limits_from_quota(quota(0b0101)).is_ok());
-            for valid in [0, 1, 1 << 2, (1 << 1) | (1 << 3)] {
-                assert_eq!(
-                    limits_from_quota(quota(valid)).err().unwrap().kind(),
-                    io::ErrorKind::InvalidData,
-                );
+            assert_eq!(usage_from_quota(quota, GID).unwrap(), (7, most * 512));
+            assert_eq!(limits(quota).unwrap(), [(most - 1) / 2, 1024, 100, 90]);
+            let empty = XfsDiskQuota {
+                version: 1,
+                flags: 4,
+                id: GID,
+                ..XfsDiskQuota::default()
+            };
+            assert_eq!(usage_from_quota(empty, GID).unwrap(), (0, 0));
+            assert_eq!(limits(empty).unwrap(), [0; 4]);
+        }
+
+        #[test]
+        fn a_foreign_version_type_or_group_refuses_usage_and_limits() {
+            let mut wrong = vec![XfsDiskQuota::default()];
+            wrong.extend([0, 2, -1].map(|version| XfsDiskQuota {
+                version,
+                ..record()
+            }));
+            wrong.extend([0, 1, 2, 5].map(|flags| XfsDiskQuota { flags, ..record() }));
+            wrong.extend([0, GID + 1].map(|id| XfsDiskQuota { id, ..record() }));
+            for quota in wrong {
+                invalid(usage_from_quota(quota, GID));
+                invalid(limits(quota));
+            }
+        }
+
+        #[test]
+        fn overflowing_blocks_and_odd_limits_refuse() {
+            let over = u64::MAX / 512 + 1;
+            assert_eq!(over % 2, 0, "refused for its overflow alone");
+            invalid(usage_from_quota(
+                XfsDiskQuota {
+                    bcount: over,
+                    ..record()
+                },
+                GID,
+            ));
+            for blocks in [over, u64::MAX, 1, 4095] {
+                invalid(limits(XfsDiskQuota {
+                    blk_hardlimit: blocks,
+                    ..record()
+                }));
+                invalid(limits(XfsDiskQuota {
+                    blk_softlimit: blocks,
+                    ..record()
+                }));
             }
         }
     }

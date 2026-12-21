@@ -40,7 +40,7 @@ impl Observer {
                 .map_err(|_| UNCONFIRMED)?,
         );
         fs::flock(&lock, fs::FlockOperation::NonBlockingLockExclusive)?;
-        ensure!(systemd::unit(&name, by)?.inactive(), UNCONFIRMED);
+        ensure!(systemd::unit(&name, by)?.settled(), UNCONFIRMED);
         writer_manager_systemctl(WriterManagerJob::Start(&lock), &name, by)?;
         let running = systemd::unit(&name, by)?;
         grant.observer = running.invocation;

@@ -34,12 +34,10 @@ fn quiet() -> bool {
 }
 
 fn quiet_at(path: &str, cgroup2: &dyn Fn(&fs::StatFs) -> bool) -> bool {
-    let dir = fs::openat2(
-        fs::CWD,
+    // RestrictSUIDSGID denies openat2: walk the path one directory at a time.
+    let dir = crate::unix_ffi::storage::open_no_symlinks(
         path,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
     );
     match dir {
         Ok(held) => events(&held, cgroup2).is_some_and(|s| empty(&s)),
@@ -55,13 +53,13 @@ fn quiet_at(path: &str, cgroup2: &dyn Fn(&fs::StatFs) -> bool) -> bool {
 /// the opened file itself is on cgroup2.
 fn events(dir: &OwnedFd, cgroup2: &dyn Fn(&fs::StatFs) -> bool) -> Option<String> {
     const MAX: u64 = 4096;
+    // One plain name, no symlink and the held directory's own mount, as
+    // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV` required.
     let file = File::from(
-        fs::openat2(
+        crate::unix_ffi::storage::open_child_same_mount(
             dir,
             "cgroup.events",
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )
         .ok()?,
     );
@@ -369,7 +367,7 @@ mod tests {
                     path,
                     OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
                     Mode::empty(),
-                    ResolveFlags::NO_SYMLINKS,
+                    rustix::fs::ResolveFlags::NO_SYMLINKS,
                 );
                 if !rustix::process::geteuid().is_root() {
                     assert_eq!(listing.err(), Some(rustix::io::Errno::ACCESS));

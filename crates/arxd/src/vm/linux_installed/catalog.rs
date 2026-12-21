@@ -3,8 +3,8 @@
 //! `installed_sealed_golden`: an absent, empty, unsealed or differently pinned row refuses.
 //! Nothing here seeds, publishes or fabricates a row, and the binding digest is computed over
 //! the sealed pins and identities only, never over a path. Publication goes only through the
-//! controller's storage transaction ([`GoldenPublisher`]) and is accepted only when the sealed row
-//! reads back with exactly the published template, guest and artifact digests.
+//! controller's storage transaction ([`GoldenPublisher`]) and is accepted only when every
+//! immutable column of the sealed record reads back exactly as published.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -38,17 +38,30 @@ impl<C: Clock> GoldenCatalog for VmController<C> {
 /// Recording the staged golden allocates no live VM resources.
 pub(crate) trait GoldenPublisher: GoldenCatalog {
     fn seal(&self, golden: &GoldenPublication) -> Result<std::result::Result<(), Refusal>>;
+    /// Whether the sealed record holds exactly every published value of `golden`, including
+    /// the number of its media generation.
+    fn records(&self, golden: &GoldenPublication) -> Result<bool>;
 }
 
 impl<C: Clock> GoldenPublisher for VmController<C> {
     fn seal(&self, golden: &GoldenPublication) -> Result<std::result::Result<(), Refusal>> {
-        self.record_sealed_template(&golden.template, Ok(golden.capacity))
+        self.record_installed_sealed_golden(golden)
+    }
+    fn records(&self, golden: &GoldenPublication) -> Result<bool> {
+        self.installed_golden_is_recorded(golden)
     }
 }
 
-/// One verified golden and the capacity observed through its held storage.
+/// One verified golden: its sealed template, the golden generation and its
+/// held artifacts, and the capacity observed through its held storage. The
+/// controller records all of it in one transaction.
 pub(crate) struct GoldenPublication {
     pub(crate) template: SealedTemplate,
+    pub(crate) generation: Id,
+    pub(crate) media_generation: u64,
+    pub(crate) recipe_id: String,
+    pub(crate) slots: PairSlots,
+    pub(crate) evidence: [ArtifactEvidence; 2],
     pub(crate) capacity: Capacity,
 }
 
@@ -126,7 +139,7 @@ impl CatalogBinding {
 
     /// Publishes the verified Ubuntu golden for `scope` through the controller (an existing
     /// identical row is `Busy` and accepted), then binds it only if the read-back row carries
-    /// exactly the published disk and vars digests.
+    /// exactly the published values.
     pub(crate) fn publish(
         publisher: &dyn GoldenPublisher,
         scope: &InstalledScope,
@@ -138,6 +151,10 @@ impl CatalogBinding {
             t.id == scope.template_id && t.guest == Guest::UbuntuX86_64,
             "published golden is not the enrolled Ubuntu template"
         );
+        ensure!(
+            golden.generation == scope.golden_generation && golden.recipe_id == recipe,
+            "published golden is not the enrolled generation and recipe"
+        );
         match publisher.seal(golden)? {
             Ok(()) | Err(Refusal::Busy) => {}
             Err(refusal) => bail!("golden publication refused: {refusal:?}"),
@@ -147,6 +164,19 @@ impl CatalogBinding {
             bound.pins.disk.pin.sha256 == t.disk_digest
                 && bound.pins.vars.pin.sha256 == t.vars_digest,
             "sealed golden differs from the published template"
+        );
+        // An existing (`Busy`) row must be exactly this golden: the same
+        // object keys, file identities, directories and sizes.
+        let slots = publisher.sealed(scope)?.map(|(slots, _)| slots);
+        ensure!(
+            [bound.pins.disk, bound.pins.vars] == golden.evidence && slots == Some(golden.slots),
+            "sealed golden differs from the published artifacts"
+        );
+        // The binding covers neither the media generation nor the recipe digest or
+        // charge, so compare the whole record too.
+        ensure!(
+            publisher.records(golden)?,
+            "sealed golden differs from the published record"
         );
         Ok(bound)
     }

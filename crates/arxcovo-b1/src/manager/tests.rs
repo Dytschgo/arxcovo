@@ -63,7 +63,7 @@ fn a_call_is_a_well_formed_little_endian_method_call_with_its_descriptor() {
     assert_eq!(message_len(&bytes), Some(bytes.len()));
     assert_eq!(bytes.len() % 8, 4, "8-aligned header, then the 4-byte body");
     assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 0]);
-    assert_eq!(parse(&bytes), Some(Reply::Other));
+    assert_eq!(parse(&bytes), None, "the manager never calls a client");
     let text = String::from_utf8_lossy(&bytes);
     for needle in [MANAGER_OBJECT, MANAGER, "GetUnitByPIDFD"] {
         assert!(text.contains(needle), "{needle}");
@@ -77,7 +77,7 @@ fn a_call_is_a_well_formed_little_endian_method_call_with_its_descriptor() {
         &[Arg::Str(UNIT), Arg::Str("x")],
     );
     assert_eq!(message_len(&get), Some(get.len()));
-    assert_eq!(parse(&get), Some(Reply::Other));
+    assert_eq!(parse(&get), None);
     let text = String::from_utf8_lossy(&get);
     assert!(text.contains("\u{8}\u{1}g\0\u{2}ss\0"), "signature ss");
     assert!(!text.contains("\u{9}\u{1}u\0"), "no descriptors");
@@ -104,7 +104,10 @@ fn replies_errors_and_signals_parse_and_everything_else_refuses() {
         parse(&message(ERROR, 6, "s", &body_of_string("no"), 0)),
         Some(Reply::Error { serial: 6 })
     );
-    assert_eq!(parse(&message(SIGNAL, 0, "", &[], 0)), Some(Reply::Other));
+    assert_eq!(
+        parse(&signal(UNIT_OBJECT, UNIT, "Changed")),
+        Some(Reply::Other)
+    );
 
     // A reply carrying descriptors, a big-endian or truncated message, nonzero padding and
     // an unknown message type all refuse.
@@ -135,6 +138,160 @@ fn replies_errors_and_signals_parse_and_everything_else_refuses() {
     huge.extend_from_slice(&u32::try_from(MESSAGE_MAX).unwrap().to_le_bytes());
     huge.extend_from_slice(&[0; 8]);
     assert_eq!(message_len(&huge), None);
+}
+
+/// A signal with exactly these string header fields.
+fn signal_with(fields: &[(u8, &str)]) -> Vec<u8> {
+    let mut out = Out(vec![b'l', SIGNAL, 0, 1]);
+    out.u32(0);
+    out.u32(9);
+    out.u32(0);
+    let start = out.0.len();
+    for &(code, value) in fields {
+        let signature = if code == FIELD_PATH { "o" } else { "s" };
+        out.field(code, signature, |o| o.string(value));
+    }
+    let length = u32::try_from(out.0.len() - start).unwrap();
+    out.0[12..16].copy_from_slice(&length.to_le_bytes());
+    out.align(8);
+    out.0
+}
+
+fn signal(path: &str, interface: &str, member: &str) -> Vec<u8> {
+    signal_with(&[
+        (FIELD_PATH, path),
+        (FIELD_INTERFACE, interface),
+        (FIELD_MEMBER, member),
+        (FIELD_SENDER, ":1.0"),
+    ])
+}
+
+#[test]
+fn only_a_signal_with_a_valid_path_interface_and_member_may_be_skipped() {
+    let parsed = |path, interface, member| parse(&signal(path, interface, member));
+    let longest = "b".repeat(255);
+    for (path, interface, member) in [
+        (UNIT_OBJECT, PROPERTIES, "PropertiesChanged"),
+        (MANAGER_OBJECT, MANAGER, "UnitNew"),
+        ("/", "a._b2", "_C3"),
+        ("/", UNIT, &longest),
+    ] {
+        assert_eq!(parsed(path, interface, member), Some(Reply::Other));
+    }
+    let (interface_256, member_256) = (format!("a.{}", &longest[1..]), "b".repeat(256));
+    for (path, interface, member) in [
+        ("", UNIT, "X"),
+        ("org", UNIT, "X"),
+        ("/org/", UNIT, "X"),
+        ("//org", UNIT, "X"),
+        ("/org-x", UNIT, "X"),
+        ("/", "", "X"),
+        ("/", "nodots", "X"),
+        ("/", "a..b", "X"),
+        ("/", "a.2b", "X"),
+        ("/", ".a.b", "X"),
+        ("/", "a.b-c", "X"),
+        ("/", &interface_256, "X"),
+        ("/", UNIT, ""),
+        ("/", UNIT, "2X"),
+        ("/", UNIT, "X.Y"),
+        ("/", UNIT, &member_256),
+    ] {
+        assert_eq!(
+            parsed(path, interface, member),
+            None,
+            "{path:?} {interface:?} {member:?}"
+        );
+    }
+
+    let fields = [
+        (FIELD_PATH, UNIT_OBJECT),
+        (FIELD_INTERFACE, UNIT),
+        (FIELD_MEMBER, "Changed"),
+    ];
+    assert_eq!(parse(&signal_with(&fields)), Some(Reply::Other));
+    for field in fields {
+        let missing: Vec<_> = fields.into_iter().filter(|f| *f != field).collect();
+        assert_eq!(parse(&signal_with(&missing)), None, "missing {}", field.0);
+        let twice = [&fields[..], &[field]].concat();
+        assert_eq!(parse(&signal_with(&twice)), None, "twice {}", field.0);
+    }
+    assert_eq!(parse(&message(SIGNAL, 0, "", &[], 0)), None, "none at all");
+    // The same fields in a method call are never skipped.
+    let mut call = signal_with(&fields);
+    call[1] = METHOD_CALL;
+    assert_eq!(parse(&call), None);
+}
+
+/// A valid signal's fields, then each of `signatures`, then `body`.
+fn signal_framing(signatures: &[&str], body: &[u8]) -> Vec<u8> {
+    let mut out = Out(signal("/", "a.b", "Changed"));
+    let mut fields = le32(&out.0, 12).unwrap();
+    for signature in signatures {
+        out.field(FIELD_SIGNATURE, "g", |o| o.signature(signature));
+        fields = u32::try_from(out.0.len() - 16).unwrap();
+    }
+    out.0[12..16].copy_from_slice(&fields.to_le_bytes());
+    out.0[4..8].copy_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+    out.align(8);
+    out.0.extend_from_slice(body);
+    out.0
+}
+
+#[test]
+fn a_skipped_signal_has_a_serial_and_a_signature_that_frames_its_body() {
+    let nested = |arrays: usize, structs: usize| {
+        let (a, open, close) = ("a".repeat(arrays), "(".repeat(structs), ")".repeat(structs));
+        format!("{a}{open}y{close}")
+    };
+    let (deepest, arrays, structs) = (nested(32, 32), nested(33, 0), nested(0, 33));
+    for (signatures, body) in [
+        (&[][..], &b""[..]),
+        (&[""], b""),
+        (&["y"], b"\x07"),
+        (&["sa{sv}as(oa(yb))"], b"\0"),
+        (&["v"], b"\x01y\0\x07"),
+        (&[&deepest], b"\0"),
+    ] {
+        let good = signal_framing(signatures, body);
+        assert_eq!(parse(&good), Some(Reply::Other), "{signatures:?}");
+        // The same signal with a zero serial, with or without a body.
+        let mut zero = good;
+        zero[8..12].fill(0);
+        assert_eq!(parse(&zero), None, "{signatures:?}: zero serial");
+    }
+    for (signatures, body) in [
+        // A body without a signature, and a signature without a body.
+        (&[][..], &b"\0"[..]),
+        (&[""], b"\0"),
+        (&["y"], b""),
+        // Two signatures, even equal or empty ones.
+        (&["y", "y"], b"\0"),
+        (&["", ""], b""),
+        (&["", "y"], b"\0"),
+        // Not a sequence of complete types.
+        (&["z"], b"\0"),
+        (&["a"], b"\0"),
+        (&["()"], b"\0"),
+        (&["(y"], b"\0"),
+        (&["y)"], b"\0"),
+        (&["{sv}"], b"\0"),
+        (&["a{vs}"], b"\0"),
+        (&["a{s}"], b"\0"),
+        (&["a{svs}"], b"\0"),
+        (&["a{sv"], b"\0"),
+        (&[&arrays], b"\0"),
+        (&[&structs], b"\0"),
+    ] {
+        let bad = signal_framing(signatures, body);
+        assert_eq!(message_len(&bad), Some(bad.len()));
+        assert_eq!(parse(&bad), None, "{signatures:?} {body:?}");
+    }
+    // No reply may carry a zero serial or a second signature either.
+    let mut zero = message(METHOD_RETURN, 5, "s", &body_of_string("x"), 0);
+    assert!(parse(&zero).is_some());
+    zero[8..12].fill(0);
+    assert_eq!(parse(&zero), None);
 }
 
 fn body_of_string(value: &str) -> Vec<u8> {

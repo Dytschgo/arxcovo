@@ -272,7 +272,8 @@ impl<'a> NativeSession<'a> {
             Effect::InspectProbe { check } => {
                 use super::effect_wire::ProbeCheck;
                 ensure!(work.owner.is_none() && work.prepared.is_none(), UNCONFIRMED);
-                let observation = self.inspect_flat(work.allocation, scope)?;
+                // The probe's own claim is live: no cleanup released it yet.
+                let observation = self.inspect_flat(work.allocation, scope, false)?;
                 if let ProbeCheck::Baseline { bytes, oversized } = check {
                     ensure!(
                         observation
@@ -414,7 +415,7 @@ impl<'a> NativeSession<'a> {
         self.writer
             .verify_disposal_owner(allocation, scope, owner)?;
         match work.effect {
-            Effect::InspectFlat => self.inspect_flat(allocation, scope),
+            Effect::InspectFlat => self.inspect_flat(allocation, scope, true),
             Effect::RemoveFlat { object } => {
                 self.writer
                     .remove(allocation, scope, ObjectIdentity(object), owner)?;
@@ -467,12 +468,19 @@ impl<'a> NativeSession<'a> {
         }
     }
 
+    /// The claim's usage and named leaf. Every caller but the live qualification probe sets
+    /// `require_released`, the journal's proof that the claim was released for disposal.
     fn inspect_flat(
         &self,
         allocation: crate::vm::linux_storage::clone::writer::Allocation,
         scope: ClaimScope,
+        require_released: bool,
     ) -> Result<Reply> {
-        let fresh = self.writer.observe_allocation(allocation, scope)?;
+        let fresh = if require_released {
+            self.writer.observe_allocation(allocation, scope)?
+        } else {
+            self.writer.observe_live_allocation(allocation, scope)?
+        };
         let (object, named_bytes) = match self.writer.presence(allocation, scope)? {
             Presence::Absent => (None, 0),
             Presence::Owned(identity, bytes) => (Some(identity.0), bytes),
@@ -552,4 +560,360 @@ pub(super) fn check_digest(
     let actual: [u8; 32] = hash.finalize().into();
     ensure!(actual == expected && Instant::now() < by, UNCONFIRMED);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{effect_wire::ProbeCheck, local_journal::FrameUse};
+    use super::*;
+    use crate::{
+        store::vm::linux_test::{ReleaseOwner, ReleaseRoute},
+        vm::{
+            Id,
+            linux_storage::{
+                UNKNOWN,
+                clone::{
+                    enrollment::MetadataPermit,
+                    writer::{ClaimAllocation, Denied},
+                },
+                native::{
+                    directory_identity,
+                    effects::{
+                        fixture_incarnation, leaf_name,
+                        owner_authority::{
+                            InstalledOwnerAuthority, OwnerDirectories, OwnerMetadata,
+                            contract::Assignment, quota::linux::fixture_serve,
+                        },
+                    },
+                    lease::{
+                        QuotaChannel, SupervisorIssuer, VolumeFacts, VolumeProbe,
+                        tests::{ALLOCATION, assignment, live, pin},
+                    },
+                    provisioning::metadata::{
+                        MetadataFence, MetadataObservation, MetadataObserver,
+                    },
+                },
+            },
+            runtime::NativeRefusal,
+        },
+    };
+    use std::{
+        fs::Permissions,
+        io::Write,
+        net::Shutdown,
+        os::{
+            fd::{AsFd, BorrowedFd},
+            unix::{
+                fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+                net::UnixDatagram,
+            },
+        },
+        path::Path,
+        time::Duration,
+    };
+
+    const EMPTY: Reply = Reply::Flat {
+        object: None,
+        live_objects: 0,
+        charged_bytes: 0,
+        named_bytes: 0,
+    };
+    const BASELINE: Effect = Effect::InspectProbe {
+        check: ProbeCheck::Baseline {
+            bytes: 4096,
+            oversized: 1 << 30,
+        },
+    };
+    const OBSERVATION: Effect = Effect::InspectProbe {
+        check: ProbeCheck::Observation,
+    };
+    const OWNER: ReleaseOwner = ReleaseOwner {
+        activity: 55,
+        route: ReleaseRoute::Staging,
+        boot: None,
+    };
+
+    struct Idle;
+
+    impl MetadataPermit for Idle {
+        fn check(&self) -> Result<(), NativeRefusal> {
+            Ok(())
+        }
+    }
+
+    impl MetadataFence for Idle {
+        fn observe(&self, _: BorrowedFd<'_>) -> Result<MetadataObservation, NativeRefusal> {
+            Err(UNKNOWN)
+        }
+    }
+
+    impl MetadataObserver for Idle {
+        fn exclude_balance(
+            &self,
+            _: BorrowedFd<'_>,
+            _: Id,
+            _: u64,
+        ) -> Result<Box<dyn MetadataFence + '_>, NativeRefusal> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    struct Volume(VolumeFacts);
+
+    impl VolumeProbe for Volume {
+        fn observe(&self) -> Result<VolumeFacts, Denied> {
+            Ok(self.0)
+        }
+    }
+
+    /// Ends the quota responder, also when the case panics.
+    struct Stop<'a>(&'a UnixDatagram);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.shutdown(Shutdown::Both);
+        }
+    }
+
+    struct Case<'a> {
+        session: NativeSession<'a>,
+        journal: &'a LocalJournal,
+        active: Activation,
+        sequence: u64,
+        by: Instant,
+    }
+
+    impl<'a> Case<'a> {
+        fn scope(&self) -> ClaimScope {
+            self.session.pin.assignment.scope
+        }
+
+        /// The next frame of the real journal, as the worker opens it around each effect.
+        fn frame(
+            &mut self,
+            effect: Effect,
+            owner: Option<ReleaseOwner>,
+        ) -> Result<(Work, FrameUse<'a>)> {
+            self.sequence += 1;
+            let work = Work {
+                effect,
+                allocation: ALLOCATION,
+                grant: self.session.facts,
+                owner,
+                prepared: None,
+            };
+            let frame = self
+                .journal
+                .begin(self.active, self.sequence, &work, self.by)?;
+            Ok((work, frame))
+        }
+
+        fn perform(&mut self, effect: Effect, owner: Option<ReleaseOwner>) -> Result<Reply> {
+            let (work, _frame) = self.frame(effect, owner)?;
+            let scope = self.scope();
+            self.session
+                .perform(self.active, scope, work, Vec::new(), self.by)
+        }
+    }
+
+    /// The fixture assignment, bound to the live identities of the two directories.
+    fn enrolled(workspace: &File, anchor: &File) -> Result<Assignment> {
+        let identity = directory_identity(workspace.as_fd()).map_err(|_| UNCONFIRMED)?;
+        let incarnation = |file: &File| -> Result<Id> {
+            let id = fixture_incarnation(file.as_fd(), identity.mount);
+            Ok(id.map_err(|_| UNCONFIRMED)?.0)
+        };
+        let mut target = assignment();
+        target.allocation = Some(ALLOCATION);
+        target.limits.bytes = 1 << 20;
+        target.enrollment.workspace = identity;
+        target.enrollment.workspace_incarnation = incarnation(workspace)?;
+        target.enrollment.outer.mount = identity.mount + 1;
+        target.enrollment.outer.device = (identity.device.0 + 1, identity.device.1);
+        target.scope.anchor = incarnation(anchor)?;
+        Ok(target)
+    }
+
+    /// Creates the probe's named leaf and returns the bytes charged to it.
+    fn write_leaf(claim: &Path) -> Result<u64> {
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(claim.join(leaf_name(ALLOCATION.key, "disk").to_str()?))?;
+        file.write_all(&[7; 4096])?;
+        file.sync_all()?;
+        Ok(file.metadata()?.blocks() * 512)
+    }
+
+    /// One session over the real journal, issuer, lease, fence and writer, on a claim that
+    /// holds nothing or one named leaf. Only the volume facts, the quota count and the
+    /// kernel credentials are fixtures. A refusal latches the lease, so each needs its own.
+    fn with_case(leaf: bool, check: impl FnOnce(&mut Case<'_>) -> Result<()>) -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
+        let claim = directory.path().join("claim");
+        std::fs::create_dir(&claim)?;
+        std::fs::set_permissions(&claim, Permissions::from_mode(0o2770))?;
+        let (workspace, anchor) = (File::open(directory.path())?, File::open(&claim)?);
+
+        let target = enrolled(&workspace, &anchor)?;
+        let mut usage = ClaimAllocation {
+            live_objects: target.scope.baseline_objects,
+            charged_bytes: target.scope.baseline_bytes,
+        };
+        if leaf {
+            usage.live_objects += 1;
+            usage.charged_bytes += write_leaf(&claim)?;
+        }
+
+        let pin = pin(&target);
+        let facts = GrantFacts {
+            unlinked_bytes: 0,
+            reserved_bytes: 0,
+            live_inodes: 1,
+            peak: ClaimAllocation {
+                live_objects: 4,
+                charged_bytes: 8192,
+            },
+            legacy_mounts: live().legacy_mounts,
+            backing: live().backing,
+        };
+        let epoch = WriterEpoch {
+            binding: target.enrollment.binding,
+            number: 6,
+        };
+        let active = Activation {
+            epoch: epoch.number,
+            lease: pin.lease,
+            generation: pin.generation,
+            previous_boot: None,
+            cleanup: None,
+        };
+        let key = [11; 32];
+        let (socket, observer) = UnixDatagram::pair()?;
+        let journal = LocalJournal::new(&pin, facts, epoch, QuotaChannel { key, socket });
+        let volume = Volume(VolumeFacts {
+            workspace: target.enrollment.workspace,
+            outer: target.enrollment.outer,
+            ..live()
+        });
+        let issuer = SupervisorIssuer {
+            journal: &journal,
+            volume: &volume,
+            modes: &[],
+        };
+        let authority = InstalledOwnerAuthority::new(
+            target.enrollment,
+            target.allocation,
+            target.scope,
+            target.limits,
+            OwnerDirectories {
+                workspace: workspace.as_fd(),
+                anchor_name: c"claim",
+                anchor: anchor.as_fd(),
+                runtime: None,
+            },
+            &issuer,
+            OwnerMetadata {
+                observer: &Idle,
+                outer: workspace.as_fd(),
+                fsid: target.enrollment.outer_fsid,
+                profile: target.enrollment.metadata_profile,
+            },
+        )?
+        .with_fixture_kernel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| fixture_serve(&observer, &pin, &key, usage));
+            let _stop = Stop(&observer);
+            let by = Instant::now() + Duration::from_secs(20);
+            let writer = {
+                let _frame = journal.begin_activation(active, by)?;
+                NativeWriter::from_fixture(authority.lock()?, target.enrollment)?
+            };
+            check(&mut Case {
+                session: NativeSession::fixture(writer, &pin, facts, epoch),
+                journal: &journal,
+                active,
+                sequence: 1,
+                by,
+            })
+        })
+    }
+
+    #[test]
+    fn a_live_probe_claim_is_inspected_without_a_release() -> Result<()> {
+        with_case(false, |case| {
+            assert_eq!(case.perform(BASELINE, None)?, EMPTY);
+            assert_eq!(case.perform(OBSERVATION, None)?, EMPTY);
+            assert!(case.perform(OBSERVATION, Some(OWNER)).is_err());
+            Ok(())
+        })?;
+        with_case(true, |case| {
+            let Reply::Flat {
+                object: Some(_),
+                live_objects: 1,
+                charged_bytes,
+                named_bytes,
+            } = case.perform(OBSERVATION, None)?
+            else {
+                panic!("the named probe leaf was not observed");
+            };
+            assert_eq!(charged_bytes, named_bytes);
+            // The baseline still requires the empty claim.
+            assert!(case.perform(BASELINE, None).is_err());
+            Ok(())
+        })?;
+        // The live read is bound to the exact assignment and scope.
+        with_case(false, |case| {
+            let (_, _frame) = case.frame(OBSERVATION, None)?;
+            let (writer, scope) = (&case.session.writer, case.scope());
+            let mut other = ALLOCATION;
+            other.activity += 1;
+            assert!(writer.observe_live_allocation(other, scope).is_err());
+            let mut foreign = scope;
+            foreign.gid += 1;
+            assert!(writer.observe_live_allocation(ALLOCATION, foreign).is_err());
+            writer.observe_live_allocation(ALLOCATION, scope)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn disposal_still_requires_the_journaled_release() -> Result<()> {
+        for effect in [Effect::InspectFlat, Effect::SyncPreparedAbsence] {
+            with_case(false, |case| {
+                assert!(case.perform(effect.clone(), None).is_err(), "{effect:?}");
+                Ok(())
+            })?;
+            with_case(false, |case| {
+                case.perform(effect.clone(), Some(OWNER))?;
+                Ok(())
+            })?;
+        }
+        // A normal activation refuses `SyncFlatAbsence` itself, so take its readback directly.
+        for owner in [None, Some(OWNER)] {
+            with_case(false, |case| {
+                let (work, _frame) = case.frame(Effect::SyncFlatAbsence, owner)?;
+                let absent = case.session.flat_absence(&work, case.scope());
+                assert_eq!(absent.is_ok(), owner.is_some());
+                Ok(())
+            })?;
+        }
+        // Below the owner check, the release itself is still what refuses.
+        with_case(false, |case| {
+            let (_, _frame) = case.frame(Effect::InspectFlat, None)?;
+            let (writer, scope) = (&case.session.writer, case.scope());
+            writer.observe_live_allocation(ALLOCATION, scope)?;
+            assert!(writer.observe_allocation(ALLOCATION, scope).is_err());
+            Ok(())
+        })?;
+        with_case(false, |case| {
+            let (_, _frame) = case.frame(Effect::InspectFlat, None)?;
+            let scope = case.scope();
+            assert_eq!(case.session.inspect_flat(ALLOCATION, scope, false)?, EMPTY);
+            assert!(case.session.inspect_flat(ALLOCATION, scope, true).is_err());
+            Ok(())
+        })
+    }
 }

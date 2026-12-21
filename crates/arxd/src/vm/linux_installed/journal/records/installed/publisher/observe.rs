@@ -8,7 +8,7 @@
 //! namespace, so the host mount table keeps only the writer and quota view.
 #![forbid(unsafe_code)]
 use crate::{unix_ffi::storage, vm::linux_test_admission::StorageGrowth};
-use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags, StatVfsMountFlags};
+use rustix::fs::{self, FileType, Mode, OFlags, StatVfsMountFlags};
 use std::{
     io,
     mem::MaybeUninit,
@@ -66,12 +66,10 @@ pub(super) fn growth(volume: Volume) -> Option<StorageGrowth> {
 }
 
 fn open(path: &str) -> Option<OwnedFd> {
-    fs::openat2(
-        fs::CWD,
+    // RestrictSUIDSGID denies openat2: walk the path one directory at a time.
+    storage::open_no_symlinks(
         path,
         OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
     )
     .ok()
 }

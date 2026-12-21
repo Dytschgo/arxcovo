@@ -149,14 +149,13 @@ fn digest(path: &str, live: bool) -> Option<String> {
     let mut file = if live {
         File::open(path).ok()?
     } else {
-        use rustix::fs::{self, Mode, OFlags, ResolveFlags};
+        // The publisher runs under RestrictSUIDSGID, which denies openat2.
         File::from(
-            fs::openat2(
-                fs::CWD,
+            crate::unix_ffi::storage::open_no_symlinks(
                 path,
-                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
             )
             .ok()?,
         )
@@ -360,4 +359,78 @@ fn peer_must_keep_the_original_identity_and_loaded_unit() {
             assert!(check(field).is_err(), "{field}");
         }
     }
+}
+
+/// The publisher's unit sets `RestrictSUIDSGID=yes`, whose filter answers `openat2` with
+/// `ENOSYS`. In a child with exactly that denial, the fixed-file digest and the shared walk
+/// still work, and a symlinked name or cross-mount child still refuses.
+#[cfg(test)]
+fn digest_under_openat2_enosys() -> Result<(), &'static str> {
+    use crate::{service::owner_agreement::guest_exec_uapi, unix_ffi::storage};
+    use rustix::fs::{self, Mode, OFlags, ResolveFlags};
+    const FIXED: &str = "/etc/passwd";
+    let check = |ok: bool, label: &'static str| if ok { Ok(()) } else { Err(label) };
+    let calibrate = || {
+        fs::openat2(
+            fs::CWD,
+            FIXED,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+    };
+    let temp = tempfile::tempdir().map_err(|_| "temp")?;
+    let root = temp.path().canonicalize().map_err(|_| "canonical")?;
+    let link = root.join("link");
+    std::os::unix::fs::symlink(FIXED, &link).map_err(|_| "symlink")?;
+    std::fs::write(root.join("events"), b"populated 0\n").map_err(|_| "events")?;
+    let expected = hex::encode(Sha256::digest(std::fs::read(FIXED).map_err(|_| "read")?));
+    // Calibrate the real lookup first: a host that already denies openat2 proves nothing.
+    drop(calibrate().map_err(|_| "openat2 calibration")?);
+    rustix::thread::set_no_new_privs(true).map_err(|_| "NNP")?;
+    guest_exec_uapi::deny_openat2_for_test().map_err(|_| "openat2 filter")?;
+    check(
+        calibrate().err() == Some(rustix::io::Errno::NOSYS),
+        "openat2 errno",
+    )?;
+    check(digest(FIXED, false) == Some(expected), "fixed digest")?;
+    check(
+        digest(link.to_str().ok_or("utf-8")?, false).is_none(),
+        "symlink digest",
+    )?;
+    let dir =
+        storage::open_no_symlinks(&root, OFlags::PATH | OFlags::DIRECTORY).map_err(|_| "walk")?;
+    storage::open_child_same_mount(&dir, "events", OFlags::RDONLY).map_err(|_| "child")?;
+    let top = fs::open("/", OFlags::PATH | OFlags::DIRECTORY, Mode::empty()).map_err(|_| "/")?;
+    check(
+        storage::open_child_same_mount(&top, "proc", OFlags::PATH).is_err(),
+        "cross-mount child",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn fixed_digests_need_no_openat2_under_restrict_suid_sgid() {
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "ARX_GUEST_PEER_OPENAT2_CHILD";
+    const COMPLETE: i32 = 93;
+    if std::env::var_os(CHILD).is_some() {
+        match digest_under_openat2_enosys() {
+            Ok(()) => std::process::exit(COMPLETE),
+            Err(label) => {
+                eprintln!("openat2 denial: {label}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let (_, module) = module_path!().split_once("::").expect("test module");
+    let name = format!("{module}::fixed_digests_need_no_openat2_under_restrict_suid_sgid");
+    let status = Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", name.as_str(), "--nocapture"])
+        .env(CHILD, "1")
+        .stdin(Stdio::null())
+        .status()
+        .expect("child");
+    // A libtest run that selects no test exits 0, never COMPLETE.
+    assert_eq!(status.code(), Some(COMPLETE));
 }

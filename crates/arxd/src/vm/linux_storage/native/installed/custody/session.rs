@@ -40,7 +40,9 @@ use crate::{
 use anyhow::{Result, ensure};
 use helper::manager::{FenceProof, LaunchOutcome, Sweep};
 use helper::{
-    WriterHealth, WriterLink, WriterManager, effect_wire::Activation, manager::ManagerPort,
+    WriterHealth, WriterLink, WriterManager,
+    effect_wire::{Activation, wire_step_deadline},
+    manager::ManagerPort,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -481,6 +483,8 @@ trait SessionManager {
     }
 }
 
+/// Each manager call and helper exchange runs under its own wire step, so a
+/// workflow deadline beyond the 5 s wire lease never reaches the wire.
 struct ManagerSession<'a> {
     port: &'a ManagerPort,
     held: &'a Held,
@@ -488,7 +492,7 @@ struct ManagerSession<'a> {
 
 impl SessionManager for ManagerSession<'_> {
     fn claim_scope(&self, index: u8, by: Instant) -> Result<Option<ClaimScope>> {
-        self.port.claim_scope(index, by)
+        self.port.claim_scope(index, wire_step_deadline(by)?)
     }
     fn bind_clone(
         &self,
@@ -497,7 +501,8 @@ impl SessionManager for ManagerSession<'_> {
         claim: Allocation,
         by: Instant,
     ) -> Result<()> {
-        self.port.bind_clone(link, active, claim, by)
+        self.port
+            .bind_clone(link, active, claim, wire_step_deadline(by)?)
     }
     fn media(
         &self,
@@ -506,7 +511,8 @@ impl SessionManager for ManagerSession<'_> {
         claim: Allocation,
         by: Instant,
     ) -> Result<helper::media::Inputs> {
-        self.port.media(link, active, claim, by)
+        self.port
+            .media(link, active, claim, wire_step_deadline(by)?)
     }
     fn invocation(&self) -> Option<Id> {
         Some(self.held.descriptors.roles.profile().enrollment.invocation)
@@ -521,12 +527,13 @@ impl SessionManager for ManagerSession<'_> {
     fn start(&self, target: Target, active: Option<Activation>, by: Instant) -> Result<WriterLink> {
         let pins = self.held.descriptors.roles.profile().enrollment;
         helper::qualify(
-            self.port.rendezvous(target, active, by)?,
+            self.port
+                .rendezvous(target, active, wire_step_deadline(by)?)?,
             target,
             pins.workspace,
             (pins.owner, pins.primary_gid),
             pins.invocation,
-            by,
+            wire_step_deadline(by)?,
         )
     }
 
@@ -537,7 +544,12 @@ impl SessionManager for ManagerSession<'_> {
         activation: Activation,
         by: Instant,
     ) -> Result<Option<GrantCandidate>> {
-        let data = link.prepare(self.port, activation, target.allocation, by)?;
+        let data = link.prepare(
+            self.port,
+            activation,
+            target.allocation,
+            wire_step_deadline(by)?,
+        )?;
         let expected = self.held.descriptors.roles.profile();
         let selected = StorageProfile::from_pins(&data.profile).map_err(|_| UNCONFIRMED)?;
         ensure!(
@@ -570,11 +582,11 @@ impl SessionManager for ManagerSession<'_> {
     }
 
     fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()> {
-        link.activate(self.port, active, by)
+        link.activate(self.port, active, wire_step_deadline(by)?)
     }
 
     fn drain(&self, link: WriterLink, by: Instant) -> Result<()> {
-        link.drain(self.port, by)
+        link.drain(self.port, wire_step_deadline(by)?)
     }
 
     fn start_qualification(
@@ -590,10 +602,13 @@ impl SessionManager for ManagerSession<'_> {
             start.boot == pins.boot && start.supervisor == pins.invocation,
             UNCONFIRMED
         );
-        match self
-            .port
-            .rendezvous_checked(target, activation, start.challenge, Some(sweep), by)?
-        {
+        match self.port.rendezvous_checked(
+            target,
+            activation,
+            start.challenge,
+            Some(sweep),
+            wire_step_deadline(by)?,
+        )? {
             LaunchOutcome::Started(launched) => {
                 let (offer, proof) = *launched;
                 Ok(Some((
@@ -603,7 +618,7 @@ impl SessionManager for ManagerSession<'_> {
                         pins.workspace,
                         (pins.owner, pins.primary_gid),
                         pins.invocation,
-                        by,
+                        wire_step_deadline(by)?,
                     )?,
                     proof,
                 )))

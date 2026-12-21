@@ -1,4 +1,7 @@
-use super::super::super::{ProbePins, QualificationRequest, journal::tests::candidate};
+use super::super::super::{
+    ProbePins, QUALIFY_PROBE_TIMEOUT, QualificationRequest, STARTUP_TIMEOUT,
+    journal::tests::candidate,
+};
 use super::*;
 use crate::{
     service::{
@@ -368,8 +371,9 @@ fn live_probe(
         published: &published,
         installed: Some((installed, &clock)),
     };
-    let by = Instant::now() + std::time::Duration::from_secs(5);
-    let mut session = custody.bootstrap(None, by)?;
+    // The production budgets exceed one 5 s wire lease. Every frame must clamp to it.
+    let mut session = custody.bootstrap(None, Instant::now() + STARTUP_TIMEOUT)?;
+    let by = Instant::now() + QUALIFY_PROBE_TIMEOUT;
     let root = private_temp();
     let gate = Arc::new(ReleaseGate::open(root.path())?);
     let selection = Arc::new(InstalledLinuxSelection::default());
@@ -636,7 +640,9 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
             published: &published,
             installed: Some((&stock.scope, &clock)),
         };
-        let by = Instant::now() + std::time::Duration::from_secs(5);
+        // Longer than one wire lease, like production, so recovery frames and the
+        // cleanup authority must clamp to it.
+        let by = Instant::now() + STARTUP_TIMEOUT;
         let opened = service.bootstrap(None, by);
         assert_eq!(
             opened.is_ok(),

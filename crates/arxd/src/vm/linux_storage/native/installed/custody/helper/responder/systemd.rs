@@ -92,6 +92,11 @@ impl Unit {
         self.pid.is_none() && self.cgroup.is_empty() && self.job.is_none()
     }
 
+    /// Nothing of the unit runs or is queued, whichever way it last ended.
+    pub(in super::super) fn settled(&self) -> bool {
+        self.inactive() || (self.failed() && self.drained())
+    }
+
     pub(super) fn has_cgroup(&self) -> bool {
         !self.cgroup.is_empty()
     }
@@ -215,8 +220,23 @@ pub(in super::super) fn stop(name: &str, by: Instant) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn request_stop(name: &str, by: Instant) -> Result<()> {
+pub(in super::super) fn request_stop(name: &str, by: Instant) -> Result<()> {
     writer_manager_systemctl(WriterManagerJob::Stop, name, by)?;
+    Ok(())
+}
+
+/// Leaves `current` alone when it is already `ended`. Otherwise requests one stop, which
+/// is a no-op on a failed unit, and requires a fresh readback to be `ended`.
+pub(in super::super) fn require_ended(
+    current: &Unit,
+    ended: impl Fn(&Unit) -> bool,
+    stop: impl FnOnce() -> Result<()>,
+    observe: impl FnOnce() -> Result<Unit>,
+) -> Result<()> {
+    if !ended(current) {
+        stop()?;
+        ensure!(ended(&observe()?), UNCONFIRMED);
+    }
     Ok(())
 }
 
@@ -312,5 +332,106 @@ mod tests {
                     .is_ok_and(|unit| unit.failed_drained(invocation))
             );
         }
+    }
+
+    const CGROUP: &str = "ControlGroup=/system.slice/arxcovo-linux-test-writer-28327.service\n";
+
+    /// `LIVE` in `state` with no process, cgroup or job, then with `change` applied.
+    fn ended(state: &str, change: (&str, &str)) -> Unit {
+        let text = LIVE
+            .replace("ActiveState=active", &format!("ActiveState={state}"))
+            .replace("MainPID=338", "MainPID=0")
+            .replace(CGROUP, "ControlGroup=\n");
+        let changed = text.replace(change.0, change.1);
+        assert!(change.0.is_empty() || changed != text);
+        parse_unit(changed.as_bytes(), NAME).unwrap()
+    }
+
+    const POPULATED: [(&str, &str); 3] = [
+        ("MainPID=0", "MainPID=338"),
+        ("ControlGroup=\n", CGROUP),
+        ("Job=\n", "Job=91\n"),
+    ];
+
+    #[test]
+    fn only_a_drained_inactive_or_failed_unit_is_settled() {
+        for state in ["inactive", "failed"] {
+            assert!(ended(state, ("", "")).settled(), "{state}");
+            for change in POPULATED {
+                assert!(!ended(state, change).settled(), "{state} {change:?}");
+            }
+        }
+        for state in ["active", "activating", "deactivating"] {
+            assert!(!ended(state, ("", "")).settled(), "{state}");
+        }
+        assert!(!parse_unit(LIVE.as_bytes(), NAME).unwrap().settled());
+    }
+
+    #[test]
+    fn a_unit_that_did_not_end_is_stopped_once_and_read_back() {
+        let run = |current: &Unit, after: Unit| {
+            let mut stops = 0;
+            let stop = || {
+                stops += 1;
+                Ok(())
+            };
+            let result = require_ended(current, Unit::settled, stop, || Ok(after));
+            (result.is_ok(), stops)
+        };
+        let clean = |state| ended(state, ("", ""));
+        // Already ended: no stop, whatever a readback would say.
+        assert_eq!(run(&clean("inactive"), live_unit()), (true, 0));
+        assert_eq!(run(&clean("failed"), live_unit()), (true, 0));
+        // Running: one stop, then either drained end is accepted and nothing else.
+        assert_eq!(run(&live_unit(), clean("inactive")), (true, 1));
+        assert_eq!(run(&live_unit(), clean("failed")), (true, 1));
+        assert_eq!(run(&live_unit(), live_unit()), (false, 1));
+        for change in POPULATED {
+            for state in ["inactive", "failed"] {
+                assert_eq!(run(&live_unit(), ended(state, change)), (false, 1));
+            }
+            assert_eq!(
+                run(&ended("failed", change), ended("failed", change)),
+                (false, 1)
+            );
+        }
+        // A refused stop is never read back as an end.
+        assert!(
+            require_ended(
+                &live_unit(),
+                Unit::settled,
+                || Err(UNCONFIRMED.into()),
+                || Ok(clean("inactive"))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_drained_writer_ends_inactive_or_failed_under_its_own_invocation_only() {
+        let live = live_unit();
+        let own = live.invocation;
+        let drain = |current: &Unit, after: Unit, invocation| {
+            require_ended(
+                current,
+                |unit| unit.inactive() || unit.failed_drained(invocation),
+                || Ok(()),
+                || Ok(after),
+            )
+            .is_ok()
+        };
+        let clean = |state| ended(state, ("", ""));
+        assert!(drain(&clean("failed"), live_unit(), own));
+        assert!(drain(&live, clean("inactive"), own));
+        assert!(drain(&live, clean("failed"), own));
+        assert!(!drain(&live, clean("failed"), [8; 16]));
+        assert!(!drain(&clean("failed"), clean("failed"), [8; 16]));
+        for change in POPULATED {
+            assert!(!drain(&live, ended("failed", change), own));
+        }
+    }
+
+    fn live_unit() -> Unit {
+        parse_unit(LIVE.as_bytes(), NAME).unwrap()
     }
 }
