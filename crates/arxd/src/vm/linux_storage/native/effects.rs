@@ -239,6 +239,29 @@ impl NativeWriter<'_> {
         Ok(fd)
     }
 
+    /// Usage of an assigned claim that nobody released, for the qualification probe only:
+    /// the exact assignment, the held anchor and a fresh quota sample. It proves nothing
+    /// about the claim's writers, so disposal keeps using [`StorageEffects::observe_allocation`].
+    pub(in crate::vm::linux_storage) fn observe_live_allocation(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+    ) -> Result<ClaimAllocation, Denied> {
+        self.check_scope(allocation, scope)?;
+        self.sample_allocation(scope)
+    }
+
+    /// One fresh quota sample of `scope` on the enrolled volume, above its baseline.
+    fn sample_allocation(&self, scope: ClaimScope) -> Result<ClaimAllocation, Denied> {
+        let sample = self.fence.quota(scope)?;
+        crate::vm::runtime::fresh_observation(sample.captured, Instant::now(), UNKNOWN)
+            .map_err(|_| UNCONFIRMED)?;
+        if sample.scope != scope || sample.ext4_uuid != self.ext4_uuid {
+            return Err(UNCONFIRMED);
+        }
+        sample.accounting.excluding(scope).ok_or(UNCONFIRMED)
+    }
+
     fn inspect(
         &self,
         file: &File,
@@ -413,13 +436,7 @@ impl StorageEffects for NativeWriter<'_> {
         scope: ClaimScope,
     ) -> Result<ClaimAllocation, Denied> {
         self.check_released(allocation, scope)?;
-        let sample = self.fence.quota(scope)?;
-        crate::vm::runtime::fresh_observation(sample.captured, Instant::now(), UNKNOWN)
-            .map_err(|_| UNCONFIRMED)?;
-        if sample.scope != scope || sample.ext4_uuid != self.ext4_uuid {
-            return Err(UNCONFIRMED);
-        }
-        sample.accounting.excluding(scope).ok_or(UNCONFIRMED)
+        self.sample_allocation(scope)
     }
 
     fn remove(

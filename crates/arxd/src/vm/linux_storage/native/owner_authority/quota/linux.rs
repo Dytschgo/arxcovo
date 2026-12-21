@@ -187,6 +187,24 @@ impl QuotaPort for QuotaDatagram {
     }
 }
 
+/// Answers the authenticated requests of one lease with `usage` until `socket` shuts down.
+#[cfg(test)]
+pub(in crate::vm::linux_storage) fn fixture_serve(
+    socket: &UnixDatagram,
+    pin: &LeasePin,
+    key: &[u8; TAG_BYTES],
+    usage: ClaimAllocation,
+) {
+    let key = session_key(key).unwrap();
+    let mut request: Request = [0; REQUEST_BYTES + TAG_BYTES];
+    let mut last = 0;
+    while socket.recv(&mut request).unwrap() == request.len() {
+        last = authenticate_request(&key, pin, last, &request).unwrap();
+        let reply = usage_reply(&key, &request, usage.live_objects, usage.charged_bytes);
+        socket.send(&reply).unwrap();
+    }
+}
+
 fn remaining(deadline: Instant) -> Result<Duration, Denied> {
     deadline
         .checked_duration_since(Instant::now())
