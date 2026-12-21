@@ -596,11 +596,20 @@ struct Counts {
     enabled: usize,
     timers: usize,
     jobs: usize,
+    /// The object of every unit property read.
+    units: Vec<String>,
 }
 
-/// Run `stable_trim_snapshot`, letting `vary` replace an answer. It sees
+/// Run one uncached observation, letting `vary` replace an answer. It sees
 /// the call and how many manager, timer and job reads came before it.
-fn bracketed(
+fn bracketed(vary: impl FnMut(&Call, &Counts) -> Option<Vec<u8>> + Send) -> (Result<()>, Counts) {
+    cached(&TrimCache::default(), b"/test", vary)
+}
+
+/// Like `bracketed`, as one observation of an observer that owns `cache`.
+fn cached(
+    cache: &TrimCache,
+    workspace: &[u8],
     mut vary: impl FnMut(&Call, &Counts) -> Option<Vec<u8>> + Send,
 ) -> (Result<()>, Counts) {
     let mut counts = Counts::default();
@@ -613,11 +622,12 @@ fn bracketed(
                 "ListUnitFilesByPatterns" => counts.enabled += 1,
                 "ListUnitsByPatterns" => counts.timers += 1,
                 "ListJobs" => counts.jobs += 1,
+                "GetAll" => counts.units.push(call.path.clone()),
                 _ => {}
             }
             Some(answer)
         },
-        |manager| manager.stable_trim_snapshot(b"/test"),
+        |manager| manager.stable_trim_snapshot_cached(workspace, cache),
     );
     (result, counts)
 }
@@ -630,6 +640,213 @@ fn one_bracketed_snapshot_replaces_the_second_unit_file_scan() {
         (counts.manager, counts.enabled, counts.timers, counts.jobs),
         (2, 1, 2, 2)
     );
+}
+
+const DEPENDENCY: &str = "task0.target";
+
+/// The service wants an active target, whose own dependencies the walk skips.
+/// `changes` replaces further unit properties.
+fn units_with(call: &Call, changes: &[(&str, &str, Vec<u8>)]) -> Option<Vec<u8>> {
+    if call.member == "GetUnit" {
+        // Any other service resolves to the wrong object, so it refuses.
+        let mut path = Vec::new();
+        text(&mut path, &unit_object_path(SERVICE));
+        return Some(reply(Style::Broker, call, OWNER, CLIENT, "o", &path));
+    }
+    (call.member == "GetAll" && call.path != MANAGER_PATH).then(|| {
+        all(Style::Broker, call, |unit, key| {
+            Some(
+                match changes.iter().find(|(u, k, _)| (*u, *k) == (unit, key)) {
+                    Some((_, _, value)) => value.clone(),
+                    None if (unit, key) == (SERVICE, "Wants") => names(&[DEPENDENCY]),
+                    None if (unit, key) == (DEPENDENCY, "ActiveState") => string("active"),
+                    None => stock(unit, key),
+                },
+            )
+        })
+    })
+}
+
+fn row(call: &Call, member: &str, signature: &str, body: &[u8]) -> Option<Vec<u8>> {
+    (call.member == member).then(|| reply(Style::Broker, call, OWNER, CLIENT, signature, body))
+}
+
+fn moved_manager(call: &Call) -> Option<Vec<u8>> {
+    (call.member == "GetAll" && call.path == MANAGER_PATH).then(|| {
+        manager_all(Style::Broker, call, |key| {
+            Some(if key == "UnitsLoadFinishTimestampMonotonic" {
+                bus_u64(9_999)
+            } else {
+                stock_manager(key)
+            })
+        })
+    })
+}
+
+/// A cache holding the verified snapshot of the `units_with` host.
+fn verified() -> TrimCache {
+    let cache = TrimCache::default();
+    let (result, counts) = cached(&cache, b"/test", |call, _| units_with(call, &[]));
+    assert_eq!((result, counts.enabled), (Ok(()), 1));
+    cache
+}
+
+#[test]
+fn an_unchanged_host_reuses_the_snapshot_but_rereads_its_live_state() {
+    let cache = verified();
+    // A second policy of the same observer shares the snapshot.
+    for cache in [cache.clone(), cache] {
+        let (result, counts) = cached(&cache, b"/test", |call, _| units_with(call, &[]));
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            (counts.manager, counts.enabled, counts.timers, counts.jobs),
+            (2, 0, 1, 1)
+        );
+        // One read each: the skipped active target, then the followed units.
+        assert_eq!(
+            counts.units,
+            [DEPENDENCY, SERVICE, TIMER].map(unit_object_path)
+        );
+    }
+}
+
+type Vary = Box<dyn Fn(&Call) -> Option<Vec<u8>> + Send + Sync>;
+
+#[test]
+fn any_change_between_observations_repeats_the_full_snapshot() {
+    let units = |changes: Vec<(&'static str, &'static str, Vec<u8>)>| -> Vary {
+        Box::new(move |call| units_with(call, &changes))
+    };
+    let stopped = || (DEPENDENCY, "ActiveState", string("inactive"));
+    let cases: Vec<(&str, Vary, Result<()>)> = vec![
+        ("daemon reload", Box::new(moved_manager), Ok(())),
+        (
+            "timer stopped",
+            Box::new(|call| {
+                row(
+                    call,
+                    "ListUnitsByPatterns",
+                    "a(ssssssouso)",
+                    &array(Vec::new()),
+                )
+            }),
+            Ok(()),
+        ),
+        (
+            "benign job",
+            Box::new(|call| row(call, "ListJobs", "a(usssoo)", &job(DEPENDENCY))),
+            Ok(()),
+        ),
+        (
+            "trim job",
+            Box::new(|call| row(call, "ListJobs", "a(usssoo)", &job("fstrim.service"))),
+            Err(UNKNOWN),
+        ),
+        ("skipped unit stopped", units(vec![stopped()]), Ok(())),
+        (
+            "skipped unit stopped with an opaque dependency",
+            units(vec![
+                stopped(),
+                (DEPENDENCY, "Wants", names(&[PLOCATE_SERVICE])),
+            ]),
+            Err(UNKNOWN),
+        ),
+        (
+            "benign unit loaded with a reverse edge",
+            units(vec![(SERVICE, "ConflictedBy", names(&[DEPENDENCY]))]),
+            Ok(()),
+        ),
+        (
+            "opaque unit loaded with a reverse edge",
+            units(vec![(SERVICE, "ConflictedBy", names(&[PLOCATE_SERVICE]))]),
+            Err(UNKNOWN),
+        ),
+    ];
+    for (label, change, expected) in cases {
+        let cache = verified();
+        let observe = || {
+            cached(&cache, b"/test", |call, _| {
+                change(call).or_else(|| units_with(call, &[]))
+            })
+        };
+        let (result, counts) = observe();
+        assert_eq!((result, counts.enabled), (expected, 1), "{label}");
+        // A verified change is reused in turn. A refused one is never kept.
+        let (result, counts) = observe();
+        assert_eq!(result, expected, "{label}: repeated");
+        assert_eq!(
+            counts.enabled,
+            usize::from(expected.is_err()),
+            "{label}: repeated"
+        );
+    }
+}
+
+#[test]
+fn another_workspace_or_an_old_snapshot_repeats_the_full_snapshot() {
+    let cache = verified();
+    let observe = |workspace: &[u8]| {
+        let (result, counts) = cached(&cache, workspace, |call, _| units_with(call, &[]));
+        assert_eq!(result, Ok(()));
+        counts.enabled
+    };
+    assert_eq!(observe(b"/other"), 1);
+    assert_eq!(observe(b"/other"), 0);
+    cache.age(Duration::from_secs(30));
+    assert_eq!(observe(b"/other"), 0);
+    // A reuse does not extend the first observation.
+    cache.age(Duration::from_secs(30));
+    assert_eq!(observe(b"/other"), 1);
+    assert_eq!(observe(b"/other"), 0);
+}
+
+#[test]
+fn a_configuration_change_during_reuse_refuses_and_drops_the_snapshot() {
+    let cache = verified();
+    let (result, counts) = cached(&cache, b"/test", |call, counts| {
+        (counts.manager == 1)
+            .then(|| moved_manager(call))
+            .flatten()
+            .or_else(|| units_with(call, &[]))
+    });
+    assert_eq!((result, counts.manager), (Err(UNKNOWN), 2));
+    assert_eq!(counts.enabled, 0);
+    let (result, counts) = cached(&cache, b"/test", |call, _| units_with(call, &[]));
+    assert_eq!((result, counts.enabled), (Ok(()), 1));
+}
+
+#[test]
+fn a_unit_file_change_between_observations_repeats_the_full_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(base.join("a.service.d")).unwrap();
+    std::fs::write(base.join("a.service"), b"").unwrap();
+    let root = base.to_str().unwrap();
+    let cache = TrimCache::default();
+    let observe = || {
+        let (result, counts) = cached(&cache, b"/test", |call, _| {
+            (call.member == "GetAll" && call.path == MANAGER_PATH).then(|| {
+                manager_all(Style::Broker, call, |key| {
+                    Some(if key == "UnitPath" {
+                        names(&[root])
+                    } else {
+                        stock_manager(key)
+                    })
+                })
+            })
+        });
+        assert_eq!(result, Ok(()));
+        counts.enabled
+    };
+    assert_eq!((observe(), observe()), (1, 0));
+    for (path, contents) in [
+        ("a.service", "[Unit]\n"),
+        ("b.service", ""),
+        ("a.service.d/x.conf", ""),
+    ] {
+        std::fs::write(base.join(path), contents).unwrap();
+        assert_eq!((observe(), observe()), (1, 0), "{path}");
+    }
 }
 
 #[test]

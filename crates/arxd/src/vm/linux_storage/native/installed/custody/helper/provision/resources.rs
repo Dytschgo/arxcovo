@@ -187,6 +187,7 @@ impl Host for Storage {
             move || inventory.subjects().map_err(|_| UNKNOWN),
         )
         .map_err(|_| UNCONFIRMED)?
+        .with_cache(self.trim_cache.clone())
         .for_supervisor(Arc::clone(self.reader.get().ok_or(UNCONFIRMED)?));
         Ok(KernelVolume {
             workspace: self.workspace.as_fd(),

@@ -4,6 +4,8 @@
 pub(in crate::vm::linux_storage::native) mod subjects;
 mod systemd;
 
+pub(in crate::vm::linux_storage::native) use systemd::TrimCache;
+
 use crate::service::{
     launch::eligibility::EligibilitySource, linux_test_installed::launch::observer::Reader,
 };
@@ -54,9 +56,16 @@ pub(in crate::vm::linux_storage::native) struct StockTrimPolicy {
     quota_pin: QuotaViewPin,
     subjects: TrimSubjects,
     remote: Option<Arc<Reader>>,
+    cache: TrimCache,
 }
 
 impl StockTrimPolicy {
+    /// Keep the verified snapshot in the caller, which outlives this policy.
+    pub(in crate::vm::linux_storage::native) fn with_cache(mut self, cache: TrimCache) -> Self {
+        self.cache = cache;
+        self
+    }
+
     /// P0 samples on behalf of the authenticated supervisor. Keep the
     /// same read-only eligibility cell across the entire observation.
     pub(in crate::vm::linux_storage::native) fn for_supervisor(
@@ -101,6 +110,7 @@ impl StockTrimPolicy {
             quota_pin,
             subjects: TrimSubjects::new(subjects),
             remote: None,
+            cache: TrimCache::default(),
         })
     }
 }
@@ -132,9 +142,9 @@ impl TrimPolicy for StockTrimPolicy {
         manager.require_disabled(&TRIM_UNITS)?;
         let inspect = |state, main| {
             let subjects = self.subjects.require_confined(state, main)?;
-            // One snapshot between two equal configuration brackets, then
-            // the same active timers and jobs. See systemd::stability.
-            manager.stable_trim_snapshot(&live.path)?;
+            // One snapshot, read now or proved still current, between two
+            // equal configuration brackets. See systemd::stability.
+            manager.stable_trim_snapshot_cached(&live.path, &self.cache)?;
             if subjects != self.subjects.require_confined(state, main)? {
                 return Err(UNKNOWN);
             }

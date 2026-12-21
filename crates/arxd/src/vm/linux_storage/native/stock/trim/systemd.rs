@@ -8,6 +8,7 @@ mod properties;
 mod stability;
 
 use inspection::Snapshot;
+pub(in crate::vm::linux_storage::native) use stability::TrimCache;
 
 use crate::{
     service::system_bus::{self, OUTPUT_LIMIT, Query, SystemBus},

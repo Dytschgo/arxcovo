@@ -36,6 +36,7 @@ use crate::vm::{
             effects::file_identity,
             installed::{ProfilePins, StorageProfile, one_component},
             resolve_directory,
+            stock::trim::TrimCache,
         },
     },
     paths::ArtifactPin,
@@ -186,6 +187,7 @@ struct Storage {
     // The daemon's sandbox clones every mount. Only this transferred
     // descriptor carries the mount that matches the asset anchor's pin.
     assets: OwnedFd,
+    trim_cache: TrimCache,
 }
 
 impl Storage {
@@ -280,6 +282,7 @@ impl Storage {
             device,
             view,
             assets,
+            trim_cache: TrimCache::default(),
         })
     }
 

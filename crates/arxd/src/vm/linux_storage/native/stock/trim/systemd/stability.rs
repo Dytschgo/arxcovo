@@ -10,15 +10,28 @@
 //! file, or `.wants`/`.requires` link that is created, removed, renamed or
 //! changed moves a directory or entry stamp. The active timers and pending
 //! jobs read afterwards must also equal the snapshot's own.
+//!
+//! The same brackets let a later observation reuse a snapshot. A lease check
+//! observes the volume several times inside one 5 s step, so [`TrimCache`]
+//! keeps the last verified snapshot. A reuse still reads both brackets, the
+//! timers, jobs and template instances, and the live state that shaped the
+//! activation walk. It skips only the unit file scan and the screening of
+//! each unit's configuration. Any difference repeats the full snapshot.
 #![forbid(unsafe_code)]
 
-use super::{Manager, Result, UNKNOWN, inventory::Inventory};
+use super::{Manager, Result, UNKNOWN, inspection::Snapshot, inventory::Inventory};
 use arxcovo_b1::manager::{MANAGER, MANAGER_OBJECT, Value, variant};
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags, Stat},
     io::Errno,
 };
-use std::{ffi::CString, fmt::Write, os::fd::OwnedFd};
+use std::{
+    ffi::CString,
+    fmt::Write,
+    os::fd::OwnedFd,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 const MANAGER_KEYS: &[&str] = &[
     "UnitPath",
@@ -31,6 +44,8 @@ const ROOT_LIMIT: usize = 64;
 const DIRECTORY_LIMIT: usize = 4096;
 const ENTRY_LIMIT: usize = 32 * 1024;
 const FINGERPRINT_LIMIT: usize = 8 * 1024 * 1024;
+/// A full snapshot repeats at least this often, even if nothing changed.
+const REUSE_LIMIT: Duration = Duration::from_mins(1);
 const OPEN: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -41,6 +56,38 @@ const OPEN: OFlags = OFlags::RDONLY
 pub(super) struct Bracket {
     manager: Vec<Vec<u8>>,
     paths: String,
+}
+
+struct VerifiedTrim {
+    workspace: Vec<u8>,
+    bracket: Bracket,
+    snapshot: Snapshot,
+    /// Taken before the snapshot was read.
+    since: Instant,
+}
+
+/// The last verified snapshot of one long-lived observer, shared by clones.
+/// It is never evidence alone: see [`Manager::stable_trim_snapshot_cached`].
+#[derive(Clone, Default)]
+pub(in crate::vm::linux_storage::native) struct TrimCache(Arc<Mutex<Option<Arc<VerifiedTrim>>>>);
+
+impl TrimCache {
+    // Neither call keeps the lock during D-Bus or file reads.
+    fn get(&self) -> Result<Option<Arc<VerifiedTrim>>> {
+        Ok(self.0.lock().map_err(|_| UNKNOWN)?.clone())
+    }
+
+    fn set(&self, verified: Option<VerifiedTrim>) -> Result<()> {
+        *self.0.lock().map_err(|_| UNKNOWN)? = verified.map(Arc::new);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn age(&self, by: Duration) {
+        let mut held = self.0.lock().unwrap();
+        let held = Arc::get_mut(held.as_mut().unwrap()).unwrap();
+        held.since = held.since.checked_sub(by).unwrap();
+    }
 }
 
 impl Manager {
@@ -62,20 +109,50 @@ impl Manager {
         Ok(Bracket { manager, paths })
     }
 
+    fn unmoved(&self, before: &Bracket) -> Result<()> {
+        (self.bracket()? == *before).then_some(()).ok_or(UNKNOWN)
+    }
+
     /// One trim snapshot between two equal configuration brackets, followed
-    /// by the same active timers and pending jobs.
-    pub(in crate::vm::linux_storage::native::stock::trim) fn stable_trim_snapshot(
+    /// by the same active timers and pending jobs. A cached snapshot of the
+    /// same configuration is proved current instead of being read again.
+    pub(in crate::vm::linux_storage::native::stock::trim) fn stable_trim_snapshot_cached(
         &self,
         workspace: &[u8],
+        cache: &TrimCache,
     ) -> Result<()> {
+        let since = Instant::now();
         let before = self.bracket()?;
-        let snapshot = self.trim_snapshot(workspace)?;
-        if self.bracket()? != before {
-            return Err(UNKNOWN);
-        }
         let inventory = Inventory::new(self);
-        snapshot.same_schedule(&|request| inventory.read(request))?;
-        self.finish()
+        let query = |request: super::inspection::Request<'_>| inventory.read(request);
+        let held = cache.get()?.filter(|held| {
+            held.workspace == workspace
+                && held.bracket == before
+                && held.since.elapsed() < REUSE_LIMIT
+        });
+        if let Some(held) = held {
+            let show = |properties: &str, unit: &str| self.show(properties, unit);
+            if held.snapshot.still_holds(&query, &show).is_ok() {
+                let stable = self.unmoved(&before).and_then(|()| self.finish());
+                if stable.is_err() {
+                    cache.set(None)?;
+                }
+                return stable;
+            }
+        }
+        // Also reached when the live state moved: inspect it in full. A
+        // refusal must not leave the old snapshot behind.
+        cache.set(None)?;
+        let snapshot = self.trim_snapshot(workspace)?;
+        self.unmoved(&before)?;
+        snapshot.same_schedule(&query)?;
+        self.finish()?;
+        cache.set(Some(VerifiedTrim {
+            workspace: workspace.to_vec(),
+            bracket: before,
+            snapshot,
+            since,
+        }))
     }
 }
 
