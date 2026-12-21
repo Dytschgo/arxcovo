@@ -646,9 +646,13 @@ impl Broker<'_> {
                     && current.pid == Some(active.peer.credentials.pid)),
             UNCONFIRMED
         );
-        if !current.inactive() {
-            stop(&active.unit, by)?;
-        }
+        // This lease's own writer may have failed instead of ending inactive.
+        systemd::require_ended(
+            &current,
+            |unit| unit.inactive() || unit.failed_drained(active.boot.invocation),
+            || request_stop(&active.unit, by),
+            || unit(&active.unit, by),
+        )?;
         active.peer.wait_exited(by)?;
         require_empty(&active.cgroup)?;
         if let Some(ticket) = active.ticket {
