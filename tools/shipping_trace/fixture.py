@@ -243,8 +243,14 @@ class Guest:
         self.enter(CHILD, nr, *args)
         self.commit(CHILD, self.cred(state), state)
 
+    def auxv(self, tid, role):
+        # The sixth register is unused by prctl and holds whatever the caller left there.
+        self.m["sites"][role].setdefault("157", [104])
+        self.enter(tid, 157, 0x41555856, 0x7000, 512, 0, 0, 0xdead)
+        self.leave(tid, 416)
+
     def scenario(self, *, install=True, worker=False, managers=(), helpers=(), held=False, argv=None,
-                 retire=(), late=(), exits=None, xattr=(), prctls=(), actor_calls=(), unreturned=()):
+                 retire=(), late=(), exits=None, xattr=(), prctls=(), actor_calls=(), unreturned=(), auxv=()):
         # Each helper is one argv or a chain of execs on the same PID 1 child task.
         # `worker` births WORKER (and WORKER2 when 2). `retire` workers return with
         # SYS_exit(0) right after birth; `late` workers return between the markers.
@@ -252,7 +258,7 @@ class Guest:
         # (TID, syscall) listener or enrollment ACL writes after the handoff. `prctls` are
         # (TID, option, pointer) runtime prctl calls after the handoff, `actor_calls` plain
         # syscalls of the final actor, and `unreturned` (TID, syscall) calls still blocked
-        # in the kernel at P3.
+        # in the kernel at P3. `auxv` names the roles whose startup reads its auxiliary vector.
         self.stop("start_kernel", 0)
         self.put(task(0), "task_struct", pid=0, tgid=0, start_time=0)
         self.birth(0, 1, replace(ENTRY, bound=PID1_CAPS))
@@ -282,6 +288,8 @@ class Guest:
             self.filtered = True
             self.put(task(MAIN), "task_struct", seccomp_mode=2, seccomp_filter=K+2)
             self.leave(MAIN)
+        if "main" in auxv:
+            self.auxv(MAIN, "main")
         self.clone(ORD)
         self.capset(ORD, STRIPPED)
         self.stop("handoff")
@@ -314,6 +322,8 @@ class Guest:
         self.capset(CHILD, c)
         self.enter(CHILD, 42)
         self.leave(CHILD)
+        if "b1" in auxv:
+            self.auxv(CHILD, "b1")
         self.enter(CHILD, 157, 38, 1)
         self.leave(CHILD)
         c = replace(c, groups=())
@@ -340,6 +350,8 @@ class Guest:
                 self.mem[addr] = word(7)
             else:
                 self.mem[addr] = bytes.fromhex(self.m["pins"][key])
+        if "actor" in auxv:
+            self.auxv(CHILD, "actor")
         for nr in actor_calls:
             self.enter(CHILD, nr)
             self.leave(CHILD)

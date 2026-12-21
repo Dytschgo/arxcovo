@@ -3,7 +3,8 @@
 **Unverified on real hardware.** The tests use synthetic CPU stops. No Sentinel
 boot, shipping qualification, deployment or real kernel layout is included.
 Live collection requires Linux, Python 3.11+, one x86-64 TCG CPU and a reviewed
-release-specific manifest. Offline tests use only the standard library.
+release-specific manifest. Offline tests use only the standard library. On Linux
+with `gcc` they also compile the real plugin source against `plugin/mock` and run it.
 
 ```sh
 python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py' -v
@@ -34,6 +35,58 @@ Linux 6.18 can place `start_kernel` in executable `.init.text` within a writable
 `PT_LOAD` segment. The observer accepts this boot hook when the entire section
 is file-backed by one load segment, and requires an executable segment for every
 runtime hook.
+
+### Two observers, one judge
+
+| Transport | Use |
+| --- | --- |
+| **TCG plugin** (`--plugin`) | The `N-trace` observer. `plugin/shipping_trace_plugin.c` runs inside the pinned QEMU and records each hook without stopping the guest. |
+| gdbstub (`--socket`) | The original all-stop observer. It is far too slow for the service's own deadlines, and stays as the reference the plugin is tested against. |
+
+Both supply the same ordered registers and guest bytes to the same `Trace`, and
+`verifier.py` alone decides. The plugin only reads: it has no code that writes guest
+registers or memory, and it makes no pass or fail decision. It selects what to report
+from facts it proves itself: PID 1, the direct children PID 1 creates, the service task
+and every task born from it, by task address, start time, TID and thread group. A task
+that shares a tracked thread group or has a tracked parent is always reported, and the
+verifier refuses it. If the plugin leaves out something the verifier needs, the read
+refuses with `uncaptured guest memory` or `uncaptured register`.
+
+Every record has a sequence number. Any problem inside the plugin becomes one `FATAL`
+record and ends the observation: a full buffer, an unreadable register or byte, a hook
+that starts in the middle of an instruction, a second vCPU, or a full tracking table.
+The plugin syncs the stream before and after it writes the trailer. If a sync or the
+final close fails, QEMU exits with status 70 and the run refuses, whatever the stream
+holds. The run passes only if QEMU exits with status 0 after a `TRAILER` that confirms
+the exact record count, a clean close and the translation of every expected kernel hook
+(`int80` and `fast32` never run, so they are not expected). The stream header binds
+the launch nonce, manifest digest, QEMU digest and plugin ABI. The CLI takes no stream
+path: it reads only what its own QEMU child writes into a fresh `0700` directory.
+
+User markers are matched when the service runs them, not when they are translated. QEMU
+shares translated code between processes, so the plugin checks that the running address
+is `mm.start_code + offset` and that the current task is tracked. The same bytes in
+another process or mapping add nothing.
+
+### The execveat path
+
+The observer does not read the user-space `execveat` path at syscall entry. A fresh
+`clone3` child may not have that page mapped yet, so the read could fail on an honest
+run, and the user could still change the bytes afterwards. The required check is at
+`do_execveat_common`, on the **kernel's own copy** of the filename: it must be empty, the
+descriptor must match, and `verifier.py` refuses an exec without that evidence. Every
+other failed read still refuses the run.
+
+### PR_GET_AUXV
+
+Rust's standard library calls `prctl(PR_GET_AUXV, buffer, size, 0, 0)` early in each
+image. It copies the process's own auxiliary vector out and changes nothing. It is
+accepted only from main after its filter is installed, from B1 before it registers and
+from the actor, only at a reviewed `sites.<role>["157"]` offset, only with size 512 and
+only with the exact result 416, the size of the pinned kernel's saved vector. Any other
+result refuses, so a kernel change needs a new review of that number. The call must leave
+credentials unchanged like any other. The evidence keeps the option and size. The larger
+retry that the library makes after a short buffer refuses.
 
 Other PID 1 children are not decoded unless they exec the measured daemon path.
 The ADR 0100 writer and quota-observer units start with
@@ -144,14 +197,57 @@ inputs=(--manifest "$MANIFEST" --manifest-sha256 "$APPROVED_SHA256"
 python3 -I -B tools/shipping_trace/trace_guest.py "${inputs[@]}" --dry-run
 ```
 
-In a second terminal with the same private run path and umask, start the
-disposable qualification guest. Supply the audited machine, boot media,
-root device, writable state and remaining kernel arguments for that release.
-Use `systemd.firstboot=no` to skip interactive first-boot setup on fresh Arch
-trace images.
+Supply the audited machine, boot media, root device, writable state and remaining
+kernel arguments for that release. Use `systemd.firstboot=no` to skip interactive
+first-boot setup on fresh Arch trace images. Keep the guest isolated and the root
+image sealed. Use the shipping service under PID 1 with **no installed shipping
+record**. The publication gate follows P3.
 
-Keep the guest isolated and the root image sealed. Use the shipping service
-under PID 1 with **no installed shipping record**. The publication gate follows P3.
+### With the TCG plugin
+
+Build the plugin without root, on the trace host, in a new private directory:
+
+```sh
+umask 077
+mkdir -m 700 "$BUILD"
+python3 -I -B tools/shipping_trace/build_plugin.py --out-dir "$BUILD"
+```
+
+`build_plugin.py` refuses unless the compiler, linker, `qemu-plugin.h`, `glib.h` and
+`glibconfig.h` have the reviewed digests in its `SENTINEL` table. It builds twice in
+different directories, requires identical bytes, and writes `shipping_trace_plugin.so`
+and `plugin-pins.v1.json`. The pins cover the source, the plugin, those five inputs and
+`/usr/bin/qemu-system-x86_64`. An independent reviewer rebuilds with
+`--expect-pins-sha256` and approves the SHA-256 of that pin file. Then run:
+
+```sh
+python3 -I -B tools/shipping_trace/trace_guest.py "${inputs[@]}" \
+  --plugin "$BUILD/shipping_trace_plugin.so" --plugin-pins "$BUILD/plugin-pins.v1.json" \
+  --plugin-pins-sha256 "$APPROVED_PINS_SHA256" --qemu /usr/bin/qemu-system-x86_64 \
+  --output "$RUN/out" -- \
+  -kernel "$KERNEL" -initrd "$INITRD" -append "nokaslr systemd.firstboot=no $APPEND" \
+  "${AUDITED_GUEST_ARGS[@]}"
+```
+
+The observer checks the pins, copies the verified plugin bytes into its private
+directory and starts exactly the QEMU file it hashed, with
+`-accel tcg,tb-size=512 -cpu max,-la57 -smp 1 -m 4G -plugin ...`. The arguments after
+`--` may only name media and devices from a fixed list. Anything that could change the
+CPU, memory, accelerator, clock (`-icount`), debug stub, plugins or saved state refuses.
+So does anything that could open a QEMU monitor or load guest memory: `-serial` takes only
+`none`, `null`, `stdio` or `file:<path>` without a comma, `-display` and `-monitor` only
+`none`, and `-device` and `-object` only the names listed in `plugin_stream.py`. KVM is
+not possible.
+
+The buffer between the CPU and the stream writer is 256 MiB and overflowing it refuses
+the run. The stream needs about 1 GB of free space. It holds raw guest memory: it is
+`0600`, deleted after a pass and kept with `qemu.log` after a refusal, for diagnosis only.
+Nothing can read it back in. Delete that directory when the diagnosis is done.
+
+### With the gdbstub
+
+In a second terminal with the same private run path and umask, start the
+disposable qualification guest.
 
 ```sh
 umask 077
@@ -313,8 +409,12 @@ Any PR_SET_DUMPABLE call refuses. The supported kernel has cap_last_cap 40.
 B1 reads each bounding bit in order, deferring SETPCAP until last and
 dropping each remaining set bit immediately after its positive read.
 
+Add the `PR_GET_AUXV` wrapper to the plan for `main`, `b1` and `actor` under `"157"`:
+`{"rust": "pr_get_auxv_dynamic", "select": "all"}`. `"nr"` cannot be used there, because
+the function contains an indirect jump.
+
 Only qualify builds with all reviewed sites present and observable and
 readable kernel mappings at the user markers.
 A different kernel layout, filter, launch sequence, ABI or unavailable
 observation needs independent review. The offline tests cannot establish live
-breakpoint coverage or guest timing.
+hook coverage or guest timing.
