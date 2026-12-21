@@ -1,0 +1,650 @@
+"""Render the Session 2 grant: sudoers drop-in, Path A install card and revoke card.
+
+    python3 -I -B render_grant.py render --plan PLAN --pins runner-pins.v1.json --out DIR
+    python3 -I -B render_grant.py audit-cards CARD.sh [CARD.sh ...]
+
+`render` writes, into DIR (which must not exist):
+  arxcovo-session2.sudoers         the ADR 0093-modeled drop-in (also embedded in the card)
+  S6-session2-grant-install.sh     the one Path A card for Session 2 (`--check` mode included)
+  S6-session2-grant-revoke.sh      standalone Path A fallback revocation (`--check` included)
+  render-manifest.v1.json          SHA-256 of each rendered file
+
+`audit-cards` scans Session 2 review cards for `/etc/sudoers.d`, `sudo -l`,
+`arxcovo-sentinel`, `sudoers` and `visudo` checks. The standard card envelope
+is compatible with a pre-installed, pinned `/etc/sudoers.d/arxcovo-session2`;
+every other match is flagged for the Sentinel card re-audit.
+
+Rendered values stay owner-private. Unverified on real hardware.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+import plan_schema as schema
+import session2_runner as runner
+
+PINS_SCHEMA = "arxcovo.session2-runner-pins.v1"
+MANIFEST_SCHEMA = "arxcovo.session2-render.v1"
+STAGE_NAME = ".arxcovo-session2-stage"
+TIMER_EXTRA_SECONDS = 600
+UNIT_NAMES = (runner.TIMER_UNIT, runner.TIMER_SERVICE, runner.BOOT_UNIT)
+ARXD_STATUS_TAIL = " /usr/local/libexec/arxcovo/arxd service status"
+
+SUDOERS_TEMPLATE = """\
+# /etc/sudoers.d/arxcovo-session2: ADR 0093 amendment 2026-12-21, Step 6 Session 2 only.
+# Time-limited. Removed by the runner, its expiry timer, its boot cleanup or the
+# S6-session2-grant-revoke Path A card. Unverified on real hardware.
+Defaults!{runner} env_reset, !setenv, secure_path="/usr/bin", fdexec=always
+{login} {host} = (root:root) CWD=/ NOPASSWD: NOSETENV: sha256:{digest} {runner} next
+{login} {host} = (root:root) CWD=/ NOPASSWD: NOSETENV: sha256:{digest} {runner} revoke
+"""
+
+
+class RenderError(ValueError):
+    pass
+
+
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def render_sudoers(plan, runner_sha256):
+    if not re.fullmatch(r"[0-9a-f]{64}", runner_sha256 or ""):
+        raise RenderError("runner_sha256 must be 64 lower-case hex digits")
+    text = SUDOERS_TEMPLATE.format(
+        runner=schema.validate_safe_path(plan.runner_path, "runner_path"),
+        login=schema.validate_owner_login(plan.owner_login),
+        host=schema.validate_sudo_host(plan.sudo_host),
+        digest=runner_sha256)
+    return text.encode("ascii")
+
+
+def _unit_texts(plan, plan_sha256, timer_wait):
+    service = f"""\
+[Unit]
+Description=Arxcovo Step 6 Session 2 grant expiry (ADR 0093 amendment)
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/rm -f -- {plan.sudoers_path}
+ExecStart=/usr/bin/python3 -I -B {plan.python_path} --timer-expire --plan {plan.plan_path} --plan-sha256 {plan_sha256}
+TimeoutStartSec={timer_wait}
+"""
+    boot = f"""\
+[Unit]
+Description=Arxcovo Step 6 Session 2 grant cleanup after a reboot (ADR 0093 amendment)
+DefaultDependencies=no
+ConditionPathExists={plan.sudoers_path}
+RequiresMountsFor=/etc/sudoers.d {plan.state_dir} {plan.python_path}
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/rm -f -- {plan.sudoers_path}
+ExecStart=-/usr/bin/python3 -I -B {plan.python_path} --boot-cleanup --plan {plan.plan_path} --plan-sha256 {plan_sha256}
+TimeoutStartSec=300
+
+[Install]
+WantedBy=local-fs.target
+"""
+    return service, boot
+
+
+INSTALL_TEMPLATE = r"""#!/usr/bin/bash
+# S6-session2-grant-install: the one Path A card that installs the Step 6 Session 2
+# scoped runner grant (ADR 0093 amendment 2026-12-21). Rendered by
+# tools/session2_runner/render_grant.py. Review the rendered bytes and pin their
+# SHA-256 before the card opens. Unverified on real hardware.
+#
+#   bash S6-session2-grant-install.sh --check   non-root, changes nothing
+#   Path A loader, once, as root, no arguments  installs the grant
+set -euo pipefail
+umask 077
+export LC_ALL=C PATH=/usr/bin
+
+readonly OWNER_LOGIN='@@OWNER_LOGIN@@'
+readonly OWNER_UID='@@OWNER_UID@@'
+readonly OWNER_GID='@@OWNER_GID@@'
+readonly BOOT_ID='@@BOOT_ID@@'
+readonly EXPIRES='@@EXPIRES@@'
+readonly MAX_TTL='@@MAX_TTL@@'
+readonly MACHINE_ID_SHA256='@@MACHINE_ID_SHA256@@'
+readonly BUNDLE='@@BUNDLE_DIR@@'
+readonly RUNNER='@@RUNNER_PATH@@'
+readonly LIBEXEC='@@LIBEXEC_DIR@@'
+readonly PRIVATE='@@PRIVATE_DIR@@'
+readonly PY='@@PYTHON_PATH@@'
+readonly PLAN='@@PLAN_PATH@@'
+readonly STATE='@@STATE_DIR@@'
+readonly REVIEW='@@REVIEW_DIR@@'
+readonly LOGDIR='@@LOG_DIR@@'
+readonly CARDS_LOG='@@CARDS_LOG@@'
+readonly SUDOERS='@@SUDOERS_PATH@@'
+readonly STAGE='@@STAGE_PATH@@'
+readonly RUNNER_SHA256='@@RUNNER_SHA256@@'
+readonly PY_SHA256='@@PY_SHA256@@'
+readonly PLAN_SHA256='@@PLAN_SHA256@@'
+readonly SUDOERS_SHA256='@@SUDOERS_SHA256@@'
+readonly SUDOERS_SIZE='@@SUDOERS_SIZE@@'
+readonly STATE_INIT_SHA256='@@STATE_INIT_SHA256@@'
+readonly TIMER_UNIT='/run/systemd/system/@@TIMER_UNIT@@'
+readonly TIMER_SERVICE='/run/systemd/system/@@TIMER_SERVICE@@'
+readonly BOOT_UNIT='/etc/systemd/system/@@BOOT_UNIT@@'
+readonly BOOT_WANTS='/etc/systemd/system/local-fs.target.wants/@@BOOT_UNIT@@'
+REVIEW_CARDS=(
+@@REVIEW_CARD_LINES@@
+)
+readonly REVIEW_CARDS
+
+refusals=0
+verdict() {
+  local name=$1
+  shift
+  if "$@" >/dev/null 2>&1; then echo "pass $name"; else echo "refuse $name"; refusals=$((refusals + 1)); fi
+}
+sha_is() { [ "$(sha256sum -- "$2" | cut -c1-64)" = "$1" ]; }
+plain_file() { [ -f "$1" ] && [ ! -L "$1" ]; }
+absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+bundle_file() { plain_file "$2" && sha_is "$1" "$2"; }
+boot_ok() { [ "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT_ID" ]; }
+ttl_ok() {
+  local now
+  now=$(date +%s)
+  [ "$now" -lt "$EXPIRES" ] && [ $((EXPIRES - now)) -le "$MAX_TTL" ]
+}
+machine_ok() { [ "$(sha256sum < /etc/machine-id | cut -c1-64)" = "$MACHINE_ID_SHA256" ]; }
+
+preconditions() {
+  local tool entry path
+  verdict boot_id boot_ok
+  verdict grant_ttl ttl_ok
+  verdict machine_id machine_ok
+  for tool in /usr/bin/visudo /usr/bin/systemctl /usr/bin/python3 /usr/bin/runuser /usr/bin/sudo /usr/bin/sha256sum; do
+    verdict "tool:${tool##*/}" test -x "$tool"
+  done
+  verdict bundle:session2-runner bundle_file "$RUNNER_SHA256" "$BUNDLE/session2-runner"
+  verdict bundle:session2_runner.py bundle_file "$PY_SHA256" "$BUNDLE/session2_runner.py"
+  verdict bundle:session2-plan.v1.json bundle_file "$PLAN_SHA256" "$BUNDLE/session2-plan.v1.json"
+  for entry in "${REVIEW_CARDS[@]}"; do
+    verdict "review:${entry%% *}" bundle_file "${entry#* }" "$BUNDLE/review/${entry%% *}.sh"
+  done
+  verdict libexec_parent test -d /usr/local/libexec
+  for path in "$LIBEXEC" "$STATE" "$LOGDIR" "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"; do
+    verdict "absent:$path" absent "$path"
+  done
+  if [ -r /etc/sudoers.d ] && [ -x /etc/sudoers.d ]; then
+    verdict "absent:$SUDOERS" absent "$SUDOERS"
+    verdict "absent:$STAGE" absent "$STAGE"
+  else
+    echo "unknown absent:$SUDOERS (root only)"
+    echo "unknown absent:$STAGE (root only)"
+  fi
+}
+
+if [ "${1-}" = --check ]; then
+  [ "$#" -eq 1 ] || { echo "refuse usage"; exit 64; }
+  verdict owner_uid test "$(id -u)" = "$OWNER_UID"
+  preconditions
+  if [ "$refusals" -eq 0 ]; then exit 0; fi
+  exit 1
+fi
+[ "$#" -eq 0 ] || { echo "refuse usage"; exit 64; }
+[ "$(id -u)" = 0 ] || { echo "refuse not_root"; exit 70; }
+preconditions
+[ "$refusals" -eq 0 ] || { echo "refuse preconditions=$refusals"; exit 70; }
+
+snap() {
+  find /etc/sudoers.d -mindepth 1 -printf '%f %y %U:%G %m %s\n' | sort
+  find /etc/sudoers.d -type f -exec sha256sum {} + | sort
+}
+without() { grep -v -x -F -e "$1" -e "$2" || true; }
+take() {
+  local tmp
+  plain_file "$1"
+  tmp=$(mktemp -- "$2.XXXXXX")
+  cat -- "$1" > "$tmp"
+  chown root:root -- "$tmp"
+  chmod "$3" -- "$tmp"
+  sha_is "$4" "$tmp"
+  ln -T -- "$tmp" "$2"
+  rm -- "$tmp"
+  [ "$(stat -c '%u:%g %a %h' -- "$2")" = "0:0 ${3#0} 1" ]
+  sha_is "$4" "$2"
+}
+write_new() {
+  ( set -C; cat > "$1" )
+  created+=("$1")
+  chmod 0644 -- "$1"
+}
+
+created=()
+staged=0
+published=0
+mirror=''
+before=''
+finish() {
+  local rc=$? i
+  set +e
+  if [ -n "$mirror" ]; then rm -rf -- "$mirror"; fi
+  if [ "$rc" -ne 0 ]; then
+    echo "rollback rc=$rc"
+    if [ "$published" = 1 ] && sha_is "$SUDOERS_SHA256" "$SUDOERS"; then rm -f -- "$SUDOERS"; fi
+    if [ "$staged" = 1 ]; then rm -f -- "$STAGE"; fi
+    systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1
+    systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1
+    for ((i = ${#created[@]} - 1; i >= 0; i--)); do rm -rf -- "${created[i]}"; done
+    systemctl daemon-reload >/dev/null 2>&1
+    if visudo -c -q >/dev/null 2>&1; then echo visudo_after_rollback=pass; else echo visudo_after_rollback=FAIL; fi
+    if [ -n "$before" ]; then
+      if [ "$before" = "$(snap)" ]; then echo sudoers_d=unchanged; else echo sudoers_d=CHANGED; rc=72; fi
+    fi
+  fi
+  exit "$rc"
+}
+trap finish EXIT
+
+echo "step baseline"
+before=$(snap)
+main_before=$(sha256sum < /etc/sudoers)
+visudo -c -q
+[ "$(stat -c '%u:%g %a %F' /etc/sudoers)" = "0:0 440 regular file" ]
+[ "$(stat -c '%u:%g %F' /etc/sudoers.d)" = "0:0 directory" ]
+[ $((8#$(stat -c '%a' /etc/sudoers.d) & 8#022)) -eq 0 ]
+[ "$(grep -c -E '^[[:space:]]*[@#]include' /etc/sudoers)" = 1 ]
+grep -q -x -E '[@#]includedir /etc/sudoers[.]d' /etc/sudoers
+base_list=$(sudo -l -U "$OWNER_LOGIN" 2>&1 || true)
+extra=$(printf '%s\n' "$base_list" | grep -E 'NOPASSWD|!authenticate' | grep -v -E '@@ARXD_STATUS_RE@@$' || true)
+[ -z "$extra" ] || { echo "refuse baseline_passwordless_route"; exit 70; }
+if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -- /usr/bin/true >/dev/null 2>&1; then
+  echo "refuse baseline_true_allowed"
+  exit 70
+fi
+echo "pass baseline sudoers_d_sha256=$(printf '%s\n' "$before" | sha256sum | cut -c1-64)"
+
+echo "step custody"
+mkdir -m 0755 -- "$LIBEXEC"
+created+=("$LIBEXEC")
+mkdir -m 0700 -- "$PRIVATE"
+mkdir -m 0700 -- "$STATE"
+created+=("$STATE")
+mkdir -m 0700 -- "$REVIEW" "$STATE/exec"
+mkdir -m 0750 -- "$LOGDIR"
+created+=("$LOGDIR")
+chown "root:$OWNER_GID" -- "$LOGDIR"
+take "$BUNDLE/session2-runner" "$RUNNER" 0755 "$RUNNER_SHA256"
+take "$BUNDLE/session2_runner.py" "$PY" 0600 "$PY_SHA256"
+take "$BUNDLE/session2-plan.v1.json" "$PLAN" 0600 "$PLAN_SHA256"
+for entry in "${REVIEW_CARDS[@]}"; do
+  take "$BUNDLE/review/${entry%% *}.sh" "$REVIEW/${entry%% *}.sh" 0600 "${entry#* }"
+done
+( set -C; printf '%s\n' '@@STATE_INIT_JSON@@' > "$STATE/state.json" )
+sha_is "$STATE_INIT_SHA256" "$STATE/state.json"
+( set -C; : > "$CARDS_LOG" )
+chown "root:$OWNER_GID" -- "$CARDS_LOG"
+chmod 0640 -- "$CARDS_LOG"
+
+echo "step units"
+now=$(date +%s)
+remaining=$((EXPIRES - now))
+[ "$remaining" -gt 60 ] && [ "$remaining" -le "$MAX_TTL" ]
+write_new "$TIMER_SERVICE" <<'UNIT_EOF'
+@@TIMER_SERVICE_TEXT@@UNIT_EOF
+write_new "$TIMER_UNIT" <<UNIT_EOF
+[Unit]
+Description=Arxcovo Step 6 Session 2 grant expiry timer (monotonic)
+
+[Timer]
+OnActiveSec=${remaining}s
+AccuracySec=1s
+RemainAfterElapse=no
+Unit=@@TIMER_SERVICE@@
+UNIT_EOF
+write_new "$BOOT_UNIT" <<'UNIT_EOF'
+@@BOOT_UNIT_TEXT@@UNIT_EOF
+systemctl daemon-reload
+systemctl enable -- @@BOOT_UNIT@@
+created+=("$BOOT_WANTS")
+[ "$(systemctl is-enabled -- @@BOOT_UNIT@@)" = enabled ]
+systemctl start -- @@TIMER_UNIT@@
+[ "$(systemctl is-active -- @@TIMER_UNIT@@)" = active ]
+
+echo "step stage"
+absent "$SUDOERS"
+absent "$STAGE"
+( set -C; cat > "$STAGE" ) <<'SUDOERS_EOF'
+@@SUDOERS_TEXT@@SUDOERS_EOF
+staged=1
+chown root:root -- "$STAGE"
+chmod 0440 -- "$STAGE"
+[ "$(stat -c '%u:%g %a %h %F' -- "$STAGE")" = "0:0 440 1 regular file" ]
+sha_is "$SUDOERS_SHA256" "$STAGE"
+visudo -c -q -f "$STAGE"
+
+echo "step mirror"
+mirror=$(mktemp -d /run/arx-session2-mirror.XXXXXX)
+cp -a -- /etc/sudoers "$mirror/sudoers"
+cp -a -- /etc/sudoers.d "$mirror/sudoers.d"
+rm -f -- "$mirror/sudoers.d/${STAGE##*/}"
+cp -a -- "$STAGE" "$mirror/sudoers.d/${SUDOERS##*/}"
+sed -i -E "s|^([@#]includedir) /etc/sudoers[.]d\$|\\1 $mirror/sudoers.d|" "$mirror/sudoers"
+[ "$(grep -c -x -F -e "@includedir $mirror/sudoers.d" -e "#includedir $mirror/sudoers.d" "$mirror/sudoers")" = 1 ]
+visudo -c -q -f "$mirror/sudoers"
+rm -rf -- "$mirror"
+mirror=''
+[ "$(sha256sum < /etc/sudoers)" = "$main_before" ]
+[ "$before" = "$(snap | without "${STAGE##*/} f 0:0 440 $SUDOERS_SIZE" "$SUDOERS_SHA256  $STAGE")" ]
+
+echo "step publish"
+ln -T -- "$STAGE" "$SUDOERS"
+published=1
+rm -- "$STAGE"
+staged=0
+[ "$(stat -c '%u:%g %a %h %F' -- "$SUDOERS")" = "0:0 440 1 regular file" ]
+sha_is "$SUDOERS_SHA256" "$SUDOERS"
+visudo -c -q -f "$SUDOERS"
+visudo -c -q
+
+echo "step effective"
+as_owner() { runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k "$@" >/dev/null 2>&1; }
+must_allow() { if as_owner "$@"; then echo "pass allowed: $*"; else echo "refuse missing: $*"; exit 70; fi; }
+must_deny() { if as_owner "$@"; then echo "refuse allows: $*"; exit 70; fi; echo "pass denied: $*"; }
+must_allow -l -- "$RUNNER" next
+must_allow -l -- "$RUNNER" revoke
+must_deny -- /usr/bin/true
+must_deny -l -- "$RUNNER"
+must_deny -l -- "$RUNNER" next extra
+must_deny -l -- "$RUNNER" NEXT
+must_deny -l -- "$RUNNER" --timer-expire
+must_deny -l -- "$RUNNER" --boot-cleanup
+must_deny -l -u nobody -- "$RUNNER" next
+must_deny -l -- /usr/bin/python3
+must_deny -l -- /usr/bin/bash
+must_deny -l -- /usr/bin/visudo
+after_list=$(sudo -l -U "$OWNER_LOGIN" 2>&1 || true)
+extra=$(printf '%s\n' "$after_list" | grep -E 'NOPASSWD|!authenticate' | grep -v -F -e "$RUNNER next" -e "$RUNNER revoke" | grep -v -E '@@ARXD_STATUS_RE@@$' || true)
+[ -z "$extra" ] || { echo "refuse effective_extra_passwordless_route"; exit 70; }
+
+echo "step sudoers_d"
+if [ "$before" != "$(snap | without "${SUDOERS##*/} f 0:0 440 $SUDOERS_SIZE" "$SUDOERS_SHA256  $SUDOERS")" ]; then
+  echo sudoers_d=UNEXPECTED
+  exit 72
+fi
+echo sudoers_d=only_session2_added
+echo "session2_grant=installed expires_utc_epoch=$EXPIRES timer_remaining_s=$remaining"
+"""
+
+REVOKE_TEMPLATE = r"""#!/usr/bin/bash
+# S6-session2-grant-revoke: standalone Path A fallback that revokes the Step 6
+# Session 2 runner grant (ADR 0093 amendment 2026-12-21). The runner revokes on
+# its own after the last card, on any failure, at expiry and after a reboot;
+# this card is for when the runner cannot. Unverified on real hardware.
+#
+#   bash S6-session2-grant-revoke.sh --check   non-root, changes nothing
+#   Path A loader, once, as root, no arguments  revokes and cleans up
+set -euo pipefail
+umask 077
+export LC_ALL=C PATH=/usr/bin
+
+readonly OWNER_LOGIN='@@OWNER_LOGIN@@'
+readonly RUNNER='@@RUNNER_PATH@@'
+readonly LIBEXEC='@@LIBEXEC_DIR@@'
+readonly STATE='@@STATE_DIR@@'
+readonly REVIEW='@@REVIEW_DIR@@'
+readonly SUDOERS='@@SUDOERS_PATH@@'
+readonly STAGE='@@STAGE_PATH@@'
+readonly TIMER_UNIT='/run/systemd/system/@@TIMER_UNIT@@'
+readonly TIMER_SERVICE='/run/systemd/system/@@TIMER_SERVICE@@'
+readonly BOOT_UNIT='/etc/systemd/system/@@BOOT_UNIT@@'
+readonly BOOT_WANTS='/etc/systemd/system/local-fs.target.wants/@@BOOT_UNIT@@'
+
+refusals=0
+verdict() {
+  local name=$1
+  shift
+  if "$@" >/dev/null 2>&1; then echo "pass $name"; else echo "refuse $name"; refusals=$((refusals + 1)); fi
+}
+present() { [ -e "$1" ] || [ -L "$1" ]; }
+report() { if present "$1"; then echo "pass present:$1"; else echo "pass absent:$1"; fi; }
+
+if [ "${1-}" = --check ]; then
+  [ "$#" -eq 1 ] || { echo "refuse usage"; exit 64; }
+  for tool in /usr/bin/visudo /usr/bin/systemctl /usr/bin/runuser /usr/bin/sudo; do
+    verdict "tool:${tool##*/}" test -x "$tool"
+  done
+  if [ -r /etc/sudoers.d ] && [ -x /etc/sudoers.d ]; then report "$SUDOERS"; else echo "unknown grant (root only)"; fi
+  for path in "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS" "$LIBEXEC"; do report "$path"; done
+  if [ "$refusals" -eq 0 ]; then exit 0; fi
+  exit 1
+fi
+[ "$#" -eq 0 ] || { echo "refuse usage"; exit 64; }
+[ "$(id -u)" = 0 ] || { echo "refuse not_root"; exit 70; }
+
+snap() {
+  find /etc/sudoers.d -mindepth 1 -printf '%f %y %U:%G %m %s\n' | sort
+  find /etc/sudoers.d -type f -exec sha256sum {} + | sort
+}
+others() { awk -v a="$SUDOERS" -v b="$STAGE" '$1 != "arxcovo-session2" && $1 != ".arxcovo-session2-stage" && $2 != a && $2 != b'; }
+before=$(snap | others)
+
+rm -f -- "$SUDOERS" "$STAGE"
+if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then ( : > "$STATE/expired" ); fi
+systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1 || true
+systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1 || true
+rm -f -- "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"
+systemctl daemon-reload
+rm -rf -- "$LIBEXEC" "$REVIEW" "$STATE/exec"
+visudo -c -q
+for path in "$SUDOERS" "$STAGE" "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS" "$LIBEXEC"; do
+  if present "$path"; then echo "refuse leftover:$path"; exit 71; fi
+done
+if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -l -- "$RUNNER" next >/dev/null 2>&1; then
+  echo "refuse runner_still_allowed"
+  exit 71
+fi
+if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -- /usr/bin/true >/dev/null 2>&1; then
+  echo "refuse true_allowed"
+  exit 71
+fi
+if [ "$before" = "$(snap)" ]; then echo sudoers_d=only_session2_removed; else echo sudoers_d=CHANGED; exit 72; fi
+echo session2_grant=revoked
+"""
+
+
+def _fill(template, values):
+    out = template
+    for key, value in values.items():
+        out = out.replace(f"@@{key}@@", value)
+    leftover = re.search(r"@@[A-Z0-9_]+@@", out)
+    if leftover:
+        raise RenderError(f"unfilled placeholder {leftover.group(0)}")
+    return out.encode("ascii")
+
+
+def _check_pins(plan, plan_bytes, pins):
+    if not isinstance(pins, dict) or pins.get("schema") != PINS_SCHEMA:
+        raise RenderError(f"pins schema must be {PINS_SCHEMA}")
+    expected = {
+        "plan_sha256": sha256_hex(plan_bytes),
+        "boot_id": plan.boot_id,
+        "expires_utc_epoch": plan.expires_utc_epoch,
+        "paths": dict(plan.paths),
+        "python_exe": schema.PYTHON_EXE,
+    }
+    for key, value in expected.items():
+        if pins.get(key) != value:
+            raise RenderError(f"pins {key} does not match the plan")
+    for key in ("runner_sha256", "python_sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", str(pins.get(key, ""))):
+            raise RenderError(f"pins {key} must be 64 lower-case hex digits")
+
+
+def _common_values(plan):
+    return {
+        "OWNER_LOGIN": schema.validate_owner_login(plan.owner_login),
+        "RUNNER_PATH": plan.runner_path,
+        "LIBEXEC_DIR": plan.runner_path.rsplit("/", 1)[0],
+        "STATE_DIR": plan.state_dir,
+        "REVIEW_DIR": plan.review_dir,
+        "SUDOERS_PATH": plan.sudoers_path,
+        "STAGE_PATH": plan.sudoers_path.rsplit("/", 1)[0] + "/" + STAGE_NAME,
+        "TIMER_UNIT": runner.TIMER_UNIT,
+        "TIMER_SERVICE": runner.TIMER_SERVICE,
+        "BOOT_UNIT": runner.BOOT_UNIT,
+    }
+
+
+def render_install_card(plan, plan_bytes, pins, sudoers):
+    plan_sha = sha256_hex(plan_bytes)
+    state_init = runner.encode_state(runner.initial_state(plan_sha))
+    state_json = state_init.decode("ascii").rstrip("\n")
+    if "'" in state_json:
+        raise RenderError("state JSON must not contain single quotes")
+    timer_wait = schema.max_card_runtime(plan) + TIMER_EXTRA_SECONDS
+    service, boot = _unit_texts(plan, plan_sha, timer_wait)
+    private_dir = plan.python_path.rsplit("/", 1)[0]
+    if plan.plan_path.rsplit("/", 1)[0] != private_dir:
+        raise RenderError("plan and runner must share the private directory")
+    values = _common_values(plan)
+    values.update({
+        "OWNER_UID": str(plan.owner_uid),
+        "OWNER_GID": str(plan.owner_gid),
+        "BOOT_ID": plan.boot_id,
+        "EXPIRES": str(plan.expires_utc_epoch),
+        "MAX_TTL": str(schema.MAX_TTL_SECONDS),
+        "MACHINE_ID_SHA256": plan.machine_id_sha256,
+        "BUNDLE_DIR": plan.bundle_dir,
+        "PRIVATE_DIR": private_dir,
+        "PYTHON_PATH": plan.python_path,
+        "PLAN_PATH": plan.plan_path,
+        "LOG_DIR": plan.cards_log_path.rsplit("/", 1)[0],
+        "CARDS_LOG": plan.cards_log_path,
+        "RUNNER_SHA256": pins["runner_sha256"],
+        "PY_SHA256": pins["python_sha256"],
+        "PLAN_SHA256": plan_sha,
+        "SUDOERS_SHA256": sha256_hex(sudoers),
+        "SUDOERS_SIZE": str(len(sudoers)),
+        "STATE_INIT_SHA256": sha256_hex(state_init),
+        "STATE_INIT_JSON": state_json,
+        "REVIEW_CARD_LINES": "\n".join(f"  '{card.id} {card.review_sha256}'"
+                                       for card in plan.cards),
+        "TIMER_SERVICE_TEXT": service,
+        "BOOT_UNIT_TEXT": boot,
+        "SUDOERS_TEXT": sudoers.decode("ascii"),
+        "ARXD_STATUS_RE": re.escape(ARXD_STATUS_TAIL).replace("\\ ", " "),
+    })
+    return _fill(INSTALL_TEMPLATE, values)
+
+
+def render_revoke_card(plan):
+    return _fill(REVOKE_TEMPLATE, _common_values(plan))
+
+
+def render_all(plan_bytes, pins):
+    plan = schema.load_plan(plan_bytes, production=True)
+    _check_pins(plan, plan_bytes, pins)
+    for name in UNIT_NAMES:
+        if name.startswith("arxcovo-") or name.startswith("arxd"):
+            raise RenderError(f"unit {name} would collide with arxd or S6 unit checks")
+    sudoers = render_sudoers(plan, pins["runner_sha256"])
+    files = {
+        "arxcovo-session2.sudoers": sudoers,
+        "S6-session2-grant-install.sh": render_install_card(plan, plan_bytes, pins, sudoers),
+        "S6-session2-grant-revoke.sh": render_revoke_card(plan),
+    }
+    manifest = {"schema": MANIFEST_SCHEMA, "plan_sha256": sha256_hex(plan_bytes),
+                "runner_sha256": pins["runner_sha256"],
+                "files": {name: sha256_hex(data) for name, data in sorted(files.items())}}
+    files["render-manifest.v1.json"] = (json.dumps(manifest, sort_keys=True, indent=2)
+                                        + "\n").encode("ascii")
+    return files
+
+
+# ---- Babysitter point 1: sudoers checks inside Session 2 review cards ----
+
+ENVELOPE_LINES = frozenset({
+    "find /etc/sudoers.d -mindepth 1 -printf '%f %y %U:%G %m %s\\n' | sort",
+    "find /etc/sudoers.d -type f -exec sha256sum {} + | sort",
+    "before=$(snap)",
+    "trap 'rc=$?; if [ \"$before\" = \"$(snap)\" ]; then echo sudoers_d=unchanged; "
+    "else echo sudoers_d=CHANGED; rc=72; fi; exit $rc' EXIT",
+})
+_SUDOERS_PATTERNS = (
+    ("sudoers.d", re.compile(r"/etc/sudoers\.d")),
+    ("sudo -l", re.compile(r"\bsudo\b[^|;&\n]*\s(?:-[A-Za-z]*l[A-Za-z]*|--list)\b")),
+    ("arxcovo-sentinel", re.compile(r"arxcovo-sentinel")),
+    ("sudoers", re.compile(r"sudoers", re.IGNORECASE)),
+    ("visudo", re.compile(r"\bvisudo\b")),
+)
+
+
+def audit_cards_sudoers_checks(card_paths):
+    """Classify every sudoers-related line in each Session 2 review card.
+
+    `compatible`: the standard envelope (`snap`, `before=$(snap)` and the
+    before/after `$(snap)` trap). With `/etc/sudoers.d/arxcovo-session2`
+    installed before the first card and unchanged during it, before equals
+    after, so these lines hold. `flagged`: every other matching line. The
+    Sentinel re-audit changes only those lines, to accept the single pinned
+    `arxcovo-session2` digest and still refuse any other entry. `comments`:
+    comment-only lines, listed for context.
+    """
+    report = {}
+    for path in card_paths:
+        text = Path(path).read_bytes().decode("utf-8", "replace")
+        entry = {"compatible": [], "flagged": [], "comments": []}
+        for number, line in enumerate(text.splitlines(), 1):
+            hits = [name for name, rx in _SUDOERS_PATTERNS if rx.search(line)]
+            stripped = line.strip()
+            if stripped == "before=$(snap)":
+                entry["compatible"].append({"line": number, "text": stripped})
+                continue
+            if not hits:
+                continue
+            item = {"line": number, "text": stripped, "patterns": hits}
+            if stripped in ENVELOPE_LINES:
+                entry["compatible"].append(item)
+            elif stripped.startswith("#"):
+                entry["comments"].append(item)
+            else:
+                entry["flagged"].append(item)
+        report[str(path)] = entry
+    return {"cards": report,
+            "flagged_total": sum(len(v["flagged"]) for v in report.values())}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    render = sub.add_parser("render")
+    render.add_argument("--plan", required=True)
+    render.add_argument("--pins", required=True)
+    render.add_argument("--out", required=True)
+    audit = sub.add_parser("audit-cards")
+    audit.add_argument("cards", nargs="+")
+    args = parser.parse_args(argv)
+    if args.command == "audit-cards":
+        result = audit_cards_sudoers_checks(args.cards)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 1 if result["flagged_total"] else 0
+    try:
+        plan_bytes = Path(args.plan).read_bytes()
+        pins = json.loads(Path(args.pins).read_text(encoding="ascii"))
+        files = render_all(plan_bytes, pins)
+        out = Path(args.out)
+        out.mkdir(mode=0o700)
+        for name, data in files.items():
+            (out / name).write_bytes(data)
+    except (RenderError, schema.PlanError, OSError, ValueError) as exc:
+        print(f"refuse: {exc}", file=sys.stderr)
+        return 1
+    for name, data in sorted(files.items()):
+        print(f"{hashlib.sha256(data).hexdigest()}  {name}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
