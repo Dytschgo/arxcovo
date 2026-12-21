@@ -316,6 +316,8 @@ impl WriterLink {
     ) -> Result<Reply> {
         self.check()?;
         let result = (|| {
+            // One frame, whatever multi-step workflow `by` belongs to.
+            let by = effect_wire::wire_step_deadline(by)?;
             work.effect.check(active)?;
             ensure!(input.is_some() == work.effect.takes_input(), UNCONFIRMED);
             let input = input

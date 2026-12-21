@@ -57,7 +57,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One custody step: a single observation, manager call or writer frame.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Bootstrap or create admission: launch, prepare, one independent volume
+/// observation and bind. Each wire call inside keeps its own 5 s lease.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Probe qualification: two writer launches and every flat probe effect.
+const QUALIFY_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct QualificationRequest {
     run: QualificationRun,
@@ -158,7 +164,7 @@ impl InstalledStorageCustody {
         let (requests, queue) = mpsc::sync_channel(1);
         let writer = PublishedWriter::default();
         let worker_writer = writer.clone();
-        let by = Instant::now() + TIMEOUT;
+        let by = Instant::now() + STARTUP_TIMEOUT;
         let worker_store = Arc::clone(&store);
         std::thread::Builder::new()
             .name("arx-storage-custody".into())
@@ -300,7 +306,7 @@ impl InstalledStorageCustody {
         golden: CatalogBinding,
         recipe: [u8; 32],
     ) -> Result<()> {
-        self.request(|done| {
+        self.request_within(QUALIFY_PROBE_TIMEOUT, |done| {
             Request::Qualify(
                 Box::new(QualificationRequest {
                     run,
@@ -325,7 +331,9 @@ impl InstalledStorageCustody {
             disk: request.disk,
             golden: request.golden,
         };
-        let session = self.request(|done| Request::Admit(Box::new(input), authority, done))?;
+        let session = self.request_within(STARTUP_TIMEOUT, |done| {
+            Request::Admit(Box::new(input), authority, done)
+        })?;
         Ok(session)
     }
 
@@ -454,16 +462,29 @@ impl InstalledStorageCustody {
         &self,
         request: impl FnOnce(mpsc::SyncSender<Result<T>>) -> Request,
     ) -> Result<T> {
+        self.request_within(TIMEOUT, request)
+    }
+
+    /// The worker checks every step of the workflow against this same deadline.
+    fn request_within<T>(
+        &self,
+        timeout: Duration,
+        request: impl FnOnce(mpsc::SyncSender<Result<T>>) -> Request,
+    ) -> Result<T> {
         let (done, reply) = mpsc::sync_channel(1);
-        let by = self.submit(request(done))?;
+        let by = self.submit_within(timeout, request(done))?;
         reply
             .recv_timeout(by.saturating_duration_since(Instant::now()))
             .map_err(|_| UNCONFIRMED)?
     }
 
     fn submit(&self, request: Request) -> Result<Instant> {
+        self.submit_within(TIMEOUT, request)
+    }
+
+    fn submit_within(&self, timeout: Duration, request: Request) -> Result<Instant> {
         let bound = self.bound.get().ok_or(UNCONFIRMED)?;
-        let by = Instant::now() + TIMEOUT;
+        let by = Instant::now() + timeout;
         bound
             .requests
             .try_send(Call { by, request })
