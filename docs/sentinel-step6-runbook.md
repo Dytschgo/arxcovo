@@ -650,7 +650,9 @@ Therefore these do **not** qualify, and this runbook does not use them:
 
 #### Merged trace tooling
 
-None of this has produced a shipping trace. The
+The Round 6 Stage 3 run produced a shipping trace in a pure-TCG guest (provenance
+[below](#round-6-plugin-qemu-pin-and-stage-3-provenance)); nothing here has run on
+installed Sentinel KVM hardware. The
 [trace README](../tools/shipping_trace/README.md) is the authority for arguments.
 
 - **Guest image**
@@ -681,9 +683,36 @@ None of this has produced a shipping trace. The
   | `/usr/lib/glib-2.0/include/glibconfig.h` | `d429121996bceac5c91cce9e3648cb89f384ac31a6600ae5f1acfd4dd7ca74d3` |
 
   The digests of the plugin, its source and `/usr/bin/qemu-system-x86_64` are in the pin
-  file the build writes. **Open:** that build has not run on Sentinel, so the plugin and
-  QEMU digests are not recorded here yet. A package update on Sentinel makes the build
-  refuse until the table is reviewed again.
+  file the build writes. A package update on Sentinel makes the build refuse until the
+  table is reviewed again.
+
+  #### Round 6 plugin, QEMU, pin and Stage 3 provenance
+
+  The build above has run and the Round 6 `N-trace` Stage 3 passed (2026-12-21). **Every
+  guest observation below came from pure-TCG QEMU `11.1.2`, not from installed Sentinel
+  KVM hardware: unverified on real hardware.** Condition 3 requires both commits:
+
+  | Item | Value |
+  | --- | --- |
+  | Artifacts commit (Round 6, [#1091](https://github.com/Dytschgo/arxcovo/pull/1091)) | `e7e042f1fcca1364439ef00a7f821325ef62a5ba` (`HEAD:crates` tree `acad53de1ac3430740f0e07bc72bed073991bf77`) |
+  | Observer commit ([#1093](https://github.com/Dytschgo/arxcovo/pull/1093)) | `b91806f688665e6915d09a6f68c2fd08ca2acfa5` |
+  | `shipping_trace_plugin.c` (`source`) | `f3bde8f36b4791f8cd3c1f03c46fc35414168926a300a3369d0d5ea63f319723` |
+  | Reproducible `shipping_trace_plugin.so` (`plugin`, 44,472 B, ABI 7) | `e2a812aa37144386b0f06f38f4ca7ee80a3126116ce827a08e39c384a645eb14` |
+  | `/usr/bin/qemu-system-x86_64` (`qemu`, `11.1.2`, 28,944,632 B) | `a2250f5e2b3b07c754473c0817df1cccf6c3c2443fc616dc474c4c311fa6ef1c` |
+  | `plugin-pins.v1.json` (`pins_sha256`) | `4dcc631f9ebeda9d658d696b0f4dc3fb1121c3c262bcd00353eed4c6b408a771` |
+  | Approved manifest v2 (`manifest_sha256`) | `cf0a1e54463d8118403fe0036074d32cbd5dab8137884c6ceff930b19478c869` |
+  | Stage 3 positive evidence bundle (`bundle_sha256`) | `09df31f7094d34667165bbd91dfa95db4a9d847c547c2e39fc14ff40992ca10b` |
+  | Independent Opus evidence approval (`approval_sha256`) | `4d3aa8afbc6bde1256a2714b90e1602974acf6f1f96dc75febcb609c71b476cf` |
+  | Published `shipping-credential-history.v1` (`0400`, 718 B) | `842db3622b0297da30b48a3706a93320a3c74430af06a5adebe9725888c805ee` |
+
+  - **Positive run:** `1,027,940` of `1,048,576` events, `19` of `64` worker births,
+    `provisional_to_p3_ms = 3933`, a real-time `630.71 s` cold idle, all three
+    `PR_GET_AUXV` calls exactly `416`, and markers `handoff -> closed -> registered -> p3`.
+  - **Live negative gate:** eight live negative runs (`N-env` x2, `N-load` x2,
+    `N-cred-1` to `N-cred-4`) and the live isolated `N-record` were each refused for the
+    exact expected reason. An independent Opus audit passed them with 0 blockers.
+  - **Boundary:** this qualifies the measured artifacts in a TCG guest only. Everything
+    past `S6-02` stays **unverified on real hardware**.
 - **`PR_GET_AUXV`:** the manifest plan needs
   `{"rust": "pr_get_auxv_dynamic", "select": "all"}` under `"157"` for `main`, `b1` and
   `actor`. The verifier does not count these calls. It checks the exact shape of each one:
@@ -885,6 +914,37 @@ S6-03c (reboot) are three separate cards.
 
 S6-03a onward changes a host that may hold other workloads. Existing static VMs,
 their backups and unrelated services are outside scope and are never touched.
+
+### Sentinel T3 service and the two-session split
+
+Everything here is **unverified on real hardware** except where it says a check passed.
+`S6-03c-verify` and `S6-14-restore-timer` are labels for the post-reboot checks of
+`S6-03c` and the final timer restore of `S6-14`; they are not separate cards.
+
+**T3 user service (`t3code.service`).** Agent coordination on Sentinel runs as a systemd
+**user** service, installed without `sudo` by `~/.local/bin/t3 service install`, with user
+lingering enabled. The unit runs `~/.t3/runtime/versions/<version>/t3 __service-launcher`
+and that process spawns `cloudflared` itself, so neither depends on a graphical session.
+Remote coordination therefore survives a desktop logout and restarts on its own after the
+`S6-03c` reboot once the disk is unlocked. The detached switch passed its pre-logout checks.
+
+**Why Step 6 splits into two sessions.** Sentinel's Wayland desktop does not call
+`logind` `SetIdleHint`, so its session reports `IdleHint=no` and
+`IdleSinceHintMonotonic=0`. [`guest_bus.rs`](../crates/arxd/src/service/owner_agreement/guest_bus.rs) counts a
+logged-in desktop session as active, so the 10-minute cold-idle waits in
+[3.3](#33-run), S6-10 and S6-12 can never mature while it exists.
+
+| Session | Cards | Boundary |
+| --- | --- | --- |
+| 1 | `S6-03a` to `S6-03c-verify` | Attended: includes the S6-03c reboot and the LUKS disk unlock. |
+| 2 | `S6-05` to `S6-14-restore-timer` | One uninterrupted boot, from idle start through `N-LH-08`. |
+
+Between them, after the S6-03c reboot and the post-reboot checks, the owner logs out of the
+desktop once, back to the greeter (`Relogin=false`). Session 2 starts only when the
+post-logout checks pass and `loginctl` shows zero active `user` sessions, sustained over
+the observation window. From idle start through `N-LH-08` there is no local input on
+Sentinel and nothing is streamed from it. Every Path A approval and sudo secret in
+Session 2 arrives remotely. A reboot or a returning desktop session voids the idle clock.
 
 ### Decision memo: package path and guest memory
 

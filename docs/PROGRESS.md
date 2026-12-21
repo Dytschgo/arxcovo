@@ -1,3 +1,38 @@
+## Docs Batch 82 — main `b91806f68` (2026-12-21)
+
+**Step 5 Round 6 is 100% GREEN and the Round 6 `N-trace` Stage 3 passed.** The last merged PR is [#1093](https://github.com/Dytschgo/arxcovo/pull/1093), the base `main` commit `b91806f688665e6915d09a6f68c2fd08ca2acfa5`. This batch records Round 6 Step 5, the Stage 3 trace, the `N-legacy` inventory, the Round 1 to 3 card audits and the detached Sentinel `t3code.service` switch. Every Stage 3 guest observation ran in pure-TCG QEMU `11.1.2`, not on installed Sentinel KVM hardware.
+
+### Since Batch 81 (merge order)
+
+| PR | Merge | Content | Builder | Reviewer and outcome |
+| --- | --- | --- | --- | --- |
+| [#1090](https://github.com/Dytschgo/arxcovo/pull/1090) | `9ecebfba4` | 15 batched fixes for systemd 262.1 and Linux 6.18: private D-Bus, cgroup drain and writer passcred alignment. | Not recorded in this batch; see the PR | Independent review per the PR. |
+| [#1091](https://github.com/Dytschgo/arxcovo/pull/1091) | `e7e042f1f` | Proof 2 role-pin refresh for post-#1090 `main`. This is the **Round 6 frozen artifact commit** (`HEAD:crates` tree `acad53de1ac3430740f0e07bc72bed073991bf77`). | Not recorded in this batch; see the PR | Independent review per the PR. |
+| [#1092](https://github.com/Dytschgo/arxcovo/pull/1092) | `80aca8dd0` | Accept the QEMU `11.1.2` reset stop reply `T05core:01;` in the shipping trace. | Not recorded in this batch; see the PR | Independent review per the PR. |
+| [#1093](https://github.com/Dytschgo/arxcovo/pull/1093) | `b91806f68` | Observe `N-trace` with a read-only QEMU TCG plugin (Option 2b): the **Round 6 observer commit**. | Not recorded in this batch; see the PR | Independent review per the PR. |
+
+### Round 6 results
+
+| Task | Provider and effort | Outcome |
+| --- | --- | --- |
+| Step 5 Round 6 on `e7e042f1fcca1364439ef00a7f821325ef62a5ba` | Dual independent reviewers (pre-freeze and whole-path security) | **100% GREEN:** all eight workflows, Proofs 1 to 3, and Release Package 3 of 3 artifacts. Both reviews passed. |
+| `N-trace` Stage 3 positive run | Independent Claude Opus evidence approval | **PASS.** Bundle `09df31f7…`, approval `4d3aa8af…`. `1,027,940` of `1,048,576` events and `19` of `64` worker births. `provisional_to_p3_ms = 3933` and a real-time `630.71 s` cold idle. All three `PR_GET_AUXV` calls returned exactly `416`. Markers ran `handoff -> closed -> registered -> p3`. |
+| `N-trace` live negative gate | Independent Claude Opus audit | **PASS, 0 blockers.** Eight live negative runs (`N-env` x2, `N-load` x2, `N-cred-1` to `N-cred-4`) and the isolated live `N-record` were each refused for the exact expected reason. |
+| `--publish` of `shipping-credential-history.v1` | Not recorded in this batch | Published `0400`, 718 B, SHA-256 `842db362…`. |
+| `N-legacy` inventory | Non-root, read-only | Recorded before any legacy change. No legacy-retirement card (`S6-03a` onward) has run. |
+| 25 Path A root cards, Rounds 1 to 3 | Independent Claude Opus audits | **0 blockers.** `round6-cards.sha256` is `b3f9b4f6…`. The cards are audited, not run. |
+| Sentinel detached `t3code.service` switch | Owner login, no `sudo` | **PASS.** The pre-logout checks are green. |
+
+The full digests, both commits and the pin table are in the [Step 6 runbook](sentinel-step6-runbook.md#round-6-plugin-qemu-pin-and-stage-3-provenance). The Round 6 event-limit headroom is a [ROADMAP](ROADMAP.md#non-blocking-test-polish--later-release) item. `known_issue_weight` stays `76` because both new ROADMAP entries sit outside the scored Known issues list.
+
+### Step 6 gate status
+
+- `S6-01` and `S6-02` **PASSED on real hardware**.
+- Everything past `S6-02` is **unverified on real hardware**, including every Stage 3 guest observation (pure-TCG, not Sentinel KVM), the legacy retirement and all later cards.
+- **Session 1** (`S6-03a` to `S6-03c-verify`, including the attended LUKS reboot) is ready to begin.
+- After the `S6-03c` reboot, the owner logs out of the desktop once and the post-logout checks must pass before **Session 2** (`S6-05` to `S6-14-restore-timer`, one uninterrupted boot). The reason is that Sentinel's desktop never reports idle. See [the two-session split](sentinel-step6-runbook.md#sentinel-t3-service-and-the-two-session-split).
+- A post-v1 [dedicated agent hosts](ROADMAP.md#non-blocking-test-polish--later-release) setting is recorded in the ROADMAP. It needs an ADR and owner approval, and it is not part of Step 6.
+
 ## Docs Batch 81 — main `224685c1a` (2026-12-20)
 
 **Step 5 Round 3 PASSED and Step 6 has opened.** The base `main` commit is `224685c1aefcf391b18d64e47f6867ebf8c0b061`, the merge of [#1083](https://github.com/Dytschgo/arxcovo/pull/1083). This batch records the Round 3 evidence, the first Step 6 cards, the `N-trace` Stage 1 and Stage 2B results, the Debian kernel provenance and the Option A fixes. The [Step 6 runbook](sentinel-step6-runbook.md#32-method-on-sentinel-approved-in-d3-not-yet-run) now carries the kernel provenance and the corrected `S6-12` socket wording.
