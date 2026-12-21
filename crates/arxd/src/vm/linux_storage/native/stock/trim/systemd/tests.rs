@@ -166,6 +166,7 @@ fn over_bus<T>(
         let bus = SystemBus::over_socket(client.into(), started + FRESHNESS).unwrap();
         let mut manager = Manager {
             started,
+            expires: Cell::new(None),
             bus: RefCell::new(bus),
             check_file: |path| path.is_absolute().then_some(()).ok_or(UNKNOWN),
         };
@@ -266,22 +267,25 @@ fn files(count: usize) -> Vec<u8> {
     array(data)
 }
 
-fn unit_row() -> Vec<u8> {
+fn unit_rows(timers: &[&str]) -> Vec<u8> {
     let mut data = Vec::new();
-    for s in [
-        TIMER,
-        "Sweep",
-        "loaded",
-        "active",
-        "waiting",
-        "",
-        "/org/freedesktop/systemd1/unit/sweep_2etimer",
-    ] {
-        text(&mut data, s);
+    for timer in timers {
+        pad(&mut data, 8);
+        for s in [
+            timer,
+            "Sweep",
+            "loaded",
+            "active",
+            "waiting",
+            "",
+            &unit_object_path(timer),
+        ] {
+            text(&mut data, s);
+        }
+        number(&mut data, 0);
+        text(&mut data, "");
+        text(&mut data, "/");
     }
-    number(&mut data, 0);
-    text(&mut data, "");
-    text(&mut data, "/");
     array(data)
 }
 
@@ -486,6 +490,7 @@ fn manager_all(style: Style, call: &Call, value: impl Fn(&str) -> Option<Vec<u8>
         "GeneratorsFinishTimestampMonotonic",
         "UnitsLoadStartTimestampMonotonic",
         "UnitsLoadFinishTimestampMonotonic",
+        "UnitsLoadTimestampMonotonic",
         "Environment",
     ];
     let entries: Vec<_> = keys
@@ -515,6 +520,7 @@ fn stock_manager(key: &str) -> Vec<u8> {
         "GeneratorsFinishTimestampMonotonic" => bus_u64(2_000),
         "UnitsLoadStartTimestampMonotonic" => bus_u64(3_000),
         "UnitsLoadFinishTimestampMonotonic" => bus_u64(4_000),
+        "UnitsLoadTimestampMonotonic" => bus_u64(4_000),
         "Environment" => names(&["LANG=C.UTF-8"]),
         other => panic!("unexpected manager property {other}"),
     }
@@ -541,7 +547,7 @@ fn normal(style: Style, call: &Call) -> Vec<u8> {
             strings(&mut args, &["active", "activating"]);
             strings(&mut args, &["*.timer"]);
             assert_eq!(call.body, args);
-            ("a(ssssssouso)", unit_row())
+            ("a(ssssssouso)", unit_rows(&[TIMER]))
         }
         "ListJobs" => {
             assert!(call.body.is_empty());
@@ -671,10 +677,11 @@ fn row(call: &Call, member: &str, signature: &str, body: &[u8]) -> Option<Vec<u8
     (call.member == member).then(|| reply(Style::Broker, call, OWNER, CLIENT, signature, body))
 }
 
+/// The manager after a daemon reload, which moves only this timestamp.
 fn moved_manager(call: &Call) -> Option<Vec<u8>> {
     (call.member == "GetAll" && call.path == MANAGER_PATH).then(|| {
         manager_all(Style::Broker, call, |key| {
-            Some(if key == "UnitsLoadFinishTimestampMonotonic" {
+            Some(if key == "UnitsLoadTimestampMonotonic" {
                 bus_u64(9_999)
             } else {
                 stock_manager(key)
@@ -700,7 +707,7 @@ fn an_unchanged_host_reuses_the_snapshot_but_rereads_its_live_state() {
         assert_eq!(result, Ok(()));
         assert_eq!(
             (counts.manager, counts.enabled, counts.timers, counts.jobs),
-            (2, 0, 1, 1)
+            (2, 0, 2, 2)
         );
         // One read each: the skipped active target, then the followed units.
         assert_eq!(
@@ -770,7 +777,9 @@ fn any_change_between_observations_repeats_the_full_snapshot() {
             })
         };
         let (result, counts) = observe();
-        assert_eq!((result, counts.enabled), (expected, 1), "{label}");
+        // A pending trim job is refused as soon as it is read.
+        let scans = usize::from(label != "trim job");
+        assert_eq!((result, counts.enabled), (expected, scans), "{label}");
         // A verified change is reused in turn. A refused one is never kept.
         let (result, counts) = observe();
         assert_eq!(result, expected, "{label}: repeated");
@@ -857,6 +866,7 @@ fn a_manager_reload_or_search_path_change_refuses_the_snapshot() {
         "GeneratorsFinishTimestampMonotonic",
         "UnitsLoadStartTimestampMonotonic",
         "UnitsLoadFinishTimestampMonotonic",
+        "UnitsLoadTimestampMonotonic",
     ] {
         for missing in [false, true] {
             let (result, _) = bracketed(|call, counts| {
@@ -920,6 +930,165 @@ fn a_timer_or_job_change_after_the_snapshot_refuses() {
         });
         assert_eq!(result, Err(UNKNOWN), "job changed");
     }
+}
+
+fn was_read(counts: &Counts, unit: &str) -> bool {
+    counts.units.contains(&unit_object_path(unit))
+}
+
+#[test]
+fn a_walked_unit_that_changes_during_the_full_snapshot_refuses() {
+    // Each unit answers its first read, inside the snapshot, as before.
+    for (label, unit, key, value) in [
+        ("unchanged", DEPENDENCY, "ActiveState", string("active")),
+        ("stopped", DEPENDENCY, "ActiveState", string("inactive")),
+        ("new edge", SERVICE, "ConflictedBy", names(&[DEPENDENCY])),
+    ] {
+        let cache = TrimCache::default();
+        let (result, counts) = cached(&cache, b"/test", |call, counts| {
+            let change = was_read(counts, unit).then(|| (unit, key, value.clone()));
+            units_with(call, change.as_slice())
+        });
+        assert_eq!(counts.enabled, 1, "{label}");
+        if label == "unchanged" {
+            assert_eq!((result, counts.manager), (Ok(()), 2));
+            assert_eq!((counts.timers, counts.jobs), (2, 2));
+            continue;
+        }
+        assert_eq!((result, counts.manager), (Err(UNKNOWN), 1), "{label}");
+        // The refused snapshot was not kept.
+        let (result, counts) = cached(&cache, b"/test", |call, _| units_with(call, &[]));
+        assert_eq!((result, counts.enabled), (Ok(()), 1), "{label}");
+    }
+}
+
+#[test]
+fn a_schedule_change_during_the_reuse_walk_never_accepts_the_old_snapshot() {
+    // The first timer and job reads still equal the snapshot, and both
+    // configuration brackets stay equal throughout.
+    let late = unit_rows(&[TIMER, "fstrim.timer"]);
+    for (label, member, signature, rows, expected) in [
+        (
+            "disabled timer started",
+            "ListUnitsByPatterns",
+            "a(ssssssouso)",
+            late,
+            Err(UNKNOWN),
+        ),
+        (
+            "timer stopped",
+            "ListUnitsByPatterns",
+            "a(ssssssouso)",
+            unit_rows(&[]),
+            Ok(()),
+        ),
+        (
+            "job started",
+            "ListJobs",
+            "a(usssoo)",
+            job(DEPENDENCY),
+            Ok(()),
+        ),
+    ] {
+        let cache = verified();
+        let (result, counts) = cached(&cache, b"/test", |call, counts| {
+            was_read(counts, DEPENDENCY)
+                .then(|| row(call, member, signature, &rows))
+                .flatten()
+                .or_else(|| units_with(call, &[]))
+        });
+        // The change is inspected by a full snapshot, whatever that decides.
+        assert_eq!((result, counts.enabled), (expected, 1), "{label}");
+    }
+}
+
+#[test]
+fn one_failed_read_during_reuse_refuses_without_a_full_snapshot() {
+    let omitted = |call: &Call, target: (&str, &str)| {
+        (call.member == "GetAll"
+            && call.path == unit_object_path(target.0)
+            && addressed(call).1 == UNIT_INTERFACE)
+            .then(|| {
+                all(Style::Broker, call, |unit, key| {
+                    ((unit, key) != target).then(|| stock(unit, key))
+                })
+            })
+    };
+    let cases: Vec<(&str, Vary)> = vec![
+        (
+            "a skipped unit without its state",
+            Box::new(move |call| omitted(call, (DEPENDENCY, "ActiveState"))),
+        ),
+        (
+            "a followed unit without an edge list",
+            Box::new(move |call| omitted(call, (SERVICE, "ConflictedBy"))),
+        ),
+        (
+            "an unknown unit state",
+            Box::new(|call| {
+                (call.path == unit_object_path(DEPENDENCY)).then(|| {
+                    units_with(call, &[(DEPENDENCY, "ActiveState", string("unknown"))]).unwrap()
+                })
+            }),
+        ),
+        (
+            "a malformed timer list",
+            Box::new(|call| row(call, "ListUnitsByPatterns", "a(ssssssouso)", &[1, 0, 0, 0])),
+        ),
+        (
+            "a D-Bus error for the jobs",
+            Box::new(|call| (call.member == "ListJobs").then(|| error(call, OWNER, CLIENT))),
+        ),
+        (
+            "a manager without its reload time",
+            Box::new(|call| {
+                (call.member == "GetAll" && call.path == MANAGER_PATH).then(|| {
+                    manager_all(Style::Broker, call, |key| {
+                        (key != "UnitsLoadTimestampMonotonic").then(|| stock_manager(key))
+                    })
+                })
+            }),
+        ),
+    ];
+    for (label, bad) in cases {
+        let cache = verified();
+        // Every answer but the first bad one is healthy.
+        let mut failed = false;
+        let (result, counts) = cached(&cache, b"/test", |call, _| {
+            if !failed && let Some(answer) = bad(call) {
+                failed = true;
+                return Some(answer);
+            }
+            units_with(call, &[])
+        });
+        assert!(failed, "{label}");
+        assert_eq!((result, counts.enabled), (Err(UNKNOWN), 0), "{label}");
+        // The old snapshot is gone, so the next observation reads it all.
+        let (result, counts) = cached(&cache, b"/test", |call, _| units_with(call, &[]));
+        assert_eq!((result, counts.enabled), (Ok(()), 1), "{label}");
+    }
+}
+
+#[test]
+fn a_reuse_that_outlasts_the_snapshots_limit_refuses_it() {
+    let cache = verified();
+    // About 2.4 s of the minute are left, enough to start a reuse.
+    cache.age(Duration::from_millis(57_600));
+    let (result, counts) = cached(&cache, b"/test", |call, counts| {
+        if call.path == MANAGER_PATH && call.member == "GetAll" && counts.manager == 1 {
+            thread::sleep(Duration::from_secs(3));
+        }
+        units_with(call, &[])
+    });
+    // The second bracket was answered, late but inside the 5 s observation.
+    assert_eq!((result, counts.manager), (Err(UNKNOWN), 2));
+    assert_eq!(counts.enabled, 0);
+    let (result, counts) = cached(&cache, b"/test", |call, _| units_with(call, &[]));
+    assert_eq!((result, counts.enabled), (Ok(()), 1));
+    // With too little of the minute left, a reuse does not start at all.
+    cache.age(Duration::from_secs(59));
+    let (result, counts) = cached(&cache, b"/test", |call, _| units_with(call, &[]));
+    assert_eq!((result, counts.enabled), (Ok(()), 1));
 }
 
 #[test]

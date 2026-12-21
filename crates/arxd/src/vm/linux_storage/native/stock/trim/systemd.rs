@@ -18,7 +18,7 @@ use crate::{
     },
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::Path,
     time::Instant,
@@ -30,6 +30,8 @@ type Result<T, E = NativeRefusal> = std::result::Result<T, E>;
 
 pub(super) struct Manager {
     started: Instant,
+    /// Set while a cached snapshot is proved current: it must not outlive its limit.
+    expires: Cell<Option<Instant>>,
     bus: RefCell<SystemBus>,
     check_file: fn(&Path) -> Result<()>,
 }
@@ -40,6 +42,7 @@ impl Manager {
         let bus = SystemBus::open(started + FRESHNESS).ok_or(UNKNOWN)?;
         Ok(Self {
             started,
+            expires: Cell::new(None),
             bus: RefCell::new(bus),
             check_file: |path| {
                 let leaf = path.file_name().and_then(|s| s.to_str()).ok_or(UNKNOWN)?;
@@ -48,8 +51,18 @@ impl Manager {
         })
     }
 
+    /// The end of this observation, or an earlier end of the cached snapshot in use.
+    fn deadline(&self) -> Instant {
+        let by = self.started + FRESHNESS;
+        self.expires.get().map_or(by, |expires| by.min(expires))
+    }
+
     fn check_time(&self) -> Result<()> {
-        fresh_observation(self.started, Instant::now(), UNKNOWN)
+        let now = Instant::now();
+        if self.expires.get().is_some_and(|expires| now > expires) {
+            return Err(UNKNOWN);
+        }
+        fresh_observation(self.started, now, UNKNOWN)
     }
 
     fn query(&self, query: Query<'_>) -> Result<Vec<u8>> {
@@ -57,7 +70,7 @@ impl Manager {
         let bytes = self
             .bus
             .borrow_mut()
-            .query(query, self.started + FRESHNESS)
+            .query(query, self.deadline())
             .ok_or(UNKNOWN)?;
         self.check_time()?;
         Ok(bytes)
@@ -66,7 +79,7 @@ impl Manager {
     fn finish(&self) -> Result<()> {
         self.bus
             .borrow_mut()
-            .unchanged(self.started + FRESHNESS)
+            .unchanged(self.deadline())
             .ok_or(UNKNOWN)?;
         self.check_time()
     }

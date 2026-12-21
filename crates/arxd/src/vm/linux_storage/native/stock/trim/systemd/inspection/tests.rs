@@ -51,16 +51,14 @@ impl Fixture<'_> {
     }
 
     /// Reuse `snapshot`, which must never list unit files or read a template.
-    fn still_holds(&self, snapshot: &Snapshot) -> bool {
-        snapshot
-            .still_holds(
-                &|request| {
-                    assert!(!matches!(request, Request::Enabled | Request::Template(_)));
-                    Ok(self.query(request))
-                },
-                &|properties, unit| self.show(properties, unit),
-            )
-            .is_ok()
+    fn recheck(&self, snapshot: &Snapshot) -> Result<Recheck, NativeRefusal> {
+        snapshot.still_holds(
+            &|request| {
+                assert!(!matches!(request, Request::Enabled | Request::Template(_)));
+                Ok(self.query(request))
+            },
+            &|properties, unit| self.show(properties, unit),
+        )
     }
 
     fn edit(&mut self, unit: &str, from: &str, to: &str) {
@@ -192,9 +190,9 @@ fn a_new_or_vanished_template_instance_ends_the_snapshot_reuse() {
         );
     }
     let snapshot = fixture.run(|_, _| Ok(())).unwrap();
-    assert!(fixture.still_holds(&snapshot));
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Valid));
     fixture.instances = "getty@tty2.service loaded active running Getty on tty2\n";
-    assert!(!fixture.still_holds(&snapshot));
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Changed));
     assert!(fixture.run(|_, _| Ok(())).is_err());
     fixture.edit(
         "getty@tty2.service",
@@ -207,9 +205,9 @@ fn a_new_or_vanished_template_instance_ends_the_snapshot_reuse() {
         "argv[]=/usr/bin/agetty",
     );
     let snapshot = fixture.run(|_, _| Ok(())).unwrap();
-    assert!(fixture.still_holds(&snapshot));
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Valid));
     fixture.instances = "";
-    assert!(!fixture.still_holds(&snapshot));
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Changed));
 }
 
 #[test]
@@ -450,7 +448,7 @@ fn arch_timers_check_effective_commands_without_restarting_base_units() {
 #[test]
 fn snapshot_reuse_depends_on_every_live_state_that_shaped_the_walk() {
     let snapshot = arch_timers().run(|_, _| Ok(())).unwrap();
-    assert!(arch_timers().still_holds(&snapshot));
+    assert_eq!(arch_timers().recheck(&snapshot), Ok(Recheck::Valid));
     for (unit, from, to) in [
         // Skipped because they were active.
         ("system.slice", "ActiveState=active", "ActiveState=inactive"),
@@ -476,10 +474,24 @@ fn snapshot_reuse_depends_on_every_live_state_that_shaped_the_walk() {
     ] {
         let mut fixture = arch_timers();
         fixture.edit(unit, from, to);
-        assert!(!fixture.still_holds(&snapshot), "{unit}: {to}");
+        assert_eq!(
+            fixture.recheck(&snapshot),
+            Ok(Recheck::Changed),
+            "{unit}: {to}"
+        );
+        // An answer that fails, misses the property or is malformed is no change.
         let mut fixture = arch_timers();
         fixture.units.remove(unit);
-        assert!(!fixture.still_holds(&snapshot), "{unit}: unreadable");
+        assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: failed");
+        let mut fixture = arch_timers();
+        let key = from.split_once('=').unwrap().0;
+        fixture.edit(unit, &format!("\n{key}="), &format!("\nX{key}="));
+        assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: no {key}");
+        if key == "ActiveState" {
+            let mut fixture = arch_timers();
+            fixture.edit(unit, from, "ActiveState=unknown");
+            assert_eq!(fixture.recheck(&snapshot), Err(UNKNOWN), "{unit}: unknown");
+        }
     }
     // The order of a dependency list, and a followed service that starts
     // running, do not add anything to the walk.
@@ -494,7 +506,7 @@ fn snapshot_reuse_depends_on_every_live_state_that_shaped_the_walk() {
         "ActiveState=inactive",
         "ActiveState=active",
     );
-    assert!(fixture.still_holds(&snapshot));
+    assert_eq!(fixture.recheck(&snapshot), Ok(Recheck::Valid));
 }
 
 #[test]

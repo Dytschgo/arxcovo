@@ -86,36 +86,56 @@ struct Walk {
     followed: BTreeSet<String>,
 }
 
+/// What a second read of a snapshot's live state showed. A read that failed, or
+/// that answered with anything missing or malformed, is an error instead: it
+/// proves neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Recheck {
+    Valid,
+    Changed,
+}
+
+impl Recheck {
+    fn of(unchanged: bool) -> Self {
+        if unchanged {
+            Self::Valid
+        } else {
+            Self::Changed
+        }
+    }
+}
+
 impl Snapshot {
     /// Read the active timers, pending jobs and loaded template instances
-    /// again. All must equal the snapshot's own, so no timer activation or
-    /// job ran while it was read.
+    /// again. `Valid` means all equal the snapshot's own, so no timer
+    /// activation or job ran while it was read.
     pub(super) fn same_schedule(
         &self,
         query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
-    ) -> Result<(), NativeRefusal> {
+    ) -> Result<Recheck, NativeRefusal> {
         let timers = loaded_timers(&query(Request::Timers)?)?;
         let jobs = pending_jobs(&query(Request::Jobs)?)?;
         // The template text is unit configuration. Only its instances are live.
         let configured = configured_units(&self.enabled, &self.templates, query)?;
-        (timers == self.active_timers && jobs == self.jobs && configured == self.configured)
-            .then_some(())
-            .ok_or(UNKNOWN)
+        Ok(Recheck::of(
+            timers == self.active_timers && jobs == self.jobs && configured == self.configured,
+        ))
     }
 
-    /// Prove that repeating the walk now would visit the same units. The
-    /// caller has shown that the unit configuration is unchanged.
-    pub(super) fn still_holds(
+    /// Read again the live state that shaped the walk. `Valid` means that
+    /// repeating the walk now would visit the same units, given that the unit
+    /// configuration is unchanged.
+    pub(super) fn same_walk(
         &self,
-        query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
         show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
-    ) -> Result<(), NativeRefusal> {
-        self.same_schedule(query)?;
+    ) -> Result<Recheck, NativeRefusal> {
         for unit in &self.walk.pruned {
             // Once stopped, a start would pull in the skipped dependencies.
             let raw = show("Id,ActiveState", unit)?;
-            if fields(&raw)?.get("ActiveState") != Some(&"active") {
-                return Err(UNKNOWN);
+            match fields(&raw)?.get("ActiveState") {
+                Some(&"active") => {}
+                Some(state) if known_state(state) => return Ok(Recheck::Changed),
+                _ => return Err(UNKNOWN),
             }
         }
         for unit in &self.walk.followed {
@@ -126,11 +146,26 @@ impl Snapshot {
                 // A stock trim unit was read for its stop edges only.
                 let Some(held) = held.get(key) else { continue };
                 if words(held) != words(live.get(key).ok_or(UNKNOWN)?) {
-                    return Err(UNKNOWN);
+                    return Ok(Recheck::Changed);
                 }
             }
         }
-        Ok(())
+        Ok(Recheck::Valid)
+    }
+
+    /// Prove a snapshot from an earlier observation current. The walk takes one
+    /// read per unit, so the schedule is read both before and after it.
+    pub(super) fn still_holds(
+        &self,
+        query: &impl Fn(Request<'_>) -> Result<String, NativeRefusal>,
+        show: &impl Fn(&str, &str) -> Result<String, NativeRefusal>,
+    ) -> Result<Recheck, NativeRefusal> {
+        if self.same_schedule(query)? == Recheck::Changed
+            || self.same_walk(show)? == Recheck::Changed
+        {
+            return Ok(Recheck::Changed);
+        }
+        self.same_schedule(query)
     }
 }
 
@@ -421,10 +456,7 @@ impl<'a> Unit<'a> {
             || unit.required("LoadState")? != "loaded"
             || unit.required("NeedDaemonReload")? != "no"
             || !matches!(unit.required("DefaultDependencies")?, "yes" | "no")
-            || !matches!(
-                unit.required("ActiveState")?,
-                "active" | "inactive" | "activating" | "deactivating" | "reloading" | "failed"
-            )
+            || !known_state(unit.required("ActiveState")?)
         {
             return Err(UNKNOWN);
         }
@@ -473,6 +505,13 @@ impl<'a> Unit<'a> {
         let value = values.next().ok_or(UNKNOWN)?;
         values.next().is_none().then_some(value).ok_or(UNKNOWN)
     }
+}
+
+fn known_state(state: &str) -> bool {
+    matches!(
+        state,
+        "active" | "inactive" | "activating" | "deactivating" | "reloading" | "failed"
+    )
 }
 
 fn explicit_trim(value: &str) -> bool {
