@@ -10,8 +10,8 @@
 //! pending reload and the unit cgroup B1 sits beneath. A sibling in the right unit, a stale
 //! definition or a second drop-in refuses.
 //!
-//! Only little-endian messages, the method-call/return/error/signal types and the few
-//! header and body signatures below are accepted; everything else refuses. Bounded,
+//! Only little-endian method returns, errors and well-formed signals with the few header
+//! and body signatures below are accepted; everything else refuses. Bounded,
 //! allocation-light and portable: the Linux transport lives in `kernel`.
 #![forbid(unsafe_code)]
 
@@ -240,6 +240,34 @@ impl<'a> In<'a> {
     }
 }
 
+/// A D-Bus object path: `/`, or `/`-separated nonempty `[A-Za-z0-9_]` elements.
+fn object_path(path: &str) -> bool {
+    path == "/"
+        || path.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/').all(|element| {
+                !element.is_empty()
+                    && element
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        })
+}
+
+/// A D-Bus member name, or one element of an interface name.
+fn member_name(name: &str) -> bool {
+    name.len() <= 255
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A D-Bus interface name: at least two dot-separated elements.
+fn interface_name(name: &str) -> bool {
+    name.len() <= 255 && name.contains('.') && name.split('.').all(member_name)
+}
+
 /// One parsed message from the manager.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
@@ -251,12 +279,13 @@ pub enum Reply {
     },
     /// An error for `serial`.
     Error { serial: u32 },
-    /// A signal or an unsolicited call: skipped by the caller.
+    /// A signal naming a valid object path, interface and member: skipped by the caller.
     Other,
 }
 
 /// Parses one whole message (`bytes.len() == message_len(bytes)`). `None` for anything
-/// malformed, any unknown header field type, or descriptors in a reply.
+/// malformed, any unknown header field type, descriptors in a reply, a method call, or a
+/// signal without exactly one valid object path, interface and member (all mandatory).
 #[must_use]
 pub fn parse(bytes: &[u8]) -> Option<Reply> {
     if message_len(bytes)? != bytes.len() {
@@ -267,6 +296,7 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
     let fields_end = 16 + fields_len;
     let mut r = In { bytes, at: 16 };
     let (mut serial, mut signature, mut fds) = (None, String::new(), 0);
+    let (mut path, mut interface, mut member) = (None, None, None);
     while r.at < fields_end {
         r.align(8)?;
         let code = r.byte()?;
@@ -275,12 +305,10 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
             (FIELD_REPLY_SERIAL, "u") => serial = Some(r.u32()?),
             (FIELD_UNIX_FDS, "u") => fds = r.u32()?,
             (FIELD_SIGNATURE, "g") => signature = r.signature()?,
-            (FIELD_PATH, "o")
-            | (
-                FIELD_INTERFACE | FIELD_MEMBER | FIELD_ERROR_NAME | FIELD_DESTINATION
-                | FIELD_SENDER,
-                "s",
-            ) => {
+            (FIELD_PATH, "o") => once(&mut path, r.string()?)?,
+            (FIELD_INTERFACE, "s") => once(&mut interface, r.string()?)?,
+            (FIELD_MEMBER, "s") => once(&mut member, r.string()?)?,
+            (FIELD_ERROR_NAME | FIELD_DESTINATION | FIELD_SENDER, "s") => {
                 r.string()?;
             }
             _ => return None,
@@ -298,9 +326,15 @@ pub fn parse(bytes: &[u8]) -> Option<Reply> {
             body,
         }),
         ERROR => Some(Reply::Error { serial: serial? }),
-        METHOD_CALL | SIGNAL => Some(Reply::Other),
+        SIGNAL => (object_path(&path?) && interface_name(&interface?) && member_name(&member?))
+            .then_some(Reply::Other),
         _ => None,
     }
+}
+
+/// Stores a header field's value; a second one refuses.
+fn once(field: &mut Option<String>, value: String) -> Option<()> {
+    field.replace(value).is_none().then_some(())
 }
 
 /// One unit as `GetUnitByPIDFD` names it: `(object path, unit ID, invocation ID)`.

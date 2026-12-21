@@ -96,7 +96,7 @@ impl Bus {
         )?;
         // PID 1 subscribes a direct private connection to its signals, so any number may
         // precede the return. Skip them within the connection's byte budget and `by`; an
-        // error, another serial or signature, or a malformed message refuses.
+        // error, a call, another serial or signature, or a malformed message refuses.
         loop {
             let mut message = vec![0; 16];
             self.read(&mut message)?;
@@ -332,6 +332,17 @@ mod tests {
         message
     }
 
+    /// A signal whose `field` (code and signature) turned into a sender.
+    fn signal_without(field: [u8; 4]) -> Vec<u8> {
+        let mut message = signal(64);
+        let at = (16..message.len())
+            .step_by(8)
+            .find(|&at| message[at..].starts_with(&field))
+            .unwrap();
+        message[at..at + 4].copy_from_slice(&[7, 1, b's', 0]);
+        message
+    }
+
     fn query(bus: &mut Bus) -> Result<Value> {
         bus.property(dbus::MANAGER_OBJECT, SERVICE_INTERFACE, "MainPID")
     }
@@ -437,11 +448,17 @@ mod tests {
     fn errors_wrong_serials_signatures_and_malformed_messages_still_refuse() {
         let mut malformed = main_pid(1);
         malformed[0] = b'B';
+        let mut method_call = signal(64);
+        method_call[1] = 1;
         for (name, bad) in [
             ("error", answer(3, 1, "", &[])),
             ("wrong serial", main_pid(2)),
             ("wrong signature", answer(2, 1, "u", &[77, 0, 0, 0])),
             ("big-endian", malformed),
+            ("no path", signal_without([1, 1, b'o', 0])),
+            ("no interface", signal_without([2, 1, b's', 0])),
+            ("no member", signal_without([3, 1, b's', 0])),
+            ("method call", method_call),
         ] {
             let (mut bus, server) = bus_with(move || vec![signal(64), bad, main_pid(1)]);
             assert!(query(&mut bus).is_err(), "{name}");

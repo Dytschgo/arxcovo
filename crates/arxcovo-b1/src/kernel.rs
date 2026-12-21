@@ -32,6 +32,7 @@ use crate::{
     transition::{self, Kernel, Peer, Received},
 };
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{self, AtFlags, CWD, FileType, Mode, OFlags, StatxFlags},
     io::{Errno, FdFlags},
     net::{AddressFamily, RecvFlags, SocketAddrUnix, SocketFlags, SocketType, sockopt},
@@ -45,7 +46,7 @@ use std::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Linux UAPI `NSFS_MAGIC`.
@@ -346,6 +347,8 @@ pub fn actor_observes(a: &Activation, parent_pidfd: &OwnedFd, now_ms: u64) -> bo
 /// A bounded blocking client of PID 1's private bus.
 struct Bus {
     socket: OwnedFd,
+    /// The whole time authentication, and then each call, may take.
+    window: Duration,
     buffer: Vec<u8>,
     serial: u32,
     /// Unsolicited message bytes skipped over this connection.
@@ -363,29 +366,30 @@ impl Bus {
             None,
         )
         .ok()?;
-        for direction in [sockopt::Timeout::Recv, sockopt::Timeout::Send] {
-            sockopt::set_socket_timeout(&socket, direction, Some(RECEIVE_TIMEOUT)).ok()?;
-        }
+        // Every receive waits in `fill`, only for what is left of its call's window.
+        sockopt::set_socket_timeout(&socket, sockopt::Timeout::Send, Some(RECEIVE_TIMEOUT)).ok()?;
         rustix::net::connect(&socket, &SocketAddrUnix::new(manager::PRIVATE_SOCKET).ok()?).ok()?;
         let peer = sockopt::socket_peercred(&socket).ok()?;
         (peer.pid.as_raw_nonzero().get() == 1 && peer.uid.as_raw() == 0).then_some(())?;
-        Self::authenticate(socket)
+        Self::authenticate(socket, RECEIVE_TIMEOUT)
     }
 
     /// SASL `EXTERNAL` as root, then `NEGOTIATE_UNIX_FD` and `BEGIN` in one write
     /// ([`manager::NEGOTIATE_AND_BEGIN`]) before `AGREE_UNIX_FD` is read. Bytes after
     /// `AGREE_UNIX_FD` (a signal PID 1 already sent) stay buffered for [`Self::call`].
-    fn authenticate(socket: OwnedFd) -> Option<Self> {
+    fn authenticate(socket: OwnedFd, window: Duration) -> Option<Self> {
+        let by = Instant::now() + window;
         let mut bus = Self {
             socket,
+            window,
             buffer: Vec::new(),
             serial: 0,
             skipped: 0,
         };
         bus.send(&manager::auth_request(0), &[])?;
-        manager::auth_ok(&bus.line()?).then_some(())?;
+        manager::auth_ok(&bus.line(by)?).then_some(())?;
         bus.send(manager::NEGOTIATE_AND_BEGIN, &[])?;
-        (bus.line()? == manager::AGREE_UNIX_FD).then_some(())?;
+        (bus.line(by)? == manager::AGREE_UNIX_FD).then_some(())?;
         Some(bus)
     }
 
@@ -393,31 +397,48 @@ impl Bus {
         net::send(&self.socket, bytes, fds).ok()
     }
 
-    fn fill(&mut self) -> Option<()> {
+    /// Reads what arrives before `by`, waiting no longer than the time left until then.
+    fn fill(&mut self, by: Instant) -> Option<()> {
+        loop {
+            let left = by
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())?;
+            let mut ready = [PollFd::new(&self.socket, PollFlags::IN)];
+            match poll(&mut ready, Some(&Timespec::try_from(left).ok()?)) {
+                Ok(0) => return None,
+                Ok(_) => break,
+                Err(Errno::INTR) => {}
+                Err(_) => return None,
+            }
+        }
         let mut chunk = [0_u8; 4096];
-        let (read, _) = rustix::net::recv(&self.socket, &mut chunk[..], RecvFlags::empty()).ok()?;
+        let (read, _) =
+            rustix::net::recv(&self.socket, &mut chunk[..], RecvFlags::DONTWAIT).ok()?;
         (read > 0 && self.buffer.len() + read <= manager::MESSAGE_MAX).then_some(())?;
         self.buffer.extend_from_slice(&chunk[..read]);
         Some(())
     }
 
-    fn line(&mut self) -> Option<Vec<u8>> {
+    fn line(&mut self, by: Instant) -> Option<Vec<u8>> {
         loop {
             if let Some(end) = self.buffer.windows(2).position(|w| w == b"\r\n") {
+                (Instant::now() < by).then_some(())?;
                 return Some(self.buffer.drain(..end + 2).collect());
             }
-            self.fill()?;
+            self.fill(by)?;
         }
     }
 
-    fn message(&mut self) -> Option<Vec<u8>> {
+    /// One whole message, complete before `by`.
+    fn message(&mut self, by: Instant) -> Option<Vec<u8>> {
         while self.buffer.len() < 16 {
-            self.fill()?;
+            self.fill(by)?;
         }
         let total = manager::message_len(&self.buffer)?;
         while self.buffer.len() < total {
-            self.fill()?;
+            self.fill(by)?;
         }
+        (Instant::now() < by).then_some(())?;
         Some(self.buffer.drain(..total).collect())
     }
 
@@ -431,16 +452,16 @@ impl Bus {
         fds: &[std::os::fd::BorrowedFd<'_>],
         signature: &str,
     ) -> Option<Vec<u8>> {
+        let by = Instant::now() + self.window;
         self.serial = self.serial.checked_add(1)?;
         let serial = self.serial;
         self.send(&manager::call(serial, path, interface, member, args), fds)?;
         // PID 1 subscribes a direct private connection to its signals, so any number may
-        // precede the return. Skip them within the connection's byte budget and this
-        // call's receive timeout; an error, another serial or signature, or a malformed
-        // message refuses.
-        let started = std::time::Instant::now();
-        while started.elapsed() < RECEIVE_TIMEOUT {
-            let message = self.message()?;
+        // precede the return. Skip them within the connection's byte budget. One absolute
+        // cutoff covers every receive of this call, however the replies are fragmented; an
+        // error, another serial or signature, or a malformed message refuses.
+        loop {
+            let message = self.message(by)?;
             match manager::parse(&message)? {
                 manager::Reply::Return {
                     serial: answered,
@@ -454,7 +475,6 @@ impl Bus {
                 _ => return None,
             }
         }
-        None
     }
 
     fn unit_of(&mut self, pidfd: &OwnedFd) -> Option<manager::UnitOf> {
@@ -877,7 +897,7 @@ mod tests {
             assert_eq!(call[1], 1, "the first call follows BEGIN");
             rustix::net::send(&manager, &main_pid(1), SendFlags::empty()).unwrap();
         });
-        let mut bus = Bus::authenticate(client).expect("pipelined SASL");
+        let mut bus = Bus::authenticate(client, RECEIVE_TIMEOUT).expect("pipelined SASL");
         assert_eq!(main_pid_query(&mut bus), Some(manager::Value::U32(77)));
         server.join().unwrap();
     }
@@ -891,7 +911,7 @@ mod tests {
             assert_eq!(receive(&manager), manager::NEGOTIATE_AND_BEGIN);
             rustix::net::send(&manager, b"ERROR\r\n", SendFlags::empty()).unwrap();
         });
-        assert!(Bus::authenticate(client).is_none());
+        assert!(Bus::authenticate(client, RECEIVE_TIMEOUT).is_none());
         server.join().unwrap();
     }
 
@@ -912,7 +932,7 @@ mod tests {
             rustix::net::send(&manager, &sent, SendFlags::empty()).unwrap();
             manager
         });
-        let mut bus = Bus::authenticate(client).expect("SASL");
+        let mut bus = Bus::authenticate(client, RECEIVE_TIMEOUT).expect("SASL");
         assert_eq!(main_pid_query(&mut bus), Some(manager::Value::U32(77)));
         assert_eq!(bus.skipped, 41 * signal(64).len());
         drop(server.join().unwrap());
@@ -934,7 +954,10 @@ mod tests {
                 }
             }
         });
-        (Bus::authenticate(client).expect("SASL"), server)
+        (
+            Bus::authenticate(client, RECEIVE_TIMEOUT).expect("SASL"),
+            server,
+        )
     }
 
     #[test]
@@ -960,17 +983,84 @@ mod tests {
     fn errors_wrong_serials_signatures_and_malformed_messages_still_refuse() {
         let mut malformed = main_pid(1);
         malformed[0] = b'B';
+        let mut method_call = signal(64);
+        method_call[1] = 1;
         for (name, bad) in [
             ("error", answer(3, 1, "", &[])),
             ("wrong serial", main_pid(2)),
             ("wrong signature", answer(2, 1, "u", &[77, 0, 0, 0])),
             ("big-endian", malformed),
+            ("no path", signal_without([1, 1, b'o', 0])),
+            ("no interface", signal_without([2, 1, b's', 0])),
+            ("no member", signal_without([3, 1, b's', 0])),
+            ("method call", method_call),
         ] {
             let (mut bus, server) = bus_with(move || vec![signal(64), bad, main_pid(1)]);
             assert_eq!(main_pid_query(&mut bus), None, "{name}");
             drop(bus);
             server.join().unwrap();
         }
+    }
+
+    /// A signal whose `field` (code and signature) turned into a sender.
+    fn signal_without(field: [u8; 4]) -> Vec<u8> {
+        let mut message = signal(64);
+        let at = (16..message.len())
+            .step_by(8)
+            .find(|&at| message[at..].starts_with(&field))
+            .unwrap();
+        message[at..at + 4].copy_from_slice(&[7, 1, b's', 0]);
+        message
+    }
+
+    #[test]
+    fn one_cutoff_covers_every_fragment_of_a_reply() {
+        const WINDOW: Duration = Duration::from_millis(600);
+        // Each pause is within the window, but the last fragment lands after the cutoff.
+        for signals in [0, 1] {
+            let (client, manager) = bus_pair(SocketType::STREAM);
+            let server = std::thread::spawn(move || {
+                receive(&manager);
+                rustix::net::send(&manager, &ok(), SendFlags::empty()).unwrap();
+                receive(&manager);
+                rustix::net::send(&manager, manager::AGREE_UNIX_FD, SendFlags::empty()).unwrap();
+                receive(&manager);
+                let reply = [signal(64).repeat(signals), main_pid(1)].concat();
+                let (first, last) = reply.split_at(reply.len() - 4);
+                for part in [first, last] {
+                    std::thread::sleep(WINDOW * 2 / 3);
+                    let _ = rustix::net::send(&manager, part, SendFlags::NOSIGNAL);
+                }
+            });
+            let mut bus = Bus::authenticate(client, RECEIVE_TIMEOUT).expect("SASL");
+            bus.window = WINDOW;
+            let started = Instant::now();
+            assert_eq!(main_pid_query(&mut bus), None, "{signals} signals first");
+            assert!(started.elapsed() >= WINDOW);
+            server.join().unwrap();
+        }
+        // The same holds for a dribbled authentication.
+        let (client, manager) = bus_pair(SocketType::STREAM);
+        let server = std::thread::spawn(move || {
+            receive(&manager);
+            for part in ok().chunks(19) {
+                std::thread::sleep(WINDOW * 2 / 3);
+                let _ = rustix::net::send(&manager, part, SendFlags::NOSIGNAL);
+            }
+        });
+        assert!(Bus::authenticate(client, WINDOW).is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_reply_already_received_is_refused_at_the_cutoff() {
+        let (mut bus, server) = bus_with(Vec::new);
+        server.join().unwrap();
+        bus.buffer = main_pid(1);
+        assert_eq!(bus.message(Instant::now()), None);
+        bus.buffer = main_pid(1);
+        let by = Instant::now() + RECEIVE_TIMEOUT;
+        assert_eq!(bus.message(by), Some(main_pid(1)));
     }
 
     #[test]
