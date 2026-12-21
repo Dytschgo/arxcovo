@@ -171,3 +171,109 @@ The deployed policy, runtime status and native Linux-hosts paths remain
 **unverified on real hardware**. [Sudoers manual](https://www.sudo.ws/docs/man/1.9.14/sudoers.man.pdf) ·
 [Visudo manual](https://www.sudo.ws/docs/man/visudo.man/) ·
 [Arch sudo package paths](https://archlinux.org/packages/core/x86_64/sudo/files/)
+
+## Amendment 2026-12-21: Session 2 single-approval runner
+
+Status: Accepted by Dylan on 2026-12-21, relayed by oversight, for Step 6 Session 2
+only. The `service status` grant above is unchanged and remains a separate
+decision. Everything in this amendment is **unverified on real hardware**.
+
+### Decision
+
+One Path A card, `S6-session2-grant-install`, installs a second, separate drop-in,
+`/etc/sudoers.d/arxcovo-session2`. It lets the agent login advance the reviewed
+Session 2 root cards (`S6-05` through `S6-14-restore-timer`) one at a time without
+a new card per step. The implementation is in
+[`tools/session2_runner`](../../tools/session2_runner/README.md).
+
+```sudoers
+Defaults!<runner-path> env_reset, !setenv, secure_path="/usr/bin", fdexec=always
+<owner-login> <sudo-host> = (root:root) CWD=/ NOPASSWD: NOSETENV: sha256:<runner-sha256> <runner-path> next
+<owner-login> <sudo-host> = (root:root) CWD=/ NOPASSWD: NOSETENV: sha256:<runner-sha256> <runner-path> revoke
+```
+
+`<owner-login>` and `<sudo-host>` follow the literal rules of the status grant:
+`ALL`, aliases, `%group`, `#uid`, netgroups, negation, escapes, wildcards,
+whitespace and shell metacharacters are refused. `<runner-path>` is
+`/usr/local/libexec/arxcovo-session2/session2-runner`, a hardened C ELF with no
+interpreter line, executed by descriptor.
+
+### Owner constraints
+
+1. **Scope.** Only the Session 2 root cards, in the order pinned in the plan,
+   from `S6-05` to `S6-14-restore-timer`. Session 1 stays one Path A card per step.
+2. **Time and boot.** The grant lives at most 4 hours and only on the boot it was
+   installed on. A monotonic timer, the wrapper's own expiry and boot checks, and
+   a boot cleanup unit each remove it independently.
+3. **Exact commands.** Two `sha256:`-pinned commands with fixed verbs. There is
+   no shell, no interpreter, no wildcard, no free argument and no general
+   `NOPASSWD`. `sudo -n -k -- /usr/bin/true` must still refuse.
+4. **Recovery outside the grant.** `S6-10-stop-recovery`,
+   `S6-14-restore-timer-prestage`, `S6-rollback-legacy`, the install card and the
+   fallback `S6-session2-grant-revoke` card are never in the plan. Each remains
+   one Path A card.
+5. **Fail closed, fully audited.** Each card is rendered, independently reviewed
+   and hash-pinned before the install card opens. A refusal, a non-zero exit, a
+   runtime overrun, a change to `/etc/sudoers.d`, expiry or a reboot aborts the
+   session and revokes the grant. Every step writes a root-owned audit line.
+
+### Mechanism
+
+- **Wrapper.** It requires real and effective UID 0, exactly one verb (`next` or
+  `revoke`), the pinned boot ID and an unexpired grant. For `next` on the wrong
+  boot or after expiry, it unlinks the drop-in first. It opens the root-owned
+  `0600` runner and plan with `O_NOFOLLOW`, checks custody and the single link on
+  the descriptor, compares SHA-256 in constant time, and executes
+  `/usr/bin/python3 -I -B /proc/self/fd/<n> <verb>` with only `PATH=/usr/bin`,
+  `LC_ALL=C` and the plan descriptor. Any integrity failure also unlinks the
+  drop-in.
+- **Runner.** It holds an exclusive lock and keeps root-owned state
+  (`status`, `next_index`, `expired`, used nonces, the in-flight card and
+  history). `next` selects only `plan.cards[next_index]`. It re-hashes the
+  root-owned review copy and copies the owner-issued card into root custody.
+  Every line must match the review copy, except allowlisted `NAME=` issuance
+  assignments with anchored values and a fresh `CARD_NONCE_HEX`. It then runs
+  `bash -n` and, as the owner, the card's `--check`, which must exit `0` with no
+  `refuse` line. It records the in-flight card (PID, process group, `/proc`
+  start time, monotonic start, limit, recovery card) before it waits.
+- **Timeouts.** After `max_runtime_seconds` it sends `SIGTERM`, then after 5 s
+  `SIGKILL`, to the recorded process group, and only while the leader's `/proc`
+  start time still matches.
+- **Expiry while a card runs.** The timer removes the drop-in immediately and
+  marks the state expired, so no new card can start. It does not kill the
+  running card at expiry. It waits until the card finishes or exceeds its own
+  limit, and only then signals it. Then it cleans up.
+- **Units.** `step6-session2-revoke.timer` and `.service` live in
+  `/run/systemd/system`. `step6-session2-boot-cleanup.service` lives in
+  `/etc/systemd/system`, with `WantedBy=local-fs.target` and
+  `ConditionPathExists=/etc/sudoers.d/arxcovo-session2`. No name starts with
+  `arxcovo-` or `arxd`, so none matches the `arxd`, S6-07 or S6-14 unit checks.
+
+### Threat model
+
+The grant belongs to the login, as with the status grant, so any process under
+that login can call `next` or `revoke`. `revoke` only removes access. `next` can
+only run the next reviewed card, after that card's own non-root `--check`. The
+worst case for a hostile process under the login is starting the next card
+earlier than the coordinator intended, or aborting the session. It cannot choose
+a card, change a reviewed line, add arguments, reuse a nonce, run past the TTL or
+survive a reboot. The trusted base is the root-owned runner, plan, review copies,
+`/usr/bin/python3`, `/usr/bin/bash` and sudo itself. The install card verifies
+the custody of all of them before it publishes.
+
+### Install, expiry, revocation and recovery invariants
+
+- The install card follows steps 2 to 5 above: baseline `visudo -c` and the
+  effective-policy refusal for `/usr/bin/true`; root-custody copies with digest
+  checks; the expiry timer and boot cleanup in place **before** publication;
+  `visudo -c -f` on the exclusive stage; a mirrored combined-policy check;
+  publication with `ln -T`; then the effective-policy checks. Any failure rolls
+  back everything the card created.
+- The grant is gone after the last card, after any abort, at expiry, after a
+  reboot, on `sudo <runner-path> revoke` and on the Path A fallback card. Each
+  path unlinks the drop-in first and then runs `visudo -c`.
+- Revocation keeps `state.json`, `audit.jsonl` and the card log as evidence. It
+  removes the runner, the plan, the review copies and the units.
+- Host state left by an aborted or expired card is recovered only by the named
+  Path A recovery card, never through this grant. The per-card table is in the
+  [runbook](../sentinel-step6-runbook.md#mid-segment-expiry-recovery).

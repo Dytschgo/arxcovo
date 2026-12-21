@@ -38,3 +38,19 @@ Ordering: nothing runs before the owner finishes the on-site machine setup. That
 - This extends the AGENTS.md admin-step exception to the homelab hosts. It covers exactly these six hash-pinned steps, under the card rules above. Any further root step on the homelab needs a new owner decision.
 - The owner spends about 6 minutes on cards across 4 sittings, all remote, instead of about 29 minutes running the steps himself.
 - The scripts have not yet run on the real machines. Until they do, their behaviour on the Linux host and the Mac is **unverified on real hardware**.
+
+## Amendment 2026-12-21: Step 6 Session 2
+
+Dylan approved one Path A approval for all of Step 6 Session 2, `S6-05` through
+`S6-14-restore-timer`, in place of one card per root step. That approval installs
+a time-limited, boot-bound, scoped grant. Its exact terms are in the
+[ADR 0093 amendment](0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner).
+The grant expires after at most 4 hours and is removed automatically after the
+last card, on any failure or refusal, at expiry and after a reboot.
+
+Everything else in this ADR is unchanged. Session 1 (`S6-03a` to `S6-03c-verify`,
+`S6-04`), every recovery card (`S6-10-stop-recovery`,
+`S6-14-restore-timer-prestage`, `S6-rollback-legacy`), the grant's own install and
+fallback revoke cards, and every other root step remain one Path A card each, under
+the rules above. The Session 2 grant is the only sudoers entry a Path A card may
+create. It is **unverified on real hardware**.
