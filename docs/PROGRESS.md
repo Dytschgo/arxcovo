@@ -1,3 +1,37 @@
+## Docs Batch 83 — main `3a4452178` (2026-12-22)
+
+**The single-approval Session 2 runner is merged and Step 6 Session 1 is partway through on real hardware.** The last merged PR is [#1095](https://github.com/Dytschgo/arxcovo/pull/1095), the base `main` commit `3a4452178bfc26f89cd547cfdaf383c8ad72afc8` (`feat(session2-runner): single-approval scoped root runner & ADR 0088/0093 amendment`, merged 2026-12-22). `HEAD:crates` is unchanged at `acad53de1ac3430740f0e07bc72bed073991bf77`, the Round 6 frozen artifact tree. All 14 PR checks were green, as were `main` CI `51040956998` and Ratchet `51040954440`. This batch records the PR trail, the owner decisions, Astra R6's three accepted root-only cases and the first three Session 1 cards.
+
+### Owner decisions
+
+- **2026-12-21:** Dylan chose a **single Path A approval for Step 6 Session 2** (`S6-05` to `S6-14-restore-timer`). Session 1 (`S6-03a` to `S6-03c-verify`, `S6-04`) and the recovery cards stay on per-card Path A.
+- **2026-12-22:** Dylan selected **Choice 2** (the final scoped fix `6fa40f8d6`), then **Choice 1 (accept and merge PR #1095)**. Choice 1 accepts Astra R6's three root-only fault-injection cases as known issues in [ROADMAP](ROADMAP.md#known-issues--later-release). They are the three `P3: Session 2 runner ...` entries: `session2_runner.py:782–792`, `1201–1215` and `1208`. Each needs existing root custody of root-only `/var/lib/arxcovo-session2`, and `/etc/sudoers.d/arxcovo-session2` is still removed first, fail-closed. Their `known_issue_weight` contribution raises the Ratchet value from `76` to `79` by design.
+
+### PR #1095 task trail
+
+| Task | Provider and effort | Outcome |
+| --- | --- | --- |
+| Builder and R1 to R3 fixes | Claude `claude-opus-5-5` high | `a8c210694`, `e0eb31c73`, `d3e66c40b`, `b9b7a1a60` |
+| Fresh Option A fixer | Claude `claude-opus-5-5` high | `d312f2990` |
+| Fresh Choice 2 fixer | Claude `claude-opus-5-5` high | `6fa40f8d6`; 181/181 Linux tests passed with 0 skips |
+| Security and ADR reviews R1 to R6 | Codex `gpt-6.3-astra` high | R6 **FAIL with 3 root-only cases** ([review](https://github.com/Dytschgo/arxcovo/pull/1095#pullrequestreview-6456649101)), accepted by the owner under Choice 1 |
+| Authoritative code reviews R1 to R6 | Independent Claude `claude-opus-5-5` high | R4 to R6 **PASS**. R6 set `agent-review=success` ([review](https://github.com/Dytschgo/arxcovo/pull/1095#pullrequestreview-6456650119)) |
+
+### Step 6 Session 1 on real hardware
+
+| Card | Time (UTC) | Result |
+| --- | --- | --- |
+| `S6-03a` | 2026-12-21 22:31 | **PASS on real hardware.** The legacy `arxd.service` is stopped and disabled. `sudo_cleared=pass`, `sudoers_d=unchanged`. |
+| `S6-03b` | 2026-12-21 22:45 | **PASS on real hardware.** The legacy binary, unit and drop-in were backed up and relocated (`backup_timestamp=20261221T224558Z`). Persistent state is unchanged. `sudo_cleared=pass`, `sudoers_d=unchanged`. |
+| `S6-03c` | 2026-12-21 22:49 | **PASS on real hardware.** `shutdown -r +1` was scheduled for 22:50:25Z. `sudo_cleared=pass`, `sudoers_d=unchanged`. |
+
+### Current blocker and next steps
+
+- **Blocker:** Sentinel is waiting for the physical LUKS disk-unlock passphrase and for `t3code.service` to reconnect.
+- After the reconnect: `S6-03c-verify`, `S6-04`, the single desktop logout and the post-logout checks.
+- Then: compile and pin the Session 2 runner, run a fresh Claude Opus card re-audit, and issue Dylan's single Session 2 approval card.
+- Everything past `S6-03c` is **unverified on real hardware**. That includes all Session 2 runner and grant behavior and the three accepted root-only cases.
+
 ## Docs Batch 82 — main `b91806f68` (2026-12-21)
 
 **Step 5 Round 6 is 100% GREEN and the Round 6 `N-trace` Stage 3 passed.** The last merged PR is [#1093](https://github.com/Dytschgo/arxcovo/pull/1093), the base `main` commit `b91806f688665e6915d09a6f68c2fd08ca2acfa5`. This batch records Round 6 Step 5, the Stage 3 trace, the `N-legacy` inventory, the Round 1 to 3 card audits and the detached Sentinel `t3code.service` switch. Every Stage 3 guest observation ran in pure-TCG QEMU `11.1.2`, not on installed Sentinel KVM hardware.
