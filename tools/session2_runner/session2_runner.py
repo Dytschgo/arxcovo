@@ -1,0 +1,1299 @@
+#!/usr/bin/python3
+"""Session 2 single-approval scoped root runner (ADR 0093 amendment 2026-12-21).
+
+The pinned C wrapper (`runner_wrapper.c`) verifies this file and the plan by
+SHA-256 on open descriptors and executes it as
+`python3 -I -B /proc/self/fd/<n> next|revoke` with the plan on the descriptor
+named by `ARXCOVO_SESSION2_PLAN_FD`. The expiry timer and boot cleanup units run
+it directly as root with `--timer-expire` or `--boot-cleanup`.
+
+`next` runs exactly one card: `plan.cards[next_index]`, after a strict
+line-by-line comparison of the owner-issued card against its root-owned review
+copy, `bash -n` and an unprivileged `--check`. Any refusal, failure, timeout,
+expiry or reboot revokes the whole grant. Recovery cards are never in the plan.
+
+Everything here is **unverified on real hardware**.
+"""
+
+import errno
+import hashlib
+import json
+import os
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX test hosts only
+    fcntl = None
+
+import plan_schema as schema  # session2-bundle: plan_schema
+
+EXIT_OK = 0
+EXIT_USAGE = 64
+EXIT_REFUSED = 70
+EXIT_CARD_FAILED = 71
+EXIT_TIMEOUT = 72
+EXIT_EXPIRED = 73
+EXIT_BUSY = 75
+EXIT_REVOKE_INCOMPLETE = 76
+
+STATE_SCHEMA = "arxcovo.session2-state.v1"
+BASH = "/usr/bin/bash"
+VISUDO = "/usr/bin/visudo"
+SYSTEMCTL = "/usr/bin/systemctl"
+CARD_ENV = {"LC_ALL": "C", "PATH": "/usr/bin"}
+CHECK_TIMEOUT_SECONDS = 120
+SYNTAX_TIMEOUT_SECONDS = 60
+MAX_CHECK_OUTPUT = 1024 * 1024
+KILL_GRACE_SECONDS = 5
+POLL_SECONDS = 0.5
+TIMER_UNIT = "step6-session2-revoke.timer"
+TIMER_SERVICE = "step6-session2-revoke.service"
+BOOT_UNIT = "step6-session2-boot-cleanup.service"
+RUNTIME_UNIT_DIR = "/run/systemd/system"
+PERSISTENT_UNIT_DIR = "/etc/systemd/system"
+BOOT_WANTS_DIR = "/etc/systemd/system/local-fs.target.wants"
+SIGTERM = signal.SIGTERM
+SIGKILL = getattr(signal, "SIGKILL", 9)  # Windows test hosts lack the name
+STATUSES = ("active", "complete", "aborted", "aborted_mid_card", "revoked")
+
+
+class Refusal(Exception):
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+
+
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def initial_state(plan_sha256, grant_sha256):
+    return {
+        "schema": STATE_SCHEMA,
+        "plan_sha256": plan_sha256,
+        "grant_sha256": grant_sha256,
+        "status": "active",
+        "next_index": 0,
+        "expired": False,
+        "used_nonces": [],
+        "in_flight": None,
+        "revoked_event": None,
+        "history": [],
+    }
+
+
+def encode_state(state):
+    return json.dumps(state, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def decode_state(data, plan, plan_sha256):
+    try:
+        state = json.loads(data.decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refusal(EXIT_REFUSED, "state_unreadable") from None
+    if not isinstance(state, dict) or set(state) != set(initial_state("", "")):
+        raise Refusal(EXIT_REFUSED, "state_keys")
+    ok = (state["schema"] == STATE_SCHEMA and state["plan_sha256"] == plan_sha256
+          and isinstance(state["grant_sha256"], str) and len(state["grant_sha256"]) == 64
+          and all(c in "0123456789abcdef" for c in state["grant_sha256"])
+          and state["status"] in STATUSES and type(state["next_index"]) is int
+          and 0 <= state["next_index"] <= len(plan.cards) and type(state["expired"]) is bool
+          and isinstance(state["used_nonces"], list) and isinstance(state["history"], list)
+          and (state["in_flight"] is None or isinstance(state["in_flight"], dict)))
+    if not ok:
+        raise Refusal(EXIT_REFUSED, "state_invalid")
+    return state
+
+
+def check_refusals(output):
+    """Count `refuse` verdict lines in a card's --check output."""
+    count = 0
+    for line in output.decode("utf-8", "replace").splitlines():
+        words = line.split(None, 1)
+        if words and words[0] == "refuse":
+            count += 1
+    return count
+
+
+def sudoers_delta(before, after, grant_name, grant_sha256, grant_revoked):
+    """Classify a card's /etc/sudoers.d before/after snapshots.
+
+    Any change refuses, except one: once the grant was revoked during the card
+    (`grant_revoked`: a genuinely valid revoke marker, see `marker_valid`), the
+    single Session 2 drop-in with the pinned digest may be gone. Every other
+    line must still be identical. A directory, symlink or loose file at the
+    marker path, or a failed lookup, never excuses the removal.
+    """
+    if after == before:
+        return "unchanged"
+    if grant_revoked:
+        lines = before.split("\n") if before else []
+        grant = [line for line in lines
+                 if line.split(" ", 1)[0] == grant_name and line.rsplit(" ", 1)[-1] == grant_sha256]
+        if len(grant) == 1 and after == "\n".join(line for line in lines if line != grant[0]):
+            return "session2_grant_revoked"
+    return "CHANGED"
+
+
+def grant_in_snapshot(snapshot, grant_name, grant_sha256, owner="0:0"):
+    """True when the snapshot holds exactly one entry for the grant: a regular
+    file owned by root:root, mode 440, whose digest is the pinned one."""
+    lines = [line for line in snapshot.split("\n") if line.split(" ", 1)[0] == grant_name]
+    if len(lines) != 1:
+        return False
+    fields = lines[0].split(" ")
+    return (len(fields) == 6 and fields[1] == f"{stat.S_IFREG:o}" and fields[2] == owner
+            and fields[3] == "440" and fields[5] == grant_sha256)
+
+
+def group_status(ops, inflight):
+    """Return (verified, live) for the recorded card process group.
+
+    Verified: the leader still has its recorded start time and process group,
+    or the leader is gone while members of its group remain (the kernel never
+    reuses a PID that is still some group's ID). Live: non-zombie members.
+    """
+    try:
+        pid, pgid, start = (inflight["child_pid"], inflight["child_pgid"],
+                            inflight["child_starttime_ticks"])
+    except (KeyError, TypeError):
+        return False, []
+    if not all(type(v) is int and v > 0 for v in (pid, pgid, start)):
+        return False, []
+    st = ops.proc_stat(pid)
+    if st is not None and (st[1] != pgid or st[2] != start):
+        return False, []
+    members = ops.group_members(pgid)
+    if st is None and not members:
+        return False, []
+    return True, [member for member in members if member[1] != "Z"]
+
+
+def terminate_verified_group(ops, inflight, grace=KILL_GRACE_SECONDS):
+    """SIGTERM, the full grace period while any member lives, then SIGKILL.
+
+    Signals go only to the verified group (see group_status), so a reused PID
+    is never signalled. The grace period does not end when the leader alone
+    exits: it ends when no live member remains or the time is up.
+    """
+    verified, live = group_status(ops, inflight)
+    if not verified:
+        return "gone"
+    pgid = inflight["child_pgid"]
+    ops.killpg(pgid, SIGTERM)
+    started = ops.monotonic()
+    while ops.monotonic() - started < grace:
+        verified, live = group_status(ops, inflight)
+        if not verified or not live:
+            break
+        ops.sleep(0.2)
+    verified, live = group_status(ops, inflight)
+    if verified and live:
+        ops.killpg(pgid, SIGKILL)
+        return "killed"
+    return "terminated"
+
+
+def _say(text, stream=None):
+    """Best-effort output; a vanished caller terminal must not stop the runner."""
+    try:
+        stream = stream or sys.stderr
+        stream.write(text if text.endswith("\n") else text + "\n")
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def error_name(exc):
+    """A short name for a host error: the errno name or the Refusal reason."""
+    if isinstance(exc, Refusal):
+        return exc.reason
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return errno.errorcode.get(exc.errno, f"errno{exc.errno}")
+    return type(exc).__name__
+
+
+def _fields(record, keys):
+    return " ".join(f"{key}={record[key]}" for key in keys if key in record)
+
+
+# what a failed audit write still puts on stderr
+SAY_KEYS = ("event", "marker_error", "revocation", "lock_error", "persistence_error",
+            "failed_card", "recovery_card", "sudoers_absent", "leftovers")
+
+
+def marker_error(ops, path):
+    """Write the revoke marker. Returns None when it was written or the state
+    directory is genuinely absent (create_marker returned without raising),
+    otherwise a short error name such as `EIO`, `ENOTDIR` or a Refusal reason.
+    ENOENT from anywhere but the state-directory lookup arrives as a Refusal."""
+    try:
+        ops.create_marker(path)
+    except (OSError, Refusal) as exc:
+        error = error_name(exc)
+    else:
+        return None
+    _say(f"marker_failed error={error}: removing the drop-in anyway (fail closed)")
+    return error
+
+
+def _note_signal(signum, frame):
+    """Record and absorb SIGHUP/SIGINT/SIGTERM while the runner owns a card.
+
+    A Python handler, unlike SIG_IGN, is reset to the default on exec, so the
+    card itself still receives SIGTERM normally."""
+    _note_signal.received.append(signum)
+
+
+_note_signal.received = []
+
+
+class PosixOps:
+    """Real host operations. Files are opened component by component with
+    O_NOFOLLOW from `/`, and custody is checked on the open descriptor."""
+
+    def __init__(self):
+        if fcntl is None or not getattr(os, "O_NOFOLLOW", 0):
+            raise Refusal(EXIT_REFUSED, "posix_required")
+        self.trusted = {0, os.geteuid()}
+        self.trusted_gids = {0, os.getegid()}
+
+    # time and identity
+    def now(self):
+        return int(time.time())
+
+    def monotonic(self):
+        return time.monotonic()
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+    def boot_id(self):
+        with open("/proc/sys/kernel/random/boot_id", "rb") as handle:
+            return handle.read(64).decode("ascii").strip()
+
+    def euid(self):
+        return os.geteuid()
+
+    # path walking
+    def _check_dir(self, fd, trusted):
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in trusted:
+            raise Refusal(EXIT_REFUSED, "untrusted_directory")
+        sticky_root = st.st_mode & stat.S_ISVTX and st.st_uid == 0
+        if st.st_mode & 0o022 and not sticky_root:
+            raise Refusal(EXIT_REFUSED, "writable_directory")
+
+    def _parent(self, path, trusted):
+        parts = path.split("/")
+        if parts[0] != "" or any(p in ("", ".", "..") for p in parts[1:]):
+            raise Refusal(EXIT_REFUSED, "unsafe_path")
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            self._check_dir(fd, trusted)
+            for part in parts[1:-1]:
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+                self._check_dir(fd, trusted)
+        except OSError:
+            os.close(fd)
+            raise Refusal(EXIT_REFUSED, "path_walk_failed") from None
+        except Refusal:
+            os.close(fd)
+            raise
+        return fd, parts[-1]
+
+    def _read(self, path, uid, max_bytes, trusted):
+        parent, name = self._parent(path, trusted)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY,
+                         dir_fd=parent)
+        except FileNotFoundError:
+            raise Refusal(EXIT_REFUSED, "file_missing") from None
+        except OSError:
+            raise Refusal(EXIT_REFUSED, "file_open_failed") from None
+        finally:
+            os.close(parent)
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1
+                    or stat.S_IMODE(st.st_mode) != 0o600 or not 0 < st.st_size <= max_bytes):
+                raise Refusal(EXIT_REFUSED, "file_custody")
+            chunks, total = [], 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise Refusal(EXIT_REFUSED, "file_too_large")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+
+    def read_root_file(self, path, max_bytes):
+        return self._read(path, os.geteuid(), max_bytes, self.trusted)
+
+    def read_owner_file(self, path, owner_uid, max_bytes):
+        return self._read(path, owner_uid, max_bytes, self.trusted | {owner_uid})
+
+    def read_state(self, path):
+        try:
+            return self.read_root_file(path, 4 * 1024 * 1024)
+        except Refusal as exc:
+            if exc.reason == "file_missing":
+                return None
+            raise
+
+    def write_state(self, path, data):
+        parent, name = self._parent(path, self.trusted)
+        tmp = f".{name}.{os.getpid()}.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=parent)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
+    def append_line(self, path, line):
+        parent, name = self._parent(path, self.trusted)
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid not in self.trusted:
+                raise Refusal(EXIT_REFUSED, "log_custody")
+            os.write(fd, line.encode("utf-8") + b"\n")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    # the revoke marker: <state_dir>/expired
+    def _state_dir_ok(self, st):
+        """The state directory itself: a directory with the trusted owner and
+        group and mode exactly 0700 (what the units' marker step requires)."""
+        return (stat.S_ISDIR(st.st_mode) and st.st_uid in self.trusted
+                and st.st_gid in self.trusted_gids and stat.S_IMODE(st.st_mode) == 0o700)
+
+    def _marker_ok(self, st):
+        """A genuine marker: one regular file, trusted owner and group, 0600."""
+        return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid in self.trusted
+                and st.st_gid in self.trusted_gids and stat.S_IMODE(st.st_mode) == 0o600)
+
+    def marker_present(self, path):
+        """For refusing to start a card: False only when the trusted state
+        directory verifiably holds no `expired` entry (ENOENT). Any entry, of
+        any type, and any walk or lookup error (ENOTDIR, ELOOP, EIO, custody)
+        count as present, so a corrupted marker never lets a card start."""
+        try:
+            parent, name = self._parent(path, self.trusted)
+        except (OSError, Refusal):
+            return True
+        try:
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        finally:
+            os.close(parent)
+        return True
+
+    def marker_valid(self, path):
+        """For excusing the drop-in's removal after a finishing card: True only
+        when a genuine marker exists. The state directory is reached without
+        following a symlink and must pass `_state_dir_ok`; `expired` is opened
+        with O_NOFOLLOW|O_NONBLOCK and must pass `_marker_ok` on its descriptor.
+        A directory, symlink, FIFO, loose or foreign file, extra hard link,
+        missing entry or any lookup error returns False."""
+        try:
+            parent, name = self._parent(path, self.trusted)
+        except (OSError, Refusal):
+            return False
+        try:
+            if not self._state_dir_ok(os.fstat(parent)):
+                return False
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                         | os.O_NOCTTY, dir_fd=parent)
+        except OSError:
+            return False
+        finally:
+            os.close(parent)
+        try:
+            return self._marker_ok(os.fstat(fd))
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
+    def create_marker(self, path):
+        """Write and sync `<state_dir>/expired`. Returns True once written and
+        False only when the state directory is genuinely absent: ENOENT while
+        looking up the state directory or one of its parents. Every other
+        lookup, custody, open, write or sync error raises OSError or Refusal,
+        including ENOENT on the marker itself. What it leaves behind always
+        passes `marker_valid`: an existing entry that would not (a directory,
+        symlink, loose or foreign file) raises instead of counting as written."""
+        parts = path.split("/")
+        if parts[0] != "" or len(parts) < 3 or any(p in ("", ".", "..") for p in parts[1:]):
+            raise Refusal(EXIT_REFUSED, "unsafe_path")
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            self._check_dir(fd, self.trusted)
+            for part in parts[1:-1]:
+                try:
+                    nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  dir_fd=fd)
+                except FileNotFoundError:
+                    return False
+                os.close(fd)
+                fd = nfd
+                self._check_dir(fd, self.trusted)
+            if not self._state_dir_ok(os.fstat(fd)):
+                raise Refusal(EXIT_REFUSED, "state_dir_custody")
+            flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY | os.O_NONBLOCK
+            created = True
+            try:
+                marker = os.open(parts[-1], flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            except FileExistsError:  # reuse only an entry that is already a genuine marker
+                created = False
+                try:
+                    marker = os.open(parts[-1], flags, dir_fd=fd)
+                except FileNotFoundError:
+                    raise Refusal(EXIT_REFUSED, "marker_create_enoent") from None
+            except FileNotFoundError:
+                raise Refusal(EXIT_REFUSED, "marker_create_enoent") from None
+            try:
+                if created:
+                    os.fchmod(marker, 0o600)  # a restrictive umask must not leave it 0400
+                if not self._marker_ok(os.fstat(marker)):
+                    raise Refusal(EXIT_REFUSED, "marker_custody")
+                os.fsync(marker)
+            finally:
+                os.close(marker)
+            os.fsync(fd)
+            return True
+        finally:
+            os.close(fd)
+
+    def dir_status(self, path):
+        """`ok` when every component of `path` is a trusted directory reached
+        without following a symlink, `absent` when one is missing, otherwise
+        `unsafe` (a file, symlink, loose directory or lookup error)."""
+        parts = path.split("/")
+        if parts[0] != "" or any(p in ("", ".", "..") for p in parts[1:]):
+            return "unsafe"
+        try:
+            fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return "unsafe"
+        try:
+            self._check_dir(fd, self.trusted)
+            for part in parts[1:]:
+                try:
+                    nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  dir_fd=fd)
+                except FileNotFoundError:
+                    return "absent"
+                os.close(fd)
+                fd = nfd
+                self._check_dir(fd, self.trusted)
+            return "ok"
+        except (OSError, Refusal):
+            return "unsafe"
+        finally:
+            os.close(fd)
+
+    def unlink(self, path):
+        """Remove one name. Returns True when it is absent afterwards."""
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        return not os.path.lexists(path)
+
+    def remove_tree(self, path):
+        if not os.path.lexists(path):
+            return True
+        if os.path.islink(path) or not os.path.isdir(path):
+            return self.unlink(path)
+        shutil.rmtree(path, ignore_errors=True)
+        return not os.path.lexists(path)
+
+    def try_lock(self, path):
+        parent, name = self._parent(path, self.trusted)
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        return fd
+
+    def release_lock(self, token):
+        os.close(token)
+
+    def write_exec_copy(self, directory, name, data):
+        parent, leaf = self._parent(directory, self.trusted)
+        try:
+            try:
+                os.mkdir(leaf, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            dfd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            st = os.fstat(dfd)
+            if st.st_uid not in self.trusted or stat.S_IMODE(st.st_mode) != 0o700:
+                raise Refusal(EXIT_REFUSED, "exec_dir_custody")
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=dfd)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dfd)
+        return f"{directory}/{name}"
+
+    # processes
+    def _drop(self, owner):
+        if owner is None:
+            return {}
+        uid, gid = owner
+        if os.geteuid() == 0:
+            return {"user": uid, "group": gid, "extra_groups": []}
+        if os.geteuid() == uid:
+            return {}
+        raise Refusal(EXIT_REFUSED, "cannot_drop_privilege")
+
+    def run(self, argv, timeout, stdin_path=None, owner=None):
+        """Run one bounded command; returns (exit code, captured stdout)."""
+        stdin = subprocess.DEVNULL
+        fd = None
+        if stdin_path is not None:
+            fd = os.open(stdin_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stdin = fd
+        try:
+            proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, env=dict(CARD_ENV),
+                                    cwd="/", start_new_session=True, umask=0o077, close_fds=True,
+                                    **self._drop(owner))
+            chunks, total, rc = [], 0, None
+            deadline = time.monotonic() + timeout
+            pipe = proc.stdout.fileno()
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    rc = 124
+                    break
+                ready, _, _ = select.select([pipe], [], [], min(left, 1.0))
+                if not ready:
+                    continue
+                chunk = os.read(pipe, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                chunks.append(chunk[:MAX_CHECK_OUTPUT + 1 - (total - len(chunk))])
+                if total > MAX_CHECK_OUTPUT:  # hard cap: stop reading, stop the command
+                    rc = 125
+                    break
+            proc.stdout.close()
+            code = None
+            if rc is None:  # stdout closed: the deadline still bounds the exit
+                try:
+                    code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    rc = 124
+            if rc is not None:
+                try:
+                    os.killpg(proc.pid, SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            return (code if rc is None else rc), b"".join(chunks)[:MAX_CHECK_OUTPUT + 1]
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def spawn_card(self, path, log_path):
+        """Start the card in its own session; its output goes to a root-owned log,
+        never to the caller's terminal, so a dropped caller cannot stop it."""
+        directory, name = log_path.rsplit("/", 1)
+        parent, leaf = self._parent(directory, self.trusted)
+        try:
+            try:
+                os.mkdir(leaf, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            dfd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            st = os.fstat(dfd)  # same custody rule as the exec directory
+            if st.st_uid not in self.trusted or stat.S_IMODE(st.st_mode) != 0o700:
+                raise Refusal(EXIT_REFUSED, "output_dir_custody")
+            log = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          0o600, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        try:
+            return subprocess.Popen([BASH, path], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                    env=dict(CARD_ENV), cwd="/", start_new_session=True,
+                                    umask=0o077, close_fds=True)
+        finally:
+            os.close(log)
+
+    def shield_signals(self):
+        for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            signal.signal(signum, _note_signal)
+
+    def group_members(self, pgid):
+        """[(pid, state)] for every process whose process group is pgid."""
+        members = []
+        for entry in os.listdir("/proc"):
+            if entry.isdigit():
+                st = self.proc_stat(int(entry))
+                if st is not None and st[1] == pgid:
+                    members.append((int(entry), st[0]))
+        return members
+
+    def proc_stat(self, pid):
+        """(state, pgid, starttime ticks) from /proc/<pid>/stat, or None."""
+        try:
+            with open(f"/proc/{int(pid)}/stat", "rb") as handle:
+                data = handle.read(4096)
+        except OSError:
+            return None
+        try:
+            fields = data[data.rindex(b")") + 2:].split()
+            return fields[0].decode("ascii"), int(fields[2]), int(fields[19])
+        except (ValueError, IndexError):
+            return None
+
+    def killpg(self, pgid, sig):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+
+    # policy and units
+    def sudoers_snapshot(self, directory):
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError as exc:
+            return f"unreadable:{exc.errno}"
+        lines = []
+        for name in names:
+            path = os.path.join(directory, name)
+            st = os.lstat(path)
+            digest = "-"
+            if stat.S_ISREG(st.st_mode):
+                with open(path, "rb") as handle:
+                    digest = sha256_hex(handle.read())
+            lines.append(f"{name} {stat.S_IFMT(st.st_mode):o} {st.st_uid}:{st.st_gid} "
+                         f"{stat.S_IMODE(st.st_mode):o} {st.st_size} {digest}")
+        return "\n".join(lines)
+
+    def visudo_check(self):
+        rc, _ = self.run([VISUDO, "-c", "-q"], timeout=60)
+        return rc
+
+    def systemctl(self, *args):
+        rc, _ = self.run([SYSTEMCTL, *args], timeout=60)
+        return rc
+
+
+class Runner:
+    def __init__(self, plan_bytes, ops, production=True):
+        self.plan = schema.load_plan(plan_bytes, production=production)
+        self.plan_sha256 = sha256_hex(bytes(plan_bytes))
+        self.ops = ops
+        state_dir = self.plan.state_dir
+        self.state_path = state_dir + "/state.json"
+        self.lock_path = state_dir + "/runner.lock"
+        self.audit_path = state_dir + "/audit.jsonl"
+        self.marker_path = state_dir + "/expired"
+        self.exec_dir = state_dir + "/exec"
+        self.output_dir = state_dir + "/output"
+        self.sudoers_dir = os.path.dirname(self.plan.sudoers_path)
+        self.grant_owner = "0:0"  # uid:gid of the drop-in in sudoers_snapshot
+        self.libexec_dir = os.path.dirname(self.plan.runner_path)
+
+    # state and logs
+    def load_state(self):
+        data = self.ops.read_state(self.state_path)
+        if data is None:
+            raise Refusal(EXIT_REFUSED, "state_missing")
+        return decode_state(data, self.plan, self.plan_sha256)
+
+    def save_state(self, state):
+        self.ops.write_state(self.state_path, encode_state(state))
+
+    def audit(self, record):
+        record = dict(record, plan_sha256=self.plan_sha256)
+        self.ops.append_line(self.audit_path, json.dumps(record, sort_keys=True,
+                                                         separators=(",", ":")))
+        summary = " ".join(f"{key}={record[key]}" for key in
+                           ("card_id", "event", "exit_code", "recovery_card") if key in record)
+        try:
+            self.ops.append_line(self.plan.cards_log_path, f"utc={self.ops.now()} {summary}")
+        except (OSError, Refusal):
+            pass  # the root audit line above is authoritative
+
+    # revocation
+    def cleanup_artifacts(self):
+        ops = self.ops
+        ops.systemctl("stop", TIMER_UNIT)
+        ops.systemctl("disable", BOOT_UNIT)
+        units = (f"{RUNTIME_UNIT_DIR}/{TIMER_UNIT}", f"{RUNTIME_UNIT_DIR}/{TIMER_SERVICE}",
+                 f"{PERSISTENT_UNIT_DIR}/{BOOT_UNIT}", f"{BOOT_WANTS_DIR}/{BOOT_UNIT}")
+        leftovers = [path for path in units if not ops.unlink(path)]
+        ops.systemctl("daemon-reload")
+        for path in (self.libexec_dir, self.plan.review_dir):
+            if not ops.remove_tree(path):
+                leftovers.append(path)
+        # the exec copies live under the state directory: never follow an
+        # unsafe one (a symlink, file or loose directory) to remove them
+        state_dir = ops.dir_status(self.plan.state_dir)
+        if state_dir == "ok":
+            if not ops.remove_tree(self.exec_dir):
+                leftovers.append(self.exec_dir)
+        elif state_dir != "absent":
+            leftovers.append(self.exec_dir)
+        return leftovers
+
+    def mark_revoked(self):
+        """The marker always comes before the unlink, so a card finishing in
+        between sees the removal as the excused `session2_grant_revoked`.
+
+        Returns None when the marker was written or the state directory is
+        genuinely absent, otherwise the marker error. The caller still removes
+        the drop-in, records the error and reports an incomplete revocation."""
+        return marker_error(self.ops, self.marker_path)
+
+    def _audit_or_say(self, record):
+        """Audit after the drop-in is gone; a failed audit write goes to stderr."""
+        try:
+            self.audit(record)
+        except (OSError, Refusal) as exc:
+            shown = dict(record, marker_error=record.get("marker_error"))
+            _say(f"audit_failed {_fields(shown, SAY_KEYS)}: {exc}")
+
+    def _persist(self, state, record):
+        """Save the state, then audit `record`, before the revocation that
+        follows. Neither failure may stop that revocation: the error comes back
+        for the final record (making it incomplete) and goes to stderr at once
+        with the failed and recovery cards. Returns None or the error text."""
+        errors = []
+        try:
+            self.save_state(state)
+        except (OSError, Refusal) as exc:
+            errors.append(f"state_write:{error_name(exc)}")
+            record = dict(record, persistence_error=errors[0])
+        try:
+            self.audit(record)
+        except (OSError, Refusal) as exc:
+            errors.append(f"audit:{error_name(exc)}")
+        if not errors:
+            return None
+        error = ",".join(errors)
+        _say(f"persistence_failed event={record.get('event')} "
+             f"failed_card={record.get('failed_card', record.get('card_id'))} "
+             f"recovery_card={record.get('recovery_card')} "
+             f"marker_error={record.get('marker_error')} persistence_error={error}")
+        return error
+
+    def revoke(self, state, event, extra=None, prior_marker_error=None, failures=None):
+        """Remove the grant first, then every runner artifact. Idempotent.
+
+        Returns False (an incomplete revocation) when the drop-in or an
+        artifact remains, visudo fails, the revoke marker could not be
+        written now or earlier in this command (`prior_marker_error`), or a
+        caller reports another failure (`failures`: lock or persistence
+        errors, recorded as given)."""
+        ops = self.ops
+        failures = {key: value for key, value in (failures or {}).items() if value is not None}
+        marker_err = self.mark_revoked() or prior_marker_error
+        sudoers_absent = ops.unlink(self.plan.sudoers_path)
+        visudo_rc = ops.visudo_check()
+        leftovers = self.cleanup_artifacts()
+        if state is not None:
+            state["expired"] = True
+            if state["status"] in ("active", "complete"):
+                state["status"] = "revoked"
+            state["revoked_event"] = event
+            state["history"].append({"card_id": schema.REVOKE_CARD, "event": event,
+                                     "utc": ops.now()})
+            try:
+                self.save_state(state)
+            except (OSError, Refusal):
+                leftovers.append(self.state_path)
+        ok = (sudoers_absent and visudo_rc == 0 and not leftovers and marker_err is None
+              and not failures)
+        record = {"card_id": schema.REVOKE_CARD, "event": event, "sudoers_absent": sudoers_absent,
+                  "visudo_rc": visudo_rc, "leftovers": leftovers, "finished_utc": ops.now()}
+        record.update(extra or {})
+        record.update(failures)
+        record.update(marker_error=marker_err, revocation="complete" if ok else "incomplete")
+        if not ok:
+            _say(f"revoke_incomplete marker_error={marker_err} sudoers_absent={sudoers_absent} "
+                 + _fields(record, ("event", "lock_error", "persistence_error", "failed_card",
+                                    "recovery_card", "visudo_rc", "leftovers")))
+        self._audit_or_say(record)
+        return ok
+
+    def _abort(self, state, status, record, code, failure=None):
+        state["in_flight"] = None
+        state["status"] = status
+        state["history"].append({"card_id": record["card_id"], "event": status,
+                                 "exit_code": record.get("exit_code"), "utc": self.ops.now()})
+        error = self._persist(state, dict(record, event=status))
+        errors = ",".join(e for e in (failure, error) if e) or None
+        self.revoke(state, f"revoked_after_{status}",
+                    {"failed_card": record["card_id"], "recovery_card": record.get("recovery_card")},
+                    failures={"persistence_error": errors})
+        return code
+
+    def settle_stale_in_flight(self, state, context):
+        """A card recorded in flight whose runner is gone (or a timer/revoke that
+        finds one). Remove the grant, let the card run to its own limit, then
+        stop its verified group and record aborted_mid_card. Returns the record;
+        its `persistence_error` (a failed state write or audit, already on
+        stderr with the failed and recovery cards) never stops the caller's
+        final revocation, which reports it as incomplete."""
+        ops = self.ops
+        inflight = state["in_flight"]
+        marker_err = self.mark_revoked()
+        ops.unlink(self.plan.sudoers_path)
+        result = "already_exited"
+        while True:
+            verified, live = group_status(ops, inflight)
+            if not verified or not live:
+                break
+            started = inflight.get("started_monotonic_s")
+            limit = inflight.get("max_runtime_seconds")
+            if (not isinstance(started, (int, float)) or not isinstance(limit, int)
+                    or ops.monotonic() - started > limit):
+                result = terminate_verified_group(ops, inflight)
+                break
+            ops.sleep(1)
+        record = {"card_id": inflight.get("card_id"), "failed_card": inflight.get("card_id"),
+                  "recovery_card": inflight.get("recovery_card"), "exit_code": None,
+                  "stale_from": context, "signal": result, "marker_error": marker_err}
+        state["in_flight"] = None
+        state["status"] = "aborted_mid_card"
+        state["history"].append({"card_id": record["card_id"], "event": "aborted_mid_card",
+                                 "exit_code": None, "utc": ops.now()})
+        record["persistence_error"] = self._persist(state, dict(record, event="aborted_mid_card"))
+        return record
+
+    def start_refusal(self, state, snapshot):
+        """The final launch decision, under the lock, after every other check.
+
+        Returns (refusal or None, launch_utc). The clock is read last, after the
+        boot ID, the marker, the in-memory and persisted state and the
+        /etc/sudoers.d snapshot, and that one checked value is the start time.
+        """
+        ops, plan = self.ops, self.plan
+        if ops.marker_present(self.marker_path):
+            return "revoked_marker", None
+        if state["expired"] or state["status"] != "active":
+            return "state_expired", None
+        persisted = self._state_or_none()
+        if persisted is None or persisted["expired"] or persisted["status"] != "active":
+            return "state_expired", None
+        if ops.boot_id() != plan.boot_id:
+            return "wrong_boot", None
+        if not grant_in_snapshot(snapshot, os.path.basename(plan.sudoers_path),
+                                 state["grant_sha256"], self.grant_owner):
+            return "grant_missing", None
+        if ops.marker_present(self.marker_path):
+            return "revoked_marker", None
+        launch_utc = ops.now()
+        if launch_utc > plan.expires_utc_epoch:
+            return "start_deadline_passed", launch_utc
+        return None, launch_utc
+
+    # verbs
+    def cmd_next(self):
+        ops = self.ops
+        ops.shield_signals()
+        lock = ops.try_lock(self.lock_path)
+        if lock is None:
+            _say("refuse runner_busy")
+            return EXIT_BUSY
+        try:
+            return self._next_locked()
+        finally:
+            ops.release_lock(lock)
+
+    def _next_locked(self):
+        ops, plan = self.ops, self.plan
+        state = self.load_state()
+        if state["status"] != "active":
+            _say(f"refuse status={state['status']}")
+            return EXIT_REFUSED
+        if state["in_flight"] is not None:
+            record = self.settle_stale_in_flight(state, "next")
+            self.revoke(state, "revoked_after_aborted_mid_card",
+                        {"failed_card": record["card_id"], "recovery_card": record["recovery_card"]},
+                        prior_marker_error=record["marker_error"],
+                        failures={"persistence_error": record["persistence_error"]})
+            return EXIT_REFUSED
+        if (state["expired"] or ops.marker_present(self.marker_path) or ops.boot_id() != plan.boot_id
+                or ops.now() > plan.expires_utc_epoch):
+            self.revoke(state, "refused_expired")
+            return EXIT_EXPIRED
+        index = state["next_index"]
+        if index >= len(plan.cards):
+            ok = self.revoke(state, "complete")
+            return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
+        card = plan.cards[index]
+        base = {"card_id": card.id, "review_sha256": card.review_sha256,
+                "recovery_card": card.recovery_card, "exit_code": None}
+        try:
+            review = ops.read_root_file(f"{plan.review_dir}/{card.id}.sh", schema.MAX_CARD_BYTES)
+            if sha256_hex(review) != card.review_sha256:
+                raise Refusal(EXIT_REFUSED, "review_digest_mismatch")
+            issued = ops.read_owner_file(f"{plan.issued_dir}/{card.id}-issued.sh", plan.owner_uid,
+                                         schema.MAX_CARD_BYTES)
+            values = schema.check_issued_card(review, issued, card, ops.now(),
+                                              set(state["used_nonces"]))
+            nonce = values[schema.NONCE_NAME]
+            base.update(issued_sha256=sha256_hex(issued), nonce=nonce)
+            copy = ops.write_exec_copy(self.exec_dir, f"{card.id}.{nonce[:16]}.sh", issued)
+            rc, _ = ops.run([BASH, "-n", copy], timeout=SYNTAX_TIMEOUT_SECONDS)
+            if rc != 0:
+                raise Refusal(EXIT_REFUSED, "bash_syntax")
+            rc, out = ops.run([BASH, "-s", "--", "--check"], timeout=CHECK_TIMEOUT_SECONDS,
+                              stdin_path=copy, owner=(plan.owner_uid, plan.owner_gid))
+            _say(out.decode("utf-8", "replace"), sys.stdout)
+            if rc != 0 or len(out) > MAX_CHECK_OUTPUT or check_refusals(out):
+                raise Refusal(EXIT_REFUSED, f"check_refused rc={rc}")
+        except (Refusal, schema.PlanError) as exc:
+            _say(f"refuse {card.id}: {exc}")
+            return self._abort(state, "aborted", dict(base, refusal=str(exc)), EXIT_REFUSED)
+
+        before = ops.sudoers_snapshot(self.sudoers_dir)
+        late, launch_utc = self.start_refusal(state, before)
+        if late:  # expiry, revocation or a lost grant while the checks ran
+            ops.remove_tree(copy)
+            _say(f"refuse {card.id}: {late}")
+            self.revoke(state, "refused_expired", {"refused_card": card.id, "refusal": late})
+            return EXIT_EXPIRED
+        state["used_nonces"].append(nonce)
+        started_utc = launch_utc  # the exact value the deadline check accepted
+        log_path = f"{self.output_dir}/{card.id}.{nonce[:16]}.log"
+        try:
+            handle = ops.spawn_card(copy, log_path)
+        except (Refusal, OSError) as exc:
+            _say(f"refuse {card.id}: {exc}")
+            ops.remove_tree(copy)
+            return self._abort(state, "aborted", dict(base, refusal=f"spawn: {exc}"), EXIT_REFUSED)
+        st = ops.proc_stat(handle.pid)
+        inflight = {"card_id": card.id, "child_pid": handle.pid, "child_pgid": handle.pid,
+                    "child_starttime_ticks": st[2] if st else -1,
+                    "started_monotonic_s": ops.monotonic(),
+                    "max_runtime_seconds": card.max_runtime_seconds,
+                    "recovery_card": card.recovery_card}
+        state["in_flight"] = inflight
+        inflight_error = None
+        try:
+            self.save_state(state)
+        except (OSError, Refusal) as exc:  # still supervise the card, then fail it closed
+            inflight_error = f"state_write:{error_name(exc)}"
+            _say(f"persistence_failed event=in_flight failed_card={card.id} "
+                 f"recovery_card={card.recovery_card} persistence_error={inflight_error}")
+
+        timed_out = False
+        while True:
+            rc = handle.poll()
+            elapsed = ops.monotonic() - inflight["started_monotonic_s"]
+            if rc is not None:
+                timed_out = rc != 0 and elapsed > card.max_runtime_seconds
+                break
+            if elapsed > card.max_runtime_seconds:
+                if terminate_verified_group(ops, inflight) == "gone" and handle.poll() is None:
+                    ops.killpg(handle.pid, SIGKILL)  # our own unreaped child
+                rc = handle.wait()
+                timed_out = True
+                break
+            ops.sleep(POLL_SECONDS)
+        sudoers_status = sudoers_delta(before, ops.sudoers_snapshot(self.sudoers_dir),
+                                       os.path.basename(plan.sudoers_path), state["grant_sha256"],
+                                       ops.marker_valid(self.marker_path))
+        ops.remove_tree(copy)
+        record = dict(base, started_utc=started_utc, finished_utc=ops.now(), exit_code=rc,
+                      output_log=log_path,
+                      sudoers_d_status=sudoers_status, elapsed_seconds=round(elapsed, 3),
+                      max_runtime_seconds=card.max_runtime_seconds)
+        if inflight_error:
+            record["persistence_error"] = inflight_error
+        if timed_out:
+            return self._abort(state, "aborted_mid_card", record, EXIT_TIMEOUT, inflight_error)
+        if (rc != 0 or sudoers_status not in ("unchanged", "session2_grant_revoked")
+                or inflight_error):
+            return self._abort(state, "aborted", record, EXIT_CARD_FAILED, inflight_error)
+
+        state["in_flight"] = None
+        state["next_index"] = index + 1
+        state["history"].append({"card_id": card.id, "event": "completed", "exit_code": 0,
+                                 "utc": ops.now()})
+        error = self._persist(state, dict(record, event="completed"))
+        if error is not None:  # the continuation prefix cannot be recorded: fail closed
+            self.revoke(state, "revoked_after_persistence_failure",
+                        {"failed_card": card.id, "recovery_card": card.recovery_card,
+                         "card_exit_code": 0}, failures={"persistence_error": error})
+            return EXIT_REVOKE_INCOMPLETE
+        if ops.marker_present(self.marker_path):
+            self.revoke(state, "revoked_after_inflight_finish")
+            return EXIT_EXPIRED
+        if state["next_index"] == len(plan.cards):
+            state["status"] = "complete"
+            ok = self.revoke(state, "complete")
+            return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
+        return EXIT_OK
+
+    def cmd_revoke(self):
+        ops = self.ops
+        marker_err = self.mark_revoked()
+        ops.unlink(self.plan.sudoers_path)
+        try:
+            lock = ops.try_lock(self.lock_path)
+        except (OSError, Refusal) as exc:
+            return self._revoke_unlocked("revoked_by_owner", marker_err, exc)
+        if lock is None:
+            record = {"card_id": schema.REVOKE_CARD, "event": "revoke_pending_inflight",
+                      "marker_error": marker_err}
+            if marker_err is not None:
+                record["revocation"] = "incomplete"
+                _say(f"revoke_incomplete marker_error={marker_err}")
+            self._audit_or_say(record)
+            _say("revoke_pending_inflight: the running card finishes, then cleanup runs")
+            return EXIT_BUSY if marker_err is None else EXIT_REVOKE_INCOMPLETE
+        try:
+            state = self._state_or_none()
+            extra = {}
+            if state is not None and state["in_flight"] is not None:
+                record = self.settle_stale_in_flight(state, "revoke")
+                extra = {"failed_card": record["card_id"], "recovery_card": record["recovery_card"]}
+                marker_err = marker_err or record["marker_error"]
+                failures = {"persistence_error": record["persistence_error"]}
+            else:
+                failures = None
+            ok = self.revoke(state, "revoked_by_owner", extra, prior_marker_error=marker_err,
+                             failures=failures)
+            return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
+        finally:
+            ops.release_lock(lock)
+
+    def _revoke_unlocked(self, event, marker_err, exc, extra=None):
+        """The lock cannot be taken (a broken state directory, a planted lock
+        file): its error is not a busy runner. The drop-in is already gone.
+        Without the lock the state is never read or written, but every other
+        artifact is still removed (exec copies only through a safe state
+        directory), and the result is an incomplete revocation, on the audit
+        log or, if that write fails too, on stderr."""
+        lock_error = error_name(exc)
+        _say(f"lock_failed error={lock_error}: revoking without the lock")
+        self.revoke(None, event, extra, prior_marker_error=marker_err,
+                    failures={"lock_error": lock_error})
+        return EXIT_REVOKE_INCOMPLETE
+
+    def _state_or_none(self):
+        try:
+            return self.load_state()
+        except (Refusal, OSError):
+            return None
+
+    def cmd_timer_expire(self):
+        """Grant expiry: revoke now, but never kill a card before its own limit."""
+        ops = self.ops
+        marker_err = self.mark_revoked()  # first: a `next` already past sudo cannot start a new card
+        ops.unlink(self.plan.sudoers_path)
+        visudo_rc = ops.visudo_check()
+        # the grant is already gone; a failed audit goes to stderr and cleanup continues
+        self._audit_or_say({"card_id": schema.REVOKE_CARD, "event": "timer_expire_started",
+                            "visudo_rc": visudo_rc, "marker_error": marker_err})
+        waited, killed, card = False, None, None
+        while True:
+            try:
+                lock = ops.try_lock(self.lock_path)
+            except (OSError, Refusal) as exc:
+                return self._revoke_unlocked(
+                    "aborted_mid_card" if killed is not None else "revoked_by_timer", marker_err,
+                    exc, self._card_extra(card, killed))
+            if lock is not None:
+                break
+            waited = True
+            state = self._state_or_none()
+            inflight = state and state["in_flight"]
+            started = inflight.get("started_monotonic_s") if inflight else None
+            limit = inflight.get("max_runtime_seconds") if inflight else None
+            if (killed is None and isinstance(started, (int, float)) and isinstance(limit, int)
+                    and ops.monotonic() - started > limit):
+                killed = terminate_verified_group(ops, inflight)
+                card = inflight
+            ops.sleep(1)
+        try:
+            state = self._state_or_none()
+            failures = None
+            if state is not None and state["in_flight"] is not None:
+                # its runner died: the card may still be live, so settle it first
+                card = dict(state["in_flight"])
+                settled = self.settle_stale_in_flight(state, "timer_expire")
+                killed = settled["signal"]
+                marker_err = marker_err or settled["marker_error"]
+                failures = {"persistence_error": settled["persistence_error"]}
+            if killed is not None:
+                event = "aborted_mid_card"
+            elif waited:
+                event = "revoked_by_timer_after_inflight_finish"
+            else:
+                event = "revoked_by_timer"
+            ok = self.revoke(state, event, self._card_extra(card, killed),
+                             prior_marker_error=marker_err, failures=failures)
+            return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
+        finally:
+            ops.release_lock(lock)
+
+    @staticmethod
+    def _card_extra(card, killed):
+        if card is None:
+            return {}
+        return {"failed_card": card.get("card_id"), "recovery_card": card.get("recovery_card"),
+                "max_runtime_seconds": card.get("max_runtime_seconds"), "signal": killed}
+
+    def cmd_boot_cleanup(self):
+        ops = self.ops
+        marker_err = self.mark_revoked()
+        ops.unlink(self.plan.sudoers_path)
+        try:
+            lock = ops.try_lock(self.lock_path)
+        except (OSError, Refusal):
+            lock = None
+        try:
+            state = self._state_or_none()
+            extra = {}
+            if state is not None and state["in_flight"]:
+                inflight = state["in_flight"]
+                extra = {"failed_card": inflight.get("card_id"),
+                         "recovery_card": inflight.get("recovery_card")}
+                state["in_flight"] = None
+                state["status"] = "aborted_mid_card"
+            ok = self.revoke(state, "revoked_on_reboot", extra, prior_marker_error=marker_err)
+            return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
+        finally:
+            if lock is not None:
+                ops.release_lock(lock)
+
+
+USAGE = ("usage: session2_runner.py next|revoke  (plan on ARXCOVO_SESSION2_PLAN_FD)\n"
+         "       session2_runner.py --timer-expire|--boot-cleanup --plan PATH --plan-sha256 HEX")
+
+
+def _read_plan_fd():
+    text = os.environ.get("ARXCOVO_SESSION2_PLAN_FD", "")
+    if not text.isdigit() or len(text) > 6 or int(text) < 3:
+        raise Refusal(EXIT_USAGE, "plan_fd")
+    fd = int(text)
+    st = os.fstat(fd)
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o600
+            or not 0 < st.st_size <= schema.MAX_PLAN_BYTES):
+        raise Refusal(EXIT_REFUSED, "plan_fd_custody")
+    data = os.pread(fd, schema.MAX_PLAN_BYTES + 1, 0)
+    os.close(fd)
+    return data
+
+
+def fail_closed(ops, paths=schema.PRODUCTION_PATHS):
+    """Remove the grant when the plan cannot be loaded: the revoke marker first
+    (a missing state directory means nothing ever ran), then the drop-in.
+
+    Returns None, or the marker error after the drop-in is removed; the error
+    is then recorded in the audit log (or on stderr if that write fails too)."""
+    marker_err = marker_error(ops, paths["state_dir"] + "/expired")
+    sudoers_absent = ops.unlink(paths["sudoers_path"])
+    if marker_err is not None:
+        _say(f"revoke_incomplete marker_error={marker_err} sudoers_absent={sudoers_absent}")
+        record = {"card_id": schema.REVOKE_CARD, "event": "fail_closed",
+                  "marker_error": marker_err, "revocation": "incomplete",
+                  "sudoers_absent": sudoers_absent}
+        try:
+            ops.append_line(paths["state_dir"] + "/audit.jsonl",
+                            json.dumps(record, sort_keys=True, separators=(",", ":")))
+        except (OSError, Refusal) as exc:
+            _say(f"audit_failed event=fail_closed marker_error={marker_err}: {exc}")
+    return marker_err
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        if argv in (["next"], ["revoke"]):
+            if os.geteuid() != 0 or os.getuid() != 0:
+                raise Refusal(EXIT_REFUSED, "not_root")
+            ops = PosixOps()
+            try:
+                runner = Runner(_read_plan_fd(), ops, production=True)
+            except (Refusal, schema.PlanError, OSError):
+                fail_closed(ops)
+                raise
+            return runner.cmd_next() if argv == ["next"] else runner.cmd_revoke()
+        if (len(argv) == 5 and argv[0] in ("--timer-expire", "--boot-cleanup")
+                and argv[1] == "--plan" and argv[3] == "--plan-sha256"):
+            if os.geteuid() != 0:
+                raise Refusal(EXIT_REFUSED, "not_root")
+            ops = PosixOps()
+            try:
+                data = ops.read_root_file(argv[2], schema.MAX_PLAN_BYTES)
+                if sha256_hex(data) != argv[4]:
+                    raise Refusal(EXIT_REFUSED, "plan_digest_mismatch")
+                runner = Runner(data, ops, production=True)
+            except (Refusal, schema.PlanError):
+                fail_closed(ops)
+                raise
+            return runner.cmd_timer_expire() if argv[0] == "--timer-expire" \
+                else runner.cmd_boot_cleanup()
+        print(USAGE, file=sys.stderr)
+        return EXIT_USAGE
+    except Refusal as exc:
+        print(f"refuse {exc.reason}", file=sys.stderr)
+        return exc.code
+    except schema.PlanError as exc:
+        print(f"refuse plan: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

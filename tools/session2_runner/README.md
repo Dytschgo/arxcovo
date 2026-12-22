@@ -1,0 +1,115 @@
+# Session 2 scoped root runner
+
+**Unverified on real hardware.** Nothing here has run on Sentinel. The tests use
+fakes, temporary trees and an unprivileged test build of the wrapper.
+
+This tool implements the single Path A approval for Step 6 Session 2
+(`S6-05` to `S6-14-restore-timer`) under the
+[ADR 0093 amendment of 2026-12-21](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner).
+Session 1 and every recovery card stay per-card Path A. The workflow is in the
+[Step 6 runbook](../../docs/sentinel-step6-runbook.md#session-2-single-approval-workflow).
+
+```sh
+python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py' -v
+```
+
+On Linux with `gcc` the wrapper tests compile and run the real C source.
+
+## Pieces
+
+| File | Role |
+| --- | --- |
+| `plan_schema.py` | `session2-plan.v1.json` schema; literal checks for `<owner-login>` and `<sudo-host>`; the issued-versus-review line diff; refuses recovery, Session 1 and reserved card IDs |
+| `session2_runner.py` | Root state machine: `next`, `revoke`, `--timer-expire`, `--boot-cleanup` |
+| `runner_wrapper.c` | ELF that sudo executes by descriptor; checks root, verb, boot, expiry and the SHA-256 of the runner and plan on open descriptors, then executes `python3 -I -B /proc/self/fd/<n> <verb>` |
+| `build_runner.py` | Bundles `plan_schema.py` into the runner, writes `runner_pins.h`, compiles the hardened ELF and writes `runner-pins.v1.json` |
+| `render_grant.py` | Renders the sudoers drop-in, the `S6-session2-grant-install.sh` Path A card and the `S6-session2-grant-revoke.sh` fallback; `audit-cards` scans review cards for sudoers checks |
+
+## Build, pin and render
+
+1. Write the private plan: the current `boot_id`, `issued_utc_epoch`,
+   `expires_utc_epoch` (at most 4 h later), the owner login, UID and GID, the
+   sudo host, the machine-id digest, the bundle and issued directories, the
+   fixed paths, and one entry per Session 2 card in order. Each card names its
+   review digest, `max_runtime_seconds`, its `recovery_card` and the
+   `allowed_substitutions` (always `CARD_NONCE_HEX` as `hex64`). Substitution
+   kind `utc_ts` must fall in the same issuance window as `utc_epoch`
+   (`[now - 900, now + 60]`); use `historical_utc_ts` for a past timestamp that
+   is only calendar-checked. The TTL starts at plan time, so review promptly.
+   A plan that continues after a stop adds a `continuation` block
+   (`prior_plan_sha256`, `prior_audit_sha256`, `prior_plan_cards`,
+   `completed_cards`). The completed cards must be an exact prefix of the prior
+   cards, and `cards` must be exactly the remaining suffix (one card is allowed,
+   for example a lone `S6-14-restore-timer`).
+2. On a reviewed Linux build host, run
+   `python3 -I -B build_runner.py --plan PLAN --out DIR`. The production build
+   never defines `ARXCOVO_TEST_ALLOW_NONROOT` and refuses an ELF carrying the
+   test marker.
+3. Run `python3 -I -B render_grant.py render --plan PLAN --pins DIR/runner-pins.v1.json --out OUT`.
+4. Run `python3 -I -B render_grant.py audit-cards <review cards>`. Fix only the
+   flagged lines during the Sentinel card re-audit. The standard
+   `/etc/sudoers.d` before/after trap is always flagged with
+   `adjustment: session2_trap`: replace it with the static line printed by
+   `python3 -I -B render_grant.py review-trap` (also rendered as
+   `session2-review-trap.txt`). At exit it reads the pinned drop-in digest from
+   `<state-dir>/grant.sha256`, which the install card writes (`root:root` `0400`,
+   one link, inside the `0700` state directory). It accepts that entry present
+   before and present or absent after, and nothing else; a missing or loose
+   digest file refuses. The line carries no digest, so the build order is
+   acyclic: adjust the review cards, write the plan, build the runner, then
+   render the drop-in and install card.
+5. Copy `session2-runner`, `session2_runner.py`, `session2-plan.v1.json` and
+   `review/<card-id>.sh` into the owner bundle directory. Independently review
+   the rendered install card and pin its digest. Run its `--check` without root.
+
+Rendered files, plan values and pins are owner-private. Keep them out of the
+repository and of agent output.
+
+## Security notes
+
+- The sudoers drop-in holds two `sha256:`-pinned rules, `next` and `revoke`, with
+  no free arguments. `Defaults!` sets `env_reset`, `!setenv`, `secure_path` and
+  `fdexec=always`. `sudo -n -k -- /usr/bin/true` must still refuse.
+- The wrapper fails closed. If `next` runs on the wrong boot, after expiry or
+  with any integrity failure, it unlinks the drop-in before exiting.
+- The runner takes `flock` on `runner.lock` and keeps `state.json` (`0600`,
+  atomic write and fsync), `audit.jsonl` and a card log. It runs only
+  `plan.cards[next_index]`. The issued card must match the root review copy
+  line for line, except for allowlisted `NAME=` assignments with anchored values
+  and a fresh nonce. Then come `bash -n` and the card's `--check` as the owner
+  (fed on stdin, so the copy stays `0600 root:root`). The card itself runs in
+  its own session with `LC_ALL=C PATH=/usr/bin` and `umask 077`.
+- A refusal, a non-zero exit, a change to `/etc/sudoers.d` or a runtime overrun
+  aborts the session and revokes the grant. The only excused change is the
+  removal of exactly the pinned `arxcovo-session2` entry once the expiry marker
+  exists (`sudoers_d_status` `session2_grant_revoked`). An overrun sends
+  `SIGTERM` to the verified process group, waits the full 5 s while any
+  non-zombie member lives, then sends `SIGKILL`.
+- `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM`, and each card writes to
+  `<state-dir>/output/<card-id>.<nonce-prefix>.log` (`0600`), not to the
+  caller. A stale in-flight card left by a dead `next` is settled by the next
+  `next`, the timer or `revoke`: grant removed, card allowed to its limit,
+  group stopped, `aborted_mid_card` recorded, grant revoked.
+- The `--check` output is read incrementally and capped at 1 MiB; a longer or
+  slower check is killed and refused.
+- At expiry the timer unit marks expiry, then removes the grant immediately, but
+  never kills a card inside its own `max_runtime_seconds`. The boot cleanup unit
+  removes the grant and any leftover runner files after any reboot.
+- Each card start is rechecked under the lock immediately before launch:
+  no revoke marker, state not expired, same boot, the
+  pinned drop-in present in `/etc/sudoers.d` as `root:root` `0440`, and last
+  the clock against the deadline; that checked time is the recorded start.
+  Every path that removes the grant writes `<state-dir>/expired` first: the
+  runner (including boot cleanup and the plan-error fail-closed path), the
+  first `ExecStartPre=` of the timer and boot-cleanup units, the wrapper on
+  expiry, wrong boot or integrity failure, and the fallback card.
+- Reinstalling after a revoked run archives the previous state and logs into a
+  new `0700` timestamped directory under `<state-dir>-archive/` with a
+  `.ARCHIVE.sha256` manifest that also hashes any nested file of that name.
+  It refuses on any symlink or special file in either tree, on any state entry
+  not `root:root`, on any log entry not owned by root with the root or
+  cards-log group, on a loose archive root, and while a grant or an in-flight
+  card remains. It copies into a hidden `.staging-*` directory,
+  verifies, publishes with one rename and only then removes the originals.
+- The units are named `step6-session2-*`, so they never match `arxcovo-*` or
+  `arxd` unit checks.

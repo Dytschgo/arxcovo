@@ -911,6 +911,9 @@ test('Rust retains every native, Python and package validation with exact comman
         run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'`,
     `name: Check the shipping credential observer offline
         run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'`,
+    `name: Check the Session 2 scoped root runner offline
+        if: runner.os != 'macOS'
+        run: python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py'`,
     `name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
         run: |
