@@ -69,18 +69,27 @@ def marker_command(state_dir, uid=0, gid=0):
     """A self-contained python3 -c program, used as the first ExecStartPre= of
     both units, that writes <state_dir>/expired before the drop-in is removed.
 
-    It opens the state directory with O_NOFOLLOW, requires uid:gid and mode
-    0700 on the descriptor, creates `expired` with O_NOFOLLOW and 0600, and
-    syncs both. A state directory that does not exist yet is the only accepted
-    absence (exit 0); anything else exits non-zero without following links.
-    The text holds no `$`, `%`, backslash or double quote, so systemd passes it
-    through unchanged inside one double-quoted argument.
+    It opens the state directory directly with O_DIRECTORY and O_NOFOLLOW,
+    requires uid:gid and mode 0700 on the descriptor, creates `expired` with
+    O_NOFOLLOW and 0600, and syncs both. Only ENOENT from that directory open
+    (the state directory does not exist) exits 0. Every other directory-open
+    error (ENOTDIR, ELOOP, EIO, EACCES, ...) and every fstat, marker-open or
+    fsync error exits 71; loose custody exits 70. The unit keeps the `-`
+    prefix, so its next ExecStartPre= still removes the drop-in.
+
+    One-line `-c` text cannot hold try/except, so an exception hook does the
+    errno test: before the directory open it maps only ENOENT to 0, afterwards
+    every error to 71. The text holds no `$`, `%`, backslash or double quote,
+    so systemd passes it through unchanged inside one double-quoted argument.
     """
     schema.validate_safe_path(state_dir, "state_dir")
     if type(uid) is not int or type(gid) is not int or uid < 0 or gid < 0:
         raise RenderError("uid and gid must be non-negative integers")
-    return ("import os,sys; d='" + state_dir + "'; os.path.lexists(d) or sys.exit(0); "
-            "f=os.open(d,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC); s=os.fstat(f); "
+    return ("import os,sys,errno; d='" + state_dir + "'; "
+            "sys.excepthook=lambda t,v,b: os._exit(0 if isinstance(v,OSError) "
+            "and v.errno==errno.ENOENT else 71); "
+            "f=os.open(d,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC); "
+            "sys.excepthook=lambda t,v,b: os._exit(71); s=os.fstat(f); "
             f"(s.st_uid,s.st_gid,s.st_mode&4095)==({uid},{gid},448) or sys.exit(70); "
             "m=os.open('expired',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,384,dir_fd=f); "
             "os.fsync(m); os.close(m); os.fsync(f)")

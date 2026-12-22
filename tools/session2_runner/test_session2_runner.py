@@ -5,6 +5,7 @@ PosixOps run unprivileged against a temporary tree with real bash, process
 groups and signals (systemctl and visudo are stubbed).
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -108,6 +109,8 @@ class FakeOps:
         self.on_check = None
         self.on_boot_id = None
         self.events = []
+        self.marker_fault = None
+        self.state_dir_absent = False
 
     def now(self):
         return int(NOW + (self.mono - 100.0))
@@ -149,7 +152,12 @@ class FakeOps:
 
     def create_marker(self, path):
         self.events.append(("marker", path))
+        if self.marker_fault is not None:  # an OSError or Refusal the real walk could raise
+            raise self.marker_fault
+        if self.state_dir_absent:  # PosixOps: ENOENT on the state directory lookup
+            return False
         self.paths.add(path)
+        return True
 
     def unlink(self, path):
         self.events.append(("unlink", path))
@@ -488,12 +496,163 @@ class FakeRunnerTests(unittest.TestCase):
                 self.assertNotIn(sudoers, self.ops.paths)
 
     def test_fail_closed_tolerates_a_missing_state_directory(self):
-        def no_state_dir(path):
-            raise runner.Refusal(runner.EXIT_REFUSED, "path_walk_failed")
-        self.ops.create_marker = no_state_dir
+        self.ops.state_dir_absent = True
         self.ops.paths.add(schema.PRODUCTION_PATHS["sudoers_path"])
-        runner.fail_closed(self.ops)
+        self.assertIsNone(runner.fail_closed(self.ops))
         self.assertNotIn(schema.PRODUCTION_PATHS["sudoers_path"], self.ops.paths)
+        self.assertEqual(self.ops.lines, {})
+
+    # marker failures (ADR 0093: only a genuinely missing state directory is tolerated)
+    MARKER_FAULTS = tuple((errno.errorcode[code], OSError(code, "injected"))
+                          for code in (errno.EIO, errno.ENOTDIR, errno.ELOOP, errno.ENOSPC)) + (
+                    ("marker_create_enoent", runner.Refusal(runner.EXIT_REFUSED,
+                                                             "marker_create_enoent")),
+                     ("untrusted_directory", runner.Refusal(runner.EXIT_REFUSED,
+                                                            "untrusted_directory")))
+
+    def assert_incomplete_revocation(self, rc, name, event):
+        self.assertNotEqual(rc, runner.EXIT_OK)
+        self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
+        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths, "drop-in left behind")
+        self.assertNotIn(self.runner.marker_path, self.ops.paths)
+        sudoers, marker = self.runner.plan.sudoers_path, self.runner.marker_path
+        relevant = [e for e in self.ops.events if e[1] in (sudoers, marker)]
+        self.assertEqual(relevant[:2], [("marker", marker), ("unlink", sudoers)])
+        last = self.audit()[-1]
+        self.assertEqual((last["card_id"], last["event"]), (schema.REVOKE_CARD, event))
+        self.assertEqual((last["marker_error"], last["revocation"]), (name, "incomplete"))
+        self.assertTrue(last["sudoers_absent"])
+        self.assertFalse(self.artifacts & self.ops.paths, "artifacts left behind")
+        return last
+
+    def test_marker_failure_on_every_revoke_verb_unlinks_and_reports_incomplete(self):
+        verbs = (("boot_cleanup", lambda: self.runner.cmd_boot_cleanup(), "revoked_on_reboot"),
+                 ("timer_expire", lambda: self.runner.cmd_timer_expire(), "revoked_by_timer"),
+                 ("revoke", lambda: self.runner.cmd_revoke(), "revoked_by_owner"))
+        for name, fault in self.MARKER_FAULTS:
+            for verb, action, event in verbs:
+                with self.subTest(errno=name, verb=verb):
+                    self.setUp()
+                    self.ops.marker_fault = fault
+                    self.assert_incomplete_revocation(action(), name, event)
+                    if verb == "timer_expire":
+                        started = [r for r in self.audit() if r["event"] == "timer_expire_started"]
+                        self.assertEqual(started[0]["marker_error"], name)
+
+    def test_marker_failure_with_a_card_in_flight_reports_incomplete(self):
+        for verb in ("boot_cleanup", "timer_expire", "revoke"):
+            with self.subTest(verb=verb):
+                self.setUp()
+                handle = self.start_in_flight(elapsed=700)  # past its limit: settled at once
+                handle.runtime = 0
+                self.ops.marker_fault = OSError(errno.EIO, "injected")
+                rc = getattr(self.runner, f"cmd_{verb}")()
+                event = {"boot_cleanup": "revoked_on_reboot", "timer_expire": "aborted_mid_card",
+                         "revoke": "revoked_by_owner"}[verb]
+                last = self.assert_incomplete_revocation(rc, "EIO", event)
+                self.assertEqual(last["failed_card"], "S6-07")
+                self.assertEqual(self.state()["status"], "aborted_mid_card")
+
+    def test_owner_revoke_while_busy_with_a_marker_failure_reports_incomplete(self):
+        self.ops.lock_busy = 1
+        self.ops.marker_fault = OSError(errno.EIO, "injected")
+        self.assertEqual(self.runner.cmd_revoke(), runner.EXIT_REVOKE_INCOMPLETE)
+        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+        last = self.audit()[-1]
+        self.assertEqual((last["event"], last["marker_error"], last["revocation"]),
+                         ("revoke_pending_inflight", "EIO", "incomplete"))
+
+    def test_a_failed_audit_write_still_unlinks_and_reports_incomplete(self):
+        def broken_append(path, line):
+            raise OSError(errno.EIO, "audit injected")
+        self.ops.append_line = broken_append
+        self.ops.marker_fault = OSError(errno.EIO, "injected")
+        err = mock.MagicMock()
+        with mock.patch.object(runner.sys, "stderr", new=err):
+            for action in (self.runner.cmd_boot_cleanup, self.runner.cmd_timer_expire,
+                           self.runner.cmd_revoke):
+                self.ops.paths.add(self.runner.plan.sudoers_path)
+                self.assertEqual(action(), runner.EXIT_REVOKE_INCOMPLETE)
+                self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+            self.ops.paths.add(schema.PRODUCTION_PATHS["sudoers_path"])
+            self.assertEqual(runner.fail_closed(self.ops), "EIO")
+            self.assertNotIn(schema.PRODUCTION_PATHS["sudoers_path"], self.ops.paths)
+        written = "".join(call.args[0] for call in err.write.call_args_list)
+        self.assertIn("revoke_incomplete marker_error=EIO", written)
+        self.assertIn("audit_failed event=fail_closed marker_error=EIO", written)
+
+    def test_missing_state_directory_still_revokes_cleanly(self):
+        verbs = (("boot_cleanup", "revoked_on_reboot"), ("timer_expire", "revoked_by_timer"),
+                 ("revoke", "revoked_by_owner"))
+        for verb, event in verbs:
+            with self.subTest(verb=verb):
+                self.setUp()
+                self.ops.state_dir_absent = True
+                self.assertEqual(getattr(self.runner, f"cmd_{verb}")(), runner.EXIT_OK)
+                self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+                last = self.audit()[-1]
+                self.assertEqual((last["event"], last["marker_error"], last["revocation"]),
+                                 (event, None, "complete"))
+
+    def test_plan_error_paths_with_a_marker_failure_unlink_audit_and_exit_nonzero(self):
+        sudoers = schema.PRODUCTION_PATHS["sudoers_path"]
+        audit_path = schema.PRODUCTION_PATHS["state_dir"] + "/audit.jsonl"
+        for name, fault in self.MARKER_FAULTS[:2]:
+            for argv in (["next"], ["revoke"],
+                         ["--timer-expire", "--plan", "/missing", "--plan-sha256", "0" * 64],
+                         ["--boot-cleanup", "--plan", "/missing", "--plan-sha256", "0" * 64]):
+                with self.subTest(errno=name, argv=argv[0]):
+                    self.setUp()
+                    self.ops.paths.add(sudoers)
+                    self.ops.marker_fault = fault
+                    self.assertNotEqual(self.run_main_fail_closed(argv), runner.EXIT_OK)
+                    self.assertNotIn(sudoers, self.ops.paths)
+                    record = json.loads(self.ops.lines[audit_path][-1])
+                    self.assertEqual((record["event"], record["marker_error"], record["revocation"],
+                                      record["sudoers_absent"]),
+                                     ("fail_closed", name, "incomplete", True))
+
+    def test_marker_failure_as_a_card_finishes_fails_the_card_closed(self):
+        """Owner revoke lands as S6-05 finishes and the marker write hits EIO:
+        the drop-in still goes, the revoke reports incomplete, and the card's
+        unexplained /etc/sudoers.d change aborts it (no valid marker exists)."""
+        codes = []
+
+        def on_poll(handle):
+            if not codes:
+                self.ops.marker_fault = OSError(errno.EIO, "injected")
+                codes.append(self.runner.cmd_revoke())  # lock held by `next`
+        self.ops.behaviors["S6-05"] = {"on_poll": on_poll}
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_CARD_FAILED)
+        self.assertEqual(codes, [runner.EXIT_REVOKE_INCOMPLETE])
+        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+        self.assertNotIn(self.runner.marker_path, self.ops.paths)
+        state = self.state()
+        self.assertEqual((state["status"], state["next_index"]), ("aborted", 0))
+        records = self.audit()
+        pending = [r for r in records if r["event"] == "revoke_pending_inflight"][0]
+        self.assertEqual((pending["marker_error"], pending["revocation"]), ("EIO", "incomplete"))
+        aborted = [r for r in records if r["event"] == "aborted"][0]
+        self.assertEqual((aborted["card_id"], aborted["exit_code"], aborted["sudoers_d_status"]),
+                         ("S6-05", 0, "CHANGED"))
+        self.assertFalse([r for r in records if r["event"] == "completed"])
+        last = records[-1]
+        self.assertEqual((last["event"], last["marker_error"], last["revocation"]),
+                         ("revoked_after_aborted", "EIO", "incomplete"))
+        # the timer that follows also reports the incomplete revocation
+        self.assertEqual(self.runner.cmd_timer_expire(), runner.EXIT_REVOKE_INCOMPLETE)
+        self.assertEqual(self.audit()[-1]["marker_error"], "EIO")
+
+    def test_timer_unit_marker_failure_during_a_finishing_card_fails_it_closed(self):
+        """The unit's marker step exits non-zero (`-` prefix): only its rm step
+        takes effect, so the finishing card sees an unexplained change."""
+        self.ops.behaviors["S6-05"] = {
+            "on_poll": lambda h: self.ops.unlink(self.runner.plan.sudoers_path)}
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_CARD_FAILED)
+        state = self.state()
+        self.assertEqual((state["status"], state["next_index"]), ("aborted", 0))
+        aborted = [r for r in self.audit() if r["event"] == "aborted"][0]
+        self.assertEqual(aborted["sudoers_d_status"], "CHANGED")
 
     def test_timer_unit_pre_steps_during_a_finishing_card_keep_it_completed(self):
         import render_grant as render
@@ -1074,6 +1233,68 @@ class PosixRunnerTests(unittest.TestCase):
         os.symlink(self.root, run.output_dir)
         with self.assertRaises((runner.Refusal, OSError)):
             run.ops.spawn_card(str(script), f"{run.output_dir}/x.log")
+
+    def make_private_dirs(self, path):
+        """Create every missing directory below the test root as 0700."""
+        missing = []
+        path = Path(path)
+        while not path.exists() and path != self.root:
+            missing.append(path)
+            path = path.parent
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o700)
+            os.chmod(directory, 0o700)
+
+    def test_create_marker_tolerates_only_a_missing_state_directory(self):
+        ops = self.Ops()
+        state = Path(self.paths["state_dir"])
+        marker = str(state / "expired")
+        self.assertIs(ops.create_marker(marker), False)  # ENOENT on a parent of the state dir
+        self.make_private_dirs(state.parent)
+        self.assertIs(ops.create_marker(marker), False)  # ENOENT on the state dir itself
+        state.mkdir(mode=0o700)
+        os.chmod(state, 0o700)
+        self.assertIs(ops.create_marker(marker), True)
+        self.assertEqual(stat.S_IMODE(os.lstat(marker).st_mode), 0o600)
+        self.assertIs(ops.create_marker(marker), True)  # idempotent
+        shutil.rmtree(state)
+        state.write_bytes(b"")  # a file in place of the state dir: ENOTDIR, not absence
+        with self.assertRaises(NotADirectoryError):
+            ops.create_marker(marker)
+        state.unlink()
+        target = self.root / "elsewhere"
+        target.mkdir(mode=0o700)
+        os.symlink(target, state)  # a symlinked state dir is never followed
+        with self.assertRaises(OSError) as caught:
+            ops.create_marker(marker)
+        self.assertIn(caught.exception.errno, (errno.ELOOP, errno.ENOTDIR))
+        self.assertFalse((target / "expired").exists())
+        state.unlink()
+        state.mkdir(mode=0o700)
+        os.chmod(state, 0o700)
+        os.symlink(target / "planted", marker)  # a planted marker symlink
+        with self.assertRaises(OSError):
+            ops.create_marker(marker)
+        self.assertFalse((target / "planted").exists())
+        os.unlink(marker)
+        os.mkdir(marker)  # a directory in place of the marker
+        with self.assertRaises(OSError):
+            ops.create_marker(marker)
+        os.rmdir(marker)
+        os.chmod(state, 0o777)  # loose custody on the state dir
+        with self.assertRaises(runner.Refusal):
+            ops.create_marker(marker)
+
+    def test_real_state_dir_replaced_by_a_file_still_revokes_and_reports_incomplete(self):
+        run = self.prepare({cid: "true" for cid in CARD_IDS})
+        shutil.rmtree(self.paths["state_dir"])
+        Path(self.paths["state_dir"]).write_bytes(b"")
+        with mock.patch.object(runner.sys, "stderr", new=mock.MagicMock()) as err:
+            self.assertEqual(run.cmd_boot_cleanup(), runner.EXIT_REVOKE_INCOMPLETE)
+        self.assertFalse(os.path.lexists(self.paths["sudoers_path"]))
+        written = "".join(call.args[0] for call in err.write.call_args_list)
+        self.assertIn("marker_failed error=ENOTDIR", written)
+        self.assertIn("revoke_incomplete marker_error=ENOTDIR", written)
 
     def test_proc_stat_reads_this_process(self):
         st = runner.PosixOps().proc_stat(os.getpid())

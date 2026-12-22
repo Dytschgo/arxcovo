@@ -448,13 +448,23 @@ class MarkerCommandTests(unittest.TestCase):
     def test_missing_state_dir_is_the_only_accepted_absence(self):
         self.assertEqual(self.run_marker(), 0)
         self.assertFalse(self.state.exists())
+        self.state = self.root / "missing-parent" / "state"  # ENOENT on a parent too
+        self.assertEqual(self.run_marker(), 0)
+
+    def test_a_file_in_place_of_the_state_dir_or_a_parent_is_enotdir_not_absent(self):
+        self.state.write_bytes(b"")
+        self.assertEqual(self.run_marker(), 71)
+        parent_file = self.root / "parent-file"
+        parent_file.write_bytes(b"")
+        self.state = parent_file / "state"
+        self.assertEqual(self.run_marker(), 71)
 
     def test_refuses_without_following_links_or_on_loose_custody(self):
         target = self.root / "elsewhere"
         target.mkdir(mode=0o700)
         os.chmod(target, 0o700)
         os.symlink(target, self.state)
-        self.assertNotEqual(self.run_marker(), 0)
+        self.assertEqual(self.run_marker(), 71)  # ELOOP, never treated as absent
         self.assertFalse((target / "expired").exists())
         os.unlink(self.state)
         self.state.mkdir(mode=0o700)
@@ -465,8 +475,86 @@ class MarkerCommandTests(unittest.TestCase):
         self.assertEqual(self.run_marker(gid=os.getgid() + 1), 70)
         self.assertFalse(self.marker.exists())
         os.symlink(target / "planted", self.marker)
-        self.assertNotEqual(self.run_marker(), 0)
+        self.assertEqual(self.run_marker(), 71)
         self.assertFalse((target / "planted").exists())
+
+
+# Runs the exact marker program with os.open/fstat/fsync/close replaced by
+# in-memory fakes that raise one injected OSError at a named step, so every
+# errno path is exercised on any OS. Output lines name each successful fsync.
+FAULT_PRELUDE = """\
+import errno, json, os, sys, types
+program, cfg = sys.argv[1], json.loads(sys.argv[2])
+for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC"):
+    if not hasattr(os, name):
+        setattr(os, name, 0)
+def fault(step):
+    if cfg.get("fail") == step:
+        raise OSError(getattr(errno, cfg["errno"]), "injected " + step)
+def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+    if dir_fd is None:
+        fault("dir_open")
+        return 10
+    fault("marker_open")
+    return 11
+def fake_fstat(fd):
+    fault("fstat")
+    return types.SimpleNamespace(st_uid=cfg.get("uid", 0), st_gid=cfg.get("gid", 0),
+                                 st_mode=0o40000 | cfg.get("mode", 0o700))
+def fake_fsync(fd):
+    fault("marker_fsync" if fd == 11 else "dir_fsync")
+    print("synced", "marker" if fd == 11 else "dir", flush=True)
+os.open, os.fstat, os.fsync, os.close = fake_open, fake_fstat, fake_fsync, lambda fd: None
+exec(program)
+"""
+
+
+class MarkerCommandFaultTests(unittest.TestCase):
+    """ADR 0093: only ENOENT on the state directory open is a tolerated absence."""
+
+    def run_fault(self, **cfg):
+        program = render.marker_command("/var/lib/arxcovo-session2")
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", FAULT_PRELUDE, program,
+                               json.dumps(cfg)], capture_output=True, text=True, timeout=60)
+        return proc.returncode, proc.stdout.split("\n")
+
+    def test_the_absence_check_is_the_directory_open_itself(self):
+        text = render.marker_command("/var/lib/arxcovo-session2")
+        self.assertNotIn("lexists", text)
+        self.assertIn("v.errno==errno.ENOENT", text)
+        self.assertLess(text.index("errno.ENOENT"), text.index("f=os.open(d,"))
+        self.assertLess(text.index("f=os.open(d,"), text.index("os._exit(71); s=os.fstat(f)"))
+
+    def test_writes_and_syncs_the_marker_and_directory(self):
+        rc, out = self.run_fault()
+        self.assertEqual(rc, 0)
+        self.assertEqual(out[:2], ["synced marker", "synced dir"])
+
+    def test_only_enoent_on_the_directory_open_exits_zero(self):
+        rc, out = self.run_fault(fail="dir_open", errno="ENOENT")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("synced marker", out)
+
+    def test_every_other_directory_open_error_exits_nonzero(self):
+        for name in ("ENOTDIR", "ELOOP", "EIO", "EACCES", "EPERM", "ENOMEM"):
+            with self.subTest(errno=name):
+                rc, out = self.run_fault(fail="dir_open", errno=name)
+                self.assertEqual(rc, 71)
+                self.assertNotIn("synced marker", out)
+
+    def test_errors_after_the_directory_open_exit_nonzero_even_enoent(self):
+        for step in ("fstat", "marker_open", "marker_fsync", "dir_fsync"):
+            for name in ("EIO", "ENOENT", "ENOSPC"):
+                with self.subTest(step=step, errno=name):
+                    rc, _ = self.run_fault(fail=step, errno=name)
+                    self.assertEqual(rc, 71)
+
+    def test_wrong_mode_or_owner_exits_70_before_the_marker(self):
+        for cfg in ({"mode": 0o755}, {"mode": 0o750}, {"uid": 1000}, {"gid": 1000}):
+            with self.subTest(**cfg):
+                rc, out = self.run_fault(**cfg)
+                self.assertEqual(rc, 70)
+                self.assertNotIn("synced marker", out)
 
 
 @unittest.skipUnless(LINUX and shutil.which("gcc"), "the end-to-end pin chain needs Linux and gcc")
