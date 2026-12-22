@@ -264,9 +264,23 @@ interpreter line, executed by descriptor.
   `continuation` block: the earlier plan's digest, its audit digest, its full
   card list and the completed cards, which must be an exact prefix of it. The
   new `cards` must be exactly the remaining suffix. Such a plan needs its own new
-  install card. That card moves the earlier state and logs into a new root-only
-  timestamped archive with a digest manifest; it never overwrites evidence and
-  refuses while a grant or an in-flight card remains.
+  install card. That card copies the earlier state and logs into a hidden
+  root-only staging directory, verifies the copy and a digest manifest,
+  publishes it as a timestamped archive with one rename and only then removes
+  the originals. It refuses on any symlink, special file or foreign uid or gid
+  in either tree, on a loose archive root, and while a grant or an in-flight
+  card remains; it never overwrites evidence.
+- **Start recheck and revoke ordering.** Under the lock, immediately before a
+  card is launched, the runner rechecks the revoke marker, the expired state,
+  the start deadline, the boot and the pinned drop-in entry; any failure
+  revokes without starting the card. Every revoke path, including the wrapper
+  on expiry, wrong boot or integrity failure, writes `<state-dir>/expired`
+  before it unlinks the drop-in.
+- **Review-card trap.** Review cards replace the standard `/etc/sudoers.d`
+  trap with one static line that reads the pinned drop-in digest at exit from
+  `<state-dir>/grant.sha256` (`root:root` `0400`, written by the install card).
+  It holds no digest, so review cards, plan, runner, drop-in and install card
+  pin each other in one direction only.
 - **Units.** `step6-session2-revoke.timer` and `.service` live in
   `/run/systemd/system`. `step6-session2-boot-cleanup.service` lives in
   `/etc/systemd/system`, with `WantedBy=local-fs.target` and trigger

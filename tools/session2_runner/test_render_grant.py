@@ -267,31 +267,59 @@ before=$(snap)
 trap 'rc=$?; if [ "$before" = "$(snap)" ]; then echo sudoers_d=unchanged; else echo sudoers_d=CHANGED; rc=72; fi; exit $rc' EXIT
 """
 
-SESSION2_ENVELOPE = ENVELOPE.replace(render.STANDARD_TRAP, render.render_session2_trap(321, "a7" * 32))
-GRANT_ENTRY = "arxcovo-session2 f 0:0 440 321\n" + "a7" * 32 + "  /etc/sudoers.d/arxcovo-session2"
+SESSION2_ENVELOPE = ENVELOPE.replace(render.STANDARD_TRAP, render.SESSION2_TRAP)
+GRANT_SHA = "a7" * 32
+GRANT_ENTRY = "arxcovo-session2 f 0:0 440 321\n" + GRANT_SHA + "  /etc/sudoers.d/arxcovo-session2"
 OTHER_ENTRY = "10-owner f 0:0 440 40\n" + "b8" * 32 + "  /etc/sudoers.d/10-owner"
+IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-@unittest.skipIf(BASH is None, "no working bash")
+@unittest.skipUnless(LINUX, "needs GNU coreutils stat on Linux")
 class Session2TrapTests(unittest.TestCase):
-    """Runs the rendered trap with `snap` reading a fixture instead of /etc."""
+    """Runs the static trap with `snap` reading a fixture instead of /etc and the
+    state directory moved to a temporary one owned by this user."""
 
-    def run_card(self, before, after, rc=0):
-        with tempfile.TemporaryDirectory() as tmp:
-            snapfile = Path(tmp) / "snap"
-            snapfile.write_text(before, newline="\n")
-            after_file = Path(tmp) / "after"
-            after_file.write_text(after, newline="\n")
-            card = Path(tmp) / "card.sh"
-            card.write_text(
-                "set -euo pipefail\n"
-                f"snap() {{ sort < '{snapfile.as_posix()}'; }}\n"
-                "before=$(snap)\n"
-                + render.render_session2_trap(321, "a7" * 32) + "\n"
-                + f"cat '{after_file.as_posix()}' > '{snapfile.as_posix()}'\n"
-                + f"exit {rc}\n", newline="\n")
-            proc = subprocess.run([BASH, card.as_posix()], capture_output=True, text=True, timeout=60)
-            return proc.returncode, proc.stdout.strip()
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gd = self.root / "state"
+        self.gd.mkdir(mode=0o700)
+        os.chmod(self.gd, 0o700)
+        self.gf = self.gd / "grant.sha256"
+        self.write_digest(GRANT_SHA + "\n")
+        self.owner = f"{os.getuid()}:{os.getgid()}"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_digest(self, text, mode=0o400):
+        if self.gf.exists() or self.gf.is_symlink():
+            self.gf.unlink()
+        self.gf.write_text(text, newline="\n")
+        os.chmod(self.gf, mode)
+
+    def trap(self, owner=None):
+        owner = owner or self.owner
+        state_dir = render.schema.PRODUCTION_PATHS["state_dir"]
+        line = render.SESSION2_TRAP.replace("gd=" + state_dir + ";", f"gd={self.gd.as_posix()};")
+        return (line.replace('"0:0 700"', f'"{owner} 700"')
+                .replace('"0:0 400 1 65"', f'"{owner} 400 1 65"'))
+
+    def run_card(self, before, after, rc=0, owner=None):
+        snapfile = self.root / "snap"
+        snapfile.write_text(before, newline="\n")
+        after_file = self.root / "after"
+        after_file.write_text(after, newline="\n")
+        card = self.root / "card.sh"
+        card.write_text(
+            "set -euo pipefail\n"
+            f"snap() {{ sort < '{snapfile.as_posix()}'; }}\n"
+            "before=$(snap)\n"
+            + self.trap(owner) + "\n"
+            + f"cat '{after_file.as_posix()}' > '{snapfile.as_posix()}'\n"
+            + f"exit {rc}\n", newline="\n")
+        proc = subprocess.run([BASH, card.as_posix()], capture_output=True, text=True, timeout=60)
+        return proc.returncode, proc.stdout.strip()
 
     def test_trap_outcomes(self):
         both = OTHER_ENTRY + "\n" + GRANT_ENTRY + "\n"
@@ -305,8 +333,97 @@ class Session2TrapTests(unittest.TestCase):
         self.assertEqual(self.run_card(both, both + "99-new f 0:0 440 1\n"), (72, "sudoers_d=CHANGED"))
         self.assertEqual(self.run_card(OTHER_ENTRY + "\n", OTHER_ENTRY + "\n"),
                          (72, "sudoers_d=GRANT_MISSING"))
-        wrong = both.replace("a7" * 32, "d0" * 32)
+        wrong = both.replace(GRANT_SHA, "d0" * 32)
         self.assertEqual(self.run_card(wrong, OTHER_ENTRY + "\n"), (72, "sudoers_d=GRANT_MISSING"))
+        loose = both.replace("arxcovo-session2 f 0:0 440", "arxcovo-session2 f 0:0 640")
+        self.assertEqual(self.run_card(loose, OTHER_ENTRY + "\n"), (72, "sudoers_d=GRANT_MISSING"))
+
+    def test_trap_refuses_a_missing_or_loose_digest_file(self):
+        both = OTHER_ENTRY + "\n" + GRANT_ENTRY + "\n"
+        missing = (72, "sudoers_d=GRANT_MISSING")
+        cases = {
+            "missing": lambda: self.gf.unlink(),
+            "mode_0600": lambda: os.chmod(self.gf, 0o600),
+            "mode_0440": lambda: os.chmod(self.gf, 0o440),
+            "wrong_digest": lambda: self.write_digest("d0" * 32 + "\n"),
+            "upper_case": lambda: self.write_digest(GRANT_SHA.upper() + "\n"),
+            "no_newline": lambda: self.write_digest(GRANT_SHA + "0"),
+            "two_links": lambda: os.link(self.gf, self.gd / "second"),
+            "symlink": lambda: (os.rename(self.gf, self.root / "real"),
+                                os.symlink(self.root / "real", self.gf)),
+            "directory": lambda: (self.gf.unlink(), self.gf.mkdir()),
+            "state_dir_0755": lambda: os.chmod(self.gd, 0o755),
+            "state_dir_symlink": lambda: (os.rename(self.gd, self.root / "real-state"),
+                                          os.symlink(self.root / "real-state", self.gd)),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.run_card(both, OTHER_ENTRY + "\n"),
+                                 (0, "sudoers_d=session2_grant_revoked"))
+                mutate()
+                self.assertEqual(self.run_card(both, both), missing)
+                self.assertEqual(self.run_card(both, OTHER_ENTRY + "\n"), missing)
+
+    @unittest.skipIf(IS_ROOT, "a root test run owns the files as 0:0")
+    def test_trap_refuses_a_digest_file_not_owned_by_root(self):
+        both = OTHER_ENTRY + "\n" + GRANT_ENTRY + "\n"
+        self.assertEqual(self.run_card(both, both, owner="0:0"), (72, "sudoers_d=GRANT_MISSING"))
+
+
+@unittest.skipUnless(LINUX and shutil.which("gcc"), "the end-to-end pin chain needs Linux and gcc")
+class AcyclicPinChainTests(unittest.TestCase):
+    """Standard-trap review cards -> static trap -> plan -> runner ELF -> drop-in
+    -> install card, built once in that order with every pin checked together."""
+
+    def test_build_order_has_no_cycle(self):
+        import build_runner
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            trap_line = subprocess.run(
+                [sys.executable, "-I", "-B", str(Path(render.__file__)), "review-trap"],
+                capture_output=True, text=True, timeout=60, check=True,
+                cwd=str(Path(render.__file__).parent)).stdout
+            self.assertEqual(trap_line, render.SESSION2_TRAP + "\n")
+            now = int(time.time())
+            plan_dict = make_plan(issued_utc_epoch=now - 60, expires_utc_epoch=now + 3600)
+            cards = {}
+            for card in plan_dict["cards"]:
+                original = ENVELOPE + f"echo {card['id']}\n"
+                adjusted = original.replace(render.STANDARD_TRAP + "\n", trap_line).encode()
+                self.assertNotIn(render.STANDARD_TRAP.encode(), adjusted)
+                cards[card["id"]] = adjusted
+                card["review_sha256"] = hashlib.sha256(adjusted).hexdigest()
+                path = tmp / f"{card['id']}.sh"
+                path.write_bytes(adjusted)
+                self.assertEqual(render.audit_cards_sudoers_checks([path])["flagged_total"], 0)
+            plan_bytes = encode(plan_dict)
+            plan_path = tmp / "session2-plan.v1.json"
+            plan_path.write_bytes(plan_bytes)
+            out = tmp / "build"
+            record = build_runner.build(str(plan_path), str(out), cc=shutil.which("gcc"))
+            pins = json.loads((out / "runner-pins.v1.json").read_text())
+            files = render.render_all(plan_bytes, pins)
+            sha = lambda data: hashlib.sha256(data).hexdigest()  # noqa: E731
+            elf, py = (out / "session2-runner").read_bytes(), (out / "session2_runner.py").read_bytes()
+            sudoers = files["arxcovo-session2.sudoers"]
+            install = files["S6-session2-grant-install.sh"].decode()
+            self.assertEqual(record["plan_sha256"], sha(plan_bytes))
+            self.assertEqual(record["runner_sha256"], sha(elf))
+            self.assertEqual(record["python_sha256"], sha(py))
+            self.assertIn(f"sha256:{sha(elf)} ", sudoers.decode())
+            for line in (f"readonly PLAN_SHA256='{sha(plan_bytes)}'", f"readonly RUNNER_SHA256='{sha(elf)}'",
+                         f"readonly PY_SHA256='{sha(py)}'", f"readonly SUDOERS_SHA256='{sha(sudoers)}'",
+                         "( set -C; printf '%s\\n' \"$SUDOERS_SHA256\" > \"$STATE/grant.sha256\" )"):
+                self.assertIn(line, install)
+            for card_id, data in cards.items():
+                self.assertIn(f"  '{card_id} {sha(data)}'", install)
+            # The trap the cards carry is the one rendered after the build: nothing
+            # downstream fed back into it, so every pin above holds at once.
+            self.assertEqual(files["session2-review-trap.txt"].decode(), trap_line)
+            self.assertNotIn(sha(sudoers), trap_line)
+            self.assertNotIn(sha(elf), trap_line)
 
 
 @unittest.skipUnless(LINUX, "needs GNU coreutils on Linux")
@@ -322,13 +439,16 @@ class ArchivePriorEvidenceTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.state, self.log = self.root / "state", self.root / "log"
         self.archive, self.grant = self.root / "archive", self.root / "grant"
+        self.ids = (os.getuid(), os.getgid(), os.getgid())
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def archive_once(self):
-        script = (f"set -euo pipefail\n{self.function}\n"
-                  f"archive_prior_evidence '{self.state}' '{self.log}' '{self.archive}' '{self.grant}'\n"
+    def archive_once(self, prelude="", ids=None):
+        uid, gid, loggid = ids or self.ids
+        script = (f"set -euo pipefail\n{self.function}\n{prelude}\n"
+                  f"archive_prior_evidence '{self.state}' '{self.log}' '{self.archive}' '{self.grant}' "
+                  f"{uid} {gid} {loggid}\n"
                   "echo \"archived_to=$archived_to\"\n")
         proc = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
         return proc.returncode, proc.stdout
@@ -337,21 +457,35 @@ class ArchivePriorEvidenceTests(unittest.TestCase):
         self.state.mkdir()
         (self.state / "state.json").write_text(f'{{"in_flight":{in_flight},"status":"revoked"}}\n')
         (self.state / "audit.jsonl").write_text('{"event":"revoked_by_owner"}\n')
+        (self.state / "output").mkdir()
+        (self.state / "output" / "S6-05.log").write_text("card output\n")
         self.log.mkdir()
         (self.log / "cards.log").write_text("S6-05 completed\n")
+        return {p.relative_to(self.root).as_posix(): p.read_bytes()
+                for p in (self.state / "state.json", self.state / "audit.jsonl",
+                          self.state / "output" / "S6-05.log", self.log / "cards.log")}
+
+    def published(self):
+        if not self.archive.exists():
+            return []
+        return sorted(p for p in self.archive.iterdir() if not p.name.startswith("."))
+
+    def assert_untouched(self, originals):
+        for rel, data in originals.items():
+            self.assertEqual((self.root / rel).read_bytes(), data)
+        self.assertEqual(self.published(), [])
 
     def test_nothing_to_archive(self):
         self.assertEqual(self.archive_once(), (0, "pass prior_evidence=none\narchived_to=\n"))
         self.assertFalse(self.archive.exists())
 
     def test_install_revoke_reinstall_preserves_every_byte(self):
-        self.retained()
-        originals = {p.relative_to(self.root).as_posix(): p.read_bytes()
-                     for p in (self.state / "state.json", self.state / "audit.jsonl", self.log / "cards.log")}
+        originals = self.retained()
         rc, out = self.archive_once()
         self.assertEqual(rc, 0, out)
         self.assertFalse(self.state.exists() or self.log.exists())
-        (dest,) = list(self.archive.iterdir())
+        (dest,) = self.published()
+        self.assertEqual(list(self.archive.iterdir()), [dest])  # no staging left behind
         self.assertEqual(self.archive.stat().st_mode & 0o777, 0o700)
         self.assertIn(f"archived_to={dest}", out)
         for rel, data in originals.items():
@@ -365,7 +499,7 @@ class ArchivePriorEvidenceTests(unittest.TestCase):
         self.retained()
         rc, _ = self.archive_once()
         self.assertEqual(rc, 0)
-        self.assertEqual(len(list(self.archive.iterdir())), 2)
+        self.assertEqual(len(self.published()), 2)
         self.assertEqual((dest / "state/state.json").read_bytes(), originals["state/state.json"])
 
     def test_refuses_while_a_grant_or_card_is_live(self):
@@ -380,16 +514,68 @@ class ArchivePriorEvidenceTests(unittest.TestCase):
         self.assertTrue((self.state / "state.json").exists())
         self.assertFalse(self.archive.exists())
 
-    def test_refuses_a_loose_archive_root_or_symlink(self):
-        self.retained()
-        self.archive.mkdir(mode=0o755)
+    def test_refuses_nested_symlinks_and_special_files(self):
+        for name, plant in (("nested_link", lambda: os.symlink("/etc/passwd", self.state / "output" / "x")),
+                            ("log_link", lambda: os.symlink(self.root, self.log / "deep")),
+                            ("fifo", lambda: os.mkfifo(self.log / "pipe")),
+                            ("top_link", lambda: (os.rename(self.log, self.root / "real-log"),
+                                                  os.symlink(self.root / "real-log", self.log)))):
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                originals = self.retained()
+                plant()
+                rc, out = self.archive_once()
+                self.assertEqual(rc, 70, out)
+                self.assertRegex(out, r"refuse prior_evidence_(custody|symlink)")
+                self.assertTrue((self.state / "state.json").exists())
+                self.assertFalse(self.archive.exists())
+                for rel, data in originals.items():
+                    if not rel.startswith("log/") or name != "top_link":
+                        self.assertEqual((self.root / rel).read_bytes(), data)
+
+    def test_refuses_foreign_ownership_of_trees_or_archive_root(self):
+        uid, gid, _ = self.ids
+        originals = self.retained()
+        rc, out = self.archive_once(ids=(uid + 1, gid, gid))  # every entry is "foreign"
+        self.assertEqual((rc, "refuse prior_evidence_custody" in out), (70, True))
+        rc, out = self.archive_once(ids=(uid, gid + 1, gid + 2))
+        self.assertEqual((rc, "refuse prior_evidence_custody" in out), (70, True))
+        self.assertFalse(self.archive.exists())
+        # The trees pass on the log group, but the archive root must be uid:gid.
+        self.archive.mkdir(mode=0o700)
+        rc, out = self.archive_once(ids=(uid, gid + 1, gid))
+        self.assertEqual((rc, "refuse archive_root_custody" in out), (70, True))
         os.chmod(self.archive, 0o755)
-        self.assertEqual(self.archive_once()[0], 70)
-        os.chmod(self.archive, 0o700)
-        os.rename(self.log, self.root / "real-log")
-        os.symlink(self.root / "real-log", self.log)
-        self.assertEqual(self.archive_once()[0], 70)
-        self.assertTrue(self.state.exists())
+        rc, out = self.archive_once()
+        self.assertEqual((rc, "refuse archive_root_custody" in out), (70, True))
+        self.assert_untouched(originals)
+
+    def assert_interrupted_then_recovered(self, prelude, reason):
+        originals = self.retained()
+        rc, out = self.archive_once(prelude)
+        self.assertEqual(rc, 70, out)
+        self.assertIn(f"refuse {reason}", out)
+        self.assert_untouched(originals)
+        self.assertTrue(self.state.exists() and self.log.exists())
+        rc, out = self.archive_once()  # a clean rerun publishes exactly one archive
+        self.assertEqual(rc, 0, out)
+        (dest,) = self.published()
+        for rel, data in originals.items():
+            self.assertEqual((dest / rel).read_bytes(), data)
+        self.assertFalse(self.state.exists() or self.log.exists())
+
+    def test_failure_between_the_two_copies_leaves_the_originals(self):
+        flag = self.root / "copied-once"
+        self.assert_interrupted_then_recovered(
+            f"cp() {{ if [ -e '{flag}' ]; then return 1; fi; : > '{flag}'; command cp \"$@\"; }}",
+            "archive_copy_failed:log")
+
+    def test_failure_before_the_manifest_completes_leaves_the_originals(self):
+        self.assert_interrupted_then_recovered("sort() { return 1; }", "archive_manifest_failed")
+
+    def test_failure_at_publication_leaves_the_originals(self):
+        self.assert_interrupted_then_recovered("mv() { return 1; }", "archive_publish_failed")
 
 
 class CardAuditTests(unittest.TestCase):
@@ -411,23 +597,44 @@ class CardAuditTests(unittest.TestCase):
         entry = self.scan(SESSION2_ENVELOPE + "echo work\n")
         self.assertEqual(entry["flagged"], [])
         self.assertEqual(len(entry["compatible"]), 4)
-        for bad in (SESSION2_ENVELOPE.replace("440 321", "440 x"),
+        for bad in (SESSION2_ENVELOPE.replace("0:0 400 1 65", "0:0 400 1 66"),
                     SESSION2_ENVELOPE.replace("echo sudoers_d=session2_grant_revoked;", "true;")):
             self.assertEqual(len(self.scan(bad)["flagged"]), 1)
 
-    def test_rendered_review_trap_is_pinned_to_the_drop_in(self):
+    def test_clis_import_their_siblings_under_isolated_mode(self):
+        here = Path(render.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as elsewhere:
+            proc = subprocess.run([sys.executable, "-I", "-B", str(here / "render_grant.py"), "review-trap"],
+                                  capture_output=True, text=True, timeout=60, cwd=elsewhere)
+            self.assertEqual((proc.returncode, proc.stdout), (0, render.SESSION2_TRAP + "\n"), proc.stderr)
+            proc = subprocess.run([sys.executable, "-I", "-B", str(here / "build_runner.py"), "--help"],
+                                  capture_output=True, text=True, timeout=60, cwd=elsewhere)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_review_trap_is_static_and_independent_of_every_pin(self):
         plan_bytes = encode(make_plan())
         files = render.render_all(plan_bytes, pins_for(plan_bytes))
-        sudoers = files["arxcovo-session2.sudoers"]
-        line = files["session2-review-trap.txt"].decode().rstrip("\n")
-        self.assertEqual(line, render.render_session2_trap(len(sudoers), hashlib.sha256(sudoers).hexdigest()))
-        entry = self.scan(ENVELOPE.replace(render.STANDARD_TRAP, line))
+        other = render.render_all(plan_bytes, pins_for(plan_bytes, runner_sha256="e3" * 32,
+                                                       python_sha256="f4" * 32))
+        line = files["session2-review-trap.txt"].decode()
+        self.assertEqual(line, render.SESSION2_TRAP + "\n")
+        self.assertEqual(other["session2-review-trap.txt"], files["session2-review-trap.txt"])
+        self.assertNotEqual(other["arxcovo-session2.sudoers"], files["arxcovo-session2.sudoers"])
+        self.assertNotRegex(line, r"[0-9a-f]{64}")
+        self.assertIn(render.GRANT_DIGEST_PATH.rsplit("/", 1)[0], line)
+        entry = self.scan(ENVELOPE.replace(render.STANDARD_TRAP, line.rstrip("\n")))
         self.assertEqual(entry["flagged"], [])
 
-    def test_render_session2_trap_refuses_bad_pins(self):
-        for size, digest in ((0, "a7" * 32), ("1", "a7" * 32), (1, "A7" * 32), (1, "a7" * 31)):
-            with self.assertRaises(render.RenderError):
-                render.render_session2_trap(size, digest)
+    def test_install_card_writes_the_digest_file_the_trap_reads(self):
+        plan_bytes = encode(make_plan())
+        install = render.render_all(plan_bytes, pins_for(plan_bytes))["S6-session2-grant-install.sh"].decode()
+        self.assertEqual(render.GRANT_DIGEST_PATH, schema.PRODUCTION_PATHS["state_dir"] + "/grant.sha256")
+        for line in ("( set -C; printf '%s\\n' \"$SUDOERS_SHA256\" > \"$STATE/grant.sha256\" )",
+                     "chmod 0400 -- \"$STATE/grant.sha256\"",
+                     "[ \"$(stat -c '%u:%g %a %h %s' -- \"$STATE/grant.sha256\")\" = \"0:0 400 1 65\" ]"):
+            self.assertIn(line, install)
+        self.assertLess(install.index('"$STATE/state.json" )'), install.index('"$STATE/grant.sha256" )'))
+        self.assertLess(install.index('"$STATE/grant.sha256" )'), install.index('echo "step stage"'))
 
     def test_other_sudoers_checks_are_flagged(self):
         checks = ['[ -z "$(ls -A /etc/sudoers.d)" ]',

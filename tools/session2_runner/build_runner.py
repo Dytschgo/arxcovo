@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+# `python3 -I` leaves the script's own directory off sys.path; add only that one.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan_schema as schema
 
 HERE = Path(__file__).resolve().parent

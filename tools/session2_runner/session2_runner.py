@@ -141,6 +141,15 @@ def sudoers_delta(before, after, grant_name, grant_sha256, grant_revoked):
     return "CHANGED"
 
 
+def grant_in_snapshot(snapshot, grant_name, grant_sha256):
+    """True when the snapshot holds exactly one entry for the grant, a regular
+    file whose digest is the pinned one."""
+    lines = [line for line in snapshot.split("\n") if line.split(" ", 1)[0] == grant_name]
+    return (len(lines) == 1 and lines[0].rsplit(" ", 1)[-1] == grant_sha256
+            and lines[0].split(" ")[1:2] == [f"{stat.S_IFREG:o}"]
+            and lines[0].split(" ")[3:4] == ["440"])
+
+
 def group_status(ops, inflight):
     """Return (verified, live) for the recorded card process group.
 
@@ -351,6 +360,7 @@ class PosixOps:
                          dir_fd=parent)
             os.fsync(fd)
             os.close(fd)
+            os.fsync(parent)
         finally:
             os.close(parent)
 
@@ -456,13 +466,19 @@ class PosixOps:
                 if total > MAX_CHECK_OUTPUT:  # hard cap: stop reading, stop the command
                     rc = 125
                     break
+            proc.stdout.close()
+            code = None
+            if rc is None:  # stdout closed: the deadline still bounds the exit
+                try:
+                    code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    rc = 124
             if rc is not None:
                 try:
                     os.killpg(proc.pid, SIGKILL)
                 except ProcessLookupError:
                     pass
-            proc.stdout.close()
-            code = proc.wait()
+                proc.wait()
             return (code if rc is None else rc), b"".join(chunks)[:MAX_CHECK_OUTPUT + 1]
         finally:
             if fd is not None:
@@ -483,6 +499,9 @@ class PosixOps:
         finally:
             os.close(parent)
         try:
+            st = os.fstat(dfd)  # same custody rule as the exec directory
+            if st.st_uid not in self.trusted or stat.S_IMODE(st.st_mode) != 0o700:
+                raise Refusal(EXIT_REFUSED, "output_dir_custody")
             log = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                           0o600, dir_fd=dfd)
         finally:
@@ -604,14 +623,19 @@ class Runner:
                 leftovers.append(path)
         return leftovers
 
+    def mark_revoked(self):
+        """The marker always comes before the unlink, so a card finishing in
+        between sees the removal as the excused `session2_grant_revoked`."""
+        try:
+            self.ops.create_marker(self.marker_path)
+        except (OSError, Refusal):
+            pass
+
     def revoke(self, state, event, extra=None):
         """Remove the grant first, then every runner artifact. Idempotent."""
         ops = self.ops
+        self.mark_revoked()
         sudoers_absent = ops.unlink(self.plan.sudoers_path)
-        try:
-            ops.create_marker(self.marker_path)
-        except (OSError, Refusal):
-            pass
         visudo_rc = ops.visudo_check()
         leftovers = self.cleanup_artifacts()
         if state is not None:
@@ -651,11 +675,8 @@ class Runner:
         stop its verified group and record aborted_mid_card. Returns the record."""
         ops = self.ops
         inflight = state["in_flight"]
+        self.mark_revoked()
         ops.unlink(self.plan.sudoers_path)
-        try:
-            ops.create_marker(self.marker_path)
-        except (OSError, Refusal):
-            pass
         result = "already_exited"
         while True:
             verified, live = group_status(ops, inflight)
@@ -678,6 +699,22 @@ class Runner:
         self.save_state(state)
         self.audit(dict(record, event="aborted_mid_card"))
         return record
+
+    def start_refusal(self, state, snapshot):
+        """Rechecked under the lock immediately before a card starts."""
+        ops, plan = self.ops, self.plan
+        if ops.exists(self.marker_path):
+            return "revoked_marker"
+        if state["expired"]:
+            return "state_expired"
+        if ops.now() > plan.expires_utc_epoch:
+            return "start_deadline_passed"
+        if ops.boot_id() != plan.boot_id:
+            return "wrong_boot"
+        if not grant_in_snapshot(snapshot, os.path.basename(plan.sudoers_path),
+                                 state["grant_sha256"]):
+            return "grant_missing"
+        return None
 
     # verbs
     def cmd_next(self):
@@ -737,11 +774,22 @@ class Runner:
             _say(f"refuse {card.id}: {exc}")
             return self._abort(state, "aborted", dict(base, refusal=str(exc)), EXIT_REFUSED)
 
-        state["used_nonces"].append(nonce)
         before = ops.sudoers_snapshot(self.sudoers_dir)
+        late = self.start_refusal(state, before)
+        if late:  # expiry, revocation or a lost grant while the checks ran
+            ops.remove_tree(copy)
+            _say(f"refuse {card.id}: {late}")
+            self.revoke(state, "refused_expired", {"refused_card": card.id, "refusal": late})
+            return EXIT_EXPIRED
+        state["used_nonces"].append(nonce)
         started_utc = ops.now()
         log_path = f"{self.output_dir}/{card.id}.{nonce[:16]}.log"
-        handle = ops.spawn_card(copy, log_path)
+        try:
+            handle = ops.spawn_card(copy, log_path)
+        except (Refusal, OSError) as exc:
+            _say(f"refuse {card.id}: {exc}")
+            ops.remove_tree(copy)
+            return self._abort(state, "aborted", dict(base, refusal=f"spawn: {exc}"), EXIT_REFUSED)
         st = ops.proc_stat(handle.pid)
         inflight = {"card_id": card.id, "child_pid": handle.pid, "child_pgid": handle.pid,
                     "child_starttime_ticks": st[2] if st else -1,
@@ -795,11 +843,8 @@ class Runner:
 
     def cmd_revoke(self):
         ops = self.ops
+        self.mark_revoked()
         ops.unlink(self.plan.sudoers_path)
-        try:
-            ops.create_marker(self.marker_path)
-        except (OSError, Refusal):
-            pass
         lock = ops.try_lock(self.lock_path)
         if lock is None:
             self.audit({"card_id": schema.REVOKE_CARD, "event": "revoke_pending_inflight"})
@@ -825,10 +870,7 @@ class Runner:
     def cmd_timer_expire(self):
         """Grant expiry: revoke now, but never kill a card before its own limit."""
         ops = self.ops
-        try:  # the marker first: a `next` already past sudo cannot start a new card
-            ops.create_marker(self.marker_path)
-        except (OSError, Refusal):
-            pass
+        self.mark_revoked()  # first: a `next` already past sudo cannot start a new card
         ops.unlink(self.plan.sudoers_path)
         visudo_rc = ops.visudo_check()
         try:

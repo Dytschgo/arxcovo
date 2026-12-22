@@ -49,10 +49,15 @@ On Linux with `gcc` the wrapper tests compile and run the real C source.
 4. Run `python3 -I -B render_grant.py audit-cards <review cards>`. Fix only the
    flagged lines during the Sentinel card re-audit. The standard
    `/etc/sudoers.d` before/after trap is always flagged with
-   `adjustment: session2_trap`: replace it with the line in the rendered
-   `session2-review-trap.txt`, which is pinned to the drop-in's size and digest
-   and accepts that entry being present before and present or absent after, and
-   nothing else.
+   `adjustment: session2_trap`: replace it with the static line printed by
+   `python3 -I -B render_grant.py review-trap` (also rendered as
+   `session2-review-trap.txt`). At exit it reads the pinned drop-in digest from
+   `<state-dir>/grant.sha256`, which the install card writes (`root:root` `0400`,
+   one link, inside the `0700` state directory). It accepts that entry present
+   before and present or absent after, and nothing else; a missing or loose
+   digest file refuses. The line carries no digest, so the build order is
+   acyclic: adjust the review cards, write the plan, build the runner, then
+   render the drop-in and install card.
 5. Copy `session2-runner`, `session2_runner.py`, `session2-plan.v1.json` and
    `review/<card-id>.sh` into the owner bundle directory. Independently review
    the rendered install card and pin its digest. Run its `--check` without root.
@@ -90,9 +95,16 @@ repository and of agent output.
 - At expiry the timer unit marks expiry, then removes the grant immediately, but
   never kills a card inside its own `max_runtime_seconds`. The boot cleanup unit
   removes the grant and any leftover runner files after any reboot.
+- Each card start is rechecked under the lock immediately before launch:
+  no revoke marker, state not expired, deadline not passed, same boot, and the
+  pinned drop-in present in `/etc/sudoers.d`. Every revoke path (runner, timer,
+  owner `revoke`, the wrapper on expiry, wrong boot or integrity failure, and
+  the fallback card) writes `<state-dir>/expired` before it unlinks the grant.
 - Reinstalling after a revoked run archives the previous state and logs into a
   new `0700` timestamped directory under `<state-dir>-archive/` with a
-  `.ARCHIVE.sha256` manifest. It refuses while a grant or an in-flight card
-  remains.
+  `.ARCHIVE.sha256` manifest. It refuses on any symlink, special file or foreign
+  uid or gid in either tree, on a loose archive root, and while a grant or an
+  in-flight card remains. It copies into a hidden `.staging-*` directory,
+  verifies, publishes with one rename and only then removes the originals.
 - The units are named `step6-session2-*`, so they never match `arxcovo-*` or
   `arxd` unit checks.

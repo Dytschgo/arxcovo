@@ -5,11 +5,12 @@
  * sha256: pin, so no interpreter line is ever resolved by path. The wrapper:
  *   1. requires real and effective UID 0 and exactly one verb, "next" or "revoke";
  *   2. requires the pinned boot and an unexpired grant for "next" (on failure it
- *      unlinks the sudoers drop-in first, then exits non-zero);
+ *      writes the runner's revoke marker, unlinks the sudoers drop-in, then
+ *      exits non-zero);
  *   3. opens the pinned Python runner and plan with O_NOFOLLOW, checks custody on
  *      the descriptors and compares their SHA-256 in constant time;
  *   4. executes python3 -I -B /proc/self/fd/<n> <verb> with a minimal environment.
- * Any integrity failure also unlinks the drop-in (fail closed).
+ * Any integrity failure also marks and unlinks the drop-in (fail closed).
  *
  * Build only with build_runner.py, which writes runner_pins.h. Unverified on
  * real hardware.
@@ -210,9 +211,34 @@ static int equal32_ct(const uint8_t *a, const uint8_t *b)
     return diff == 0;
 }
 
-/* Remove the sudoers drop-in. ENOENT counts as success. */
+/* The runner's revoke marker, <STATE_DIR>/expired (Runner.marker_path). It is
+ * written before the drop-in is unlinked, so a card that finishes in between
+ * sees the removal as revoked rather than as an unexplained sudoers.d change.
+ * A missing state directory is the only tolerated failure. */
+#define MARKER_NAME "expired"
+
+static int mark_revoked(void)
+{
+    int dfd, fd, ok = 1;
+    dfd = open(STATE_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0)
+        return errno == ENOENT;
+    fd = openat(dfd, MARKER_NAME, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC, 0600);
+    if (fd < 0 || fsync(fd) != 0)
+        ok = 0;
+    if (fd >= 0)
+        (void)close(fd);
+    if (fsync(dfd) != 0)
+        ok = 0;
+    (void)close(dfd);
+    return ok;
+}
+
+/* Mark, then remove the sudoers drop-in. ENOENT counts as success. */
 static void revoke_grant(void)
 {
+    if (!mark_revoked())
+        say("session2-runner: could not write the revoke marker\n");
     if (unlink(SUDOERS_PATH) != 0 && errno != ENOENT)
         say("session2-runner: could not unlink the sudoers drop-in\n");
     else

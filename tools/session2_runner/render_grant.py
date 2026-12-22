@@ -24,6 +24,8 @@ import re
 import sys
 from pathlib import Path
 
+# `python3 -I` leaves the script's own directory off sys.path; add only that one.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan_schema as schema
 import session2_runner as runner
 
@@ -216,27 +218,64 @@ snap() {
 }
 without() { grep -v -x -F -e "$1" -e "$2" || true; }
 # BEGIN archive_prior_evidence
-# Move retained evidence of an earlier, revoked grant into a new root-only
-# archive. Never overwrites or deletes; refuses while a grant or card is live.
+# Copy retained evidence of an earlier, revoked grant into a hidden staging
+# directory, verify the copy, publish it with one rename, and only then remove
+# the originals. An interruption before the rename leaves the originals intact
+# and only a hidden .staging-* directory, which is never treated as an archive.
+# Never overwrites. Refuses while a grant or card is live, and on any symlink,
+# foreign uid or gid, or unexpected file type anywhere in either tree.
+#   archive_prior_evidence STATE LOGDIR ARCHIVE_ROOT GRANT UID GID LOG_GID
 archive_prior_evidence() {
-  local state=$1 logdir=$2 root=$3 grant=$4 dest
+  local state=$1 logdir=$2 root=$3 grant=$4 uid=$5 gid=$6 loggid=$7 src bad stage dest
   archived_to=''
+  archive_manifest_sha256=''
   if absent "$state" && absent "$logdir"; then echo "pass prior_evidence=none"; return 0; fi
   if ! absent "$grant"; then echo "refuse prior_grant_present"; return 70; fi
-  if [ -L "$state" ] || [ -L "$logdir" ] || [ -L "$root" ]; then echo "refuse prior_evidence_symlink"; return 70; fi
+  for src in "$state" "$logdir" "$root"; do
+    if [ -L "$src" ]; then echo "refuse prior_evidence_symlink"; return 70; fi
+  done
+  for src in "$state" "$logdir"; do
+    if absent "$src"; then continue; fi
+    if [ ! -d "$src" ]; then echo "refuse prior_evidence_type"; return 70; fi
+    bad=$(find "$src" \( -type l -o ! \( -type f -o -type d \) -o ! -uid "$uid" \
+      -o \( ! -gid "$gid" ! -gid "$loggid" \) \) -print -quit) || bad=unreadable
+    if [ -n "$bad" ]; then echo "refuse prior_evidence_custody"; return 70; fi
+  done
   if [ -e "$state/state.json" ] && ! grep -q -F '"in_flight":null' "$state/state.json"; then
     echo "refuse prior_card_in_flight"
     return 70
   fi
-  if absent "$root"; then mkdir -m 0700 -- "$root"; fi
-  if [ ! -d "$root" ] || [ "$(stat -c '%a' -- "$root")" != 700 ]; then echo "refuse archive_root_custody"; return 70; fi
-  dest=$(mktemp -d -- "$root/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
-  if ! absent "$state"; then mv -T -- "$state" "$dest/state"; fi
-  if ! absent "$logdir"; then mv -T -- "$logdir" "$dest/log"; fi
-  (cd -- "$dest" && find . -type f ! -name .ARCHIVE.sha256 -exec sha256sum {} + | sort) > "$dest/.ARCHIVE.sha256"
-  chmod 0400 -- "$dest/.ARCHIVE.sha256"
+  if absent "$root"; then mkdir -m 0700 -- "$root" || { echo "refuse archive_root_create"; return 70; }; fi
+  if [ ! -d "$root" ] || [ -L "$root" ] || [ "$(stat -c '%u:%g %a' -- "$root")" != "$uid:$gid 700" ]; then
+    echo "refuse archive_root_custody"
+    return 70
+  fi
+  stage=$(mktemp -d -- "$root/.staging-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX") || { echo "refuse archive_stage"; return 70; }
+  for src in state log; do
+    if [ "$src" = state ]; then bad=$state; else bad=$logdir; fi
+    if absent "$bad"; then continue; fi
+    if ! cp -a -- "$bad" "$stage/$src" || ! diff -r -q --no-dereference -- "$bad" "$stage/$src" >/dev/null; then
+      echo "refuse archive_copy_failed:$src (originals untouched, $stage left hidden)"
+      return 70
+    fi
+  done
+  if ! (cd -- "$stage" && find . -type f ! -name .ARCHIVE.sha256 -exec sha256sum {} + | sort) > "$stage/.ARCHIVE.sha256" \
+    || ! chmod 0400 -- "$stage/.ARCHIVE.sha256" \
+    || ! (cd -- "$stage" && sha256sum -c --quiet .ARCHIVE.sha256) || ! sync; then
+    echo "refuse archive_manifest_failed (originals untouched, $stage left hidden)"
+    return 70
+  fi
+  dest="$root/${stage##*/.staging-}"
+  if ! absent "$dest" || ! mv -T -- "$stage" "$dest" || ! sync; then
+    echo "refuse archive_publish_failed (originals untouched)"
+    return 70
+  fi
   archived_to=$dest
   archive_manifest_sha256=$(sha256sum < "$dest/.ARCHIVE.sha256" | cut -c1-64)
+  if ! rm -rf -- "$state" "$logdir"; then
+    echo "refuse prior_evidence_remove_failed (archived at $dest)"
+    return 70
+  fi
   echo "pass prior_evidence_archived=$dest manifest_sha256=$archive_manifest_sha256"
 }
 # END archive_prior_evidence
@@ -306,7 +345,7 @@ echo "pass baseline sudoers_d_sha256=$(printf '%s\n' "$before" | sha256sum | cut
 echo "step prior_evidence"
 archived_to=''
 archive_manifest_sha256=''
-archive_prior_evidence "$STATE" "$LOGDIR" '@@ARCHIVE_ROOT@@' "$SUDOERS"
+archive_prior_evidence "$STATE" "$LOGDIR" '@@ARCHIVE_ROOT@@' "$SUDOERS" 0 0 "$OWNER_GID"
 absent "$STATE"
 absent "$LOGDIR"
 
@@ -328,6 +367,11 @@ for entry in "${REVIEW_CARDS[@]}"; do
 done
 ( set -C; printf '%s\n' '@@STATE_INIT_JSON@@' > "$STATE/state.json" )
 sha_is "$STATE_INIT_SHA256" "$STATE/state.json"
+# The pinned drop-in digest that each review card's Session 2 trap reads.
+( set -C; printf '%s\n' "$SUDOERS_SHA256" > "$STATE/grant.sha256" )
+chmod 0400 -- "$STATE/grant.sha256"
+[ "$(stat -c '%u:%g %a %h %s' -- "$STATE/grant.sha256")" = "0:0 400 1 65" ]
+[ "$(stat -c '%u:%g %a' -- "$STATE")" = "0:0 700" ]
 if [ -n "$archived_to" ]; then
   printf '{"archive":"%s","archive_manifest_sha256":"%s","card_id":"S6-session2-grant-install","event":"install_archived_prior_evidence"}\n' \
     "$archived_to" "$archive_manifest_sha256" > "$STATE/audit.jsonl"
@@ -479,8 +523,8 @@ snap() {
 others() { awk -v a="$SUDOERS" -v b="$STAGE" '$1 != "arxcovo-session2" && $1 != ".arxcovo-session2-stage" && $2 != a && $2 != b'; }
 before=$(snap | others)
 
+if [ -d "$STATE" ] && [ ! -L "$STATE" ] && [ ! -L "$STATE/expired" ]; then ( : > "$STATE/expired" ); fi
 rm -f -- "$SUDOERS" "$STAGE"
-if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then ( : > "$STATE/expired" ); fi
 systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1 || true
 systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1 || true
 rm -f -- "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"
@@ -604,9 +648,9 @@ def render_all(plan_bytes, pins):
         "arxcovo-session2.sudoers": sudoers,
         "S6-session2-grant-install.sh": render_install_card(plan, plan_bytes, pins, sudoers),
         "S6-session2-grant-revoke.sh": render_revoke_card(plan),
-        # The exact trap line each Session 2 review card uses instead of STANDARD_TRAP.
-        "session2-review-trap.txt": (render_session2_trap(len(sudoers), sha256_hex(sudoers))
-                                     + "\n").encode("ascii"),
+        # The static trap line each review card uses instead of STANDARD_TRAP.
+        # It depends on no pin, so applying it before the build cannot form a cycle.
+        "session2-review-trap.txt": (SESSION2_TRAP + "\n").encode("ascii"),
     }
     manifest = {"schema": MANIFEST_SCHEMA, "plan_sha256": sha256_hex(plan_bytes),
                 "runner_sha256": pins["runner_sha256"],
@@ -625,32 +669,31 @@ ENVELOPE_LINES = frozenset({
 })
 # The standard trap refuses any difference, so it would fail a card that was
 # running when the grant expired or was revoked. Each Session 2 review card
-# replaces it with this one, rendered with the pinned drop-in size and digest:
-# before must hold the pinned drop-in; after may equal before, or before minus
-# exactly that drop-in. Anything else still exits 72.
+# replaces it with SESSION2_TRAP. The trap is static: it reads the pinned
+# drop-in digest at exit from GRANT_DIGEST_PATH, which the install card writes
+# (root:root 0400, one link, 65 bytes) inside the root 0700 state directory.
+# So review cards, the plan, the runner ELF, the drop-in and the install card
+# pin each other in one direction only. Before must hold exactly the pinned
+# drop-in; after may equal before, or before minus exactly that drop-in. A
+# missing or loose digest file, or anything else, exits 72.
 STANDARD_TRAP = ("trap 'rc=$?; if [ \"$before\" = \"$(snap)\" ]; then echo sudoers_d=unchanged; "
                  "else echo sudoers_d=CHANGED; rc=72; fi; exit $rc' EXIT")
+GRANT_DIGEST_PATH = schema.PRODUCTION_PATHS["state_dir"] + "/grant.sha256"
 SESSION2_TRAP = (
-    "trap 'rc=$?; after=$(snap); g1=\"arxcovo-session2 f 0:0 440 @@GRANT_SIZE@@\"; "
-    "g2=\"@@GRANT_SHA256@@  /etc/sudoers.d/arxcovo-session2\"; "
-    "if [ \"$(printf \"%s\\n\" \"$before\" | grep -c -x -F -e \"$g1\" -e \"$g2\")\" != 2 ]; "
+    "trap 'rc=$?; after=$(snap); gd=" + schema.PRODUCTION_PATHS["state_dir"] + "; gf=$gd/grant.sha256; gs=; "
+    "if [ -d \"$gd\" ] && [ ! -L \"$gd\" ] && [ \"$(stat -c \"%u:%g %a\" -- \"$gd\")\" = \"0:0 700\" ] "
+    "&& [ -f \"$gf\" ] && [ ! -L \"$gf\" ] && [ \"$(stat -c \"%u:%g %a %h %s\" -- \"$gf\")\" = \"0:0 400 1 65\" ]; "
+    "then gs=$(cat -- \"$gf\") || gs=; fi; "
+    "g2=\"$gs  /etc/sudoers.d/arxcovo-session2\"; "
+    "g1=$(printf \"%s\\n\" \"$before\" | grep -x -E \"arxcovo-session2 f 0:0 440 [0-9]+\" || true); "
+    "if ! printf \"%s\" \"$gs\" | grep -q -x -E \"[0-9a-f]{64}\" "
+    "|| [ \"$(printf \"%s\\n\" \"$before\" | grep -c -x -F -e \"$g2\")\" != 1 ] "
+    "|| [ \"$(printf \"%s\\n\" \"$g1\" | grep -c .)\" != 1 ]; "
     "then echo sudoers_d=GRANT_MISSING; rc=72; "
     "elif [ \"$before\" = \"$after\" ]; then echo sudoers_d=unchanged; "
     "elif [ \"$(printf \"%s\\n\" \"$before\" | grep -v -x -F -e \"$g1\" -e \"$g2\")\" = \"$after\" ]; "
     "then echo sudoers_d=session2_grant_revoked; "
     "else echo sudoers_d=CHANGED; rc=72; fi; exit $rc' EXIT")
-
-
-def render_session2_trap(grant_size, grant_sha256):
-    if type(grant_size) is not int or grant_size <= 0 or not re.fullmatch(r"[0-9a-f]{64}", grant_sha256):
-        raise RenderError("grant size and digest must be a positive integer and 64 hex digits")
-    return (SESSION2_TRAP.replace("@@GRANT_SIZE@@", str(grant_size))
-            .replace("@@GRANT_SHA256@@", grant_sha256))
-
-
-_SESSION2_TRAP_RX = re.compile(
-    re.escape(SESSION2_TRAP).replace("@@GRANT_SIZE@@", "[1-9][0-9]{0,5}")
-    .replace("@@GRANT_SHA256@@", "[0-9a-f]{64}"))
 
 _SUDOERS_PATTERNS = (
     ("sudoers.d", re.compile(r"/etc/sudoers\.d")),
@@ -689,7 +732,7 @@ def audit_cards_sudoers_checks(card_paths):
             item = {"line": number, "text": stripped, "patterns": hits}
             if stripped == STANDARD_TRAP:
                 entry["flagged"].append(dict(item, adjustment="session2_trap"))
-            elif stripped in ENVELOPE_LINES or _SESSION2_TRAP_RX.fullmatch(stripped):
+            elif stripped in ENVELOPE_LINES or stripped == SESSION2_TRAP:
                 entry["compatible"].append(item)
             elif stripped.startswith("#"):
                 entry["comments"].append(item)
@@ -709,7 +752,11 @@ def main(argv=None):
     render.add_argument("--out", required=True)
     audit = sub.add_parser("audit-cards")
     audit.add_argument("cards", nargs="+")
+    sub.add_parser("review-trap", help="print the static Session 2 review-card trap line")
     args = parser.parse_args(argv)
+    if args.command == "review-trap":
+        sys.stdout.write(SESSION2_TRAP + "\n")
+        return 0
     if args.command == "audit-cards":
         result = audit_cards_sudoers_checks(args.cards)
         print(json.dumps(result, indent=2, sort_keys=True))

@@ -104,6 +104,8 @@ class FakeOps:
         self.logs = []
         self.shielded = 0
         self.on_sleep = None
+        self.on_check = None
+        self.events = []
 
     def now(self):
         return int(NOW + (self.mono - 100.0))
@@ -142,9 +144,14 @@ class FakeOps:
         return path in self.paths
 
     def create_marker(self, path):
+        self.events.append(("marker", path))
         self.paths.add(path)
 
     def unlink(self, path):
+        self.events.append(("unlink", path))
+        if path.endswith("/sudoers.d/arxcovo-session2"):  # the drop-in leaves the snapshot too
+            self.snap = "\n".join(line for line in self.snap.split("\n")
+                                  if not line.startswith("arxcovo-session2 "))
         self.paths.discard(path)
         return True
 
@@ -153,12 +160,13 @@ class FakeOps:
         return True
 
     def try_lock(self, path):
+        if self.locked:  # held by this process's own `next`
+            return None
         if self.lock_busy:
             self.lock_busy -= 1
             if self.on_lock_wait:
                 self.on_lock_wait()
             return None
-        assert not self.locked
         self.locked = True
         return "lock"
 
@@ -175,6 +183,8 @@ class FakeOps:
         if argv[1] == "-n":
             return self.syntax_rc, b""
         assert argv[1:] == ["-s", "--", "--check"] and owner == (1234, 1234)
+        if self.on_check:
+            self.on_check()
         return self.check
 
     def shield_signals(self):
@@ -376,11 +386,102 @@ class FakeRunnerTests(unittest.TestCase):
                 failed = self.assert_aborted(runner.EXIT_CARD_FAILED, spawned=("S6-05",))
                 self.assertEqual(failed["sudoers_d_status"], "CHANGED")
 
-    def test_grant_with_another_digest_is_not_excused(self):
+    def assert_refused_at_start(self, reason):
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_EXPIRED)
+        self.assertEqual(self.ops.spawned, [])
+        self.assertEqual(self.state()["next_index"], 0)
+        self.assertEqual(self.state()["used_nonces"], [])
+        self.assertIsNone(self.state()["in_flight"])
+        self.assert_revoked("refused_expired")
+        last = self.audit()[-1]
+        self.assertEqual((last["refused_card"], last["refusal"]), ("S6-05", reason))
+        self.assertFalse(any(p.startswith(self.runner.exec_dir + "/") for p in self.ops.paths))
+
+    def test_grant_with_another_digest_never_starts_a_card(self):
         self.ops.snap = SNAP.replace(GRANT_SHA, "d0" * 32)
-        self.revoke_grant_mid_card(OTHER_LINE)
-        failed = self.assert_aborted(runner.EXIT_CARD_FAILED, spawned=("S6-05",))
-        self.assertEqual(failed["sudoers_d_status"], "CHANGED")
+        self.assert_refused_at_start("grant_missing")
+
+    def test_missing_or_altered_grant_entry_never_starts_a_card(self):
+        for snap in (SNAP_WITHOUT_GRANT, SNAP.replace(" 440 321 ", " 640 321 "),
+                     SNAP.replace("arxcovo-session2 100000", "arxcovo-session2 120000"),
+                     SNAP + "\n" + GRANT_LINE):
+            with self.subTest(snap=snap[-40:]):
+                self.setUp()
+                self.ops.snap = snap
+                self.assert_refused_at_start("grant_missing")
+
+    def test_clock_passing_the_deadline_during_check_never_starts_the_card(self):
+        def expire():
+            self.ops.mono = 100.0 + (self.runner.plan.expires_utc_epoch - NOW) + 1
+        self.ops.on_check = expire
+        self.assert_refused_at_start("start_deadline_passed")
+
+    def test_timer_firing_during_check_never_starts_the_card(self):
+        def timer():  # what the timer does before it waits for the lock
+            self.ops.create_marker(self.runner.marker_path)
+            self.ops.unlink(self.runner.plan.sudoers_path)
+        self.ops.on_check = timer
+        self.assert_refused_at_start("revoked_marker")
+
+    def test_owner_revoke_during_check_never_starts_the_card(self):
+        codes = []
+        self.ops.on_check = lambda: codes.append(self.runner.cmd_revoke())
+        self.assert_refused_at_start("revoked_marker")
+        self.assertEqual(codes, [runner.EXIT_BUSY])
+
+    def test_grant_removed_without_a_marker_during_check_never_starts_the_card(self):
+        self.ops.on_check = lambda: self.ops.unlink(self.runner.plan.sudoers_path)
+        self.assert_refused_at_start("grant_missing")
+
+    def test_every_revoke_path_marks_before_it_unlinks(self):
+        sudoers, marker = self.runner.plan.sudoers_path, self.runner.marker_path
+
+        def first_two():
+            relevant = [e for e in self.ops.events if e[1] in (sudoers, marker)]
+            return relevant[:2]
+        self.assertEqual(self.runner.cmd_revoke(), runner.EXIT_OK)
+        self.assertEqual(first_two(), [("marker", marker), ("unlink", sudoers)])
+        for action in (lambda: self.runner.cmd_timer_expire(),
+                       lambda: self.runner.revoke(None, "x"),
+                       lambda: self.runner.settle_stale_in_flight(
+                           dict(self.state(), in_flight={"card_id": "S6-05",
+                                                         "recovery_card": "S6-10-stop-recovery"}),
+                           "next")):
+            self.setUp()
+            action()
+            self.assertEqual(first_two(), [("marker", marker), ("unlink", sudoers)])
+
+    def test_owner_revoke_as_a_card_completes_keeps_the_card(self):
+        codes = []
+
+        def on_poll(handle):
+            if not codes:
+                codes.append(self.runner.cmd_revoke())  # lock held by `next`: busy
+        self.ops.behaviors["S6-05"] = {"on_poll": on_poll}
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_EXPIRED)
+        self.assertEqual(codes, [runner.EXIT_BUSY])
+        self.assertEqual(self.state()["next_index"], 1)
+        completed = self.audit()[1]
+        self.assertEqual((completed["event"], completed["sudoers_d_status"]),
+                         ("completed", "session2_grant_revoked"))
+        self.assert_revoked("revoked_after_inflight_finish")
+
+    def test_a_refused_card_launch_aborts_and_revokes(self):
+        def refuse(path, log_path):
+            raise runner.Refusal(runner.EXIT_REFUSED, "output_dir_custody")
+        self.ops.spawn_card = refuse
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_REFUSED)
+        self.assertEqual(self.state()["next_index"], 0)
+        self.assertEqual(self.state()["status"], "aborted")
+        self.assert_revoked("revoked_after_aborted")
+
+    def test_grant_in_snapshot_rules(self):
+        check = runner.grant_in_snapshot
+        self.assertTrue(check(SNAP, "arxcovo-session2", GRANT_SHA))
+        self.assertFalse(check(SNAP, "arxcovo-session2", "d0" * 32))
+        self.assertFalse(check(SNAP_WITHOUT_GRANT, "arxcovo-session2", GRANT_SHA))
+        self.assertFalse(check(SNAP + "\n" + GRANT_LINE, "arxcovo-session2", GRANT_SHA))
+        self.assertFalse(check(SNAP.replace(" 440 ", " 640 "), "arxcovo-session2", GRANT_SHA))
 
     def test_sudoers_delta_rules(self):
         delta = runner.sudoers_delta
@@ -833,6 +934,27 @@ class PosixRunnerTests(unittest.TestCase):
         self.assertEqual((rc, out), (124, b"partial\n"))
         self.assertLess(time.monotonic() - started, 15)
         self.assertEqual(ops.run(["/usr/bin/bash", "-c", "echo ok; exit 3"], timeout=10), (3, b"ok\n"))
+
+    def test_check_that_closes_stdout_still_meets_its_deadline(self):
+        ops = self.Ops()
+        started = time.monotonic()
+        rc, out = ops.run(["/usr/bin/bash", "-c", "exec >/dev/null 2>&1; sleep 30"], timeout=1)
+        self.assertEqual((rc, out), (124, b""))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_card_output_directory_custody_is_checked(self):
+        run = self.prepare({cid: "true" for cid in CARD_IDS})
+        Path(run.output_dir).mkdir(mode=0o755)
+        os.chmod(run.output_dir, 0o755)
+        script = self.root / "card.sh"
+        script.write_text("true\n")
+        with self.assertRaises(runner.Refusal) as caught:
+            run.ops.spawn_card(str(script), f"{run.output_dir}/x.log")
+        self.assertEqual(caught.exception.reason, "output_dir_custody")
+        os.rmdir(run.output_dir)
+        os.symlink(self.root, run.output_dir)
+        with self.assertRaises((runner.Refusal, OSError)):
+            run.ops.spawn_card(str(script), f"{run.output_dir}/x.log")
 
     def test_proc_stat_reads_this_process(self):
         st = runner.PosixOps().proc_stat(os.getpid())

@@ -56,7 +56,11 @@ class WrapperTests(unittest.TestCase):
             path.mkdir(mode=0o700)
         self.python = self.private / "session2_runner.py"
         self.plan = self.private / "session2-plan.v1.json"
-        self.sudoers = self.root / "sudoers-drop-in"
+        self.sudoers_dir = self.root / "sudoers.d"
+        self.sudoers_dir.mkdir(mode=0o755)
+        (self.sudoers_dir / "10-other").write_bytes(b"other\n")
+        self.sudoers = self.sudoers_dir / "arxcovo-session2"
+        self.marker = self.state / "expired"
         # pad past several 64 KiB read buffers and many SHA-256 blocks
         self.python_bytes = PROBE + b"#" + b"x" * 200_003 + b"\n"
         self.plan_bytes = b'{"plan": "fixture"}\n'
@@ -177,6 +181,46 @@ class WrapperTests(unittest.TestCase):
         self.assertFalse(self.sudoers.exists())
         self.assert_probe(self.run_elf(elf, "revoke"), "revoke")
 
+    def test_expired_wrapper_marks_before_the_grant_goes(self):
+        import session2_runner as runner
+        elf = self.build(expires=int(time.time()) - 5)
+        ops = runner.PosixOps()
+        before = ops.sudoers_snapshot(str(self.sudoers_dir))
+        self.assert_refused(self.run_elf(elf, "next"), 67)
+        self.assertTrue(self.marker.is_file())
+        self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
+        after = ops.sudoers_snapshot(str(self.sudoers_dir))
+        # a card finishing right at this boundary is excused, not aborted
+        self.assertEqual(runner.sudoers_delta(before, after, "arxcovo-session2", sha(b"grant\n"),
+                                              self.marker.exists()), "session2_grant_revoked")
+
+    def test_wrong_boot_and_integrity_revocations_mark_too(self):
+        elf = self.build(boot_id="0a0b0c0d-0000-4000-8000-0000000000ff")
+        self.assert_refused(self.run_elf(elf, "next"), 66)
+        self.assertTrue(self.marker.is_file())
+        self.marker.unlink()
+        self.reset_files()
+        elf = self.build()
+        self.plan.write_bytes(self.plan_bytes + b"#")
+        self.assert_refused(self.run_elf(elf, "next"), 68)
+        self.assertTrue(self.marker.is_file())
+
+    def test_missing_state_dir_still_revokes(self):
+        elf = self.build(expires=int(time.time()) - 5)
+        shutil.rmtree(self.state)
+        proc = self.run_elf(elf, "next")
+        self.assert_refused(proc, 67)
+        self.assertNotIn("could not write the revoke marker", proc.stderr)
+
+    def test_symlinked_marker_is_not_followed_and_the_grant_still_goes(self):
+        elf = self.build(expires=int(time.time()) - 5)
+        target = self.root / "elsewhere"
+        self.marker.symlink_to(target)
+        proc = self.run_elf(elf, "next")
+        self.assert_refused(proc, 67)
+        self.assertFalse(target.exists())
+        self.assertIn("could not write the revoke marker", proc.stderr)
+
     def test_sha256_padding_boundaries(self):
         for size in (1, 55, 56, 63, 64, 65, 119, 120, 128, 65535, 65536, 65537):
             with self.subTest(size=size):
@@ -250,6 +294,16 @@ class HeaderTests(unittest.TestCase):
         self.assertNotIn("#define ARXCOVO_TEST_ALLOW_NONROOT 1", source)
         build_source = Path(build_runner.__file__).read_text()
         self.assertNotIn("-DARXCOVO_TEST_ALLOW_NONROOT", build_source)
+
+    def test_wrapper_marker_is_the_runner_marker_and_comes_first(self):
+        import session2_runner as runner
+        source = (Path(build_runner.__file__).parent / "runner_wrapper.c").read_text()
+        run = runner.Runner(encode(make_plan()), object())
+        self.assertEqual(run.marker_path, run.plan.state_dir + "/expired")
+        self.assertIn('#define MARKER_NAME "expired"', source)
+        body = source[source.index("static void revoke_grant(void)"):]
+        body = body[:body.index("\n}\n")]
+        self.assertLess(body.index("mark_revoked()"), body.index("unlink(SUDOERS_PATH)"))
 
 
 if __name__ == "__main__":

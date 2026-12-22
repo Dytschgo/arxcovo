@@ -918,6 +918,7 @@ Order. `N` steps use no root.
 | 20 | S6-13 installed receipt | card | |
 | 21 | N-LH-08: held-VM restart and cleanup | no | |
 | 22 | S6-14 teardown and retained custody | card | |
+| 23 | S6-14-restore-timer: restore the recorded `snapper-cleanup.timer` state | card | S6-14 complete; separate final audited card in Session 2 |
 
 If `N-trace` cannot run, stop after S6-02. Installing further cannot open TEST.
 `N-trace` comes **before** the legacy retirement: the legacy service stays running
@@ -974,10 +975,14 @@ its grant and this whole workflow are **unverified on real hardware**.
    review copies with `render_grant.py audit-cards` and adjust only the flagged lines.
    Each adjusted line accepts the single pinned `/etc/sudoers.d/arxcovo-session2`
    digest and still refuses any other entry. The standard `/etc/sudoers.d`
-   before/after trap is always flagged: replace it with the rendered
-   `session2-review-trap.txt` line, which lets a card that finishes after expiry
-   see the pinned entry removed and still exits `72` on any other change. Build the runner on the Session 2 boot
-   with `build_runner.py`, render the grant with `render_grant.py render`, review
+   before/after trap is always flagged: replace it with the static line from
+   `render_grant.py review-trap`. At exit it reads the pinned digest from
+   `<state-dir>/grant.sha256` (written by the install card, `root:root` `0400`, in
+   the `0700` state directory), so a card that finishes after expiry may see that
+   one entry removed and still exits `72` on any other change. The line holds no
+   digest, so the build has one direction only: adjust the review cards, hash them
+   into the plan, build the runner on the Session 2 boot with `build_runner.py`,
+   render the drop-in and install card with `render_grant.py render`, review
    `S6-session2-grant-install.sh`, pin its digest and run its `--check` without root.
 2. **The one approval.** Notify the babysitter, then Dylan types `Authorized` for
    `S6-session2-grant-install` in the Codex execution thread. The card runs once
@@ -1020,7 +1025,12 @@ still counts as completed: the runner excuses exactly the removal of the pinned
 `next` dies anyway (for example `SIGKILL`), the next `next`, the expiry timer or
 `revoke` finds the stale `in_flight` record. It removes the grant, lets the card run
 to its own limit, stops its verified process group, records `aborted_mid_card` with
-`failed_card` and `recovery_card`, and revokes.
+`failed_card` and `recovery_card`, and revokes. A stop of the whole cgroup, such as a
+restart of the T3 user service, bypasses that signal shielding; it lands in the same
+fail-closed settle and recovery path. Each start is also rechecked under the lock right
+before the card is launched: expiry marker absent, state not expired, deadline not passed,
+same boot and the pinned drop-in present. Otherwise the card never starts and the grant is
+revoked (`refused_expired`).
 
 **Continuing after a stop.** A fresh plan, build and `S6-session2-grant-install` card
 are needed (Path A). The new plan carries a `continuation` block naming the earlier
@@ -1031,8 +1041,13 @@ suffix, starting at the first card that did not complete; a lone
 earlier `<state-dir>` and `<log-dir>` into a new root-only (`0700`) timestamped
 directory under `<state-dir>-archive/`, writes `.ARCHIVE.sha256` with the digest of
 every archived file and records the archive and its manifest digest in the new audit.
-It never overwrites or deletes evidence, and it refuses while a grant is installed or
-the old state still records a card in flight. Settle that card with `revoke` first.
+It first refuses any symlink, special file or entry not owned by root (the log
+directory may carry the owner's group) anywhere in either tree, and an archive root
+that is not `root:root` `0700`. It copies into a hidden `.staging-*` directory,
+verifies the copy and its manifest, publishes it with one rename and only then removes
+the originals; an interruption before the rename leaves the originals in place. It
+never overwrites evidence, and it refuses while a grant is installed or the old state
+still records a card in flight. Settle that card with `revoke` first.
 
 `snapper-cleanup.timer` is not an X03A-allowed timer, so it stays **held** for
 Session 2: stopped (`ActiveState=inactive`), with its pre-Session-2 `ActiveState` and
@@ -1062,7 +1077,8 @@ custody, keep the timer held and stop for Dylan.
 | `S6-11`, after the record move | `shipping-credential-history.v1` present (`root:root 400 1`) | Record installed; not yet restaged; TEST closed | Held | `S6-11` rollback card (move the record to `<backup-dir>`, sync); then abandon as in the `N-closed` row |
 | `S6-12` in flight | Services stopped, or installer partly run | Record installed; mixed or partial stage; TEST closed | Held | `S6-10-stop-recovery`; the `withdraw-stage` card; the `S6-11` rollback card; then `S6-14-restore-timer-prestage` |
 | `S6-12` done, before activation is accepted (includes `sign-readback`, `sign-activation`) | No accepted activation in a signed readback | Successor stage published; TEST not activated | Held | A killed signing card changed only its own signed output: discard it. Then `S6-10-stop-recovery`, the `withdraw-stage` card, the `S6-11` rollback card, `S6-14-restore-timer-prestage` |
-| `N-LH-07`, `S6-13`, `N-LH-08` (activation accepted) | Signed readback shows TEST activated; TEST VM running, stopped or disposed | TEST may be public | Held | Confirmed TEST revocation (`sign-readback` card, `sign-revocation` card, `revoke` = `revoked`/`0`); then the `S6-14` stop step, the `withdraw-stage` card and the `S6-14` record-move card; then `S6-14-restore-timer-prestage` |
+| `N-LH-07`, `S6-13`, `N-LH-08` (activation accepted), guest live or not known to be stopped | Signed readback shows TEST activated; the TEST VM may still run | TEST may be public; a guest may hold storage and claims | Held | Keep custody and every service as is. First observe the guest stopped and confirm no live guest, review the receipts and account for every claim; then confirmed TEST revocation (`sign-readback` card, `sign-revocation` card, `revoke` = `revoked`/`0`). Only then the next row. An unresolved claim keeps storage and producers in place and stops for Dylan |
+| `N-LH-07`, `S6-13`, `N-LH-08` (activation accepted), no live guest confirmed | Signed readback shows TEST activated; guest stopped or disposed; receipts reviewed; claims accounted for | TEST may be public | Held | Confirmed TEST revocation (`sign-readback` card, `sign-revocation` card, `revoke` = `revoked`/`0`); then the `S6-14` stop step, the `withdraw-stage` card and the `S6-14` record-move card; then `S6-14-restore-timer-prestage` |
 | `sign-revocation` | Revocation not yet signed, or signed but `revoke` not run | TEST may be public; services running | Held | A fresh `sign-revocation` card, then `revoke` = `revoked`/`0`; then the `S6-14` stop step, the `withdraw-stage` card and the `S6-14` record-move card; then `S6-14-restore-timer-prestage` |
 | `S6-14` stop step | TEST revoked; services stopping or stopped; stage not withdrawn | Record installed | Held | Finish the stop under `S6-10-stop-recovery`; the `withdraw-stage` card; the `S6-14` record-move card; then `S6-14-restore-timer-prestage` |
 | `withdraw-stage` | Withdrawal receipt absent or partial | Services stopped; record installed | Held | A fresh `withdraw-stage` card (keep its receipt); then the `S6-14` record-move card and `S6-14-restore-timer-prestage` |
