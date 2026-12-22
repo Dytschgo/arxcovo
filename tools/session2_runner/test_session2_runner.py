@@ -5,6 +5,7 @@ PosixOps run unprivileged against a temporary tree with real bash, process
 groups and signals (systemctl and visudo are stubbed).
 """
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -111,6 +113,22 @@ class FakeOps:
         self.events = []
         self.marker_fault = None
         self.state_dir_absent = False
+        # what sits at `expired` instead of a genuine marker (PosixOps.marker_valid
+        # rejects each): "dir", "symlink", "loose_mode", "foreign_owner", "hardlink"
+        self.marker_entry = None
+        self.marker_lookup_fault = None  # the `expired` lookup fails (EIO, ...)
+        # the state directory walk fails (a file or symlink in its place): what
+        # PosixOps raises from every state-directory operation, lock included
+        self.state_dir_fault = None
+        self.state_dir = None  # set by the tests to the plan's state directory
+        self.lock_fault = None  # the lock file itself cannot be opened
+
+    def _under_state_dir(self, path):
+        return self.state_dir is not None and path.startswith(self.state_dir + "/")
+
+    def _walk(self, path):
+        if self.state_dir_fault is not None and self._under_state_dir(path):
+            raise runner.Refusal(runner.EXIT_REFUSED, "path_walk_failed")
 
     def now(self):
         return int(NOW + (self.mono - 100.0))
@@ -139,25 +157,50 @@ class FakeOps:
         return self.owner_files[path]
 
     def read_state(self, path):
+        self._walk(path)
         return self.state_bytes
 
     def write_state(self, path, data):
+        self._walk(path)
         self.state_bytes = data
 
     def append_line(self, path, line):
+        self._walk(path)
         self.lines.setdefault(path, []).append(line)
 
-    def exists(self, path):
-        return path in self.paths
+    def marker_present(self, path):
+        """PosixOps: any entry, or any walk or lookup error, counts as present."""
+        return (self.state_dir_fault is not None or self.marker_entry is not None
+                or self.marker_lookup_fault is not None or path in self.paths)
+
+    def marker_valid(self, path):
+        """PosixOps: only a genuine marker file in a sound state directory."""
+        return (self.state_dir_fault is None and self.marker_entry is None
+                and self.marker_lookup_fault is None and path in self.paths)
 
     def create_marker(self, path):
         self.events.append(("marker", path))
         if self.marker_fault is not None:  # an OSError or Refusal the real walk could raise
             raise self.marker_fault
+        if self.state_dir_fault is not None:  # the raw error of the state-directory open
+            raise self.state_dir_fault
         if self.state_dir_absent:  # PosixOps: ENOENT on the state directory lookup
             return False
+        if self.marker_entry == "dir":  # O_WRONLY on the planted directory
+            raise OSError(errno.EISDIR, "injected")
+        if self.marker_entry == "symlink":  # O_NOFOLLOW on the planted symlink
+            raise OSError(errno.ELOOP, "injected")
+        if self.marker_entry is not None:  # an existing file that fails _marker_ok
+            raise runner.Refusal(runner.EXIT_REFUSED, "marker_custody")
         self.paths.add(path)
         return True
+
+    def dir_status(self, path):
+        if path == self.state_dir and self.state_dir_fault is not None:
+            return "unsafe"
+        if path == self.state_dir and self.state_dir_absent:
+            return "absent"
+        return "ok"
 
     def unlink(self, path):
         self.events.append(("unlink", path))
@@ -172,6 +215,9 @@ class FakeOps:
         return True
 
     def try_lock(self, path):
+        self._walk(path)
+        if self.lock_fault is not None:
+            raise self.lock_fault
         if self.locked:  # held by this process's own `next`
             return None
         if self.lock_busy:
@@ -255,6 +301,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.ops = FakeOps()
         self.runner = runner.Runner(self.plan_bytes, self.ops)
         plan = self.runner.plan
+        self.ops.state_dir = plan.state_dir
         self.ops.state_bytes = runner.encode_state(
             runner.initial_state(self.runner.plan_sha256, GRANT_SHA))
         for index, card in enumerate(plan.cards):
@@ -679,6 +726,241 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual((completed["event"], completed["exit_code"], completed["sudoers_d_status"]),
                          ("completed", 0, "session2_grant_revoked"))
         self.assert_revoked("revoked_after_inflight_finish")
+
+    # R5 1: only a genuine marker excuses the drop-in's removal
+    INVALID_MARKERS = (("dir", errno.errorcode[errno.EISDIR]),
+                       ("symlink", errno.errorcode[errno.ELOOP]), ("loose_mode", "marker_custody"),
+                       ("foreign_owner", "marker_custody"), ("hardlink", "marker_custody"))
+
+    def capture(self, action):
+        err = mock.MagicMock()
+        with mock.patch.object(runner.sys, "stderr", new=err):
+            rc = action()
+        return rc, "".join(call.args[0] for call in err.write.call_args_list)
+
+    def assert_marked_then_unlinked(self):
+        sudoers, marker = self.runner.plan.sudoers_path, self.runner.marker_path
+        relevant = [e for e in self.ops.events if e[1] in (sudoers, marker)]
+        self.assertEqual(relevant[:2], [("marker", marker), ("unlink", sudoers)])
+        self.assertNotIn(sudoers, self.ops.paths, "drop-in left behind")
+
+    def test_an_invalid_marker_as_a_card_finishes_fails_the_card_closed(self):
+        """A revoke lands as S6-05 finishes while `expired` is not a genuine
+        marker: the revoke exits 76 and the removed drop-in is an unexplained
+        change, so the card is aborted and the continuation prefix stays at 0."""
+        cases = self.INVALID_MARKERS + (("lookup_eio", "EIO"),)
+        for kind, error in cases:
+            with self.subTest(kind=kind):
+                self.setUp()
+                codes = []
+
+                def on_poll(handle, kind=kind, codes=codes):
+                    if not codes:
+                        if kind == "lookup_eio":
+                            self.ops.marker_lookup_fault = OSError(errno.EIO, "injected")
+                            self.ops.marker_fault = OSError(errno.EIO, "injected")
+                        else:
+                            self.ops.marker_entry = kind
+                        codes.append(self.runner.cmd_revoke())  # lock held by `next`
+                self.ops.behaviors["S6-05"] = {"on_poll": on_poll}
+                rc, _ = self.capture(self.runner.cmd_next)
+                self.assertEqual(rc, runner.EXIT_CARD_FAILED)
+                self.assertEqual(codes, [runner.EXIT_REVOKE_INCOMPLETE])
+                self.assert_marked_then_unlinked()
+                self.assertNotIn(self.runner.marker_path, self.ops.paths)
+                state = self.state()
+                self.assertEqual((state["status"], state["next_index"]), ("aborted", 0))
+                records = self.audit()
+                self.assertFalse([r for r in records if r["event"] == "completed"])
+                pending = [r for r in records if r["event"] == "revoke_pending_inflight"][0]
+                self.assertEqual((pending["marker_error"], pending["revocation"]),
+                                 (error, "incomplete"))
+                aborted = [r for r in records if r["event"] == "aborted"][0]
+                self.assertEqual((aborted["card_id"], aborted["exit_code"],
+                                  aborted["sudoers_d_status"]), ("S6-05", 0, "CHANGED"))
+                last = records[-1]
+                self.assertEqual((last["event"], last["marker_error"], last["revocation"]),
+                                 ("revoked_after_aborted", error, "incomplete"))
+                self.assertFalse(self.artifacts & self.ops.paths, "artifacts left behind")
+
+    def test_any_entry_or_lookup_error_at_the_marker_refuses_a_new_card(self):
+        cases = tuple(kind for kind, _ in self.INVALID_MARKERS) + ("lookup_eio", "genuine")
+
+        def plant(kind):
+            if kind == "lookup_eio":
+                self.ops.marker_lookup_fault = OSError(errno.EIO, "injected")
+            elif kind == "genuine":
+                self.ops.paths.add(self.runner.marker_path)
+            else:
+                self.ops.marker_entry = kind
+        for kind in cases:
+            for when in ("before_next", "during_check"):
+                with self.subTest(kind=kind, when=when):
+                    self.setUp()
+                    if when == "before_next":
+                        plant(kind)
+                    else:
+                        self.ops.on_check = lambda kind=kind: plant(kind)
+                    rc, _ = self.capture(self.runner.cmd_next)
+                    self.assertEqual(rc, runner.EXIT_EXPIRED)
+                    self.assertEqual(self.ops.spawned, [])
+                    state = self.state()
+                    self.assertEqual((state["next_index"], state["used_nonces"]), (0, []))
+                    self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+                    self.assertFalse(self.artifacts & self.ops.paths)
+                    last = self.audit()[-1]
+                    self.assertEqual(last["event"], "refused_expired")
+                    if when == "during_check":
+                        self.assertEqual(last["refusal"], "revoked_marker")
+
+    # R5 2: a lock error is an incomplete revocation, never a refusal
+    def test_a_broken_state_directory_still_revokes_on_every_verb(self):
+        verbs = (("revoke", "revoked_by_owner"), ("timer_expire", "revoked_by_timer"),
+                 ("boot_cleanup", "revoked_on_reboot"))
+        for verb, event in verbs:
+            with self.subTest(verb=verb):
+                self.setUp()
+                self.ops.state_dir_fault = OSError(errno.ENOTDIR, "injected")
+                before = self.ops.state_bytes
+                rc, written = self.capture(getattr(self.runner, f"cmd_{verb}"))
+                self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
+                self.assert_marked_then_unlinked()
+                self.assertFalse(self.artifacts & self.ops.paths, "artifacts left behind")
+                self.assertEqual(self.ops.state_bytes, before, "state touched without the lock")
+                self.assertNotIn(self.runner.audit_path, self.ops.lines)
+                self.assertIn("marker_failed error=ENOTDIR", written)
+                self.assertIn("revoke_incomplete marker_error=ENOTDIR", written)
+                self.assertIn(f"audit_failed event={event} marker_error=ENOTDIR "
+                              "revocation=incomplete", written)
+                if verb != "boot_cleanup":
+                    self.assertIn("lock_failed error=path_walk_failed", written)
+                    self.assertIn("lock_error=path_walk_failed", written)
+
+    def test_a_lock_error_in_a_sound_state_directory_revokes_without_the_state(self):
+        exec_copy = f"{self.runner.exec_dir}/S6-05.0123.sh"
+        for verb, event in (("revoke", "revoked_by_owner"), ("timer_expire", "revoked_by_timer")):
+            for waited in (False, True):
+                if verb == "revoke" and waited:
+                    continue  # a busy lock is the owner revoke's pending path
+                with self.subTest(verb=verb, waited=waited):
+                    self.setUp()
+                    self.ops.paths.add(exec_copy)
+                    fault = OSError(errno.ELOOP, "injected")  # e.g. runner.lock planted as a symlink
+                    if waited:
+                        self.ops.lock_busy = 1
+                        self.ops.on_lock_wait = lambda fault=fault: setattr(
+                            self.ops, "lock_fault", fault)
+                    else:
+                        self.ops.lock_fault = fault
+                    before = self.ops.state_bytes
+                    rc, written = self.capture(getattr(self.runner, f"cmd_{verb}"))
+                    self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
+                    self.assert_marked_then_unlinked()
+                    self.assertFalse(self.artifacts & self.ops.paths)
+                    self.assertNotIn(exec_copy, self.ops.paths)
+                    self.assertEqual(self.ops.state_bytes, before, "state touched without the lock")
+                    last = self.audit()[-1]
+                    self.assertEqual((last["event"], last["lock_error"], last["marker_error"],
+                                      last["revocation"]),
+                                     (event, errno.errorcode[errno.ELOOP], None, "incomplete"))
+                    self.assertIn(f"lock_failed error={errno.errorcode[errno.ELOOP]}", written)
+
+    # R5 3: persistence failures never bypass the final cleanup
+    def inject_persistence_fault(self, fault):
+        if fault == "state_write":
+            def write_state(path, data):
+                raise OSError(errno.EIO, "state injected")
+            self.ops.write_state = write_state
+        else:
+            append = self.ops.append_line
+
+            def append_line(path, line):
+                if path == self.runner.audit_path:
+                    raise OSError(errno.EIO, "audit injected")
+                append(path, line)
+            self.ops.append_line = append_line
+
+    def test_stale_card_persistence_failures_never_bypass_the_final_cleanup(self):
+        verbs = (("revoke", runner.EXIT_REVOKE_INCOMPLETE, "revoked_by_owner"),
+                 ("timer_expire", runner.EXIT_REVOKE_INCOMPLETE, "aborted_mid_card"),
+                 ("next", runner.EXIT_REFUSED, "revoked_after_aborted_mid_card"))
+        for fault in ("audit", "state_write"):
+            for verb, code, event in verbs:
+                with self.subTest(fault=fault, verb=verb):
+                    self.setUp()
+                    handle = self.start_in_flight(elapsed=700)
+                    handle.runtime = 0  # its runner died and the card has exited
+                    self.ops.marker_fault = OSError(errno.EIO, "injected")
+                    self.inject_persistence_fault(fault)
+                    rc, written = self.capture(getattr(self.runner, f"cmd_{verb}"))
+                    self.assertEqual(rc, code)
+                    self.assert_marked_then_unlinked()
+                    self.assertFalse(self.artifacts & self.ops.paths, "artifacts left behind")
+                    error = f"{fault}:EIO"
+                    self.assertIn("persistence_failed event=aborted_mid_card failed_card=S6-07 "
+                                  "recovery_card=S6-14-restore-timer-prestage marker_error=EIO "
+                                  f"persistence_error={error}", written)
+                    self.assertIn("revoke_incomplete marker_error=EIO", written)
+                    if fault == "audit":
+                        self.assertIn(f"audit_failed event={event} marker_error=EIO "
+                                      f"revocation=incomplete persistence_error={error} "
+                                      "failed_card=S6-07 "
+                                      "recovery_card=S6-14-restore-timer-prestage", written)
+                    else:
+                        last = self.audit()[-1]
+                        self.assertEqual(
+                            (last["event"], last["revocation"], last["marker_error"],
+                             last["persistence_error"], last["failed_card"],
+                             last["recovery_card"]),
+                            (event, "incomplete", "EIO", error, "S6-07",
+                             "S6-14-restore-timer-prestage"))
+                        self.assertIn(self.runner.state_path, last["leftovers"])
+
+    def test_a_failed_state_write_while_aborting_still_revokes(self):
+        self.ops.check = (0, b"refuse b\n")
+        self.inject_persistence_fault("state_write")
+        rc, written = self.capture(self.runner.cmd_next)
+        self.assertEqual(rc, runner.EXIT_REFUSED)
+        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+        self.assertFalse(self.artifacts & self.ops.paths)
+        self.assertIn("persistence_failed event=aborted failed_card=S6-05 "
+                      "recovery_card=S6-10-stop-recovery", written)
+        last = self.audit()[-1]
+        self.assertEqual((last["event"], last["revocation"], last["persistence_error"]),
+                         ("revoked_after_aborted", "incomplete", "state_write:EIO"))
+
+    def test_an_unrecorded_in_flight_card_is_supervised_then_failed_closed(self):
+        self.inject_persistence_fault("state_write")
+        rc, written = self.capture(self.runner.cmd_next)
+        self.assertEqual(rc, runner.EXIT_CARD_FAILED)
+        self.assertEqual(self.ops.spawned, ["S6-05"])
+        self.assertTrue(self.ops.handles[max(self.ops.handles)].reaped, "card left unsupervised")
+        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+        self.assertFalse(self.artifacts & self.ops.paths)
+        self.assertIn("persistence_failed event=in_flight failed_card=S6-05", written)
+        aborted = [r for r in self.audit() if r["event"] == "aborted"][0]
+        self.assertEqual((aborted["exit_code"], aborted["persistence_error"]), (0, "state_write:EIO"))
+        last = self.audit()[-1]
+        self.assertEqual((last["event"], last["revocation"]), ("revoked_after_aborted", "incomplete"))
+
+    def test_an_unrecorded_completion_revokes_at_once(self):
+        append = self.ops.append_line
+
+        def append_line(path, line):
+            if path == self.runner.audit_path and '"event":"completed"' in line:
+                raise OSError(errno.EIO, "audit injected")
+            append(path, line)
+        self.ops.append_line = append_line
+        rc, written = self.capture(self.runner.cmd_next)
+        self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
+        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+        self.assertFalse(self.artifacts & self.ops.paths)
+        self.assertIn("persistence_failed event=completed failed_card=S6-05", written)
+        last = self.audit()[-1]
+        self.assertEqual((last["event"], last["failed_card"], last["persistence_error"],
+                          last["revocation"]),
+                         ("revoked_after_persistence_failure", "S6-05", "audit:EIO", "incomplete"))
+        self.assertEqual(self.state()["next_index"], 1)
 
     def test_launch_time_is_the_one_checked_after_every_other_check(self):
         expires = self.runner.plan.expires_utc_epoch
@@ -1285,16 +1567,218 @@ class PosixRunnerTests(unittest.TestCase):
         with self.assertRaises(runner.Refusal):
             ops.create_marker(marker)
 
-    def test_real_state_dir_replaced_by_a_file_still_revokes_and_reports_incomplete(self):
-        run = self.prepare({cid: "true" for cid in CARD_IDS})
-        shutil.rmtree(self.paths["state_dir"])
-        Path(self.paths["state_dir"]).write_bytes(b"")
+    def reset_root(self):
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        self.root.mkdir(mode=0o700)
+        os.chmod(self.root, 0o700)
+
+    def run_quietly(self, action):
         with mock.patch.object(runner.sys, "stderr", new=mock.MagicMock()) as err:
-            self.assertEqual(run.cmd_boot_cleanup(), runner.EXIT_REVOKE_INCOMPLETE)
-        self.assertFalse(os.path.lexists(self.paths["sudoers_path"]))
-        written = "".join(call.args[0] for call in err.write.call_args_list)
-        self.assertIn("marker_failed error=ENOTDIR", written)
-        self.assertIn("revoke_incomplete marker_error=ENOTDIR", written)
+            rc = action()
+        return rc, "".join(call.args[0] for call in err.write.call_args_list)
+
+    def assert_artifacts_removed(self):
+        for key in ("sudoers_path", "review_dir"):
+            self.assertFalse(os.path.lexists(self.paths[key]), key)
+        self.assertFalse(os.path.lexists(os.path.dirname(self.paths["runner_path"])))
+
+    def test_real_state_dir_replaced_by_a_file_still_revokes_and_reports_incomplete(self):
+        for verb in ("boot_cleanup", "revoke", "timer_expire"):
+            with self.subTest(verb=verb):
+                self.reset_root()
+                run = self.prepare({cid: "true" for cid in CARD_IDS})
+                shutil.rmtree(self.paths["state_dir"])
+                Path(self.paths["state_dir"]).write_bytes(b"")
+                rc, written = self.run_quietly(getattr(run, f"cmd_{verb}"))
+                self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
+                self.assert_artifacts_removed()
+                self.assertIn("marker_failed error=ENOTDIR", written)
+                self.assertIn("revoke_incomplete marker_error=ENOTDIR", written)
+                self.assertIn("audit_failed", written)
+                if verb != "boot_cleanup":
+                    self.assertIn("lock_failed error=path_walk_failed", written)
+                    self.assertIn("lock_error=path_walk_failed", written)
+
+    def test_a_symlinked_state_dir_is_never_followed_by_a_revoke(self):
+        for verb in ("boot_cleanup", "revoke", "timer_expire"):
+            with self.subTest(verb=verb):
+                self.reset_root()
+                run = self.prepare({cid: "true" for cid in CARD_IDS})
+                target = self.root / "elsewhere"
+                os.rename(self.paths["state_dir"], target)
+                (target / "exec").mkdir(mode=0o700)
+                (target / "exec" / "keep.sh").write_bytes(b"true\n")
+                state_before = (target / "state.json").read_bytes()
+                os.symlink(target, self.paths["state_dir"])
+                rc, written = self.run_quietly(getattr(run, f"cmd_{verb}"))
+                self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
+                self.assert_artifacts_removed()
+                self.assertTrue((target / "exec" / "keep.sh").exists(), "followed the symlink")
+                self.assertFalse(os.path.lexists(target / "expired"))
+                self.assertFalse(os.path.lexists(target / "audit.jsonl"))
+                self.assertEqual((target / "state.json").read_bytes(), state_before)
+                self.assertIn("revoke_incomplete", written)
+
+    def plant_marker(self, marker, kind):
+        """Something other than a genuine marker at `expired`."""
+        if kind == "dir":
+            os.mkdir(marker, 0o700)
+        elif kind == "symlink":
+            target = self.root / "marker-target"
+            target.write_bytes(b"")
+            os.chmod(target, 0o600)
+            os.symlink(target, marker)
+        elif kind == "loose_mode":
+            Path(marker).write_bytes(b"")
+            os.chmod(marker, 0o644)
+        elif kind == "hardlink":
+            Path(marker).write_bytes(b"")
+            os.chmod(marker, 0o600)
+            os.link(marker, self.root / "marker-second-link")
+        elif kind == "fifo":
+            os.mkfifo(marker, 0o600)
+        else:
+            raise AssertionError(kind)
+
+    def test_only_a_genuine_marker_is_valid_and_any_entry_is_present(self):
+        ops = self.Ops()
+        state = Path(self.paths["state_dir"])
+        marker = str(state / "expired")
+        self.assertEqual((ops.marker_present(marker), ops.marker_valid(marker)), (True, False))
+        self.make_private_dirs(state)
+        self.assertEqual((ops.marker_present(marker), ops.marker_valid(marker)), (False, False))
+        self.assertIs(ops.create_marker(marker), True)
+        self.assertEqual((ops.marker_present(marker), ops.marker_valid(marker)), (True, True))
+        os.unlink(marker)
+        for kind in ("dir", "symlink", "loose_mode", "hardlink", "fifo"):
+            with self.subTest(kind=kind):
+                self.plant_marker(marker, kind)
+                self.assertEqual((ops.marker_present(marker), ops.marker_valid(marker)),
+                                 (True, False))
+                with self.assertRaises((OSError, runner.Refusal)):
+                    ops.create_marker(marker)
+                self.assertFalse(ops.marker_valid(marker), "create_marker accepted it")
+                if kind == "dir":
+                    os.rmdir(marker)
+                else:
+                    os.unlink(marker)
+                if kind == "hardlink":
+                    os.unlink(self.root / "marker-second-link")
+        self.assertIs(ops.create_marker(marker), True)
+        os.chmod(state, 0o750)  # a loose state directory never vouches for its marker
+        self.assertEqual((ops.marker_present(marker), ops.marker_valid(marker)), (True, False))
+        with self.assertRaises(runner.Refusal) as caught:
+            ops.create_marker(marker)
+        self.assertEqual(caught.exception.reason, "state_dir_custody")
+        os.chmod(state, 0o700)
+        self.assertTrue(ops.marker_valid(marker))
+        target = self.root / "elsewhere"
+        os.rename(state, target)  # a symlinked state directory holding a genuine marker
+        os.symlink(target, state)
+        self.assertEqual((ops.marker_present(marker), ops.marker_valid(marker)), (True, False))
+        state.unlink()
+        state.write_bytes(b"")  # a file in place of the state directory
+        self.assertEqual((ops.marker_present(marker), ops.marker_valid(marker)), (True, False))
+
+    def test_a_marker_created_under_a_tight_umask_is_still_valid(self):
+        ops = self.Ops()
+        state = Path(self.paths["state_dir"])
+        self.make_private_dirs(state)
+        old = os.umask(0o377)
+        try:
+            self.assertIs(ops.create_marker(str(state / "expired")), True)
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.lstat(state / "expired").st_mode), 0o600)
+        self.assertTrue(ops.marker_valid(str(state / "expired")))
+
+    def test_an_invalid_marker_as_a_real_card_finishes_fails_it_closed(self):
+        """An owner revoke lands while S6-05 runs and finds something other
+        than a genuine marker at `expired`: it removes the drop-in and exits 76,
+        and the finishing card sees an unexplained change (CHANGED, aborted,
+        next_index 0, exit 71) instead of an excused `session2_grant_revoked`."""
+        for kind, error in (("dir", "EISDIR"), ("symlink", "ELOOP"),
+                            ("loose_mode", "marker_custody")):
+            with self.subTest(kind=kind):
+                self.reset_root()
+                sudoers = self.paths["sudoers_path"]
+                bodies = {cid: "true" for cid in CARD_IDS}
+                bodies["S6-05"] = (f"for i in $(seq 300); do [ -e {sudoers} ] || exit 0; "
+                                    "sleep 0.1; done")
+                run = self.prepare(bodies)
+                codes = []
+
+                def revoke_mid_card(run=run, kind=kind, codes=codes):
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        try:
+                            if json.loads(Path(run.state_path).read_text())["in_flight"]:
+                                break
+                        except (OSError, ValueError):
+                            pass
+                        time.sleep(0.05)
+                    self.plant_marker(run.marker_path, kind)
+                    codes.append(run.cmd_revoke())  # `next` holds the lock: the pending path
+                revoker = threading.Thread(target=revoke_mid_card)
+                with mock.patch.object(runner.sys, "stderr", new=mock.MagicMock()):
+                    revoker.start()
+                    try:
+                        rc = run.cmd_next()
+                    finally:
+                        revoker.join(30)
+                self.assertEqual(rc, runner.EXIT_CARD_FAILED)
+                self.assertEqual(codes, [runner.EXIT_REVOKE_INCOMPLETE])
+                self.assert_artifacts_removed()
+                state = json.loads(Path(run.state_path).read_text())
+                self.assertEqual((state["status"], state["next_index"]), ("aborted", 0))
+                audit = [json.loads(line) for line in Path(run.audit_path).read_text().splitlines()]
+                self.assertFalse([r for r in audit if r.get("event") == "completed"])
+                pending = [r for r in audit if r.get("event") == "revoke_pending_inflight"][0]
+                self.assertEqual((pending["marker_error"], pending["revocation"]),
+                                 (error, "incomplete"))
+                aborted = [r for r in audit if r.get("event") == "aborted"][0]
+                self.assertEqual((aborted["card_id"], aborted["exit_code"],
+                                  aborted["sudoers_d_status"]), ("S6-05", 0, "CHANGED"))
+                self.assertEqual((audit[-1]["event"], audit[-1]["revocation"]),
+                                 ("revoked_after_aborted", "incomplete"))
+
+    def test_real_stale_card_persistence_failures_never_bypass_the_cleanup(self):
+        """A stale in-flight card, a failed marker (a directory at `expired`)
+        and a failed audit append (a directory at audit.jsonl) or state write."""
+        for fault, error in (("audit", "audit:EISDIR"), ("state_write", "state_write:EIO")):
+            for verb, code in (("revoke", runner.EXIT_REVOKE_INCOMPLETE),
+                               ("timer_expire", runner.EXIT_REVOKE_INCOMPLETE),
+                               ("next", runner.EXIT_REFUSED)):
+                with self.subTest(fault=fault, verb=verb):
+                    self.reset_root()
+                    run = self.prepare({cid: "true" for cid in CARD_IDS})
+                    gone = subprocess.Popen(["/usr/bin/true"])
+                    gone.wait()  # a reaped child: the card's group no longer exists
+                    state = json.loads(Path(run.state_path).read_text())
+                    state["in_flight"] = {"card_id": "S6-05", "child_pid": gone.pid,
+                                          "child_pgid": gone.pid, "child_starttime_ticks": 1,
+                                          "started_monotonic_s": time.monotonic() - 10,
+                                          "max_runtime_seconds": 600,
+                                          "recovery_card": "S6-10-stop-recovery"}
+                    run.ops.write_state(run.state_path, runner.encode_state(state))
+                    os.mkdir(run.marker_path, 0o700)
+                    if fault == "audit":
+                        os.mkdir(run.audit_path, 0o700)
+                        broken = contextlib.nullcontext()
+                    else:
+                        broken = mock.patch.object(run.ops, "write_state",
+                                                   side_effect=OSError(errno.EIO, "injected"))
+                    with broken:
+                        rc, written = self.run_quietly(getattr(run, f"cmd_{verb}"))
+                    self.assertEqual(rc, code)
+                    self.assert_artifacts_removed()
+                    self.assertIn("persistence_failed event=aborted_mid_card failed_card=S6-05 "
+                                  "recovery_card=S6-10-stop-recovery marker_error=EISDIR "
+                                  f"persistence_error={error}", written)
+                    self.assertIn("revoke_incomplete marker_error=EISDIR", written)
+                    self.assertIn(f"persistence_error={error} failed_card=S6-05 "
+                                  "recovery_card=S6-10-stop-recovery", written)
 
     def test_proc_stat_reads_this_process(self):
         st = runner.PosixOps().proc_stat(os.getpid())

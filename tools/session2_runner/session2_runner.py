@@ -127,8 +127,10 @@ def sudoers_delta(before, after, grant_name, grant_sha256, grant_revoked):
     """Classify a card's /etc/sudoers.d before/after snapshots.
 
     Any change refuses, except one: once the grant was revoked during the card
-    (expiry marker present), the single Session 2 drop-in with the pinned
-    digest may be gone. Every other line must still be identical.
+    (`grant_revoked`: a genuinely valid revoke marker, see `marker_valid`), the
+    single Session 2 drop-in with the pinned digest may be gone. Every other
+    line must still be identical. A directory, symlink or loose file at the
+    marker path, or a failed lookup, never excuses the removal.
     """
     if after == before:
         return "unchanged"
@@ -210,6 +212,24 @@ def _say(text, stream=None):
         pass
 
 
+def error_name(exc):
+    """A short name for a host error: the errno name or the Refusal reason."""
+    if isinstance(exc, Refusal):
+        return exc.reason
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return errno.errorcode.get(exc.errno, f"errno{exc.errno}")
+    return type(exc).__name__
+
+
+def _fields(record, keys):
+    return " ".join(f"{key}={record[key]}" for key in keys if key in record)
+
+
+# what a failed audit write still puts on stderr
+SAY_KEYS = ("event", "marker_error", "revocation", "lock_error", "persistence_error",
+            "failed_card", "recovery_card", "sudoers_absent", "leftovers")
+
+
 def marker_error(ops, path):
     """Write the revoke marker. Returns None when it was written or the state
     directory is genuinely absent (create_marker returned without raising),
@@ -217,10 +237,8 @@ def marker_error(ops, path):
     ENOENT from anywhere but the state-directory lookup arrives as a Refusal."""
     try:
         ops.create_marker(path)
-    except OSError as exc:
-        error = errno.errorcode.get(exc.errno, f"errno{exc.errno}")
-    except Refusal as exc:
-        error = exc.reason
+    except (OSError, Refusal) as exc:
+        error = error_name(exc)
     else:
         return None
     _say(f"marker_failed error={error}: removing the drop-in anyway (fail closed)")
@@ -246,6 +264,7 @@ class PosixOps:
         if fcntl is None or not getattr(os, "O_NOFOLLOW", 0):
             raise Refusal(EXIT_REFUSED, "posix_required")
         self.trusted = {0, os.geteuid()}
+        self.trusted_gids = {0, os.getegid()}
 
     # time and identity
     def now(self):
@@ -369,15 +388,72 @@ class PosixOps:
         finally:
             os.close(fd)
 
-    def exists(self, path):
-        return os.path.lexists(path)
+    # the revoke marker: <state_dir>/expired
+    def _state_dir_ok(self, st):
+        """The state directory itself: a directory with the trusted owner and
+        group and mode exactly 0700 (what the units' marker step requires)."""
+        return (stat.S_ISDIR(st.st_mode) and st.st_uid in self.trusted
+                and st.st_gid in self.trusted_gids and stat.S_IMODE(st.st_mode) == 0o700)
+
+    def _marker_ok(self, st):
+        """A genuine marker: one regular file, trusted owner and group, 0600."""
+        return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid in self.trusted
+                and st.st_gid in self.trusted_gids and stat.S_IMODE(st.st_mode) == 0o600)
+
+    def marker_present(self, path):
+        """For refusing to start a card: False only when the trusted state
+        directory verifiably holds no `expired` entry (ENOENT). Any entry, of
+        any type, and any walk or lookup error (ENOTDIR, ELOOP, EIO, custody)
+        count as present, so a corrupted marker never lets a card start."""
+        try:
+            parent, name = self._parent(path, self.trusted)
+        except (OSError, Refusal):
+            return True
+        try:
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        finally:
+            os.close(parent)
+        return True
+
+    def marker_valid(self, path):
+        """For excusing the drop-in's removal after a finishing card: True only
+        when a genuine marker exists. The state directory is reached without
+        following a symlink and must pass `_state_dir_ok`; `expired` is opened
+        with O_NOFOLLOW|O_NONBLOCK and must pass `_marker_ok` on its descriptor.
+        A directory, symlink, FIFO, loose or foreign file, extra hard link,
+        missing entry or any lookup error returns False."""
+        try:
+            parent, name = self._parent(path, self.trusted)
+        except (OSError, Refusal):
+            return False
+        try:
+            if not self._state_dir_ok(os.fstat(parent)):
+                return False
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                         | os.O_NOCTTY, dir_fd=parent)
+        except OSError:
+            return False
+        finally:
+            os.close(parent)
+        try:
+            return self._marker_ok(os.fstat(fd))
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
 
     def create_marker(self, path):
         """Write and sync `<state_dir>/expired`. Returns True once written and
         False only when the state directory is genuinely absent: ENOENT while
         looking up the state directory or one of its parents. Every other
         lookup, custody, open, write or sync error raises OSError or Refusal,
-        including ENOENT on the marker itself."""
+        including ENOENT on the marker itself. What it leaves behind always
+        passes `marker_valid`: an existing entry that would not (a directory,
+        symlink, loose or foreign file) raises instead of counting as written."""
         parts = path.split("/")
         if parts[0] != "" or len(parts) < 3 or any(p in ("", ".", "..") for p in parts[1:]):
             raise Refusal(EXIT_REFUSED, "unsafe_path")
@@ -393,21 +469,58 @@ class PosixOps:
                 os.close(fd)
                 fd = nfd
                 self._check_dir(fd, self.trusted)
+            if not self._state_dir_ok(os.fstat(fd)):
+                raise Refusal(EXIT_REFUSED, "state_dir_custody")
+            flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY | os.O_NONBLOCK
+            created = True
             try:
-                marker = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-                                 | os.O_NOCTTY | os.O_NONBLOCK, 0o600, dir_fd=fd)
+                marker = os.open(parts[-1], flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            except FileExistsError:  # reuse only an entry that is already a genuine marker
+                created = False
+                try:
+                    marker = os.open(parts[-1], flags, dir_fd=fd)
+                except FileNotFoundError:
+                    raise Refusal(EXIT_REFUSED, "marker_create_enoent") from None
             except FileNotFoundError:
                 raise Refusal(EXIT_REFUSED, "marker_create_enoent") from None
             try:
-                st = os.fstat(marker)
-                if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
-                        or st.st_uid not in self.trusted):
+                if created:
+                    os.fchmod(marker, 0o600)  # a restrictive umask must not leave it 0400
+                if not self._marker_ok(os.fstat(marker)):
                     raise Refusal(EXIT_REFUSED, "marker_custody")
                 os.fsync(marker)
             finally:
                 os.close(marker)
             os.fsync(fd)
             return True
+        finally:
+            os.close(fd)
+
+    def dir_status(self, path):
+        """`ok` when every component of `path` is a trusted directory reached
+        without following a symlink, `absent` when one is missing, otherwise
+        `unsafe` (a file, symlink, loose directory or lookup error)."""
+        parts = path.split("/")
+        if parts[0] != "" or any(p in ("", ".", "..") for p in parts[1:]):
+            return "unsafe"
+        try:
+            fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return "unsafe"
+        try:
+            self._check_dir(fd, self.trusted)
+            for part in parts[1:]:
+                try:
+                    nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  dir_fd=fd)
+                except FileNotFoundError:
+                    return "absent"
+                os.close(fd)
+                fd = nfd
+                self._check_dir(fd, self.trusted)
+            return "ok"
+        except (OSError, Refusal):
+            return "unsafe"
         finally:
             os.close(fd)
 
@@ -666,9 +779,17 @@ class Runner:
                  f"{PERSISTENT_UNIT_DIR}/{BOOT_UNIT}", f"{BOOT_WANTS_DIR}/{BOOT_UNIT}")
         leftovers = [path for path in units if not ops.unlink(path)]
         ops.systemctl("daemon-reload")
-        for path in (self.libexec_dir, self.plan.review_dir, self.exec_dir):
+        for path in (self.libexec_dir, self.plan.review_dir):
             if not ops.remove_tree(path):
                 leftovers.append(path)
+        # the exec copies live under the state directory: never follow an
+        # unsafe one (a symlink, file or loose directory) to remove them
+        state_dir = ops.dir_status(self.plan.state_dir)
+        if state_dir == "ok":
+            if not ops.remove_tree(self.exec_dir):
+                leftovers.append(self.exec_dir)
+        elif state_dir != "absent":
+            leftovers.append(self.exec_dir)
         return leftovers
 
     def mark_revoked(self):
@@ -685,16 +806,43 @@ class Runner:
         try:
             self.audit(record)
         except (OSError, Refusal) as exc:
-            _say(f"audit_failed event={record.get('event')} "
-                 f"marker_error={record.get('marker_error')}: {exc}")
+            shown = dict(record, marker_error=record.get("marker_error"))
+            _say(f"audit_failed {_fields(shown, SAY_KEYS)}: {exc}")
 
-    def revoke(self, state, event, extra=None, prior_marker_error=None):
+    def _persist(self, state, record):
+        """Save the state, then audit `record`, before the revocation that
+        follows. Neither failure may stop that revocation: the error comes back
+        for the final record (making it incomplete) and goes to stderr at once
+        with the failed and recovery cards. Returns None or the error text."""
+        errors = []
+        try:
+            self.save_state(state)
+        except (OSError, Refusal) as exc:
+            errors.append(f"state_write:{error_name(exc)}")
+            record = dict(record, persistence_error=errors[0])
+        try:
+            self.audit(record)
+        except (OSError, Refusal) as exc:
+            errors.append(f"audit:{error_name(exc)}")
+        if not errors:
+            return None
+        error = ",".join(errors)
+        _say(f"persistence_failed event={record.get('event')} "
+             f"failed_card={record.get('failed_card', record.get('card_id'))} "
+             f"recovery_card={record.get('recovery_card')} "
+             f"marker_error={record.get('marker_error')} persistence_error={error}")
+        return error
+
+    def revoke(self, state, event, extra=None, prior_marker_error=None, failures=None):
         """Remove the grant first, then every runner artifact. Idempotent.
 
         Returns False (an incomplete revocation) when the drop-in or an
-        artifact remains, visudo fails, or the revoke marker could not be
-        written now or earlier in this command (`prior_marker_error`)."""
+        artifact remains, visudo fails, the revoke marker could not be
+        written now or earlier in this command (`prior_marker_error`), or a
+        caller reports another failure (`failures`: lock or persistence
+        errors, recorded as given)."""
         ops = self.ops
+        failures = {key: value for key, value in (failures or {}).items() if value is not None}
         marker_err = self.mark_revoked() or prior_marker_error
         sudoers_absent = ops.unlink(self.plan.sudoers_path)
         visudo_rc = ops.visudo_check()
@@ -710,31 +858,39 @@ class Runner:
                 self.save_state(state)
             except (OSError, Refusal):
                 leftovers.append(self.state_path)
-        ok = sudoers_absent and visudo_rc == 0 and not leftovers and marker_err is None
+        ok = (sudoers_absent and visudo_rc == 0 and not leftovers and marker_err is None
+              and not failures)
         record = {"card_id": schema.REVOKE_CARD, "event": event, "sudoers_absent": sudoers_absent,
                   "visudo_rc": visudo_rc, "leftovers": leftovers, "finished_utc": ops.now()}
         record.update(extra or {})
+        record.update(failures)
         record.update(marker_error=marker_err, revocation="complete" if ok else "incomplete")
-        if marker_err is not None:
-            _say(f"revoke_incomplete marker_error={marker_err} sudoers_absent={sudoers_absent}")
+        if not ok:
+            _say(f"revoke_incomplete marker_error={marker_err} sudoers_absent={sudoers_absent} "
+                 + _fields(record, ("event", "lock_error", "persistence_error", "failed_card",
+                                    "recovery_card", "visudo_rc", "leftovers")))
         self._audit_or_say(record)
         return ok
 
-    def _abort(self, state, status, record, code):
+    def _abort(self, state, status, record, code, failure=None):
         state["in_flight"] = None
         state["status"] = status
         state["history"].append({"card_id": record["card_id"], "event": status,
                                  "exit_code": record.get("exit_code"), "utc": self.ops.now()})
-        self.save_state(state)
-        self.audit(dict(record, event=status))
+        error = self._persist(state, dict(record, event=status))
+        errors = ",".join(e for e in (failure, error) if e) or None
         self.revoke(state, f"revoked_after_{status}",
-                    {"failed_card": record["card_id"], "recovery_card": record.get("recovery_card")})
+                    {"failed_card": record["card_id"], "recovery_card": record.get("recovery_card")},
+                    failures={"persistence_error": errors})
         return code
 
     def settle_stale_in_flight(self, state, context):
         """A card recorded in flight whose runner is gone (or a timer/revoke that
         finds one). Remove the grant, let the card run to its own limit, then
-        stop its verified group and record aborted_mid_card. Returns the record."""
+        stop its verified group and record aborted_mid_card. Returns the record;
+        its `persistence_error` (a failed state write or audit, already on
+        stderr with the failed and recovery cards) never stops the caller's
+        final revocation, which reports it as incomplete."""
         ops = self.ops
         inflight = state["in_flight"]
         marker_err = self.mark_revoked()
@@ -758,8 +914,7 @@ class Runner:
         state["status"] = "aborted_mid_card"
         state["history"].append({"card_id": record["card_id"], "event": "aborted_mid_card",
                                  "exit_code": None, "utc": ops.now()})
-        self.save_state(state)
-        self.audit(dict(record, event="aborted_mid_card"))
+        record["persistence_error"] = self._persist(state, dict(record, event="aborted_mid_card"))
         return record
 
     def start_refusal(self, state, snapshot):
@@ -770,7 +925,7 @@ class Runner:
         /etc/sudoers.d snapshot, and that one checked value is the start time.
         """
         ops, plan = self.ops, self.plan
-        if ops.exists(self.marker_path):
+        if ops.marker_present(self.marker_path):
             return "revoked_marker", None
         if state["expired"] or state["status"] != "active":
             return "state_expired", None
@@ -782,7 +937,7 @@ class Runner:
         if not grant_in_snapshot(snapshot, os.path.basename(plan.sudoers_path),
                                  state["grant_sha256"], self.grant_owner):
             return "grant_missing", None
-        if ops.exists(self.marker_path):
+        if ops.marker_present(self.marker_path):
             return "revoked_marker", None
         launch_utc = ops.now()
         if launch_utc > plan.expires_utc_epoch:
@@ -812,9 +967,10 @@ class Runner:
             record = self.settle_stale_in_flight(state, "next")
             self.revoke(state, "revoked_after_aborted_mid_card",
                         {"failed_card": record["card_id"], "recovery_card": record["recovery_card"]},
-                        prior_marker_error=record["marker_error"])
+                        prior_marker_error=record["marker_error"],
+                        failures={"persistence_error": record["persistence_error"]})
             return EXIT_REFUSED
-        if (state["expired"] or ops.exists(self.marker_path) or ops.boot_id() != plan.boot_id
+        if (state["expired"] or ops.marker_present(self.marker_path) or ops.boot_id() != plan.boot_id
                 or ops.now() > plan.expires_utc_epoch):
             self.revoke(state, "refused_expired")
             return EXIT_EXPIRED
@@ -871,7 +1027,13 @@ class Runner:
                     "max_runtime_seconds": card.max_runtime_seconds,
                     "recovery_card": card.recovery_card}
         state["in_flight"] = inflight
-        self.save_state(state)
+        inflight_error = None
+        try:
+            self.save_state(state)
+        except (OSError, Refusal) as exc:  # still supervise the card, then fail it closed
+            inflight_error = f"state_write:{error_name(exc)}"
+            _say(f"persistence_failed event=in_flight failed_card={card.id} "
+                 f"recovery_card={card.recovery_card} persistence_error={inflight_error}")
 
         timed_out = False
         while True:
@@ -889,24 +1051,31 @@ class Runner:
             ops.sleep(POLL_SECONDS)
         sudoers_status = sudoers_delta(before, ops.sudoers_snapshot(self.sudoers_dir),
                                        os.path.basename(plan.sudoers_path), state["grant_sha256"],
-                                       ops.exists(self.marker_path))
+                                       ops.marker_valid(self.marker_path))
         ops.remove_tree(copy)
         record = dict(base, started_utc=started_utc, finished_utc=ops.now(), exit_code=rc,
                       output_log=log_path,
                       sudoers_d_status=sudoers_status, elapsed_seconds=round(elapsed, 3),
                       max_runtime_seconds=card.max_runtime_seconds)
+        if inflight_error:
+            record["persistence_error"] = inflight_error
         if timed_out:
-            return self._abort(state, "aborted_mid_card", record, EXIT_TIMEOUT)
-        if rc != 0 or sudoers_status not in ("unchanged", "session2_grant_revoked"):
-            return self._abort(state, "aborted", record, EXIT_CARD_FAILED)
+            return self._abort(state, "aborted_mid_card", record, EXIT_TIMEOUT, inflight_error)
+        if (rc != 0 or sudoers_status not in ("unchanged", "session2_grant_revoked")
+                or inflight_error):
+            return self._abort(state, "aborted", record, EXIT_CARD_FAILED, inflight_error)
 
         state["in_flight"] = None
         state["next_index"] = index + 1
         state["history"].append({"card_id": card.id, "event": "completed", "exit_code": 0,
                                  "utc": ops.now()})
-        self.save_state(state)
-        self.audit(dict(record, event="completed"))
-        if ops.exists(self.marker_path):
+        error = self._persist(state, dict(record, event="completed"))
+        if error is not None:  # the continuation prefix cannot be recorded: fail closed
+            self.revoke(state, "revoked_after_persistence_failure",
+                        {"failed_card": card.id, "recovery_card": card.recovery_card,
+                         "card_exit_code": 0}, failures={"persistence_error": error})
+            return EXIT_REVOKE_INCOMPLETE
+        if ops.marker_present(self.marker_path):
             self.revoke(state, "revoked_after_inflight_finish")
             return EXIT_EXPIRED
         if state["next_index"] == len(plan.cards):
@@ -919,7 +1088,10 @@ class Runner:
         ops = self.ops
         marker_err = self.mark_revoked()
         ops.unlink(self.plan.sudoers_path)
-        lock = ops.try_lock(self.lock_path)
+        try:
+            lock = ops.try_lock(self.lock_path)
+        except (OSError, Refusal) as exc:
+            return self._revoke_unlocked("revoked_by_owner", marker_err, exc)
         if lock is None:
             record = {"card_id": schema.REVOKE_CARD, "event": "revoke_pending_inflight",
                       "marker_error": marker_err}
@@ -936,10 +1108,27 @@ class Runner:
                 record = self.settle_stale_in_flight(state, "revoke")
                 extra = {"failed_card": record["card_id"], "recovery_card": record["recovery_card"]}
                 marker_err = marker_err or record["marker_error"]
-            ok = self.revoke(state, "revoked_by_owner", extra, prior_marker_error=marker_err)
+                failures = {"persistence_error": record["persistence_error"]}
+            else:
+                failures = None
+            ok = self.revoke(state, "revoked_by_owner", extra, prior_marker_error=marker_err,
+                             failures=failures)
             return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
         finally:
             ops.release_lock(lock)
+
+    def _revoke_unlocked(self, event, marker_err, exc, extra=None):
+        """The lock cannot be taken (a broken state directory, a planted lock
+        file): its error is not a busy runner. The drop-in is already gone.
+        Without the lock the state is never read or written, but every other
+        artifact is still removed (exec copies only through a safe state
+        directory), and the result is an incomplete revocation, on the audit
+        log or, if that write fails too, on stderr."""
+        lock_error = error_name(exc)
+        _say(f"lock_failed error={lock_error}: revoking without the lock")
+        self.revoke(None, event, extra, prior_marker_error=marker_err,
+                    failures={"lock_error": lock_error})
+        return EXIT_REVOKE_INCOMPLETE
 
     def _state_or_none(self):
         try:
@@ -958,40 +1147,52 @@ class Runner:
                             "visudo_rc": visudo_rc, "marker_error": marker_err})
         waited, killed, card = False, None, None
         while True:
-            lock = ops.try_lock(self.lock_path)
+            try:
+                lock = ops.try_lock(self.lock_path)
+            except (OSError, Refusal) as exc:
+                return self._revoke_unlocked(
+                    "aborted_mid_card" if killed is not None else "revoked_by_timer", marker_err,
+                    exc, self._card_extra(card, killed))
             if lock is not None:
                 break
             waited = True
             state = self._state_or_none()
             inflight = state and state["in_flight"]
-            if inflight and killed is None and (
-                    ops.monotonic() - inflight["started_monotonic_s"]
-                    > inflight["max_runtime_seconds"]):
+            started = inflight.get("started_monotonic_s") if inflight else None
+            limit = inflight.get("max_runtime_seconds") if inflight else None
+            if (killed is None and isinstance(started, (int, float)) and isinstance(limit, int)
+                    and ops.monotonic() - started > limit):
                 killed = terminate_verified_group(ops, inflight)
                 card = inflight
             ops.sleep(1)
         try:
             state = self._state_or_none()
+            failures = None
             if state is not None and state["in_flight"] is not None:
                 # its runner died: the card may still be live, so settle it first
                 card = dict(state["in_flight"])
                 settled = self.settle_stale_in_flight(state, "timer_expire")
                 killed = settled["signal"]
                 marker_err = marker_err or settled["marker_error"]
+                failures = {"persistence_error": settled["persistence_error"]}
             if killed is not None:
                 event = "aborted_mid_card"
             elif waited:
                 event = "revoked_by_timer_after_inflight_finish"
             else:
                 event = "revoked_by_timer"
-            extra = {}
-            if card is not None:
-                extra = {"failed_card": card["card_id"], "recovery_card": card["recovery_card"],
-                         "max_runtime_seconds": card["max_runtime_seconds"], "signal": killed}
-            ok = self.revoke(state, event, extra, prior_marker_error=marker_err)
+            ok = self.revoke(state, event, self._card_extra(card, killed),
+                             prior_marker_error=marker_err, failures=failures)
             return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
         finally:
             ops.release_lock(lock)
+
+    @staticmethod
+    def _card_extra(card, killed):
+        if card is None:
+            return {}
+        return {"failed_card": card.get("card_id"), "recovery_card": card.get("recovery_card"),
+                "max_runtime_seconds": card.get("max_runtime_seconds"), "signal": killed}
 
     def cmd_boot_cleanup(self):
         ops = self.ops
@@ -1006,8 +1207,8 @@ class Runner:
             extra = {}
             if state is not None and state["in_flight"]:
                 inflight = state["in_flight"]
-                extra = {"failed_card": inflight["card_id"],
-                         "recovery_card": inflight["recovery_card"]}
+                extra = {"failed_card": inflight.get("card_id"),
+                         "recovery_card": inflight.get("recovery_card")}
                 state["in_flight"] = None
                 state["status"] = "aborted_mid_card"
             ok = self.revoke(state, "revoked_on_reboot", extra, prior_marker_error=marker_err)
