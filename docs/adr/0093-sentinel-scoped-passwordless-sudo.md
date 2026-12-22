@@ -204,7 +204,10 @@ interpreter line, executed by descriptor.
    from `S6-05` to `S6-14-restore-timer`. Session 1 stays one Path A card per step.
 2. **Time and boot.** The grant lives at most 4 hours and only on the boot it was
    installed on. A monotonic timer, the wrapper's own expiry and boot checks, and
-   a boot cleanup unit each remove it independently.
+   a boot cleanup unit each remove it independently. The 4-hour deadline governs
+   **starting** a card: after it, no card starts. A card already running is
+   governed by its own `max_runtime_seconds`, the limit for **finishing**; it is
+   never killed at the 4-hour deadline itself.
 3. **Exact commands.** Two `sha256:`-pinned commands with fixed verbs. There is
    no shell, no interpreter, no wildcard, no free argument and no general
    `NOPASSWD`. `sudo -n -k -- /usr/bin/true` must still refuse.
@@ -215,7 +218,10 @@ interpreter line, executed by descriptor.
 5. **Fail closed, fully audited.** Each card is rendered, independently reviewed
    and hash-pinned before the install card opens. A refusal, a non-zero exit, a
    runtime overrun, a change to `/etc/sudoers.d`, expiry or a reboot aborts the
-   session and revokes the grant. Every step writes a root-owned audit line.
+   session and revokes the grant. The one excused change to `/etc/sudoers.d` is
+   the removal of exactly the pinned `arxcovo-session2` entry after expiry or
+   revocation, which a card in flight may observe. Every step writes a root-owned
+   audit line.
 
 ### Mechanism
 
@@ -236,17 +242,37 @@ interpreter line, executed by descriptor.
   `bash -n` and, as the owner, the card's `--check`, which must exit `0` with no
   `refuse` line. It records the in-flight card (PID, process group, `/proc`
   start time, monotonic start, limit, recovery card) before it waits.
-- **Timeouts.** After `max_runtime_seconds` it sends `SIGTERM`, then after 5 s
-  `SIGKILL`, to the recorded process group, and only while the leader's `/proc`
-  start time still matches.
-- **Expiry while a card runs.** The timer removes the drop-in immediately and
-  marks the state expired, so no new card can start. It does not kill the
-  running card at expiry. It waits until the card finishes or exceeds its own
-  limit, and only then signals it. Then it cleans up.
+- **Timeouts.** After `max_runtime_seconds` it sends `SIGTERM` to the recorded
+  process group and waits the full 5 s grace while any non-zombie member of the
+  group is alive, even after the leader exits, then sends `SIGKILL`. It signals
+  only a verified group: the leader's `/proc` start time and process group still
+  match, or the leader is gone and members of its group remain (Linux never
+  reuses a PID that is still a process group ID).
+- **Expiry while a card runs.** The timer marks the state expired before it
+  removes the drop-in, so no new card can start. It does not kill the running
+  card at the 4-hour deadline. It waits until the card finishes or exceeds its
+  own `max_runtime_seconds`, and only then signals it. A card that finishes
+  successfully after the removal still counts as completed (`sudoers_d_status`
+  `session2_grant_revoked`). Then it cleans up.
+- **Dropped caller.** `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM` while a
+  card runs, and the card's output goes to a root-only log under the state
+  directory, never to the caller's terminal. If `next` dies anyway, the next
+  `next`, the timer or `revoke` finds the stale in-flight record, removes the
+  grant, lets the card run to its limit, stops its verified group, records
+  `aborted_mid_card` with the failed and recovery cards, and revokes.
+- **Continuation.** After a stop, a new plan may carry a validated
+  `continuation` block: the earlier plan's digest, its audit digest, its full
+  card list and the completed cards, which must be an exact prefix of it. The
+  new `cards` must be exactly the remaining suffix. Such a plan needs its own new
+  install card. That card moves the earlier state and logs into a new root-only
+  timestamped archive with a digest manifest; it never overwrites evidence and
+  refuses while a grant or an in-flight card remains.
 - **Units.** `step6-session2-revoke.timer` and `.service` live in
   `/run/systemd/system`. `step6-session2-boot-cleanup.service` lives in
-  `/etc/systemd/system`, with `WantedBy=local-fs.target` and
-  `ConditionPathExists=/etc/sudoers.d/arxcovo-session2`. No name starts with
+  `/etc/systemd/system`, with `WantedBy=local-fs.target` and trigger
+  conditions (`ConditionPathExists=|…`) on the drop-in, the runner directory and
+  the runner's review and exec directories, so it also cleans up after a reboot
+  that happened once the drop-in alone was already gone. No name starts with
   `arxcovo-` or `arxd`, so none matches the `arxd`, S6-07 or S6-14 unit checks.
 
 ### Threat model

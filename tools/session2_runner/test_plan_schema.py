@@ -1,6 +1,7 @@
 """Plan schema, sudoers literal and issued-card diff tests (offline, any OS)."""
 
 import copy
+import datetime
 import hashlib
 import json
 import unittest
@@ -32,6 +33,19 @@ def issue(review, nonce, issued_at=NOW):
 
 def nonce(n):
     return f"{n:064x}"
+
+
+def ts(epoch):
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+FULL_ORDER = ("S6-05", "S6-06", "S6-07", "S6-08", "S6-09", "S6-10", "S6-11", "S6-12",
+              "S6-13", "S6-14", "S6-14-restore-timer")
+
+
+def continuation(completed, prior=FULL_ORDER):
+    return {"prior_plan_sha256": "e1" * 32, "prior_audit_sha256": "e2" * 32,
+            "prior_plan_cards": list(prior), "completed_cards": list(completed)}
 
 
 def make_plan(card_ids=CARD_IDS, paths=None, **overrides):
@@ -170,6 +184,45 @@ class PlanTests(unittest.TestCase):
         self.assert_refused(make_plan(issued_dir="/var/lib/arxcovo-session2/issued"))
         self.assert_refused(make_plan(bundle_dir="/var/lib"))
 
+    def test_continuation_runs_exactly_the_remaining_suffix(self):
+        for done in (1, 2, 6, len(FULL_ORDER) - 1):
+            plan = make_plan(card_ids=FULL_ORDER[done:],
+                             continuation=continuation(FULL_ORDER[:done]))
+            loaded = schema.load_plan(encode(plan))
+            self.assertEqual([c.id for c in loaded.cards], list(FULL_ORDER[done:]))
+            self.assertEqual(loaded.continuation[1], FULL_ORDER[:done])
+        lone = schema.load_plan(encode(make_plan(card_ids=("S6-14-restore-timer",),
+                                                 continuation=continuation(FULL_ORDER[:-1]))))
+        self.assertEqual([c.id for c in lone.cards], ["S6-14-restore-timer"])
+
+    def test_continuation_refuses_gaps_replays_and_arbitrary_starts(self):
+        bad = (
+            (FULL_ORDER[3:], FULL_ORDER[:2]),             # gap: S6-07 skipped
+            (FULL_ORDER[1:], FULL_ORDER[:2]),             # replays S6-06
+            (FULL_ORDER[2:-1], FULL_ORDER[:2]),           # does not end at the last card
+            (FULL_ORDER[2:], ("S6-05", "S6-07")),         # completed is not a prefix
+            (FULL_ORDER[2:], ()),                         # empty completed
+            (FULL_ORDER, ()),                             # full replay
+            (("S6-14-restore-timer",), FULL_ORDER),       # everything already done
+            (FULL_ORDER[2:], FULL_ORDER[:2] + ("S6-07",)),
+        )
+        for cards, completed in bad:
+            self.assert_refused(make_plan(card_ids=cards, continuation=continuation(completed)))
+        for prior in (FULL_ORDER[1:], FULL_ORDER[:-1], FULL_ORDER + ("S6-07",),
+                      ("S6-05", "S6-10-stop-recovery", "S6-14-restore-timer"),
+                      ("S6-05", "S6-04", "S6-14-restore-timer")):
+            self.assert_refused(make_plan(card_ids=prior[-1:],
+                                          continuation=continuation(prior[:-1], prior)))
+        for mutate in (lambda c: c.update(prior_audit_sha256="x"), lambda c: c.pop("prior_plan_sha256"),
+                       lambda c: c.update(extra=1), lambda c: c.update(completed_cards="S6-05")):
+            block = continuation(FULL_ORDER[:2])
+            mutate(block)
+            self.assert_refused(make_plan(card_ids=FULL_ORDER[2:], continuation=block))
+        self.assert_refused(make_plan(card_ids=FULL_ORDER[2:], continuation=None))
+        # without a continuation a plan still starts at S6-05 with at least two cards
+        self.assert_refused(make_plan(card_ids=FULL_ORDER[2:]))
+        self.assert_refused(make_plan(card_ids=("S6-14-restore-timer",)))
+
     def test_non_production_paths_for_tests_only(self):
         paths = {key: "/tmp/s2" + value for key, value in schema.PRODUCTION_PATHS.items()}
         plan = make_plan(paths=paths)
@@ -228,19 +281,52 @@ class IssuedCardTests(unittest.TestCase):
             schema.Substitution("CARD_NONCE_HEX", "hex64"), schema.Substitution("TX", "uuid"),
             schema.Substitution("AT", "utc_ts"), schema.Substitution("N", "uint")))
         review = b"CARD_NONCE_HEX=\nTX=\nAT=\nN=\n"
+        fresh = ts(NOW)
 
         def issued(tx, at, n):
             return f"CARD_NONCE_HEX={nonce(2)}\nTX={tx}\nAT={at}\nN={n}\n".encode()
 
-        ok = issued("01234567-89ab-cdef-0123-456789abcdef", "2026-12-21T10:00:00Z", "0")
+        ok = issued("01234567-89ab-cdef-0123-456789abcdef", fresh, "0")
         self.assertEqual(schema.check_issued_card(review, ok, card, NOW, set())["N"], "0")
-        for bad in (issued("01234567-89AB-cdef-0123-456789abcdef", "2026-12-21T10:00:00Z", "1"),
+        for bad in (issued("01234567-89AB-cdef-0123-456789abcdef", fresh, "1"),
                     issued("01234567-89ab-cdef-0123-456789abcdef", "2026-02-30T10:00:00Z", "1"),
-                    issued("01234567-89ab-cdef-0123-456789abcdef", "2026-12-21 10:00:00Z", "1"),
-                    issued("01234567-89ab-cdef-0123-456789abcdef", "2026-12-21T10:00:00Z", "01"),
-                    issued("01234567-89ab-cdef-0123-456789abcdef", "2026-12-21T10:00:00Z", "-1")):
+                    issued("01234567-89ab-cdef-0123-456789abcdef", fresh.replace("T", " "), "1"),
+                    issued("01234567-89ab-cdef-0123-456789abcdef", fresh, "01"),
+                    issued("01234567-89ab-cdef-0123-456789abcdef", fresh, "-1")):
             with self.assertRaises(schema.PlanError):
                 schema.check_issued_card(review, bad, card, NOW, set())
+
+    def test_utc_ts_has_the_same_issuance_window_as_utc_epoch(self):
+        card = schema.Card("S6-07", "0" * 64, 60, "S6-rollback-legacy", (
+            schema.Substitution("CARD_NONCE_HEX", "hex64"), schema.Substitution("AT", "utc_ts")))
+        review = b"CARD_NONCE_HEX=\nAT=\n"
+
+        def check(at):
+            data = f"CARD_NONCE_HEX={nonce(2)}\nAT={at}\n".encode()
+            return schema.check_issued_card(review, data, card, NOW, set())
+
+        for offset in (-900, 0, 60):
+            self.assertEqual(check(ts(NOW + offset))["AT"], ts(NOW + offset))
+        for offset in (-901, 61, -86400, 86400):
+            with self.assertRaises(schema.PlanError, msg=offset):
+                check(ts(NOW + offset))
+
+    def test_historical_utc_ts_is_calendar_checked_only(self):
+        card = schema.Card("S6-07", "0" * 64, 60, "S6-rollback-legacy", (
+            schema.Substitution("CARD_NONCE_HEX", "hex64"),
+            schema.Substitution("BACKUP_AT", "historical_utc_ts")))
+        review = b"CARD_NONCE_HEX=\nBACKUP_AT=\n"
+
+        def check(at):
+            data = f"CARD_NONCE_HEX={nonce(2)}\nBACKUP_AT={at}\n".encode()
+            return schema.check_issued_card(review, data, card, NOW, set())
+
+        for value in (ts(NOW - 30 * 86400), ts(NOW), "2026-12-19T08:15:00Z"):
+            self.assertEqual(check(value)["BACKUP_AT"], value)
+        for value in ("2026-02-30T10:00:00Z", "2026-12-19T24:00:00Z", "2026-12-19T08:15:00",
+                      "2026-12-19T08:15:00+00:00", "x"):
+            with self.assertRaises(schema.PlanError, msg=value):
+                check(value)
 
     def test_nonce_cannot_repeat(self):
         self.refused(issue(self.review, nonce(1)), used={nonce(1)})

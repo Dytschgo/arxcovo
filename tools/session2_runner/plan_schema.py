@@ -60,7 +60,10 @@ SUBSTITUTION_KINDS = {
     "hex64": re.compile(rb"[0-9a-f]{64}"),
     "utc_epoch": re.compile(rb"[1-9][0-9]{9}"),
     "uuid": re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+    # Issuance timestamps: both kinds must fall inside the freshness window.
     "utc_ts": re.compile(rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"),
+    # A past, recorded timestamp (e.g. a Session 1 backup time): calendar check only.
+    "historical_utc_ts": re.compile(rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"),
     "uint": re.compile(rb"0|[1-9][0-9]{0,18}"),
 }
 
@@ -139,7 +142,7 @@ class Card:
 
 
 class Plan:
-    __slots__ = ("raw", "boot_id", "issued_utc_epoch", "expires_utc_epoch", "owner_login",
+    __slots__ = ("raw", "continuation", "boot_id", "issued_utc_epoch", "expires_utc_epoch", "owner_login",
                  "owner_uid", "owner_gid", "sudo_host", "machine_id_sha256", "bundle_dir",
                  "issued_dir", "paths", "cards")
 
@@ -176,6 +179,8 @@ def _no_duplicates(pairs):
 _PLAN_KEYS = ("schema", "boot_id", "issued_utc_epoch", "expires_utc_epoch", "owner_login",
               "owner_uid", "owner_gid", "sudo_host", "machine_id_sha256", "bundle_dir",
               "issued_dir", "paths", "cards")
+_CONTINUATION_KEYS = ("prior_plan_sha256", "prior_audit_sha256", "prior_plan_cards",
+                      "completed_cards")
 _CARD_KEYS = ("id", "review_sha256", "max_runtime_seconds", "recovery_card",
               "allowed_substitutions")
 
@@ -221,8 +226,33 @@ def load_plan(data, production=True):
     return validate_plan(obj, production=production)
 
 
+def _parse_continuation(obj):
+    """Validate a continuation block and return (prior card ids, completed ids).
+
+    The prior plan's ids must form a valid full Session 2 order; the completed
+    ids must be a non-empty proper prefix of it, so the remaining cards are an
+    exact contiguous suffix ending at the last card.
+    """
+    _exact_keys(obj, _CONTINUATION_KEYS, "continuation")
+    for key in ("prior_plan_sha256", "prior_audit_sha256"):
+        if not isinstance(obj[key], str) or not _HEX64_RE.fullmatch(obj[key]):
+            _fail(f"continuation.{key} must be 64 lower-case hex digits")
+    prior, completed = obj["prior_plan_cards"], obj["completed_cards"]
+    if (not isinstance(prior, list) or not 2 <= len(prior) <= MAX_CARDS
+            or not isinstance(completed, list)):
+        _fail("continuation card lists are malformed")
+    prior = [validate_card_id(card) for card in prior]
+    if len(set(prior)) != len(prior) or prior[0] != FIRST_CARD or prior[-1] != LAST_CARD:
+        _fail(f"continuation.prior_plan_cards must run {FIRST_CARD} to {LAST_CARD} once each")
+    if not 1 <= len(completed) < len(prior) or completed != prior[:len(completed)]:
+        _fail("continuation.completed_cards must be a non-empty proper prefix of the prior order")
+    return tuple(prior), tuple(completed)
+
+
 def validate_plan(obj, production=True):
-    _exact_keys(obj, _PLAN_KEYS, "plan")
+    if not isinstance(obj, dict) or set(obj) not in (set(_PLAN_KEYS),
+                                                     set(_PLAN_KEYS) | {"continuation"}):
+        _fail(f"plan keys must be exactly {sorted(_PLAN_KEYS)} (plus optional continuation)")
     if obj["schema"] != PLAN_SCHEMA:
         _fail(f"schema must be {PLAN_SCHEMA}")
     plan = Plan()
@@ -258,14 +288,23 @@ def validate_plan(obj, production=True):
             if (owner_path == root_path or owner_path.startswith(root_path + "/")
                     or root_path.startswith(owner_path + "/")):
                 _fail(f"owner-writable {owner_path} overlaps root custody {key}")
+    continuation = obj.get("continuation")
+    plan.continuation = None if continuation is None else _parse_continuation(continuation)
+    if "continuation" in obj and continuation is None:
+        _fail("continuation must be an object when present")
     cards = obj["cards"]
-    if not isinstance(cards, list) or not 2 <= len(cards) <= MAX_CARDS:
-        _fail(f"cards must list 2 to {MAX_CARDS} entries")
+    minimum = 1 if plan.continuation else 2
+    if not isinstance(cards, list) or not minimum <= len(cards) <= MAX_CARDS:
+        _fail(f"cards must list {minimum} to {MAX_CARDS} entries")
     plan.cards = tuple(_parse_card(card, i) for i, card in enumerate(cards))
     ids = [card.id for card in plan.cards]
     if len(set(ids)) != len(ids):
         _fail("card ids must be unique")
-    if ids[0] != FIRST_CARD or ids[-1] != LAST_CARD:
+    if plan.continuation:
+        prior, completed = plan.continuation
+        if tuple(ids) != prior[len(completed):]:
+            _fail("continuation cards must be exactly the remaining suffix of the prior order")
+    elif ids[0] != FIRST_CARD or ids[-1] != LAST_CARD:
         _fail(f"Session 2 runs {FIRST_CARD} first and {LAST_CARD} last")
     return plan
 
@@ -329,14 +368,17 @@ def check_issued_card(review, issued, card, now, used_nonces):
         if not SUBSTITUTION_KINDS[kinds[name]].fullmatch(value):
             _fail(f"{card.id}: line {index + 1} {name} is not a valid {kinds[name]}")
         text = value.decode("ascii")
-        if kinds[name] == "utc_epoch" and not (
-                now - EPOCH_PAST_SLACK <= int(text) <= now + EPOCH_FUTURE_SLACK):
-            _fail(f"{card.id}: {name} is outside [now-{EPOCH_PAST_SLACK}, now+{EPOCH_FUTURE_SLACK}]")
-        if kinds[name] == "utc_ts":
+        moment = int(text) if kinds[name] == "utc_epoch" else None
+        if kinds[name] in ("utc_ts", "historical_utc_ts"):
             try:
-                datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
+                parsed = datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
             except ValueError:
                 raise PlanError(f"{card.id}: {name} is not a real UTC timestamp") from None
+            if kinds[name] == "utc_ts":
+                moment = int(parsed.replace(tzinfo=datetime.timezone.utc).timestamp())
+        if moment is not None and not (
+                now - EPOCH_PAST_SLACK <= moment <= now + EPOCH_FUTURE_SLACK):
+            _fail(f"{card.id}: {name} is outside [now-{EPOCH_PAST_SLACK}, now+{EPOCH_FUTURE_SLACK}]")
         values[name] = text
     if values[NONCE_NAME] in used_nonces:
         _fail(f"{card.id}: {NONCE_NAME} was already used")

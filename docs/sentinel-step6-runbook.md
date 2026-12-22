@@ -930,8 +930,10 @@ their backups and unrelated services are outside scope and are never touched.
 ### Sentinel T3 service and the two-session split
 
 Everything here is **unverified on real hardware** except where it says a check passed.
-`S6-03c-verify` and `S6-14-restore-timer` are labels for the post-reboot checks of
-`S6-03c` and the final timer restore of `S6-14`; they are not separate cards.
+`S6-03c-verify` is a label for the post-reboot checks of `S6-03c`, not a separate card.
+`S6-14-restore-timer` is a separate final card in Session 2, audited on its own and
+distinct from `S6-14`: it restores the recorded `snapper-cleanup.timer` state after the
+teardown.
 
 **T3 user service (`t3code.service`).** Agent coordination on Sentinel runs as a systemd
 **user** service, installed without `sudo` by `~/.local/bin/t3 service install`, with user
@@ -971,7 +973,10 @@ its grant and this whole workflow are **unverified on real hardware**.
    `sign-revocation`, `withdraw-stage` and record-move cards between them. Scan the
    review copies with `render_grant.py audit-cards` and adjust only the flagged lines.
    Each adjusted line accepts the single pinned `/etc/sudoers.d/arxcovo-session2`
-   digest and still refuses any other entry. Build the runner on the Session 2 boot
+   digest and still refuses any other entry. The standard `/etc/sudoers.d`
+   before/after trap is always flagged: replace it with the rendered
+   `session2-review-trap.txt` line, which lets a card that finishes after expiry
+   see the pinned entry removed and still exits `72` on any other change. Build the runner on the Session 2 boot
    with `build_runner.py`, render the grant with `render_grant.py render`, review
    `S6-session2-grant-install.sh`, pin its digest and run its `--check` without root.
 2. **The one approval.** Notify the babysitter, then Dylan types `Authorized` for
@@ -985,7 +990,7 @@ its grant and this whole workflow are **unverified on real hardware**.
    runs only the next card in the plan, after the line diff, `bash -n` and `--check`.
 4. **Non-root steps.** `N-closed`, `N-LH-07` and `N-LH-08` run between the `next`
    calls exactly as written below, with their cold-idle waits. They use no root.
-5. **The end.** After `S6-14-restore-timer` succeeds, the runner revokes the grant
+5. **The end.** After the separate `S6-14-restore-timer` card succeeds, the runner revokes the grant
    itself, audited as `S6-session2-grant-revoke`, and exits `0`. Confirm with
    `sudo -n -k -l -- <runner-path> next` (must refuse) and the usual `sudo -n true`.
 6. **Any stop.** A refusal, a failed card, a runtime overrun, expiry or a reboot
@@ -996,35 +1001,75 @@ its grant and this whole workflow are **unverified on real hardware**.
 
 #### Mid-segment expiry recovery
 
-The grant lasts at most 4 hours. When it expires, the timer removes the drop-in at
-once and no new card can start. A card that is already running is not killed at
-expiry. It finishes, or it is stopped (`SIGTERM`, then `SIGKILL` after 5 s) only once it
-exceeds its own `max_runtime_seconds`. The audit then shows `revoked_by_timer`,
-`revoked_by_timer_after_inflight_finish` or `aborted_mid_card` with the card and its
-`recovery_card`. A reboot gives `revoked_on_reboot`. To continue after expiry, a fresh
-plan, build and `S6-session2-grant-install` card are needed (Path A), starting at the
-first card that did not complete. Every recovery path below is its own Path A card.
+The grant lasts at most 4 hours from install. That deadline governs **starting** work:
+once it passes, the timer removes the drop-in at once and no new card can start. A card
+that is already running is governed instead by its own `max_runtime_seconds`. It is not
+killed at expiry. It finishes, or it is stopped (`SIGTERM`, then `SIGKILL` once the
+5 s grace runs out while any member of its process group is still alive) only after it
+exceeds that limit. A card that finishes successfully after the drop-in was removed
+still counts as completed: the runner excuses exactly the removal of the pinned
+`arxcovo-session2` entry from `/etc/sudoers.d` (`sudoers_d_status`
+`session2_grant_revoked`) and still aborts on any other change. The audit then shows
+`revoked_by_timer`, `revoked_by_timer_after_inflight_finish`,
+`revoked_after_inflight_finish` or `aborted_mid_card` with the card and its
+`recovery_card`. A reboot gives `revoked_on_reboot`.
+
+**A dropped caller does not orphan a card.** `next` ignores `SIGHUP`, `SIGINT` and
+`SIGTERM` while a card runs, and the card's output goes to a root-only log,
+`<state-dir>/output/<card-id>.<nonce-prefix>.log`, never to the caller's terminal. If
+`next` dies anyway (for example `SIGKILL`), the next `next`, the expiry timer or
+`revoke` finds the stale `in_flight` record. It removes the grant, lets the card run
+to its own limit, stops its verified process group, records `aborted_mid_card` with
+`failed_card` and `recovery_card`, and revokes.
+
+**Continuing after a stop.** A fresh plan, build and `S6-session2-grant-install` card
+are needed (Path A). The new plan carries a `continuation` block naming the earlier
+plan and audit digests, the earlier plan's full card list and the cards it completed,
+which must be an exact prefix of that list. Its `cards` must be exactly the remaining
+suffix, starting at the first card that did not complete; a lone
+`S6-14-restore-timer` is a valid continuation. The new install card archives the
+earlier `<state-dir>` and `<log-dir>` into a new root-only (`0700`) timestamped
+directory under `<state-dir>-archive/`, writes `.ARCHIVE.sha256` with the digest of
+every archived file and records the archive and its manifest digest in the new audit.
+It never overwrites or deletes evidence, and it refuses while a grant is installed or
+the old state still records a card in flight. Settle that card with `revoke` first.
 
 `snapper-cleanup.timer` is not an X03A-allowed timer, so it stays **held** for
 Session 2: stopped (`ActiveState=inactive`), with its pre-Session-2 `ActiveState` and
-`UnitFileState` recorded in the private card set. Only `S6-14-restore-timer` or, in
-recovery, `S6-14-restore-timer-prestage` restores those recorded values. If the
+`UnitFileState` recorded in the private card set. Only the `S6-14-restore-timer` card
+or, in recovery, `S6-14-restore-timer-prestage` restores those recorded values. If the
 private card set starts the hold later than `S6-05`, rows before the hold read "as
-recorded" and the prestage card has nothing to restore there.
+recorded" and the prestage card has nothing to restore there. In the table, **Held**
+means stopped with the recorded values kept, and **every** named recovery card is its
+own independently authorized Path A card with its own `Authorized`.
 
-| Grant expires during or after | Host state left | `snapper-cleanup.timer` | Recovery (each its own Path A card) |
-| --- | --- | --- | --- |
-| Install, before the first `next` | Nothing changed by a Session 2 card | Held | Abandon: `S6-14-restore-timer-prestage`. Continue: new install card |
-| `S6-05`, `S6-06` | TEST volume and mount units as far as the card got; services unchanged | Held | Finish or roll back by the S6-05 rollback rule (own card); then `S6-14-restore-timer-prestage` if abandoning |
-| `S6-07`, `S6-08` | Producers, units, `/run` custody or publisher partly installed; services as after S6-04 | Held | Remove only what the card created (its rollback, own card), or `S6-rollback-legacy`; then `S6-14-restore-timer-prestage` |
-| `S6-09`, `S6-10` | Services possibly stopped for the installer, or a mixed stage with no preparation | Held | `S6-10-stop-recovery` (stop all three, keep evidence); restage only on a fresh card |
-| `N-closed` (no card in flight) | Services running, stage published, no shipping record | Held | Nothing in flight. Continue with a new install card, or `S6-10-stop-recovery` then the S6-14 path |
-| `S6-11`, `S6-12`, signing cards, `N-LH-07` | Record installed; restage possibly partial; TEST may be open | Held | Mid-S6-12: `S6-10-stop-recovery`. Otherwise `S6-14` on its own card, then `S6-14-restore-timer-prestage` |
-| `S6-13`, `N-LH-08` | Read-only card, or TEST VM running or stopped | Held | `S6-14` on its own card (TEST revoke first), then `S6-14-restore-timer-prestage` |
-| `S6-14` | Services stopped, or stage withdrawn, or record moved, as far as the card got | Held | Finish `S6-14` on its own card, then `S6-14-restore-timer-prestage` |
-| After `S6-14`, before `S6-14-restore-timer` | Teardown complete | Held | `S6-14-restore-timer-prestage` |
-| `S6-14-restore-timer` in flight | Teardown complete | Restored if the card finished; unknown if it was killed | Finished: none. Killed or failed: `S6-14-restore-timer-prestage` |
-| Return to the legacy release at any point | Per the row above | Held until restored | `S6-10-stop-recovery` if services run, then `S6-rollback-legacy`, then `S6-14-restore-timer-prestage` |
+The `S6-14` teardown path applies only where TEST may have been activated. Its
+prerequisite is a **confirmed** TEST revocation, taken while the service still runs:
+a [`sign-readback`](#signed-readback) card for `activation_digest`, a
+[`sign-revocation`](#recovery-signing-and-stage-withdrawal-path-a) card, then `revoke`
+printing `revoked` with exit `0`. If `revoke` prints `unconfirmed` (exit `8`), keep
+custody, keep the timer held and stop for Dylan.
+
+| Stop during or after | Observable progress | Host state left | `snapper-cleanup.timer` | Recovery, in order (each its own Path A card) |
+| --- | --- | --- | --- | --- |
+| Install, before the first `next` | No card ran | Nothing changed by a Session 2 card | Held | Abandon: `S6-14-restore-timer-prestage`. Continue: new install card |
+| `S6-05` | Volume or mount units as far as the card got | TEST volume partly provisioned; services unchanged | Held | `S6-05` rollback card (S6-05 rollback rule); then `S6-14-restore-timer-prestage` if abandoning |
+| `S6-06` | Copied test binary present in `<root-copy-dir>`; private namespace ended with the process | Host mount table unchanged; services unchanged | Held | `S6-06` rollback card: remove the copied `arxd-s606-tests` binary; then `S6-05` rollback card and `S6-14-restore-timer-prestage` if abandoning |
+| `S6-07`, `S6-08` | Producers, units, `/run` custody or publisher as far as the card got | Services as after S6-04 | Held | That card's rollback card (removes only what it created), or `S6-rollback-legacy`; then `S6-14-restore-timer-prestage` |
+| `S6-09`, `S6-10` | Services possibly stopped for the installer, or a mixed stage with no preparation | No shipping record; TEST closed | Held | `S6-10-stop-recovery` (stop all three, keep evidence); restage only on a fresh card |
+| `N-closed` (no card in flight) | Stage published, no shipping record | Services running; TEST closed | Held | Nothing in flight. Continue with a new install card, or `S6-10-stop-recovery`, the `withdraw-stage` card, then `S6-14-restore-timer-prestage` |
+| `S6-11`, before the record move | `.shipping-record.stage` may exist; `shipping-credential-history.v1` absent | No shipping record; TEST closed | Held | `S6-11` stage-removal card (remove `/etc/arxcovo/.shipping-record.stage` only); then continue, or abandon as in the `N-closed` row |
+| `S6-11`, after the record move | `shipping-credential-history.v1` present (`root:root 400 1`) | Record installed; not yet restaged; TEST closed | Held | `S6-11` rollback card (move the record to `<backup-dir>`, sync); then abandon as in the `N-closed` row |
+| `S6-12` in flight | Services stopped, or installer partly run | Record installed; mixed or partial stage; TEST closed | Held | `S6-10-stop-recovery`; the `withdraw-stage` card; the `S6-11` rollback card; then `S6-14-restore-timer-prestage` |
+| `S6-12` done, before activation is accepted (includes `sign-readback`, `sign-activation`) | No accepted activation in a signed readback | Successor stage published; TEST not activated | Held | A killed signing card changed only its own signed output: discard it. Then `S6-10-stop-recovery`, the `withdraw-stage` card, the `S6-11` rollback card, `S6-14-restore-timer-prestage` |
+| `N-LH-07`, `S6-13`, `N-LH-08` (activation accepted) | Signed readback shows TEST activated; TEST VM running, stopped or disposed | TEST may be public | Held | Confirmed TEST revocation (`sign-readback` card, `sign-revocation` card, `revoke` = `revoked`/`0`); then the `S6-14` stop step, the `withdraw-stage` card and the `S6-14` record-move card; then `S6-14-restore-timer-prestage` |
+| `sign-revocation` | Revocation not yet signed, or signed but `revoke` not run | TEST may be public; services running | Held | A fresh `sign-revocation` card, then `revoke` = `revoked`/`0`; then the `S6-14` stop step, the `withdraw-stage` card and the `S6-14` record-move card; then `S6-14-restore-timer-prestage` |
+| `S6-14` stop step | TEST revoked; services stopping or stopped; stage not withdrawn | Record installed | Held | Finish the stop under `S6-10-stop-recovery`; the `withdraw-stage` card; the `S6-14` record-move card; then `S6-14-restore-timer-prestage` |
+| `withdraw-stage` | Withdrawal receipt absent or partial | Services stopped; record installed | Held | A fresh `withdraw-stage` card (keep its receipt); then the `S6-14` record-move card and `S6-14-restore-timer-prestage` |
+| `S6-14` record-move card | Withdrawal receipt kept; record in `/etc/arxcovo` or already in `<backup-dir>`; service stopped or started with TEST closed | Stage withdrawn | Held | A fresh `S6-14` record-move card for whatever it did not finish (move the record unless Dylan keeps TEST enabled, start with TEST closed, restore the prior boot-enable state); then `S6-14-restore-timer-prestage` |
+| After `S6-14`, before `S6-14-restore-timer` | Teardown complete; READY with TEST closed | Services running, TEST closed | Held | `S6-14-restore-timer-prestage` |
+| `S6-14-restore-timer` in flight | Teardown complete | Services running, TEST closed | Restored if the card finished; unknown if it was killed | Finished: none. Killed or failed: `S6-14-restore-timer-prestage` |
+| Return to the legacy release at any point | Per the row above | Per the row above | Held until restored | Confirmed TEST revocation first if activation was accepted; `S6-10-stop-recovery` if services run; `S6-rollback-legacy`; then `S6-14-restore-timer-prestage` |
 
 ### Decision memo: package path and guest memory
 

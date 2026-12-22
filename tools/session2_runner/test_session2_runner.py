@@ -25,6 +25,25 @@ from test_plan_schema import CARD_IDS, NOW, BOOT_ID, encode, issue, make_plan, n
 
 TERM, KILL = runner.SIGTERM, runner.SIGKILL
 LINUX = sys.platform.startswith("linux") and os.path.exists("/usr/bin/bash")
+GRANT_SHA = "a7" * 32
+GRANT_LINE = f"arxcovo-session2 100000 0:0 440 321 {GRANT_SHA}"
+OTHER_LINE = "10-owner 100000 0:0 440 40 " + "b8" * 32
+SNAP = f"10-owner 100000 0:0 440 40 {'b8' * 32}\n{GRANT_LINE}"
+SNAP_WITHOUT_GRANT = OTHER_LINE
+
+
+class FakeWorker:
+    """A second member of the card's process group."""
+    def __init__(self, ops, pid, term_delay):
+        self.ops, self.pid, self.term_delay = ops, pid, term_delay
+        self.term_at = None
+        self.killed = False
+
+    def alive(self):
+        if self.killed:
+            return False
+        return not (self.term_at is not None and self.term_delay is not None
+                    and self.ops.mono >= self.term_at + self.term_delay)
 
 
 class FakeHandle:
@@ -35,8 +54,11 @@ class FakeHandle:
         self.runtime = behavior.get("runtime", 1.0)
         self.ignore_term = behavior.get("ignore_term", False)
         self.on_poll = behavior.get("on_poll")
+        self.workers = [FakeWorker(ops, pid + 100 + i, delay)
+                        for i, delay in enumerate(behavior.get("workers", ()))]
         self.start = ops.mono
         self.killed = None
+        self.reaped = False
 
     def alive(self):
         return self.killed is None and (self.runtime is None
@@ -46,8 +68,10 @@ class FakeHandle:
         if self.on_poll:
             self.on_poll(self)
         if self.killed is not None:
+            self.reaped = True
             return -self.killed
         if self.runtime is not None and self.ops.mono >= self.start + self.runtime:
+            self.reaped = True
             return self.rc
         return None
 
@@ -74,9 +98,12 @@ class FakeOps:
         self.spawned = []
         self.signals = []
         self.stat_override = {}
-        self.snap = "baseline"
+        self.snap = SNAP
         self.systemctl_calls = []
         self.next_pid = 4000
+        self.logs = []
+        self.shielded = 0
+        self.on_sleep = None
 
     def now(self):
         return int(NOW + (self.mono - 100.0))
@@ -85,6 +112,8 @@ class FakeOps:
         return self.mono
 
     def sleep(self, seconds):
+        if self.on_sleep:
+            self.on_sleep()
         self.mono += seconds
 
     def boot_id(self):
@@ -148,7 +177,11 @@ class FakeOps:
         assert argv[1:] == ["-s", "--", "--check"] and owner == (1234, 1234)
         return self.check
 
-    def spawn_card(self, path):
+    def shield_signals(self):
+        self.shielded += 1
+
+    def spawn_card(self, path, log_path):
+        self.logs.append(log_path)
         card = path.rsplit("/", 1)[1].split(".")[0]
         self.next_pid += 1
         handle = FakeHandle(self, self.next_pid, self.behaviors.get(card, {}))
@@ -160,15 +193,27 @@ class FakeOps:
         if pid in self.stat_override:
             return self.stat_override[pid]
         handle = self.handles.get(pid)
-        if handle is None:
+        if handle is None or handle.reaped:
             return None
         return ("S" if handle.alive() else "Z", pid, 1000 + pid)
+
+    def group_members(self, pgid):
+        handle = self.handles.get(pgid)
+        if handle is None:
+            return []
+        members = [] if handle.reaped else [(pgid, "S" if handle.alive() else "Z")]
+        return members + [(w.pid, "S") for w in handle.workers if w.alive()]
 
     def killpg(self, pgid, sig):
         self.signals.append((pgid, sig, self.mono))
         handle = self.handles.get(pgid)
         if handle and (sig == KILL or not handle.ignore_term):
             handle.killed = sig
+        for worker in handle.workers if handle else ():
+            if sig == KILL:
+                worker.killed = True
+            elif worker.term_at is None:
+                worker.term_at = self.mono
 
     def sudoers_snapshot(self, directory):
         return self.snap
@@ -188,7 +233,8 @@ class FakeRunnerTests(unittest.TestCase):
         self.ops = FakeOps()
         self.runner = runner.Runner(self.plan_bytes, self.ops)
         plan = self.runner.plan
-        self.ops.state_bytes = runner.encode_state(runner.initial_state(self.runner.plan_sha256))
+        self.ops.state_bytes = runner.encode_state(
+            runner.initial_state(self.runner.plan_sha256, GRANT_SHA))
         for index, card in enumerate(plan.cards):
             review = review_bytes(card.id)
             self.ops.files[f"{plan.review_dir}/{card.id}.sh"] = review
@@ -240,6 +286,11 @@ class FakeRunnerTests(unittest.TestCase):
             for key in ("review_sha256", "issued_sha256", "nonce", "started_utc", "finished_utc"):
                 self.assertIn(key, record)
         self.assertTrue(self.ops.lines[self.runner.plan.cards_log_path])
+        self.assertEqual(self.ops.shielded, 3)
+        self.assertEqual(len(self.ops.logs), 3)
+        for log, record in zip(self.ops.logs, completed):
+            self.assertTrue(log.startswith(self.runner.output_dir + "/" + record["card_id"] + "."))
+            self.assertEqual(record["output_log"], log)
         self.assertEqual(self.runner.cmd_next(), runner.EXIT_REFUSED)
         self.assertEqual(len(self.ops.spawned), 3)
 
@@ -297,6 +348,51 @@ class FakeRunnerTests(unittest.TestCase):
         failed = self.assert_aborted(runner.EXIT_CARD_FAILED, spawned=("S6-05",))
         self.assertEqual(failed["sudoers_d_status"], "CHANGED")
 
+    def revoke_grant_mid_card(self, snap_after):
+        def on_poll(handle):
+            if self.runner.marker_path not in self.ops.paths:
+                self.ops.unlink(self.runner.plan.sudoers_path)
+                self.ops.snap = snap_after
+                self.ops.paths.add(self.runner.marker_path)
+        self.ops.behaviors["S6-05"] = {"on_poll": on_poll}
+
+    def test_grant_revoked_mid_card_keeps_the_successful_card(self):
+        self.revoke_grant_mid_card(SNAP_WITHOUT_GRANT)
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_EXPIRED)
+        self.assertEqual(self.state()["next_index"], 1)
+        events = [(r["card_id"], r.get("event")) for r in self.audit()]
+        self.assertEqual(events, [("S6-05", "completed"),
+                                  (schema.REVOKE_CARD, "revoked_after_inflight_finish")])
+        self.assertEqual(self.audit()[0]["sudoers_d_status"], "session2_grant_revoked")
+        self.assert_revoked("revoked_after_inflight_finish")
+
+    def test_unrelated_sudoers_change_during_mid_card_expiry_still_aborts(self):
+        for after in ("", GRANT_LINE, OTHER_LINE.replace("40", "41"),
+                      OTHER_LINE + "\n99-new 100000 0:0 440 1 " + "c9" * 32,
+                      SNAP.replace(GRANT_SHA, "d0" * 32)):
+            with self.subTest(after=after[:30]):
+                self.setUp()
+                self.revoke_grant_mid_card(after)
+                failed = self.assert_aborted(runner.EXIT_CARD_FAILED, spawned=("S6-05",))
+                self.assertEqual(failed["sudoers_d_status"], "CHANGED")
+
+    def test_grant_with_another_digest_is_not_excused(self):
+        self.ops.snap = SNAP.replace(GRANT_SHA, "d0" * 32)
+        self.revoke_grant_mid_card(OTHER_LINE)
+        failed = self.assert_aborted(runner.EXIT_CARD_FAILED, spawned=("S6-05",))
+        self.assertEqual(failed["sudoers_d_status"], "CHANGED")
+
+    def test_sudoers_delta_rules(self):
+        delta = runner.sudoers_delta
+        self.assertEqual(delta(SNAP, SNAP, "arxcovo-session2", GRANT_SHA, False), "unchanged")
+        self.assertEqual(delta(SNAP, OTHER_LINE, "arxcovo-session2", GRANT_SHA, False), "CHANGED")
+        self.assertEqual(delta(SNAP, OTHER_LINE, "arxcovo-session2", GRANT_SHA, True),
+                         "session2_grant_revoked")
+        self.assertEqual(delta(GRANT_LINE, "", "arxcovo-session2", GRANT_SHA, True),
+                         "session2_grant_revoked")
+        self.assertEqual(delta(SNAP, OTHER_LINE, "arxcovo-session2", "d0" * 32, True), "CHANGED")
+        self.assertEqual(delta(OTHER_LINE, "", "arxcovo-session2", GRANT_SHA, True), "CHANGED")
+
     def test_runtime_limit_terms_then_kills_the_verified_group(self):
         self.set_runtime(0, 5)
         self.ops.behaviors["S6-05"] = {"runtime": None, "ignore_term": True}
@@ -311,7 +407,29 @@ class FakeRunnerTests(unittest.TestCase):
         self.set_runtime(0, 5)
         self.ops.behaviors["S6-05"] = {"runtime": None}
         self.assert_aborted(runner.EXIT_TIMEOUT, "aborted_mid_card", ("S6-05",))
-        self.assertEqual([s[1] for s in self.ops.signals], [TERM, KILL])  # zombie leader keeps pgid
+        self.assertEqual([s[1] for s in self.ops.signals], [TERM])
+
+    def test_grace_lasts_while_a_worker_lives_after_the_leader_exits(self):
+        self.set_runtime(0, 5)
+        self.ops.behaviors["S6-05"] = {"runtime": None, "workers": (None,)}  # worker ignores TERM
+        self.assert_aborted(runner.EXIT_TIMEOUT, "aborted_mid_card", ("S6-05",))
+        (_, sig1, t1), (_, sig2, t2) = self.ops.signals
+        self.assertEqual((sig1, sig2), (TERM, KILL))
+        self.assertGreaterEqual(t2 - t1, runner.KILL_GRACE_SECONDS)
+
+    def test_grace_ends_without_sigkill_when_the_last_worker_exits(self):
+        self.set_runtime(0, 5)
+        self.ops.behaviors["S6-05"] = {"runtime": None, "workers": (3.0,)}
+        self.assert_aborted(runner.EXIT_TIMEOUT, "aborted_mid_card", ("S6-05",))
+        self.assertEqual([s[1] for s in self.ops.signals], [TERM])
+
+    def test_terminate_reports_each_outcome(self):
+        handle = self.start_in_flight(elapsed=700, behavior={"runtime": None, "workers": (None,)})
+        inflight = self.state()["in_flight"]
+        start = self.ops.mono
+        self.assertEqual(runner.terminate_verified_group(self.ops, inflight), "killed")
+        self.assertGreaterEqual(self.ops.signals[-1][2] - start, runner.KILL_GRACE_SECONDS)
+        self.assertFalse(handle.workers[0].alive())
 
     def test_expiry_or_wrong_boot_refuses_before_any_card(self):
         self.ops.mono += self.runner.plan.expires_utc_epoch - NOW + 1
@@ -341,6 +459,51 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(self.ops.state_bytes, before)
         self.assertIn(self.runner.plan.sudoers_path, self.ops.paths)
 
+    def test_dead_next_with_a_live_card_is_stopped_only_after_its_limit_by_next(self):
+        self.start_in_flight(elapsed=10)
+        grant_while_waiting = []
+        self.ops.on_sleep = lambda: grant_while_waiting.append(
+            self.runner.plan.sudoers_path in self.ops.paths)
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_REFUSED)
+        self.assertEqual(self.ops.spawned, [])
+        self.assertEqual(set(grant_while_waiting), {False})
+        (pgid, sig, at), = self.ops.signals
+        self.assertEqual((pgid, sig), (5000, TERM))
+        self.assertGreater(at - (100.0 - 10), 600)
+        aborted = [r for r in self.audit() if r.get("event") == "aborted_mid_card"][0]
+        self.assertEqual((aborted["failed_card"], aborted["recovery_card"], aborted["stale_from"]),
+                         ("S6-07", "S6-14-restore-timer-prestage", "next"))
+        self.assertEqual(self.state()["status"], "aborted_mid_card")
+        self.assert_revoked("revoked_after_aborted_mid_card")
+
+    def test_dead_next_with_a_live_card_is_stopped_by_the_timer_after_its_limit(self):
+        self.start_in_flight(elapsed=10, behavior={"runtime": None, "workers": (None,)})
+        self.assertEqual(self.runner.cmd_timer_expire(), runner.EXIT_OK)
+        (_, sig1, t1), (_, sig2, t2) = self.ops.signals
+        self.assertEqual((sig1, sig2), (TERM, KILL))
+        self.assertGreater(t1 - (100.0 - 10), 600)
+        self.assertGreaterEqual(t2 - t1, runner.KILL_GRACE_SECONDS)
+        self.assert_revoked("aborted_mid_card")
+        last = self.audit()[-1]
+        self.assertEqual((last["failed_card"], last["recovery_card"]),
+                         ("S6-07", "S6-14-restore-timer-prestage"))
+        self.assertIsNone(self.state()["in_flight"])
+
+    def test_dead_next_whose_card_already_exited_is_recorded_without_signals(self):
+        self.start_in_flight(elapsed=10, behavior={"runtime": 1.0})
+        self.assertEqual(self.runner.cmd_timer_expire(), runner.EXIT_OK)
+        self.assertEqual(self.ops.signals, [])
+        aborted = [r for r in self.audit() if r.get("event") == "aborted_mid_card"][0]
+        self.assertEqual(aborted["signal"], "already_exited")
+        self.assert_revoked("aborted_mid_card")
+
+    def test_owner_revoke_settles_a_dead_next_card_first(self):
+        self.start_in_flight(elapsed=10)
+        self.assertEqual(self.runner.cmd_revoke(), runner.EXIT_OK)
+        self.assertEqual([s[1] for s in self.ops.signals], [TERM])
+        self.assert_revoked("revoked_by_owner")
+        self.assertEqual(self.audit()[-1]["failed_card"], "S6-07")
+
     def test_stale_in_flight_from_a_crash_aborts(self):
         state = self.state()
         state["in_flight"] = {"card_id": "S6-05", "recovery_card": "S6-10-stop-recovery"}
@@ -357,12 +520,13 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(self.state()["status"], "aborted")
 
     def test_state_is_bound_to_the_plan(self):
-        state = runner.initial_state("0" * 64)
+        state = runner.initial_state("0" * 64, GRANT_SHA)
         with self.assertRaises(runner.Refusal):
             runner.decode_state(runner.encode_state(state), self.runner.plan, self.runner.plan_sha256)
-        state = runner.initial_state(self.runner.plan_sha256)
+        state = runner.initial_state(self.runner.plan_sha256, GRANT_SHA)
         for mutate in (lambda s: s.update(extra=1), lambda s: s.update(next_index=4),
-                       lambda s: s.update(status="paused"), lambda s: s.update(expired=0)):
+                       lambda s: s.update(status="paused"), lambda s: s.update(expired=0),
+                       lambda s: s.update(grant_sha256="A7" * 32), lambda s: s.update(grant_sha256="")):
             bad = dict(state)
             mutate(bad)
             with self.assertRaises(runner.Refusal):
@@ -402,20 +566,32 @@ class FakeRunnerTests(unittest.TestCase):
         self.assert_revoked("revoked_by_timer")
         self.assertEqual(self.ops.signals, [])
 
+    def live_next_finishes_after(self, waits, handle):
+        """The lock is held by a live `next`; it clears in_flight as it releases."""
+        seen = []
+
+        def on_wait():
+            seen.append(self.runner.plan.sudoers_path in self.ops.paths)
+            if self.ops.lock_busy == 0:
+                state = self.state()
+                state["in_flight"] = None
+                self.ops.state_bytes = runner.encode_state(state)
+                handle.reaped = True
+        self.ops.lock_busy = waits
+        self.ops.on_lock_wait = on_wait
+        return seen
+
     def test_timer_expiry_never_kills_a_card_within_its_runtime(self):
-        self.start_in_flight(elapsed=10)
-        grant_seen = []
-        self.ops.on_lock_wait = lambda: grant_seen.append(self.runner.plan.sudoers_path in self.ops.paths)
-        self.ops.lock_busy = 30
+        handle = self.start_in_flight(elapsed=10)
+        grant_seen = self.live_next_finishes_after(30, handle)
         self.assertEqual(self.runner.cmd_timer_expire(), runner.EXIT_OK)
         self.assertEqual(self.ops.signals, [])
         self.assertEqual(set(grant_seen), {False}, "grant must be gone while waiting")
         self.assert_revoked("revoked_by_timer_after_inflight_finish")
 
     def test_timer_expiry_kills_only_after_the_card_limit(self):
-        self.start_in_flight(elapsed=590, behavior={"runtime": None, "ignore_term": True})
-        self.ops.lock_busy = 30
-        self.ops.stat_override = {}
+        handle = self.start_in_flight(elapsed=590, behavior={"runtime": None, "ignore_term": True})
+        self.live_next_finishes_after(30, handle)
         self.assertEqual(self.runner.cmd_timer_expire(), runner.EXIT_OK)
         self.assertEqual([s[:2] for s in self.ops.signals], [(5000, TERM), (5000, KILL)])
         started = self.ops.mono  # monotonic advanced through the wait
@@ -426,9 +602,9 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual((last["failed_card"], last["recovery_card"]), ("S6-07", "S6-14-restore-timer-prestage"))
 
     def test_timer_expiry_never_signals_a_reused_pid(self):
-        self.start_in_flight(elapsed=700)
+        handle = self.start_in_flight(elapsed=700)
         self.ops.stat_override = {5000: ("S", 5000, 9999)}
-        self.ops.lock_busy = 3
+        self.live_next_finishes_after(3, handle)
         self.assertEqual(self.runner.cmd_timer_expire(), runner.EXIT_OK)
         self.assertEqual(self.ops.signals, [])
 
@@ -525,7 +701,8 @@ class PosixRunnerTests(unittest.TestCase):
             self.write(f"{self.root}/issued/{card['id']}-issued.sh", issue(review, nonce(index + 1), now))
         ops = self.Ops()
         run = runner.Runner(plan_bytes, ops, production=False)
-        ops.write_state(run.state_path, runner.encode_state(runner.initial_state(run.plan_sha256)))
+        grant = hashlib.sha256(Path(self.paths["sudoers_path"]).read_bytes()).hexdigest()
+        ops.write_state(run.state_path, runner.encode_state(runner.initial_state(run.plan_sha256, grant)))
         return run
 
     def test_three_real_cards_then_revoke(self):
@@ -588,6 +765,74 @@ class PosixRunnerTests(unittest.TestCase):
         state = json.loads(Path(run.state_path).read_text())
         self.assertEqual(state["status"], "aborted_mid_card")
         self.assertFalse(os.path.lexists(self.paths["sudoers_path"]))
+
+    def test_card_output_goes_to_a_root_log_not_the_caller(self):
+        bodies = {cid: f"echo out-{cid}; echo err-{cid} >&2" for cid in CARD_IDS}
+        run = self.prepare(bodies)
+        self.assertEqual(run.cmd_next(), runner.EXIT_OK)
+        logs = list(Path(run.output_dir).iterdir())
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode), 0o600)
+        self.assertEqual(logs[0].read_text(), "out-S6-05\nerr-S6-05\n")
+
+    def test_runner_survives_caller_signals_while_a_card_runs(self):
+        bodies = {cid: "true" for cid in CARD_IDS}
+        bodies["S6-05"] = f"sleep 2; touch {self.root}/finished"
+        run = self.prepare(bodies)
+        signums = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        saved = {sig: signal.getsignal(sig) for sig in signums}
+
+        def send():
+            time.sleep(0.8)
+            for sig in signums:
+                os.kill(os.getpid(), sig)
+        import threading
+        sender = threading.Thread(target=send)
+        sender.start()
+        try:
+            rc = run.cmd_next()  # signal handlers can only be installed on the main thread
+        finally:
+            sender.join(30)
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+        self.assertEqual(rc, runner.EXIT_OK)
+        self.assertTrue((self.root / "finished").exists())
+        self.assertEqual(json.loads(Path(run.state_path).read_text())["next_index"], 1)
+
+    def test_timer_stops_a_card_whose_runner_died_only_after_its_limit(self):
+        bodies = {cid: "true" for cid in CARD_IDS}
+        run = self.prepare(bodies, runtime=2)
+        script = self.root / "orphan.sh"
+        script.write_text("(trap '' TERM; sleep 60) &\nsleep 60\n")
+        log = f"{run.output_dir}/orphan.log"
+        handle = run.ops.spawn_card(str(script), log)
+        st = run.ops.proc_stat(handle.pid)
+        state = json.loads(Path(run.state_path).read_text())
+        state["in_flight"] = {"card_id": "S6-05", "child_pid": handle.pid, "child_pgid": handle.pid,
+                              "child_starttime_ticks": st[2], "started_monotonic_s": time.monotonic(),
+                              "max_runtime_seconds": 2, "recovery_card": "S6-10-stop-recovery"}
+        run.ops.write_state(run.state_path, runner.encode_state(state))
+        started = time.monotonic()
+        self.assertEqual(run.cmd_timer_expire(), runner.EXIT_OK)
+        elapsed = time.monotonic() - started
+        handle.wait(10)
+        self.assertGreaterEqual(elapsed, 2 + runner.KILL_GRACE_SECONDS - 0.5)
+        self.assertEqual([m for m in run.ops.group_members(handle.pid) if m[1] != "Z"], [])
+        audit = [json.loads(line) for line in Path(run.audit_path).read_text().splitlines()]
+        aborted = [r for r in audit if r.get("event") == "aborted_mid_card"][0]
+        self.assertEqual((aborted["signal"], aborted["recovery_card"]), ("killed", "S6-10-stop-recovery"))
+        self.assertFalse(os.path.lexists(self.paths["sudoers_path"]))
+
+    def test_check_output_is_capped_and_bounded_in_time(self):
+        ops = self.Ops()
+        started = time.monotonic()
+        rc, out = ops.run(["/usr/bin/bash", "-c", "head -c 3000000 /dev/zero; sleep 30"], timeout=20)
+        self.assertEqual(rc, 125)
+        self.assertEqual(len(out), runner.MAX_CHECK_OUTPUT + 1)
+        rc, out = ops.run(["/usr/bin/bash", "-c", "echo partial; sleep 30"], timeout=1)
+        self.assertEqual((rc, out), (124, b"partial\n"))
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(ops.run(["/usr/bin/bash", "-c", "echo ok; exit 3"], timeout=10), (3, b"ok\n"))
 
     def test_proc_stat_reads_this_process(self):
         st = runner.PosixOps().proc_stat(os.getpid())

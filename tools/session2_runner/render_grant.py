@@ -64,6 +64,7 @@ def render_sudoers(plan, runner_sha256):
 
 
 def _unit_texts(plan, plan_sha256, timer_wait):
+    libexec = plan.runner_path.rsplit("/", 1)[0]
     service = f"""\
 [Unit]
 Description=Arxcovo Step 6 Session 2 grant expiry (ADR 0093 amendment)
@@ -79,13 +80,18 @@ TimeoutStartSec={timer_wait}
 [Unit]
 Description=Arxcovo Step 6 Session 2 grant cleanup after a reboot (ADR 0093 amendment)
 DefaultDependencies=no
-ConditionPathExists={plan.sudoers_path}
-RequiresMountsFor=/etc/sudoers.d {plan.state_dir} {plan.python_path}
+ConditionPathExists=|{plan.sudoers_path}
+ConditionPathExists=|{libexec}
+ConditionPathExists=|{plan.review_dir}
+ConditionPathExists=|{plan.state_dir}/exec
+RequiresMountsFor=/etc/sudoers.d {plan.state_dir} {libexec}
 
 [Service]
 Type=oneshot
 ExecStartPre=/usr/bin/rm -f -- {plan.sudoers_path}
 ExecStart=-/usr/bin/python3 -I -B {plan.python_path} --boot-cleanup --plan {plan.plan_path} --plan-sha256 {plan_sha256}
+ExecStart=-/usr/bin/rm -rf -- {libexec} {plan.review_dir} {plan.state_dir}/exec
+ExecStart=-/usr/bin/rm -f -- /etc/systemd/system/local-fs.target.wants/{runner.BOOT_UNIT} /etc/systemd/system/{runner.BOOT_UNIT}
 TimeoutStartSec=300
 
 [Install]
@@ -173,8 +179,15 @@ preconditions() {
     verdict "review:${entry%% *}" bundle_file "${entry#* }" "$BUNDLE/review/${entry%% *}.sh"
   done
   verdict libexec_parent test -d /usr/local/libexec
-  for path in "$LIBEXEC" "$STATE" "$LOGDIR" "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"; do
+  for path in "$LIBEXEC" "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"; do
     verdict "absent:$path" absent "$path"
+  done
+  for path in "$STATE" "$LOGDIR"; do
+    if absent "$path"; then
+      echo "pass absent:$path"
+    else
+      echo "unknown prior_evidence:$path (archived at install when no grant and no card in flight)"
+    fi
   done
   if [ -r /etc/sudoers.d ] && [ -x /etc/sudoers.d ]; then
     verdict "absent:$SUDOERS" absent "$SUDOERS"
@@ -202,6 +215,31 @@ snap() {
   find /etc/sudoers.d -type f -exec sha256sum {} + | sort
 }
 without() { grep -v -x -F -e "$1" -e "$2" || true; }
+# BEGIN archive_prior_evidence
+# Move retained evidence of an earlier, revoked grant into a new root-only
+# archive. Never overwrites or deletes; refuses while a grant or card is live.
+archive_prior_evidence() {
+  local state=$1 logdir=$2 root=$3 grant=$4 dest
+  archived_to=''
+  if absent "$state" && absent "$logdir"; then echo "pass prior_evidence=none"; return 0; fi
+  if ! absent "$grant"; then echo "refuse prior_grant_present"; return 70; fi
+  if [ -L "$state" ] || [ -L "$logdir" ] || [ -L "$root" ]; then echo "refuse prior_evidence_symlink"; return 70; fi
+  if [ -e "$state/state.json" ] && ! grep -q -F '"in_flight":null' "$state/state.json"; then
+    echo "refuse prior_card_in_flight"
+    return 70
+  fi
+  if absent "$root"; then mkdir -m 0700 -- "$root"; fi
+  if [ ! -d "$root" ] || [ "$(stat -c '%a' -- "$root")" != 700 ]; then echo "refuse archive_root_custody"; return 70; fi
+  dest=$(mktemp -d -- "$root/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+  if ! absent "$state"; then mv -T -- "$state" "$dest/state"; fi
+  if ! absent "$logdir"; then mv -T -- "$logdir" "$dest/log"; fi
+  (cd -- "$dest" && find . -type f ! -name .ARCHIVE.sha256 -exec sha256sum {} + | sort) > "$dest/.ARCHIVE.sha256"
+  chmod 0400 -- "$dest/.ARCHIVE.sha256"
+  archived_to=$dest
+  archive_manifest_sha256=$(sha256sum < "$dest/.ARCHIVE.sha256" | cut -c1-64)
+  echo "pass prior_evidence_archived=$dest manifest_sha256=$archive_manifest_sha256"
+}
+# END archive_prior_evidence
 take() {
   local tmp
   plain_file "$1"
@@ -265,6 +303,13 @@ if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -- /usr/bin/true >/dev/null 
 fi
 echo "pass baseline sudoers_d_sha256=$(printf '%s\n' "$before" | sha256sum | cut -c1-64)"
 
+echo "step prior_evidence"
+archived_to=''
+archive_manifest_sha256=''
+archive_prior_evidence "$STATE" "$LOGDIR" '@@ARCHIVE_ROOT@@' "$SUDOERS"
+absent "$STATE"
+absent "$LOGDIR"
+
 echo "step custody"
 mkdir -m 0755 -- "$LIBEXEC"
 created+=("$LIBEXEC")
@@ -283,6 +328,10 @@ for entry in "${REVIEW_CARDS[@]}"; do
 done
 ( set -C; printf '%s\n' '@@STATE_INIT_JSON@@' > "$STATE/state.json" )
 sha_is "$STATE_INIT_SHA256" "$STATE/state.json"
+if [ -n "$archived_to" ]; then
+  printf '{"archive":"%s","archive_manifest_sha256":"%s","card_id":"S6-session2-grant-install","event":"install_archived_prior_evidence"}\n' \
+    "$archived_to" "$archive_manifest_sha256" > "$STATE/audit.jsonl"
+fi
 ( set -C; : > "$CARDS_LOG" )
 chown "root:$OWNER_GID" -- "$CARDS_LOG"
 chmod 0640 -- "$CARDS_LOG"
@@ -488,6 +537,7 @@ def _common_values(plan):
         "RUNNER_PATH": plan.runner_path,
         "LIBEXEC_DIR": plan.runner_path.rsplit("/", 1)[0],
         "STATE_DIR": plan.state_dir,
+        "ARCHIVE_ROOT": plan.state_dir + "-archive",
         "REVIEW_DIR": plan.review_dir,
         "SUDOERS_PATH": plan.sudoers_path,
         "STAGE_PATH": plan.sudoers_path.rsplit("/", 1)[0] + "/" + STAGE_NAME,
@@ -499,7 +549,7 @@ def _common_values(plan):
 
 def render_install_card(plan, plan_bytes, pins, sudoers):
     plan_sha = sha256_hex(plan_bytes)
-    state_init = runner.encode_state(runner.initial_state(plan_sha))
+    state_init = runner.encode_state(runner.initial_state(plan_sha, sha256_hex(sudoers)))
     state_json = state_init.decode("ascii").rstrip("\n")
     if "'" in state_json:
         raise RenderError("state JSON must not contain single quotes")
@@ -554,6 +604,9 @@ def render_all(plan_bytes, pins):
         "arxcovo-session2.sudoers": sudoers,
         "S6-session2-grant-install.sh": render_install_card(plan, plan_bytes, pins, sudoers),
         "S6-session2-grant-revoke.sh": render_revoke_card(plan),
+        # The exact trap line each Session 2 review card uses instead of STANDARD_TRAP.
+        "session2-review-trap.txt": (render_session2_trap(len(sudoers), sha256_hex(sudoers))
+                                     + "\n").encode("ascii"),
     }
     manifest = {"schema": MANIFEST_SCHEMA, "plan_sha256": sha256_hex(plan_bytes),
                 "runner_sha256": pins["runner_sha256"],
@@ -569,9 +622,36 @@ ENVELOPE_LINES = frozenset({
     "find /etc/sudoers.d -mindepth 1 -printf '%f %y %U:%G %m %s\\n' | sort",
     "find /etc/sudoers.d -type f -exec sha256sum {} + | sort",
     "before=$(snap)",
-    "trap 'rc=$?; if [ \"$before\" = \"$(snap)\" ]; then echo sudoers_d=unchanged; "
-    "else echo sudoers_d=CHANGED; rc=72; fi; exit $rc' EXIT",
 })
+# The standard trap refuses any difference, so it would fail a card that was
+# running when the grant expired or was revoked. Each Session 2 review card
+# replaces it with this one, rendered with the pinned drop-in size and digest:
+# before must hold the pinned drop-in; after may equal before, or before minus
+# exactly that drop-in. Anything else still exits 72.
+STANDARD_TRAP = ("trap 'rc=$?; if [ \"$before\" = \"$(snap)\" ]; then echo sudoers_d=unchanged; "
+                 "else echo sudoers_d=CHANGED; rc=72; fi; exit $rc' EXIT")
+SESSION2_TRAP = (
+    "trap 'rc=$?; after=$(snap); g1=\"arxcovo-session2 f 0:0 440 @@GRANT_SIZE@@\"; "
+    "g2=\"@@GRANT_SHA256@@  /etc/sudoers.d/arxcovo-session2\"; "
+    "if [ \"$(printf \"%s\\n\" \"$before\" | grep -c -x -F -e \"$g1\" -e \"$g2\")\" != 2 ]; "
+    "then echo sudoers_d=GRANT_MISSING; rc=72; "
+    "elif [ \"$before\" = \"$after\" ]; then echo sudoers_d=unchanged; "
+    "elif [ \"$(printf \"%s\\n\" \"$before\" | grep -v -x -F -e \"$g1\" -e \"$g2\")\" = \"$after\" ]; "
+    "then echo sudoers_d=session2_grant_revoked; "
+    "else echo sudoers_d=CHANGED; rc=72; fi; exit $rc' EXIT")
+
+
+def render_session2_trap(grant_size, grant_sha256):
+    if type(grant_size) is not int or grant_size <= 0 or not re.fullmatch(r"[0-9a-f]{64}", grant_sha256):
+        raise RenderError("grant size and digest must be a positive integer and 64 hex digits")
+    return (SESSION2_TRAP.replace("@@GRANT_SIZE@@", str(grant_size))
+            .replace("@@GRANT_SHA256@@", grant_sha256))
+
+
+_SESSION2_TRAP_RX = re.compile(
+    re.escape(SESSION2_TRAP).replace("@@GRANT_SIZE@@", "[1-9][0-9]{0,5}")
+    .replace("@@GRANT_SHA256@@", "[0-9a-f]{64}"))
+
 _SUDOERS_PATTERNS = (
     ("sudoers.d", re.compile(r"/etc/sudoers\.d")),
     ("sudo -l", re.compile(r"\bsudo\b[^|;&\n]*\s(?:-[A-Za-z]*l[A-Za-z]*|--list)\b")),
@@ -584,13 +664,15 @@ _SUDOERS_PATTERNS = (
 def audit_cards_sudoers_checks(card_paths):
     """Classify every sudoers-related line in each Session 2 review card.
 
-    `compatible`: the standard envelope (`snap`, `before=$(snap)` and the
-    before/after `$(snap)` trap). With `/etc/sudoers.d/arxcovo-session2`
-    installed before the first card and unchanged during it, before equals
-    after, so these lines hold. `flagged`: every other matching line. The
-    Sentinel re-audit changes only those lines, to accept the single pinned
-    `arxcovo-session2` digest and still refuse any other entry. `comments`:
-    comment-only lines, listed for context.
+    `compatible`: the `snap` body, `before=$(snap)` and an already rendered
+    `SESSION2_TRAP`. `flagged`: every other
+    matching line. The standard before/after trap is flagged with
+    `adjustment: session2_trap`: the grant can be revoked while a card runs,
+    so the re-audit replaces it with `SESSION2_TRAP`, which accepts only the
+    pinned drop-in being present before and present or absent after. Other
+    flagged lines are changed during the Sentinel re-audit to accept the single
+    pinned `arxcovo-session2` digest and still refuse any other entry.
+    `comments`: comment-only lines, listed for context.
     """
     report = {}
     for path in card_paths:
@@ -605,7 +687,9 @@ def audit_cards_sudoers_checks(card_paths):
             if not hits:
                 continue
             item = {"line": number, "text": stripped, "patterns": hits}
-            if stripped in ENVELOPE_LINES:
+            if stripped == STANDARD_TRAP:
+                entry["flagged"].append(dict(item, adjustment="session2_trap"))
+            elif stripped in ENVELOPE_LINES or _SESSION2_TRAP_RX.fullmatch(stripped):
                 entry["compatible"].append(item)
             elif stripped.startswith("#"):
                 entry["comments"].append(item)

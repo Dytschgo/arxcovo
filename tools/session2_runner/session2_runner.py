@@ -19,6 +19,7 @@ import errno
 import hashlib
 import json
 import os
+import select
 import shutil
 import signal
 import stat
@@ -74,10 +75,11 @@ def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def initial_state(plan_sha256):
+def initial_state(plan_sha256, grant_sha256):
     return {
         "schema": STATE_SCHEMA,
         "plan_sha256": plan_sha256,
+        "grant_sha256": grant_sha256,
         "status": "active",
         "next_index": 0,
         "expired": False,
@@ -97,9 +99,11 @@ def decode_state(data, plan, plan_sha256):
         state = json.loads(data.decode("ascii"))
     except (UnicodeDecodeError, ValueError):
         raise Refusal(EXIT_REFUSED, "state_unreadable") from None
-    if not isinstance(state, dict) or set(state) != set(initial_state("")):
+    if not isinstance(state, dict) or set(state) != set(initial_state("", "")):
         raise Refusal(EXIT_REFUSED, "state_keys")
     ok = (state["schema"] == STATE_SCHEMA and state["plan_sha256"] == plan_sha256
+          and isinstance(state["grant_sha256"], str) and len(state["grant_sha256"]) == 64
+          and all(c in "0123456789abcdef" for c in state["grant_sha256"])
           and state["status"] in STATUSES and type(state["next_index"]) is int
           and 0 <= state["next_index"] <= len(plan.cards) and type(state["expired"]) is bool
           and isinstance(state["used_nonces"], list) and isinstance(state["history"], list)
@@ -119,33 +123,91 @@ def check_refusals(output):
     return count
 
 
-def _verified(ops, inflight):
-    st = ops.proc_stat(inflight["child_pid"])
-    return (st is not None and st[1] == inflight["child_pgid"]
-            and st[2] == inflight["child_starttime_ticks"])
+def sudoers_delta(before, after, grant_name, grant_sha256, grant_revoked):
+    """Classify a card's /etc/sudoers.d before/after snapshots.
+
+    Any change refuses, except one: once the grant was revoked during the card
+    (expiry marker present), the single Session 2 drop-in with the pinned
+    digest may be gone. Every other line must still be identical.
+    """
+    if after == before:
+        return "unchanged"
+    if grant_revoked:
+        lines = before.split("\n") if before else []
+        grant = [line for line in lines
+                 if line.split(" ", 1)[0] == grant_name and line.rsplit(" ", 1)[-1] == grant_sha256]
+        if len(grant) == 1 and after == "\n".join(line for line in lines if line != grant[0]):
+            return "session2_grant_revoked"
+    return "CHANGED"
+
+
+def group_status(ops, inflight):
+    """Return (verified, live) for the recorded card process group.
+
+    Verified: the leader still has its recorded start time and process group,
+    or the leader is gone while members of its group remain (the kernel never
+    reuses a PID that is still some group's ID). Live: non-zombie members.
+    """
+    try:
+        pid, pgid, start = (inflight["child_pid"], inflight["child_pgid"],
+                            inflight["child_starttime_ticks"])
+    except (KeyError, TypeError):
+        return False, []
+    if not all(type(v) is int and v > 0 for v in (pid, pgid, start)):
+        return False, []
+    st = ops.proc_stat(pid)
+    if st is not None and (st[1] != pgid or st[2] != start):
+        return False, []
+    members = ops.group_members(pgid)
+    if st is None and not members:
+        return False, []
+    return True, [member for member in members if member[1] != "Z"]
 
 
 def terminate_verified_group(ops, inflight, grace=KILL_GRACE_SECONDS):
-    """SIGTERM, a grace period, then SIGKILL, only to the verified process group.
+    """SIGTERM, the full grace period while any member lives, then SIGKILL.
 
-    The leader's /proc start time must still equal the recorded value, so a
-    reused PID can never be signalled. An unreaped zombie leader keeps its PID
-    and process group reserved, so the final SIGKILL still reaches stragglers.
+    Signals go only to the verified group (see group_status), so a reused PID
+    is never signalled. The grace period does not end when the leader alone
+    exits: it ends when no live member remains or the time is up.
     """
-    if not _verified(ops, inflight):
+    verified, live = group_status(ops, inflight)
+    if not verified:
         return "gone"
     pgid = inflight["child_pgid"]
     ops.killpg(pgid, SIGTERM)
     started = ops.monotonic()
     while ops.monotonic() - started < grace:
-        st = ops.proc_stat(inflight["child_pid"])
-        if st is None or st[2] != inflight["child_starttime_ticks"] or st[0] == "Z":
+        verified, live = group_status(ops, inflight)
+        if not verified or not live:
             break
         ops.sleep(0.2)
-    if _verified(ops, inflight):
+    verified, live = group_status(ops, inflight)
+    if verified and live:
         ops.killpg(pgid, SIGKILL)
         return "killed"
     return "terminated"
+
+
+def _say(text, stream=None):
+    """Best-effort output; a vanished caller terminal must not stop the runner."""
+    try:
+        stream = stream or sys.stderr
+        stream.write(text if text.endswith("\n") else text + "\n")
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _note_signal(signum, frame):
+    """Record and absorb SIGHUP/SIGINT/SIGTERM while the runner owns a card.
+
+    A Python handler, unlike SIG_IGN, is reset to the default on exec, so the
+    card itself still receives SIGTERM normally."""
+    _note_signal.received.append(signum)
+
+
+_note_signal.received = []
 
 
 class PosixOps:
@@ -375,23 +437,76 @@ class PosixOps:
             proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, env=dict(CARD_ENV),
                                     cwd="/", start_new_session=True, umask=0o077, close_fds=True,
                                     **self._drop(owner))
-            try:
-                out, _ = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
+            chunks, total, rc = [], 0, None
+            deadline = time.monotonic() + timeout
+            pipe = proc.stdout.fileno()
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    rc = 124
+                    break
+                ready, _, _ = select.select([pipe], [], [], min(left, 1.0))
+                if not ready:
+                    continue
+                chunk = os.read(pipe, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                chunks.append(chunk[:MAX_CHECK_OUTPUT + 1 - (total - len(chunk))])
+                if total > MAX_CHECK_OUTPUT:  # hard cap: stop reading, stop the command
+                    rc = 125
+                    break
+            if rc is not None:
                 try:
                     os.killpg(proc.pid, SIGKILL)
                 except ProcessLookupError:
                     pass
-                proc.communicate()
-                return 124, b""
-            return proc.returncode, out[:MAX_CHECK_OUTPUT + 1]
+            proc.stdout.close()
+            code = proc.wait()
+            return (code if rc is None else rc), b"".join(chunks)[:MAX_CHECK_OUTPUT + 1]
         finally:
             if fd is not None:
                 os.close(fd)
 
-    def spawn_card(self, path):
-        return subprocess.Popen([BASH, path], stdin=subprocess.DEVNULL, env=dict(CARD_ENV), cwd="/",
-                                start_new_session=True, umask=0o077, close_fds=True)
+    def spawn_card(self, path, log_path):
+        """Start the card in its own session; its output goes to a root-owned log,
+        never to the caller's terminal, so a dropped caller cannot stop it."""
+        directory, name = log_path.rsplit("/", 1)
+        parent, leaf = self._parent(directory, self.trusted)
+        try:
+            try:
+                os.mkdir(leaf, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            dfd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            log = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          0o600, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        try:
+            return subprocess.Popen([BASH, path], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                    env=dict(CARD_ENV), cwd="/", start_new_session=True,
+                                    umask=0o077, close_fds=True)
+        finally:
+            os.close(log)
+
+    def shield_signals(self):
+        for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            signal.signal(signum, _note_signal)
+
+    def group_members(self, pgid):
+        """[(pid, state)] for every process whose process group is pgid."""
+        members = []
+        for entry in os.listdir("/proc"):
+            if entry.isdigit():
+                st = self.proc_stat(int(entry))
+                if st is not None and st[1] == pgid:
+                    members.append((int(entry), st[0]))
+        return members
 
     def proc_stat(self, pid):
         """(state, pgid, starttime ticks) from /proc/<pid>/stat, or None."""
@@ -400,8 +515,11 @@ class PosixOps:
                 data = handle.read(4096)
         except OSError:
             return None
-        fields = data[data.rindex(b")") + 2:].split()
-        return fields[0].decode("ascii"), int(fields[2]), int(fields[19])
+        try:
+            fields = data[data.rindex(b")") + 2:].split()
+            return fields[0].decode("ascii"), int(fields[2]), int(fields[19])
+        except (ValueError, IndexError):
+            return None
 
     def killpg(self, pgid, sig):
         try:
@@ -447,6 +565,7 @@ class Runner:
         self.audit_path = state_dir + "/audit.jsonl"
         self.marker_path = state_dir + "/expired"
         self.exec_dir = state_dir + "/exec"
+        self.output_dir = state_dir + "/output"
         self.sudoers_dir = os.path.dirname(self.plan.sudoers_path)
         self.libexec_dir = os.path.dirname(self.plan.runner_path)
 
@@ -526,12 +645,47 @@ class Runner:
                     {"failed_card": record["card_id"], "recovery_card": record.get("recovery_card")})
         return code
 
+    def settle_stale_in_flight(self, state, context):
+        """A card recorded in flight whose runner is gone (or a timer/revoke that
+        finds one). Remove the grant, let the card run to its own limit, then
+        stop its verified group and record aborted_mid_card. Returns the record."""
+        ops = self.ops
+        inflight = state["in_flight"]
+        ops.unlink(self.plan.sudoers_path)
+        try:
+            ops.create_marker(self.marker_path)
+        except (OSError, Refusal):
+            pass
+        result = "already_exited"
+        while True:
+            verified, live = group_status(ops, inflight)
+            if not verified or not live:
+                break
+            started = inflight.get("started_monotonic_s")
+            limit = inflight.get("max_runtime_seconds")
+            if (not isinstance(started, (int, float)) or not isinstance(limit, int)
+                    or ops.monotonic() - started > limit):
+                result = terminate_verified_group(ops, inflight)
+                break
+            ops.sleep(1)
+        record = {"card_id": inflight.get("card_id"), "failed_card": inflight.get("card_id"),
+                  "recovery_card": inflight.get("recovery_card"), "exit_code": None,
+                  "stale_from": context, "signal": result}
+        state["in_flight"] = None
+        state["status"] = "aborted_mid_card"
+        state["history"].append({"card_id": record["card_id"], "event": "aborted_mid_card",
+                                 "exit_code": None, "utc": ops.now()})
+        self.save_state(state)
+        self.audit(dict(record, event="aborted_mid_card"))
+        return record
+
     # verbs
     def cmd_next(self):
         ops = self.ops
+        ops.shield_signals()
         lock = ops.try_lock(self.lock_path)
         if lock is None:
-            print("refuse runner_busy", file=sys.stderr)
+            _say("refuse runner_busy")
             return EXIT_BUSY
         try:
             return self._next_locked()
@@ -542,12 +696,13 @@ class Runner:
         ops, plan = self.ops, self.plan
         state = self.load_state()
         if state["status"] != "active":
-            print(f"refuse status={state['status']}", file=sys.stderr)
+            _say(f"refuse status={state['status']}")
             return EXIT_REFUSED
         if state["in_flight"] is not None:
-            record = {"card_id": state["in_flight"].get("card_id"), "exit_code": None,
-                      "recovery_card": state["in_flight"].get("recovery_card")}
-            return self._abort(state, "aborted_mid_card", record, EXIT_REFUSED)
+            record = self.settle_stale_in_flight(state, "next")
+            self.revoke(state, "revoked_after_aborted_mid_card",
+                        {"failed_card": record["card_id"], "recovery_card": record["recovery_card"]})
+            return EXIT_REFUSED
         if (state["expired"] or ops.exists(self.marker_path) or ops.boot_id() != plan.boot_id
                 or ops.now() > plan.expires_utc_epoch):
             self.revoke(state, "refused_expired")
@@ -575,17 +730,18 @@ class Runner:
                 raise Refusal(EXIT_REFUSED, "bash_syntax")
             rc, out = ops.run([BASH, "-s", "--", "--check"], timeout=CHECK_TIMEOUT_SECONDS,
                               stdin_path=copy, owner=(plan.owner_uid, plan.owner_gid))
-            sys.stdout.write(out.decode("utf-8", "replace"))
+            _say(out.decode("utf-8", "replace"), sys.stdout)
             if rc != 0 or len(out) > MAX_CHECK_OUTPUT or check_refusals(out):
                 raise Refusal(EXIT_REFUSED, f"check_refused rc={rc}")
         except (Refusal, schema.PlanError) as exc:
-            print(f"refuse {card.id}: {exc}", file=sys.stderr)
+            _say(f"refuse {card.id}: {exc}")
             return self._abort(state, "aborted", dict(base, refusal=str(exc)), EXIT_REFUSED)
 
         state["used_nonces"].append(nonce)
         before = ops.sudoers_snapshot(self.sudoers_dir)
         started_utc = ops.now()
-        handle = ops.spawn_card(copy)
+        log_path = f"{self.output_dir}/{card.id}.{nonce[:16]}.log"
+        handle = ops.spawn_card(copy, log_path)
         st = ops.proc_stat(handle.pid)
         inflight = {"card_id": card.id, "child_pid": handle.pid, "child_pgid": handle.pid,
                     "child_starttime_ticks": st[2] if st else -1,
@@ -609,14 +765,17 @@ class Runner:
                 timed_out = True
                 break
             ops.sleep(POLL_SECONDS)
-        sudoers_status = "unchanged" if ops.sudoers_snapshot(self.sudoers_dir) == before else "CHANGED"
+        sudoers_status = sudoers_delta(before, ops.sudoers_snapshot(self.sudoers_dir),
+                                       os.path.basename(plan.sudoers_path), state["grant_sha256"],
+                                       ops.exists(self.marker_path))
         ops.remove_tree(copy)
         record = dict(base, started_utc=started_utc, finished_utc=ops.now(), exit_code=rc,
+                      output_log=log_path,
                       sudoers_d_status=sudoers_status, elapsed_seconds=round(elapsed, 3),
                       max_runtime_seconds=card.max_runtime_seconds)
         if timed_out:
             return self._abort(state, "aborted_mid_card", record, EXIT_TIMEOUT)
-        if rc != 0 or sudoers_status != "unchanged":
+        if rc != 0 or sudoers_status not in ("unchanged", "session2_grant_revoked"):
             return self._abort(state, "aborted", record, EXIT_CARD_FAILED)
 
         state["in_flight"] = None
@@ -644,12 +803,15 @@ class Runner:
         lock = ops.try_lock(self.lock_path)
         if lock is None:
             self.audit({"card_id": schema.REVOKE_CARD, "event": "revoke_pending_inflight"})
-            print("revoke_pending_inflight: the running card finishes, then cleanup runs",
-                  file=sys.stderr)
+            _say("revoke_pending_inflight: the running card finishes, then cleanup runs")
             return EXIT_BUSY
         try:
             state = self._state_or_none()
-            ok = self.revoke(state, "revoked_by_owner")
+            extra = {}
+            if state is not None and state["in_flight"] is not None:
+                record = self.settle_stale_in_flight(state, "revoke")
+                extra = {"failed_card": record["card_id"], "recovery_card": record["recovery_card"]}
+            ok = self.revoke(state, "revoked_by_owner", extra)
             return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
         finally:
             ops.release_lock(lock)
@@ -663,10 +825,13 @@ class Runner:
     def cmd_timer_expire(self):
         """Grant expiry: revoke now, but never kill a card before its own limit."""
         ops = self.ops
+        try:  # the marker first: a `next` already past sudo cannot start a new card
+            ops.create_marker(self.marker_path)
+        except (OSError, Refusal):
+            pass
         ops.unlink(self.plan.sudoers_path)
         visudo_rc = ops.visudo_check()
         try:
-            ops.create_marker(self.marker_path)
             self.audit({"card_id": schema.REVOKE_CARD, "event": "timer_expire_started",
                         "visudo_rc": visudo_rc})
         except (OSError, Refusal):
@@ -687,6 +852,10 @@ class Runner:
             ops.sleep(1)
         try:
             state = self._state_or_none()
+            if state is not None and state["in_flight"] is not None:
+                # its runner died: the card may still be live, so settle it first
+                card = dict(state["in_flight"])
+                killed = self.settle_stale_in_flight(state, "timer_expire")["signal"]
             if killed is not None:
                 event = "aborted_mid_card"
             elif waited:

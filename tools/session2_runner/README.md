@@ -32,15 +32,27 @@ On Linux with `gcc` the wrapper tests compile and run the real C source.
    sudo host, the machine-id digest, the bundle and issued directories, the
    fixed paths, and one entry per Session 2 card in order. Each card names its
    review digest, `max_runtime_seconds`, its `recovery_card` and the
-   `allowed_substitutions` (always `CARD_NONCE_HEX` as `hex64`). The TTL starts
-   at plan time, so review promptly.
+   `allowed_substitutions` (always `CARD_NONCE_HEX` as `hex64`). Substitution
+   kind `utc_ts` must fall in the same issuance window as `utc_epoch`
+   (`[now - 900, now + 60]`); use `historical_utc_ts` for a past timestamp that
+   is only calendar-checked. The TTL starts at plan time, so review promptly.
+   A plan that continues after a stop adds a `continuation` block
+   (`prior_plan_sha256`, `prior_audit_sha256`, `prior_plan_cards`,
+   `completed_cards`). The completed cards must be an exact prefix of the prior
+   cards, and `cards` must be exactly the remaining suffix (one card is allowed,
+   for example a lone `S6-14-restore-timer`).
 2. On a reviewed Linux build host, run
    `python3 -I -B build_runner.py --plan PLAN --out DIR`. The production build
    never defines `ARXCOVO_TEST_ALLOW_NONROOT` and refuses an ELF carrying the
    test marker.
 3. Run `python3 -I -B render_grant.py render --plan PLAN --pins DIR/runner-pins.v1.json --out OUT`.
 4. Run `python3 -I -B render_grant.py audit-cards <review cards>`. Fix only the
-   flagged lines during the Sentinel card re-audit.
+   flagged lines during the Sentinel card re-audit. The standard
+   `/etc/sudoers.d` before/after trap is always flagged with
+   `adjustment: session2_trap`: replace it with the line in the rendered
+   `session2-review-trap.txt`, which is pinned to the drop-in's size and digest
+   and accepts that entry being present before and present or absent after, and
+   nothing else.
 5. Copy `session2-runner`, `session2_runner.py`, `session2-plan.v1.json` and
    `review/<card-id>.sh` into the owner bundle directory. Independently review
    the rendered install card and pin its digest. Run its `--check` without root.
@@ -63,11 +75,24 @@ repository and of agent output.
   (fed on stdin, so the copy stays `0600 root:root`). The card itself runs in
   its own session with `LC_ALL=C PATH=/usr/bin` and `umask 077`.
 - A refusal, a non-zero exit, a change to `/etc/sudoers.d` or a runtime overrun
-  aborts the session and revokes the grant. An overrun sends `SIGTERM`, then
-  after 5 s `SIGKILL`, only to the recorded process group, and only after the
-  `/proc` start time of the leader is verified.
-- At expiry the timer unit removes the grant immediately but never kills a card
-  inside its own `max_runtime_seconds`. The boot cleanup unit removes the grant
-  after any reboot.
+  aborts the session and revokes the grant. The only excused change is the
+  removal of exactly the pinned `arxcovo-session2` entry once the expiry marker
+  exists (`sudoers_d_status` `session2_grant_revoked`). An overrun sends
+  `SIGTERM` to the verified process group, waits the full 5 s while any
+  non-zombie member lives, then sends `SIGKILL`.
+- `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM`, and each card writes to
+  `<state-dir>/output/<card-id>.<nonce-prefix>.log` (`0600`), not to the
+  caller. A stale in-flight card left by a dead `next` is settled by the next
+  `next`, the timer or `revoke`: grant removed, card allowed to its limit,
+  group stopped, `aborted_mid_card` recorded, grant revoked.
+- The `--check` output is read incrementally and capped at 1 MiB; a longer or
+  slower check is killed and refused.
+- At expiry the timer unit marks expiry, then removes the grant immediately, but
+  never kills a card inside its own `max_runtime_seconds`. The boot cleanup unit
+  removes the grant and any leftover runner files after any reboot.
+- Reinstalling after a revoked run archives the previous state and logs into a
+  new `0700` timestamped directory under `<state-dir>-archive/` with a
+  `.ARCHIVE.sha256` manifest. It refuses while a grant or an in-flight card
+  remains.
 - The units are named `step6-session2-*`, so they never match `arxcovo-*` or
   `arxd` unit checks.

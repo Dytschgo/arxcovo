@@ -111,7 +111,7 @@ class RenderTests(unittest.TestCase):
         for card_id in CARD_IDS:
             digest = hashlib.sha256(review_bytes(card_id)).hexdigest()
             self.assertIn(f"  '{card_id} {digest}'", self.install)
-        state = runner.encode_state(runner.initial_state(hashlib.sha256(self.plan_bytes).hexdigest()))
+        state = runner.encode_state(runner.initial_state(hashlib.sha256(self.plan_bytes).hexdigest(), sha))
         self.assertIn(state.decode().rstrip("\n"), self.install)
         self.assertIn(f"readonly STATE_INIT_SHA256='{hashlib.sha256(state).hexdigest()}'", self.install)
 
@@ -136,7 +136,13 @@ class RenderTests(unittest.TestCase):
 
     def test_units(self):
         plan_sha = hashlib.sha256(self.plan_bytes).hexdigest()
-        self.assertIn("ConditionPathExists=/etc/sudoers.d/arxcovo-session2", self.install)
+        paths = schema.PRODUCTION_PATHS
+        libexec = paths["runner_path"].rsplit("/", 1)[0]
+        for trigger in ("/etc/sudoers.d/arxcovo-session2", libexec,
+                        paths["review_dir"], paths["state_dir"] + "/exec"):
+            self.assertIn(f"ConditionPathExists=|{trigger}\n", self.install)
+        self.assertIn(f"ExecStart=-/usr/bin/rm -rf -- {libexec} {paths['review_dir']} "
+                      f"{paths['state_dir']}/exec\n", self.install)
         self.assertIn("WantedBy=local-fs.target", self.install)
         self.assertIn("ExecStartPre=/usr/bin/rm -f -- /etc/sudoers.d/arxcovo-session2", self.install)
         self.assertIn(f"--timer-expire --plan {schema.PRODUCTION_PATHS['plan_path']} --plan-sha256 {plan_sha}",
@@ -261,6 +267,130 @@ before=$(snap)
 trap 'rc=$?; if [ "$before" = "$(snap)" ]; then echo sudoers_d=unchanged; else echo sudoers_d=CHANGED; rc=72; fi; exit $rc' EXIT
 """
 
+SESSION2_ENVELOPE = ENVELOPE.replace(render.STANDARD_TRAP, render.render_session2_trap(321, "a7" * 32))
+GRANT_ENTRY = "arxcovo-session2 f 0:0 440 321\n" + "a7" * 32 + "  /etc/sudoers.d/arxcovo-session2"
+OTHER_ENTRY = "10-owner f 0:0 440 40\n" + "b8" * 32 + "  /etc/sudoers.d/10-owner"
+
+
+@unittest.skipIf(BASH is None, "no working bash")
+class Session2TrapTests(unittest.TestCase):
+    """Runs the rendered trap with `snap` reading a fixture instead of /etc."""
+
+    def run_card(self, before, after, rc=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapfile = Path(tmp) / "snap"
+            snapfile.write_text(before, newline="\n")
+            after_file = Path(tmp) / "after"
+            after_file.write_text(after, newline="\n")
+            card = Path(tmp) / "card.sh"
+            card.write_text(
+                "set -euo pipefail\n"
+                f"snap() {{ sort < '{snapfile.as_posix()}'; }}\n"
+                "before=$(snap)\n"
+                + render.render_session2_trap(321, "a7" * 32) + "\n"
+                + f"cat '{after_file.as_posix()}' > '{snapfile.as_posix()}'\n"
+                + f"exit {rc}\n", newline="\n")
+            proc = subprocess.run([BASH, card.as_posix()], capture_output=True, text=True, timeout=60)
+            return proc.returncode, proc.stdout.strip()
+
+    def test_trap_outcomes(self):
+        both = OTHER_ENTRY + "\n" + GRANT_ENTRY + "\n"
+        self.assertEqual(self.run_card(both, both), (0, "sudoers_d=unchanged"))
+        self.assertEqual(self.run_card(both, OTHER_ENTRY + "\n"), (0, "sudoers_d=session2_grant_revoked"))
+        self.assertEqual(self.run_card(both, both, rc=3), (3, "sudoers_d=unchanged"))
+        self.assertEqual(self.run_card(GRANT_ENTRY + "\n", ""), (0, "sudoers_d=session2_grant_revoked"))
+        changed = OTHER_ENTRY.replace("40", "41") + "\n" + GRANT_ENTRY + "\n"
+        self.assertEqual(self.run_card(both, changed), (72, "sudoers_d=CHANGED"))
+        self.assertEqual(self.run_card(both, changed.split(GRANT_ENTRY)[0]), (72, "sudoers_d=CHANGED"))
+        self.assertEqual(self.run_card(both, both + "99-new f 0:0 440 1\n"), (72, "sudoers_d=CHANGED"))
+        self.assertEqual(self.run_card(OTHER_ENTRY + "\n", OTHER_ENTRY + "\n"),
+                         (72, "sudoers_d=GRANT_MISSING"))
+        wrong = both.replace("a7" * 32, "d0" * 32)
+        self.assertEqual(self.run_card(wrong, OTHER_ENTRY + "\n"), (72, "sudoers_d=GRANT_MISSING"))
+
+
+@unittest.skipUnless(LINUX, "needs GNU coreutils on Linux")
+class ArchivePriorEvidenceTests(unittest.TestCase):
+    """Extracts `archive_prior_evidence` from the rendered install card."""
+
+    def setUp(self):
+        plan_bytes = encode(make_plan())
+        install = render.render_all(plan_bytes, pins_for(plan_bytes))["S6-session2-grant-install.sh"].decode()
+        body = install.split("# BEGIN archive_prior_evidence\n", 1)[1].split("# END archive_prior_evidence", 1)[0]
+        self.function = "absent() { [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; }\n" + body
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state, self.log = self.root / "state", self.root / "log"
+        self.archive, self.grant = self.root / "archive", self.root / "grant"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def archive_once(self):
+        script = (f"set -euo pipefail\n{self.function}\n"
+                  f"archive_prior_evidence '{self.state}' '{self.log}' '{self.archive}' '{self.grant}'\n"
+                  "echo \"archived_to=$archived_to\"\n")
+        proc = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        return proc.returncode, proc.stdout
+
+    def retained(self, in_flight="null"):
+        self.state.mkdir()
+        (self.state / "state.json").write_text(f'{{"in_flight":{in_flight},"status":"revoked"}}\n')
+        (self.state / "audit.jsonl").write_text('{"event":"revoked_by_owner"}\n')
+        self.log.mkdir()
+        (self.log / "cards.log").write_text("S6-05 completed\n")
+
+    def test_nothing_to_archive(self):
+        self.assertEqual(self.archive_once(), (0, "pass prior_evidence=none\narchived_to=\n"))
+        self.assertFalse(self.archive.exists())
+
+    def test_install_revoke_reinstall_preserves_every_byte(self):
+        self.retained()
+        originals = {p.relative_to(self.root).as_posix(): p.read_bytes()
+                     for p in (self.state / "state.json", self.state / "audit.jsonl", self.log / "cards.log")}
+        rc, out = self.archive_once()
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.state.exists() or self.log.exists())
+        (dest,) = list(self.archive.iterdir())
+        self.assertEqual(self.archive.stat().st_mode & 0o777, 0o700)
+        self.assertIn(f"archived_to={dest}", out)
+        for rel, data in originals.items():
+            self.assertEqual((dest / rel).read_bytes(), data)
+        manifest = (dest / ".ARCHIVE.sha256").read_text()
+        self.assertEqual(sorted(manifest.splitlines()), sorted(
+            f"{hashlib.sha256(data).hexdigest()}  ./{rel}" for rel, data in originals.items()))
+        self.assertEqual((dest / ".ARCHIVE.sha256").stat().st_mode & 0o777, 0o400)
+        self.assertIn(f"manifest_sha256={hashlib.sha256(manifest.encode()).hexdigest()}", out)
+        # A second revoked run archives beside the first and never overwrites it.
+        self.retained()
+        rc, _ = self.archive_once()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(list(self.archive.iterdir())), 2)
+        self.assertEqual((dest / "state/state.json").read_bytes(), originals["state/state.json"])
+
+    def test_refuses_while_a_grant_or_card_is_live(self):
+        self.retained()
+        self.grant.write_text("grant\n")
+        self.assertEqual(self.archive_once()[0], 70)
+        self.grant.unlink()
+        (self.state / "state.json").write_text('{"in_flight":{"card_id":"S6-07"}}\n')
+        rc, out = self.archive_once()
+        self.assertEqual(rc, 70)
+        self.assertIn("refuse prior_card_in_flight", out)
+        self.assertTrue((self.state / "state.json").exists())
+        self.assertFalse(self.archive.exists())
+
+    def test_refuses_a_loose_archive_root_or_symlink(self):
+        self.retained()
+        self.archive.mkdir(mode=0o755)
+        os.chmod(self.archive, 0o755)
+        self.assertEqual(self.archive_once()[0], 70)
+        os.chmod(self.archive, 0o700)
+        os.rename(self.log, self.root / "real-log")
+        os.symlink(self.root / "real-log", self.log)
+        self.assertEqual(self.archive_once()[0], 70)
+        self.assertTrue(self.state.exists())
+
 
 class CardAuditTests(unittest.TestCase):
     def scan(self, text):
@@ -269,11 +399,35 @@ class CardAuditTests(unittest.TestCase):
             path.write_text(text, newline="\n")
             return render.audit_cards_sudoers_checks([path])["cards"][str(path)]
 
-    def test_standard_envelope_is_compatible(self):
+    def test_standard_trap_needs_the_session2_adjustment(self):
         entry = self.scan(ENVELOPE + "echo work\n")
+        (trap,) = entry["flagged"]
+        self.assertEqual(trap["adjustment"], "session2_trap")
+        self.assertEqual(trap["text"], render.STANDARD_TRAP)
+        self.assertEqual(len(entry["compatible"]), 3)
+        self.assertEqual(len(entry["comments"]), 1)
+
+    def test_adjusted_envelope_is_compatible(self):
+        entry = self.scan(SESSION2_ENVELOPE + "echo work\n")
         self.assertEqual(entry["flagged"], [])
         self.assertEqual(len(entry["compatible"]), 4)
-        self.assertEqual(len(entry["comments"]), 1)
+        for bad in (SESSION2_ENVELOPE.replace("440 321", "440 x"),
+                    SESSION2_ENVELOPE.replace("echo sudoers_d=session2_grant_revoked;", "true;")):
+            self.assertEqual(len(self.scan(bad)["flagged"]), 1)
+
+    def test_rendered_review_trap_is_pinned_to_the_drop_in(self):
+        plan_bytes = encode(make_plan())
+        files = render.render_all(plan_bytes, pins_for(plan_bytes))
+        sudoers = files["arxcovo-session2.sudoers"]
+        line = files["session2-review-trap.txt"].decode().rstrip("\n")
+        self.assertEqual(line, render.render_session2_trap(len(sudoers), hashlib.sha256(sudoers).hexdigest()))
+        entry = self.scan(ENVELOPE.replace(render.STANDARD_TRAP, line))
+        self.assertEqual(entry["flagged"], [])
+
+    def test_render_session2_trap_refuses_bad_pins(self):
+        for size, digest in ((0, "a7" * 32), ("1", "a7" * 32), (1, "A7" * 32), (1, "a7" * 31)):
+            with self.assertRaises(render.RenderError):
+                render.render_session2_trap(size, digest)
 
     def test_other_sudoers_checks_are_flagged(self):
         checks = ['[ -z "$(ls -A /etc/sudoers.d)" ]',
@@ -284,7 +438,7 @@ class CardAuditTests(unittest.TestCase):
                   "grep -r NOPASSWD /etc/sudoers",
                   "visudo -c",
                   "sudo --list"]
-        entry = self.scan(ENVELOPE + "\n".join(checks) + "\n")
+        entry = self.scan(SESSION2_ENVELOPE + "\n".join(checks) + "\n")
         self.assertEqual([item["text"] for item in entry["flagged"]], checks)
         self.assertEqual(len(entry["compatible"]), 4)
 
@@ -292,13 +446,16 @@ class CardAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             clean = Path(tmp) / "clean.sh"
             dirty = Path(tmp) / "dirty.sh"
-            clean.write_text(ENVELOPE, newline="\n")
-            dirty.write_text(ENVELOPE + "sudo -l\n", newline="\n")
+            standard = Path(tmp) / "standard.sh"
+            clean.write_text(SESSION2_ENVELOPE, newline="\n")
+            dirty.write_text(SESSION2_ENVELOPE + "sudo -l\n", newline="\n")
+            standard.write_text(ENVELOPE, newline="\n")
             with open(os.devnull, "w") as sink:
                 saved, sys.stdout = sys.stdout, sink
                 try:
                     self.assertEqual(render.main(["audit-cards", str(clean)]), 0)
                     self.assertEqual(render.main(["audit-cards", str(clean), str(dirty)]), 1)
+                    self.assertEqual(render.main(["audit-cards", str(standard)]), 1)
                 finally:
                     sys.stdout = saved
 
