@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import build_runner
 import plan_schema as schema
@@ -105,6 +106,7 @@ class FakeOps:
         self.shielded = 0
         self.on_sleep = None
         self.on_check = None
+        self.on_boot_id = None
         self.events = []
 
     def now(self):
@@ -119,6 +121,8 @@ class FakeOps:
         self.mono += seconds
 
     def boot_id(self):
+        if self.on_boot_id:
+            self.on_boot_id()
         return self.boot
 
     def read_root_file(self, path, max_bytes):
@@ -442,6 +446,8 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(self.runner.cmd_revoke(), runner.EXIT_OK)
         self.assertEqual(first_two(), [("marker", marker), ("unlink", sudoers)])
         for action in (lambda: self.runner.cmd_timer_expire(),
+                       lambda: self.runner.cmd_boot_cleanup(),
+                       lambda: runner.fail_closed(self.ops),
                        lambda: self.runner.revoke(None, "x"),
                        lambda: self.runner.settle_stale_in_flight(
                            dict(self.state(), in_flight={"card_id": "S6-05",
@@ -450,6 +456,113 @@ class FakeRunnerTests(unittest.TestCase):
             self.setUp()
             action()
             self.assertEqual(first_two(), [("marker", marker), ("unlink", sudoers)])
+
+    def run_main_fail_closed(self, argv, env_fd=None):
+        env = {key: value for key, value in os.environ.items() if key != "ARXCOVO_SESSION2_PLAN_FD"}
+        if env_fd is not None:
+            env["ARXCOVO_SESSION2_PLAN_FD"] = env_fd
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(runner.os, "geteuid", return_value=0, create=True), \
+                mock.patch.object(runner.os, "getuid", return_value=0, create=True), \
+                mock.patch.object(runner, "PosixOps", return_value=self.ops), \
+                mock.patch.object(runner.sys, "stderr", new=open(os.devnull, "w")) as sink:
+            try:
+                return runner.main(argv)
+            finally:
+                sink.close()
+
+    def test_plan_error_paths_mark_before_they_unlink(self):
+        sudoers = schema.PRODUCTION_PATHS["sudoers_path"]
+        marker = schema.PRODUCTION_PATHS["state_dir"] + "/expired"
+        for argv, code in ((["next"], runner.EXIT_USAGE),
+                           (["--timer-expire", "--plan", "/missing", "--plan-sha256", "0" * 64],
+                            runner.EXIT_REFUSED),
+                           (["--boot-cleanup", "--plan", "/missing", "--plan-sha256", "0" * 64],
+                            runner.EXIT_REFUSED)):
+            with self.subTest(argv=argv[0]):
+                self.setUp()
+                self.ops.paths.add(sudoers)
+                self.assertEqual(self.run_main_fail_closed(argv), code)
+                relevant = [e for e in self.ops.events if e[1] in (sudoers, marker)]
+                self.assertEqual(relevant, [("marker", marker), ("unlink", sudoers)])
+                self.assertNotIn(sudoers, self.ops.paths)
+
+    def test_fail_closed_tolerates_a_missing_state_directory(self):
+        def no_state_dir(path):
+            raise runner.Refusal(runner.EXIT_REFUSED, "path_walk_failed")
+        self.ops.create_marker = no_state_dir
+        self.ops.paths.add(schema.PRODUCTION_PATHS["sudoers_path"])
+        runner.fail_closed(self.ops)
+        self.assertNotIn(schema.PRODUCTION_PATHS["sudoers_path"], self.ops.paths)
+
+    def test_timer_unit_pre_steps_during_a_finishing_card_keep_it_completed(self):
+        import render_grant as render
+        service, boot = render._unit_texts(self.runner.plan, self.runner.plan_sha256, 1200)
+        for unit in (service, boot):
+            steps = [line for line in unit.splitlines() if line.startswith("ExecStartPre=")]
+            self.assertEqual(len(steps), 2)
+            self.assertIn("'expired'", steps[0])
+            self.assertIn(f"rm -f -- {self.runner.plan.sudoers_path}", steps[1])
+        steps = [line for line in service.splitlines() if line.startswith("ExecStartPre=")]
+
+        def unit_pre_steps(handle):  # the timer fires as the card finishes, before Python starts
+            if self.runner.marker_path in self.ops.paths:
+                return
+            for step in steps:
+                if "'expired'" in step:
+                    self.ops.create_marker(self.runner.marker_path)
+                else:
+                    self.ops.unlink(self.runner.plan.sudoers_path)
+        self.ops.behaviors["S6-05"] = {"on_poll": unit_pre_steps}
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_EXPIRED)
+        self.assertEqual(self.state()["next_index"], 1)
+        completed = self.audit()[0]
+        self.assertEqual((completed["event"], completed["exit_code"], completed["sudoers_d_status"]),
+                         ("completed", 0, "session2_grant_revoked"))
+        self.assert_revoked("revoked_after_inflight_finish")
+
+    def test_launch_time_is_the_one_checked_after_every_other_check(self):
+        expires = self.runner.plan.expires_utc_epoch
+        armed = []
+
+        def at_deadline():
+            self.ops.mono = 100.0 + (expires - NOW)
+            armed.append(True)
+
+        def tick():
+            if armed:
+                self.ops.mono += 1  # the clock ticks while the boot ID is read
+        self.ops.on_check = at_deadline
+        self.ops.on_boot_id = tick
+        self.assert_refused_at_start("start_deadline_passed")
+
+    def test_launch_exactly_at_the_deadline_records_that_time(self):
+        expires = self.runner.plan.expires_utc_epoch
+        self.ops.on_check = lambda: setattr(self.ops, "mono", 100.0 + (expires - NOW))
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
+        self.assertEqual(self.ops.spawned, ["S6-05"])
+        self.assertEqual(self.audit()[0]["started_utc"], expires)
+
+    def test_late_boot_mismatch_never_starts_the_card(self):
+        armed = []
+        self.ops.on_check = lambda: armed.append(True)
+        self.ops.on_boot_id = lambda: armed and setattr(self.ops, "boot", "0a0b0c0d-0000-4000-8000-0000000000ff")
+        self.assert_refused_at_start("wrong_boot")
+
+    def test_late_persisted_expiry_never_starts_the_card(self):
+        def expire_on_disk():
+            state = self.state()
+            state["expired"] = True
+            self.ops.state_bytes = runner.encode_state(state)
+        self.ops.on_check = expire_on_disk
+        self.assert_refused_at_start("state_expired")
+
+    def test_grant_owner_drift_never_starts_a_card(self):
+        for owner in ("1000:0", "0:1234"):
+            with self.subTest(owner=owner):
+                self.setUp()
+                self.ops.snap = SNAP.replace(f"arxcovo-session2 100000 0:0 ", f"arxcovo-session2 100000 {owner} ")
+                self.assert_refused_at_start("grant_missing")
 
     def test_owner_revoke_as_a_card_completes_keeps_the_card(self):
         codes = []
@@ -482,6 +595,11 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertFalse(check(SNAP_WITHOUT_GRANT, "arxcovo-session2", GRANT_SHA))
         self.assertFalse(check(SNAP + "\n" + GRANT_LINE, "arxcovo-session2", GRANT_SHA))
         self.assertFalse(check(SNAP.replace(" 440 ", " 640 "), "arxcovo-session2", GRANT_SHA))
+        for owner in ("1000:0", "0:1234", "1000:1000"):
+            drifted = SNAP.replace("arxcovo-session2 100000 0:0 ", f"arxcovo-session2 100000 {owner} ")
+            self.assertFalse(check(drifted, "arxcovo-session2", GRANT_SHA))
+            self.assertTrue(check(drifted, "arxcovo-session2", GRANT_SHA, owner))
+        self.assertFalse(check(SNAP + " extra", "arxcovo-session2", GRANT_SHA))
 
     def test_sudoers_delta_rules(self):
         delta = runner.sudoers_delta
@@ -804,6 +922,7 @@ class PosixRunnerTests(unittest.TestCase):
         run = runner.Runner(plan_bytes, ops, production=False)
         grant = hashlib.sha256(Path(self.paths["sudoers_path"]).read_bytes()).hexdigest()
         ops.write_state(run.state_path, runner.encode_state(runner.initial_state(run.plan_sha256, grant)))
+        run.grant_owner = f"{os.getuid()}:{os.getgid()}"  # the test drop-in is not root's
         return run
 
     def test_three_real_cards_then_revoke(self):

@@ -227,12 +227,13 @@ interpreter line, executed by descriptor.
 
 - **Wrapper.** It requires real and effective UID 0, exactly one verb (`next` or
   `revoke`), the pinned boot ID and an unexpired grant. For `next` on the wrong
-  boot or after expiry, it unlinks the drop-in first. It opens the root-owned
+  boot or after expiry, it writes the revoke marker `<state-dir>/expired` and
+  then unlinks the drop-in before anything else. It opens the root-owned
   `0600` runner and plan with `O_NOFOLLOW`, checks custody and the single link on
   the descriptor, compares SHA-256 in constant time, and executes
   `/usr/bin/python3 -I -B /proc/self/fd/<n> <verb>` with only `PATH=/usr/bin`,
-  `LC_ALL=C` and the plan descriptor. Any integrity failure also unlinks the
-  drop-in.
+  `LC_ALL=C` and the plan descriptor. Any integrity failure also writes the
+  marker and then unlinks the drop-in.
 - **Runner.** It holds an exclusive lock and keeps root-owned state
   (`status`, `next_index`, `expired`, used nonces, the in-flight card and
   history). `next` selects only `plan.cards[next_index]`. It re-hashes the
@@ -248,8 +249,9 @@ interpreter line, executed by descriptor.
   only a verified group: the leader's `/proc` start time and process group still
   match, or the leader is gone and members of its group remain (Linux never
   reuses a PID that is still a process group ID).
-- **Expiry while a card runs.** The timer marks the state expired before it
-  removes the drop-in, so no new card can start. It does not kill the running
+- **Expiry while a card runs.** The timer unit's first step writes the revoke
+  marker `<state-dir>/expired`; only its second step removes the drop-in, so no
+  new card can start. It does not kill the running
   card at the 4-hour deadline. It waits until the card finishes or exceeds its
   own `max_runtime_seconds`, and only then signals it. A card that finishes
   successfully after the removal still counts as completed (`sudoers_d_status`
@@ -267,18 +269,24 @@ interpreter line, executed by descriptor.
   install card. That card copies the earlier state and logs into a hidden
   root-only staging directory, verifies the copy and a digest manifest,
   publishes it as a timestamped archive with one rename and only then removes
-  the originals. It refuses on any symlink, special file or foreign uid or gid
-  in either tree, on a loose archive root, and while a grant or an in-flight
-  card remains; it never overwrites evidence.
+  the originals. It refuses on any symlink or special file in either tree, on
+  any state entry not `root:root`, on any log entry not owned by root with the
+  root or cards-log group, on a loose archive root, and while a grant or an
+  in-flight card remains; it never overwrites evidence.
 - **Start recheck and revoke ordering.** Under the lock, immediately before a
   card is launched, the runner rechecks the revoke marker, the expired state,
-  the start deadline, the boot and the pinned drop-in entry; any failure
-  revokes without starting the card. Every revoke path, including the wrapper
-  on expiry, wrong boot or integrity failure, writes `<state-dir>/expired`
-  before it unlinks the drop-in.
+  the boot, the pinned `root:root` `0440` drop-in entry and, last, the clock
+  against the start deadline; that one checked time is the recorded start, and
+  any failure revokes without starting the card or consuming its nonce. Every
+  path that removes the drop-in writes `<state-dir>/expired` first: the runner
+  (`next`, `revoke`, timer, boot cleanup and its plan-error fail-closed path),
+  the wrapper on expiry, wrong boot or integrity failure, the first
+  `ExecStartPre=` of both the timer and boot-cleanup units, and the fallback
+  card. A missing state directory is the only tolerated marker failure.
 - **Review-card trap.** Review cards replace the standard `/etc/sudoers.d`
   trap with one static line that reads the pinned drop-in digest at exit from
-  `<state-dir>/grant.sha256` (`root:root` `0400`, written by the install card).
+  `<state-dir>/grant.sha256` (`root:root` `0400`, exactly 64 lowercase hex
+  digits and a newline, written by the install card).
   It holds no digest, so review cards, plan, runner, drop-in and install card
   pin each other in one direction only.
 - **Units.** `step6-session2-revoke.timer` and `.service` live in
@@ -311,7 +319,8 @@ the custody of all of them before it publishes.
   back everything the card created.
 - The grant is gone after the last card, after any abort, at expiry, after a
   reboot, on `sudo <runner-path> revoke` and on the Path A fallback card. Each
-  path unlinks the drop-in first and then runs `visudo -c`.
+  path writes the revoke marker, then unlinks the drop-in before any other
+  cleanup, and then runs `visudo -c`.
 - Revocation keeps `state.json`, `audit.jsonl` and the card log as evidence. It
   removes the runner, the plan, the review copies and the units.
 - Host state left by an aborted or expired card is recovered only by the named

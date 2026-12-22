@@ -141,13 +141,15 @@ def sudoers_delta(before, after, grant_name, grant_sha256, grant_revoked):
     return "CHANGED"
 
 
-def grant_in_snapshot(snapshot, grant_name, grant_sha256):
-    """True when the snapshot holds exactly one entry for the grant, a regular
-    file whose digest is the pinned one."""
+def grant_in_snapshot(snapshot, grant_name, grant_sha256, owner="0:0"):
+    """True when the snapshot holds exactly one entry for the grant: a regular
+    file owned by root:root, mode 440, whose digest is the pinned one."""
     lines = [line for line in snapshot.split("\n") if line.split(" ", 1)[0] == grant_name]
-    return (len(lines) == 1 and lines[0].rsplit(" ", 1)[-1] == grant_sha256
-            and lines[0].split(" ")[1:2] == [f"{stat.S_IFREG:o}"]
-            and lines[0].split(" ")[3:4] == ["440"])
+    if len(lines) != 1:
+        return False
+    fields = lines[0].split(" ")
+    return (len(fields) == 6 and fields[1] == f"{stat.S_IFREG:o}" and fields[2] == owner
+            and fields[3] == "440" and fields[5] == grant_sha256)
 
 
 def group_status(ops, inflight):
@@ -586,6 +588,7 @@ class Runner:
         self.exec_dir = state_dir + "/exec"
         self.output_dir = state_dir + "/output"
         self.sudoers_dir = os.path.dirname(self.plan.sudoers_path)
+        self.grant_owner = "0:0"  # uid:gid of the drop-in in sudoers_snapshot
         self.libexec_dir = os.path.dirname(self.plan.runner_path)
 
     # state and logs
@@ -701,20 +704,31 @@ class Runner:
         return record
 
     def start_refusal(self, state, snapshot):
-        """Rechecked under the lock immediately before a card starts."""
+        """The final launch decision, under the lock, after every other check.
+
+        Returns (refusal or None, launch_utc). The clock is read last, after the
+        boot ID, the marker, the in-memory and persisted state and the
+        /etc/sudoers.d snapshot, and that one checked value is the start time.
+        """
         ops, plan = self.ops, self.plan
         if ops.exists(self.marker_path):
-            return "revoked_marker"
-        if state["expired"]:
-            return "state_expired"
-        if ops.now() > plan.expires_utc_epoch:
-            return "start_deadline_passed"
+            return "revoked_marker", None
+        if state["expired"] or state["status"] != "active":
+            return "state_expired", None
+        persisted = self._state_or_none()
+        if persisted is None or persisted["expired"] or persisted["status"] != "active":
+            return "state_expired", None
         if ops.boot_id() != plan.boot_id:
-            return "wrong_boot"
+            return "wrong_boot", None
         if not grant_in_snapshot(snapshot, os.path.basename(plan.sudoers_path),
-                                 state["grant_sha256"]):
-            return "grant_missing"
-        return None
+                                 state["grant_sha256"], self.grant_owner):
+            return "grant_missing", None
+        if ops.exists(self.marker_path):
+            return "revoked_marker", None
+        launch_utc = ops.now()
+        if launch_utc > plan.expires_utc_epoch:
+            return "start_deadline_passed", launch_utc
+        return None, launch_utc
 
     # verbs
     def cmd_next(self):
@@ -775,14 +789,14 @@ class Runner:
             return self._abort(state, "aborted", dict(base, refusal=str(exc)), EXIT_REFUSED)
 
         before = ops.sudoers_snapshot(self.sudoers_dir)
-        late = self.start_refusal(state, before)
+        late, launch_utc = self.start_refusal(state, before)
         if late:  # expiry, revocation or a lost grant while the checks ran
             ops.remove_tree(copy)
             _say(f"refuse {card.id}: {late}")
             self.revoke(state, "refused_expired", {"refused_card": card.id, "refusal": late})
             return EXIT_EXPIRED
         state["used_nonces"].append(nonce)
-        started_utc = ops.now()
+        started_utc = launch_utc  # the exact value the deadline check accepted
         log_path = f"{self.output_dir}/{card.id}.{nonce[:16]}.log"
         try:
             handle = ops.spawn_card(copy, log_path)
@@ -915,6 +929,7 @@ class Runner:
 
     def cmd_boot_cleanup(self):
         ops = self.ops
+        self.mark_revoked()
         ops.unlink(self.plan.sudoers_path)
         try:
             lock = ops.try_lock(self.lock_path)
@@ -954,6 +969,16 @@ def _read_plan_fd():
     return data
 
 
+def fail_closed(ops, paths=schema.PRODUCTION_PATHS):
+    """Remove the grant when the plan cannot be loaded: the revoke marker first
+    (a missing state directory means nothing ever ran), then the drop-in."""
+    try:
+        ops.create_marker(paths["state_dir"] + "/expired")
+    except (OSError, Refusal):
+        pass
+    ops.unlink(paths["sudoers_path"])
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
@@ -964,7 +989,7 @@ def main(argv=None):
             try:
                 runner = Runner(_read_plan_fd(), ops, production=True)
             except (Refusal, schema.PlanError, OSError):
-                ops.unlink(schema.PRODUCTION_PATHS["sudoers_path"])  # fail closed
+                fail_closed(ops)
                 raise
             return runner.cmd_next() if argv == ["next"] else runner.cmd_revoke()
         if (len(argv) == 5 and argv[0] in ("--timer-expire", "--boot-cleanup")
@@ -978,7 +1003,7 @@ def main(argv=None):
                     raise Refusal(EXIT_REFUSED, "plan_digest_mismatch")
                 runner = Runner(data, ops, production=True)
             except (Refusal, schema.PlanError):
-                ops.unlink(schema.PRODUCTION_PATHS["sudoers_path"])  # fail closed
+                fail_closed(ops)
                 raise
             return runner.cmd_timer_expire() if argv[0] == "--timer-expire" \
                 else runner.cmd_boot_cleanup()

@@ -1028,9 +1028,11 @@ to its own limit, stops its verified process group, records `aborted_mid_card` w
 `failed_card` and `recovery_card`, and revokes. A stop of the whole cgroup, such as a
 restart of the T3 user service, bypasses that signal shielding; it lands in the same
 fail-closed settle and recovery path. Each start is also rechecked under the lock right
-before the card is launched: expiry marker absent, state not expired, deadline not passed,
-same boot and the pinned drop-in present. Otherwise the card never starts and the grant is
-revoked (`refused_expired`).
+before the card is launched: expiry marker absent, state not expired, same boot, the
+pinned drop-in present as `root:root` `0440`, and last the deadline, whose checked time
+becomes the recorded start. Otherwise the card never starts, its nonce is not used and the
+grant is revoked (`refused_expired`). The timer and boot-cleanup units write the revoke
+marker in their first step, before they remove the drop-in.
 
 **Continuing after a stop.** A fresh plan, build and `S6-session2-grant-install` card
 are needed (Path A). The new plan carries a `continuation` block naming the earlier
@@ -1041,8 +1043,9 @@ suffix, starting at the first card that did not complete; a lone
 earlier `<state-dir>` and `<log-dir>` into a new root-only (`0700`) timestamped
 directory under `<state-dir>-archive/`, writes `.ARCHIVE.sha256` with the digest of
 every archived file and records the archive and its manifest digest in the new audit.
-It first refuses any symlink, special file or entry not owned by root (the log
-directory may carry the owner's group) anywhere in either tree, and an archive root
+It first refuses any symlink or special file anywhere in either tree, any state entry
+that is not `root:root`, and any log entry not owned by root with the root or
+cards-log group, as well as an archive root
 that is not `root:root` `0700`. It copies into a hidden `.staging-*` directory,
 verifies the copy and its manifest, publishes it with one rename and only then removes
 the originals; an interruption before the rename leaves the originals in place. It

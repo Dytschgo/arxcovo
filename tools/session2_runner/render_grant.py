@@ -65,8 +65,30 @@ def render_sudoers(plan, runner_sha256):
     return text.encode("ascii")
 
 
+def marker_command(state_dir, uid=0, gid=0):
+    """A self-contained python3 -c program, used as the first ExecStartPre= of
+    both units, that writes <state_dir>/expired before the drop-in is removed.
+
+    It opens the state directory with O_NOFOLLOW, requires uid:gid and mode
+    0700 on the descriptor, creates `expired` with O_NOFOLLOW and 0600, and
+    syncs both. A state directory that does not exist yet is the only accepted
+    absence (exit 0); anything else exits non-zero without following links.
+    The text holds no `$`, `%`, backslash or double quote, so systemd passes it
+    through unchanged inside one double-quoted argument.
+    """
+    schema.validate_safe_path(state_dir, "state_dir")
+    if type(uid) is not int or type(gid) is not int or uid < 0 or gid < 0:
+        raise RenderError("uid and gid must be non-negative integers")
+    return ("import os,sys; d='" + state_dir + "'; os.path.lexists(d) or sys.exit(0); "
+            "f=os.open(d,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC); s=os.fstat(f); "
+            f"(s.st_uid,s.st_gid,s.st_mode&4095)==({uid},{gid},448) or sys.exit(70); "
+            "m=os.open('expired',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,384,dir_fd=f); "
+            "os.fsync(m); os.close(m); os.fsync(f)")
+
+
 def _unit_texts(plan, plan_sha256, timer_wait):
     libexec = plan.runner_path.rsplit("/", 1)[0]
+    mark = marker_command(plan.state_dir)
     service = f"""\
 [Unit]
 Description=Arxcovo Step 6 Session 2 grant expiry (ADR 0093 amendment)
@@ -74,7 +96,8 @@ DefaultDependencies=no
 
 [Service]
 Type=oneshot
-ExecStartPre=/usr/bin/rm -f -- {plan.sudoers_path}
+ExecStartPre=-/usr/bin/python3 -I -B -c "{mark}"
+ExecStartPre=-/usr/bin/rm -f -- {plan.sudoers_path}
 ExecStart=/usr/bin/python3 -I -B {plan.python_path} --timer-expire --plan {plan.plan_path} --plan-sha256 {plan_sha256}
 TimeoutStartSec={timer_wait}
 """
@@ -90,7 +113,8 @@ RequiresMountsFor=/etc/sudoers.d {plan.state_dir} {libexec}
 
 [Service]
 Type=oneshot
-ExecStartPre=/usr/bin/rm -f -- {plan.sudoers_path}
+ExecStartPre=-/usr/bin/python3 -I -B -c "{mark}"
+ExecStartPre=-/usr/bin/rm -f -- {plan.sudoers_path}
 ExecStart=-/usr/bin/python3 -I -B {plan.python_path} --boot-cleanup --plan {plan.plan_path} --plan-sha256 {plan_sha256}
 ExecStart=-/usr/bin/rm -rf -- {libexec} {plan.review_dir} {plan.state_dir}/exec
 ExecStart=-/usr/bin/rm -f -- /etc/systemd/system/local-fs.target.wants/{runner.BOOT_UNIT} /etc/systemd/system/{runner.BOOT_UNIT}
@@ -222,11 +246,12 @@ without() { grep -v -x -F -e "$1" -e "$2" || true; }
 # directory, verify the copy, publish it with one rename, and only then remove
 # the originals. An interruption before the rename leaves the originals intact
 # and only a hidden .staging-* directory, which is never treated as an archive.
-# Never overwrites. Refuses while a grant or card is live, and on any symlink,
-# foreign uid or gid, or unexpected file type anywhere in either tree.
+# Never overwrites. Refuses while a grant or card is live, and on any symlink
+# or unexpected file type anywhere in either tree. Every STATE entry must be
+# UID:GID; LOGDIR entries may instead carry LOG_GID (the cards log group).
 #   archive_prior_evidence STATE LOGDIR ARCHIVE_ROOT GRANT UID GID LOG_GID
 archive_prior_evidence() {
-  local state=$1 logdir=$2 root=$3 grant=$4 uid=$5 gid=$6 loggid=$7 src bad stage dest
+  local state=$1 logdir=$2 root=$3 grant=$4 uid=$5 gid=$6 loggid=$7 src bad stage dest tree group
   archived_to=''
   archive_manifest_sha256=''
   if absent "$state" && absent "$logdir"; then echo "pass prior_evidence=none"; return 0; fi
@@ -234,12 +259,14 @@ archive_prior_evidence() {
   for src in "$state" "$logdir" "$root"; do
     if [ -L "$src" ]; then echo "refuse prior_evidence_symlink"; return 70; fi
   done
-  for src in "$state" "$logdir"; do
-    if absent "$src"; then continue; fi
-    if [ ! -d "$src" ]; then echo "refuse prior_evidence_type"; return 70; fi
-    bad=$(find "$src" \( -type l -o ! \( -type f -o -type d \) -o ! -uid "$uid" \
-      -o \( ! -gid "$gid" ! -gid "$loggid" \) \) -print -quit) || bad=unreadable
-    if [ -n "$bad" ]; then echo "refuse prior_evidence_custody"; return 70; fi
+  # STATE: every entry uid:gid. LOGDIR: uid, and gid or the log group.
+  for src in state log; do
+    if [ "$src" = state ]; then tree=$state; group=$gid; else tree=$logdir; group=$loggid; fi
+    if absent "$tree"; then continue; fi
+    if [ ! -d "$tree" ]; then echo "refuse prior_evidence_type"; return 70; fi
+    bad=$(find "$tree" \( -type l -o ! \( -type f -o -type d \) -o ! -uid "$uid" \
+      -o \( ! -gid "$gid" ! -gid "$group" \) \) -print -quit) || bad=unreadable
+    if [ -n "$bad" ]; then echo "refuse prior_evidence_custody:$src"; return 70; fi
   done
   if [ -e "$state/state.json" ] && ! grep -q -F '"in_flight":null' "$state/state.json"; then
     echo "refuse prior_card_in_flight"
@@ -259,7 +286,7 @@ archive_prior_evidence() {
       return 70
     fi
   done
-  if ! (cd -- "$stage" && find . -type f ! -name .ARCHIVE.sha256 -exec sha256sum {} + | sort) > "$stage/.ARCHIVE.sha256" \
+  if ! (cd -- "$stage" && find . -type f ! -path ./.ARCHIVE.sha256 -exec sha256sum {} + | sort) > "$stage/.ARCHIVE.sha256" \
     || ! chmod 0400 -- "$stage/.ARCHIVE.sha256" \
     || ! (cd -- "$stage" && sha256sum -c --quiet .ARCHIVE.sha256) || ! sync; then
     echo "refuse archive_manifest_failed (originals untouched, $stage left hidden)"
@@ -309,7 +336,10 @@ finish() {
   if [ -n "$mirror" ]; then rm -rf -- "$mirror"; fi
   if [ "$rc" -ne 0 ]; then
     echo "rollback rc=$rc"
-    if [ "$published" = 1 ] && sha_is "$SUDOERS_SHA256" "$SUDOERS"; then rm -f -- "$SUDOERS"; fi
+    if [ "$published" = 1 ] && sha_is "$SUDOERS_SHA256" "$SUDOERS"; then
+      if [ -d "$STATE" ] && [ ! -L "$STATE" ] && [ ! -L "$STATE/expired" ]; then ( : > "$STATE/expired" ); fi
+      rm -f -- "$SUDOERS"
+    fi
     if [ "$staged" = 1 ]; then rm -f -- "$STAGE"; fi
     systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1
     systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1
@@ -687,6 +717,8 @@ SESSION2_TRAP = (
     "g2=\"$gs  /etc/sudoers.d/arxcovo-session2\"; "
     "g1=$(printf \"%s\\n\" \"$before\" | grep -x -E \"arxcovo-session2 f 0:0 440 [0-9]+\" || true); "
     "if ! printf \"%s\" \"$gs\" | grep -q -x -E \"[0-9a-f]{64}\" "
+    "|| [ \"$(printf \"%s\\n\" \"$gs\" | /usr/bin/sha256sum | cut -c1-64)\" "
+    "!= \"$(/usr/bin/sha256sum < \"$gf\" | cut -c1-64)\" ] "
     "|| [ \"$(printf \"%s\\n\" \"$before\" | grep -c -x -F -e \"$g2\")\" != 1 ] "
     "|| [ \"$(printf \"%s\\n\" \"$g1\" | grep -c .)\" != 1 ]; "
     "then echo sudoers_d=GRANT_MISSING; rc=72; "

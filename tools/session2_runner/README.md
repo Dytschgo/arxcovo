@@ -96,15 +96,20 @@ repository and of agent output.
   never kills a card inside its own `max_runtime_seconds`. The boot cleanup unit
   removes the grant and any leftover runner files after any reboot.
 - Each card start is rechecked under the lock immediately before launch:
-  no revoke marker, state not expired, deadline not passed, same boot, and the
-  pinned drop-in present in `/etc/sudoers.d`. Every revoke path (runner, timer,
-  owner `revoke`, the wrapper on expiry, wrong boot or integrity failure, and
-  the fallback card) writes `<state-dir>/expired` before it unlinks the grant.
+  no revoke marker, state not expired, same boot, the
+  pinned drop-in present in `/etc/sudoers.d` as `root:root` `0440`, and last
+  the clock against the deadline; that checked time is the recorded start.
+  Every path that removes the grant writes `<state-dir>/expired` first: the
+  runner (including boot cleanup and the plan-error fail-closed path), the
+  first `ExecStartPre=` of the timer and boot-cleanup units, the wrapper on
+  expiry, wrong boot or integrity failure, and the fallback card.
 - Reinstalling after a revoked run archives the previous state and logs into a
   new `0700` timestamped directory under `<state-dir>-archive/` with a
-  `.ARCHIVE.sha256` manifest. It refuses on any symlink, special file or foreign
-  uid or gid in either tree, on a loose archive root, and while a grant or an
-  in-flight card remains. It copies into a hidden `.staging-*` directory,
+  `.ARCHIVE.sha256` manifest that also hashes any nested file of that name.
+  It refuses on any symlink or special file in either tree, on any state entry
+  not `root:root`, on any log entry not owned by root with the root or
+  cards-log group, on a loose archive root, and while a grant or an in-flight
+  card remains. It copies into a hidden `.staging-*` directory,
   verifies, publishes with one rename and only then removes the originals.
 - The units are named `step6-session2-*`, so they never match `arxcovo-*` or
   `arxd` unit checks.

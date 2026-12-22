@@ -144,7 +144,7 @@ class RenderTests(unittest.TestCase):
         self.assertIn(f"ExecStart=-/usr/bin/rm -rf -- {libexec} {paths['review_dir']} "
                       f"{paths['state_dir']}/exec\n", self.install)
         self.assertIn("WantedBy=local-fs.target", self.install)
-        self.assertIn("ExecStartPre=/usr/bin/rm -f -- /etc/sudoers.d/arxcovo-session2", self.install)
+        self.assertIn("ExecStartPre=-/usr/bin/rm -f -- /etc/sudoers.d/arxcovo-session2", self.install)
         self.assertIn(f"--timer-expire --plan {schema.PRODUCTION_PATHS['plan_path']} --plan-sha256 {plan_sha}",
                       self.install)
         self.assertIn(f"--boot-cleanup --plan {schema.PRODUCTION_PATHS['plan_path']} --plan-sha256 {plan_sha}",
@@ -154,6 +154,46 @@ class RenderTests(unittest.TestCase):
         for name in render.UNIT_NAMES:
             self.assertFalse(name.startswith(("arxcovo-", "arxd")))
         self.assertFalse(re.search(r"\barxcovo-[a-z-]+\.(service|timer|socket)\b", self.install))
+
+    def test_both_units_write_the_marker_before_they_remove_the_drop_in(self):
+        plan = schema.load_plan(self.plan_bytes)
+        mark = f'ExecStartPre=-/usr/bin/python3 -I -B -c "{render.marker_command(plan.state_dir)}"'
+        rm = f"ExecStartPre=-/usr/bin/rm -f -- {plan.sudoers_path}"
+        service, boot = render._unit_texts(plan, hashlib.sha256(self.plan_bytes).hexdigest(), 1200)
+        for unit in (service, boot):
+            lines = unit.splitlines()
+            pre = [line for line in lines if line.startswith("ExecStartPre=")]
+            self.assertEqual(pre, [mark, rm])
+            first_start = next(i for i, line in enumerate(lines) if line.startswith("ExecStart="))
+            self.assertLess(lines.index(mark), lines.index(rm))
+            self.assertLess(lines.index(rm), first_start)
+            self.assertEqual(sum(plan.sudoers_path in line for line in lines
+                                 if line.startswith(("ExecStart", "ExecStop"))), 1)
+
+    def test_install_card_embeds_both_marker_steps(self):
+        plan = schema.load_plan(self.plan_bytes)
+        mark = f'ExecStartPre=-/usr/bin/python3 -I -B -c "{render.marker_command(plan.state_dir)}"\n'
+        rm = f"ExecStartPre=-/usr/bin/rm -f -- {plan.sudoers_path}\n"
+        self.assertEqual(self.install.count(mark + rm), 2)
+        self.assertNotIn(f"ExecStartPre=/usr/bin/rm", self.install)
+
+    def test_cards_write_the_marker_before_removing_the_drop_in(self):
+        marker = '( : > "$STATE/expired" )'
+        rollback = self.install[self.install.index("finish() {"):self.install.index("trap finish EXIT")]
+        self.assertLess(rollback.index(marker), rollback.index('rm -f -- "$SUDOERS"'))
+        self.assertLess(self.revoke.index(marker), self.revoke.index('rm -f -- "$SUDOERS" "$STAGE"'))
+
+    def test_marker_command_is_systemd_safe(self):
+        text = render.marker_command("/var/lib/arxcovo-session2")
+        for forbidden in ("$", "%", "\\", '"', "\n"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("os.O_NOFOLLOW", text)
+        self.assertIn("(0,0,448)", text)
+        for bad in ("relative", "/a b", "/x'y"):
+            with self.assertRaises((render.RenderError, schema.PlanError)):
+                render.marker_command(bad)
+        with self.assertRaises(render.RenderError):
+            render.marker_command("/var/lib/x", uid=-1)
 
     def test_revoke_card(self):
         self.assertNotRegex(self.revoke, r"@@[A-Z0-9_]+@@")
@@ -272,6 +312,8 @@ GRANT_SHA = "a7" * 32
 GRANT_ENTRY = "arxcovo-session2 f 0:0 440 321\n" + GRANT_SHA + "  /etc/sudoers.d/arxcovo-session2"
 OTHER_ENTRY = "10-owner f 0:0 440 40\n" + "b8" * 32 + "  /etc/sudoers.d/10-owner"
 IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+SUPPLEMENTARY_GID = next((g for g in (os.getgroups() if hasattr(os, "getgroups") else [])
+                          if hasattr(os, "getgid") and g != os.getgid()), None)
 
 
 @unittest.skipUnless(LINUX, "needs GNU coreutils stat on Linux")
@@ -348,6 +390,9 @@ class Session2TrapTests(unittest.TestCase):
             "wrong_digest": lambda: self.write_digest("d0" * 32 + "\n"),
             "upper_case": lambda: self.write_digest(GRANT_SHA.upper() + "\n"),
             "no_newline": lambda: self.write_digest(GRANT_SHA + "0"),
+            "nul_byte": lambda: self.write_digest(GRANT_SHA + "\x00"),
+            "carriage_return": lambda: self.write_digest(GRANT_SHA + "\r"),
+            "space": lambda: self.write_digest(GRANT_SHA + " "),
             "two_links": lambda: os.link(self.gf, self.gd / "second"),
             "symlink": lambda: (os.rename(self.gf, self.root / "real"),
                                 os.symlink(self.root / "real", self.gf)),
@@ -370,6 +415,58 @@ class Session2TrapTests(unittest.TestCase):
     def test_trap_refuses_a_digest_file_not_owned_by_root(self):
         both = OTHER_ENTRY + "\n" + GRANT_ENTRY + "\n"
         self.assertEqual(self.run_card(both, both, owner="0:0"), (72, "sudoers_d=GRANT_MISSING"))
+
+
+@unittest.skipUnless(LINUX, "needs Linux O_DIRECTORY and ownership semantics")
+class MarkerCommandTests(unittest.TestCase):
+    """Runs the exact python3 -c program from the units against a temporary state dir."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.marker = self.state / "expired"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_marker(self, uid=None, gid=None):
+        uid = os.getuid() if uid is None else uid
+        gid = os.getgid() if gid is None else gid
+        program = render.marker_command(str(self.state), uid, gid)
+        return subprocess.run([sys.executable, "-I", "-B", "-c", program], capture_output=True,
+                              text=True, timeout=60).returncode
+
+    def test_writes_a_private_marker(self):
+        self.state.mkdir(mode=0o700)
+        os.chmod(self.state, 0o700)
+        self.assertEqual(self.run_marker(), 0)
+        self.assertTrue(self.marker.is_file())
+        self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.run_marker(), 0)  # idempotent
+
+    def test_missing_state_dir_is_the_only_accepted_absence(self):
+        self.assertEqual(self.run_marker(), 0)
+        self.assertFalse(self.state.exists())
+
+    def test_refuses_without_following_links_or_on_loose_custody(self):
+        target = self.root / "elsewhere"
+        target.mkdir(mode=0o700)
+        os.chmod(target, 0o700)
+        os.symlink(target, self.state)
+        self.assertNotEqual(self.run_marker(), 0)
+        self.assertFalse((target / "expired").exists())
+        os.unlink(self.state)
+        self.state.mkdir(mode=0o700)
+        os.chmod(self.state, 0o755)
+        self.assertEqual(self.run_marker(), 70)
+        os.chmod(self.state, 0o700)
+        self.assertEqual(self.run_marker(uid=os.getuid() + 1), 70)
+        self.assertEqual(self.run_marker(gid=os.getgid() + 1), 70)
+        self.assertFalse(self.marker.exists())
+        os.symlink(target / "planted", self.marker)
+        self.assertNotEqual(self.run_marker(), 0)
+        self.assertFalse((target / "planted").exists())
 
 
 @unittest.skipUnless(LINUX and shutil.which("gcc"), "the end-to-end pin chain needs Linux and gcc")
@@ -542,14 +639,59 @@ class ArchivePriorEvidenceTests(unittest.TestCase):
         rc, out = self.archive_once(ids=(uid, gid + 1, gid + 2))
         self.assertEqual((rc, "refuse prior_evidence_custody" in out), (70, True))
         self.assertFalse(self.archive.exists())
-        # The trees pass on the log group, but the archive root must be uid:gid.
         self.archive.mkdir(mode=0o700)
-        rc, out = self.archive_once(ids=(uid, gid + 1, gid))
-        self.assertEqual((rc, "refuse archive_root_custody" in out), (70, True))
+        if SUPPLEMENTARY_GID is not None:  # trees pass, but the archive root must be uid:gid
+            os.chown(self.archive, -1, SUPPLEMENTARY_GID)
+            rc, out = self.archive_once()
+            self.assertEqual((rc, "refuse archive_root_custody" in out), (70, True))
+            os.chown(self.archive, -1, gid)
         os.chmod(self.archive, 0o755)
         rc, out = self.archive_once()
         self.assertEqual((rc, "refuse archive_root_custody" in out), (70, True))
         self.assert_untouched(originals)
+
+    def test_the_log_group_is_refused_anywhere_in_state(self):
+        uid, gid, _ = self.ids
+        originals = self.retained()
+        # Every STATE entry carries only the "log group" here: refused for STATE.
+        rc, out = self.archive_once(ids=(uid, gid + 1, gid))
+        self.assertEqual(rc, 70, out)
+        self.assertIn("refuse prior_evidence_custody:state", out)
+        self.assert_untouched(originals)
+        if SUPPLEMENTARY_GID is None:
+            self.skipTest("no supplementary group to chgrp a single nested entry")
+        os.chown(self.state / "output" / "S6-05.log", -1, SUPPLEMENTARY_GID)
+        rc, out = self.archive_once(ids=(uid, gid, SUPPLEMENTARY_GID))
+        self.assertEqual(rc, 70, out)
+        self.assertIn("refuse prior_evidence_custody:state", out)
+        self.assert_untouched(originals)
+
+    @unittest.skipIf(SUPPLEMENTARY_GID is None, "no supplementary group for the log entries")
+    def test_the_log_group_is_accepted_in_the_log_directory_only(self):
+        uid, gid, _ = self.ids
+        originals = self.retained()
+        for path in (self.log, self.log / "cards.log"):
+            os.chown(path, -1, SUPPLEMENTARY_GID)
+        rc, out = self.archive_once(ids=(uid, gid, SUPPLEMENTARY_GID))
+        self.assertEqual(rc, 0, out)
+        (dest,) = self.published()
+        for rel, data in originals.items():
+            self.assertEqual((dest / rel).read_bytes(), data)
+
+    def test_nested_manifest_names_are_hashed_too(self):
+        originals = self.retained()
+        (self.state / ".ARCHIVE.sha256").write_text("planted in state\n")
+        (self.log / "sub").mkdir()
+        (self.log / "sub" / ".ARCHIVE.sha256").write_text("planted in log\n")
+        originals["state/.ARCHIVE.sha256"] = b"planted in state\n"
+        originals["log/sub/.ARCHIVE.sha256"] = b"planted in log\n"
+        rc, out = self.archive_once()
+        self.assertEqual(rc, 0, out)
+        (dest,) = self.published()
+        manifest = (dest / ".ARCHIVE.sha256").read_text().splitlines()
+        self.assertEqual(sorted(manifest), sorted(
+            f"{hashlib.sha256(data).hexdigest()}  ./{rel}" for rel, data in originals.items()))
+        self.assertFalse(any(line.endswith("  ./.ARCHIVE.sha256") for line in manifest))
 
     def assert_interrupted_then_recovered(self, prelude, reason):
         originals = self.retained()
