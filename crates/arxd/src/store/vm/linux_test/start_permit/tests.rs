@@ -696,7 +696,9 @@ fn missing_or_conflicting_permission_stays_quarantined() {
         ),
         (
             |fx, _| {
-                fx.sql("UPDATE linux_test_run_v1 SET transport=X'00000000000000000000000000000001'");
+                fx.sql(
+                    "UPDATE linux_test_run_v1 SET transport=X'00000000000000000000000000000001'",
+                );
             },
             "",
         ),
