@@ -1203,6 +1203,34 @@ mod tests {
         Artifact::new(role, LocalPath::parse(path).unwrap()).unwrap()
     }
 
+    /// The DNS fence harness (tools/fence-test) boots stock QEMU with the
+    /// network and NIC in net-args.json; they must stay the generated ones.
+    fn assert_fence_harness_args(args: &[String], lease: Option<u16>) {
+        let json: Value =
+            serde_json::from_str(include_str!("../../../../tools/fence-test/net-args.json"))
+                .unwrap();
+        let text = |key: &str| json[key].as_str().unwrap().to_owned();
+        let (network, nic) = match lease {
+            None => (text("network"), text("nic")),
+            Some(port) => (
+                text("network") + &text("web_forward").replace("{lease}", &port.to_string()),
+                text("web_nic"),
+            ),
+        };
+        let values = |flag: &str| {
+            args.windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("-netdev"), [network]);
+        let nics = values("-device")
+            .into_iter()
+            .filter(|device| device.contains("netdev="))
+            .collect::<Vec<_>>();
+        assert_eq!(nics, [nic]);
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     fn assert_windows_public_egress_fixture_boots(recipe: &BootRecipe<'_>) {
         use crate::vm::public_egress::{EgressMode, qualification::SealProfile};
@@ -1339,6 +1367,7 @@ mod tests {
         recipe.disk_header = undersized;
         let restricted = recipe.plan().unwrap();
         assert_eq!(restricted.kind(), PlanKind::StaticWebBoot);
+        assert_fence_harness_args(restricted.args(), Some(lease.port()));
         assert!(
             restricted
                 .args()
@@ -1534,6 +1563,7 @@ mod tests {
             vcpus: 1,
         };
         let plan = recipe.plan().unwrap();
+        assert_fence_harness_args(plan.args(), None);
         let expected = [
             (Qemu, &image),
             (Data, &data),
