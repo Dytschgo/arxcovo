@@ -1385,6 +1385,16 @@ async fn r6_shutdown_report_store_only() {
         let l = c.leader().await;
         let held = c.node(l).sm.as_ref().unwrap().clone();
         let mut n = report_take_node(&mut c, l);
+        // Convergence can receive its reply before the read owner exits.
+        // Join the setup owners before measuring shutdown of the held store.
+        timeout(Duration::from_secs(2), async {
+            let owners = &mut n.owners.get_mut().unwrap().set;
+            while let Some(owner) = owners.join_next().await {
+                owner.expect("setup owner panicked");
+            }
+        })
+        .await
+        .expect("setup owners did not finish before shutdown");
         let result = timeout(Duration::from_millis(5500), n.shutdown())
             .await
             .unwrap();
