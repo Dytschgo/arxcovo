@@ -19,12 +19,15 @@ red time.
   (sort the sample and select rank `ceil(n × percentile)`).
 - **Windows Rust job wall time.** Independently sample the latest 20
   completed main push first attempts with usable timestamps for both Windows
-  Rust shards (or the single job on older runs). Take the longer shard duration
-  for each run. Include cancelled and timed-out jobs at their elapsed
+  Rust shards (or the single job on older runs). For runs with a shared
+  Windows build, take the longest of the build-to-shard paths, the Windows
+  checks job and, where present, the separate Windows authority fence job.
+  The NTFS skip metric still uses only the nextest logs.
+  Include cancelled and timed-out jobs at their elapsed
   wall time; `ci_windows_rust_job_cancels` reports their count in that sample.
   A job counts as started only with a valid job `started_at` and runner
   assignment, or a step with a valid `started_at`. Exclude runs with an unstarted
-  shard from both percentiles and the cancel count. List observations with unusable times
+  worker on the Windows Rust path from both percentiles and the cancel count. List observations with unusable times
   in the p50 row details. If fewer than 20 usable observations remain, return
   all three Windows rows as unmeasured with the reason. p50 and
   p90 use nearest rank. These are scoreboard metrics only;

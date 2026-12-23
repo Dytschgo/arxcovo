@@ -183,8 +183,9 @@ in-process fixtures, so the real helpers, KVM and Sentinel paths remain
   `authority fence (ubuntu-latest)` job, which passed in 4m 15s
   ([job 151380913480](https://github.com/Dytschgo/arxcovo/actions/runs/49208024858/job/151380913480)).
   Record that job's result at the review commit.
-- [ ] Pass the Windows [compile-fail gate](../tools/ci/authority-fence/check.py)
-  (`check.py`) in CI at the review commit.
+- [ ] Pass the Windows authority-fence suite in `authority fence (windows-latest)`
+  and the [compile-fail gate](../tools/ci/authority-fence/check.py) (`check.py`)
+  in `rust (windows-latest, build)` at the review commit.
 - [ ] Confirm the 3c-2 probes and the masked caller census from
   [ADR 0100](adr/0100-linux-test-v1-composition-and-userspace-producers.md#steps-and-acceptance)
   exist and pass. [#998](https://github.com/Dytschgo/arxcovo/pull/998) added `attest_accepted` and the masked caller census to

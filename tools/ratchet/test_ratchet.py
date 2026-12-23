@@ -329,15 +329,20 @@ class CiTests(unittest.TestCase):
                 job("shard 2/2", 350, 620), job("checks", 0, 200)]
         bad = [*base[:2], job("shard 2/2", 309, 620), base[-1]]
         slow_checks = [*base[:3], job("checks", 0, 640)]
-        rows = [self.run_row(number, self.cutoff) for number in range(1, 4)]
+        fence = job("unused", 10, 710) | {
+            "name": "authority fence (windows-latest)", "conclusion": "timed_out",
+        }
+        rows = [self.run_row(number, self.cutoff) for number in range(1, 5)]
         with (
-            patch("collect_ci.SAMPLE_SIZE", 2),
-            patch("collect_ci.gh_json", side_effect=[bad, slow_checks, base]),
+            patch("collect_ci.SAMPLE_SIZE", 3),
+            patch("collect_ci.gh_json", side_effect=[bad, [*base, fence], slow_checks, base]) as api,
         ):
             values, details = collect_windows_rust_jobs(rows, self.cutoff)
-        self.assertEqual(values["ci_windows_rust_job_p50_s"], 610)
-        self.assertEqual(values["ci_windows_rust_job_p90_s"], 640)
-        self.assertEqual(details["sample_run_ids"], [2, 1])
+        self.assertEqual(values["ci_windows_rust_job_p50_s"], 640)
+        self.assertEqual(values["ci_windows_rust_job_p90_s"], 700)
+        self.assertEqual(values["ci_windows_rust_job_cancels"], 1)
+        self.assertEqual(details["sample_run_ids"], [3, 2, 1])
+        self.assertIn('select(.name == "authority fence (windows-latest)")', api.call_args.args[1])
         self.assertIn("before the archive", details["missing_job_observations"][0]["reason"])
 
     def test_missing_anchor_or_seed_is_rejected(self):
