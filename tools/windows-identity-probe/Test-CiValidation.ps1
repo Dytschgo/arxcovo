@@ -110,9 +110,10 @@ $entry=Get-Content -Raw "$PSScriptRoot/Invoke-DisposableCi.ps1"
 $begin=$entry.IndexOf('        $buffer = [char[]]::new(131073)')
 $end=$entry.IndexOf('        exit $p.ExitCode', $begin)
 Assert-Probe ($begin -ge 0 -and $end -gt $begin)
-$readCode=$entry.Substring($begin,$end-$begin).Replace("'__ROOT__\result.jsonl'", '$resultFile').Replace('20000','1500')
-$reader=[scriptblock]::Create($readCode)
-foreach ($case in @(@{code='[Console]::Write("fixed-output")';pass=$true}, @{code='[Console]::Write("x" * 131074)';pass=$false;reason='bounded-output-or-time'}, @{code='Start-Sleep -Seconds 10';pass=$false;reason='output-timeout'})) {
+$readCode=$entry.Substring($begin,$end-$begin).Replace("'__ROOT__\result.jsonl'", '$resultFile')
+# Only the hung child gets a short limit. The others keep the real one, so a slow PowerShell start is not a timeout.
+foreach ($case in @(@{code='[Console]::Write("fixed-output")';pass=$true}, @{code='[Console]::Write("x" * 131074)';pass=$false;reason='bounded-output-or-time'}, @{code='Start-Sleep -Seconds 10';pass=$false;reason='output-timeout';limit='1500'})) {
+    $reader=[scriptblock]::Create($(if ($case.limit) { $readCode.Replace('20000',$case.limit) } else { $readCode }))
     $start=[Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     $start.UseShellExecute=$false; $start.RedirectStandardOutput=$true; $start.CreateNoWindow=$true
     foreach ($arg in @('-NoProfile','-Command',$case.code)) { $start.ArgumentList.Add($arg) }
