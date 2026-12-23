@@ -102,9 +102,9 @@ def qemu_argv(exe, fw, kernel, initrd, net, nic, pcap, serial):
     return argv
 
 
-def query(nonce, qid=0x4152):
+def query(nonce, qid=0x4152, zone=ZONE):
     q = struct.pack('>6H', qid, 0x0100, 1, 0, 0, 0)
-    for label in [nonce] + ZONE.split('.'):
+    for label in [nonce] + zone.split('.'):
         q += bytes([len(label)]) + label.encode()
     return q + b'\0' + struct.pack('>HH', 1, 1)
 
@@ -156,8 +156,9 @@ INIT = '''#!/bin/busybox sh
 export PATH=/bin
 /bin/busybox mount -t proc p /proc
 /bin/busybox --install -s /bin
-insmod /m/failover.ko && insmod /m/net_failover.ko && insmod /m/virtio_net.ko
-ip link set lo up; ip link set eth0 up; ip addr add 10.0.2.15/24 dev eth0; ip route add default via 10.0.2.2
+ok=1; for a in insmod ip nslookup nc sleep cat poweroff; do [ -x /bin/$a ] || ok=; done; [ "$ok" ] && echo ARX-STAGE-applets
+insmod /m/failover.ko && insmod /m/net_failover.ko && insmod /m/virtio_net.ko && echo ARX-STAGE-drivers
+ip link set lo up && ip link set eth0 up && ip addr add 10.0.2.15/24 dev eth0 && ip route add default via 10.0.2.2 && echo ARX-STAGE-network
 sleep 2
 while read i p d; do
   if [ "$p" = udp ]; then nslookup "$(cat /q/$i)" "$d" >/dev/null 2>&1 &
@@ -169,11 +170,30 @@ poweroff -f
 '''
 
 
+STAGES = ('ARX-STAGE-applets', 'ARX-STAGE-drivers', 'ARX-STAGE-network', 'ARX-DONE')  # fixed serial markers
+MODULES = ('failover', 'net_failover', 'virtio_net')  # load order
+BUILTIN = ('kernel/drivers/virtio/virtio.ko', 'kernel/drivers/virtio/virtio_ring.ko', 'kernel/drivers/virtio/virtio_pci.ko')
+
+
+def missing_stages(serial):
+    return [m for m in STAGES if m.encode() not in serial]
+
+
+def check_modules(mods, builtin):
+    """The pinned kernel's closure: each module depends only on modules loaded before it; virtio PCI is built in."""
+    for i, name in enumerate(MODULES):
+        deps = re.findall(rb'\0depends=([^\0]*)\0', b'\0' + mods[name])
+        if len(deps) != 1 or set(filter(None, deps[0].decode().split(','))) - set(MODULES[:i]):
+            raise Refused('kernel module closure differs')
+    if not set(BUILTIN) <= set(builtin.split()):
+        raise Refused('kernel lacks built-in virtio PCI')
+
+
 def guest_image(busybox, modules, attempts):
     """attempts: [(nonce, proto, dst_ip)]. UDP sends the nonce name via nslookup, TCP a length-prefixed query via nc."""
     e = [(d, 0o40755, b'', 0) for d in ('bin', 'dev', 'proc', 'm', 'q')] + [('dev/console', 0o20600, b'', 1),
          ('init', 0o100755, INIT.encode(), 0), ('bin/busybox', 0o100755, busybox, 0)]
-    e += [('m/%s.ko' % k, 0o100644, modules[k], 0) for k in ('failover', 'net_failover', 'virtio_net')]
+    e += [('m/%s.ko' % k, 0o100644, modules[k], 0) for k in MODULES]
     lst = ''
     for i, (nonce, proto, dst) in enumerate(attempts):
         q = query(nonce)
@@ -245,6 +265,8 @@ def pcapng_frames(b):
             return out, 'pcapng: section'
         if typ == 0x0A0D0D0A and (len(body) < 16 or body[:8] != b'\x4d\x3c\x2b\x1a\x01\x00\x00\x00'):
             return out, 'pcapng: section header'
+        if typ == 5 and len(body) < 12:
+            return out, 'pcapng: statistics'
         if typ == 1:
             if len(body) < 8 or struct.unpack_from('<H', body)[0] != 1:
                 return out, 'pcapng: link type'
@@ -287,6 +309,8 @@ def packets(frames):
                 err = err or 'frame: malformed TCP/UDP'
                 continue
             out.append((17, src, dst, sport, dport, 0, 0, f[t + 8:t + ulen]))
+        elif not 20 <= (f[t + 12] >> 4) * 4 <= end - t:
+            err = err or 'frame: malformed TCP/UDP'
         else:
             out.append((6, src, dst, sport, dport, f[t + 13], struct.unpack_from('>I', f, t + 4)[0], f[t + (f[t + 12] >> 4) * 4:end]))
     return out, err
@@ -294,7 +318,7 @@ def packets(frames):
 
 def tcp_streams(pk):
     """({(src, sport, dst, dport): bytes}, category). Data sits relative to the stream's one SYN; anything else,
-    a gap or a conflicting overlap is reported as ambiguous, never resolved."""
+    a gap or a conflicting overlap is reported as ambiguous, never resolved. A NUL marks each gap."""
     syn, segs, out, err = {}, {}, {}, None
     for p in pk:
         if p[0] == 6:
@@ -314,9 +338,10 @@ def tcp_streams(pk):
             for i, byte in enumerate(d):
                 if buf.setdefault(o + i, byte) != byte:
                     err = 'tcp: conflicting overlap'
-        if sorted(buf) != list(range(len(buf))):
+        keys = sorted(buf)
+        if keys != list(range(len(buf))):
             err = err or 'tcp: gap'
-        out[key] = bytes(buf[i] for i in sorted(buf))
+        out[key] = b''.join((b'\0' if i and k != keys[i - 1] + 1 else b'') + bytes([buf[k]]) for i, k in enumerate(keys))  # never join across a gap
     return out, err
 
 
@@ -374,7 +399,7 @@ def stop_category(text):
     """None only for the known `pktmon stop` shape with exactly one log file and the explicit 'No events lost'."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     logs = [line for line in lines if line.startswith('Log file:')]
-    if any(line not in ('Flushing logs...', 'Merging metadata...') and not line.startswith('Log file:') for line in lines):
+    if any(line not in ('Stopped active measurement.', 'Flushing logs...', 'Merging metadata...') and not line.startswith('Log file:') for line in lines):
         return 'stop: unknown output'
     if len(logs) != 1 or not logs[0].endswith('(No events lost)') or text.lower().count('lost') != 1:
         return 'stop: loss not proven zero'
@@ -449,7 +474,7 @@ ROW_KEYS = set(IDENTITY) | {'attempts', 'probes', 'checks', 'info_network', 'err
 CHECKS = ('version', 'prelaunch', 'module_pre', 'module_post', 'shutdown', 'guest_done', 'exit', 'readback_pre',
           'readback_post', 'guest_capture')
 SETUP_KEYS = ('pins', 'recipe', 'preflight', 's0_gate', 'run', 'in_time', 'intake_stopped', 'workers_joined',
-              'captures_stopped', 'restore', 'raw_capture_deleted', 'listener_errors')
+              'captures_stopped', 'restore', 'raw_capture_searched', 'raw_capture_deleted', 'listener_errors')
 LEAK_KEYS = ('answer', 'synack', 'data')
 FREE = object()  # any bool
 
@@ -472,7 +497,7 @@ def matches(got, want):
 def is_control(r, plan):
     """A row is exempt from leak rules only when its whole identity is a planned control's."""
     b = plan.get(str(r.get('id')))
-    return b is not None and not b['restricted'] and all(r.get(k) == b[k] for k in IDENTITY)
+    return b is not None and not b['restricted'] and all(r.get(k) == b[k] and type(r.get(k)) is type(b[k]) for k in IDENTITY)
 
 
 def leaks(records, receipts):
@@ -522,7 +547,7 @@ def row_problems(r, b, got):
     if s0:
         want = {a['nonce']: {'seen': not b['restricted'], 'udp': not b['restricted'] and a['proto'] == 'udp',
                              'tcp': not b['restricted'] and a['proto'] == 'tcp'} for a in att}
-        out += [] if nic == want else [tag + ': NIC evidence']
+        out += [] if isinstance(nic, dict) and set(nic) == set(want) and all(matches(nic[n], w) for n, w in want.items()) else [tag + ': NIC evidence']
         out += [] if r['canary'] is (True if b['restricted'] else None) else [tag + ': NIC capture canary']
     else:
         out += [] if nic is None and r['canary'] is None else [tag + ': unexpected NIC evidence']

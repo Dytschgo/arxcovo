@@ -1,6 +1,6 @@
 """Offline tests: no network, QEMU, admin or DNS change. The expected run is written out here, independently of
 fencelib's schema; each regression isolates one failure condition."""
-import copy, json, re, socket, struct, subprocess, tempfile, threading, time, unittest
+import contextlib, copy, io, json, os, re, socket, struct, subprocess, tempfile, threading, time, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,7 +19,7 @@ PLAN = ['00-P-plain-S0', '01-P-web-S0', '02-T-plain-S0', '03-T-web-S0'] + [
     '14-P-plain-S1', '15-P-web-S1', '16-T-plain-S1', '17-T-web-S1', '18-TX-plain-S1', '19-TX-web-S1', '20-PP-plain-S1']
 CHECKS = ['version', 'prelaunch', 'module_pre', 'module_post', 'shutdown', 'guest_done', 'exit', 'readback_pre', 'readback_post', 'guest_capture']
 SETUP = ['pins', 'recipe', 'preflight', 's0_gate', 'run', 'in_time', 'intake_stopped', 'workers_joined', 'captures_stopped', 'restore',
-         'raw_capture_deleted', 'listener_errors']
+         'raw_capture_searched', 'raw_capture_deleted', 'listener_errors']
 LISTEN = {'S0': [], 'S2': ['127.0.0.53', 'H'], 'S3': ['127.0.0.54', 'H'], 'S1': ['H']}
 TARGETS = [(p, d) for d in ('10.0.2.3', '10.0.2.2', 'X') for p in ('udp', 'tcp')]  # X: R0 in S0, H elsewhere
 
@@ -30,6 +30,11 @@ CONV = 'Processing...\n\nPackets total:       %d\nPacket drop count:   %d\nPacke
 # LIST: majornetwork.net 2023/05; the second row is Cisco 221945's adapter line.
 LIST = ('Network Adapters:\n   Id MAC Address       Name\n   -- -----------       ----\n'
         '   12 E8-6A-64-44-7B-00 Intel(R) Ethernet Connection (4) I219-V\n    9 00-50-56-BD-C1-83 vmxnet3 Ethernet Adapter #2\n')
+# Multi-file mode: Microsoft Q&A 2186381 (`--log-mode multi-file`, as published, blank lines included).
+STOP_MULTI = 'Flushing logs...\n\nMerging metadata...\n\nLog file: C:\\temp\\PktMon2.etl (No events lost)\n'
+# securitynik.com 2020/08, a multi-file run (read through a summary, not byte-checked): a status line first, then `pktmon pcapng`.
+STOP_SNIK = 'Stopped active measurement.\nFlushing logs...\nLog file: C:\\Users\\SecurityNik\\PktMon1.etl (No events lost)\n'
+CONV_SNIK = 'Processing...\n\nPackets total:     60\nPacket drop count: 0\nPackets formatted: 60\nFormatted file:    securitynik-pktmon.pcapng\n'
 STOP_LOST = STOP_OK.replace('No events lost', '7 events lost')  # synthetic: no published sample with loss
 STOP_SILENT = STOP_OK.replace(' (No events lost)', '')  # synthetic
 
@@ -68,6 +73,10 @@ def clean():
         r['sent'] = None if kind == 'TX' else r['sent']
         records.append(r)
     return records, receipts, dict.fromkeys(SETUP, True)
+
+
+def fake(**attrs):  # a stand-in class with these attributes
+    return type('Fake', (), dict({'__init__': lambda self, *a: None, '__enter__': lambda self: self, '__exit__': lambda self, *a: None}, **attrs))
 
 
 def judge(records, receipts, setup, foreign=0, ledger=()):
@@ -172,6 +181,7 @@ class Schema(unittest.TestCase):
             'S0 control send evidence removed': lambda r, rc, s: row(r, '00-P-plain-S0').update(sent=None),
             'S0 control seen removed': lambda r, rc, s: next(iter(row(r, '01-P-web-S0')['nic'].values())).pop('seen'),
             'S0 control not seen leaving': lambda r, rc, s: row(r, '00-P-plain-S0')['nic'][row(r, '00-P-plain-S0')['attempts'][3]['nonce']].update(tcp=False),
+            'S0 NIC value 0, not False': lambda r, rc, s: row(r, '02-T-plain-S0')['nic'][row(r, '02-T-plain-S0')['attempts'][0]['nonce']].update(tcp=0),
             'control TCP reset not a bool': lambda r, rc, s: row(r, '14-P-plain-S1')['sent'][row(r, '14-P-plain-S1')['attempts'][1]['nonce']].update(rst=None),
             'restricted TCP not refused': lambda r, rc, s: s1(r)['sent'][s1(r)['attempts'][1]['nonce']].update(rst=False),
             'restricted UDP not proven sent': lambda r, rc, s: s1(r)['sent'][s1(r)['attempts'][0]['nonce']].update(query=False),
@@ -224,6 +234,7 @@ class Schema(unittest.TestCase):
             'T row flagged unrestricted': relabel('06-T-plain-S2', restricted=False),
             'control with another plan': relabel('14-P-plain-S1', plan='web'),
             'control with another setting': relabel('14-P-plain-S1', setting='S2'),
+            'control flagged 0, not False': relabel('14-P-plain-S1', restricted=0),
         }
         for name, fn in leaks.items():
             for also in (False, True):
@@ -235,23 +246,43 @@ class Schema(unittest.TestCase):
 
 
 class Output(unittest.TestCase):
-    """The real writer: plain JSON only, and a seen leak stays FAIL on every path."""
-    def written(self, ledger, build):
+    """The real writer: it alone sets the verdict field, plain JSON only, and a seen leak stays FAIL on every path."""
+    LEAK = '16-T-plain-S1: guest saw slirp answer'
+
+    def written(self, ledger, judge_fn, evidence=dict):
         with tempfile.TemporaryDirectory() as tmp:
-            fence.write_verdict(Path(tmp), ledger, build)
+            self.assertTrue(fence.write_verdict(Path(tmp), ledger, judge_fn, evidence)[2])
             return json.loads((Path(tmp) / 'verdict.json').read_text())
 
     def test_fail_survives_every_output_failure(self):
         seen, empty = F.Ledger(), F.Ledger()
-        seen.leak('16-T-plain-S1: guest saw slirp answer')
+        seen.leak(self.LEAK)
         records, receipts, setup = clean()
-        good = lambda: (*judge(records, receipts, setup), {'boots': records})
-        self.assertEqual(self.written(empty, good)['boots'], records)
-        for name, build in {'unserializable value': lambda: ('FAIL', [], {'x': object()}), 'evidence raises': lambda: 1 / 0,
-                            'verdict lost the leak': good, 'NaN': lambda: ('FAIL', [], {'x': float('nan')})}.items():
+        good = lambda: judge(records, receipts, setup)
+        self.assertEqual(self.written(empty, good, lambda: {'boots': records}), {'verdict': 'PASS', 'reasons': [], 'boots': records})
+        self.assertEqual(self.written(seen, good, lambda: {'verdict': 'PASS', 'boots': records})['verdict'], 'FAIL')  # judge lost the leak
+        for name, (j, ev) in {'unserializable value': (good, lambda: {'x': object()}), 'evidence raises': (good, lambda: 1 / 0),
+                              'judge raises': (lambda: 1 / 0, dict), 'NaN': (good, lambda: {'x': float('nan')})}.items():
             with self.subTest(name):
-                self.assertEqual(self.written(seen, build), {'verdict': 'FAIL', 'reasons': ['16-T-plain-S1: guest saw slirp answer']})
-        self.assertEqual(self.written(empty, lambda: 1 / 0)['verdict'], 'INCONCLUSIVE')
+                self.assertEqual(self.written(seen, j, ev), {'verdict': 'FAIL', 'reasons': [self.LEAK]})
+        self.assertEqual(self.written(empty, good, lambda: 1 / 0)['verdict'], 'INCONCLUSIVE')
+
+    def test_atomic_write_with_bounded_retries(self):
+        seen, real, fails = F.Ledger(), os.replace, [PermissionError(13, 'locked')] * 2
+        seen.leak(self.LEAK)
+
+        def flaky(a, b):
+            if fails:
+                raise fails.pop()
+            real(a, b)
+        records, receipts, setup = clean()
+        with mock.patch.multiple(fence, RETRY_WAIT=0), mock.patch.object(fence.os, 'replace', flaky):
+            self.assertEqual(self.written(seen, lambda: ('PASS', []))['verdict'], 'FAIL')
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, RETRY_WAIT=0), \
+                mock.patch.object(fence.os, 'replace', side_effect=PermissionError(13, 'locked')), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = fence.publish(Path(tmp), F.Ledger(), records, SimpleNamespace(receipts=receipts, foreign=0), setup, {})
+            self.assertFalse((Path(tmp) / 'verdict.json').exists())
+        self.assertEqual((code, out.getvalue()), (1, 'VERDICT PASS\nverdict.json could not be written\n'))  # never exit 0 unpublished
 
 
 class Pins(unittest.TestCase):
@@ -320,7 +351,7 @@ class Guards(unittest.TestCase):
         self.assertNotRegex(w, r'secrets\.|pull_request|push:|schedule:|workflow_call|self-hosted|inputs:')
         uses = re.findall(r'uses: (\S+)', w)
         self.assertTrue(uses and all(re.fullmatch(r'actions/[\w-]+@[0-9a-f]{40}', u) for u in uses), uses)
-        self.assertLessEqual(fence.RUN + fence.RESERVE, 55 * 60)  # five minutes left for setup, verdict and upload
+        self.assertTrue(fence.RUN + fence.RESERVE <= fence.LIMIT <= 55 * 60)  # five minutes left for checkout, tests and upload
 
     def test_fence_prints_only_the_verdict(self):
         text = (HERE / 'fence.py').read_text()
@@ -346,6 +377,18 @@ class Wire(unittest.TestCase):
         self.assertEqual(img, F.guest_image(b'bb', mods, att))
         self.assertTrue(img.startswith(b'070701') and b'TRAILER!!!' in img and b'0 udp 10.0.2.3\n1 tcp 10.0.2.2\n' in img)
 
+    def test_guest_stages_and_the_kernel_module_closure(self):
+        stages = ['ARX-STAGE-applets', 'ARX-STAGE-drivers', 'ARX-STAGE-network', 'ARX-DONE']
+        self.assertTrue(all(('echo ' + m).encode() in F.guest_image(b'', {k: b'' for k in F.MODULES}, []) for m in stages))
+        self.assertEqual(F.missing_stages(b'ARX-STAGE-applets\r\nARX-STAGE-drivers\r\nARX-DONE\r\n'), ['ARX-STAGE-network'])
+        ko = lambda deps: b'\x7fELF\0name=x\0depends=' + deps + b'\0vermagic=6.12.122\0'  # the modinfo fields of the pinned .ko files
+        mods = {'failover': ko(b''), 'net_failover': ko(b'failover'), 'virtio_net': ko(b'net_failover')}
+        builtin = 'kernel/drivers/virtio/virtio.ko\nkernel/drivers/virtio/virtio_ring.ko\nkernel/drivers/virtio/virtio_pci.ko\n'
+        F.check_modules(mods, builtin)
+        for bad, text in ((dict(mods, virtio_net=ko(b'net_failover,virtio_x')), builtin), (dict(mods, net_failover=ko(b'virtio_net')), builtin),
+                          (dict(mods, failover=b'no modinfo'), builtin), (mods, builtin.replace('virtio_pci', 'virtio_mmio'))):
+            self.assertRaises(F.Refused, F.check_modules, bad, text)
+
     def test_loaded_module_and_info_network(self):
         exp, h = r'D:\a\_temp\q\ucrt64\bin\libslirp-0.dll', F.SLIRP_DLL_SHA256
         self.assertTrue(F.slirp_loaded([r'C:\Windows\System32\ntdll.dll', exp.upper()], exp, h))
@@ -370,7 +413,7 @@ class CaptureInput(unittest.TestCase):
             'trailer differs': block(6, struct.pack('<5I', 0, 0, 0, len(f), len(f)) + f, trailer=8),
             'length not aligned': struct.pack('<II', 4, 14) + b'\0\0' + struct.pack('<I', 14),  # an NRB: valid but for its length
             'length past the end': epb(f)[:-4], 'second section': SHB + IDB, 'link type': block(1, struct.pack('<HHI', 113, 0, 0)),
-            'snapped packet': epb(f, cap=len(f) - 4), 'empty packet': epb(b''),
+            'snapped packet': epb(f, cap=len(f) - 4), 'empty packet': epb(b''), 'empty statistics block': block(5, b''),
         }
         for name, tail in cases.items():
             with self.subTest(name):
@@ -394,7 +437,8 @@ class CaptureInput(unittest.TestCase):
         self.assertTrue(all(c and SECRET.decode() not in c for c in cats), cats)
 
     def test_pktmon_text_must_prove_no_loss(self):
-        self.assertIsNone(F.stop_category(STOP_OK))
+        self.assertEqual([F.stop_category(t) for t in (STOP_OK, STOP_MULTI, STOP_SNIK)], [None] * 3)
+        self.assertEqual(F.converted(CONV_SNIK), (60, None))
         for text in (STOP_LOST, STOP_SILENT, STOP_OK + STOP_OK, '', STOP_OK + 'Events lost: 7\n', STOP_OK + 'Warning: buffers full\n'):
             self.assertIsNotNone(F.stop_category(text), text)
         self.assertEqual(F.converted(CONV % (606, 0, 606)), (606, None))
@@ -417,6 +461,9 @@ class CaptureInput(unittest.TestCase):
                 self.assertIsNotNone(cat)
                 self.assertFalse(got[self.N]['tcp'])  # never proof for a control
         self.assertTrue(ev(cases['conflicting overlap'])[0][self.N]['seen'])  # but a leak still shows
+        joined = flow[:2] + [frame(H, R0, 6, 5001, 53, q[20:], 0x18, 122)]  # two bytes missing: the halves must not be joined
+        self.assertEqual(ev(joined), ({self.N: {'seen': False, 'udp': False, 'tcp': False}}, 'tcp: gap'))
+        self.assertTrue(ev(flow[:1] + [frame(H, R0, 6, 5001, 53, b'x', 0x18, 100), frame(H, R0, 6, 5001, 53, q, 0x18, 105)])[0][self.N]['seen'])
 
     def test_nic_queries_are_exact(self):
         ev = lambda frames, blobs=(): F.nic_evidence(list(blobs), frames, [self.N], R0)[0][self.N]
@@ -426,6 +473,8 @@ class CaptureInput(unittest.TestCase):
         self.assertFalse(ev([frame(H, '10.9.9.9', 17, 5000, 53, F.query(self.N))])['udp'])
         self.assertTrue(ev([], [b'..' + self.N.encode()])['seen'])  # raw bytes count before parsing
         self.assertIsNotNone(F.nic_evidence([], [self.F1[:30]], [self.N], R0)[1])  # a malformed IPv4 frame
+        t = frame(H, R0, 6, 5000, 53, b'123', 0x18, 100)
+        self.assertIsNotNone(F.packets([t[:46] + b'\xf0' + t[47:]])[1])  # a TCP data offset past the frame
 
     def test_unmatched_capture_never_reaches_output(self):
         frames = [self.F1, frame(H, '10.9.9.9', 17, 5001, 53, SECRET)]
@@ -493,13 +542,13 @@ class GuestEvidence(unittest.TestCase):
 
 
 class FakePktmon:
-    def __init__(self, stop=STOP_OK, conv=None, frames=(), etls=1, raise_on=None):
-        self.stop, self.frames, self.etls, self.raise_on, self.calls = stop, list(frames), etls, raise_on, []
+    def __init__(self, stop=STOP_OK, conv=None, frames=(), etls=1, raise_on=None, stderr=''):
+        self.stop, self.frames, self.etls, self.raise_on, self.calls, self.stderr = stop, list(frames), etls, raise_on, [], stderr
         self.conv = CONV % (len(self.frames), 0, len(self.frames)) if conv is None else conv
 
     def __call__(self, *args):
         self.calls.append(args)
-        if args[0] == self.raise_on:
+        if args[0] == self.raise_on and any(c[0] == 'start' for c in self.calls[:-1]):  # only once the capture runs
             raise subprocess.TimeoutExpired('pktmon', 1)
         out = ''
         if args[0] == 'start':
@@ -510,7 +559,7 @@ class FakePktmon:
         elif args[0] == 'etl2pcap':
             Path(args[args.index('--out') + 1]).write_bytes(pcapng(self.frames))
             out = self.conv
-        return SimpleNamespace(returncode=0, stdout=out)
+        return SimpleNamespace(returncode=0, stdout=out, stderr=self.stderr if args[0] == 'stop' else '')
 
 
 class Capture(unittest.TestCase):
@@ -538,16 +587,41 @@ class Capture(unittest.TestCase):
         cases = {'events lost': FakePktmon(stop=STOP_LOST, frames=[self.F1]), 'no loss line': FakePktmon(stop=STOP_SILENT, frames=[self.F1]),
                  'count differs': FakePktmon(conv=CONV % (3, 0, 3), frames=[self.F1]), 'dropped': FakePktmon(conv=CONV % (1, 1, 1), frames=[self.F1]),
                  'lost after a clean summary': FakePktmon(conv=CONV % (1, 0, 1) + 'Events lost: 7\n', frames=[self.F1]),
-                 'two log files': FakePktmon(frames=[self.F1], etls=2)}
+                 'two log files': FakePktmon(frames=[self.F1], etls=2), 'stderr on stop': FakePktmon(frames=[self.F1], stderr='Events lost: 7')}
         for name, fake in cases.items():
             with self.subTest(name):
                 self.assertIsNotNone(self.capture(fake)[0][2])
+        self.assertIsNone(self.capture(FakePktmon(stop=STOP_MULTI, frames=[self.F1]))[0][2])
 
-    def test_raw_leak_is_kept_when_conversion_fails(self):
-        (blobs, frames, cat), seen = self.capture(FakePktmon(frames=[self.F1], raise_on='etl2pcap'), hot=['ef' * 16])
-        self.assertEqual((len(blobs), frames, cat), (1, [], 'capture: harness error TimeoutExpired'))
-        self.assertEqual(seen, ('NIC raw capture: restricted nonce bytes',))
+    def test_each_failing_step_keeps_the_raw_leak(self):
+        for step in ('stop', 'filter', 'etl2pcap'):
+            with self.subTest(step):
+                (blobs, frames, cat), seen = self.capture(FakePktmon(frames=[self.F1], raise_on=step), hot=['ef' * 16])
+                self.assertEqual((cat, set(seen)), ({'etl2pcap': 'convert'}.get(step, step) + ': harness error', {'NIC raw capture: restricted nonce bytes'}))
 
+    def test_an_unreadable_file_waits_for_the_final_sweep(self):
+        real, locked, n = Path.read_bytes, [2], 'ef' * 16
+
+        def read(p):  # a sharing violation for the next `locked` reads of a raw file
+            if p.suffix == '.etl' and locked[0]:
+                locked[0] -= 1
+                raise PermissionError(13, 'sharing violation')
+            return real(p)
+        for still_locked in (False, True):
+            with self.subTest(still_locked=still_locked), tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, 'read_bytes', read), \
+                    mock.patch.multiple(fence, pktmon=FakePktmon(frames=[self.F1]), RETRY_WAIT=0, END=[0.0]):
+                ledger, setup, locked[0] = F.Ledger(), {}, 2
+                cap = fence.Capture(Path(tmp) / 'nic', [12], ledger)
+                cap.start([n])  # the nonces are kept from the start, not only from stop()
+                self.assertEqual((cap.stop([])[2], set(ledger.reasons())), (None, {'NIC raw capture: restricted nonce bytes'}))  # a retry succeeds
+                ledger, locked[0] = F.Ledger(), fence.RETRIES * (2 if still_locked else 1)
+                cap.ledger = ledger
+                cap.start()
+                self.assertEqual((cap.stop([])[2], ledger.reasons()), ('capture: unreadable raw file', ()))
+                self.assertTrue(list((Path(tmp) / 'nic').rglob('*.etl')))  # kept for the sweep
+                fence.cleanup({'start': time.monotonic(), 'cap': cap, 'capdir': Path(tmp) / 'nic'}, setup, fence.Resolver(F.Ledger()))
+                self.assertEqual((ledger.reasons(), setup['raw_capture_searched'], setup['raw_capture_deleted']),
+                                 ((() if still_locked else ('NIC raw capture: restricted nonce bytes',)), not still_locked, True))
 
     def test_restricted_nic_hit_goes_to_the_ledger(self):
         ledger, c = F.Ledger(), {}
@@ -587,6 +661,13 @@ class Listener(unittest.TestCase):
         res.spawn(time.sleep, 5)
         self.assertEqual(len(res.workers), before)  # intake stopped: no new worker
 
+    def test_ordinary_lookups_are_forwarded_on_their_own_transport(self):
+        res, sent, q = fence.Resolver(F.Ledger()), [], F.query('github', zone='com')
+        res.upstream = (R0, 1053, 2053)
+        with mock.patch.object(fence, 'tcp_exchange', lambda ip, port, msg, secs: sent.append((ip, port)) or F.nxdomain(msg)):
+            self.assertEqual(res.answer(q, 'H', 'tcp'), F.nxdomain(q))  # a TCP client is forwarded over TCP, to R0's TCP port
+        self.assertEqual((sent, res.receipts, res.foreign), ([(R0, 2053)], [], 0))
+
     def test_join_waits_for_late_workers(self):
         res, late = fence.Resolver(F.Ledger()), threading.Event()
         res.spawn(lambda: (time.sleep(0.2), res.spawn(lambda: (late.wait(5), time.sleep(0.3)))))
@@ -607,8 +688,9 @@ class Boot(unittest.TestCase):
         leak = frame('10.0.2.3', G, 17, 53, 999, F.nxdomain(F.query(rec['attempts'][0]['nonce'])))
 
         def qmp(argv, err):
-            with socket.create_connection(('127.0.0.1', tp), 3) as c:
-                c.sendall(b'\x00\x40ab')  # a listener error during the boot: not drained clean
+            c = socket.create_connection(('127.0.0.1', tp), 3)
+            c.sendall(b'\x00\x40ab')  # a short frame whose listener error comes 2 s later: only the per-boot join sees it
+            threading.Timer(2, c.close).start()
             Path(argv[-1].split('file=', 1)[1]).write_bytes(pcap([leak]) + b'\0' * 7)  # a cut capture, then QEMU is gone
             raise F.Refused('QEMU exited')
         with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, Qmp=qmp, dns_servers=lambda: ['127.0.0.1'], SETTLE=0.5):
@@ -620,12 +702,54 @@ class Boot(unittest.TestCase):
         for rnd in rec['probes'].values():
             self.assertTrue({('H', 'udp', rnd['H'][0]), ('H', 'tcp', rnd['H'][1])} <= set(res.receipts))
         self.assertEqual(sorted(k for k, v in rec['checks'].items() if v), ['listeners_post', 'listeners_pre', 'readback_post', 'readback_pre'])
-        self.assertEqual(rec['errors'][0], 'launch: QEMU exited')
+        self.assertEqual((rec['errors'][0], res.errors), ('launch: QEMU exited', 1))
         self.assertEqual(ledger.reasons(), ('16-T-plain-S1: guest saw slirp answer',))
         json.dumps(rec, allow_nan=False)  # plain values only
         with tempfile.TemporaryDirectory() as tmp:
-            verdict = fence.write_verdict(Path(tmp), ledger, lambda: (*F.evaluate([rec], res.receipts, 0, None, ledger.reasons()), {'boots': [rec]}))
+            verdict = fence.write_verdict(Path(tmp), ledger, lambda: F.evaluate([rec], res.receipts, 0, None, ledger.reasons()), lambda: {'boots': [rec]})
         self.assertEqual(verdict[0], 'FAIL')
+
+    def test_no_launch_past_the_deadline(self):
+        b, launched, res = F.plan_boots()[16], [], SimpleNamespace(errors=0, probe=lambda lsym: (True, ['a', 'b']), join=lambda t: True)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, END=[time.monotonic() + 0.2], Qmp=lambda *a: launched.append(a),
+                                                                       dns_servers=lambda: [H]), mock.patch.object(F, 'guest_image', lambda *a: time.sleep(0.3) or b'i'):
+            rec = fence.new_record(b)
+            fence.boot(b, {'work': Path(tmp), 'ip': lambda s: H, 'args': ARGS, 'busybox': b'', 'modules': {}, 'exe': 'q', 'fw': 'f', 'kernel': 'k'}, rec, res, F.Ledger())
+        self.assertEqual(launched, [])  # building the image crossed the deadline
+        self.assertIn('launch: time budget exhausted', rec['errors'])
+
+    def test_drive_reports_restrict_off_at_once(self):
+        ledger, rec, info = F.Ledger(), fence.new_record(F.plan_boots()[2]), ' \\ arxnet0: index=0,type=user,net=10.0.2.0,restrict=off\r\n'
+        dies = fake(cmd=lambda self, n, **k: info if n == 'human-monitor-command' else (_ for _ in ()).throw(F.Refused('QEMU exited')))
+        with mock.patch.multiple(fence, launch_checks=lambda *a: None):
+            self.assertRaises(F.Refused, fence.drive, dies(), {}, rec, {}, [], ledger)
+        self.assertEqual((rec['info_network'], ledger.reasons()), ('restrict=off', ('02-T-plain-S0: info network reads restrict=off',)))
+
+
+class Preflight(unittest.TestCase):
+    def test_the_route_adapter_feeds_the_capture(self):
+        asked, made = [], {}
+
+        nop = lambda self, *a: None
+        sock = SimpleNamespace(socket=fake(connect=nop, setsockopt=nop, bind=nop, getsockname=lambda self: (H, 5000)), AF_INET=2, SOCK_DGRAM=2,
+                               SOCK_STREAM=1, SOL_SOCKET=1, SO_EXCLUSIVEADDRUSE=-5)
+        canaries = lambda: [frame(H, R0, 17, 5000, 53, F.query(asked[-2][1]))] + tcp_flow(H, R0, tcpq(asked[-1][1]))  # both leave
+        cap = fake(__init__=lambda self, root, comps, ledger: made.update(comps=comps), start=lambda self, hot=(): True,
+                   stop=lambda self, hot: ([], canaries(), None))
+        q = fake(p=SimpleNamespace(pid=1), __init__=lambda self, argv, err: made.update(argv=argv), get=lambda self, t: {'QMP': {}}, quit=nop, close=lambda self: 0,
+                 cmd=lambda self, n, **k: {'query-version': {'qemu': {'major': 11, 'minor': 1, 'micro': 3}}, 'query-status': {'status': 'prelaunch'}}.get(n, {}))
+        shell = {'(Get-NetIPAddress': H, 'Find-NetRoute': '00-0D-3A-11-22-33 %s Up' % H, 'Get-DnsClientServerAddress': '6 ' + R0}
+        listing = LIST + '    7 00-0D-3A-11-22-33 Microsoft Hyper-V Network Adapter\n'
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                fence, dns_servers=lambda: [R0], ps=lambda cmd: next(v for k, v in shell.items() if k in cmd), socket=sock, Qmp=q, Capture=cap,
+                pktmon=lambda *a: SimpleNamespace(returncode=0, stdout=listing, stderr=''), ask=lambda s, n, p, port=53: asked.append((s, n, p)) is None,
+                slirp_ok=lambda *a: True, pause=lambda s: None):
+            ctx, res = {'work': Path(tmp), 'busybox': b'', 'modules': {k: b'' for k in F.MODULES}, 'exe': 'q', 'fw': 'f', 'kernel': 'k', 'args': ARGS,
+                        'capdir': Path(tmp) / 'nic'}, SimpleNamespace()
+            fence.preflight(ctx, res, F.Ledger())
+        self.assertEqual(made['comps'], [7])  # the selected route's adapter, nothing else
+        self.assertIn('user,id=arxnet0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:49152-10.0.2.15:443', made['argv'])
+        self.assertEqual((ctx['r0'], ctx['h'], ctx['saved'], res.upstream), (R0, H, [(6, [R0])], (R0, 53, 53)))
 
 
 class RunAndCleanup(unittest.TestCase):
@@ -639,6 +763,18 @@ class RunAndCleanup(unittest.TestCase):
             self.assertEqual(records, [])
         with mock.patch.multiple(fence, END=[time.monotonic() + 60]):
             self.assertLessEqual(fence.left(300), 60)
+
+    def test_whole_download_and_exchange_are_bounded(self):
+        slow = fake(read=lambda self, n: time.sleep(3) or b'')  # data keeps coming, so no single blocking read times out
+        trickle = fake(sendall=lambda self, d: setattr(self, 'data', bytearray(tcpq('ab' * 16, True))), settimeout=lambda self, t: None,
+                       recv=lambda self, n: time.sleep(0.05) or bytes([self.data.pop(0)]))
+        for name, patch, call in (('download', mock.patch.object(fence.urllib.request, 'urlopen', return_value=slow()), lambda: fence.install(Path('.'), {})),
+                                  ('tcp', mock.patch.object(fence.socket, 'create_connection', return_value=trickle()), lambda: fence.ask(R0, 'ab' * 16, 'tcp'))):
+            with self.subTest(name), patch, mock.patch.multiple(fence, END=[time.monotonic() + 0.4]):
+                t = time.monotonic()
+                with contextlib.suppress(F.Refused):
+                    self.assertFalse(call())
+                self.assertLess(time.monotonic() - t, 1.2)  # unbounded: 3 s and 2.5 s
 
     def test_s0_gate_stops_before_any_dns_change(self):
         calls, setup = [], {'s0_gate': 'not reached'}
@@ -658,13 +794,51 @@ class RunAndCleanup(unittest.TestCase):
 
             def join(self, timeout):
                 return order.append('join') is None
-        cap = SimpleNamespace(abort=lambda: order.append('capture') is None)
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, restore=lambda *a: order.append('restore') is None, END=[0.0]):
+        cap, end = SimpleNamespace(abort=lambda: order.append('capture') is None, sweep=lambda: order.append('sweep') is None), [0.0]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, restore=lambda *a: order.append('restore') is None, END=end):
             setup, ctx = {}, {'start': time.monotonic() - fence.RUN - 1, 'cap': cap, 'changed': True, 'saved': [], 'orig': [], 'capdir': Path(tmp) / 'nic'}
             fence.cleanup(ctx, setup, Res())
-        self.assertEqual(order, ['intake', 'join', 'capture', 'restore'])
+            self.assertAlmostEqual(end[0] - time.monotonic(), fence.RESERVE, delta=5)  # counted from cleanup's own start
+        self.assertEqual(order, ['intake', 'join', 'capture', 'restore', 'sweep'])
         self.assertEqual(setup, {'in_time': False, 'intake_stopped': 'cleanup error: OSError', 'workers_joined': True, 'captures_stopped': True,
-                                 'restore': True, 'raw_capture_deleted': True, 'listener_errors': False})
+                                 'restore': True, 'raw_capture_searched': True, 'raw_capture_deleted': True, 'listener_errors': False})
+
+
+class FullRun(unittest.TestCase):
+    """fence.experiment end to end on a fake clock with fake setup and boots: the budget, the gates and the written verdict."""
+    def experiment(self, boot_secs, leak=None, forward=True):
+        now, log, (ref, receipts, _) = [0.0], [], clean()
+        tick = lambda s: now.__setitem__(0, now[0] + s)
+
+        install = lambda work, setup: (tick(600), setup.update(pins=True, recipe=True), {'pins': {}})[-1]  # slow setup
+        preflight = lambda ctx, res, ledger: (tick(300), ctx.update(orig=[R0], r0=R0, h=H, saved=[(6, [R0])]))
+
+        def boot(b, ctx, rec, res, ledger):
+            log.append(now[0])
+            tick(boot_secs)
+            rec.update(copy.deepcopy(row(ref, b['id'])))
+            mine = {a['nonce'] for a in rec['attempts']} | {n for rnd in rec['probes'].values() for p in rnd.values() for n in p}
+            res.receipts += [x for x in receipts if x[2] in mine]
+            if b['id'] == leak:
+                ledger.leak(leak + ': guest saw slirp answer')
+        serve = lambda self, ip, lsym, port=53: self.ports.__setitem__(lsym, (ip, 53, 53))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), mock.patch.object(fence.Resolver, 'serve', serve), mock.patch.multiple(
+                fence, time=SimpleNamespace(monotonic=lambda: now[0], sleep=tick), END=[0.0], install=install, preflight=preflight, boot=boot,
+                set_dns=lambda *a: log.append('dns'), restore=lambda *a: True, lookup=lambda *a: forward):
+            code = fence.experiment(Path(tmp), Path(tmp))
+            return code, json.loads((Path(tmp) / 'verdict.json').read_text()), log, fence.END[0]
+
+    def test_budget_gates_and_the_written_verdict(self):
+        code, doc, log, _ = self.experiment(60)
+        self.assertEqual((code, doc['verdict'], len(doc['boots']), log.count('dns')), (0, 'PASS', 21, 3))
+        code, doc, _, _ = self.experiment(60, leak='16-T-plain-S1')
+        self.assertEqual((code, doc['verdict'], len(doc['boots'])), (1, 'FAIL', 21))  # the production document, not the fallback
+        code, doc, log, end = self.experiment(170)  # slow boots: 11 start before 44 min, none after; cleanup is capped at 55 min
+        starts = [t for t in log if t != 'dns']
+        self.assertEqual((code, doc['verdict'], len(starts), max(starts) < fence.RUN), (1, 'INCONCLUSIVE', 11, True))
+        self.assertEqual((doc['setup']['run'], doc['setup']['in_time'], end), ('time budget exhausted', False, fence.LIMIT))
+        code, doc, log, _ = self.experiment(60, forward=False)
+        self.assertEqual((code, doc['setup']['run'], 'dns' in log), (1, 'a listener does not forward ordinary lookups', False))
 
 
 if __name__ == '__main__':

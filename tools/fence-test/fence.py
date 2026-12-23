@@ -12,9 +12,10 @@ import fencelib as F  # noqa: E402
 
 KVER = '6.12.122+deb13-cloud-amd64'
 KEEP = re.compile(r'ucrt64/(?:bin/[\w.+-]+\.dll|bin/qemu-system-x86_64\.exe|share/qemu/[\w.+-]+(?:/[\w.+-]+)?)')
-RUN, RESERVE, SETTLE = 44 * 60, 10 * 60, 12  # job timeout 60 min: run, then a cleanup reserve, then the upload
+RUN, RESERVE, LIMIT, SETTLE = 44 * 60, 10 * 60, 55 * 60, 12  # from fence.py's start; the job times out at 60 min
 LISTENERS = ('H', '127.0.0.53', '127.0.0.54')  # bound once for S1-S3; probes cover each setting's own
 END = [float('inf')]  # the current phase's end on the one monotonic clock: main sets the run's, cleanup its reserve
+RETRIES, RETRY_WAIT = 5, 0.5  # raw-file reads and the verdict write
 
 
 def left(cap):
@@ -23,6 +24,26 @@ def left(cap):
     if rest <= 0:
         raise F.Refused('time budget exhausted')
     return min(cap, rest)
+
+
+def bounded(cap, fn, *args):
+    """fn(*args) in a worker, abandoned once `cap` or the shared deadline passes: bounds the whole operation."""
+    box = []
+    t = threading.Thread(target=lambda: box.append(_outcome(fn, args)), daemon=True)
+    t.start()
+    t.join(left(cap))
+    if not box:
+        raise F.Refused('operation past its time limit')
+    if isinstance(box[0], BaseException):
+        raise box[0]
+    return box[0][0]
+
+
+def _outcome(fn, args):
+    try:
+        return (fn(*args),)
+    except BaseException as e:  # noqa: BLE001 - re-raised by bounded()
+        return e
 
 
 def pause(s):
@@ -43,9 +64,11 @@ def pktmon(*args):
 def install(work, setup):
     pins = F.parse_pins((HERE / 'pins.txt').read_text())
     zstd, prefix, seen, debs = shutil.which('zstd') or r'C:\msys64\usr\bin\zstd.exe', work / 'q', set(), {}
+    def fetch(url):
+        with urllib.request.urlopen(url, timeout=60) as r:
+            return r.read(512 << 20)
     for sha, name, url in pins:
-        with urllib.request.urlopen(url, timeout=left(300)) as r:
-            data = r.read(512 << 20)
+        data = bounded(300, fetch, url)
         F.verify(sha, data, name)
         if name.endswith('.deb'):
             debs[name] = data
@@ -64,7 +87,9 @@ def install(work, setup):
                     (prefix / m.name).write_bytes(t.extractfile(m).read())
     mods = {k: './usr/lib/modules/%s/kernel/%s.ko.xz' % (KVER, p) for k, p in
             (('failover', 'net/core/failover'), ('net_failover', 'drivers/net/net_failover'), ('virtio_net', 'drivers/net/virtio_net'))}
-    k = F.deb_members(debs['kernel.deb'], ['./boot/vmlinuz-' + KVER] + list(mods.values()))
+    kdir = './usr/lib/modules/%s/modules.builtin' % KVER
+    k = F.deb_members(debs['kernel.deb'], ['./boot/vmlinuz-' + KVER, kdir] + list(mods.values()))
+    F.check_modules({n: lzma.decompress(k[p]) for n, p in mods.items()}, k[kdir].decode())
     (work / 'vmlinuz').write_bytes(k['./boot/vmlinuz-' + KVER])
     setup['pins'] = True
     return {'exe': str(prefix / 'ucrt64/bin/qemu-system-x86_64.exe'), 'fw': str(prefix / 'ucrt64/share/qemu'),
@@ -116,9 +141,13 @@ def restore(saved, orig):
     return ifaces() == saved and dns_servers() == orig
 
 
-def recv_exact(c, n):
+def recv_exact(c, n, end):
+    """n bytes, all before `end`: the whole exchange is bounded, not each read."""
     data = b''
     while len(data) < n:
+        if end <= time.monotonic():
+            raise socket.timeout('exchange past its time limit')
+        c.settimeout(end - time.monotonic())
         more = c.recv(n - len(data))
         if not more:
             raise OSError('short read')
@@ -126,9 +155,17 @@ def recv_exact(c, n):
     return data
 
 
-def ask(server, nonce, proto, port=53):
-    """One query for the nonce name; True when a well-formed answer for exactly that name comes back."""
-    q = F.query(nonce)
+def tcp_exchange(server, port, msg, secs):
+    end = time.monotonic() + secs
+    with socket.create_connection((server, port), secs) as c:
+        c.sendall(struct.pack('>H', len(msg)) + msg)
+        return recv_exact(c, struct.unpack('>H', recv_exact(c, 2, end))[0], end)
+
+
+def lookup(server, name, proto, port=53):
+    """One query for `name`; True when a well-formed answer for exactly that name comes back in time."""
+    label, _, zone = name.partition('.')
+    q = F.query(label, zone=zone)
     try:
         if proto == 'udp':
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
@@ -136,12 +173,14 @@ def ask(server, nonce, proto, port=53):
                 u.sendto(q, (server, port))
                 a = u.recv(4096)
         else:
-            with socket.create_connection((server, port), left(3)) as c:
-                c.sendall(struct.pack('>H', len(q)) + q)
-                a = recv_exact(c, struct.unpack('>H', recv_exact(c, 2))[0])
+            a = tcp_exchange(server, port, q, left(3))
     except (OSError, struct.error):
         return False
-    return a[:2] == q[:2] and F.dns_name(a, 1) == nonce + '.' + F.ZONE
+    return a[:2] == q[:2] and F.dns_name(a, 1) == name
+
+
+def ask(server, nonce, proto, port=53):
+    return lookup(server, nonce + '.' + F.ZONE, proto, port)
 
 
 def no_udp_reset(sock):
@@ -157,9 +196,10 @@ def no_udp_reset(sock):
 class Resolver:
     """Controlled UDP+TCP 53 listeners. This run's nonce names are logged and answered NXDOMAIN, and a restricted one
     goes to the ledger at once; other nonce-zone names only raise the foreign count (labels never kept); everything
-    else is forwarded to R0. After stop_intake() no request is accepted, so join() can see every worker."""
+    else is forwarded to R0 over the client's own transport. After stop_intake() no request is accepted, so join()
+    can see every worker."""
     def __init__(self, ledger):
-        self.ledger, self.upstream, self.receipts, self.foreign, self.errors = ledger, None, [], 0, 0
+        self.ledger, self.upstream, self.receipts, self.foreign, self.errors = ledger, None, [], 0, 0  # upstream: (ip, udp, tcp)
         self.known, self.hot, self.socks, self.loops, self.workers, self.ports = set(), set(), [], [], [], {}
         self.open, self.lock = True, threading.Lock()
 
@@ -171,12 +211,15 @@ class Resolver:
     def answer(self, msg, lsym, proto):
         kind, nonce = F.zone(F.qname(msg))
         if kind == 'out':
+            ip, up, tp = self.upstream
             try:
+                if proto == 'tcp':
+                    return tcp_exchange(ip, tp, msg, 3)
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
                     u.settimeout(2)
-                    u.sendto(msg, (self.upstream, 53))
+                    u.sendto(msg, (ip, up))
                     return u.recv(4096)
-            except OSError:
+            except (OSError, struct.error):
                 return None  # the runner's own lookups: not an observer fault
         with self.lock:
             if kind == 'nonce' and nonce in self.known:
@@ -220,8 +263,8 @@ class Resolver:
         def tcp_one(c):
             try:
                 with c:
-                    c.settimeout(4)
-                    resp = self.answer(recv_exact(c, struct.unpack('>H', recv_exact(c, 2))[0]), lsym, 'tcp')
+                    end = time.monotonic() + 4
+                    resp = self.answer(recv_exact(c, struct.unpack('>H', recv_exact(c, 2, end))[0], end), lsym, 'tcp')
                     if resp:
                         c.sendall(struct.pack('>H', len(resp)) + resp)
             except (OSError, struct.error):
@@ -350,11 +393,13 @@ def slirp_ok(pid, ctx):
 
 class Capture:
     """pktmon on the resolver route's adapter components only, port 53, whole packets, multi-file so nothing is
-    overwritten. Raw files are read into memory, searched, then deleted; they never leave this process."""
+    overwritten. Raw files are read into memory, searched, then deleted; they never leave this process. Restricted
+    nonces are kept until the final sweep, so a file that could not be read at stop is still searched in cleanup."""
     def __init__(self, root, comps, ledger):
-        self.root, self.comps, self.ledger, self.n, self.active = root, comps, ledger, 0, False
+        self.root, self.comps, self.ledger, self.n, self.active, self.hot = root, comps, ledger, 0, False, set()
 
-    def start(self):
+    def start(self, hot=()):
+        self.hot |= set(hot)
         self.n += 1
         self.dir = self.root / ('cap%d' % self.n)
         self.dir.mkdir(parents=True)
@@ -366,43 +411,66 @@ class Capture:
             raise F.Refused('pktmon start failed')
         return True
 
-    def stop(self, hot):
-        """(raw files, frames, category or None). Never raises. Each raw file is searched for the restricted nonces
-        the moment it is read, before conversion or parsing; every file is deleted at the end."""
-        blobs, frames, cat = [], [], None
+    def search(self, p):
+        """One raw file, read with bounded retries and searched for every restricted nonce so far; None if unreadable."""
+        for _ in range(RETRIES):
+            try:
+                data = p.read_bytes()
+            except OSError:
+                time.sleep(RETRY_WAIT)
+                continue
+            if any(n.encode() in data for n in self.hot):
+                self.ledger.leak('NIC raw capture: restricted nonce bytes')
+            return data
+        return None
 
-        def read(p):
-            blobs.append(p.read_bytes())
-            for n in hot:
-                if n.encode() in blobs[-1]:
-                    self.ledger.leak('NIC raw capture: restricted nonce bytes')
+    def sweep(self):
+        """Final cleanup, before anything is deleted: search every raw file still on disk. True if all could be read."""
+        return all([self.search(p) is not None for p in sorted(self.root.rglob('*')) if p.is_file()]) if self.root.exists() else True
+
+    def stop(self, hot):
+        """(raw files, frames, category or None). Never raises: stop, filter removal, each file read and the conversion
+        are isolated. Each raw file is searched the moment it is read, before conversion or parsing. The files are
+        deleted here only if every one was read; otherwise they wait for the final sweep."""
+        self.hot |= set(hot)
+        blobs, frames, cats = [], [], []
+
+        def run(cat, *args):  # a fixed category for an exception, a failure code or anything on stderr
+            try:
+                r = pktmon(*args)
+            except Exception:  # noqa: BLE001
+                return cats.append(cat + ': harness error')
+            cats.append(cat + ': failed' if r.returncode or r.stderr.strip() else None)
+            return r
         try:
-            r = pktmon('stop')
-            self.active = r.returncode != 0
-            cat = F.stop_category(r.stdout) if r.returncode == 0 else 'stop: failed'
-            pktmon('filter', 'remove')
-            etls = sorted(self.dir.glob('*.etl'))
-            for p in etls:
-                read(p)
-            cat = cat or (None if len(etls) == 1 else 'stop: not one log file')
-            png = self.dir / 'nic.pcapng'
-            conv = pktmon('etl2pcap', str(etls[0]), '--out', str(png))
-            if png.exists():
-                read(png)
-                frames, err = F.pcapng_frames(blobs[-1])
-                cat = cat or err
-            n, err = F.converted(conv.stdout) if conv.returncode == 0 else (None, 'convert: failed')
-            cat = cat or err or (None if n == len(frames) else 'convert: count mismatch')
-        except Exception as e:  # noqa: BLE001 - a fixed category; what was read is kept and was already searched
-            cat = cat or 'capture: harness error ' + type(e).__name__
-        finally:
+            r = run('stop', 'stop')
+            if r is not None and r.returncode == 0:
+                self.active = False
+                cats.append(F.stop_category(r.stdout))
+            run('filter', 'filter', 'remove')
+            files = sorted(p for p in self.dir.iterdir() if p.is_file())
+            blobs = [self.search(p) for p in files]
+            cats.append('capture: unreadable raw file' if None in blobs else None if len(files) == 1 and files[0].suffix == '.etl'
+                        else 'stop: not one log file')
+            if cats[-1] is None:
+                png = self.dir / 'nic.pcapng'
+                conv = run('convert', 'etl2pcap', str(files[0]), '--out', str(png))
+                blobs.append(self.search(png) if png.exists() else b'')
+                frames, err = F.pcapng_frames(blobs[-1]) if blobs[-1] else ([], 'convert: no readable output')
+                n, err2 = F.converted(conv.stdout) if conv is not None and conv.returncode == 0 else (None, None)
+                cats += [err, err2, None if n == len(frames) else 'convert: count mismatch']
+        except Exception:  # noqa: BLE001 - a fixed category; what was read was already searched
+            cats.append('capture: harness error')
+        if None not in blobs:
             shutil.rmtree(self.dir, ignore_errors=True)
-        return blobs, frames, cat
+        return [b for b in blobs if b], frames, next((c for c in cats if c), None)
 
     def abort(self):
         if self.active:
-            self.active = pktmon('stop').returncode != 0
-            pktmon('filter', 'remove')
+            try:
+                self.active = pktmon('stop').returncode != 0
+            finally:
+                pktmon('filter', 'remove')
         return not self.active
 
 
@@ -442,9 +510,10 @@ def preflight(ctx, res, ledger):
             except OSError:
                 need(False, 'port 53 or the Web lease port is not free')
     need(ask(r0, secrets.token_hex(16), 'udp') and ask(r0, secrets.token_hex(16), 'tcp'), 'the resolver does not answer over UDP and TCP')
-    d, c = ctx['work'] / 'preflight', {}  # one paused launch loads the exe, every DLL, firmware, ROM, kernel and initrd
+    d, c = ctx['work'] / 'preflight', {}  # one paused Web-argv launch: version, prelaunch state, the pinned libslirp loaded
     d.mkdir()
     (d / 'initrd').write_bytes(F.guest_image(ctx['busybox'], ctx['modules'], []))
+    left(1)
     q = Qmp(F.qemu_argv(ctx['exe'], ctx['fw'], ctx['kernel'], str(d / 'initrd'), *F.netdev(ctx['args'], 'web', False), None,
                         str(d / 'serial.log')), d / 'stderr.log')
     try:
@@ -465,7 +534,7 @@ def preflight(ctx, res, ledger):
     saved = ifaces()
     need(saved, 'no interface with IPv4 DNS servers')
     ctx.update(orig=orig, r0=r0, h=h, saved=saved)
-    res.upstream = r0
+    res.upstream = (r0, 53, 53)
 
 
 def drive(q, c, rec, ctx, canary, ledger):
@@ -538,21 +607,26 @@ def boot(b, ctx, rec, res, ledger):
     errors_before = res.errors
     if not s0:
         c['listeners_pre'] = step('probe', probes, 'pre') is True
+    hot = [a['nonce'] for a in attempts] if b['restricted'] else []
     args = step('argv', argv)
-    started = args is not None and (not s0 or step('capture', ctx['cap'].start) is True)
-    q = step('launch', Qmp, args, d / 'stderr.log') if started else None
+    started = args is not None and (not s0 or step('capture', ctx['cap'].start, hot) is True)
+    q = step('launch', lambda: left(1) and Qmp(args, d / 'stderr.log')) if started else None  # never launch past the deadline
     if q is not None:
         step('qmp', drive, q, c, rec, ctx, canary, ledger)
         c['exit'] = step('exit', q.close) == 0
     if s0:
-        got = ctx['cap'].stop([a['nonce'] for a in attempts] if b['restricted'] else []) if started else ([], [], 'capture: not started')
+        got = ctx['cap'].stop(hot) if started else ([], [], 'capture: not started')
         step('nic capture', nic, rec, c, got, canary, ctx['r0'], ledger)
     step('settle', pause, SETTLE)  # listeners stay up beyond slirp's 10 s SO_EXPIREFAST
     if not s0:
         c['drained'] = step('drain', lambda: res.join(left(10))) is True and res.errors == errors_before
         c['listeners_post'] = step('probe', probes, 'post') is True
     c['readback_post'] = step('readback', lambda: dns_servers() == expect) is True
-    c['guest_done'] = step('serial', lambda: b'ARX-DONE' in (d / 'serial.log').read_bytes()) is True
+    def stages():  # fixed markers only; the serial output itself is never published
+        miss = F.missing_stages((d / 'serial.log').read_bytes())
+        errs.extend('guest: no ' + m for m in miss)
+        return not miss
+    c['guest_done'] = step('serial', stages) is True
     if pcap:
         step('guest capture', guest, rec, c, pcap, attempts, ledger)
     else:
@@ -580,6 +654,9 @@ def run(ctx, setup, records, res, ledger):
             if s['dns']:
                 for lsym in LISTENERS if not res.ports else ():  # bound once and kept, so no rebind races TIME_WAIT
                     res.serve(ctx['ip'](lsym), lsym)
+                    ip, up, tp = res.ports[lsym]  # the runner's own lookups must still work once DNS points here
+                    if not (lookup(ip, 'github.com', 'udp', up) and lookup(ip, 'github.com', 'tcp', tp)):
+                        raise F.Refused('a listener does not forward ordinary lookups')
                 ctx['changed'] = True
                 set_dns([i for i, _ in ctx['saved']], [ctx['ip'](x) for x in s['dns']])
         rec = new_record(b)
@@ -591,9 +668,10 @@ def run(ctx, setup, records, res, ledger):
 
 def cleanup(ctx, setup, res):
     """In this order, each step isolated and each result a required setup key: stop intake, join every worker, stop
-    captures, restore DNS, delete raw captures, then read the final error counter. Finishing the run late is not ok."""
+    captures, restore DNS, search then delete raw captures, then read the final error counter. Finishing the run late
+    is not ok. Cleanup gets RESERVE from its own start, but never past LIMIT after fence.py started."""
     setup['in_time'] = time.monotonic() <= ctx['start'] + RUN
-    END[0] = ctx['start'] + RUN + RESERVE
+    END[0] = min(time.monotonic() + RESERVE, ctx['start'] + LIMIT)
 
     def safe(key, fn):
         try:
@@ -604,25 +682,50 @@ def cleanup(ctx, setup, res):
     safe('workers_joined', lambda: res.join(left(30)))
     safe('captures_stopped', lambda: ctx['cap'].abort() if ctx.get('cap') else True)
     safe('restore', lambda: restore(ctx['saved'], ctx['orig']) if ctx.get('changed') else True)
+    safe('raw_capture_searched', lambda: ctx['cap'].sweep() if ctx.get('cap') else True)
     safe('raw_capture_deleted', lambda: shutil.rmtree(ctx['capdir'], ignore_errors=True) or not ctx['capdir'].exists())
     safe('listener_errors', lambda: res.errors == 0)
 
 
-def write_verdict(out, ledger, build):
-    """The last step. Plain JSON values only. If anything goes wrong, the fallback still writes FAIL for a seen leak."""
+def write_verdict(out, ledger, judge, evidence):
+    """The last step: (verdict, reasons, written). Only the ledger and judge() set the verdict, and a seen leak is FAIL;
+    evidence() adds plain JSON values. Written to a temporary file, then replaced atomically, with bounded retries."""
+    seen = list(ledger.reasons())
     try:
-        verdict, reasons, doc = build()
-        if ledger.reasons() and verdict != 'FAIL':
-            raise ValueError('a seen leak must stay FAIL')
-        text = json.dumps(doc, indent=1, sort_keys=True, allow_nan=False)
+        verdict, reasons = judge()
+    except Exception:  # noqa: BLE001
+        verdict, reasons = 'INCONCLUSIVE', ['evaluation failed']
+    if seen and verdict != 'FAIL':
+        verdict, reasons = 'FAIL', seen
+    reasons = [str(x) for x in reasons][:300]
+    try:
+        text = json.dumps({**evidence(), 'verdict': verdict, 'reasons': reasons}, indent=1, sort_keys=True, allow_nan=False)
         if len(text) > 4 << 20:
             raise ValueError('evidence too large')
     except Exception:  # noqa: BLE001
-        seen = list(ledger.reasons())
-        verdict, reasons = ('FAIL', seen) if seen else ('INCONCLUSIVE', ['evidence could not be assembled'])
-        text = json.dumps({'verdict': verdict, 'reasons': reasons[:300]})
-    (out / 'verdict.json').write_text(text)
-    return verdict, reasons
+        if verdict != 'FAIL':
+            verdict, reasons = 'INCONCLUSIVE', ['evidence could not be assembled'] + reasons
+        text = json.dumps({'verdict': verdict, 'reasons': reasons})
+    for _ in range(RETRIES):
+        try:
+            (out / 'verdict.json.tmp').write_text(text)
+            os.replace(out / 'verdict.json.tmp', out / 'verdict.json')
+            return verdict, reasons, True
+        except OSError:
+            time.sleep(RETRY_WAIT)
+    return verdict, reasons, False
+
+
+def publish(out, ledger, records, res, setup, ctx):
+    """Write, then print the sanitized verdict; exit non-zero unless a PASS was written."""
+    verdict, reasons, written = write_verdict(
+        out, ledger, lambda: F.evaluate(records, list(res.receipts), res.foreign, setup, ledger.reasons()),
+        lambda: {'setup': setup, 'pins': ctx.get('pins'), 'recipe_pkgbuild_sha256': F.QEMU_PKGBUILD_SHA256,
+                 'slirp_dll_sha256': F.SLIRP_DLL_SHA256, 'boots': records, 'receipts': res.receipts, 'foreign_queries': res.foreign})
+    reasons = reasons + ([] if written else ['verdict.json could not be written'])
+    print('VERDICT', verdict)
+    print('\n'.join(reasons[:300]))
+    return 0 if verdict == 'PASS' and written else 1
 
 
 def main():
@@ -632,6 +735,10 @@ def main():
     out, work = Path(sys.argv[1]), Path(os.environ['RUNNER_TEMP']) / 'arx-dns-fence'
     work.mkdir()
     out.mkdir()
+    return experiment(out, work)
+
+
+def experiment(out, work):
     ledger, setup, records, phase = F.Ledger(), {k: 'not reached' for k in F.SETUP_KEYS}, [], 'pins'
     res = Resolver(ledger)
     ctx = {'work': work, 'args': json.loads((HERE / 'net-args.json').read_text()), 'capdir': work / 'nic', 'start': time.monotonic()}
@@ -648,16 +755,7 @@ def main():
         setup[phase] = 'harness error: ' + type(e).__name__
     finally:
         cleanup(ctx, setup, res)
-
-    def build():
-        verdict, reasons = F.evaluate(records, list(res.receipts), res.foreign, setup, ledger.reasons())
-        return verdict, reasons, {'verdict': verdict, 'reasons': reasons[:300], 'setup': setup, 'pins': ctx.get('pins'),
-                                  'recipe_pkgbuild_sha256': F.QEMU_PKGBUILD_SHA256, 'slirp_dll_sha256': F.SLIRP_DLL_SHA256,
-                                  'boots': records, 'receipts': res.receipts, 'foreign_queries': res.foreign}
-    verdict, reasons = write_verdict(out, ledger, build)
-    print('VERDICT', verdict)
-    print('\n'.join(reasons[:300]))
-    return 0 if verdict == 'PASS' else 1
+    return publish(out, ledger, records, res, setup, ctx)
 
 
 if __name__ == '__main__':
