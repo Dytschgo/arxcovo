@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::consensus::diagnostics::{self, Holds};
 use crate::cluster::{
     enrollment::{
         durable_join::{self, Destination, RetainedJoin},
@@ -20,6 +21,8 @@ const CLEANUP: Duration = Duration::from_secs(12);
 // The pinned replication RPC is 100 ms hard / 75 ms soft. Bound gate
 // observation from the first inbound event and release even on a refusal.
 const GATE_OBSERVE: Duration = Duration::from_millis(30);
+// Longer than STORE_WAIT (20 ms) and GATE_OBSERVE together.
+const SLOW_APPLY: Duration = Duration::from_millis(60);
 
 fn custody(layout: &Layout) -> Check<[std::path::PathBuf; 2]> {
     let paths = ["wrap", "custody"].map(|name| layout.root.path().join(name));
@@ -321,24 +324,24 @@ async fn admit_below_target(
     controller: &Controller,
     caller: oneshot::Receiver<GatedCallerOutcome>,
     trace: &GatedCallTrace,
+    holds: &(Arc<Holds>, std::time::Instant),
 ) -> Check<LogPos> {
     let mut cursor = 0;
     run.arm_before_dispatch_gate().await;
     let mut gate_held = true;
-    let mut request = std::pin::pin!(admit(run, address));
     let evidence = timeout(OBSERVE, async {
         tokio::try_join!(
             biased;
             caller_outcome(caller),
             async {
-                // Poll real admission while waiting for its first replication RPC.
-                let (arrival, already_admitted) = tokio::select! {
-                    result = stage(trace, &mut cursor, Stage::ServerHandshake) => (result?.1, None),
-                    result = &mut request => {
-                        let admitted = result?;
-                        (stage(trace, &mut cursor, Stage::ServerHandshake).await?.1, Some(admitted))
-                    }
-                };
+                // The founder appends the admission and starts replicating it
+                // before its durable apply finishes. That apply holds the
+                // applied store, and the selected RPC's applied authorization
+                // refuses after STORE_WAIT (ADR 0041 A22). Start the selected
+                // RPC, and its pinned deadline, only after the admission applied.
+                let admitted = admit(run, address).await?;
+                trace.release_caller();
+                let arrival = stage(trace, &mut cursor, Stage::ServerHandshake).await?.1;
                 let deadline = arrival + GATE_OBSERVE;
                 let (admitted, server_peer) = tokio::select! {
                     biased;
@@ -349,10 +352,6 @@ async fn admit_below_target(
                         stage(trace, &mut cursor, Stage::ServerAuthenticated).await?;
                         stage(trace, &mut cursor, Stage::RequestRead).await?;
                         let (server_peer, _) = stage(trace, &mut cursor, Stage::BeforeDispatch).await?;
-                        let admitted = match already_admitted {
-                            Some(admitted) => admitted,
-                            None => request.await?,
-                        };
                         {
                             let metrics = raft.metrics();
                             let current = metrics.borrow_watched();
@@ -408,13 +407,21 @@ async fn admit_below_target(
     .await
     .map_err(|_| "gated replication observation elapsed");
 
+    trace.release_caller();
     if gate_held {
         let _ = run.release_before_dispatch_gate().await;
         trace.caller("cleanup gate release observed", None);
     }
     eprintln!(
-        "C11 first call (soft TTL, caller stages, matched inbound stages, unrelated inbound events, omitted unrelated count) from caller entry: {:?}",
+        "C11 first call (soft TTL, (selected entries, calls reselected after an Engine drop while held), caller stages, matched inbound stages, unrelated inbound events, omitted unrelated count) from caller entry: {:?}",
         trace.summary()
+    );
+    let origin = trace
+        .entry()
+        .map_or(holds.1, tokio::time::Instant::into_std);
+    eprintln!(
+        "C11 store holds (store, operation, log index, start µs from caller entry, held µs or None while held; stores 0 founder state, 1 founder log, 2 second learner state, 3 second learner log), omitted: {:?}",
+        holds.0.summary(origin)
     );
     let (caller_source, (admitted, server_peer)) = evidence??;
     if caller_source != server_peer {
@@ -498,6 +505,7 @@ async fn campaign(
     layouts: [&Layout; 2],
     exchange: &Arc<Observation>,
     [first, second]: &mut [Option<Run>; 2],
+    slow_founder_apply: Option<Duration>,
 ) -> Check<()> {
     ready(job, observer, Status::FounderReady).await?;
     let (controller, root) = {
@@ -546,7 +554,25 @@ async fn campaign(
     let trace = Arc::new(GatedCallTrace::default());
     second.observe_gated_inbound(&trace).await;
     let caller = issuer_caller_observer(job, second_id, trace.clone())?;
-    let l2 = admit_below_target(second, addr2, &issuer, &controller, caller, &trace).await?;
+    let holds = (Arc::new(Holds::default()), std::time::Instant::now());
+    let founder_state = {
+        let mut stores = Vec::with_capacity(4);
+        for (label, retained) in [(0, job), (2, second.job)] {
+            let live = node(retained)?;
+            let live = live.lock().await;
+            let state =
+                Arc::as_ptr(&live.sm.as_ref().ok_or("retained applied store missing")?.0) as usize;
+            let log = Arc::as_ptr(&live.log_weak.upgrade().ok_or("retained log missing")?) as usize;
+            stores.extend([(state, label), (log, label + 1)]);
+        }
+        diagnostics::watch_holds(&holds.0, &stores);
+        stores[0].0
+    };
+    if let Some(delay) = slow_founder_apply {
+        holds.0.delay_next_membership_apply(founder_state, delay);
+    }
+    let l2 =
+        admit_below_target(second, addr2, &issuer, &controller, caller, &trace, &holds).await?;
 
     timeout(OBSERVE, hooks.finished.notified())
         .await
@@ -639,6 +665,17 @@ async fn close_learner(run: Option<Run>) -> Check<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn retained_joiners_promote_and_reconcile() {
+    promote_and_reconcile(None).await;
+}
+
+// Positive control: the founder's durable apply of the second admission keeps
+// the applied store past STORE_WAIT, as a slow commit on a busy disk does.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_joiners_promote_after_slow_founder_admission_apply() {
+    promote_and_reconcile(Some(SLOW_APPLY)).await;
+}
+
+async fn promote_and_reconcile(slow_founder_apply: Option<Duration>) {
     let [founder, first, second] = std::array::from_fn(|_| Layout::new());
     let (plan, addresses @ [peer, enrollment], listeners) =
         plan_with_listeners(&founder, "create-founder", private_ip().unwrap()).unwrap();
@@ -669,6 +706,7 @@ async fn retained_joiners_promote_and_reconcile() {
         [&first, &second],
         &exchange,
         &mut learners,
+        slow_founder_apply,
     )
     .await;
     if let Err(reason) = first_failure {

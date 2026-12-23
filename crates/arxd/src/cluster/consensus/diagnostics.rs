@@ -281,6 +281,114 @@ pub(super) fn started(store: usize, submitted: Instant, apply: bool) {
     }
 }
 
+/// Which adapter operation held a watched store mutex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    Apply,
+    StateOther,
+    Append,
+}
+const HOLD_ROWS: usize = 64;
+// The held duration is absent while the operation still holds the store.
+type HoldRow = (u8, Hold, Option<u64>, Instant, Option<Duration>);
+/// (label, operation, index, start µs relative to an origin, held µs, or
+/// `None` while still held).
+pub(super) type HoldSummaryRow = (u8, Hold, Option<u64>, i128, Option<u128>);
+
+/// Store-mutex holds, from acquisition to release inside adapter blocking
+/// closures, for watched stores only. A row is written at acquisition, so an
+/// operation that still holds the store is reported too. Rows carry a fixture
+/// label, an operation, a log index and timing. Bounded to `HOLD_ROWS`.
+#[derive(Default)]
+pub(super) struct Holds {
+    rows: Mutex<(Vec<HoldRow>, usize)>,
+    // (store, delay): hold the next Membership apply on that store this long.
+    apply_delay: Mutex<Option<(usize, Duration)>>,
+}
+impl Holds {
+    /// Positive control: the next applied Membership entry on `store` keeps
+    /// the store mutex for `delay`, as a slow durable commit would.
+    pub fn delay_next_membership_apply(&self, store: usize, delay: Duration) {
+        *self
+            .apply_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((store, delay));
+    }
+    /// Rows as (label, operation, index, start relative to `origin` in µs,
+    /// held µs), plus the omitted count.
+    pub fn summary(&self, origin: Instant) -> (Vec<HoldSummaryRow>, usize) {
+        let rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        let offset = |at: Instant| match at.checked_duration_since(origin) {
+            Some(after) => i128::try_from(after.as_micros()).unwrap_or(i128::MAX),
+            None => -i128::try_from(origin.duration_since(at).as_micros()).unwrap_or(i128::MAX),
+        };
+        (
+            rows.0
+                .iter()
+                .map(|&(label, hold, index, at, held)| {
+                    (label, hold, index, offset(at), held.map(|d| d.as_micros()))
+                })
+                .collect(),
+            rows.1,
+        )
+    }
+}
+static HOLDS: Mutex<Vec<(usize, u8, Weak<Holds>)>> = Mutex::new(Vec::new());
+pub(super) fn watch_holds(holds: &Arc<Holds>, stores: &[(usize, u8)]) {
+    let mut r = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+    r.retain(|(k, _, w)| w.strong_count() > 0 && stores.iter().all(|(s, _)| s != k));
+    r.extend(stores.iter().map(|&(s, l)| (s, l, Arc::downgrade(holds))));
+}
+/// Completes its row on drop. Create it right after the store mutex is
+/// acquired and drop it with the guard.
+pub(super) struct Held(Option<(Arc<Holds>, usize, Instant)>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some((holds, slot, at)) = self.0.take() {
+            let mut rows = holds.rows.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(row) = rows.0.get_mut(slot) {
+                row.4 = Some(at.elapsed());
+            }
+        }
+    }
+}
+pub(super) fn held(store: usize, hold: Hold, index: Option<u64>, membership: bool) -> Held {
+    let at = Instant::now();
+    let watched = {
+        let r = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+        r.iter()
+            .rev()
+            .find(|(k, _, _)| *k == store)
+            .and_then(|(_, label, w)| w.upgrade().map(|h| (*label, h)))
+    };
+    let Some((label, holds)) = watched else {
+        return Held(None);
+    };
+    let slot = {
+        let mut rows = holds.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        if rows.0.len() < HOLD_ROWS {
+            rows.0.push((label, hold, index, at, None));
+            Some(rows.0.len() - 1)
+        } else {
+            rows.1 = rows.1.saturating_add(1);
+            None
+        }
+    };
+    if hold == Hold::Apply && membership {
+        let delay = {
+            let mut d = holds
+                .apply_delay
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            d.take_if(|(s, _)| *s == store).map(|(_, delay)| delay)
+        };
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+    }
+    Held(slot.map(|slot| (holds, slot, at)))
+}
+
 #[derive(Default)]
 pub(super) struct Lag {
     pub ticks: AtomicU32,
@@ -781,6 +889,53 @@ impl Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_holds_record_watched_stores_and_delay_one_membership_apply() {
+        // Addresses are registry keys only; these never name a real store.
+        let (watched, other) = (usize::MAX - 7, usize::MAX - 8);
+        let holds = Arc::new(Holds::default());
+        watch_holds(&holds, &[(watched, 3)]);
+        let origin = Instant::now();
+        holds.delay_next_membership_apply(watched, Duration::from_millis(25));
+        drop(held(other, Hold::Apply, Some(1), true));
+        drop(held(watched, Hold::Apply, Some(2), false));
+        drop(held(watched, Hold::Append, Some(3), true));
+        drop(held(watched, Hold::Apply, Some(4), true));
+        drop(held(watched, Hold::Apply, Some(5), true));
+        let (rows, omitted) = holds.summary(origin);
+        assert_eq!(omitted, 0);
+        let shape: Vec<_> = rows.iter().map(|r| (r.0, r.1, r.2)).collect();
+        assert_eq!(
+            shape,
+            [
+                (3, Hold::Apply, Some(2)),
+                (3, Hold::Append, Some(3)),
+                (3, Hold::Apply, Some(4)),
+                (3, Hold::Apply, Some(5)),
+            ]
+        );
+        assert!(rows.iter().all(|r| r.3 >= 0));
+        // Only the first Membership apply after arming is delayed, inside the hold.
+        assert!(rows[2].4.unwrap() >= 25_000, "{rows:?}");
+        assert!(
+            [0, 1, 3].iter().all(|&i| rows[i].4.unwrap() < 25_000),
+            "{rows:?}"
+        );
+        // A hold still in progress is reported without a duration.
+        let open = held(watched, Hold::StateOther, None, false);
+        let (rows, _) = holds.summary(origin);
+        assert_eq!(rows.len(), 5);
+        assert_eq!((rows[4].1, rows[4].4), (Hold::StateOther, None));
+        drop(open);
+        assert!(holds.summary(origin).0[4].4.is_some());
+        for _ in 0..HOLD_ROWS {
+            drop(held(watched, Hold::StateOther, None, false));
+        }
+        assert_eq!(holds.summary(origin).1, 5);
+        drop(holds);
+        drop(held(watched, Hold::Apply, Some(6), true));
+    }
 
     fn sample(t_ms: u32, term: u64, state: u8, leader: u64) -> Sample {
         Sample {
