@@ -186,13 +186,26 @@ fn reserve_fresh(d: &Driver) -> anyhow::Result<QualificationRun> {
     )
 }
 
-async fn shutdown_and_reopen(dir: &Path, d: Driver, check_edges: impl FnOnce(&Driver)) {
+async fn shutdown_and_reopen(
+    dir: &Path,
+    d: Driver,
+    check_edges: impl FnOnce(&Driver),
+    reason_before: Option<&str>,
+    reason_after: Option<&str>,
+) {
     let digest = d.digest;
     check_edges(&d);
     assert_closed(dir, &d);
     assert!(reserve_fresh(&d).is_err());
     assert_control_closed(&d).await;
-    assert_journal(dir, digest, "active", None, "published");
+    let phase = |reason: Option<&str>| {
+        if reason.is_some() {
+            "inverse_pending"
+        } else {
+            "published"
+        }
+    };
+    assert_journal(dir, digest, "active", reason_before, phase(reason_before));
     let weak = Arc::downgrade(&d.runtime);
     d.runtime
         .drain_within(TokioInstant::now() + Duration::from_secs(5))
@@ -202,11 +215,11 @@ async fn shutdown_and_reopen(dir: &Path, d: Driver, check_edges: impl FnOnce(&Dr
     assert!(!d.runtime.selection.read().permits_public(&d.binding));
     drop(d);
     assert!(weak.upgrade().is_none());
-    assert_journal(dir, digest, "active", None, "published");
-    startup_recovery(dir, digest).await;
+    assert_journal(dir, digest, "active", reason_after, phase(reason_after));
+    startup_recovery(dir, digest, reason_after.unwrap_or("startup_recovery")).await;
 }
 
-async fn startup_recovery(dir: &Path, digest: [u8; 32]) {
+async fn startup_recovery(dir: &Path, digest: [u8; 32], reason: &str) {
     let fx = Arc::new(ControlledEffects::new(0x72));
     fx.track();
     let mut d = Driver::open(dir, fx.clone(), None).await;
@@ -220,13 +233,7 @@ async fn startup_recovery(dir: &Path, digest: [u8; 32]) {
     };
     let owed = || {
         assert_eq!(rt.release.pending_inverse(), Some(pending));
-        assert_journal(
-            dir,
-            digest,
-            "active",
-            Some("startup_recovery"),
-            "inverse_pending",
-        );
+        assert_journal(dir, digest, "active", Some(reason), "inverse_pending");
         assert!(!rt.selection.read().permits_public(&d.binding));
         assert_closed(dir, &d);
         assert!(reserve_fresh(&d).is_err());
@@ -296,7 +303,7 @@ async fn startup_recovery(dir: &Path, digest: [u8; 32]) {
 }
 
 #[tokio::test]
-async fn fix8_a1_clock_skip_then_shutdown_recovers_on_reopen() {
+async fn fix8_a1_contended_clock_withdrawal_is_persisted_at_shutdown() {
     for writer_only in [false, true] {
         let dir = private_temp();
         let failed = Arc::new(AtomicBool::new(false));
@@ -332,14 +339,33 @@ async fn fix8_a1_clock_skip_then_shutdown_recovers_on_reopen() {
                 .unwrap();
             fail();
         }
-        assert!(rt.selection.read().permits_public(&d.binding));
+        let still_visible = rt.selection.read().permits_public(&d.binding);
         assert!(rt.release.pending_inverse().is_none());
-        shutdown_and_reopen(dir.path(), d, check_edges).await;
+        check_edges(&d);
+        // Cancel the observer without giving it a poll between failure and shutdown.
+        rt.stop_accepting();
+        rt.drain_within(TokioInstant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_journal(
+            dir.path(),
+            d.digest,
+            "active",
+            Some("witness_loss"),
+            "inverse_pending",
+        );
+        assert!(
+            !still_visible,
+            "the contended clock failure remained visible"
+        );
+        let digest = d.digest;
+        drop(d);
+        startup_recovery(dir.path(), digest, "witness_loss").await;
     }
 }
 
 #[tokio::test]
-async fn fix8_a2_failed_witness_inverse_stays_fenced_until_reopen() {
+async fn fix8_a2_observer_retries_failed_witness_inverse_write() {
     let dir = private_temp();
     let (d, check_edges) = active(dir.path(), ControlledEffects::new(ORIGINAL)).await;
     let rt = &d.runtime;
@@ -351,27 +377,24 @@ async fn fix8_a2_failed_witness_inverse_stays_fenced_until_reopen() {
     .unwrap();
     d.fx.state.lock().unwrap().witnesses.custody_intact = false;
     rt.poll_release_health().await;
+    assert_journal(dir.path(), d.digest, "active", None, "published");
+    let premature_restores = d.fx.counters.restores.load(Ordering::SeqCst);
+    assert!(!rt.selection.read().permits_public(&d.binding));
+    assert_closed(dir.path(), &d);
+    check_edges(&d);
     db.execute_batch("DROP TRIGGER fail_loss").unwrap();
     drop(db);
     d.fx.state.lock().unwrap().witnesses.custody_intact = true;
-    let pending = rt.release.pending_inverse().unwrap();
-    assert_eq!(pending.digest, d.digest);
-    assert_eq!(pending.incarnation, Some(d.binding.incarnation()));
-    assert!(!rt.selection.read().permits_public(&d.binding));
-    for attempts in 1..=2 {
-        assert_eq!(d.fx.counters.restores.load(Ordering::SeqCst), attempts);
-        assert_eq!(rt.release.pending_inverse(), Some(pending));
-        assert_journal(dir.path(), d.digest, "active", None, "published");
-        assert_closed(dir.path(), &d);
-        // Poll retries completion from memory. With no durable singleton to delete,
-        // even successful restoration must roll back the attempted revocation.
-        rt.poll_release_health().await;
-    }
-    shutdown_and_reopen(dir.path(), d, check_edges).await;
+    rt.poll_release_health().await;
+    assert_journal(dir.path(), d.digest, "revoked", None, "restored");
+    assert_eq!(premature_restores, 0);
+    assert_eq!(d.fx.counters.restores.load(Ordering::SeqCst), 1);
+    assert!(rt.release.pending_inverse().is_none());
+    assert_closed(dir.path(), &d);
 }
 
 #[tokio::test]
-async fn fix8_b1_poison_preserves_visible_selection_but_refuses_dispatch_until_reopen() {
+async fn fix8_b1_poison_withdraws_visibility_and_fences_dispatch() {
     for writer_only in [false, true] {
         let dir = private_temp();
         let (d, check_edges) = active(dir.path(), ControlledEffects::new(ORIGINAL)).await;
@@ -390,11 +413,11 @@ async fn fix8_b1_poison_preserves_visible_selection_but_refuses_dispatch_until_r
         rt.poll_release_health().await;
         assert!(rt.selection.lock_writer().is_err());
         assert!(!rt.selection.is_closed());
-        assert!(rt.selection.read().permits_public(&d.binding));
-        assert!(rt.release.pending_inverse().is_none());
+        assert!(!rt.selection.read().permits_public(&d.binding));
         assert_closed(dir.path(), &d);
         rt.poll_release_health().await;
-        assert!(rt.selection.read().permits_public(&d.binding));
-        shutdown_and_reopen(dir.path(), d, check_edges).await;
+        assert!(!rt.selection.read().permits_public(&d.binding));
+        let reason = writer_only.then_some("witness_loss");
+        shutdown_and_reopen(dir.path(), d, check_edges, reason, reason).await;
     }
 }

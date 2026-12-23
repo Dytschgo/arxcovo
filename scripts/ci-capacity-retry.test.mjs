@@ -183,19 +183,9 @@ test('PR, main-push and manual runs without macOS jobs never trigger a capacity 
     if (event === 'pull_request') s.openPull();
     else s.run.event = event;
     s.jobs = s.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
-    const reads = [`GET ${runPath}`, `GET ${runPath}/attempts/1/jobs?per_page=100`];
     assert.equal(s.jobs.length, 10);
     assert.equal(s.retry(), false);
-    assert.deepEqual(s.requests.splice(0), reads);
-    const checks = s.jobs.find(job => job.name === 'rust (windows-latest, checks)');
-    const windowsFence = { ...checks, id: 14, name: 'authority fence (windows-latest)', labels: ['windows-latest'] };
-    s.jobs.push(windowsFence);
-    assert.equal(s.jobs.length, 11);
-    for (const conclusion of ['failure', 'cancelled', 'skipped']) {
-      windowsFence.conclusion = conclusion;
-      assert.equal(s.retry(), false, `${event}: Windows fence ${conclusion}`);
-      assert.deepEqual(s.requests.splice(0), reads);
-    }
+    assert.deepEqual(s.requests, [`GET ${runPath}`, `GET ${runPath}/attempts/1/jobs?per_page=100`]);
   }
 });
 

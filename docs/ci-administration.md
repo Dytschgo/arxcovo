@@ -58,15 +58,6 @@ wall-time rule in effect with the same 900 s threshold. Above that threshold,
 with strict reductions in charged time and longest job execution. Candidates
 use attempt 1 of the latest completed same-head, same-repository PR run.
 
-The Windows authority fence suite runs alongside the Windows checks and
-build jobs. The two unchanged required `verify` contexts wait for both fence
-workers and reject any result other than success. The Windows fence restores
-the shared Windows dependency cache on eligible runs with cache writes
-disabled. The charged-v1 validator includes the separate fence in the current
-eleven-job layout. For the earlier ten-job Ubuntu/Windows layout, it checks
-for the successful fence step in Windows checks. The macOS capacity retry
-still applies only to historical runs with macOS workers in CI.
-
 With the runner recovery amendment, the latest main push CI run is
 authoritative. An unfinished run keeps the status pending. A missing baseline
 or a completed non-green baseline makes the budget status fail even below
