@@ -12,10 +12,10 @@ class MutantsScopeTests(unittest.TestCase):
         self.assertEqual(judge(spec), ([], "cluster::consensus::peer_wire::tests::"))
         self.assertEqual(pin_report(spec), [])
         self.assertEqual(matrix(scope), {
-            "scopes": {"include": [{"scope": scope, "shards": 4, "platform": WINDOWS}]},
+            "scopes": {"include": [{"scope": scope, "shards": 6, "platform": WINDOWS}]},
             "shards": {"include": [
-                {"scope": scope, "shard": shard, "shards": 4, "runner": "windows-latest"}
-                for shard in range(4)
+                {"scope": scope, "shard": shard, "shards": 6, "runner": "windows-latest"}
+                for shard in range(6)
             ]},
         })
         self.assertEqual(

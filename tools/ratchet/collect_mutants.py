@@ -295,7 +295,7 @@ SCOPES = {
                   "Entra ID owner SID validation, form-only owner VM-config path "
                   "checks, Linux owner UID and primary GID rules, static owner "
                   "profile checks, and Linux owner configure request validation",
-        "shards": 4,
+        "shards": 6,
     },
     "dashboard-session-fence": {
         "package": "arxd",
@@ -424,7 +424,7 @@ SCOPES = {
         "lib_tests": "cluster::consensus::peer_wire::tests::",
         "covers": "AppendEntries request and reply wire format: headers, routes, "
                   "log IDs, votes, entry payloads, and size and count limits",
-        "shards": 4,
+        "shards": 6,
         "platform": WINDOWS,
     },
     "cluster-peer-rpc-framing": {

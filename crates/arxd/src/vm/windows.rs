@@ -74,7 +74,7 @@ use windows_sys::Win32::{
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation,
     },
-    System::Threading::{CreateEventW, ExitProcess, PROC_THREAD_ATTRIBUTE_JOB_LIST, SetEvent},
+    System::Threading::{ExitProcess, PROC_THREAD_ATTRIBUTE_JOB_LIST, SetEvent},
 };
 use windows_sys::Win32::{
     Foundation::{

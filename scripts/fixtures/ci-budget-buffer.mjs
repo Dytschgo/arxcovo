@@ -102,33 +102,6 @@ function recoveryJobs(attempt) {
       ];
     }
   }
-  if (scenario.startsWith('recovery-windows-fence-')) {
-    for (let i = jobs.length - 1; i >= 0; i--) {
-      if (jobs[i].name.endsWith('(macos-latest)')) jobs.splice(i, 1);
-    }
-    const checks = jobs.find(job => job.name === 'rust (windows-latest)');
-    checks.name = 'rust (windows-latest, checks)';
-    for (const [id, name, label] of [
-      [10, 'rust (windows-latest, build)', 'windows-latest'],
-      [11, 'rust (windows-latest, shard 1/2)', 'windows-latest'],
-      [12, 'rust (windows-latest, shard 2/2)', 'windows-latest'],
-      [13, 'authority fence (ubuntu-latest)', 'ubuntu-24.04'],
-      [14, 'authority fence (windows-latest)', 'windows-latest'],
-    ]) {
-      if (id === 14 && attempt === 2 && scenario.endsWith('missing')) continue;
-      const shard = id === 11 || id === 12;
-      jobs.push({
-        ...checks, id, name, labels: [label], conclusion: 'success',
-        created_at: at(offset + (shard ? 300 : 0)),
-        started_at: at(offset + (shard ? 300 : 0)),
-        completed_at: at(offset + (id === 10 ? 300 : workerEnd)),
-        steps: id === 14 ? [{ name: 'Test authority fence tooling and compiler controls', status: 'completed', conclusion: 'success' }] : [],
-      });
-    }
-    for (const gate of jobs.filter(job => job.name.startsWith('verify ('))) {
-      gate.steps = [{ name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: firstRed ? 'skipped' : 'success' }];
-    }
-  }
   return { total_count: jobs.length, jobs };
 }
 

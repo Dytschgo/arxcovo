@@ -3,8 +3,6 @@ const WINDOWS_BUILD = 'rust (windows-latest, build)';
 const WINDOWS_CHECKS = 'rust (windows-latest, checks)';
 const WINDOWS_SHARDS = [1, 2].map(shard => `rust (windows-latest, shard ${shard}/2)`);
 const AUTHORITY_FENCE = 'authority fence (ubuntu-latest)';
-const WINDOWS_AUTHORITY_FENCE = 'authority fence (windows-latest)';
-const WINDOWS_AUTHORITY_FENCE_STEP = 'Test authority fence tooling and compiler controls';
 const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
 const MAIN_STALE_SECONDS = 60 * 60;
 
@@ -48,13 +46,14 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9, 10, 11, 12, 13].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10, 12, 13].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
   const split = payload.total_count !== 3;
-  // The old ten-job layout with macOS had no fence. Without macOS, ten
-  // jobs ran the Windows fence under Windows checks, and eleven run it separately.
-  const splitWindowsFence = payload.total_count === 11;
-  const twoPlatform = splitWindowsFence || (payload.total_count === 10 && payload.jobs.some(job => job?.name === AUTHORITY_FENCE));
+  // The historical ten-job layout had macOS and no fence. The current layout
+  // keeps the fence and Windows archive jobs but has no macOS entries on PRs or
+  // main (macOS runs advisory in ci-macos.yml), so the fence marks ten jobs as
+  // Ubuntu plus Windows only.
+  const twoPlatform = payload.total_count === 10 && payload.jobs.some(job => job?.name === AUTHORITY_FENCE);
   const platforms = twoPlatform ? ['ubuntu-latest', 'windows-latest'] : ['ubuntu-latest', 'windows-latest', 'macos-latest'];
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';
@@ -73,9 +72,8 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       names.set(name, { label: 'windows-latest', gate: false });
     }
   }
+  // The Linux authority fence is one more worker that every gate waits for.
   if (fenced) names.set(AUTHORITY_FENCE, { label: RUST_UBUNTU_RUNNER, gate: false });
-  if (splitWindowsFence) names.set(WINDOWS_AUTHORITY_FENCE, { label: 'windows-latest', gate: false });
-  const windowsFenceWorker = splitWindowsFence ? WINDOWS_AUTHORITY_FENCE : WINDOWS_CHECKS;
   const ids = new Set(), intervals = [];
   for (const job of payload.jobs) {
     const expected = names.get(job?.name);
@@ -83,12 +81,9 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
         job.run_id !== run.id || job.run_attempt !== attempt || job.head_sha !== run.head_sha ||
         !Array.isArray(job.labels) || job.labels.length !== 1 || job.labels[0] !== expected.label ||
         job.status !== 'completed' || typeof job.conclusion !== 'string' || !job.conclusion || job.conclusion === 'skipped') return unavailable('jobs-invalid');
-    // Before the split, require positive evidence of the embedded test. The
-    // ten-job layout must not accept a run that simply dropped the new job.
-    const requiredStep = sharded && expected.gate ? WINDOWS_COVERAGE_STEP
-      : twoPlatform && job.name === windowsFenceWorker ? WINDOWS_AUTHORITY_FENCE_STEP : null;
-    if (requiredStep && job.conclusion === 'success') {
-      const checks = Array.isArray(job.steps) && job.steps.filter(step => step?.name === requiredStep);
+    if (sharded && expected.gate && job.conclusion === 'success') {
+      if (!Array.isArray(job.steps)) return unavailable('jobs-invalid');
+      const checks = job.steps.filter(step => step?.name === WINDOWS_COVERAGE_STEP);
       if (checks?.length !== 1 || checks[0].status !== 'completed' || checks[0].conclusion !== 'success') return unavailable('jobs-invalid');
     }
     ids.add(job.id);

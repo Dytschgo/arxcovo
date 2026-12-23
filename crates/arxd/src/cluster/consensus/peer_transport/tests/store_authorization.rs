@@ -461,3 +461,28 @@ async fn strict_dispatch_authorizes_after_store_release_within_budget() {
 async fn strict_dispatch_refuses_when_store_outlasts_budget() {
     dispatch_waits_for_applied_store(false, true).await;
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn held_gated_selection_moves_on_only_before_its_exchange_entry() {
+    let hooks = TestHooks::default();
+    let trace = Arc::new(GatedCallTrace::default());
+    let (sender, mut receiver) = tokio::sync::oneshot::channel();
+    *hooks.gated_caller.lock().unwrap() = Some((node(2), trace.clone(), sender));
+    assert!(hooks.take_gated_caller(Some(node(3))).is_none());
+    let (taken, sender) = hooks.take_gated_caller(Some(node(2))).unwrap();
+    assert!(Arc::ptr_eq(&taken, &trace));
+    assert!(hooks.take_gated_caller(Some(node(2))).is_none());
+
+    // Dropped while held: the next call to the same target takes it.
+    hooks.reselect_gated_caller(node(2), taken, sender);
+    assert_eq!(trace.reselected.load(AtomicOrdering::Relaxed), 1);
+    let (taken, sender) = hooks.take_gated_caller(Some(node(2))).unwrap();
+
+    // Once the call has entered its exchange, a drop is a real outcome.
+    trace.entry.set(Instant::now()).unwrap();
+    hooks.reselect_gated_caller(node(2), taken, sender);
+    assert!(hooks.take_gated_caller(Some(node(2))).is_none());
+    assert_eq!(trace.reselected.load(AtomicOrdering::Relaxed), 1);
+    assert!(receiver.try_recv().is_err());
+}

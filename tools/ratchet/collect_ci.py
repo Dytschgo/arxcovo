@@ -25,8 +25,6 @@ WINDOWS_RUST_SHARDS = tuple(f"rust (windows-latest, shard {index}/2)" for index 
 WINDOWS_RUST_BUILD = "rust (windows-latest, build)"
 WINDOWS_RUST_CHECKS = "rust (windows-latest, checks)"
 WINDOWS_RUST_ARCHIVED = (WINDOWS_RUST_BUILD, *WINDOWS_RUST_SHARDS, WINDOWS_RUST_CHECKS)
-WINDOWS_AUTHORITY_FENCE = "authority fence (windows-latest)"
-WINDOWS_RUST_FENCED = (*WINDOWS_RUST_ARCHIVED, WINDOWS_AUTHORITY_FENCE)
 WINDOWS_RUST_SELECT = 'select(.name | startswith("rust (windows-latest"))'
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
 JOB_LOG_READ_SIZE = 64 * 1024
@@ -405,8 +403,6 @@ def windows_job_names(jobs):
         return (WINDOWS_RUST_JOB,)
     if names == set(WINDOWS_RUST_SHARDS):
         return WINDOWS_RUST_SHARDS
-    if names == set(WINDOWS_RUST_FENCED):
-        return WINDOWS_RUST_FENCED
     if names == set(WINDOWS_RUST_ARCHIVED):
         return WINDOWS_RUST_ARCHIVED
     raise ValueError("Incomplete or mixed Windows Rust job layout")
@@ -416,7 +412,7 @@ def windows_rust_job_observation(run_id):
     """Return one observation per run, including zero-step starts/cancels."""
     jobs = gh_json(
         f"runs/{run_id}/attempts/1/jobs?per_page=100",
-        f'[.jobs[] | ({WINDOWS_RUST_SELECT}, select(.name == "{WINDOWS_AUTHORITY_FENCE}")) | '
+        f'[.jobs[] | {WINDOWS_RUST_SELECT} | '
         '{name,conclusion,runner_id,started_at,completed_at,steps:[.steps[]|{conclusion,started_at}]}]',
     )
     try:
