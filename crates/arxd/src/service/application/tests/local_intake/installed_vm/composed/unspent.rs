@@ -19,9 +19,6 @@ use crate::{
 
 /// Clearly past the proxy's 250 ms local slice, well inside the 2 s release budget.
 const HOLD: Duration = Duration::from_millis(700);
-/// The hold also lasts until the first actor Release arrives, but never past this, still inside
-/// the release budget.
-const HOLD_CAP: Duration = Duration::from_millis(1_800);
 const LOCAL_SLICE: Duration = Duration::from_millis(250);
 
 fn text(db: &Path, sql: &str) -> String {
@@ -179,7 +176,6 @@ async fn refused_start(
         *script.hold.lock().unwrap() = Some(StoreHold {
             counters: fx.counters.clone(),
             span: HOLD,
-            cap: HOLD_CAP,
         });
         let start = vm_tool(
             &mut raw,
@@ -281,9 +277,12 @@ async fn refused_start(
     (seen, code)
 }
 
-/// The hold covered the whole local cancellation: the proxy asks the actor to release only
-/// after its local slice ran out, so the first actor Release, at least one slice after the hold
-/// took the store and still before it ended, bounds that slice inside the hold. Then nothing
+/// The local cancellation missed the held store: the proxy asks the actor to release only after
+/// its local slice ran out, so exactly one actor Release at least one slice after the hold took
+/// the store, with the boot's permission still `Pending`, means the slice met the held store
+/// and committed nothing (a slice that reached a free store cancels the permission and never
+/// asks the actor). The Release itself may queue behind the hold, so when it reached the actor
+/// is not bounded by the hold's end and is only recorded (`before_hold_end`). Then nothing
 /// fences: the Start reads interrupted with cleanup unconfirmed, the VM is recovering with its
 /// boot's permission still `Pending` and no attempt, no release is recorded, and a second Start
 /// or a Create is refused without a write. Expiry releases the boot (no further actor Release),
@@ -292,7 +291,6 @@ fn assert_unspent_settles(seen: &Value, code: ExitCode) {
     assert!(seen["hold_ms"].as_u64().unwrap() >= 690, "{seen}");
     let releases = seen["actor_releases"].as_array().unwrap();
     assert_eq!(releases.len(), 1, "{seen}");
-    assert_eq!(releases[0]["before_hold_end"], true, "{seen}");
     let after = releases[0]["ms_after_hold_taken"].as_u64().unwrap();
     assert!(
         after >= u64::try_from(LOCAL_SLICE.as_millis()).unwrap(),
