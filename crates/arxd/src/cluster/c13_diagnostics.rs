@@ -128,17 +128,19 @@ pub(crate) fn record(_stage: &'static str, _category: &'static str) {}
 mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
-    use std::os::fd::FromRawFd;
-
-    #[cfg(target_os = "linux")]
     fn pipe() -> [OwnedFd; 2] {
-        let mut fds = [-1; 2];
-        // SAFETY: pipe2 writes two distinct owned descriptors on success.
-        assert_eq!(
-            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
-            0
-        );
-        fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        use rustix::{
+            fs::{OFlags, fcntl_getfl},
+            io::{FdFlags, fcntl_getfd},
+            pipe::{PipeFlags, pipe_with},
+        };
+
+        let (read, write) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).unwrap();
+        for fd in [&read, &write] {
+            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+            assert!(fcntl_getfl(fd).unwrap().contains(OFlags::NONBLOCK));
+        }
+        [read, write]
     }
 
     #[cfg(target_os = "linux")]
@@ -181,10 +183,8 @@ mod tests {
         const BUDGET: Duration = Duration::from_millis(4);
         for (connected, blocking) in [(true, false), (true, true), (false, false)] {
             let [read, write] = pipe();
-            let fd = write.as_raw_fd();
-            let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+            let capacity = rustix::pipe::fcntl_getpipe_size(&write).unwrap();
             assert!(capacity > 0);
-            let capacity = usize::try_from(capacity).unwrap();
             let fill = vec![b'x'; capacity];
             assert_eq!(rustix::io::write(&write, &fill).unwrap(), capacity);
             if blocking {
