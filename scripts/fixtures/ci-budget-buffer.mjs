@@ -7,15 +7,19 @@ import { join } from 'node:path';
 import { SourceTextModule, SyntheticModule, createContext } from 'node:vm';
 
 const scenario = process.argv[2];
+const writeError = scenario.startsWith('status-');
+const readySignal = scenario === 'ready-signal';
 const probesBuffer = ['large-candidate', 'removed-label'].includes(scenario) || scenario.startsWith('oversized-');
 const incompleteMain = ['incomplete-main', 'fast-incomplete-main', 'record-incomplete-main'].includes(scenario);
-const mainSeconds = ['fast-main', 'fast-incomplete-main', 'record-incomplete-main'].includes(scenario) ? 800 : 1200;
+const fastMain = writeError || readySignal || ['fast-main', 'fast-incomplete-main', 'record-incomplete-main'].includes(scenario);
+const mainSeconds = fastMain ? 800 : 1200;
 const recovery = scenario.startsWith('recovery-');
 const activeMain = ['recovery-rerun-in-progress', 'recovery-stale-rerun'].includes(scenario) ? 'in_progress'
   : ['recovery-push-queued', 'recovery-stale-queued', 'recovery-invalid-queue-time', 'record-push-queued'].includes(scenario) ? 'queued' : null;
 const firstGreen = ['recovery-green-first', 'recovery-slow-first'].includes(scenario);
 const latestAttempt = scenario.startsWith('recovery-latest-') ? 3 : 2;
 const head = 'a'.repeat(40);
+const otherHead = 'b'.repeat(40);
 const repository = scenario === 'invalid-repository' ? 'https://unsafe' : 'example/arxcovo';
 const prefix = 'repos/example/arxcovo/';
 const calls = [];
@@ -23,7 +27,8 @@ const posts = [];
 const payloadBytes = [];
 const transportErrors = [];
 let prReads = 0;
-const pr = { number: 1, state: 'open', head: { sha: head, repo: { id: 7 } }, labels: recovery ? [] : [{ name: 'ci-speed' }] };
+const pr = { number: 1, state: 'open', draft: scenario === 'status-draft', head: { sha: head, repo: { id: 7 } }, labels: recovery ? [] : [{ name: 'ci-speed' }] };
+const otherPr = { ...pr, number: 2, draft: false, head: { ...pr.head, sha: otherHead } };
 const run = (id, seconds, extra = {}) => ({
   run_attempt: 1, path: '.github/workflows/ci.yml', event: id === 20 || id === 19 ? 'push' : 'pull_request', head_branch: 'main',
   id, run_number: id, head_sha: head, head_repository: { id: 7 },
@@ -101,18 +106,26 @@ function recoveryJobs(attempt) {
 }
 
 function response(path, args) {
-  if (path === 'pulls?state=open&per_page=100') return [pr];
+  if (path === 'pulls?state=open&per_page=100') return writeError ? [pr, otherPr] : [{ ...pr, draft: pr.draft || readySignal }];
   if (path === 'pulls/1') {
     prReads++;
     return { ...pr, labels: scenario === 'removed-label' && prReads > 1 ? [] : pr.labels };
   }
+  if (path === 'pulls/2' && writeError) return otherPr;
   if (path === `commits/${head}/status?per_page=100`) return {
-    statuses: activeMain ? [{ context: 'ci-time-budget', state: 'success', description: 'Main run 19: attempt 1: wall 600s, charged 600s; budget satisfied' }] : [],
+    statuses: activeMain || writeError ? [{ context: 'ci-time-budget', state: 'success', description: 'Main run 19: attempt 1: wall 600s, charged 600s; budget satisfied' }] : [],
   };
-  if (path === `statuses/${head}`) {
+  if (path === `commits/${otherHead}/status?per_page=100` && writeError) return { statuses: [] };
+  if (path === `statuses/${head}` || (writeError && path === `statuses/${otherHead}`)) {
     assert.deepEqual(Array.from(args.slice(0, 2)), ['-X', 'POST']);
     assert.equal(args[5], 'context=ci-time-budget');
-    posts.push({ sha: head, state: args[3].slice('state='.length), description: args[7].slice('description='.length) });
+    if (writeError && path === `statuses/${head}`) {
+      const errors = scenario === 'status-other-422' ? 'Validation failed: Invalid state.'
+        : 'Validation failed: This SHA and context has reached the maximum number of statuses.';
+      const stdout = JSON.stringify({ message: 'Validation Failed', errors, status: scenario === 'status-other-http' ? '403' : '422' });
+      throw Object.assign(Error(errors), { status: 1, stdout });
+    }
+    posts.push({ sha: path.slice('statuses/'.length), state: args[3].slice('state='.length), description: args[7].slice('description='.length) });
     return {};
   }
   if (/^actions\/workflows\/ci\.yml\/runs\?branch=main&event=push(?:&status=completed)?&per_page=100$/.test(path)) {
@@ -137,7 +150,7 @@ function response(path, args) {
   if (jobsPath) {
     if (scenario === 'missing-jobs') throw Error('Synthetic unavailable jobs transport');
     const id = Number(jobsPath[1]);
-    const seconds = id === 20 ? (mainSeconds) : (scenario === 'slow-first-attempt' ? 1300 : 600);
+    const seconds = id === 20 ? mainSeconds : (scenario === 'slow-first-attempt' ? 1300 : 600);
     const r = run(id, seconds);
     const jobs = ['ubuntu', 'windows', 'macos'].map((os, i) => ({id: i+1, run_id: id, run_attempt: scenario === 'attempt2-jobs' ? 2 : 1, head_sha: head, name: `verify (${os}-latest)`, labels: [`${os}-latest`], status: 'completed', conclusion: 'success', created_at: r.run_started_at, started_at: r.run_started_at, completed_at: r.updated_at}));
     return {total_count: scenario === 'partial-jobs' ? 101 : 3, jobs, ...(scenario === 'oversized-jobs' ? {padding:'x'.repeat(9*1024*1024)} : {})};
@@ -190,7 +203,7 @@ modules.set('node:fs', new SyntheticModule(['readFileSync', 'writeFileSync'], fu
   this.setExport('readFileSync', path => {
     if (path === 'docs/ci-duration-history.json') return initialHistory;
     assert.equal(path, 'synthetic-event');
-    return JSON.stringify({ workflow_run: { event: 'pull_request', head_sha: head } });
+    return JSON.stringify({ workflow_run: { name: readySignal ? 'Policy signal' : 'CI', event: 'pull_request', head_sha: head } });
   });
   this.setExport('writeFileSync', (path, value) => { assert.ok(scenario.startsWith('record')); assert.equal(path, 'docs/ci-duration-history.json'); written = value; });
 }, { context }));
@@ -203,5 +216,9 @@ await entry.link(specifier => {
   return modules.get(specifier);
 });
 let error = null;
-try { await entry.evaluate(); } catch (caught) { error = caught.message; }
-process.stdout.write(JSON.stringify({ calls, posts, payloadBytes, transportErrors, error, written, initialHistory }));
+let errors = [];
+try { await entry.evaluate(); } catch (caught) {
+  error = caught.message;
+  errors = (caught.errors ?? [caught]).map(item => item.message);
+}
+process.stdout.write(JSON.stringify({ calls, posts, payloadBytes, transportErrors, error, errors, written, initialHistory }));
