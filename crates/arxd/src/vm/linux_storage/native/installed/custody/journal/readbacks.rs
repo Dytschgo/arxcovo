@@ -28,9 +28,15 @@ pub(super) fn released(db: &Connection, pin: LeasePin) -> Result<Released> {
     let allocation = allocated(db, &pin)?;
     let scope = pin.assignment.scope;
     let run = current_boot_with_release(db, scope.id)?;
+    // The pin's enrollment names the current host boot. Prior-boot recovery reads the writer
+    // row before advancing it, so only this comparison refuses a permit cancelled before a
+    // reboot (ADR 0096 addition: no case is recovered after a reboot).
+    let host_boot = pin.assignment.enrollment.boot;
     let worker = match run {
         None => WorkerRelease::NeverLaunched,
-        Some((boot, _)) if start_permit::cancelled(db, scope.id, allocation.operation, boot)? => {
+        Some((boot, _))
+            if start_permit::cancelled(db, scope.id, allocation.operation, boot, host_boot)? =>
+        {
             WorkerRelease::CancelledBeforeReserve(boot)
         }
         Some((boot, _)) => {

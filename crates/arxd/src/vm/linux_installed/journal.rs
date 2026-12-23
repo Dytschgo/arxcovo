@@ -23,7 +23,7 @@ use super::{
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::linux_test_installed::protocol::Scope,
-    store::vm::VmStore,
+    store::vm::{VmStore, linux_test::start_permit::CancelOutcome},
     vm::{
         Id,
         linux_storage::native::installed::InstalledStorageCustody,
@@ -509,9 +509,24 @@ pub(crate) trait LedgerView: Send + Sync {
     fn running(&self, boot: &BootIdentity) -> bool;
     /// Cancels exactly this registered boot's unused reservation permission under the service's
     /// own current authority, committing before `cutoff` (ADR 0096 addition, 2026-12-23).
-    /// `true` only for a cancelled, unused permission; a reserved, missing, conflicting or
-    /// legacy one refuses.
-    fn cancel_unreserved(&self, boot: &BootIdentity, cutoff: Instant) -> bool;
+    fn cancel_unreserved(&self, boot: &BootIdentity, cutoff: Instant) -> LocalCancel;
+}
+
+/// What the service's own ledger established about a boot's unused reservation permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalCancel {
+    /// The exact boot's unused permission is cancelled: the boot is released.
+    Cancelled,
+    /// Nothing was cancelled and nothing contradicts the ordinary attempt route: no permission
+    /// (registered before V26, or its scope settled), a reserved one, or a transient failure
+    /// (no current writer grant, the store lock, the cutoff, a store error) that read nothing
+    /// conclusive. The unchanged actor route decides; its evidence still needs the actor's
+    /// `Released` and the ledger's own closed record.
+    NotCancelled,
+    /// The boot's pending or cancelled permission names another target, fails the shared
+    /// verifier, is named by an attempt, or its run is already released. No release evidence
+    /// follows and the actor is not asked.
+    Contradicted,
 }
 
 /// Service-side journal server for one authenticated actor session.
@@ -877,15 +892,24 @@ impl LedgerView for GuestJournalServer {
     fn running(&self, boot: &BootIdentity) -> bool {
         self.phase(boot) == Some(AttemptPhase::RunningConfirmed)
     }
-    fn cancel_unreserved(&self, boot: &BootIdentity, cutoff: Instant) -> bool {
+    fn cancel_unreserved(&self, boot: &BootIdentity, cutoff: Instant) -> LocalCancel {
         let Ok(auth) = self.ledger.auth() else {
-            return false;
+            return LocalCancel::NotCancelled;
         };
-        self.ledger
+        match self
+            .ledger
             .journal
             .ledger_before(cutoff)
             .and_then(|ledger| ledger.cancel_before_reserve(boot, &auth))
-            .is_ok_and(|cancelled| cancelled.boot.request.boot == boot.boot_id)
+        {
+            Ok(CancelOutcome::Cancelled(c)) if c.boot.request.boot == boot.boot_id => {
+                LocalCancel::Cancelled
+            }
+            Ok(CancelOutcome::Cancelled(_) | CancelOutcome::Contradicted) => {
+                LocalCancel::Contradicted
+            }
+            Ok(CancelOutcome::NotCancelled) | Err(_) => LocalCancel::NotCancelled,
+        }
     }
 }
 
@@ -906,8 +930,8 @@ impl LedgerView for RefusedJournal {
     fn running(&self, _: &BootIdentity) -> bool {
         false
     }
-    fn cancel_unreserved(&self, _: &BootIdentity, _: Instant) -> bool {
-        false
+    fn cancel_unreserved(&self, _: &BootIdentity, _: Instant) -> LocalCancel {
+        LocalCancel::NotCancelled
     }
 }
 

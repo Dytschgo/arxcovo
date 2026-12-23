@@ -29,7 +29,7 @@ pub(super) use actor::ActorGuest;
 #[cfg(test)]
 use actor::bind_fence;
 
-use super::{ActorRpc, JournalServer, LedgerView};
+use super::{ActorRpc, JournalServer, LedgerView, LocalCancel};
 use crate::{
     mcp::vm::linux_test_run::{
         BootIdentity, DeliveryGuard, GracefulStop, Guarded, LiveBoot, OfflineTestVm,
@@ -407,8 +407,10 @@ impl ActorBackendProxy {
     /// Seals the boot, then tries the service's own ledger first: an unused boot is released by
     /// cancelling its permission, with no dependency on the actor answering. While a Start
     /// transfer is still outstanding nothing is released (unconfirmed; the drain or the next
-    /// sweep retries). A reserved boot takes the unchanged actor path, whose evidence needs both
-    /// the actor's `Released` and the ledger's closed record.
+    /// sweep retries). A contradicted permission releases nothing and never reaches the actor.
+    /// Only a boot the ledger did not cancel (reserved, no permission, or a transient failure)
+    /// takes the unchanged actor path, whose evidence needs both the actor's `Released` and the
+    /// ledger's closed record.
     async fn release(
         &self,
         boot: BootIdentity,
@@ -418,8 +420,10 @@ impl ActorBackendProxy {
         if self.seal(boot) {
             return None;
         }
-        if let Some(ev) = self.cancel_unreserved(boot, by).await {
-            return Some(ev);
+        match self.cancel_unreserved(boot, by).await {
+            Unreserved::Released(ev) => return Some(ev),
+            Unreserved::Contradicted => return None,
+            Unreserved::NotCancelled => {}
         }
         let budget_ms = budget(by);
         let call = GuestCall::Release {
@@ -443,22 +447,38 @@ impl ActorBackendProxy {
     /// A registered boot whose reservation never committed is released only by cancelling its
     /// unused permission in the service's own ledger, in a bounded slice of the budget on a
     /// blocking thread independent of the actor. A commit after that slice is refused by the
-    /// ledger's own deadline guard, and a later sweep re-reads the durable state.
-    async fn cancel_unreserved(
-        &self,
-        boot: BootIdentity,
-        by: TokioInstant,
-    ) -> Option<ReleaseEvidence> {
-        self.storage.get()?;
-        let ledger = Arc::clone(&self.journal.get()?.1);
+    /// ledger's own deadline guard, and a later sweep re-reads the durable state. A slice that
+    /// runs out reads nothing conclusive: it is `NotCancelled`, never `Contradicted`.
+    async fn cancel_unreserved(&self, boot: BootIdentity, by: TokioInstant) -> Unreserved {
+        let (Some(_), Some((_, ledger))) = (self.storage.get(), self.journal.get()) else {
+            return Unreserved::NotCancelled;
+        };
+        let ledger = Arc::clone(ledger);
         let slice = LOCAL_CANCEL.min(by.saturating_duration_since(TokioInstant::now()) / 2);
         let cutoff = std::time::Instant::now() + slice;
         let local = tokio::task::spawn_blocking(move || ledger.cancel_unreserved(&boot, cutoff));
-        let cancelled = tokio::time::timeout(slice, local).await.ok()?.ok()?;
-        let ev = ReleaseEvidence::verified(boot, cancelled, cancelled)?;
-        self.forget(&boot);
-        Some(ev)
+        match tokio::time::timeout(slice, local).await {
+            Ok(Ok(LocalCancel::Cancelled)) => match ReleaseEvidence::verified(boot, true, true) {
+                Some(ev) => {
+                    self.forget(&boot);
+                    Unreserved::Released(ev)
+                }
+                None => Unreserved::Contradicted,
+            },
+            Ok(Ok(LocalCancel::Contradicted)) => Unreserved::Contradicted,
+            Ok(Ok(LocalCancel::NotCancelled) | Err(_)) | Err(_) => Unreserved::NotCancelled,
+        }
     }
+}
+
+/// The local step of a release, before any actor call.
+enum Unreserved {
+    /// The ledger cancelled the boot's unused permission: release evidence, no actor call.
+    Released(ReleaseEvidence),
+    /// The ledger read a contradicted permission: no evidence and no actor call.
+    Contradicted,
+    /// Nothing cancelled and nothing contradicted: the unchanged actor path decides.
+    NotCancelled,
 }
 
 impl LiveBackendPort for ActorBackendProxy {

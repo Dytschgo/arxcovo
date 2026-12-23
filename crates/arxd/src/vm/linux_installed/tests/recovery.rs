@@ -1,7 +1,8 @@
 //! Pre-reservation recovery (ADR 0096 addition, 2026-12-23): a registered boot whose Start was
-//! refused, or whose actor died, before any reservation committed is released only by
-//! atomically cancelling its durable, unused reservation permission. The actor's reply is never
-//! the proof; a delayed reservation for the cancelled boot loses and is charged nothing.
+//! refused before any reservation committed is released only by atomically cancelling its
+//! durable, unused reservation permission. The actor's reply is never the proof; a delayed
+//! reservation for the cancelled boot loses and is charged nothing. A contradicted permission
+//! releases nothing and never reaches the actor.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -54,15 +55,62 @@ impl ActorRpc for Refusing {
 }
 
 fn refusing_proxy(fx: &Fx, rpc: Refusing) -> ActorBackendProxy {
+    proxy_over(fx, Arc::new(rpc))
+}
+
+fn proxy_over(fx: &Fx, rpc: Arc<dyn ActorRpc>) -> ActorBackendProxy {
     let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
     let server = Arc::clone(&fx.server);
     ActorBackendProxy::new(
-        Arc::new(rpc),
+        rpc,
         Arc::new(UnissuedGrants),
         (server.clone(), server),
         Arc::new(UnsettledStorage),
         clock,
     )
+}
+
+/// An actor that answers every request `Released` and counts each one that reaches it.
+#[derive(Default)]
+struct CountingRelease(std::sync::atomic::AtomicUsize);
+
+impl CountingRelease {
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ActorRpc for CountingRelease {
+    fn call(
+        &self,
+        _: Verb,
+        _: Scope,
+        _: Vec<u8>,
+        _: Duration,
+        _: Option<&dyn JournalServer>,
+    ) -> anyhow::Result<(Verb, Vec<u8>)> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((Verb::Status, b"\"Released\"".to_vec()))
+    }
+    fn control(
+        &self,
+        _: Verb,
+        _: Scope,
+        _: Vec<u8>,
+        _: Duration,
+    ) -> anyhow::Result<(Verb, Vec<u8>)> {
+        anyhow::bail!("no control lane in this fixture")
+    }
+    fn alive(&self) -> bool {
+        true
+    }
+}
+
+/// Reserves `fx`'s boot and closes its attempt unlaunched: the ordinary closed record.
+fn reserve_and_close(fx: &Fx) {
+    let rec = record(fx.reserve(vec![fx.leaf()]));
+    let ledger = GuestLedger::open_private(&fx.store).unwrap();
+    close_unlaunched(&ledger, &fx.auth, rec, None);
 }
 
 fn recover(
@@ -138,7 +186,8 @@ fn ordinary_clean_stop_control() {
     let rec = record(fx.reserve(vec![fx.leaf()]));
     let ledger = GuestLedger::open_private(&fx.store).unwrap();
     close_unlaunched(&ledger, &fx.auth, rec, None);
-    assert!(!fx.server.cancel_unreserved(&boot, later()));
+    let reserved = fx.server.cancel_unreserved(&boot, later());
+    assert_eq!(reserved, LocalCancel::NotCancelled);
     let silent = refusing_proxy(&fx, Refusing::Transport);
     assert!(recover(&rt, &silent, boot).is_none(), "no actor release");
     let p = refusing_proxy(&fx, Refusing::ClaimsReleased);
@@ -146,7 +195,8 @@ fn ordinary_clean_stop_control() {
         recover(&rt, &p, boot).map(ReleaseEvidence::boot),
         Some(boot)
     );
-    assert!(!fx.server.cancel_unreserved(&boot, later()));
+    let reserved = fx.server.cancel_unreserved(&boot, later());
+    assert_eq!(reserved, LocalCancel::NotCancelled);
 }
 
 /// The reservation committed (attempt row and spent permit), then its reply was lost and the
@@ -161,7 +211,8 @@ fn reservation_commit_lost_reply_never_cancels() {
             recover(&rt, &p, boot).is_none(),
             "a reserved permit is never cancelled"
         );
-        assert!(!fx.server.cancel_unreserved(&boot, later()));
+        let reserved = fx.server.cancel_unreserved(&boot, later());
+        assert_eq!(reserved, LocalCancel::NotCancelled);
     }
     assert!(fx.charged(), "the committed attempt keeps its charge");
     let read = JournalCall::Read(wire_query(&fx.req.query).unwrap());
@@ -177,20 +228,23 @@ fn reservation_commit_lost_reply_never_cancels() {
 #[test]
 fn cancel_and_reserve_are_mutually_exclusive_in_the_service_ledger() {
     let fx = Fx::new(0x46);
-    assert!(fx.server.cancel_unreserved(&fx.req.query.boot, later()));
+    let cancelled = fx.server.cancel_unreserved(&fx.req.query.boot, later());
+    assert_eq!(cancelled, LocalCancel::Cancelled);
     assert!(matches!(fx.reserve(vec![fx.leaf()]), JournalReply::Refused));
     assert!(!fx.charged(), "the delayed reservation reached no charge");
 
     let fx = Fx::new(0x47);
     record(fx.reserve(vec![fx.leaf()]));
-    assert!(!fx.server.cancel_unreserved(&fx.req.query.boot, later()));
+    let reserved = fx.server.cancel_unreserved(&fx.req.query.boot, later());
+    assert_eq!(reserved, LocalCancel::NotCancelled);
     assert!(fx.charged());
 
+    // A missed cutoff is transient: nothing cancelled, never labelled a contradiction.
     let fx = Fx::new(0x48);
-    assert!(
-        !fx.server
-            .cancel_unreserved(&fx.req.query.boot, Instant::now())
-    );
+    let late = fx
+        .server
+        .cancel_unreserved(&fx.req.query.boot, Instant::now());
+    assert_eq!(late, LocalCancel::NotCancelled);
     let reserved = record(fx.reserve(vec![fx.leaf()]));
     assert_eq!(
         reserved.phase,
@@ -219,7 +273,8 @@ fn missing_or_conflicting_permission_stays_quarantined() {
     );
     assert!(matches!(fx.reserve(vec![fx.leaf()]), JournalReply::Refused));
     assert!(!fx.charged());
-    // Another owner, claim or generation for the same boot id names no permit.
+    // Another owner, claim or generation for the same boot id contradicts the boot's permit:
+    // nothing releases it.
     let fx = Fx::new(0x4a);
     let p = refusing_proxy(&fx, Refusing::Transport);
     for field in 0..3 {
@@ -231,10 +286,12 @@ fn missing_or_conflicting_permission_stays_quarantined() {
         }
         assert!(recover(&rt, &p, other).is_none());
     }
-    // A writer turnover the service's grant has not followed never cancels.
+    // A writer turnover the service's grant has not followed never cancels. It is transient
+    // (the grant is stale), never labelled a contradiction.
     seed_writer(&fx.store, 2, [0xbb; 32]);
     assert!(recover(&rt, &p, fx.req.query.boot).is_none());
-    assert!(!fx.server.cancel_unreserved(&fx.req.query.boot, later()));
+    let stale = fx.server.cancel_unreserved(&fx.req.query.boot, later());
+    assert_eq!(stale, LocalCancel::NotCancelled);
 }
 
 /// Quarantined: a pending permit registered on another host boot. Fixture-only: the writer row
@@ -265,4 +322,75 @@ fn host_reboot_pending_permit_stays_quarantined() {
         .unwrap();
     assert_eq!(state, 1, "the pending permit is kept as evidence");
     assert!(!fx.charged());
+}
+
+/// A contradicted cancellation is its own result, never "not cancelled": the actor's Release is
+/// never called and no release evidence is minted, even where the actor would answer `Released`
+/// and a closed attempt exists. Fixture-only tamper: the trigger forbids moving a reserved permit
+/// to cancelled, so the row is swapped through a temporary table (no product path writes this).
+/// Control: an ordinary reserved, closed boot keeps the unchanged actor route.
+#[test]
+fn contradicted_cancellation_never_reaches_the_actor() {
+    let rt = runtime();
+    let counting = |fx: &Fx| {
+        let rpc = Arc::new(CountingRelease::default());
+        (proxy_over(fx, rpc.clone()), rpc)
+    };
+
+    let fx = Fx::new(0x4e);
+    let boot = fx.req.query.boot;
+    reserve_and_close(&fx);
+    let (p, actor) = counting(&fx);
+    assert_eq!(
+        recover(&rt, &p, boot).map(ReleaseEvidence::boot),
+        Some(boot)
+    );
+    assert_eq!(actor.calls(), 1, "a reserved boot keeps the actor route");
+
+    // The same closed attempt, with its permit now reading cancelled: contradicted.
+    let fx = Fx::new(0x4f);
+    let boot = fx.req.query.boot;
+    reserve_and_close(&fx);
+    fx.store
+        .transact(|db| {
+            Ok(db.execute_batch(
+                "CREATE TEMP TABLE swapped AS SELECT * FROM linux_test_start_permit_v1;
+                 DELETE FROM linux_test_start_permit_v1;
+                 UPDATE swapped SET state=3, installation=NULL;
+                 INSERT INTO linux_test_start_permit_v1 SELECT * FROM swapped;
+                 DROP TABLE swapped;",
+            )?)
+        })
+        .unwrap();
+    assert!(
+        fx.server.closed(&boot),
+        "the record the actor path would use"
+    );
+    let contradicted = fx.server.cancel_unreserved(&boot, later());
+    assert_eq!(contradicted, LocalCancel::Contradicted);
+    let (p, actor) = counting(&fx);
+    for _ in 0..2 {
+        assert!(recover(&rt, &p, boot).is_none(), "no release evidence");
+    }
+    assert_eq!(
+        actor.calls(),
+        0,
+        "a contradicted permit never reaches the actor"
+    );
+
+    // A pending permit named with another target: contradicted, and nothing is written.
+    let fx = Fx::new(0x50);
+    let mut other = fx.req.query.boot;
+    other.vm.owner[0] ^= 1;
+    let contradicted = fx.server.cancel_unreserved(&other, later());
+    assert_eq!(contradicted, LocalCancel::Contradicted);
+    let (p, actor) = counting(&fx);
+    assert!(recover(&rt, &p, other).is_none());
+    assert_eq!(
+        actor.calls(),
+        0,
+        "a contradicted permit never reaches the actor"
+    );
+    let exact = fx.server.cancel_unreserved(&fx.req.query.boot, later());
+    assert_eq!(exact, LocalCancel::Cancelled, "the permit was left pending");
 }

@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     store::vm::{
         activity,
-        linux_test::{self, ReleaseOwner, ReleaseRoute},
+        linux_test::{
+            self, ReleaseOwner, ReleaseRoute,
+            start_permit::{CancelOutcome, CancelledStart},
+        },
     },
     vm::{
         Action,
@@ -295,9 +298,33 @@ fn run_release_requires_exact_closed_attempt_and_obeys_owner_order() -> Result<(
     Ok(())
 }
 
+/// `seed_writer`'s host boot: the boot the fixture's permits are registered on.
+const SEEDED_HOST_BOOT: Id = [0x12; 16];
+
+/// The prepared allocation's assignment on the seeded host boot (no reboot yet).
+fn seeded_assignment(store: &VmStore) -> Result<Assignment> {
+    let binding = [0x11; 32];
+    store.read_only(|db| {
+        let allocation = db.query_row(
+            "SELECT operation,generation,activity_id,vars_key,object_key FROM linux_test_allocation_v1",
+            [],
+            |r| Ok(Allocation { operation: r.get(0)?, generation: r.get(1)?,
+                                activity: r.get(2)?, vars: r.get(3)?, key: r.get(4)? }),
+        )?;
+        let held = load_claim(db, allocation, binding)?;
+        let mut a = assignment();
+        a.enrollment.journal = binding;
+        a.enrollment.boot = SEEDED_HOST_BOOT;
+        a.allocation = Some(allocation);
+        a.scope = held.scope;
+        Ok(a)
+    })
+}
+
 /// A registered boot whose Start never reserved: its cancelled, unused permit is the worker
 /// proof, but storage discharges nothing until the designated Expiry owner holds the run. The
-/// failed Start's own activity (action 3) is never read as a cleanup route.
+/// failed Start's own activity (action 3) is never read as a cleanup route. Same host boot: the
+/// lease's enrollment names the host boot the permit was registered on.
 #[test]
 fn cancelled_boot_expiry_disposes_once() -> Result<()> {
     let now = crate::vm::linux_test_admission::native::tests::NOW_MS + 1_000;
@@ -310,28 +337,14 @@ fn cancelled_boot_expiry_disposes_once() -> Result<()> {
     seed_origin(&store, &mut req, 9);
     let vm = req.query.boot.vm.vm_id;
     let boot = req.run_epoch;
-    let binding = [0x11; 32];
-    let a = store.read_only(|db| {
-        let allocation = db.query_row(
-            "SELECT operation,generation,activity_id,vars_key,object_key FROM linux_test_allocation_v1",
-            [],
-            |r| Ok(Allocation { operation: r.get(0)?, generation: r.get(1)?,
-                                activity: r.get(2)?, vars: r.get(3)?, key: r.get(4)? }),
-        )?;
-        let held = load_claim(db, allocation, binding)?;
-        let mut a = assignment();
-        a.enrollment.journal = binding;
-        a.allocation = Some(allocation);
-        a.scope = held.scope;
-        Ok(a)
-    })?;
+    let a = seeded_assignment(&store)?;
     let journal = SupervisorJournal(&store);
     let lease = [53; 16];
     journal.grant(StorageTx::open(), &a, candidate(a, lease[0], 1))?;
     let read = || journal.released(StorageTx::open(), lease);
     assert!(read().is_err(), "a pending permit proves nothing");
 
-    let proof = guest.cancel_before_reserve(&req.query.boot, &auth).unwrap();
+    let proof = cancelled_start(guest.cancel_before_reserve(&req.query.boot, &auth));
     assert_eq!(proof.boot, boot);
     assert!(
         guest.reserve(&req, &auth).is_err(),
@@ -363,7 +376,7 @@ fn cancelled_boot_expiry_disposes_once() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(
-        guest.cancel_before_reserve(&req.query.boot, &auth).unwrap(),
+        cancelled_start(guest.cancel_before_reserve(&req.query.boot, &auth)),
         proof
     );
     assert!(matches!(
@@ -379,5 +392,129 @@ fn cancelled_boot_expiry_disposes_once() -> Result<()> {
         Ok(())
     })?;
     assert!(read().is_err());
+    Ok(())
+}
+
+fn cancelled_start(
+    outcome: std::result::Result<CancelOutcome, crate::vm::linux_test_admission::Refusal>,
+) -> CancelledStart {
+    match outcome {
+        Ok(CancelOutcome::Cancelled(proof)) => proof,
+        other => panic!("expected a cancelled permit, got {other:?}"),
+    }
+}
+
+/// No case is recovered after a reboot: a permit cancelled on the previous host boot, with
+/// expiry already holding the run and disposal unfinished, is refused once the lease names a new
+/// host boot. This is prior-boot startup recovery's view, where the writer row still names the
+/// previous boot; nothing is released, so the clone and its charge stay as evidence. The same
+/// host boot keeps today's behavior, including a daemon restart that only advances the writer
+/// epoch, and ordinary recovery after the reboot is unchanged (a closed attempt still proves its
+/// run).
+#[test]
+fn reboot_refuses_a_cancelled_permit_and_keeps_ordinary_recovery() -> Result<()> {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        SameBoot,
+        DaemonRestart,
+        Reboot,
+        RebootClosedAttempt,
+    }
+    let now = crate::vm::linux_test_admission::native::tests::NOW_MS + 1_000;
+    let auth = make_authority(1, WRITER_BINDING_1);
+    for (seed, case) in [
+        (10, Case::SameBoot),
+        (11, Case::DaemonRestart),
+        (12, Case::Reboot),
+        (13, Case::RebootClosedAttempt),
+    ] {
+        let dir = private_temp();
+        let store = VmStore::open(dir.path(), now)?;
+        let guest = GuestLedger::open_private(&store).unwrap();
+        seed_writer(&store, 1, WRITER_BINDING_1);
+        let mut req = sample_reserve(seed, &auth);
+        seed_origin(&store, &mut req, seed);
+        let (vm, boot) = (req.query.boot.vm.vm_id, req.run_epoch);
+        let mut a = seeded_assignment(&store)?;
+        if matches!(case, Case::Reboot | Case::RebootClosedAttempt) {
+            // The lease names the new host boot; the writer row still names the old one,
+            // because prior-boot recovery reads it before advancing it.
+            a.enrollment.boot = [0x13; 16];
+        }
+        let journal = SupervisorJournal(&store);
+        let lease = [60 + seed; 16];
+        journal.grant(StorageTx::open(), &a, candidate(a, lease[0], 1))?;
+        if case == Case::RebootClosedAttempt {
+            let attempt = guest.reserve(&req, &auth).unwrap();
+            close_unlaunched(&guest, &auth, attempt, Some(Disposition::Released));
+        } else {
+            // Cancelled on the seeded host boot; F-1 projected the failed Start.
+            cancelled_start(guest.cancel_before_reserve(&req.query.boot, &auth));
+            store.transact(|db| {
+                linux_test::record_release(db, a.scope.id, boot, boot.request.activity)
+            })?;
+        }
+        if case == Case::DaemonRestart {
+            store.transact(|db| {
+                db.execute("UPDATE linux_test_writer_v1 SET epoch=epoch+1", [])?;
+                Ok(())
+            })?;
+        }
+        let expiry = store.transact(|db| {
+            let expiry = activity(db, "arxd", vm, Action::Expire, now)?;
+            db.execute(
+                "UPDATE vm_instances SET state=4,cleanup_route='lease',cleanup_id=?1 WHERE id=?2",
+                params![expiry, vm],
+            )?;
+            Ok(expiry)
+        })?;
+        let evidence = || -> Result<(i64, i64, i64, String)> {
+            store.read_only(|db| {
+                Ok(db.query_row(
+                    "SELECT (SELECT state FROM linux_test_start_permit_v1),
+                            (SELECT count(*) FROM linux_test_run_v1),
+                            (SELECT count(*) FROM vm_disk_claims),
+                            (SELECT state FROM linux_test_allocation_v1)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+        };
+        let before = evidence()?;
+        let owner = Some(ReleaseOwner {
+            activity: expiry,
+            route: ReleaseRoute::Expiry,
+            boot: Some(boot),
+        });
+        match case {
+            Case::SameBoot | Case::DaemonRestart => {
+                let released = journal.released(StorageTx::open(), lease)?;
+                assert!(
+                    matches!(
+                        released.worker,
+                        WorkerRelease::CancelledBeforeReserve(found) if found == boot
+                    ),
+                    "{case:?}"
+                );
+                assert_eq!(released.owner, owner, "{case:?}");
+            }
+            Case::Reboot => {
+                assert_eq!(before.0, 3, "the permit is cancelled");
+                for _ in 0..2 {
+                    assert!(
+                        journal.released(StorageTx::open(), lease).is_err(),
+                        "a permit cancelled before the reboot never releases"
+                    );
+                }
+                assert_eq!(evidence()?, before, "permit, run, charge and clone kept");
+                assert!(before.2 > 0 && before.3 == "prepared", "{before:?}");
+            }
+            Case::RebootClosedAttempt => {
+                let released = journal.released(StorageTx::open(), lease)?;
+                assert!(matches!(released.worker, WorkerRelease::Reaped(found) if found == boot));
+                assert_eq!(released.owner, owner);
+            }
+        }
+    }
     Ok(())
 }

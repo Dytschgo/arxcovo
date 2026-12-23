@@ -147,8 +147,10 @@ enum Writer<'a> {
 /// The one verifier. Every stored fact must still match its independent row: the run, the
 /// prepared allocation, the owner binding (the installed VM's persistent
 /// enrollment with its credential incarnation, or the anchor), and the registering writer's
-/// journal, host boot and binding with a nondecreasing epoch. A changed host boot never
-/// verifies. Returns the run's release owner.
+/// journal, host boot and binding with a nondecreasing epoch, as the writer row records them.
+/// During prior-boot startup recovery that row still names the previous host boot, so storage
+/// replay ([`cancelled`]) also requires the caller's current host boot. Returns the run's
+/// release owner.
 fn verify(db: &Connection, p: &Permit, writer: Writer<'_>) -> Result<Option<i64>> {
     ensure_attempt_table(db)?;
     let r = p.boot.request;
@@ -419,6 +421,57 @@ pub(crate) fn cancel(
     Ok(CancelledStart { boot: p.boot })
 }
 
+/// What one local cancellation established for a registered boot (ADR 0096 addition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelOutcome {
+    /// The boot's exact unused permission is cancelled, now or already: the release proof.
+    Cancelled(CancelledStart),
+    /// No permission names the boot (registered before V26, or its scope already settled), or
+    /// a reserved one: ordinary attempt reconciliation decides. Nothing was written.
+    NotCancelled,
+    /// A pending or cancelled permission names the boot, but [`cancel`] refuses it durably: it
+    /// names another target, fails the shared verifier, an attempt names the boot or its
+    /// operation, or its run is already released. Nothing was written, and no other proof may
+    /// release the boot.
+    Contradicted,
+}
+
+/// Classifies, then cancels, inside the caller's immediate transaction. Transient failures are
+/// errors, never a classification: a writer grant the store no longer holds (stale epoch or
+/// another binding) and any store error. The transaction then rolls back and the caller treats
+/// it like a lock or deadline miss. Only a durable refusal by [`cancel`] under the current
+/// grant is [`CancelOutcome::Contradicted`].
+pub(crate) fn cancel_unreserved(
+    db: &Connection,
+    target: &PermitTarget,
+    current: &CurrentWriter,
+) -> Result<CancelOutcome> {
+    let held: ([u8; 32], i64) = db.query_row(
+        "SELECT binding,epoch FROM linux_test_writer_v1 WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(
+        held == (current.binding, current.epoch),
+        "Linux TEST start permit writer grant is stale"
+    );
+    let state: Option<i64> = db
+        .query_row(
+            "SELECT state FROM linux_test_start_permit_v1 WHERE boot=?1",
+            [target.boot],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match state {
+        None | Some(RESERVED) => Ok(CancelOutcome::NotCancelled),
+        Some(_) => match cancel(db, target, current) {
+            Ok(cancelled) => Ok(CancelOutcome::Cancelled(cancelled)),
+            Err(e) if e.downcast_ref::<rusqlite::Error>().is_some() => Err(e),
+            Err(_) => Ok(CancelOutcome::Contradicted),
+        },
+    }
+}
+
 /// Fixtures whose fake guest never runs the real ledger settle the boot's `Pending` permission
 /// as it would: a launched boot reserves it, an unlaunched one cancels it.
 #[cfg(test)]
@@ -436,15 +489,19 @@ pub(crate) fn settle_for_fixture(db: &Connection, boot: Id, launched: bool) -> R
     Ok(())
 }
 
-/// Whether the recorded run of `scope` is released by its cancelled, unused permission.
-/// `false`: no permission, or a pending or reserved one (the ordinary closed-attempt proof
-/// still applies). A permission for that epoch with another identity, or a cancelled one that
-/// fails verification or that an attempt contradicts, refuses and never falls through.
+/// Whether the recorded run of `scope` is released by its cancelled, unused permission, read
+/// on `host_boot`, the caller's current host boot. `false`: no permission, or a pending or
+/// reserved one (the ordinary closed-attempt proof still applies). Every other case is an error
+/// and never falls through to the closed-attempt proof: a permission for that epoch with another
+/// identity, a cancelled one registered on another host boot, one that fails verification, or
+/// one an attempt contradicts. The writer row alone cannot show a reboot here: prior-boot
+/// startup recovery reads it before advancing it.
 pub(crate) fn cancelled(
     db: &Connection,
     scope: Id,
     preparation: Id,
     boot: BootEpoch,
+    host_boot: Id,
 ) -> Result<bool> {
     let Some(p) = by_epoch(db, scope, boot.epoch)? else {
         return Ok(false);
@@ -456,6 +513,10 @@ pub(crate) fn cancelled(
     if p.state != CANCELLED {
         return Ok(false);
     }
+    ensure!(
+        p.host_boot == host_boot,
+        "Linux TEST start permit cancelled on another host boot"
+    );
     verify(db, &p, Writer::Replay)?;
     require_no_attempt(db, boot)?;
     Ok(true)

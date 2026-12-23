@@ -7,7 +7,8 @@
 //! fact against independent rows on the registering writer's own host boot. Exactly one
 //! transition wins; neither terminal state returns to `Pending` (the trigger refuses every other
 //! update). A cancelled, unused permission is the only accepted proof that a registered boot never
-//! launched. A missing, conflicting or legacy permission proves nothing and is never backfilled.
+//! launched, and storage replay accepts it only on the host boot that registered it. A missing,
+//! conflicting or legacy permission proves nothing and is never backfilled.
 
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
@@ -131,13 +132,13 @@ pub(in crate::store::vm) fn verify_schema(db: &Connection) -> Result<()> {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod rows;
-#[cfg(test)]
-pub(crate) use rows::settle_for_fixture;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) use rows::{
-    CancelledStart, CurrentWriter, PermitRun, PermitTarget, cancel, cancelled,
+    CancelOutcome, CurrentWriter, PermitRun, PermitTarget, cancel_unreserved, cancelled,
     ensure_attempt_table, issue, reserve,
 };
+#[cfg(test)]
+pub(crate) use rows::{CancelledStart, cancel, settle_for_fixture};
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(super) use rows::{discard_scope, withdraw_unstarted};
 

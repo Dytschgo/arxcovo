@@ -3,7 +3,10 @@
 //! connections; recovery is idempotent across reopen; anything missing or inconsistent refuses.
 #![forbid(unsafe_code)]
 
-use super::{CancelledStart, CurrentWriter, PermitRun, PermitTarget, cancel, cancelled, reserve};
+use super::{
+    CancelOutcome, CancelledStart, CurrentWriter, PermitRun, PermitTarget, cancel,
+    cancel_unreserved, cancelled, reserve,
+};
 use crate::{
     service::application::tests::private_temp,
     store::vm::{
@@ -261,7 +264,7 @@ impl Fx {
     fn cancelled(&self, boot: BootEpoch) -> bool {
         let (scope, prep) = (self.scope, self.prep);
         self.store()
-            .read_only(|db| cancelled(db, scope, prep, boot))
+            .read_only(|db| cancelled(db, scope, prep, boot, HOST_BOOT))
             .unwrap()
     }
 
@@ -728,7 +731,7 @@ fn missing_or_conflicting_permission_stays_quarantined() {
     let (scope, prep) = (fx.scope, fx.prep);
     assert!(
         fx.store()
-            .read_only(|db| cancelled(db, scope, prep, boot))
+            .read_only(|db| cancelled(db, scope, prep, boot, HOST_BOOT))
             .is_err()
     );
     assert!(fx.cancel(boot).is_err());
@@ -889,4 +892,87 @@ fn an_installed_vm_permit_binds_its_enrollment_and_owner_credentials() {
         "the installed identity reserves its own permit"
     );
     assert!(fx.cancel(boot).is_err());
+}
+
+/// Storage replay accepts a cancelled permit only on the host boot that registered it. During
+/// prior-boot startup recovery the writer row still names that boot, so the caller's current
+/// host boot is the only reboot signal. A daemon restart on the same host boot (a newer writer
+/// epoch) keeps the proof.
+#[test]
+fn cancelled_permit_replays_only_on_its_host_boot() {
+    let fx = Fx::new();
+    let boot = fx.register(0x61);
+    fx.cancel(boot).unwrap();
+    let (scope, prep) = (fx.scope, fx.prep);
+    let replay = |host: Id| {
+        fx.store()
+            .read_only(|db| cancelled(db, scope, prep, boot, host))
+    };
+    assert!(replay(HOST_BOOT).unwrap());
+    let err = replay([0x77; 16]).unwrap_err();
+    assert!(err.to_string().contains("another host boot"), "{err:#}");
+    fx.sql("UPDATE linux_test_writer_v1 SET epoch=epoch+1");
+    assert!(replay(HOST_BOOT).unwrap(), "same-boot daemon restart");
+    assert!(replay([0x77; 16]).is_err());
+    assert_eq!(fx.state(boot), Some(3));
+}
+
+/// A local cancellation is exactly one of: cancelled (the proof), not cancelled (no or a
+/// reserved permission: the ordinary route), or contradicted (a pending or cancelled permission
+/// that cancellation durably refuses). A stale writer grant is a transient error, never a
+/// contradiction. None but a fresh cancellation writes.
+#[test]
+fn local_cancellation_separates_contradiction_from_not_cancelled() {
+    let classify = |fx: &Fx, boot: BootEpoch, current: CurrentWriter| {
+        let target = fx.target(boot);
+        fx.store()
+            .transact(|db| cancel_unreserved(db, &target, &current))
+    };
+    // Reserved: not cancelled, unchanged.
+    let fx = Fx::new();
+    let boot = fx.register(0x62);
+    assert!(fx.reserve(boot));
+    assert_eq!(
+        classify(&fx, boot, writer(1)).unwrap(),
+        CancelOutcome::NotCancelled
+    );
+    assert_eq!(fx.state(boot), Some(2));
+    // Absent (a pre-V26 boot has none): not cancelled.
+    let fx = Fx::new();
+    let boot = fx.register(0x63);
+    fx.sql("DELETE FROM linux_test_start_permit_v1");
+    assert_eq!(
+        classify(&fx, boot, writer(1)).unwrap(),
+        CancelOutcome::NotCancelled
+    );
+    assert_eq!(fx.state(boot), None);
+    // Pending: cancelled, and again idempotently.
+    let fx = Fx::new();
+    let boot = fx.register(0x64);
+    let proof = CancelOutcome::Cancelled(CancelledStart { boot });
+    assert!(
+        classify(&fx, boot, writer(2)).is_err(),
+        "stale grant is transient"
+    );
+    assert_eq!(fx.state(boot), Some(1), "nothing written");
+    assert_eq!(classify(&fx, boot, writer(1)).unwrap(), proof);
+    assert_eq!(classify(&fx, boot, writer(1)).unwrap(), proof);
+    // Cancelled, then contradicted by an attempt: contradicted, still cancelled.
+    fx.attempt(boot.request.boot, boot.request.operation);
+    assert_eq!(
+        classify(&fx, boot, writer(1)).unwrap(),
+        CancelOutcome::Contradicted
+    );
+    assert_eq!(fx.state(boot), Some(3));
+    // Pending under another target: contradicted, still pending.
+    let fx = Fx::new();
+    let boot = fx.register(0x65);
+    let mut target = fx.target(boot);
+    target.generation[0] ^= 1;
+    let outcome = fx
+        .store()
+        .transact(|db| cancel_unreserved(db, &target, &writer(1)))
+        .unwrap();
+    assert_eq!(outcome, CancelOutcome::Contradicted);
+    assert_eq!(fx.state(boot), Some(1));
 }

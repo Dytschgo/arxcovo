@@ -128,8 +128,8 @@ impl LedgerView for Ledger {
     fn running(&self, b: &BootIdentity) -> bool {
         self.running && *b == boot()
     }
-    fn cancel_unreserved(&self, _: &BootIdentity, _: std::time::Instant) -> bool {
-        false
+    fn cancel_unreserved(&self, _: &BootIdentity, _: std::time::Instant) -> LocalCancel {
+        LocalCancel::NotCancelled
     }
 }
 
@@ -334,9 +334,13 @@ impl LedgerView for Cancellable {
     fn running(&self, _: &BootIdentity) -> bool {
         false
     }
-    fn cancel_unreserved(&self, b: &BootIdentity, _: std::time::Instant) -> bool {
+    fn cancel_unreserved(&self, b: &BootIdentity, _: std::time::Instant) -> LocalCancel {
         self.0.fetch_add(1, Ordering::SeqCst);
-        *b == boot()
+        if *b == boot() {
+            LocalCancel::Cancelled
+        } else {
+            LocalCancel::NotCancelled
+        }
     }
 }
 

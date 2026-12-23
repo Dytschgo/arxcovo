@@ -34,7 +34,7 @@ pub(in crate::vm) use journal::WriterGrants;
 #[cfg(test)]
 pub(crate) use journal::composed_server;
 pub(crate) use journal::{
-    Export, GuestInputs, GuestProfile, LedgerView, LiveAuthorization, ServiceLedger,
+    Export, GuestInputs, GuestProfile, LedgerView, LiveAuthorization, LocalCancel, ServiceLedger,
     open_server as guest_journal_server, run_publisher,
 };
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};

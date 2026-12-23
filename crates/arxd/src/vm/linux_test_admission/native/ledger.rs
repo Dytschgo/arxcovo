@@ -16,7 +16,7 @@ use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     store::vm::{
         VmStore,
-        linux_test::start_permit::{self, CancelledStart, CurrentWriter, PermitRun, PermitTarget},
+        linux_test::start_permit::{self, CancelOutcome, CurrentWriter, PermitRun, PermitTarget},
     },
     vm::linux_test_admission::owner_custody::ScopeIdentity,
 };
@@ -188,13 +188,17 @@ impl<'a> GuestLedger<'a> {
 
     /// Recovery's only proof that a registered boot never launched: its exact unused
     /// reservation permission, cancelled in one immediate transaction under the current writer.
-    /// The reservation transaction spends the same permission, so exactly one of them wins; a
-    /// reserved, missing, conflicting or legacy permission refuses and nothing commits.
+    /// The reservation transaction spends the same permission, so exactly one of them wins. A
+    /// reserved or absent (legacy, settled) permission is [`CancelOutcome::NotCancelled`]; a
+    /// pending or cancelled one that cancellation durably refuses is
+    /// [`CancelOutcome::Contradicted`]. Neither writes. `Err` is only transient: the deadline,
+    /// the store lock, a writer grant the store no longer holds, or a store error. It proves
+    /// nothing either way and nothing commits.
     pub(in crate::vm) fn cancel_before_reserve(
         &self,
         boot: &BootIdentity,
         auth: &LedgerAuthority,
-    ) -> Result<CancelledStart> {
+    ) -> Result<CancelOutcome> {
         self.deadline.check().map_err(|_| Refusal::Ledger)?;
         let target = PermitTarget {
             owner: boot.vm.owner,
@@ -212,9 +216,9 @@ impl<'a> GuestLedger<'a> {
                         verify_current_authority(db, auth).is_ok(),
                         "guest journal writer authority"
                     );
-                    let cancelled = start_permit::cancel(db, &target, &current)?;
+                    let outcome = start_permit::cancel_unreserved(db, &target, &current)?;
                     self.deadline.check()?;
-                    Ok(cancelled)
+                    Ok(outcome)
                 },
                 |_| self.deadline.check(),
             )
