@@ -200,6 +200,13 @@ impl RaftLogStorage<Arx> for LogAdapter {
                             .map_err(|_| StoreError::Poisoned)
                             .and_then(|mut s| {
                                 #[cfg(test)]
+                                let _held = super::diagnostics::held(
+                                    Arc::as_ptr(&store) as usize,
+                                    super::diagnostics::Hold::Append,
+                                    b.last().map(|(p, _)| p.index),
+                                    false,
+                                );
+                                #[cfg(test)]
                                 {
                                     let mut hook = PANIC_APPEND.lock().unwrap();
                                     if *hook == Some(Arc::as_ptr(&store) as usize) {
@@ -259,7 +266,18 @@ impl SmAdapter {
         f: impl FnOnce(&mut StateStore) -> Result<T, StoreError> + Send + 'static,
     ) -> io::Result<T> {
         let s = self.0.clone();
-        blocking(move || f(&mut *s.lock().map_err(|_| StoreError::Poisoned)?)).await
+        blocking(move || {
+            let mut guard = s.lock().map_err(|_| StoreError::Poisoned)?;
+            #[cfg(test)]
+            let _held = super::diagnostics::held(
+                Arc::as_ptr(&s) as usize,
+                super::diagnostics::Hold::StateOther,
+                None,
+                false,
+            );
+            f(&mut guard)
+        })
+        .await
     }
     async fn snapshot(&self) -> io::Result<Snap> {
         #[cfg(test)]
@@ -348,7 +366,18 @@ impl RaftStateMachine<Arx> for SmAdapter {
                 super::diagnostics::started(Arc::as_ptr(&store) as usize, submitted, true);
                 #[cfg(test)]
                 pause_apply(Arc::as_ptr(&store) as usize);
-                let result = store.lock().map_err(|_| StoreError::Poisoned)?.apply(p, &e);
+                let mut guard = store.lock().map_err(|_| StoreError::Poisoned)?;
+                #[cfg(test)]
+                let held = super::diagnostics::held(
+                    Arc::as_ptr(&store) as usize,
+                    super::diagnostics::Hold::Apply,
+                    Some(p.index),
+                    matches!(e, StoredEntry::Membership(_)),
+                );
+                let result = guard.apply(p, &e);
+                drop(guard);
+                #[cfg(test)]
+                drop(held);
                 #[cfg(test)]
                 if found && result.is_ok() {
                     issue::found::observation::entry(store_id, p, 6);
