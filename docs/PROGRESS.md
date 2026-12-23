@@ -1,3 +1,65 @@
+## Docs Batch 84 — main `58d20a4fc` (2026-12-23)
+
+**Ratchet round 7 ran while Sentinel waited for its disk passphrase. Step 6 now has an open owner decision before `S6-04`.** The last merged PR is [#1112](https://github.com/Dytschgo/arxcovo/pull/1112), `58d20a4fccf5b23ef434e878bfca4bab8c84d592`. `HEAD:crates` is still `acad53de1ac3430740f0e07bc72bed073991bf77`, the Round 6 frozen tree.
+
+### Owner decisions
+
+- **2026-12-23:** Dylan asked for performance and code-quality work while Sentinel is offline, self-scored against the Ratchet metrics.
+- **2026-12-23:** Dylan set the default for new builders, fixers and reviews to Claude Opus.
+
+### Merged (CI and tooling only)
+
+| PR | Merge | Content | Builder | Reviewer and outcome |
+| --- | --- | --- | --- | --- |
+| [#1098](https://github.com/Dytschgo/arxcovo/pull/1098) | `8cbe39773` | `CI policy` skips drafts and handles the commit-status limit | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` high: PASS |
+| [#1099](https://github.com/Dytschgo/arxcovo/pull/1099) | `afb636928` | Weekly mutation run accepts empty shards only with evidence | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` high: PASS |
+| [#1097](https://github.com/Dytschgo/arxcovo/pull/1097) | `9558ae15f` | Windows authority fence in its own job; **reverted** | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` high: PASS |
+| [#1100](https://github.com/Dytschgo/arxcovo/pull/1100) | `2d90ef0d6` | Ubuntu offline suites in their own job; **reverted** | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` high: PASS, then delta PASS |
+| [#1104](https://github.com/Dytschgo/arxcovo/pull/1104) | `af046827f` | Two slow mutation scopes from four to six shards | Codex `gpt-6.2-sol` medium | Claude `claude-opus-5-5`: PASS |
+| [#1112](https://github.com/Dytschgo/arxcovo/pull/1112) | `58d20a4fc` | Revert of #1097 and #1100 | Coordinator, Claude `claude-opus-5-6` | Codex `gpt-6.2-sol` high: PASS |
+
+### Reviewed and held
+
+All ten are drafts with green required checks and an `agent-review` success. They wait because `crates/` is frozen for Step 6.
+
+| PR | Head | Content | Builder | Reviewer |
+| --- | --- | --- | --- | --- |
+| [#1101](https://github.com/Dytschgo/arxcovo/pull/1101) | `e260de7e6` | Persist the three clock-withdrawal cases (fix 8 A1, A2, B1). Squash-merge only: a temporary `ci.yml` change is in its history | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` high |
+| [#1102](https://github.com/Dytschgo/arxcovo/pull/1102) | `01a3dd0a3` | Test modules split out of `service/config.rs` and `cluster/bound_open.rs` | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` high |
+| [#1103](https://github.com/Dytschgo/arxcovo/pull/1103) | `42fbde779` | `arxd` benchmark harness. First review FAIL (quarantine pin), fixed, then PASS | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` high |
+| [#1105](https://github.com/Dytschgo/arxcovo/pull/1105) | `dae42e24d` | `unsafe` 800 to 797 in Windows test fixtures | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` |
+| [#1106](https://github.com/Dytschgo/arxcovo/pull/1106) | `452286ffd` | `unsafe` 800 to 794 in Unix test fixtures | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` |
+| [#1107](https://github.com/Dytschgo/arxcovo/pull/1107) | `c09549596` | Unix backup custody mutation score 75.76% to 80.30%. Adds one test-only `unsafe` block, so advisory `ratchet` is red | Claude `claude-opus-5-5` high | Codex `gpt-6.2-sol` high |
+| [#1108](https://github.com/Dytschgo/arxcovo/pull/1108) | `b269c9756` | R6 store-only shutdown fixture race | Codex `gpt-6.2-sol` high | Claude `claude-opus-5-5` |
+| [#1109](https://github.com/Dytschgo/arxcovo/pull/1109) | `7549e8f73` | Clock-origin resampling | Claude `claude-opus-5-5` high | Codex `gpt-6.2-sol` high |
+| [#1110](https://github.com/Dytschgo/arxcovo/pull/1110) | `0a111e5d4` | C11 `StoreBusy` fixture race. PASS, then delta PASS after a follow-up commit | Claude `claude-opus-5-5` high | Codex `gpt-6.3-astra` high |
+| [#1111](https://github.com/Dytschgo/arxcovo/pull/1111) | `dbadd9430` | Late settlement of contended script receipts | Claude `claude-opus-5-5` high | Codex `gpt-6.3-astra` high |
+
+### Score
+
+| Area | Before | After | State |
+| --- | --- | --- | --- |
+| Main CI wall time, alternating old and new | mean 854 s, median 880 s | mean 834 s, median 841 s | **No gain kept.** Below the 60 s threshold, so reverted |
+| `CI policy` on main | 25 of the last 40 runs failed, 15 skipped | the first two runs after the fix passed | Merged |
+| Weekly mutation run | failed two weeks in a row | fixed offline | Merged; first hosted proof is the 2026-12-28 run |
+| Unix backup custody mutation score | 75.76% | 80.30% | Held |
+| `unsafe` blocks | 800 | 792 projected (#1105, #1106, #1107) | Held |
+| `arxd` performance | not measured | not measured | Two benchmark runs were invalid: host load was above the 10% limit |
+
+The six timing runs were attempts 2, 3 and 4 of [51128894912](https://github.com/Dytschgo/arxcovo/actions/runs/51128894912) (old), attempts 3 and 4 of [51219739925](https://github.com/Dytschgo/arxcovo/actions/runs/51219739925) and attempt 4 of [51225268501](https://github.com/Dytschgo/arxcovo/actions/runs/51225268501) (new).
+
+### Step 6: new finding, decision needed
+
+- The Round 6 build has a recovery gap. If the first Linux TEST Start is refused after its boot is registered, nothing can release that boot. One proven trigger is the single clock sample fixed by #1109. See the two new P2 entries in [ROADMAP](ROADMAP.md#known-issues--later-release). Source trace and design: Codex `gpt-6.3-astra` high. **Unverified on real hardware.**
+- **`S6-04` is on hold.** `S6-03c-verify` can still run after the reconnect.
+- **Open with Dylan:** (1) freeze a new build with #1109 and the recovery fix, or keep Round 6 with a stop rule; (2) if refreezing, a narrow ADR 0096 addendum. The coordinator and Astra recommend refreezing with both.
+- By source and runbook reading, a refreeze repeats the Step 5 proofs, the release artifacts, `N-trace` and its approval, and the cards bound to the build. The completed root cards stay valid. The last trace used about 98% of its event limit, so check that first.
+
+### Blockers and next steps
+
+- **Blocker:** Sentinel still waits for the physical LUKS passphrase. Everything past `S6-03c` is **unverified on real hardware**.
+- Rerun the `arxd` benchmark on a quiet host. Check the 2026-12-28 mutation run. Merge the held PRs one at a time when the freeze ends.
+
 ## Docs Batch 83 — main `3a4452178` (2026-12-22)
 
 **The single-approval Session 2 runner is merged and Step 6 Session 1 is partway through on real hardware.** The last merged PR is [#1095](https://github.com/Dytschgo/arxcovo/pull/1095), the base `main` commit `3a4452178bfc26f89cd547cfdaf383c8ad72afc8` (`feat(session2-runner): single-approval scoped root runner & ADR 0088/0093 amendment`, merged 2026-12-22). `HEAD:crates` is unchanged at `acad53de1ac3430740f0e07bc72bed073991bf77`, the Round 6 frozen artifact tree. All 14 PR checks were green, as were `main` CI `51040956998` and Ratchet `51040954440`. This batch records the PR trail, the owner decisions, Astra R6's three accepted root-only cases and the first three Session 1 cards.
