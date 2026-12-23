@@ -1463,6 +1463,18 @@ class MutationTests(unittest.TestCase):
                 self.assertTrue(all(scheduled))
                 self.assertEqual(sum(scheduled, []), names)
 
+    def test_slow_scope_matrices_cover_the_scheduled_inventories_without_empty_shards(self):
+        # Inventories published by the December 14 and 21 Mutants runs.
+        for scope, total in (("service-owner-profile-fence", 106),
+                             ("service-owner-profile-fence", 104),
+                             ("cluster-peer-wire", 125)):
+            with self.subTest(scope=scope, total=total):
+                names = list(range(total))
+                jobs = matrix(scope)["shards"]["include"]
+                scheduled = [shard_slice(names, job["shard"], job["shards"]) for job in jobs]
+                self.assertTrue(all(scheduled))
+                self.assertEqual(sum(scheduled, []), names)
+
     def test_complete_shard_set_merges_and_scores_caught_over_caught_plus_missed(self):
         summary = self.summary()
         self.assertEqual({key: summary[key] for key in ("total", "caught", "missed", "timeout", "unviable")},

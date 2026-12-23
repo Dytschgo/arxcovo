@@ -968,6 +968,61 @@ async fn a_mismatched_queued_script_keeps_its_witness_during_store_contention() 
     finish_script_test(h, vec![client], run).await;
 }
 
+/// A reader holding the store at the owner's retry instant, such as a
+/// client polling the receipt, defers settlement only briefly. The store
+/// is freed right after a refused retry; the receipt settles inside that
+/// window instead of at the next ping a period later.
+#[tokio::test]
+async fn a_contended_script_receipt_settles_in_the_next_free_store_window() {
+    let h = windows_harness();
+    let client = h.client(0).await;
+    let run = script_run(&h, &client, 662).await;
+    let supervisor = h.supervisor().clone();
+
+    run.control.hold_pings.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), run.control.ping_hold.wait_entered())
+        .await
+        .unwrap();
+    let (worker, receipt) = run.admit_script(&supervisor.controller, 663, "exit 0", 30);
+    assert!(
+        run.owner
+            .enqueue(native_run::ScriptJob {
+                worker,
+                script: format!("{CANARY} exit 7"),
+                timeout_s: 30,
+            })
+            .is_ok()
+    );
+    let (release, holding) = hold_script_store(supervisor.clone()).await;
+    run.control.ping_hold.release();
+    // Two refused attempts under the hold: the dispatch and one retry.
+    let refused = tokio::time::timeout(Duration::from_secs(3), run.settled(2)).await;
+    let attempts = run.owner.scripts_settled();
+    drop(release);
+    holding.await.unwrap();
+    assert!(refused.is_ok(), "the held store delayed the refusal");
+    let retried = tokio::time::timeout(Duration::from_millis(500), run.settled(attempts + 1)).await;
+    assert!(retried.is_ok(), "settlement waited for the next ping");
+    let settled = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let read = operation(&client, &receipt).await;
+            if read["state"] != "pending" {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the receipt settled in the free window");
+    assert_eq!(settled["state"], "failed", "{settled}");
+    assert_eq!(settled["reason"], "cancelled", "{settled}");
+    assert!(run.owner.witnessed());
+    assert!(!run.teardown.has_entered());
+    assert!(run.control.received().is_empty());
+    drop(supervisor);
+    finish_script_test(h, vec![client], run).await;
+}
+
 #[tokio::test]
 async fn a_held_store_connection_cannot_delay_script_loss_teardown() {
     let h = windows_harness();
