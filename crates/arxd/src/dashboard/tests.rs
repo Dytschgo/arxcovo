@@ -1658,3 +1658,6 @@ async fn cpu_history_returns_fixed_windows_and_a_bounded_batch() {
         }
     }
 }
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) mod perf;
