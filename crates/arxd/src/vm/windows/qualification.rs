@@ -98,7 +98,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{
-    CREATE_NEW, CreateDirectoryW, CreateEventW, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_NORMAL,
+    CREATE_NEW, CreateDirectoryW, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_NORMAL,
     GetSecurityDescriptorDacl, LocalSecurity, OpenOptions, OsStr,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, StockLaunch,
     TOKEN_OWNER, TokenOwner, TokenUserBuffer, Worker, assert_admission_closed, at,

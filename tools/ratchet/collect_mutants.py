@@ -22,7 +22,7 @@ OWNER = "crates/arxd/src/vm/compose_backup_owner.rs"
 CHECKED_CLOCK = "crates/arxd/src/cluster/consensus/checked_clock.rs"
 BACKUP_PINS = {
     BACKUP: "88eacb49f285ddd741f0f9e5878c737f3e397a1e8b16d0250caeac0c26cd617a",
-    OWNER: "a470fd23f8f8731017d73398c26844341bf8b4572db01aff964de6256da69374",
+    OWNER: "b8340aa9b989c9dc7a6aa19c22715b53b10c17abebc34924a167b4a6801061e3",
 }
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
 DASHBOARD_TERMINAL = "crates/arxd/src/dashboard/streams/terminal.rs"
@@ -209,8 +209,9 @@ SCOPES = {
                   "held-directory disjointness, enrollment isolation and revalidation",
         "shards": 3,
     },
-    "compose-backup-custody": backup_scope(WINDOWS, 13),
-    "compose-backup-custody-unix": backup_scope(LINUX, 12),
+    # Keep the 9- and 7-mutant slices of the 105- and 73-mutant inventories.
+    "compose-backup-custody": backup_scope(WINDOWS, 12),
+    "compose-backup-custody-unix": backup_scope(LINUX, 11),
     "agent-delete-fence": {
         "package": "arxd",
         "files": ["crates/arxd/src/mcp/vm/forwarded.rs"],
@@ -294,7 +295,7 @@ SCOPES = {
                   "Entra ID owner SID validation, form-only owner VM-config path "
                   "checks, Linux owner UID and primary GID rules, static owner "
                   "profile checks, and Linux owner configure request validation",
-        "shards": 4,
+        "shards": 6,
     },
     "dashboard-session-fence": {
         "package": "arxd",
@@ -423,7 +424,7 @@ SCOPES = {
         "lib_tests": "cluster::consensus::peer_wire::tests::",
         "covers": "AppendEntries request and reply wire format: headers, routes, "
                   "log IDs, votes, entry payloads, and size and count limits",
-        "shards": 4,
+        "shards": 6,
         "platform": WINDOWS,
     },
     "cluster-peer-rpc-framing": {
@@ -887,6 +888,7 @@ CARGO_EXECUTABLE = re.compile(r"(?:.*[\\/])?cargo(?:\.exe)?", re.DOTALL)
 # that module's tests (e.g. `security::tests::`) and not a sibling's.
 LIB_TESTS = re.compile(r"[a-z_][a-z0-9_]*(::[a-z_][a-z0-9_]*)*::")
 MUTANT_LIST = "scope-mutants.json"
+OUTCOMES = Path("mutants.out") / "outcomes.json"
 # cargo-mutants 27.1.0 writes the unmutated baseline's cargo output here.
 BASELINE_LOG = Path("mutants.out") / "log" / "baseline.log"
 MAX_LOG_BYTES = 32 * 1024 * 1024
@@ -1096,9 +1098,7 @@ def mutants_argv(scope, output, *, jobs=1, shard=None):
     argv = ["cargo", "mutants", "--no-shuffle", "-j", str(jobs), "--test-package", spec["package"]]
     argv += scope_filters(spec)
     if shard is not None:
-        match = SHARD.fullmatch(shard)
-        if not match or int(match[1]) >= int(match[2]) or int(match[2]) > MAX_SHARDS:
-            raise ValueError("Shard must be K/N with 0 <= K < N <= 32")
+        shard_label(shard)
         argv += ["--shard", shard]
     # --cargo-arg reaches both the build and test phases; arguments after
     # `--` reach only the test phase, so the build would compile every target.
@@ -1353,10 +1353,23 @@ def score_percent(caught, missed):
     return float(ratio.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
 
 
+def shard_label(label):
+    match = SHARD.fullmatch(label) if type(label) is str else None
+    if not match or int(match[1]) >= int(match[2]) or int(match[2]) > MAX_SHARDS:
+        raise ValueError("Shard must be K/N with 0 <= K < N <= 32")
+    return int(match[1]), int(match[2])
+
+
 def shard_slice(names, index, count):
     """cargo-mutants 27.1.0 default (slice) sharding: contiguous chunks of ceil(total / N)."""
     size = -(-len(names) // count)
     return names[index * size:(index + 1) * size]
+
+
+def empty_receipt(scope, label):
+    """An explicit empty shard result in place of cargo-mutants' outcomes.json."""
+    return {"schema": "arxcovo/empty-mutant-shard/1", "scope": scope, "shard": label,
+            "cargo_mutants_version": CARGO_MUTANTS_VERSION}
 
 
 def summarize(scope, shards, mutant_lists, *, commit, platform, baseline_logs=None):
@@ -1366,21 +1379,18 @@ def summarize(scope, shards, mutant_lists, *, commit, platform, baseline_logs=No
     outcomes.json. `mutant_lists` holds the scope's unsharded mutant list as
     recorded by each shard; they must agree. Together the shards must cover
     that list exactly: each shard holds its own slice and every mutant once.
-    A library-judged scope also needs each shard's baseline log, in shard
-    order, and every baseline must have run the same nonempty set of tests.
+    An empty slice requires an explicit empty receipt. A library-judged scope
+    needs a baseline log for each populated shard, in shard order (None for
+    an empty slice). Each baseline must run the same nonempty set of tests.
     """
     spec = scope_spec(scope)
     _, lib_tests = judge(spec)
     if lib_tests is None:
         if baseline_logs:
             raise ValueError("Only a library-judged scope takes baseline logs")
-        ran = None
     else:
         if not baseline_logs or len(baseline_logs) != len(shards):
             raise ValueError("A library-judged scope needs each shard's baseline log")
-        ran = [baseline_tests(spec, log) for log in baseline_logs]
-        if any(names != ran[0] for names in ran[1:]):
-            raise ValueError("Shard baselines ran different library tests")
     if not SHA.fullmatch(commit):
         raise ValueError("Commit must be a full lowercase SHA-1")
     if not TARGET.fullmatch(platform):
@@ -1392,12 +1402,7 @@ def summarize(scope, shards, mutant_lists, *, commit, platform, baseline_logs=No
     listed = read_mutant_list(scope, mutant_lists[0])
     if any(read_mutant_list(scope, other) != listed for other in mutant_lists[1:]):
         raise ValueError("Shards recorded different mutant lists")
-    labels = []
-    for label, _ in shards:
-        match = SHARD.fullmatch(label) if type(label) is str else None
-        if not match or int(match[1]) >= int(match[2]) or int(match[2]) > MAX_SHARDS:
-            raise ValueError("Shard must be K/N with 0 <= K < N <= 32")
-        labels.append((int(match[1]), int(match[2])))
+    labels = [shard_label(label) for label, _ in shards]
     if not labels or len({count for _, count in labels}) != 1:
         raise ValueError("Every shard must name the same shard count")
     shard_count = labels[0][1]
@@ -1405,9 +1410,25 @@ def summarize(scope, shards, mutant_lists, *, commit, platform, baseline_logs=No
         raise ValueError(f"Expected each of the {shard_count} shards exactly once")
     totals = dict.fromkeys(COUNTS, 0)
     missed = []
-    for (index, _), (_, document) in zip(labels, shards):
-        tally, names, shard_missed = read_outcomes(scope, document)
+    ran = None
+    for position, ((index, _), (label, document)) in enumerate(zip(labels, shards)):
         expected = shard_slice(listed, index, shard_count)
+        empty = document == empty_receipt(scope, label)
+        if empty and expected:
+            raise ValueError(f"Shard {label} cannot report an empty slice when mutants are expected")
+        if not expected:
+            if not empty:
+                raise ValueError(f"Shard {label} requires a matching empty shard receipt")
+            continue
+        if lib_tests is not None:
+            log = baseline_logs[position]
+            if log is None:
+                raise ValueError(f"Shard {label} needs its library baseline log")
+            tested = baseline_tests(spec, log)
+            if ran is not None and tested != ran:
+                raise ValueError("Shard baselines ran different library tests")
+            ran = tested
+        tally, names, shard_missed = read_outcomes(scope, document)
         if len(names) != len(expected) or set(names) != set(expected):
             raise ValueError(f"Shard {index}/{shard_count} outcomes differ from its slice of the scope's mutants")
         missed += shard_missed
@@ -1419,7 +1440,7 @@ def summarize(scope, shards, mutant_lists, *, commit, platform, baseline_logs=No
         "package": spec["package"],
         "files": spec["files"],
         "tests": spec["tests"],
-        **({"lib_tests": lib_tests, "lib_tests_passed": len(ran[0])} if ran is not None else {}),
+        **({"lib_tests": lib_tests, "lib_tests_passed": len(ran)} if ran is not None else {}),
         "commit": commit,
         "platform": platform,
         "cargo_mutants_version": CARGO_MUTANTS_VERSION,
@@ -1468,8 +1489,16 @@ def read_summary(document):
     return document
 
 
+def capture_mutant_list(argv):
+    listing = subprocess.run(argv, cwd=ROOT, capture_output=True, check=True, timeout=600).stdout
+    if len(listing) > MAX_OUTCOMES_BYTES:
+        raise ValueError(f"Mutant list exceeds the {MAX_OUTCOMES_BYTES} byte read limit")
+    return listing
+
+
 def run(scope, output, jobs, shard):
     spec = scope_spec(scope)
+    sweep = mutants_argv(scope, output, jobs=jobs, shard=shard)
     check_inactive(spec)
     if "platform" in spec:
         host = subprocess.run(["rustc", "--version", "--verbose"], cwd=ROOT, capture_output=True,
@@ -1482,18 +1511,27 @@ def run(scope, output, jobs, shard):
         raise ValueError(f"Expected cargo-mutants {CARGO_MUTANTS_VERSION}, found {' '.join(version)}")
     # Record the scope's full unsharded mutant list beside this shard's
     # outcomes, so the summary can prove the shards cover it exactly.
-    listing = subprocess.run(list_argv(scope), cwd=ROOT, capture_output=True, check=True, timeout=600).stdout
-    if len(listing) > MAX_OUTCOMES_BYTES:
-        raise ValueError(f"Mutant list exceeds the {MAX_OUTCOMES_BYTES} byte read limit")
-    read_mutant_list(scope, json.loads(listing))
-    Path(output).mkdir(parents=True, exist_ok=True)
-    (Path(output) / MUTANT_LIST).write_bytes(listing)
-    status = subprocess.run(mutants_argv(scope, output, jobs=jobs, shard=shard), cwd=ROOT).returncode
+    list_command = list_argv(scope)
+    listing = capture_mutant_list(list_command)
+    names = read_mutant_list(scope, json.loads(listing))
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    (output / MUTANT_LIST).write_bytes(listing)
+    if shard is not None and not shard_slice(names, *shard_label(shard)):
+        # Confirm the tool's actual shard selection before recording an empty result.
+        if json.loads(capture_mutant_list([*list_command, "--shard", shard])) != []:
+            raise ValueError(f"cargo-mutants selected mutants for expected empty shard {shard}")
+        destination = output / OUTCOMES
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(empty_receipt(scope, shard)), encoding="utf-8")
+        print(f"Shard {shard} of {scope} is empty ({len(names)} mutants in scope)")
+        return 0
+    status = subprocess.run(sweep, cwd=ROOT).returncode
     if status not in MEASURED_EXITS:
         raise ValueError(f"cargo-mutants exited {status} without a complete measurement")
-    if judge(scope_spec(scope))[1] is not None:
+    if judge(spec)[1] is not None:
         # Fail the shard now when the library judge ran nothing or strayed.
-        baseline_tests(scope_spec(scope), bounded_bytes(Path(output) / BASELINE_LOG, MAX_LOG_BYTES))
+        baseline_tests(spec, bounded_bytes(output / BASELINE_LOG, MAX_LOG_BYTES))
     return 0
 
 
@@ -1514,7 +1552,7 @@ def main():
     merge.add_argument("--shard", required=True, action="append", nargs=2, metavar=("K/N", "OUTCOMES"),
                        help="a shard label and its outcomes.json; repeat for every shard (0/1 if unsharded)")
     merge.add_argument("--baseline-log", action="append", type=Path, default=[],
-                       help="a shard's mutants.out/log/baseline.log, in shard order; library-judged scopes only")
+                       help="a library shard's baseline path, in shard order; empty receipts need no log file")
     kind = commands.add_parser("judge", help="print `lib` for a library-judged scope, else `tests`")
     kind.add_argument("--scope", required=True, choices=sorted(SCOPES))
     plan = commands.add_parser("matrix", help="print the workflow matrices as GitHub output lines")
@@ -1536,8 +1574,13 @@ def main():
         print("tests" if judge(scope_spec(args.scope))[1] is None else "lib")
         return 0
     shards = [(label, bounded_json(path, MAX_OUTCOMES_BYTES)) for label, path in args.shard]
+    if len(args.mutants) != len(shards):
+        raise ValueError("Expected one scope mutant list per shard")
     lists = [bounded_json(path, MAX_OUTCOMES_BYTES) for path in args.mutants]
-    logs = [bounded_bytes(path, MAX_LOG_BYTES) for path in args.baseline_log]
+    if args.baseline_log and len(args.baseline_log) != len(shards):
+        raise ValueError("Expected one baseline log path per library shard")
+    logs = [None if document == empty_receipt(args.scope, label) else bounded_bytes(path, MAX_LOG_BYTES)
+            for (label, document), path in zip(shards, args.baseline_log)]
     summary = summarize(args.scope, shards, lists, commit=args.commit, platform=args.platform,
                         baseline_logs=logs or None)
     print(json.dumps(summary, indent=2))
