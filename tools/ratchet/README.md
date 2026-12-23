@@ -203,7 +203,7 @@ red time.
   identity, and SQLite main-database handle qualification.
   `service-owner-profile-fence` measures
   `crates/arxd/src/service/config_owner_linux.rs` with `cargo test -p arxd --lib
-  service::config::` across four Windows shards, covering Windows local/domain
+  service::config::` across six Windows shards, covering Windows local/domain
   and Entra ID owner SID validation, form-only owner VM-config path checks,
   Linux owner UID and primary GID validation, static owner-profile checks, and
   Linux owner configure request validation without platform exclusions.
@@ -350,7 +350,7 @@ red time.
   synthetic filenames without loading or serving assets.
 
   The `cluster-peer-wire` scope measures the AppendEntries wire codec in
-  `crates/arxd/src/cluster/consensus/peer_wire.rs` across four Windows shards.
+  `crates/arxd/src/cluster/consensus/peer_wire.rs` across six Windows shards.
   Its library judge is `cluster::consensus::peer_wire::tests::`. The tests
   exercise request and reply encoding, decoding, framing, and bounds with
   in-memory fixtures.
