@@ -199,6 +199,10 @@ A lost acknowledgment cannot undo a committed spend or justify replay.
 no registered boot for it and release of any prior run. The VM stays stopped
 with the prior release receipt and media charge intact. A registered boot
 requires independent worker and transport release under its cleanup activity.
+That release is either the closed attempt or, only for a Start refused or
+interrupted before its reservation committed, its cancelled, unused
+reservation permission ([ADR 0096 addition, 2026-12-23](adr/0096-linux-test-storage-custody.md)).
+A missing permission keeps the boot quarantined.
 
 ## Is the receipt still current?
 

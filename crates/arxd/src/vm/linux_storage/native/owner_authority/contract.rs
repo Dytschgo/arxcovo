@@ -179,6 +179,9 @@ impl LeasePin {
 pub(in crate::vm::linux_storage) enum WorkerRelease {
     NeverLaunched,
     Reaped(BootEpoch),
+    /// The registered boot's unused reservation permission was cancelled before any attempt
+    /// committed (ADR 0096 addition, 2026-12-23): no worker or transport was ever authorized.
+    CancelledBeforeReserve(BootEpoch),
 }
 
 #[derive(Clone, Copy)]
@@ -199,7 +202,7 @@ impl Released {
         }
         let boot = match self.worker {
             WorkerRelease::NeverLaunched => None,
-            WorkerRelease::Reaped(boot)
+            WorkerRelease::Reaped(boot) | WorkerRelease::CancelledBeforeReserve(boot)
                 if boot.epoch > 0
                     && boot.request.activity > 0
                     && ![
@@ -212,7 +215,9 @@ impl Released {
             {
                 Some(boot)
             }
-            WorkerRelease::Reaped(_) => return Err(REFUSED),
+            WorkerRelease::Reaped(_) | WorkerRelease::CancelledBeforeReserve(_) => {
+                return Err(REFUSED);
+            }
         };
         if boot.is_some() && self.owner.is_none() {
             return Err(REFUSED);

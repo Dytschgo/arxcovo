@@ -1557,6 +1557,17 @@ fn preparation_handoff_retains_the_charge_until_expiry_and_disposal_replays() {
     assert_eq!(writer.charged_bytes().unwrap(), DISK.total().unwrap());
     custody.released_boot.set(Some(live));
     prepared_disposal::check_preparation_disposal(&writer, &session, &custody, [slot, vars, disk]);
+    // Settlement retires the scope's reservation permits with its run.
+    let permits: i64 = store
+        .read_only(|db| {
+            Ok(
+                db.query_row("SELECT count(*) FROM linux_test_start_permit_v1", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(permits, 0);
 }
 
 fn start_prepared(

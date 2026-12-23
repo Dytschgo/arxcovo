@@ -452,6 +452,7 @@ fn settle_released_inner(
         "Linux TEST staging settlement incomplete"
     );
     db.execute("DELETE FROM linux_test_run_v1 WHERE scope_id=?1", [scope])?;
+    super::start_permit::discard_scope(db, scope)?;
     db.execute(
         "DELETE FROM linux_test_preparation_v1
          WHERE scope_id=(SELECT scope_id FROM linux_test_disposal_v1 WHERE operation=?1)",

@@ -12,7 +12,14 @@ pub(in crate::vm) use super::{
     FLAG_RESUME_INTENT, FLAG_RUNNING_CONFIRMED, FLAG_SPAWN_INTENT, FLAG_STOP_INTENT,
     LedgerAuthority, ReleaseRouteKind, ReplayQuery, ReserveAttempt, TransitionScope,
 };
-use crate::{store::vm::VmStore, vm::linux_test_admission::owner_custody::ScopeIdentity};
+use crate::{
+    mcp::vm::linux_test_run::BootIdentity,
+    store::vm::{
+        VmStore,
+        linux_test::start_permit::{self, CancelledStart, CurrentWriter, PermitRun, PermitTarget},
+    },
+    vm::linux_test_admission::owner_custody::ScopeIdentity,
+};
 
 const MAX_EVIDENCE: usize = 512;
 const MAX_RECORD_BYTES: usize = 4096;
@@ -201,6 +208,47 @@ impl<'a> GuestLedger<'a> {
             .map_err(|_| AdmissionError::Refused(Refusal::Ledger))?
     }
 
+    /// Recovery's only proof that a registered boot never launched: its exact unused
+    /// reservation permission, cancelled in one immediate transaction under the current writer.
+    /// The reservation transaction spends the same permission, so exactly one of them wins; a
+    /// reserved, missing, conflicting or legacy permission refuses and nothing commits.
+    pub(in crate::vm) fn cancel_before_reserve(
+        &self,
+        boot: &BootIdentity,
+        auth: &LedgerAuthority,
+    ) -> Result<CancelledStart> {
+        self.deadline.check().map_err(|_| Refusal::Ledger)?;
+        let target = PermitTarget {
+            owner: boot.vm.owner,
+            vm: boot.vm.vm_id,
+            generation: boot.vm.generation,
+            claim: boot.vm.claim,
+            boot: boot.boot_id,
+        };
+        let owner = auth.scope.identity().owner;
+        let current = CurrentWriter {
+            owner_uid: owner.uid,
+            owner_gid: owner.primary_gid,
+            binding: auth.storage_writer.binding,
+            epoch: auth.storage_writer.epoch,
+        };
+        self.store
+            .transact_guarded(
+                |db| {
+                    self.deadline.check()?;
+                    anyhow::ensure!(
+                        verify_current_authority(db, auth).is_ok(),
+                        "guest journal writer authority"
+                    );
+                    let cancelled = start_permit::cancel(db, &target, &current)?;
+                    self.deadline.check()?;
+                    Ok(cancelled)
+                },
+                |_| self.deadline.check(),
+            )
+            .map_err(|_| Refusal::CleanupUnconfirmed)
+    }
+
     pub(in crate::vm) fn transition(
         &self,
         inst: Id,
@@ -329,6 +377,20 @@ fn run_reserve(
         Ok(r) => r,
         Err(e) => return Ok(Err(AdmissionError::Refused(e))),
     };
+    // Spend the boot's single-use permission in this transaction; the insert below commits or
+    // rolls back with it. No pending permission (cancelled, spent, legacy) refuses unwritten.
+    let run = PermitRun {
+        preparation: req.prep_operation,
+        boot: req.run_epoch,
+        principal: &req.query.principal,
+        owner: req.query.boot.vm.owner,
+        vm: req.query.boot.vm.vm_id,
+        generation: req.query.boot.vm.generation,
+        claim: req.query.boot.vm.claim,
+    };
+    if !start_permit::reserve(db, &run, rec.installation)? {
+        return Ok(Err(AdmissionError::Refused(Refusal::Binding)));
+    }
     let raw = encode_json(&rec)?;
     let ins = "INSERT INTO linux_test_guest_attempt_v1 (schema_version,installation,principal,vm_id,generation,boot_id,operation_id,boot_nonce,revision,phase,active_slot,disposition,sticky_charge,foreign_present,record) VALUES (1,?1,?2,?3,?4,?5,?6,?7,1,0,1,0,0,0,?8)";
     let p = params![

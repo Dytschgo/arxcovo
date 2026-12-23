@@ -453,6 +453,11 @@ pub(crate) trait LedgerView: Send + Sync {
     fn closed(&self, boot: &BootIdentity) -> bool;
     /// The record is confirmed running for exactly this boot.
     fn running(&self, boot: &BootIdentity) -> bool;
+    /// Cancels exactly this registered boot's unused reservation permission under the service's
+    /// own current authority, committing before `cutoff` (ADR 0096 addition, 2026-12-23).
+    /// `true` only for a cancelled, unused permission; a reserved, missing, conflicting or
+    /// legacy one refuses.
+    fn cancel_unreserved(&self, boot: &BootIdentity, cutoff: Instant) -> bool;
 }
 
 /// Service-side journal server for one authenticated actor session.
@@ -818,6 +823,16 @@ impl LedgerView for GuestJournalServer {
     fn running(&self, boot: &BootIdentity) -> bool {
         self.phase(boot) == Some(AttemptPhase::RunningConfirmed)
     }
+    fn cancel_unreserved(&self, boot: &BootIdentity, cutoff: Instant) -> bool {
+        let Ok(auth) = self.ledger.auth() else {
+            return false;
+        };
+        self.ledger
+            .journal
+            .ledger_before(cutoff)
+            .and_then(|ledger| ledger.cancel_before_reserve(boot, &auth))
+            .is_ok_and(|cancelled| cancelled.boot.request.boot == boot.boot_id)
+    }
 }
 
 /// Answers every nested journal request `Refused` and confirms nothing (no service ledger
@@ -835,6 +850,9 @@ impl LedgerView for RefusedJournal {
         false
     }
     fn running(&self, _: &BootIdentity) -> bool {
+        false
+    }
+    fn cancel_unreserved(&self, _: &BootIdentity, _: Instant) -> bool {
         false
     }
 }

@@ -294,3 +294,90 @@ fn run_release_requires_exact_closed_attempt_and_obeys_owner_order() -> Result<(
     }
     Ok(())
 }
+
+/// A registered boot whose Start never reserved: its cancelled, unused permit is the worker
+/// proof, but storage discharges nothing until the designated Expiry owner holds the run. The
+/// failed Start's own activity (action 3) is never read as a cleanup route.
+#[test]
+fn cancelled_boot_expiry_disposes_once() -> Result<()> {
+    let now = crate::vm::linux_test_admission::native::tests::NOW_MS + 1_000;
+    let dir = private_temp();
+    let store = VmStore::open(dir.path(), now)?;
+    let guest = GuestLedger::open_private(&store).unwrap();
+    let auth = make_authority(1, WRITER_BINDING_1);
+    seed_writer(&store, 1, WRITER_BINDING_1);
+    let mut req = sample_reserve(9, &auth);
+    seed_origin(&store, &mut req, 9);
+    let vm = req.query.boot.vm.vm_id;
+    let boot = req.run_epoch;
+    let binding = [0x11; 32];
+    let a = store.read_only(|db| {
+        let allocation = db.query_row(
+            "SELECT operation,generation,activity_id,vars_key,object_key FROM linux_test_allocation_v1",
+            [],
+            |r| Ok(Allocation { operation: r.get(0)?, generation: r.get(1)?,
+                                activity: r.get(2)?, vars: r.get(3)?, key: r.get(4)? }),
+        )?;
+        let held = load_claim(db, allocation, binding)?;
+        let mut a = assignment();
+        a.enrollment.journal = binding;
+        a.allocation = Some(allocation);
+        a.scope = held.scope;
+        Ok(a)
+    })?;
+    let journal = SupervisorJournal(&store);
+    let lease = [53; 16];
+    journal.grant(StorageTx::open(), &a, candidate(a, lease[0], 1))?;
+    let read = || journal.released(StorageTx::open(), lease);
+    assert!(read().is_err(), "a pending permit proves nothing");
+
+    let proof = guest.cancel_before_reserve(&req.query.boot, &auth).unwrap();
+    assert_eq!(proof.boot, boot);
+    assert!(
+        guest.reserve(&req, &auth).is_err(),
+        "the delayed reservation loses"
+    );
+    assert!(read().is_err(), "no owner yet: no premature discharge");
+    // F-1 projects the failed Start under its own activity: still no cleanup owner.
+    store.transact(|db| linux_test::record_release(db, a.scope.id, boot, boot.request.activity))?;
+    assert!(read().is_err(), "a Start is no cleanup route");
+    store.transact(|db| {
+        let tx = StorageTx::within(db);
+        let expiry = activity(db, "arxd", vm, Action::Expire, now)?;
+        db.execute(
+            "UPDATE vm_instances SET state=4,cleanup_route='lease',cleanup_id=?1 WHERE id=?2",
+            params![expiry, vm],
+        )?;
+        let released = journal.released(tx, lease)?;
+        assert!(matches!(
+            released.worker,
+            WorkerRelease::CancelledBeforeReserve(found) if found == boot
+        ));
+        let owner = ReleaseOwner {
+            activity: expiry,
+            route: ReleaseRoute::Expiry,
+            boot: Some(boot),
+        };
+        assert_eq!(released.owner, Some(owner));
+        // Cancelling again is idempotent and changes nothing the readback sees.
+        Ok(())
+    })?;
+    assert_eq!(
+        guest.cancel_before_reserve(&req.query.boot, &auth).unwrap(),
+        proof
+    );
+    assert!(matches!(
+        read()?.worker,
+        WorkerRelease::CancelledBeforeReserve(_)
+    ));
+    // A replacement run never borrows the cancelled boot's proof.
+    store.transact(|db| {
+        db.execute(
+            "UPDATE linux_test_run_v1 SET worker=?1 WHERE scope_id=?2",
+            params![[93_u8; 16], a.scope.id],
+        )?;
+        Ok(())
+    })?;
+    assert!(read().is_err());
+    Ok(())
+}

@@ -166,6 +166,42 @@ fn budget(by: TokioInstant) -> u64 {
     u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
 }
 
+type Starts = Arc<Mutex<HashMap<BootIdentity, usize>>>;
+
+/// One outstanding Start transfer of a boot, held from grant issuance until the actor's Start
+/// request returns (it moves into the blocking request, so a dropped caller keeps it until the
+/// actor answers). Recovery never cancels a boot's permission while one is held.
+struct StartHold {
+    starts: Starts,
+    boot: BootIdentity,
+}
+
+impl StartHold {
+    fn take(starts: &Starts, boot: BootIdentity) -> Self {
+        *starts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(boot)
+            .or_default() += 1;
+        Self {
+            starts: Arc::clone(starts),
+            boot,
+        }
+    }
+}
+
+impl Drop for StartHold {
+    fn drop(&mut self) {
+        let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = starts.get_mut(&self.boot) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                starts.remove(&self.boot);
+            }
+        }
+    }
+}
+
 /// Service-side `LiveBackendPort` over the actor session. The one cached `Arc` is returned by
 /// `NativeInstalledEffects::live_backend`; it holds no actor-side object.
 pub(crate) struct ActorBackendProxy {
@@ -175,6 +211,7 @@ pub(crate) struct ActorBackendProxy {
     storage: std::sync::OnceLock<Arc<dyn StorageSettlement>>,
     clock: Arc<PairedClock>,
     live: Arc<Mutex<HashMap<BootIdentity, watch::Sender<()>>>>,
+    starts: Starts,
 }
 
 impl ActorBackendProxy {
@@ -208,6 +245,7 @@ impl ActorBackendProxy {
             storage: std::sync::OnceLock::new(),
             clock,
             live: Arc::default(),
+            starts: Arc::default(),
         }
     }
 
@@ -239,12 +277,23 @@ impl ActorBackendProxy {
     }
 
     async fn call(&self, call: GuestCall, scope: Scope, timeout: Duration) -> Option<GuestReply> {
+        self.call_held(call, scope, timeout, None).await
+    }
+
+    async fn call_held(
+        &self,
+        call: GuestCall,
+        scope: Scope,
+        timeout: Duration,
+        hold: Option<StartHold>,
+    ) -> Option<GuestReply> {
         self.storage.get()?;
         let rpc = Arc::clone(&self.rpc);
         let journal = Arc::clone(&self.journal.get()?.0);
         let body = serde_json::to_vec(&call).ok()?;
         let verb = call.verb();
         let joined = tokio::task::spawn_blocking(move || {
+            let _hold = hold;
             rpc.call(
                 verb,
                 scope,
@@ -347,10 +396,41 @@ impl ActorBackendProxy {
                 Duration::from_millis(budget_ms),
             )
             .await;
-        let GuestReply::Released = reply? else {
+        if matches!(reply, Some(GuestReply::Released))
+            && let Some(ev) = self.released(boot)
+        {
+            return Some(ev);
+        }
+        self.cancel_unreserved(boot, by).await
+    }
+
+    /// A registered boot whose reservation never committed (refused before the attempt row,
+    /// or the actor died) is released only by cancelling its unused permission in the
+    /// service's own ledger; the actor's reply is not consulted. Never while a Start transfer
+    /// of the boot is outstanding here; a reservation racing this loses in the database.
+    async fn cancel_unreserved(
+        &self,
+        boot: BootIdentity,
+        by: TokioInstant,
+    ) -> Option<ReleaseEvidence> {
+        self.storage.get()?;
+        let ledger = Arc::clone(&self.journal.get()?.1);
+        let outstanding = self
+            .starts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&boot);
+        if outstanding {
             return None;
-        };
-        self.released(boot)
+        }
+        let cutoff = std::time::Instant::now() + by.saturating_duration_since(TokioInstant::now());
+        let cancelled =
+            tokio::task::spawn_blocking(move || ledger.cancel_unreserved(&boot, cutoff))
+                .await
+                .ok()?;
+        let ev = ReleaseEvidence::verified(boot, cancelled, cancelled)?;
+        self.forget(&boot);
+        Some(ev)
     }
 }
 
@@ -367,6 +447,7 @@ impl LiveBackendPort for ActorBackendProxy {
         fence: DeliveryGuard,
     ) -> BoxFuture<'_, Guarded<Option<LiveBoot>>> {
         Box::pin(async move {
+            let hold = StartHold::take(&self.starts, boot);
             let Some(grant) = self.grant(&fence, boot, by, KIND_START) else {
                 return Guarded::Refused;
             };
@@ -378,7 +459,7 @@ impl LiveBackendPort for ActorBackendProxy {
             };
             let scope = scope_for(boot.vm.vm_id, boot.boot_id);
             match self
-                .call(call, scope, Duration::from_millis(budget_ms))
+                .call_held(call, scope, Duration::from_millis(budget_ms), Some(hold))
                 .await
             {
                 Some(GuestReply::Started) => Guarded::Delivered(Some(self.connect(boot))),
