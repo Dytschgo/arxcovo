@@ -147,8 +147,9 @@ red time.
   libtest matches the filter as a substring, so a look-alike module such as
   `other::security::tests::` is refused, not counted. `run` checks this after
   the sweep and fails the shard. The workflow uploads each shard's log, and
-  `summarize` requires one log per shard (`--baseline-log`, in shard order)
-  and the same tests in every baseline. The summary and the metric row record
+  `summarize` takes a log path per shard (`--baseline-log`, in shard order).
+  Each populated shard must supply that log and every baseline must run the
+  same tests. The summary and the metric row record
   `lib_tests` and `lib_tests_passed`, and the reader refuses a library summary
   whose `lib_tests_passed` is below one. Scopes without `lib_tests` take no
   baseline log and keep their commands and summaries byte for byte. Their
@@ -421,10 +422,17 @@ red time.
   part of the scope, so a broader test run could catch more mutants. A sweep
   is complete only when its baseline passed and every shard finished. Each
   `run` also records the scope's unsharded mutant list
-  (`scope-mutants.json`). `summarize` takes every shard as `--shard K/N
+  (`scope-mutants.json`). Cargo-mutants 27.1.0 assigns zero-based contiguous
+  slices of size `ceil(mutant count / shard count)`, which can leave an empty
+  tail even when the mutant count exceeds the shard count. For a nonempty
+  scope with an empty slice, `run` confirms the slice with cargo-mutants and
+  writes an explicit receipt at `mutants.out/outcomes.json`. It has no
+  baseline log. `summarize` takes every shard as `--shard K/N
   OUTCOMES` (`0/1` when unsharded) and refuses a missing, repeated or
-  mislabeled shard. Every shard must hold exactly its cargo-mutants slice of
-  that list, so the shards together cover each listed mutant once. It also
+  mislabeled shard. An empty receipt is valid only for a slice the agreed
+  scope list proves empty. Every populated shard must hold exactly its
+  cargo-mutants slice, so the shards together cover each listed mutant once.
+  A scope with zero mutants fails measurement. The summarizer also
   refuses any tested mutant outside the scope's package and files, and any
   Build or Test command other than `cargo test` on the scope's package and
   test targets or library test filter. A verdict counts only when its recorded phases produce it:
@@ -437,7 +445,8 @@ red time.
   `workflow_dispatch` with an optional `scope` input, not required) runs the
   same command for every scope, in the shard count `SCOPES` gives it (six for
   `vm-policy`, `vm-paths` and `windows-security`, ten for `cluster-join-receipt`,
-  twelve for `public-egress`). Scopes run on `windows-latest` by default,
+  twelve for `public-egress` and `compose-backup-custody`, eleven for
+  `compose-backup-custody-unix`). Scopes run on `windows-latest` by default,
   and `compose-backup-custody-unix` runs on `ubuntu-24.04`. The workflow uploads
   one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
   turns `SCOPES` into the workflow's shard and summary matrices.

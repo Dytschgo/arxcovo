@@ -19,13 +19,50 @@ test('an unrelated workflow start cannot cancel a trusted policy evaluation', ()
   assert.doesNotMatch(workflow, /^ {2}checks:/m);
 });
 
+test('ready-for-review signals a trusted evaluation for the existing head', () => {
+  const signal = readFileSync(new URL('../.github/workflows/policy-signal.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  const workflow = readFileSync(new URL('../.github/workflows/policy.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  assert.match(signal, /name: Policy signal\non:\n {2}pull_request:\n {4}types: \[[^\n]*\bready_for_review\b[^\n]*\]/);
+  assert.match(workflow, /workflow_run:\n {4}workflows: \[CI, Policy signal\]\n {4}types: \[[^\n]*\bcompleted\b[^\n]*\]/);
+  const result = evaluate('ready-signal');
+  assert.equal(result.error, null);
+  assert.deepEqual(result.posts.map(({ sha, state }) => [sha, state]), [['a'.repeat(40), 'success']]);
+});
+
+test('a saturated draft never attempts a status write and the ready PR succeeds', () => {
+  const result = evaluate('status-draft');
+  assert.equal(result.error, null);
+  assert.equal(result.calls.includes(`statuses/${'a'.repeat(40)}`), false);
+  assert.deepEqual(result.posts.map(({ sha, state }) => [sha, state]), [['b'.repeat(40), 'success']]);
+});
+
+test('a saturated ready head is reported without retrying its write or stranding the next PR', () => {
+  const result = evaluate('status-ready');
+  assert.ok(result.error);
+  assert.equal(result.errors.length, 1);
+  assert.match(result.errors[0], /PR #1.*ci-time-budget.*aaaa.*status limit.*new head/i);
+  assert.equal(result.calls.filter(path => path === `statuses/${'a'.repeat(40)}`).length, 1);
+  assert.deepEqual(result.posts.map(({ sha, state }) => [sha, state]), [['b'.repeat(40), 'success']]);
+});
+
+for (const scenario of ['status-other-422', 'status-other-http']) {
+  test(`${scenario} still fails and uses the regular failure-status path`, () => {
+    const result = evaluate(scenario);
+    assert.ok(result.error);
+    assert.equal(result.errors.length, 2);
+    assert.equal(result.errors.some(message => /new head/.test(message)), false);
+    assert.equal(result.calls.filter(path => path === `statuses/${'a'.repeat(40)}`).length, 2);
+    assert.deepEqual(result.posts.map(({ sha, state }) => [sha, state]), [['b'.repeat(40), 'success']]);
+  });
+}
+
 test('actual API/evaluator accepts workflow JSON above 1 MiB and selects same-head/repo latest first attempts', () => {
   const result = evaluate('large-candidate');
   assert.equal(result.error, null);
-  assert.equal(result.calls.length, 12);
+  assert.equal(result.calls.length, 11);
   assert.ok(Math.max(...result.payloadBytes) > 1024 * 1024);
   assert.deepEqual(result.transportErrors, []);
-  assert.deepEqual(result.posts.map(post => post.state), ['pending', 'success']);
+  assert.deepEqual(result.posts.map(post => post.state), ['success']);
   assert.equal(result.posts.at(-1).sha, 'a'.repeat(40));
   assert.match(result.posts.at(-1).description, /Main run 20: attempt 1: wall 1200s/);
   assert.deepEqual(result.calls.filter(path => path.includes('/attempts/')), ['actions/runs/20/attempts/1', 'actions/runs/20/attempts/1/jobs?per_page=100', 'actions/runs/11/attempts/1', 'actions/runs/11/attempts/1/jobs?per_page=100']);
@@ -59,7 +96,7 @@ test('main measures the green first attempt despite a faster rerun', () => {
 test('main recovers a failed first attempt using only a green full rerun of the same run', () => {
   const result = evaluate('recovery-full-rerun');
   assert.equal(result.error, null);
-  assert.deepEqual(result.posts.map(post => post.state), ['pending', 'success']);
+  assert.deepEqual(result.posts.map(post => post.state), ['success']);
   assert.equal(result.posts.at(-1).description, 'Main run 20: attempt 2: wall 613s, charged 611s; budget satisfied');
   assert.deepEqual(result.calls.filter(path => path.includes('/attempts/')), [
     'actions/runs/20/attempts/1', 'actions/runs/20/attempts/1/jobs?per_page=100',
