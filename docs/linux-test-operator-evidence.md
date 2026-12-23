@@ -199,10 +199,30 @@ A lost acknowledgment cannot undo a committed spend or justify replay.
 no registered boot for it and release of any prior run. The VM stays stopped
 with the prior release receipt and media charge intact. A registered boot
 requires independent worker and transport release under its cleanup activity.
-That release is either the closed attempt or, only for a Start refused or
-interrupted before its reservation committed, its cancelled, unused
-reservation permission ([ADR 0096 addition, 2026-12-23](adr/0096-linux-test-storage-custody.md)).
-A missing permission keeps the boot quarantined.
+That release is either the closed attempt or the cancelled, unused
+reservation permission below. A missing permission keeps the boot quarantined.
+
+## Cancelled Start and locked cases
+
+The [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md)
+recovers one case only: a Start refused, or whose actor call returned an
+error, before its reservation, on the same host boot, with the service still
+running and its release still active. Expect m_start to end ailed, no
+guest attempt, no media and no child. The VM is disposal-only: do not restart
+it. A second Create answers usy until expiry. At expiry, require one
+confirmed cleanup, one disposal, one discharge and a settled allocation. Then
+a fresh Create with a new request key is admitted.
+
+Every other case stays locked. No supported forced clearance exists, and no
+case below is recovered after a reboot.
+
+| Locked case | What the operator does |
+| --- | --- |
+| Daemon crash after the Start receipt | Stop the run. Keep the store, permission, run row, allocation and charge as evidence. Get a separately reviewed recovery plan. |
+| Host reboot with a Pending permission | Stop the run. Keep the same evidence. Do not edit the writer row or the permission. Get a separately reviewed recovery plan. |
+| Release withdrawn or actor lost before disposal | Stop the run. Keep the charge, claim and tombstone state as evidence. Get a separately reviewed recovery plan. |
+| A Start transfer that stays stuck | Stop the run. Keep the evidence; the boot is never released through the stuck transfer. Get a separately reviewed recovery plan. |
+| A reserved attempt (including a lost reservation reply) | Ordinary attempt reconciliation only; the permission is not a proof for it. |
 
 ## Is the receipt still current?
 

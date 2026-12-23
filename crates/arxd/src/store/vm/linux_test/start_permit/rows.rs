@@ -1,14 +1,17 @@
 //! Row API of the Start reservation permission. Every write runs inside its caller's immediate
-//! transaction; a refusal returns an error so that nothing the caller wrote commits.
+//! transaction; a refusal returns an error so that nothing the caller wrote commits. Issue,
+//! spend, cancel and replay all pass the same verifier over the complete stored identity.
 
 use super::super::boots::{BootEpoch, BootRequest};
+use super::{GUEST_ATTEMPT_V1, require_canonical};
 use crate::vm::Id;
 use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 const PENDING: i64 = 1;
 const RESERVED: i64 = 2;
 const CANCELLED: i64 = 3;
+const ATTEMPTS: &str = "linux_test_guest_attempt_v1";
 
 /// The reservation's own view of the run it reserves, already validated against its origin.
 pub(crate) struct PermitRun<'a> {
@@ -46,35 +49,237 @@ pub(crate) struct CancelledStart {
     pub(crate) boot: BootEpoch,
 }
 
-/// Issues the `Pending` permission for the boot epoch the same transaction just registered.
-/// History is bounded: only the prior epoch's terminal permission is kept, because a refused
-/// restart rolls back to exactly that run. A prior epoch's unspent permission is retired: its
-/// run is already released (the epoch only advances past a released run) and its origin no
-/// longer matches any reservation.
-pub(crate) fn issue(db: &Connection, preparation: Id, scope: Id, boot: BootEpoch) -> Result<()> {
-    db.execute(
-        "DELETE FROM linux_test_start_permit_v1
-         WHERE scope_id=?1 AND epoch<?2 AND (state=?3 OR epoch<?2-1)",
-        params![scope, boot.epoch, PENDING],
+/// Every stored fact of one permission.
+struct Permit {
+    scope: Id,
+    preparation: Id,
+    principal: String,
+    vm: Id,
+    generation: Id,
+    owner: Id,
+    claim: Id,
+    enrollment: Option<Id>,
+    incarnation: Option<i64>,
+    boot: BootEpoch,
+    journal: [u8; 32],
+    host_boot: Id,
+    binding: [u8; 32],
+    writer_epoch: i64,
+    state: i64,
+}
+
+const SELECT: &str = "SELECT scope_id,preparation,principal,vm,generation,owner,claim,enrollment,
+    incarnation,epoch,operation,activity,boot,worker,transport,writer_journal,host_boot,
+    writer_binding,writer_epoch,state FROM linux_test_start_permit_v1 WHERE schema_version=1";
+
+fn decode(r: &Row<'_>) -> rusqlite::Result<Permit> {
+    Ok(Permit {
+        scope: r.get(0)?,
+        preparation: r.get(1)?,
+        principal: r.get(2)?,
+        vm: r.get(3)?,
+        generation: r.get(4)?,
+        owner: r.get(5)?,
+        claim: r.get(6)?,
+        enrollment: r.get(7)?,
+        incarnation: r.get(8)?,
+        boot: BootEpoch {
+            epoch: r.get(9)?,
+            request: BootRequest {
+                operation: r.get(10)?,
+                activity: r.get(11)?,
+                boot: r.get(12)?,
+                worker: r.get(13)?,
+                transport: r.get(14)?,
+            },
+        },
+        journal: r.get(15)?,
+        host_boot: r.get(16)?,
+        binding: r.get(17)?,
+        writer_epoch: r.get(18)?,
+        state: r.get(19)?,
+    })
+}
+
+fn by_boot(db: &Connection, boot: Id) -> Result<Option<Permit>> {
+    let sql = format!("{SELECT} AND boot=?1");
+    Ok(db.query_row(&sql, [boot], decode).optional()?)
+}
+
+fn by_epoch(db: &Connection, scope: Id, epoch: i64) -> Result<Option<Permit>> {
+    let sql = format!("{SELECT} AND scope_id=?1 AND epoch=?2");
+    Ok(db
+        .query_row(&sql, params![scope, epoch], decode)
+        .optional()?)
+}
+
+/// The guest attempt table exists in its one canonical form. Absent, it is created only while no
+/// permission exists at all (a ledger that never served a reservation); otherwise it is lost
+/// history and refuses, before any lazy creation could hide that.
+pub(crate) fn ensure_attempt_table(db: &Connection) -> Result<()> {
+    let present: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [ATTEMPTS],
+        |r| r.get(0),
     )?;
-    let open: i64 = db.query_row(
-        "SELECT count(*) FROM linux_test_start_permit_v1
-         WHERE scope_id=?1 AND (state=?2 OR epoch>=?3)",
+    if !present {
+        let issued: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM linux_test_start_permit_v1)",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(!issued, "Linux TEST guest attempt history missing");
+        db.execute_batch(GUEST_ATTEMPT_V1)?;
+    }
+    require_canonical(db, GUEST_ATTEMPT_V1, ATTEMPTS)
+}
+
+/// How a use observes the writer: spend and cancel hold the service's current grant, and a
+/// cancel also matches the attested owner's credentials to the enrollment; issue and storage
+/// replay hold none and accept only the registering writer's lineage.
+#[derive(Clone, Copy)]
+enum Writer<'a> {
+    Spend(&'a CurrentWriter),
+    Cancel(&'a CurrentWriter),
+    Replay,
+}
+
+/// The one verifier. Every stored fact must still match its independent row: the run, the
+/// prepared allocation, the owner binding (the installed VM's persistent
+/// enrollment with its credential incarnation, or the anchor), and the registering writer's
+/// journal, host boot and binding with a nondecreasing epoch. A changed host boot never
+/// verifies. Returns the run's release owner.
+fn verify(db: &Connection, p: &Permit, writer: Writer<'_>) -> Result<Option<i64>> {
+    ensure_attempt_table(db)?;
+    let r = p.boot.request;
+    let release_owner: Option<i64> = db
+        .query_row(
+            "SELECT release_owner FROM linux_test_run_v1
+             WHERE scope_id=?1 AND epoch=?2 AND operation=?3 AND activity=?4 AND boot=?5
+               AND worker=?6 AND transport=?7",
+            params![
+                p.scope,
+                p.boot.epoch,
+                r.operation,
+                r.activity,
+                r.boot,
+                r.worker,
+                r.transport
+            ],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("Linux TEST start permit run mismatch"))?;
+    let allocated: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM linux_test_allocation_v1 a
+           WHERE a.operation=?1 AND a.scope_id=?2 AND a.vm=?3 AND a.generation=?4
+             AND a.principal=?5 AND a.state='prepared' AND a.held_generation IS a.generation)",
+        params![p.preparation, p.scope, p.vm, p.generation, p.principal],
+        |row| row.get(0),
+    )?;
+    ensure!(allocated, "Linux TEST start permit allocation mismatch");
+    let owner = match writer {
+        Writer::Cancel(c) => Some((c.owner_uid, c.owner_gid)),
+        Writer::Spend(_) | Writer::Replay => None,
+    };
+    let bound: bool = if let Some(enrollment) = p.enrollment {
+        ensure!(p.claim == p.scope, "Linux TEST start permit claim mismatch");
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM installed_linux_vms i
+               JOIN installed_linux_enrollments e ON e.id=i.enrollment_id
+               JOIN linux_test_allocation_v1 a ON a.operation=i.create_operation
+                AND a.activity_id=i.create_activity_id AND a.generation=i.generation
+               WHERE i.vm_id=?1 AND i.generation=?2 AND i.owner_id=?3 AND e.owner_id=?3
+                 AND i.enrollment_id=?4 AND i.principal=?5 AND e.principal=?5
+                 AND i.claim_scope=?6 AND i.create_operation=?7
+                 AND i.credential_incarnation=?8 AND e.credential_incarnation=?8
+                 AND i.template_id=e.template_id AND i.golden_generation=e.golden_generation
+                 AND (?9 IS NULL OR (e.uid=?9 AND e.gid=?10)))",
+            params![
+                p.vm,
+                p.generation,
+                p.owner,
+                enrollment,
+                p.principal,
+                p.scope,
+                p.preparation,
+                p.incarnation,
+                owner.map(|o| o.0),
+                owner.map(|o| o.1)
+            ],
+            |row| row.get(0),
+        )?
+    } else {
+        ensure!(
+            p.claim == p.preparation,
+            "Linux TEST start permit claim mismatch"
+        );
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM linux_test_scope_v1 WHERE id=?1 AND anchor=?2)
+                AND NOT EXISTS(SELECT 1 FROM installed_linux_vms WHERE vm_id=?3)",
+            params![p.scope, p.owner, p.vm],
+            |row| row.get(0),
+        )?
+    };
+    ensure!(bound, "Linux TEST start permit owner mismatch");
+    let (journal, host_boot, binding, epoch): ([u8; 32], Id, [u8; 32], i64) = db.query_row(
+        "SELECT journal,boot_id,binding,epoch FROM linux_test_writer_v1 WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let current = match writer {
+        Writer::Spend(c) | Writer::Cancel(c) => (binding, epoch) == (c.binding, c.epoch),
+        Writer::Replay => true,
+    };
+    ensure!(
+        (journal, host_boot, binding) == (p.journal, p.host_boot, p.binding)
+            && epoch >= p.writer_epoch
+            && current,
+        "Linux TEST start permit writer lineage mismatch"
+    );
+    Ok(release_owner)
+}
+
+/// No guest attempt names this boot or its Start operation, in any installation.
+fn require_no_attempt(db: &Connection, boot: BootEpoch) -> Result<()> {
+    let attempts: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM linux_test_guest_attempt_v1
+           WHERE boot_id=?1 OR operation_id=?2)",
+        params![boot.request.boot, boot.request.operation],
+        |r| r.get(0),
+    )?;
+    ensure!(!attempts, "Linux TEST start permit has an attempt");
+    Ok(())
+}
+
+/// Issues the `Pending` permission for the boot epoch the same transaction just registered,
+/// under the writer that registers it. An outstanding `Pending` permission refuses: it is
+/// never deleted to make room. History keeps one terminal predecessor, because a refused
+/// restart rolls back to exactly that run.
+pub(crate) fn issue(db: &Connection, preparation: Id, scope: Id, boot: BootEpoch) -> Result<()> {
+    ensure_attempt_table(db)?;
+    let open: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM linux_test_start_permit_v1
+           WHERE scope_id=?1 AND (state=?2 OR epoch>=?3))",
         params![scope, PENDING, boot.epoch],
         |r| r.get(0),
     )?;
-    ensure!(open == 0, "Linux TEST start permit already outstanding");
+    ensure!(!open, "Linux TEST start permit already outstanding");
+    db.execute(
+        "DELETE FROM linux_test_start_permit_v1 WHERE scope_id=?1 AND epoch<?2-1",
+        params![scope, boot.epoch],
+    )?;
     let r = boot.request;
     let issued = db.execute(
         "INSERT INTO linux_test_start_permit_v1
             (schema_version,scope_id,epoch,preparation,principal,vm,generation,owner,claim,
-             enrollment,operation,activity,boot,worker,transport,writer_journal,host_boot,
-             writer_binding,writer_epoch,state,installation)
+             enrollment,incarnation,operation,activity,boot,worker,transport,writer_journal,
+             host_boot,writer_binding,writer_epoch,state,installation)
          SELECT 1,a.scope_id,r.epoch,a.operation,a.principal,a.vm,a.generation,
              CASE WHEN i.vm_id IS NULL THEN s.anchor ELSE i.owner_id END,
              CASE WHEN i.vm_id IS NULL THEN a.operation ELSE a.scope_id END,
-             i.enrollment_id,r.operation,r.activity,r.boot,r.worker,r.transport,
-             w.journal,w.boot_id,w.binding,w.epoch,?9,NULL
+             i.enrollment_id,i.credential_incarnation,r.operation,r.activity,r.boot,r.worker,
+             r.transport,w.journal,w.boot_id,w.binding,w.epoch,?9,NULL
          FROM linux_test_allocation_v1 a
          JOIN linux_test_run_v1 r ON r.scope_id=a.scope_id
          JOIN linux_test_scope_v1 s ON s.id=a.scope_id
@@ -96,7 +301,10 @@ pub(crate) fn issue(db: &Connection, preparation: Id, scope: Id, boot: BootEpoch
         ],
     )?;
     ensure!(issued == 1, "Linux TEST start permit binding unavailable");
-    Ok(())
+    let p = by_epoch(db, scope, boot.epoch)?
+        .ok_or_else(|| anyhow::anyhow!("Linux TEST start permit missing"))?;
+    verify(db, &p, Writer::Replay)?;
+    require_no_attempt(db, boot)
 }
 
 /// Removes exactly the tentative epoch's `Pending` permission when confirmed non-delivery rolls
@@ -123,13 +331,13 @@ pub(in crate::store::vm::linux_test) fn withdraw_unstarted(
         ],
     )?;
     if removed == 0 {
-        let any: i64 = db.query_row(
-            "SELECT count(*) FROM linux_test_start_permit_v1
-             WHERE scope_id=?1 AND (epoch=?2 OR boot=?3)",
+        let any: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM linux_test_start_permit_v1
+               WHERE scope_id=?1 AND (epoch=?2 OR boot=?3))",
             params![scope, recorded.epoch, r.boot],
             |row| row.get(0),
         )?;
-        ensure!(any == 0, "Linux TEST start permit rollback mismatch");
+        ensure!(!any, "Linux TEST start permit rollback mismatch");
     }
     Ok(())
 }
@@ -143,195 +351,36 @@ pub(in crate::store::vm::linux_test) fn discard_scope(db: &Connection, scope: Id
     Ok(())
 }
 
-/// Spends the exact `Pending` permission inside the reservation transaction. `false`: no such
-/// permission (missing, legacy, cancelled, already reserved or bound to another identity).
-pub(crate) fn reserve(db: &Connection, run: &PermitRun<'_>, installation: Id) -> Result<bool> {
+/// Spends the exact `Pending` permission inside the reservation transaction, after the shared
+/// verifier under the current writer. Any other state, identity or binding refuses unwritten.
+pub(crate) fn reserve(
+    db: &Connection,
+    run: &PermitRun<'_>,
+    installation: Id,
+    current: &CurrentWriter,
+) -> Result<()> {
     ensure!(installation != [0; 16], "Linux TEST installation missing");
-    let r = run.boot.request;
+    let p = by_boot(db, run.boot.request.boot)?
+        .ok_or_else(|| anyhow::anyhow!("Linux TEST start permit missing"))?;
+    ensure!(
+        (p.preparation, p.boot, p.principal.as_str()) == (run.preparation, run.boot, run.principal)
+            && (p.owner, p.vm, p.generation, p.claim)
+                == (run.owner, run.vm, run.generation, run.claim)
+            && p.state == PENDING,
+        "Linux TEST start permit unavailable"
+    );
+    ensure!(
+        verify(db, &p, Writer::Spend(current))?.is_none(),
+        "Linux TEST start permit run already released"
+    );
+    require_no_attempt(db, p.boot)?;
     let spent = db.execute(
         "UPDATE linux_test_start_permit_v1 SET state=?1, installation=?2
-         WHERE state=?3 AND preparation=?4 AND epoch=?5 AND operation=?6 AND activity=?7
-           AND boot=?8 AND worker=?9 AND transport=?10 AND principal=?11 AND owner=?12
-           AND vm=?13 AND generation=?14 AND claim=?15",
-        params![
-            RESERVED,
-            installation,
-            PENDING,
-            run.preparation,
-            run.boot.epoch,
-            r.operation,
-            r.activity,
-            r.boot,
-            r.worker,
-            r.transport,
-            run.principal,
-            run.owner,
-            run.vm,
-            run.generation,
-            run.claim
-        ],
+         WHERE scope_id=?3 AND epoch=?4 AND state=?5",
+        params![RESERVED, installation, p.scope, p.boot.epoch, PENDING],
     )?;
-    Ok(spent == 1)
-}
-
-struct Permit {
-    scope: Id,
-    preparation: Id,
-    principal: String,
-    enrollment: Option<Id>,
-    boot: BootEpoch,
-    writer_journal: [u8; 32],
-    host_boot: Id,
-    writer_epoch: i64,
-    state: i64,
-}
-
-fn load(db: &Connection, t: &PermitTarget) -> Result<Permit> {
-    let permit = db
-        .query_row(
-            "SELECT scope_id,preparation,principal,enrollment,epoch,operation,activity,worker,
-                    transport,writer_journal,host_boot,writer_epoch,state
-             FROM linux_test_start_permit_v1
-             WHERE boot=?1 AND vm=?2 AND generation=?3 AND owner=?4 AND claim=?5
-               AND schema_version=1",
-            params![t.boot, t.vm, t.generation, t.owner, t.claim],
-            |r| {
-                Ok(Permit {
-                    scope: r.get(0)?,
-                    preparation: r.get(1)?,
-                    principal: r.get(2)?,
-                    enrollment: r.get(3)?,
-                    boot: BootEpoch {
-                        epoch: r.get(4)?,
-                        request: BootRequest {
-                            operation: r.get(5)?,
-                            activity: r.get(6)?,
-                            boot: t.boot,
-                            worker: r.get(7)?,
-                            transport: r.get(8)?,
-                        },
-                    },
-                    writer_journal: r.get(9)?,
-                    host_boot: r.get(10)?,
-                    writer_epoch: r.get(11)?,
-                    state: r.get(12)?,
-                })
-            },
-        )
-        .optional()?;
-    permit.ok_or_else(|| anyhow::anyhow!("Linux TEST start permit missing or conflicting"))
-}
-
-/// No guest attempt names this boot or its Start operation, in any installation.
-fn require_no_attempt(db: &Connection, boot: BootEpoch) -> Result<()> {
-    let table: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='linux_test_guest_attempt_v1'",
-        [],
-        |r| r.get(0),
-    )?;
-    if table == 0 {
-        return Ok(());
-    }
-    let attempts: i64 = db.query_row(
-        "SELECT count(*) FROM linux_test_guest_attempt_v1 WHERE boot_id=?1 OR operation_id=?2",
-        params![boot.request.boot, boot.request.operation],
-        |r| r.get(0),
-    )?;
-    ensure!(attempts == 0, "Linux TEST start permit has an attempt");
+    ensure!(spent == 1, "Linux TEST start permit already spent");
     Ok(())
-}
-
-/// The permission's run, preparation, VM binding and writer are still exactly the registered
-/// ones under the current writer; a changed host boot needs a reconciled (newer) writer epoch.
-fn require_bindings(
-    db: &Connection,
-    t: &PermitTarget,
-    p: &Permit,
-    current: &CurrentWriter,
-) -> Result<Option<i64>> {
-    let r = p.boot.request;
-    let release_owner: Option<i64> = db
-        .query_row(
-            "SELECT release_owner FROM linux_test_run_v1
-             WHERE scope_id=?1 AND epoch=?2 AND operation=?3 AND activity=?4 AND boot=?5
-               AND worker=?6 AND transport=?7",
-            params![
-                p.scope,
-                p.boot.epoch,
-                r.operation,
-                r.activity,
-                r.boot,
-                r.worker,
-                r.transport
-            ],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| anyhow::anyhow!("Linux TEST start permit run mismatch"))?;
-    let allocated: i64 = db.query_row(
-        "SELECT count(*) FROM linux_test_allocation_v1
-         WHERE operation=?1 AND scope_id=?2 AND vm=?3 AND generation=?4 AND principal=?5
-           AND state='prepared' AND held_generation IS generation",
-        params![p.preparation, p.scope, t.vm, t.generation, p.principal],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        allocated == 1,
-        "Linux TEST start permit allocation mismatch"
-    );
-    let bound: i64 = if let Some(enrollment) = p.enrollment {
-        ensure!(t.claim == p.scope, "Linux TEST start permit claim mismatch");
-        // The installed VM still belongs to the same enrollment, whose owner credentials
-        // are the service's attested owner.
-        db.query_row(
-            "SELECT count(*) FROM installed_linux_vms i
-                 JOIN installed_linux_enrollments e ON e.id=i.enrollment_id
-                    AND e.owner_id=i.owner_id AND e.principal=i.principal
-                 WHERE i.vm_id=?1 AND i.generation=?2 AND i.owner_id=?3 AND i.enrollment_id=?4
-                   AND i.principal=?5 AND i.claim_scope=?6 AND e.uid=?7 AND e.gid=?8",
-            params![
-                t.vm,
-                t.generation,
-                t.owner,
-                enrollment,
-                p.principal,
-                p.scope,
-                current.owner_uid,
-                current.owner_gid
-            ],
-            |row| row.get(0),
-        )?
-    } else {
-        ensure!(
-            t.claim == p.preparation,
-            "Linux TEST start permit claim mismatch"
-        );
-        db.query_row(
-            "SELECT count(*) FROM linux_test_scope_v1 s
-                 WHERE s.id=?1 AND s.anchor=?2
-                   AND NOT EXISTS (SELECT 1 FROM installed_linux_vms WHERE vm_id=?3)",
-            params![p.scope, t.owner, t.vm],
-            |row| row.get(0),
-        )?
-    };
-    ensure!(bound == 1, "Linux TEST start permit owner mismatch");
-    let (journal, host_boot, binding, epoch): ([u8; 32], Id, [u8; 32], i64) = db.query_row(
-        "SELECT journal,boot_id,binding,epoch FROM linux_test_writer_v1 WHERE singleton=1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
-    let reconciled = if host_boot == p.host_boot {
-        epoch >= p.writer_epoch
-    } else {
-        epoch > p.writer_epoch
-    };
-    ensure!(
-        journal == p.writer_journal
-            && (binding, epoch) == (current.binding, current.epoch)
-            && reconciled,
-        "Linux TEST start permit writer unreconciled"
-    );
-    Ok(release_owner)
 }
 
 /// Cancels the exact unused permission of a registered boot. Idempotent for an already
@@ -342,9 +391,14 @@ pub(crate) fn cancel(
     target: &PermitTarget,
     current: &CurrentWriter,
 ) -> Result<CancelledStart> {
-    let p = load(db, target)?;
+    let p = by_boot(db, target.boot)?
+        .filter(|p| {
+            (p.owner, p.vm, p.generation, p.claim)
+                == (target.owner, target.vm, target.generation, target.claim)
+        })
+        .ok_or_else(|| anyhow::anyhow!("Linux TEST start permit missing or conflicting"))?;
+    let release_owner = verify(db, &p, Writer::Cancel(current))?;
     require_no_attempt(db, p.boot)?;
-    let release_owner = require_bindings(db, target, &p, current)?;
     match p.state {
         PENDING => {
             ensure!(
@@ -353,8 +407,8 @@ pub(crate) fn cancel(
             );
             let cancelled = db.execute(
                 "UPDATE linux_test_start_permit_v1 SET state=?1
-                 WHERE scope_id=?2 AND epoch=?3 AND boot=?4 AND state=?5",
-                params![CANCELLED, p.scope, p.boot.epoch, target.boot, PENDING],
+                 WHERE scope_id=?2 AND epoch=?3 AND state=?4",
+                params![CANCELLED, p.scope, p.boot.epoch, PENDING],
             )?;
             ensure!(cancelled == 1, "Linux TEST start permit already spent");
         }
@@ -365,37 +419,44 @@ pub(crate) fn cancel(
     Ok(CancelledStart { boot: p.boot })
 }
 
+/// Fixtures whose fake guest never runs the real ledger settle the boot's `Pending` permission
+/// as it would: a launched boot reserves it, an unlaunched one cancels it.
+#[cfg(test)]
+pub(crate) fn settle_for_fixture(db: &Connection, boot: Id, launched: bool) -> Result<()> {
+    let (state, installation) = if launched {
+        (RESERVED, Some([0x7e_u8; 16]))
+    } else {
+        (CANCELLED, None)
+    };
+    db.execute(
+        "UPDATE linux_test_start_permit_v1 SET state=?1, installation=?2
+         WHERE boot=?3 AND state=?4",
+        params![state, installation, boot, PENDING],
+    )?;
+    Ok(())
+}
+
 /// Whether the recorded run of `scope` is released by its cancelled, unused permission.
-/// `false`: no permission says so (the ordinary closed-attempt proof still applies). A
-/// cancelled permission that an attempt contradicts refuses.
+/// `false`: no permission, or a pending or reserved one (the ordinary closed-attempt proof
+/// still applies). A permission for that epoch with another identity, or a cancelled one that
+/// fails verification or that an attempt contradicts, refuses and never falls through.
 pub(crate) fn cancelled(
     db: &Connection,
     scope: Id,
     preparation: Id,
     boot: BootEpoch,
 ) -> Result<bool> {
-    let r = boot.request;
-    let state: Option<i64> = db
-        .query_row(
-            "SELECT state FROM linux_test_start_permit_v1
-             WHERE scope_id=?1 AND epoch=?2 AND preparation=?3 AND operation=?4 AND activity=?5
-               AND boot=?6 AND worker=?7 AND transport=?8 AND schema_version=1",
-            params![
-                scope,
-                boot.epoch,
-                preparation,
-                r.operation,
-                r.activity,
-                r.boot,
-                r.worker,
-                r.transport
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if state != Some(CANCELLED) {
+    let Some(p) = by_epoch(db, scope, boot.epoch)? else {
+        return Ok(false);
+    };
+    ensure!(
+        (p.preparation, p.boot) == (preparation, boot),
+        "Linux TEST start permit conflicts with its run"
+    );
+    if p.state != CANCELLED {
         return Ok(false);
     }
+    verify(db, &p, Writer::Replay)?;
     require_no_attempt(db, boot)?;
     Ok(true)
 }

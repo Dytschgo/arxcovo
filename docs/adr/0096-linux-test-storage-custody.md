@@ -76,52 +76,82 @@ release under its designated cleanup activity.
 
 > **Addition (owner decision, Dylan, 2026-12-23): cancelled, unused launch
 > permission.** This adds exactly one way to prove that a registered boot never
-> launched. Boot registration commits one versioned `Pending` reservation
-> permission (`linux_test_start_permit_v1`, VM schema v26) in the same
-> transaction as the boot epoch. The permission is bound to the scope, epoch,
-> preparation, principal, owner, VM, generation, claim, enrollment (installed
-> VMs), Start operation, activity, boot, worker and transport. It also records
-> the registering writer's journal, host boot, binding and epoch. The guest
+> launched, for exactly one case: a Start is refused, or its actor call returns
+> an error, after boot registration and before reservation, on the same host
+> boot, while the service is still running and its release is still active.
+> Nothing else is recovered by this addition.
+>
+> Boot registration commits one versioned `Pending` reservation permission
+> (`linux_test_start_permit_v1`, VM schema v26) in the same transaction as the
+> boot epoch. Registration refuses if a `Pending` permission is already
+> outstanding; it never deletes one. The permission is bound to the scope,
+> epoch, preparation, principal, owner, VM, generation, claim, Start operation,
+> activity, boot, worker and transport. For an installed VM it is also bound to
+> the persistent enrollment and its credential incarnation. It records the
+> registering writer's journal, host boot, binding and epoch. The guest
 > reservation transaction moves it to `Reserved` with the attempt insert.
-> Recovery may move only `Pending` to `Cancelled`, in one immediate
-> transaction, and only if all of these hold:
 >
-> - the service's current writer authority is verified;
-> - the run row, prepared allocation and installed-VM or anchor binding still
->   match exactly;
-> - the writer journal is the same, and a changed host boot has a newer
->   (reconciled) writer epoch;
-> - no attempt row names the boot or its operation;
-> - no Start transfer for the boot is outstanding in the service proxy.
+> One verifier serves issue, spend, cancel and the storage readback. It
+> requires every one of these to hold:
 >
-> Exactly one transition wins. A trigger forbids every other update, so neither
-> terminal state returns to `Pending`. The cancelled permission, re-read with no
-> contradicting attempt, is the worker and transport release
-> (`CancelledBeforeReserve`). No worker bootstrap, endpoint lease or writable
-> media exists without a committed reservation (ADR 0102), so no worker or
-> transport was ever authorized.
+> - the guest attempt table matches its canonical definition. A missing one
+>   refuses unless no permission was ever issued. (Every store open also checks
+>   the V26 table, its indexes and its single-use trigger against theirs.);
+> - the run row, the prepared allocation and the installed-VM enrollment (or
+>   the anchor) still match exactly;
+> - the writer journal, host boot and binding are the registering writer's,
+>   with an epoch no older than it. A changed host boot never verifies;
+> - no attempt row names the boot or its operation.
 >
-> **What it does not permit.** It is not a proof for a reserved attempt. A
-> reservation whose reply was lost goes only through ordinary attempt
-> reconciliation, and cancellation refuses it. A missing, conflicting, corrupt,
-> legacy (pre-v26) or ambiguous permission proves nothing and is never
-> backfilled from an absent attempt row or an empty cgroup. Unregistered boots
-> keep the existing no-launch receipt (`NeverLaunched`). The failed Start's own
-> activity, recorded as the run's release owner, is not a cleanup route:
-> storage still settles only under the designated Expiry disposal owner, or a
-> Recovery owner after restart. The prepared-media charge is kept until
-> ordinary expiry or disposal. Restart rules, privileges, the actor trust
-> boundary and worker and transport exclusion for reserved attempts are
-> unchanged. Residue such as a preparation's empty leaf is not removed by
-> cancellation.
+> Spend and cancel also require the service's current writer grant. Cancel
+> also matches the attested owner credentials to the enrollment.
 >
-> **Failure behavior.** Any failed check aborts the transaction with nothing
-> committed. The boot stays quarantined exactly as before this addition.
-> Recovery is idempotent: cancelling an already cancelled permission returns the
-> same proof after daemon, actor or host restart. Settlement deletes the scope's
-> permissions with its run. An existing database migrates to v26 with an empty
-> table, so boots it registered earlier stay quarantined. An unknown future
-> schema version still refuses to open.
+> On a failed Start the service first seals the boot against new Start
+> transfers. If a transfer is still outstanding, nothing is cancelled and no
+> actor Release call is made: the boot stays unconfirmed and is retried when
+> the transfer drains or at the next sweep. Otherwise the service tries local
+> cancellation, `Pending` to `Cancelled` in one immediate transaction, within a
+> bounded slice of the reap window, before any actor Release call. Exactly one
+> transition wins, and the trigger forbids every other update. The cancelled
+> permission, re-read with no contradicting attempt, is the worker and
+> transport release (`CancelledBeforeReserve`). No worker bootstrap, endpoint
+> lease or writable media exists without a committed reservation (ADR 0102),
+> so no worker or transport was ever authorized. A contradicted cancellation
+> refuses; it never falls through to another proof.
+>
+> **A cancelled VM is disposal-only.** It cannot be restarted. The charge stays
+> held, and a second Create is refused as busy, until ordinary expiry. Expiry
+> disposal runs under its designated Expiry disposal owner with a live
+> release. It disposes of the clone, discharges the prepared-media charge once
+> and settles the allocation. A fresh Create is then the route. The failed
+> Start's own activity, recorded as the run's release owner, is not a cleanup
+> route.
+>
+> **What stays locked (quarantined).** This addition does not recover:
+>
+> - a daemon crash after the Start receipt;
+> - a host reboot with a `Pending` permission (no reboot cancellation exists);
+> - a withdrawn release or a lost actor before disposal completes;
+> - a Start transfer that stays stuck.
+>
+> It also proves nothing about a reserved attempt. A reservation whose reply
+> was lost goes only through ordinary attempt reconciliation, and cancellation
+> refuses it. A missing, conflicting, corrupt, legacy (pre-v26) or ambiguous
+> permission proves nothing and is never backfilled from an absent attempt row
+> or an empty cgroup. Unregistered boots keep the existing no-launch receipt
+> (`NeverLaunched`). In each locked case the service refuses and writes
+> nothing, and the permission, run, allocation and charge stay as evidence.
+> There is no supported forced clearance. The operator stops the run, keeps the
+> evidence and gets a separately reviewed recovery plan
+> ([operator evidence](../linux-test-operator-evidence.md#cancelled-start-and-locked-cases)).
+>
+> **Unchanged.** Restart rules, privileges, the actor trust boundary, the
+> release latch, P1, and worker and transport exclusion for reserved attempts
+> are unchanged. Residue such as a preparation's empty leaf is not removed by
+> cancellation. Any failed check aborts its transaction with nothing committed.
+> Settlement deletes the scope's permissions with its run. An existing
+> database migrates to v26 with an empty table, so boots it registered earlier
+> stay quarantined. An unknown future schema version still refuses to open.
 
 ## Preparation runner
 

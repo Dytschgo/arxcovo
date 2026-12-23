@@ -14,7 +14,8 @@
 //!
 //! The actor's replies are dispositions, never evidence: readiness returns the raw `HelloAck`
 //! frame, which the service verifies with its own challenge and its own ledger's running
-//! record; a release is minted only when the service's ledger holds the boot's record closed;
+//! record; a release is minted only when the service's ledger holds the boot's record closed
+//! or itself cancelled the boot's unused reservation permission (ADR 0096 addition);
 //! storage settles only through the service's own storage custody. Guest link loss is polled
 //! over the control lane and drops the service-side readiness sender while the actor lives.
 #![forbid(unsafe_code)]
@@ -166,36 +167,49 @@ fn budget(by: TokioInstant) -> u64 {
     u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
 }
 
-type Starts = Arc<Mutex<HashMap<BootIdentity, usize>>>;
+/// Longest slice of a release budget the local cancellation may use before the actor path.
+const LOCAL_CANCEL: Duration = Duration::from_millis(250);
 
-/// One outstanding Start transfer of a boot, held from grant issuance until the actor's Start
-/// request returns (it moves into the blocking request, so a dropped caller keeps it until the
-/// actor answers). Recovery never cancels a boot's permission while one is held.
+/// Per boot: Start transfers still inside their blocking request, and whether release sealed
+/// the boot against new ones.
+#[derive(Default)]
+struct StartEntry {
+    held: usize,
+    sealed: bool,
+}
+
+type Starts = Arc<Mutex<HashMap<BootIdentity, StartEntry>>>;
+
+/// One outstanding Start transfer of a boot, held from before grant issuance until the actor's
+/// Start request returns (it moves into the blocking request, so a dropped caller keeps it
+/// until the actor answers). Recovery never cancels a boot's permission while one is held.
 struct StartHold {
     starts: Starts,
     boot: BootIdentity,
 }
 
 impl StartHold {
-    fn take(starts: &Starts, boot: BootIdentity) -> Self {
-        *starts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(boot)
-            .or_default() += 1;
-        Self {
+    /// `None` once release sealed the boot: no new grant, transfer or readiness follows.
+    fn take(starts: &Starts, boot: BootIdentity) -> Option<Self> {
+        let mut map = starts.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(boot).or_default();
+        if entry.sealed {
+            return None;
+        }
+        entry.held += 1;
+        Some(Self {
             starts: Arc::clone(starts),
             boot,
-        }
+        })
     }
 }
 
 impl Drop for StartHold {
     fn drop(&mut self) {
         let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = starts.get_mut(&self.boot) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
+        if let Some(entry) = starts.get_mut(&self.boot) {
+            entry.held = entry.held.saturating_sub(1);
+            if entry.held == 0 && !entry.sealed {
                 starts.remove(&self.boot);
             }
         }
@@ -335,11 +349,24 @@ impl ActorBackendProxy {
         issued.map(|g| g.to_vec())
     }
 
+    /// Durable release evidence exists: the database now fences the boot, so its seal can go.
     fn forget(&self, boot: &BootIdentity) {
         self.live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(boot);
+        let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        if starts.get(boot).is_some_and(|entry| entry.held == 0) {
+            starts.remove(boot);
+        }
+    }
+
+    /// Seals `boot` against new Start transfers; `true` while one is still outstanding.
+    fn seal(&self, boot: BootIdentity) -> bool {
+        let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = starts.entry(boot).or_default();
+        entry.sealed = true;
+        entry.held > 0
     }
 
     /// The service-side sender drops on actor loss, release, session failure, or loss of the
@@ -377,12 +404,23 @@ impl ActorBackendProxy {
         }
     }
 
+    /// Seals the boot, then tries the service's own ledger first: an unused boot is released by
+    /// cancelling its permission, with no dependency on the actor answering. While a Start
+    /// transfer is still outstanding nothing is released (unconfirmed; the drain or the next
+    /// sweep retries). A reserved boot takes the unchanged actor path, whose evidence needs both
+    /// the actor's `Released` and the ledger's closed record.
     async fn release(
         &self,
         boot: BootIdentity,
         force: bool,
         by: TokioInstant,
     ) -> Option<ReleaseEvidence> {
+        if self.seal(boot) {
+            return None;
+        }
+        if let Some(ev) = self.cancel_unreserved(boot, by).await {
+            return Some(ev);
+        }
         let budget_ms = budget(by);
         let call = GuestCall::Release {
             boot,
@@ -396,18 +434,16 @@ impl ActorBackendProxy {
                 Duration::from_millis(budget_ms),
             )
             .await;
-        if matches!(reply, Some(GuestReply::Released))
-            && let Some(ev) = self.released(boot)
-        {
-            return Some(ev);
+        if matches!(reply, Some(GuestReply::Released)) {
+            return self.released(boot);
         }
-        self.cancel_unreserved(boot, by).await
+        None
     }
 
-    /// A registered boot whose reservation never committed (refused before the attempt row,
-    /// or the actor died) is released only by cancelling its unused permission in the
-    /// service's own ledger; the actor's reply is not consulted. Never while a Start transfer
-    /// of the boot is outstanding here; a reservation racing this loses in the database.
+    /// A registered boot whose reservation never committed is released only by cancelling its
+    /// unused permission in the service's own ledger, in a bounded slice of the budget on a
+    /// blocking thread independent of the actor. A commit after that slice is refused by the
+    /// ledger's own deadline guard, and a later sweep re-reads the durable state.
     async fn cancel_unreserved(
         &self,
         boot: BootIdentity,
@@ -415,19 +451,10 @@ impl ActorBackendProxy {
     ) -> Option<ReleaseEvidence> {
         self.storage.get()?;
         let ledger = Arc::clone(&self.journal.get()?.1);
-        let outstanding = self
-            .starts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&boot);
-        if outstanding {
-            return None;
-        }
-        let cutoff = std::time::Instant::now() + by.saturating_duration_since(TokioInstant::now());
-        let cancelled =
-            tokio::task::spawn_blocking(move || ledger.cancel_unreserved(&boot, cutoff))
-                .await
-                .ok()?;
+        let slice = LOCAL_CANCEL.min(by.saturating_duration_since(TokioInstant::now()) / 2);
+        let cutoff = std::time::Instant::now() + slice;
+        let local = tokio::task::spawn_blocking(move || ledger.cancel_unreserved(&boot, cutoff));
+        let cancelled = tokio::time::timeout(slice, local).await.ok()?.ok()?;
         let ev = ReleaseEvidence::verified(boot, cancelled, cancelled)?;
         self.forget(&boot);
         Some(ev)
@@ -447,7 +474,9 @@ impl LiveBackendPort for ActorBackendProxy {
         fence: DeliveryGuard,
     ) -> BoxFuture<'_, Guarded<Option<LiveBoot>>> {
         Box::pin(async move {
-            let hold = StartHold::take(&self.starts, boot);
+            let Some(hold) = StartHold::take(&self.starts, boot) else {
+                return Guarded::Refused;
+            };
             let Some(grant) = self.grant(&fence, boot, by, KIND_START) else {
                 return Guarded::Refused;
             };

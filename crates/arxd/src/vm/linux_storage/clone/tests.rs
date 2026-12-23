@@ -1578,6 +1578,16 @@ fn start_prepared(
 ) -> BootEpoch {
     let worker = admit_run_action(controller, vm, Operation::Start, nonce);
     let boot = register_fixture_boot(controller, session, &worker, nonce);
+    controller
+        .compose_store()
+        .transact(|db| {
+            crate::store::vm::linux_test::start_permit::settle_for_fixture(
+                db,
+                boot.request.boot,
+                true,
+            )
+        })
+        .unwrap();
     assert_eq!(
         controller.finish(&worker, Completion::Succeeded).unwrap(),
         Status::Succeeded
@@ -1882,6 +1892,16 @@ fn check_start_restart(previous_stop: bool, registered: bool) {
             boot: Some(boot),
         };
         assert!(session.settle_boot_release(owner).is_err());
+        // The closed attempt the custody proof stands for reserved the permission first.
+        store
+            .transact(|db| {
+                crate::store::vm::linux_test::start_permit::settle_for_fixture(
+                    db,
+                    boot.request.boot,
+                    true,
+                )
+            })
+            .unwrap();
         custody.released_boot.set(Some(boot));
         session.settle_boot_release(owner).unwrap();
         assert_eq!(

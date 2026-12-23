@@ -222,6 +222,7 @@ impl VmStore {
         );
         apply_migrations(&tx, version)?;
         installed_linux::verify_v22_schema(&tx)?;
+        linux_test::start_permit::verify_schema(&tx)?;
         linux_test::qualification::check_reopen(&tx)?;
         pre_recover(&tx, now)?;
         recover(&tx, now)?;

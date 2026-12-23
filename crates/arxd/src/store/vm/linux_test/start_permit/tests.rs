@@ -27,6 +27,9 @@ const BINDING: [u8; 32] = [0x23; 32];
 const INSTALLATION: Id = [0x24; 16];
 const OWNER_UID: u32 = 1002;
 
+/// A tamper of a registered boot's facts and the statement that undoes it (empty: none).
+type Conflict = (fn(&Fx, BootEpoch), &'static str);
+
 struct Fx {
     dir: tempfile::TempDir,
     store: Option<VmStore>,
@@ -137,9 +140,6 @@ impl Fx {
                         PRINCIPAL
                     ],
                 )?;
-                db.execute_batch(
-                    "CREATE TABLE linux_test_guest_attempt_v1 (boot_id BLOB, operation_id BLOB)",
-                )?;
                 Ok(())
             })
             .unwrap();
@@ -248,8 +248,14 @@ impl Fx {
     fn reserve(&self, boot: BootEpoch) -> bool {
         let run = self.run(boot);
         self.store()
-            .transact(|db| reserve(db, &run, INSTALLATION))
-            .unwrap()
+            .transact(|db| reserve(db, &run, INSTALLATION, &writer(1)))
+            .is_ok()
+    }
+
+    fn attempt(&self, boot: Id, operation: Id) {
+        self.store()
+            .transact(|db| Ok(attempt(db, boot, operation)?))
+            .unwrap();
     }
 
     fn cancelled(&self, boot: BootEpoch) -> bool {
@@ -279,6 +285,16 @@ fn state(db: &Connection, boot: BootEpoch) -> anyhow::Result<Option<i64>> {
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// A canonical guest attempt naming `boot` and `operation`, in another installation.
+fn attempt(db: &Connection, boot: Id, operation: Id) -> rusqlite::Result<usize> {
+    db.execute(
+        "INSERT INTO linux_test_guest_attempt_v1 (schema_version,installation,principal,vm_id,
+         generation,boot_id,operation_id,boot_nonce,revision,phase,active_slot,disposition,record)
+         VALUES (1,?1,'p',?2,?2,?3,?4,?2,1,0,1,0,X'7B7D')",
+        params![[0x5eu8; 16], [0x5fu8; 16], boot, operation],
+    )
 }
 
 fn writer(epoch: i64) -> CurrentWriter {
@@ -387,13 +403,13 @@ fn cancel_and_reserve_are_mutually_exclusive() {
         let first = if cancel_first {
             cancel(&tx, &target, &writer(1)).is_ok()
         } else {
-            reserve(&tx, &run, INSTALLATION).unwrap()
+            reserve(&tx, &run, INSTALLATION, &writer(1)).is_ok()
         };
         assert!(first);
         // The store's own connection cannot start its transaction while the other holds it.
         let blocked = if cancel_first {
             fx.store()
-                .transact(|db| reserve(db, &run, INSTALLATION))
+                .transact(|db| reserve(db, &run, INSTALLATION, &writer(1)))
                 .is_err()
         } else {
             fx.cancel(boot).is_err()
@@ -427,7 +443,7 @@ fn cancel_and_reserve_are_mutually_exclusive() {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
             let won = if reserving {
-                reserve(&tx, &run, INSTALLATION).unwrap()
+                reserve(&tx, &run, INSTALLATION, &writer(1)).is_ok()
             } else {
                 cancel(&tx, &target, &writer(1)).is_ok()
             };
@@ -484,11 +500,8 @@ fn reservation_commit_lost_reply_never_cancels() {
     let (run, operation, id) = (fx.run(boot), boot.request.operation, boot.request.boot);
     fx.store()
         .transact(|db| {
-            anyhow::ensure!(reserve(db, &run, INSTALLATION)?);
-            db.execute(
-                "INSERT INTO linux_test_guest_attempt_v1 (boot_id,operation_id) VALUES (?1,?2)",
-                params![id, operation],
-            )?;
+            reserve(db, &run, INSTALLATION, &writer(1))?;
+            attempt(db, id, operation)?;
             Ok(())
         })
         .unwrap();
@@ -504,34 +517,37 @@ fn reservation_commit_lost_reply_never_cancels() {
     assert_eq!(fx.state(boot), Some(2));
 }
 
+/// Quarantined: the daemon crashed after the Start receipt, before any reservation. A failed
+/// reservation transaction spends nothing, and reopening the store writes nothing: the pending
+/// permit, its unreleased run and the prepared allocation stay exactly as evidence. Service
+/// startup has no cancellation route for it (ADR 0096 addition).
 #[test]
-fn accepted_start_crash_before_reserve_recovers_once() {
+fn accepted_start_crash_before_reserve_keeps_its_pending_permit() {
     let mut fx = Fx::new();
     let boot = fx.register(0x60);
-    // A reservation transaction that fails before its commit (refusal, deadline, crash) spends
-    // nothing: the permission is still pending after the restart.
     let run = fx.run(boot);
     let failed: anyhow::Result<()> = fx.store().transact(|db| {
-        anyhow::ensure!(reserve(db, &run, INSTALLATION)?);
+        reserve(db, &run, INSTALLATION, &writer(1))?;
         anyhow::bail!("injected crash before the attempt commit")
     });
     assert!(failed.is_err());
-    fx.crash_and_reopen();
-    assert_eq!(fx.state(boot), Some(1));
-    let first = fx.cancel(boot).unwrap();
-    fx.crash_and_reopen();
-    assert_eq!(
-        fx.cancel(boot).unwrap(),
-        first,
-        "the same proof after reopen"
-    );
-    fx.crash_and_reopen();
-    assert!(fx.cancelled(boot));
-    assert!(!fx.reserve(boot), "no second launch");
+    for _ in 0..2 {
+        fx.crash_and_reopen();
+        assert_eq!(fx.state(boot), Some(1));
+        assert!(!fx.cancelled(boot));
+        let scope = fx.scope;
+        let run = fx
+            .store()
+            .read_only(|db| current_boot_with_release(db, scope))
+            .unwrap();
+        assert_eq!(run, Some((boot, None)), "the run stays unreleased");
+    }
 }
 
+/// A cancellation either commits whole or not at all; once committed it survives a crash
+/// before F-1 projects it, and replays the identical proof.
 #[test]
-fn cancel_commit_crash_before_projection_recovers_once() {
+fn cancel_commit_crash_before_projection_keeps_its_proof() {
     let mut fx = Fx::new();
     let boot = fx.register(0x60);
     // A crash inside the cancellation transaction cancels nothing.
@@ -561,13 +577,27 @@ fn cancel_commit_crash_before_projection_recovers_once() {
     assert_eq!(run, Some((boot, Some(boot.request.activity))));
 }
 
+/// Store history only (no restart rule is exercised here): an outstanding pending permit is
+/// never deleted to make room, a refused restart rolls back to its terminal predecessor, and
+/// history keeps one terminal predecessor.
 #[test]
-fn cancelled_restart_preserves_prior_release() {
+fn restart_history_keeps_one_terminal_predecessor() {
     let fx = Fx::new();
     let (prep, scope) = (fx.prep, fx.scope);
     let first = fx.register(0x60);
-    fx.cancel(first).unwrap();
-    // Recovery after restart releases the cancelled boot under its own activity.
+    fx.store()
+        .transact(|db| record_release(db, scope, first, first.request.activity))
+        .unwrap();
+    let next = fx.start(0x70);
+    let pending = fx
+        .store()
+        .transact(|db| record_restart(db, prep, scope, first, next));
+    assert!(pending.is_err(), "a pending permit is never deleted");
+    assert_eq!(fx.state(first), Some(1));
+
+    let fx = Fx::new();
+    let first = fx.register(0x60);
+    assert!(fx.reserve(first));
     fx.store()
         .transact(|db| record_release(db, scope, first, first.request.activity))
         .unwrap();
@@ -577,15 +607,14 @@ fn cancelled_restart_preserves_prior_release() {
         .transact(|db| record_restart(db, prep, scope, first, next))
         .unwrap();
     assert_eq!(second.epoch, first.epoch + 1);
-    assert_eq!((fx.state(first), fx.state(second)), (Some(3), Some(1)));
-    // Confirmed non-delivery rolls the restart back: the prior release and its proof survive,
-    // the tentative permit is gone.
+    assert_eq!((fx.state(first), fx.state(second)), (Some(2), Some(1)));
+    // Confirmed non-delivery rolls the restart back: the prior release survives and the
+    // tentative permit is gone.
     let prior = Some((first, first.request.activity));
     fx.store()
         .transact(|db| rollback_unstarted_boot(db, scope, prior, second))
         .unwrap();
-    assert_eq!(fx.state(second), None);
-    assert!(fx.cancelled(first));
+    assert_eq!((fx.state(first), fx.state(second)), (Some(2), None));
     let run = fx
         .store()
         .read_only(|db| current_boot_with_release(db, scope))
@@ -654,37 +683,33 @@ fn missing_or_conflicting_permission_stays_quarantined() {
     assert!(!fx.reserve(stale));
     assert_eq!(fx.state(boot), Some(1));
 
-    // An attempt naming the boot or its operation, a changed run row, an unprepared
-    // allocation or an installed-VM row on an anchored boot: all refuse.
-    let (id, operation) = (boot.request.boot, boot.request.operation);
-    let conflicts: [(&str, &str); 4] = [
+    // An attempt naming the boot or its operation (in any installation), a changed run row or
+    // an unprepared allocation: all refuse and change nothing.
+    let conflicts: [Conflict; 4] = [
         (
-            "INSERT INTO linux_test_guest_attempt_v1 (boot_id,operation_id)
-             SELECT ?1,NULL WHERE ?2 IS NOT NULL",
+            |fx, b| fx.attempt(b.request.boot, [0x5d; 16]),
             "DELETE FROM linux_test_guest_attempt_v1",
         ),
         (
-            "INSERT INTO linux_test_guest_attempt_v1 (boot_id,operation_id)
-             SELECT NULL,?2 WHERE ?1 IS NOT NULL",
+            |fx, b| fx.attempt([0x5d; 16], b.request.operation),
             "DELETE FROM linux_test_guest_attempt_v1",
         ),
         (
-            "UPDATE linux_test_run_v1 SET transport=X'00000000000000000000000000000001' WHERE ?1 IS NOT ?2",
+            |fx, _| {
+                fx.sql("UPDATE linux_test_run_v1 SET transport=X'00000000000000000000000000000001'")
+            },
             "",
         ),
         (
-            "UPDATE linux_test_allocation_v1 SET state='preparing' WHERE ?1 IS NOT ?2",
+            |fx, _| fx.sql("UPDATE linux_test_allocation_v1 SET state='preparing'"),
             "UPDATE linux_test_allocation_v1 SET state='prepared'",
         ),
     ];
     for (conflict, undo) in conflicts {
         let fx = Fx::new();
         let boot = fx.register(0x60);
-        assert_eq!((boot.request.boot, boot.request.operation), (id, operation));
-        fx.store()
-            .transact(|db| Ok(db.execute(conflict, params![id, operation])?))
-            .unwrap();
-        assert!(fx.cancel(boot).is_err(), "{conflict}");
+        conflict(&fx, boot);
+        assert!(fx.cancel(boot).is_err(), "{undo}");
         assert_eq!(fx.state(boot), Some(1));
         if !undo.is_empty() {
             fx.sql(undo);
@@ -692,18 +717,12 @@ fn missing_or_conflicting_permission_stays_quarantined() {
         }
     }
 
-    // A cancelled permit that a later attempt contradicts is no release proof.
+    // A cancelled permit that a later attempt contradicts is no release proof, and never falls
+    // through to another proof.
     let fx = Fx::new();
     let boot = fx.register(0x60);
     fx.cancel(boot).unwrap();
-    fx.store()
-        .transact(|db| {
-            Ok(db.execute(
-                "INSERT INTO linux_test_guest_attempt_v1 (boot_id,operation_id) VALUES (?1,?2)",
-                params![boot.request.boot, boot.request.operation],
-            )?)
-        })
-        .unwrap();
+    fx.attempt(boot.request.boot, boot.request.operation);
     let (scope, prep) = (fx.scope, fx.prep);
     assert!(
         fx.store()
@@ -713,47 +732,85 @@ fn missing_or_conflicting_permission_stays_quarantined() {
     assert!(fx.cancel(boot).is_err());
 }
 
+/// Quarantined: a pending permit from another host boot. Fixture-only: the writer row is
+/// rewritten to stand in for a successor boot's writer; no recovery path does that. Neither a
+/// newer epoch nor the same epoch cancels or spends it, and it stays pending as evidence. On
+/// the same host boot a stale (older) grant or another binding never cancels either.
 #[test]
-fn prior_boot_cancellation_requires_writer_reconciliation() {
-    let set_writer = |fx: &Fx, journal: [u8; 32], host: Id, epoch: i64| {
+fn host_reboot_pending_permit_stays_quarantined() {
+    let set_writer = |fx: &Fx, host: Id, binding: [u8; 32], epoch: i64| {
+        let q = "UPDATE linux_test_writer_v1 SET boot_id=?1,binding=?2,epoch=?3";
         fx.store()
-            .transact(|db| {
-                Ok(db.execute(
-                    "UPDATE linux_test_writer_v1 SET journal=?1,boot_id=?2,epoch=?3",
-                    params![journal, host, epoch],
-                )?)
-            })
+            .transact(|db| Ok(db.execute(q, params![host, binding, epoch])?))
             .unwrap();
     };
-    let rebooted: Id = [0x77; 16];
-    // A changed host boot under the same writer epoch is not reconciled.
     let mut fx = Fx::new();
     let boot = fx.register(0x60);
-    set_writer(&fx, JOURNAL, rebooted, 1);
-    fx.crash_and_reopen();
-    assert!(fx.cancel_with(boot, writer(1)).is_err());
-    // Another journal, or a caller whose writer is not the store's, never cancels.
-    set_writer(&fx, [0x29; 32], rebooted, 2);
-    assert!(fx.cancel_with(boot, writer(2)).is_err());
-    set_writer(&fx, JOURNAL, rebooted, 2);
-    assert!(fx.cancel_with(boot, writer(1)).is_err());
-    let mut other = writer(2);
-    other.binding[0] ^= 1;
-    assert!(fx.cancel_with(boot, other).is_err());
-    assert_eq!(fx.state(boot), Some(1));
-    // The reconciled writer on the new boot (same journal, newer epoch) cancels exactly once.
-    let proof = fx.cancel_with(boot, writer(2)).unwrap();
-    assert_eq!(proof.boot, boot);
-    fx.crash_and_reopen();
-    assert_eq!(fx.cancel_with(boot, writer(2)).unwrap(), proof);
+    for epoch in [1, 2] {
+        set_writer(&fx, [0x77; 16], BINDING, epoch);
+        fx.crash_and_reopen();
+        assert!(fx.cancel_with(boot, writer(epoch)).is_err());
+    }
+    assert!(!fx.reserve(boot));
+    assert_eq!((fx.state(boot), fx.cancelled(boot)), (Some(1), false));
 
-    // On the same host boot, a restarted daemon's newer writer epoch is enough; an older one
-    // (a stale grant) is not.
     let fx = Fx::new();
     let boot = fx.register(0x60);
-    set_writer(&fx, JOURNAL, HOST_BOOT, 3);
-    assert!(fx.cancel_with(boot, writer(2)).is_err());
-    assert!(fx.cancel_with(boot, writer(3)).is_ok());
+    set_writer(&fx, HOST_BOOT, BINDING, 3);
+    assert!(fx.cancel_with(boot, writer(2)).is_err(), "stale grant");
+    let mut other = writer(3);
+    other.binding[0] ^= 1;
+    set_writer(&fx, HOST_BOOT, other.binding, 3);
+    assert!(fx.cancel_with(boot, other).is_err(), "another binding");
+    set_writer(&fx, HOST_BOOT, BINDING, 3);
+    assert!(
+        fx.cancel_with(boot, writer(3)).is_ok(),
+        "same writer lineage"
+    );
+}
+
+/// Altered schema objects, lost attempt history and changed bindings all refuse.
+#[test]
+fn schema_binding_and_history_tamper() {
+    // The permit table's trigger or index changed underneath: the store refuses to open.
+    for edit in [
+        "DROP TRIGGER linux_test_start_permit_single_use",
+        "DROP INDEX linux_test_start_permit_pending;
+         CREATE UNIQUE INDEX linux_test_start_permit_pending ON linux_test_start_permit_v1 (scope_id)",
+    ] {
+        let mut fx = Fx::new();
+        fx.sql(edit);
+        drop(fx.store.take());
+        assert!(VmStore::open(fx.dir.path(), NOW).is_err(), "{edit}");
+    }
+    // Lost or altered attempt history refuses every use and is never recreated.
+    for edit in [
+        "DROP TABLE linux_test_guest_attempt_v1",
+        "DROP TABLE linux_test_guest_attempt_v1;
+         CREATE TABLE linux_test_guest_attempt_v1 (boot_id BLOB, operation_id BLOB)",
+    ] {
+        let fx = Fx::new();
+        let boot = fx.register(0x60);
+        fx.sql(edit);
+        assert!(fx.cancel(boot).is_err(), "{edit}");
+        assert!(!fx.reserve(boot));
+        assert!(
+            fx.store()
+                .transact(|db| super::ensure_attempt_table(db))
+                .is_err()
+        );
+        assert_eq!(fx.state(boot), Some(1));
+    }
+    // A re-enrolled owner with the same uid/gid (new credential incarnation) never cancels.
+    let fx = Fx::installed();
+    let boot = fx.register(0x60);
+    fx.sql(
+        "UPDATE installed_linux_enrollments SET credential_incarnation=2;
+         UPDATE installed_linux_vms SET credential_incarnation=2",
+    );
+    assert!(fx.cancel(boot).is_err());
+    assert!(!fx.reserve(boot));
+    assert_eq!(fx.state(boot), Some(1));
 }
 
 #[test]

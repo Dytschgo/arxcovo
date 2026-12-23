@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::vm::linux_test_admission::native::{ledger::GuestLedger, tests::close_unlaunched};
 
 /// How the actor answers the service's release request for a boot it never reserved.
 #[derive(Clone, Copy)]
@@ -17,12 +18,14 @@ enum Refusing {
     Malformed,
     /// The actor claims a release, but the service ledger holds no record for the boot.
     ClaimsReleased,
+    /// The actor's Release never returns: calling it at all fails the test.
+    NeverReleases,
 }
 
 impl ActorRpc for Refusing {
     fn call(
         &self,
-        _: Verb,
+        verb: Verb,
         _: Scope,
         _: Vec<u8>,
         _: Duration,
@@ -33,6 +36,7 @@ impl ActorRpc for Refusing {
             Self::WrongVerb => Ok((Verb::Observation, b"\"Released\"".to_vec())),
             Self::Malformed => Ok((Verb::Status, b"{".to_vec())),
             Self::ClaimsReleased => Ok((Verb::Status, b"\"Released\"".to_vec())),
+            Self::NeverReleases => panic!("{verb:?} reached the actor for an unused boot"),
         }
     }
     fn control(
@@ -108,6 +112,41 @@ fn prepare_refusal_releases_exact_registered_boot() {
         );
         assert!(!fx.charged());
     }
+}
+
+/// The service releases an unused boot from its own ledger first: an actor whose Release would
+/// never return is never even asked.
+#[test]
+fn release_rpc_never_returns() {
+    let (fx, rt) = (Fx::new(0x4b), runtime());
+    let (p, boot) = (
+        refusing_proxy(&fx, Refusing::NeverReleases),
+        fx.req.query.boot,
+    );
+    let ev = rt.block_on(p.force_reap(boot, TokioInstant::now() + Duration::from_secs(2)));
+    assert_eq!(ev.map(ReleaseEvidence::boot), Some(boot));
+    assert!(matches!(fx.reserve(vec![fx.leaf()]), JournalReply::Refused));
+    assert!(!fx.charged());
+}
+
+/// Control: an ordinary attempt that reserved and closed still releases only through the
+/// actor's `Released` and the ledger's closed record; the local path never cancels it.
+#[test]
+fn ordinary_clean_stop_control() {
+    let (fx, rt) = (Fx::new(0x4c), runtime());
+    let boot = fx.req.query.boot;
+    let rec = record(fx.reserve(vec![fx.leaf()]));
+    let ledger = GuestLedger::open_private(&fx.store).unwrap();
+    close_unlaunched(&ledger, &fx.auth, rec, None);
+    assert!(!fx.server.cancel_unreserved(&boot, later()));
+    let silent = refusing_proxy(&fx, Refusing::Transport);
+    assert!(recover(&rt, &silent, boot).is_none(), "no actor release");
+    let p = refusing_proxy(&fx, Refusing::ClaimsReleased);
+    assert_eq!(
+        recover(&rt, &p, boot).map(ReleaseEvidence::boot),
+        Some(boot)
+    );
+    assert!(!fx.server.cancel_unreserved(&boot, later()));
 }
 
 /// The reservation committed (attempt row and spent permit), then its reply was lost and the
@@ -196,4 +235,34 @@ fn missing_or_conflicting_permission_stays_quarantined() {
     seed_writer(&fx.store, 2, [0xbb; 32]);
     assert!(recover(&rt, &p, fx.req.query.boot).is_none());
     assert!(!fx.server.cancel_unreserved(&fx.req.query.boot, later()));
+}
+
+/// Quarantined: a pending permit registered on another host boot. Fixture-only: the writer row
+/// is rewritten to stand in for the successor boot's writer; that is not a recovery path. The
+/// service refuses, writes nothing and the permit, run and allocation stay as evidence.
+#[test]
+fn host_reboot_pending_permit_stays_quarantined() {
+    let (fx, rt) = (Fx::new(0x4d), runtime());
+    let boot = fx.req.query.boot;
+    fx.store
+        .transact(
+            |db| Ok(db.execute("UPDATE linux_test_writer_v1 SET boot_id=?1", [[0x77u8; 16]])?),
+        )
+        .unwrap();
+    let p = refusing_proxy(&fx, Refusing::ClaimsReleased);
+    for _ in 0..2 {
+        assert!(recover(&rt, &p, boot).is_none());
+    }
+    let state: i64 = fx
+        .store
+        .read_only(|db| {
+            Ok(
+                db.query_row("SELECT state FROM linux_test_start_permit_v1", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(state, 1, "the pending permit is kept as evidence");
+    assert!(!fx.charged());
 }

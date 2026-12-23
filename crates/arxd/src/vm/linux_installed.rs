@@ -31,6 +31,8 @@ pub(crate) use guest::{ActorBackendProxy, GrantIssuer, StorageSettlement};
 #[cfg(test)]
 pub(crate) use guest::{UnissuedGrants, UnsettledStorage};
 pub(in crate::vm) use journal::WriterGrants;
+#[cfg(test)]
+pub(crate) use journal::composed_server;
 pub(crate) use journal::{
     Export, GuestInputs, GuestProfile, LedgerView, LiveAuthorization, ServiceLedger,
     open_server as guest_journal_server, run_publisher,

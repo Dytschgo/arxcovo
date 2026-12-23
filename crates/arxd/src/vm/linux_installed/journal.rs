@@ -355,6 +355,60 @@ impl WriterGrants for FixedGrant {
     }
 }
 
+/// A composed test's writer grant: the store's own current writer row, re-read at every use.
+#[cfg(test)]
+struct StoreGrant(Arc<VmStore>);
+
+#[cfg(test)]
+impl WriterGrants for StoreGrant {
+    fn current(&self) -> AdmitResult<StorageWriterGrant> {
+        self.0
+            .read_only(|db| {
+                Ok(db.query_row(
+                    "SELECT binding,epoch FROM linux_test_writer_v1 WHERE singleton=1",
+                    [],
+                    |r| {
+                        Ok(StorageWriterGrant {
+                            binding: r.get(0)?,
+                            epoch: r.get(1)?,
+                        })
+                    },
+                )?)
+            })
+            .map_err(|_| Refusal::Binding)
+    }
+}
+
+/// Composed route tests: the service's own journal server and ledger over `store`'s guest
+/// journal, for an attested owner with `(uid, gid)` and the store's current writer.
+#[cfg(test)]
+pub(crate) fn composed_server(
+    store: Arc<VmStore>,
+    (uid, gid): (u32, u32),
+) -> anyhow::Result<(Arc<dyn JournalServer>, Arc<dyn LedgerView>)> {
+    use crate::vm::linux_test_admission::{
+        native::tests::make_authority, owner_custody::fixtures::attest_scope,
+    };
+    let mut id = make_authority(1, [1; 32]).scope.identity();
+    (id.owner.uid, id.owner.primary_gid) = (uid, gid);
+    let scope = attest_scope(&id, &id).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let journal = LocalGuestJournal::new(store.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let ledger = ServiceLedger::with_grants(
+        Arc::new(journal),
+        &scope,
+        Arc::new(StoreGrant(store)),
+        Arc::new(AlwaysLive),
+    );
+    let leaves = Arc::new(LeafRegistry::new(std::process::id()));
+    let server = Arc::new(GuestJournalServer::new(
+        ledger,
+        leaves,
+        id.actor.id,
+        id.boot,
+    ));
+    Ok((server.clone(), server))
+}
+
 impl ServiceLedger {
     /// P3 (ADR 0100 Decision 2 and 3): the B2 service witness of the accepted `session`, then
     /// the matching nonzero P1 writer epoch, and only then the custody's writer grants and

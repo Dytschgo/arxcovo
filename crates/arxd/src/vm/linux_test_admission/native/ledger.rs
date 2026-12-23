@@ -24,29 +24,6 @@ use crate::{
 const MAX_EVIDENCE: usize = 512;
 const MAX_RECORD_BYTES: usize = 4096;
 
-const CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS linux_test_guest_attempt_v1 (
-    schema_version INTEGER NOT NULL CHECK (schema_version=1),
-    installation BLOB NOT NULL CHECK (length(installation)=16 AND installation<>zeroblob(16)),
-    principal TEXT NOT NULL CHECK (length(principal) BETWEEN 1 AND 256),
-    vm_id BLOB NOT NULL CHECK (length(vm_id)=16 AND vm_id<>zeroblob(16)),
-    generation BLOB NOT NULL CHECK (length(generation)=16 AND generation<>zeroblob(16)),
-    boot_id BLOB NOT NULL CHECK (length(boot_id)=16 AND boot_id<>zeroblob(16)),
-    operation_id BLOB NOT NULL CHECK (length(operation_id)=16 AND operation_id<>zeroblob(16)),
-    boot_nonce BLOB NOT NULL CHECK (length(boot_nonce)=16 AND boot_nonce<>zeroblob(16)),
-    revision INTEGER NOT NULL CHECK (revision>=1),
-    phase INTEGER NOT NULL CHECK (phase BETWEEN 0 AND 15),
-    active_slot INTEGER CHECK (active_slot IS NULL OR active_slot=1),
-    disposition INTEGER NOT NULL CHECK (disposition BETWEEN 0 AND 3),
-    sticky_charge INTEGER NOT NULL DEFAULT 0 CHECK (sticky_charge IN (0,1)),
-    foreign_present INTEGER NOT NULL DEFAULT 0 CHECK (foreign_present IN (0,1)),
-    record BLOB NOT NULL CHECK (length(record) BETWEEN 2 AND 4096),
-    UNIQUE (installation,operation_id), UNIQUE (installation,vm_id,generation,boot_id),
-    UNIQUE (installation,boot_nonce), UNIQUE (installation,active_slot),
-    CHECK (foreign_present=0 OR phase<>13),
-    CHECK ((phase IN (13,14) AND active_slot IS NULL AND sticky_charge=0)
-        OR (phase NOT IN (13,14) AND active_slot=1))
-) STRICT;";
-
 const SELECT_SQL: &str = "SELECT installation,principal,vm_id,generation,boot_id,operation_id,boot_nonce,revision,phase,active_slot,disposition,sticky_charge,foreign_present,record FROM linux_test_guest_attempt_v1";
 
 const ORIGIN_SQL: &str = "SELECT count(*) FROM linux_test_run_v1 r
@@ -106,7 +83,8 @@ impl<'a> GuestLedger<'a> {
             .transact_guarded(
                 |db| {
                     deadline.check()?;
-                    db.execute_batch(CREATE_SQL)?;
+                    // Never recreate a table whose history a permission proves existed.
+                    start_permit::ensure_attempt_table(db)?;
                     let q =
                         "SELECT count(*) FROM linux_test_guest_attempt_v1 WHERE schema_version<>1";
                     let bad: i64 = db.query_row(q, [], |r| r.get(0))?;
@@ -225,13 +203,7 @@ impl<'a> GuestLedger<'a> {
             claim: boot.vm.claim,
             boot: boot.boot_id,
         };
-        let owner = auth.scope.identity().owner;
-        let current = CurrentWriter {
-            owner_uid: owner.uid,
-            owner_gid: owner.primary_gid,
-            binding: auth.storage_writer.binding,
-            epoch: auth.storage_writer.epoch,
-        };
+        let current = current_writer(auth);
         self.store
             .transact_guarded(
                 |db| {
@@ -294,6 +266,18 @@ impl<'a> GuestLedger<'a> {
                 |_| self.deadline.check(),
             )
             .map_err(|_| Refusal::Ledger)?
+    }
+}
+
+/// The permission verifier's view of the service's own authority: the attested owner's
+/// credentials and the current writer grant.
+fn current_writer(auth: &LedgerAuthority) -> CurrentWriter {
+    let owner = auth.scope.identity().owner;
+    CurrentWriter {
+        owner_uid: owner.uid,
+        owner_gid: owner.primary_gid,
+        binding: auth.storage_writer.binding,
+        epoch: auth.storage_writer.epoch,
     }
 }
 
@@ -388,7 +372,7 @@ fn run_reserve(
         generation: req.query.boot.vm.generation,
         claim: req.query.boot.vm.claim,
     };
-    if !start_permit::reserve(db, &run, rec.installation)? {
+    if start_permit::reserve(db, &run, rec.installation, &current_writer(auth)).is_err() {
         return Ok(Err(AdmissionError::Refused(Refusal::Binding)));
     }
     let raw = encode_json(&rec)?;

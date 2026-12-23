@@ -377,11 +377,12 @@ impl ActorRpc for HeldStart {
     }
 }
 
-/// Recovery never cancels a boot's reservation permit while its Start transfer is still
-/// outstanding at the actor; once the actor answered, cancellation is the release, and only
-/// for the exact boot.
+/// Recovery seals the boot and never cancels its reservation permit while its Start transfer
+/// is still outstanding at the actor, even after the caller gave up; a late Start of the sealed
+/// boot refuses before any grant. Once the actor answered, cancellation is the release, and
+/// only for the exact boot.
 #[test]
-fn an_outstanding_start_transfer_drains_before_its_permit_is_cancelled() {
+fn start_rpc_held_then_drains() {
     let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release) = std::sync::mpsc::channel();
     let rpc = Arc::new(HeldStart {
@@ -416,6 +417,14 @@ fn an_outstanding_start_transfer_drains_before_its_permit_is_cancelled() {
             ledger.0.load(Ordering::SeqCst),
             0,
             "no cancellation attempted"
+        );
+        let late: DeliveryGuard = Arc::new(PassFence);
+        assert!(
+            matches!(
+                rt.block_on(p.start_guarded(boot(), by, late)),
+                Guarded::Refused
+            ),
+            "a sealed boot takes no new Start transfer"
         );
         release_tx.send(()).unwrap();
         assert!(matches!(start.join().unwrap(), Guarded::Delivered(None)));

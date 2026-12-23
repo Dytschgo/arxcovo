@@ -2111,6 +2111,31 @@ to the old boot follows it, and refresh stays continuous while the boot runs. Th
 disposition and claims closed or retained. Keep the cleanup receipt separate. Keep
 the publisher running while the boot needs live evidence.
 
+#### Refused Start and locked cases
+
+Under the [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md),
+one case recovers without a card: a Start is refused, or its actor call returns
+an error, before reservation, on the same host boot, with the service running
+and its release active. Record m_start ailed, no guest attempt, no media
+and no child. Do not restart that VM. A second Create answers usy until expiry.
+At expiry, record one confirmed cleanup, one disposal and one discharge. Then a
+fresh Create with a new request key must be admitted.
+
+Every other case stays locked, and no case is recovered after a reboot. There is
+no supported forced clearance. In each case: **stop the run, keep the evidence and
+get a separately reviewed recovery plan.** No agent retry, and no root card clears it.
+
+| Locked case | Evidence to keep |
+| --- | --- |
+| Daemon crash after the Start receipt | Store, permission, run row, allocation, charge |
+| Host reboot (S6-03c or any other) with a Pending permission | The same; do not edit the writer row or the permission |
+| Release withdrawn or actor lost before disposal | Charge, claim and tombstone state |
+| A Start transfer that stays stuck | The boot, which is never released through the stuck transfer |
+
+A reserved attempt, including one whose reservation reply was lost, goes only
+through ordinary attempt reconciliation. See the
+[operator route](linux-test-operator-evidence.md#cancelled-start-and-locked-cases).
+
 ### S6-14 — Teardown and retained custody
 
 - **Purpose:** remove TEST activation, keep what custody requires.
