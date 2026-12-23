@@ -57,6 +57,17 @@ connection means no DNS payload was sent. A control is proven by its exact query
 (12 attempts) have no guest capture, so nothing proves their sends: their silence only supports the result, while a
 TX receipt is decisive FAIL.
 
+## Known limit (accepted by the owner, 2026-12-23)
+
+The [final review](https://github.com/Dytschgo/arxcovo/pull/1116#pullrequestreview-6485387533) of `24a8263ba` **failed** on one point, and the owner accepted that point only. A leak can be
+written as INCONCLUSIVE instead of FAIL when all of this happens in one run: a restricted capture holds a leak; the
+file stays locked through every read at capture stop; and during cleanup the file is readable again but its folder is
+locked, so it cannot be listed. `fence.py` does not keep the file's path, so it never tries to read it directly, and
+later deletes it if the lock clears. The search then counts as incomplete, so this cannot produce PASS.
+
+INCONCLUSIVE therefore never means "no leak found". It never allows the relaxed host-DNS rule to ship, and it never
+allows a rerun without a new owner decision.
+
 ## Privacy
 
 `verdict.json` holds per-attempt results with symbolic addresses (`H`, `R0`), this run's nonces, counts, fixed
