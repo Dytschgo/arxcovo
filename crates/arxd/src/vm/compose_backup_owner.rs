@@ -789,7 +789,10 @@ mod tests {
         let Ok(settled) = leaf.recv() else {
             return join(worker);
         };
-        match done.recv_timeout(Duration::from_secs(20)) {
+        // The refusal needs only a ledger read and one nonblocking open. Keep
+        // the bound well under the mutation harness's 20-second test timeout
+        // so a blocking open fails this test instead of timing out the run.
+        match done.recv_timeout(Duration::from_secs(5)) {
             Err(RecvTimeoutError::Timeout) => {
                 // Release the blocked open so the worker can exit, then fail.
                 let _writer = fs::OpenOptions::new()
