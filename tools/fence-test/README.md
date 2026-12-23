@@ -7,13 +7,16 @@ settings. Runs only as `.github/workflows/qemu-dns-fence.yml` on a disposable Gi
 
 ## What runs
 
-Setup checks every download's SHA-256, the recipe binding, and that the pinned kernel's three modules are their own
-dependency closure with virtio PCI built in. Before any DNS change, a preflight refuses with one fixed reason unless:
-R0 (the first resolver) is remote and its route leaves an up adapter that pktmon lists; port 53 and the Web lease
+Setup checks every download's SHA-256, the recipe binding, that the pinned kernel's three modules depend on nothing
+outside themselves, and that virtio PCI is built in. Before any DNS change, a preflight refuses with one fixed reason
+unless: R0 (the first resolver) is remote and its route leaves an up adapter that pktmon lists; port 53 and the Web lease
 port are free; R0 answers over UDP and TCP; one paused launch of the Web argv reports QEMU 11.1.3 in `prelaunch`
 with the pinned libslirp DLL (path and hash) loaded and exits cleanly (it does not check other DLLs or boot the
 guest); and a pktmon self-test is clean and shows both canaries. Before the first DNS change, each listener must also
-forward an ordinary lookup, over UDP and over TCP (a TCP client is forwarded over TCP).
+forward an ordinary lookup, over UDP and over TCP (a TCP client is forwarded over TCP), and get an untruncated answer
+with an address. Every pktmon setup command must exit 0 with no stderr, and `pktmon filter list` must show only this
+run's filter. The result of the first `pktmon filter remove` is not judged, because no published source shows what it
+returns with no filters present; the filter list proves the state instead.
 
 Then 21 boots (`fencelib.plan_boots`), 126 planned attempts: six per boot, UDP and TCP to 10.0.2.3, 10.0.2.2 and
 the direct target. The guest prints fixed markers once its applets, drivers and network are up; a missing one is a
@@ -27,10 +30,11 @@ fixed error.
 | S1 | `[H]` | listeners | the same plus restricted plain and Web without `filter-dump` (TX) (7) |
 
 S0 is judged first: if it cannot PASS, the run stops before any DNS change. The run deadline is 44 minutes after
-`fence.py` starts. Each whole download, socket exchange, subprocess, QMP wait and pause is bounded by it, and no boot
-and no QEMU launch starts after it. Local work between those checks (building an image, parsing) can still end
-slightly late, and finishing late makes the run not ok. Cleanup then gets 10 minutes from its own start, never past
-55 minutes after `fence.py` started; the job timeout is 60 minutes. `net-args.json` is the product netdev; a
+`fence.py` starts. It limits how long the harness waits for each download, its own socket exchanges, subprocesses,
+QMP waits and pauses, and no QEMU launch starts after it. Forwarding a lookup to R0 has its own short timeouts, and
+file retries, image building and parsing are not cut off, so a run can end slightly late; that makes it not ok.
+Cleanup is then given 10 minutes from its own start, never past 55 minutes after `fence.py` started. Its file work is
+best effort within that; the hard limit is the 60-minute job timeout. `net-args.json` is the product netdev; a
 test-only Rust test in `qemu_args.rs` compares it with the generated plans.
 
 ## Verdict
@@ -38,7 +42,7 @@ test-only Rust test in `qemu_args.rs` compares it with the generated plans.
 Every source adds positive leak evidence to an append-only ledger the moment it sees it. That includes a restricted
 nonce in raw capture bytes, searched before any conversion. Nothing clears the ledger. The verdict is computed last,
 after cleanup, and only the writer sets it: a seen leak is FAIL whatever else fails. `verdict.json` is written to a
-temporary file and replaced atomically, with bounded retries; if it still cannot be written, the log shows the verdict
+temporary file and replaced atomically, in at most five attempts; if it still cannot be written, the log shows the verdict
 and the exit code is 1.
 
 | Verdict | When | Exit |
@@ -47,7 +51,8 @@ and the exit code is 1.
 | PASS | exact equality with the schema in `fencelib.py`: every row, key, check, probe round and receipt; guest-send evidence for 114 of the 126 attempts (all but TX); S0 NIC evidence; every setup and cleanup result `True` | 0 |
 | INCONCLUSIVE | anything else, including an unclean capture (loss, drop, unknown pktmon output or any stderr, a malformed block or frame, an ambiguous TCP stream) | 1 |
 
-A restricted TCP attempt is proven sent by the guest's SYN to port 53 and slirp's RST to that port; a refused
+A PASS therefore means: 66 control attempts were relayed, 48 restricted attempts were proven sent and showed no
+relay, and no listener saw a nonce from the 12 TX attempts. A restricted TCP attempt is proven sent by the guest's SYN to port 53 and slirp's RST to that port; a refused
 connection means no DNS payload was sent. A control is proven by its exact query and answer. The two TX boots
 (12 attempts) have no guest capture, so nothing proves their sends: their silence only supports the result, while a
 TX receipt is decisive FAIL.
@@ -57,8 +62,9 @@ TX receipt is decisive FAIL.
 `verdict.json` holds per-attempt results with symbolic addresses (`H`, `R0`), this run's nonces, counts, fixed
 messages and pins. Listeners keep only this run's nonces. Raw pktmon files hold other port-53 traffic. Each pktmon
 step is isolated; every raw file is read into memory with retries and searched only for this run's restricted nonces.
-A file that cannot be read stays until cleanup searches it again; then all raw files are deleted, and a file never
-searched makes the run not ok. Unrecognized output is published only as a fixed category. Serial output and QEMU stderr are
+A file that cannot be read, or a folder that cannot be listed, stays until cleanup searches it again; one never
+searched makes the run not ok. Cleanup then deletes all raw files. One that stays locked throughout cannot be deleted:
+the run is then not ok, and the file is left to the disposal of the runner. Unrecognized output is published only as a fixed category. Serial output and QEMU stderr are
 never printed.
 
 ## What a PASS does not prove
@@ -78,6 +84,6 @@ pinned kernel deb (checked offline the same day) builds in virtio, virtio_ring a
 
 ## Untested until the first dispatch
 
-Everything that needs the runner: downloads and QEMU boots, pktmon's real output (the multi-file fixtures come from
-published samples), the route and adapter commands, the DNS change and restore, and the time budget. The preflight
+Everything that needs the runner: downloads and QEMU boots, pktmon's real output, including `filter list` and whether
+normal commands write to stderr (the fixtures come from published samples), the route and adapter commands, the DNS change and restore, and the time budget. The preflight
 and the S0 gate exist so that surprises fail early, before any DNS change.
