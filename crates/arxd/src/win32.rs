@@ -6,7 +6,7 @@ pub(crate) use std::process::id as current_process_id;
 
 #[cfg(test)]
 #[path = "win32/event.rs"]
-mod event;
+pub(crate) mod event;
 #[cfg(target_arch = "x86_64")]
 #[path = "win32/launch_acl.rs"]
 pub(crate) mod launch_acl;
@@ -93,7 +93,7 @@ pub(crate) unsafe fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         Err(io::Error::last_os_error())
     } else {
-        // The caller transfers ownership of the valid handle.
+        // SAFETY: the caller transfers a valid handle owned by CloseHandle.
         Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
     }
 }
