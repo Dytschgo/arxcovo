@@ -176,7 +176,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType, SYNCHRONIZE, WriteFile},
     System::{
         JobObjects::{JOBOBJECT_LIMIT_VIOLATION_INFORMATION, JobObjectLimitViolationInformation},
-        Threading::{CreateEventW, GetCurrentProcess, GetProcessHandleCount, OpenEventW},
+        Threading::{GetCurrentProcess, GetProcessHandleCount, OpenEventW},
     },
 };
 struct Handle(HANDLE);
@@ -1338,6 +1338,9 @@ pub(crate) mod tests {
         }
     }
     fn fixture_child_handles() {
+        // SAFETY: the raw slot probes pass numeric handle values to Win32
+        // without dereferencing them. Output slots are writable, only fresh
+        // handles are adopted, and the reference name is NUL-terminated.
         unsafe {
             use windows_sys::Win32::System::Console::*;
             let mut sentinel = std::env::var("ARX_UNIT_HANDLE")
@@ -1381,8 +1384,8 @@ pub(crate) mod tests {
                     if GetHandleInformation(sentinel, &raw mut flags) != 0 {
                         break;
                     }
-                    let event = Handle(CreateEventW(null(), 1, 0, null()));
-                    assert!(!event.0.is_null());
+                    let event = crate::win32::create_event(true, false, false)
+                        .unwrap_or_else(|_| panic!("assertion failed: !event.0.is_null()"));
                     held.push(event);
                 }
                 assert_ne!(
@@ -1616,23 +1619,15 @@ pub(crate) mod tests {
             result.stderr
         );
     }
-    fn sentinel_event(e: &mut Execution) -> Handle {
+    fn sentinel_event(e: &mut Execution) -> OwnedHandle {
         let name = format!("Local\\Arxcovo-test-{:032x}", rand::random::<u128>());
-        let sa = inheritable_attributes();
-        // SAFETY: the attributes and NUL-terminated name are live for the call.
-        let sentinel = unsafe {
-            Handle(CreateEventW(
-                &raw const sa,
-                1,
-                0,
-                wide(std::ffi::OsStr::new(&name)).as_ptr(),
-            ))
-        };
-        assert!(!sentinel.0.is_null());
+        let sentinel = crate::win32::event::create_named_event(name.as_ref(), true, false, true)
+            .unwrap_or_else(|_| panic!("assertion failed: !sentinel.0.is_null()"));
         e.settings.environment.insert("ARX_UNIT_EVENT".into(), name);
-        e.settings
-            .environment
-            .insert("ARX_UNIT_HANDLE".into(), (sentinel.0 as usize).to_string());
+        e.settings.environment.insert(
+            "ARX_UNIT_HANDLE".into(),
+            (sentinel.as_raw_handle() as usize).to_string(),
+        );
         sentinel
     }
     #[test]

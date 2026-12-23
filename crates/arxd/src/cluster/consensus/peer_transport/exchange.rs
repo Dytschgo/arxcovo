@@ -995,6 +995,23 @@ impl Expected {
         if valid { Ok(()) } else { Err(Refusal::Frame) }
     }
 }
+// Hands the selection on if the Engine drops the call while the fixture holds it.
+#[cfg(all(test, target_os = "linux"))]
+struct HeldSelection {
+    shared: std::sync::Weak<Shared>,
+    target: Option<NodeId>,
+    selection: Option<(Arc<GatedCallTrace>, oneshot::Sender<GatedCallerOutcome>)>,
+}
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for HeldSelection {
+    fn drop(&mut self) {
+        if let (Some((trace, sender)), Some(shared), Some(target)) =
+            (self.selection.take(), self.shared.upgrade(), self.target)
+        {
+            shared.hooks.reselect_gated_caller(target, trace, sender);
+        }
+    }
+}
 fn unary_error(e: &ExchangeError) -> RPCError<Arx> {
     rpc_error(match e {
         ExchangeError::Refused(r) => *r,
@@ -1014,6 +1031,14 @@ impl openraft::network::RaftNetworkV2<Arx> for AppendClient {
             .upgrade()
             .and_then(|shared| shared.hooks.take_gated_caller(self.target))
         {
+            let mut held = HeldSelection {
+                shared: self.shared.clone(),
+                target: self.target,
+                selection: Some((trace, observe)),
+            };
+            held.selection.as_ref().unwrap().0.caller_released().await;
+            let (trace, observe) = held.selection.take().unwrap();
+            let _ = trace.entries.set(r.entries.len());
             let result = match self
                 .exchange(
                     Request::Append(r),
