@@ -729,14 +729,21 @@ impl InstalledTestRuntime {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        let lost = self
-            .with_witness_connection(None, |db| {
-                self.release
-                    .observe_active_health(&self.selection, |snap| self.sample_live(snap, db))
-            })
-            .ok()
-            .flatten();
-        if let Some(pending) = lost.or_else(|| self.release.pending_inverse()) {
+        let runtime = self.clone();
+        let pending = tokio::task::spawn_blocking(move || {
+            if runtime.stopped.load(Ordering::SeqCst) {
+                return None;
+            }
+            let _ = runtime.with_witness_connection(None, |db| {
+                runtime
+                    .release
+                    .observe_active_health(&runtime.selection, |snap| runtime.sample_live(snap, db))
+            });
+            runtime.release.runnable_inverse()
+        })
+        .await
+        .expect("release observer worker failed");
+        if let Some(pending) = pending {
             let _ = self.run_internal_inverse(InverseKey::of(pending)).await;
         }
     }
@@ -779,9 +786,10 @@ impl InstalledTestRuntime {
     async fn run_internal_inverse_locked(&self, key: InverseKey) -> bool {
         let still_pending = self
             .release
-            .pending_inverse()
+            .runnable_inverse()
             .is_some_and(|p| key.matches(p));
         if !still_pending
+            || self.selection.writer.is_poisoned()
             || self.release.has_other_active(key.digest)
             || !self.sessions.public_gate_allows_inverse(key.digest)
         {
