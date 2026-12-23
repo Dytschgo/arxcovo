@@ -728,4 +728,132 @@ mod tests {
         assert_eq!(f.charge()?, charge);
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_retirement_refuses_a_fifo_settled_leaf_without_blocking() -> Result<()> {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        // A FIFO planted at the settled leaf has no writer. Retirement must not
+        // wait for one: it refuses the non-regular leaf before confirmation and
+        // leaves the leaf, its staging link, the ledger row and the charge alone.
+        let (planted, leaf) = channel();
+        let (finished, done) = channel();
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let f = Fixture::new()?;
+            let backup = f.settle(1, b"settled")?;
+            let id = backup.backup_id;
+            let staging = f.custody.staging_path(backup.id)?;
+            let settled = f.custody.settled_path(id)?;
+            let charge = f.charge()?;
+            fs::remove_file(&settled)?;
+            mkfifoat(CWD, &settled, Mode::RUSR | Mode::WUSR)?;
+            planted.send(settled.clone())?;
+            let refused = retire(
+                &f.db,
+                &f.custody,
+                id,
+                "owner",
+                || Err(anyhow::anyhow!("a refused leaf reached confirmation")),
+                || {},
+            );
+            finished.send(())?;
+            let error = refused
+                .err()
+                .context("a FIFO settled leaf must be refused")?;
+            ensure!(
+                format!("{error:#}").contains("settled backup leaf identity mismatch"),
+                "unexpected refusal: {error:#}"
+            );
+            ensure!(fs::symlink_metadata(&settled)?.file_type().is_fifo());
+            ensure!(fs::read(&staging)? == b"settled", "staging link changed");
+            ensure!(f.charge()? == charge, "charge changed");
+            let row =
+                f.db.read_backup_owner(|db| store::owner_backups(db, Some(id)))?
+                    .pop()
+                    .context("backup row missing")?;
+            ensure!(
+                row.started_ms.is_none() && row.owner.is_none() && row.finished_ms.is_none(),
+                "refused retirement wrote the ledger"
+            );
+            Ok(())
+        });
+        let join = |worker: std::thread::JoinHandle<Result<()>>| {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("retirement worker panicked"))?
+        };
+        let Ok(settled) = leaf.recv() else {
+            return join(worker);
+        };
+        match done.recv_timeout(Duration::from_secs(20)) {
+            Err(RecvTimeoutError::Timeout) => {
+                // Release the blocked open so the worker can exit, then fail.
+                let _writer = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&settled);
+                bail!("retirement blocked opening a FIFO settled leaf");
+            }
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => join(worker),
+        }
+    }
+
+    /// Rust reopens closed standard descriptors before `main`, but a process
+    /// may close stdin later; the kernel then hands out descriptor 0. Custody
+    /// opens must treat it as the valid descriptor it is.
+    #[cfg(unix)]
+    #[test]
+    fn custody_descriptor_opens_accept_descriptor_zero() -> Result<()> {
+        const CHILD: &str = "ARX_BACKUP_DESCRIPTOR_ZERO_CHILD";
+        const NAME: &str =
+            "vm::compose_backup::owner::tests::custody_descriptor_opens_accept_descriptor_zero";
+        if std::env::var_os(CHILD).is_some() {
+            return open_custody_on_descriptor_zero();
+        }
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        ensure!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "descriptor-zero child failed: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn open_custody_on_descriptor_zero() -> Result<()> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("held"), b"descriptor zero")?;
+        fs::create_dir(root.path().join(".cleanup-gone"))?;
+        let dir = File::open(root.path())?;
+        // SAFETY: this single-test child never uses stdin again, so closing
+        // descriptor 0 cannot invalidate a handle that is still in use.
+        ensure!(unsafe { libc::close(0) } == 0, "cannot close stdin");
+        let mut leaf = open_leaf(&dir, Path::new("held"))?;
+        ensure!(
+            leaf.as_raw_fd() == 0,
+            "the kernel did not reuse descriptor 0"
+        );
+        let mut bytes = Vec::new();
+        leaf.read_to_end(&mut bytes)?;
+        ensure!(bytes == b"descriptor zero", "leaf bytes changed");
+        drop(leaf);
+        // The cleanup slot directory is opened on the freed descriptor 0.
+        ensure!(
+            absent(&dir, Path::new("gone"))?,
+            "an empty cleanup slot must prove absence"
+        );
+        Ok(())
+    }
 }
