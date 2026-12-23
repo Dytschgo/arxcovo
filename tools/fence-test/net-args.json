@@ -1,0 +1,6 @@
+{
+  "network": "user,id=arxnet0,restrict=on,ipv6=off",
+  "web_forward": ",hostfwd=tcp:127.0.0.1:{lease}-10.0.2.15:443",
+  "nic": "virtio-net-pci,netdev=arxnet0",
+  "web_nic": "virtio-net-pci,netdev=arxnet0,mac=52:54:00:12:34:56"
+}

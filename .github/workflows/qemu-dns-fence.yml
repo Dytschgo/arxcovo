@@ -1,0 +1,41 @@
+name: Disposable QEMU DNS fence experiment
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fence:
+    # The experiment changes this runner's DNS servers and captures its NIC (admin).
+    # It runs only on a GitHub-hosted runner, from a reviewed main commit, by the owner.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Dytschgo/arxcovo' &&
+      github.actor == 'Dytschgo' && github.triggering_actor == 'Dytschgo' &&
+      github.ref == 'refs/heads/main' &&
+      vars.QEMU_DNS_FENCE_REVIEWED_SHA != '' &&
+      github.sha == vars.QEMU_DNS_FENCE_REVIEWED_SHA &&
+      github.workflow_sha == vars.QEMU_DNS_FENCE_REVIEWED_SHA
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ARXCOVO_DNS_FENCE: reviewed-dispatch-v1
+      REVIEWED_SHA: ${{ vars.QEMU_DNS_FENCE_REVIEWED_SHA }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Offline rules, guards and argv drift check
+        run: python -I -B -m unittest discover -s tools/fence-test -p 'test_*.py'
+      - name: Experiment (restores DNS and deletes raw captures in finally)
+        run: python -I -B tools/fence-test/fence.py "$env:RUNNER_TEMP\arx-dns-fence-evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: dns-fence-verdict
+          path: ${{ runner.temp }}/arx-dns-fence-evidence/verdict.json
+          retention-days: 30
+          if-no-files-found: warn
