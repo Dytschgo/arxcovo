@@ -339,6 +339,15 @@ async fn admit_below_target(
                 // applied store, and the selected RPC's applied authorization
                 // refuses after STORE_WAIT (ADR 0041 A22). Start the selected
                 // RPC, and its pinned deadline, only after the admission applied.
+                // Under slow storage this hold can use about 70-75 ms of
+                // openraft's 100 ms heartbeat timeout before the exchange
+                // starts, so a heartbeat that times out after entry is not
+                // shown to be independent of the hold. In production one short
+                // refusal costs a replication backoff, but sustained store
+                // contention can starve learner catch-up while it lasts, and a
+                // prolonged stall could disrupt quorum after promotion. The
+                // Deadline signature (learner append past the 75 ms soft TTL)
+                // stays open.
                 let admitted = admit(run, address).await?;
                 trace.release_caller();
                 let arrival = stage(trace, &mut cursor, Stage::ServerHandshake).await?.1;
@@ -573,6 +582,16 @@ async fn campaign(
     }
     let l2 =
         admit_below_target(second, addr2, &issuer, &controller, caller, &trace, &holds).await?;
+    // The positive control is only one if the founder's apply of the second
+    // admission (store label 0) took the injected hold.
+    if slow_founder_apply.is_some() && holds.0.delayed_apply() != Some((0, Some(l2.index))) {
+        eprintln!(
+            "C11 slow apply consumed by {:?}, expected founder state apply of index {}",
+            holds.0.delayed_apply(),
+            l2.index
+        );
+        return Err("slow founder apply was not consumed by the founder's admission apply");
+    }
 
     timeout(OBSERVE, hooks.finished.notified())
         .await

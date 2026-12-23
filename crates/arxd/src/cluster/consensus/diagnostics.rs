@@ -304,8 +304,15 @@ pub(super) struct Holds {
     rows: Mutex<(Vec<HoldRow>, usize)>,
     // (store, delay): hold the next Membership apply on that store this long.
     apply_delay: Mutex<Option<(usize, Duration)>>,
+    // (label, index) of the apply that took the armed delay.
+    delayed: Mutex<Option<(u8, Option<u64>)>>,
 }
 impl Holds {
+    /// The fixture label and log index of the Membership apply that consumed
+    /// the armed delay, or `None` if no apply has consumed it.
+    pub fn delayed_apply(&self) -> Option<(u8, Option<u64>)> {
+        *self.delayed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     /// Positive control: the next applied Membership entry on `store` keeps
     /// the store mutex for `delay`, as a slow durable commit would.
     pub fn delay_next_membership_apply(&self, store: usize, delay: Duration) {
@@ -383,6 +390,7 @@ pub(super) fn held(store: usize, hold: Hold, index: Option<u64>, membership: boo
             d.take_if(|(s, _)| *s == store).map(|(_, delay)| delay)
         };
         if let Some(delay) = delay {
+            *holds.delayed.lock().unwrap_or_else(PoisonError::into_inner) = Some((label, index));
             std::thread::sleep(delay);
         }
     }
@@ -901,8 +909,21 @@ mod tests {
         drop(held(other, Hold::Apply, Some(1), true));
         drop(held(watched, Hold::Apply, Some(2), false));
         drop(held(watched, Hold::Append, Some(3), true));
+        // Neither an unwatched store, a non-Membership apply nor an append
+        // takes the delay.
+        assert_eq!(holds.delayed_apply(), None);
         drop(held(watched, Hold::Apply, Some(4), true));
+        assert_eq!(holds.delayed_apply(), Some((3, Some(4))));
         drop(held(watched, Hold::Apply, Some(5), true));
+        // The delay is one-shot: a later Membership apply does not take it.
+        assert_eq!(holds.delayed_apply(), Some((3, Some(4))));
+        assert!(
+            holds
+                .apply_delay
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
         let (rows, omitted) = holds.summary(origin);
         assert_eq!(omitted, 0);
         let shape: Vec<_> = rows.iter().map(|r| (r.0, r.1, r.2)).collect();
@@ -916,12 +937,10 @@ mod tests {
             ]
         );
         assert!(rows.iter().all(|r| r.3 >= 0));
-        // Only the first Membership apply after arming is delayed, inside the hold.
+        // The delay runs inside the hold of the apply that consumed it. Only a
+        // lower bound is timed: a descheduled thread can lengthen any hold.
         assert!(rows[2].4.unwrap() >= 25_000, "{rows:?}");
-        assert!(
-            [0, 1, 3].iter().all(|&i| rows[i].4.unwrap() < 25_000),
-            "{rows:?}"
-        );
+        assert!(rows.iter().all(|r| r.4.is_some()), "{rows:?}");
         // A hold still in progress is reported without a duration.
         let open = held(watched, Hold::StateOther, None, false);
         let (rows, _) = holds.summary(origin);
