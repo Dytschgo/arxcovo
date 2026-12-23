@@ -3,7 +3,8 @@
 param(
     [string]$ScratchRoot = 'D:/Temp/arx-r7-bench',
     [ValidateSet('Both', 'Latency', 'Profile')]
-    [string]$Mode = 'Both'
+    [string]$Mode = 'Both',
+    [switch]$Smoke
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,17 +85,29 @@ function Invoke-ArxdBenchmark {
         }
     }
     $env:ARX_PERF_SQL = $Pass
-    $log = Join-Path $scratch "$Pass.log"
-    $output = Join-Path $scratch "$Pass.json"
+    $fileName = $Pass
+    if ($Smoke) {
+        $Config += @('--config', 'profile.release.package.arxd.opt-level=0')
+        $fileName = "$Pass-smoke"
+    }
+    $log = Join-Path $scratch "$fileName.log"
+    $output = Join-Path $scratch "$fileName.json"
     [Console]::Error.WriteLine("Running $Pass pass. Cargo log: $log")
-    & cargo @Config test --locked --release -p arxd --lib perf::arxd_performance -- --exact --ignored --nocapture *> $log
+    & cargo @Config test --locked --release -p arxd --lib dashboard::tests::perf::arxd_performance -- --exact --ignored --nocapture *> $log
     if ($LASTEXITCODE -ne 0) {
         Get-Content -LiteralPath $log -Tail 40 | ForEach-Object { [Console]::Error.WriteLine($_) }
         throw "Cargo failed for $Pass (exit $LASTEXITCODE)."
     }
     $result = @(Get-Content -LiteralPath $log | Where-Object { $_.StartsWith('{') })
-    if ($result.Count -ne 1 -or ($result[0] | ConvertFrom-Json).mode -ne $Pass) {
+    if ($result.Count -ne 1) {
         throw "Expected one $Pass JSON result in $log."
+    }
+    $measurement = $result[0] | ConvertFrom-Json
+    if ($measurement.mode -ne $Pass -or $measurement.valid_for_comparison -isnot [bool]) {
+        throw "Unexpected measurement schema in $log."
+    }
+    if (-not $measurement.valid_for_comparison) {
+        [Console]::Error.WriteLine("INVALID FOR COMPARISON: $($measurement.comparison_reason)")
     }
     Set-Content -LiteralPath $output -Value $result[0]
     [Console]::Error.WriteLine("Saved $output")
@@ -116,7 +129,7 @@ $env:TEMP = $env:TMP
 $env:TMPDIR = $env:TMP
 $env:CARGO_TARGET_DIR = Join-Path $scratch 'target'
 $env:CARGO_HOME = Join-Path $scratch 'cargo'
-$env:CARGO_BUILD_JOBS = '4'
+$env:CARGO_BUILD_JOBS = '2'
 $env:ARX_SCRATCH_ROOT = Join-Path $scratch 'scratch'
 foreach ($directory in $env:TMP,$env:CARGO_TARGET_DIR,$env:CARGO_HOME,$env:ARX_SCRATCH_ROOT) {
     Assert-ScratchPath $directory
@@ -125,6 +138,7 @@ foreach ($directory in $env:TMP,$env:CARGO_TARGET_DIR,$env:CARGO_HOME,$env:ARX_S
 
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
+    $env:ARX_PERF_SMOKE = $Smoke.IsPresent.ToString().ToLowerInvariant()
     $env:ARX_PERF_REVISION = git rev-parse HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Could not read Git revision.' }
     $changes = git status --porcelain

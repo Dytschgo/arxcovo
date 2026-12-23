@@ -1,5 +1,5 @@
 use super::*;
-use crate::perf::{Report as PerfReport, Sample, Size, Timer, WARMUP, WRITE_SAMPLES};
+use crate::dashboard::tests::perf::{Report as PerfReport, Sample, Size, Timer, WRITE_SAMPLES};
 use serde_json::json;
 
 struct Ready {
@@ -19,16 +19,17 @@ impl Reporter for Ready {
 }
 
 pub(crate) async fn startup(report: &mut PerfReport) {
-    for size in [Size::Small, Size::NearLimit] {
+    let (warmup, count) = report.sample_counts(WRITE_SAMPLES);
+    for (case, restore_existing) in [("fresh_db", false), ("existing_db", true)] {
         let mut samples = Vec::new();
-        for iteration in 0..WARMUP + WRITE_SAMPLES {
+        for iteration in 0..warmup + count {
             let dir = private_temp();
-            if let Size::NearLimit = size {
+            if restore_existing {
                 let store = Activity::open_service_fixture(dir.path()).unwrap();
-                crate::store::perf::seed_activity(&store, size);
+                crate::store::perf::seed_activity(&store, Size::NearLimit);
             }
             let mut hooks = injected(dir.path(), None);
-            hooks.seed_abandoned = false;
+            hooks.abandoned_principal = None;
             let mut app = ServiceApplication::new(hooks);
             let request = Shutdown::default();
             let mut ready = Ready {
@@ -41,18 +42,19 @@ pub(crate) async fn startup(report: &mut PerfReport) {
                 ExitCode::Clean
             );
             let sample = ready.sample.unwrap();
-            if iteration >= WARMUP {
+            if iteration >= warmup {
                 samples.push(sample);
             }
         }
-        let activity_rows = match size {
-            Size::Small => 0,
-            Size::NearLimit => size.activity_rows() + 199,
+        let activity_rows = if restore_existing {
+            Size::NearLimit.activity_rows() + 199
+        } else {
+            0
         };
         report.add(
             "startup.application_to_running",
-            size,
-            json!({"initial_activity_rows": activity_rows}),
+            case,
+            &json!({"initial_activity_rows": activity_rows}),
             &samples,
         );
     }

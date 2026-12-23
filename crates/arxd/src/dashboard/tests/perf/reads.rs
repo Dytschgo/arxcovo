@@ -1,21 +1,10 @@
-use super::*;
-use crate::{
-    perf::{READ_SAMPLES, Report, Size, measure},
-    store::perf::{FIRST_VM, activity_list_limit, seed_activity, seed_vm},
-};
+use super::super::*;
+use super::{READ_SAMPLES, Report, Size};
+use crate::store::perf::{FIRST_VM, activity_list_limit, seed_activity, seed_vm};
 use serde_json::json;
 use std::hint::black_box;
 
-pub(crate) async fn reads(report: &mut Report, size: Size) {
-    let mut f = Fixture::new();
-    let activity = seed_activity(&f.activity, size);
-    let limit = activity_list_limit(size);
-    let dir = f.dir.path().join("perf-vm");
-    let (store, vm) = seed_vm(&dir, size);
-    drop(store);
-    f.state.vm_catalog = Some(Arc::new(crate::vm::DashboardCatalog::open(&dir).unwrap()));
-    f.app = f.state.clone().router();
-    f.state.host.settled().await;
+fn seed_cpu_history(f: &Fixture, size: Size) -> i64 {
     let minutes = match size {
         Size::Small => 10,
         Size::NearLimit => 1_440,
@@ -29,6 +18,20 @@ pub(crate) async fn reads(report: &mut Report, size: Size) {
     }
     f.clock
         .advance(Duration::from_secs(u64::try_from(minutes).unwrap() * 60));
+    minutes
+}
+
+pub(super) async fn run(report: &mut Report, size: Size) {
+    let mut f = Fixture::new();
+    let activity = seed_activity(&f.activity, size);
+    let limit = activity_list_limit(size);
+    let dir = f.dir.path().join("perf-vm");
+    let (store, vm) = seed_vm(&dir, size);
+    drop(store);
+    f.state.vm_catalog = Some(Arc::new(crate::vm::DashboardCatalog::open(&dir).unwrap()));
+    f.app = f.state.clone().router();
+    f.state.host.settled().await;
+    let minutes = seed_cpu_history(&f, size);
     let (cookie, _) = f.login(None).await;
     let host = f.activity.host_id().unwrap();
     let routes = [
@@ -75,25 +78,37 @@ pub(crate) async fn reads(report: &mut Report, size: Size) {
             "cpu_history_batch" => assert_eq!(data["series"].as_array().unwrap().len(), 1),
             _ => unreachable!(),
         }
-        let samples = measure(READ_SAMPLES, async || {
-            let response = f.get(&path, &cookie).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            black_box(
-                to_bytes(response.into_body(), RESPONSE_LIMIT)
-                    .await
-                    .unwrap(),
-            );
-        })
-        .await;
-        report.add(&format!("dashboard.{name}"), size, fixture, &samples);
+        let samples = report
+            .measure(READ_SAMPLES, async || {
+                let response = f.get(&path, &cookie).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                black_box(
+                    to_bytes(response.into_body(), RESPONSE_LIMIT)
+                        .await
+                        .unwrap(),
+                );
+            })
+            .await;
+        report.add(
+            &format!("dashboard.{name}"),
+            size.label(),
+            &fixture,
+            &samples,
+        );
     }
 
     // Isolate the native inventory call also made by the timed host routes.
     if let Size::Small = size {
-        let samples = measure(READ_SAMPLES, async || {
-            black_box(sysinfo::Disks::new_with_refreshed_list());
-        })
-        .await;
-        report.add("profile.host_disk_inventory", size, json!({}), &samples);
+        let samples = report
+            .measure(READ_SAMPLES, async || {
+                black_box(sysinfo::Disks::new_with_refreshed_list());
+            })
+            .await;
+        report.add(
+            "profile.host_disk_inventory",
+            size.label(),
+            &json!({}),
+            &samples,
+        );
     }
 }

@@ -1,8 +1,8 @@
 use super::{Activity, ListActivity, vm};
 use crate::{
-    dashboard::tests::private_dir,
-    perf::{
-        PRINCIPAL, READ_SAMPLES, Report, Size, Timer, WARMUP, WRITE_SAMPLES, measure, page_count,
+    dashboard::tests::{
+        perf::{PRINCIPAL, READ_SAMPLES, Report, Size, Timer, WRITE_SAMPLES, page_count},
+        private_dir,
     },
     service::application::tests::private_temp,
     vm::{Action, Id, Status},
@@ -59,21 +59,28 @@ pub(crate) async fn activity(report: &mut Report, size: Size) {
         before_id: None,
         include_reads: false,
     };
-    let samples = measure(READ_SAMPLES, async || {
-        let page = store.list(PRINCIPAL, cursor, &args).unwrap();
-        assert_eq!(page.activities.len(), usize::from(args.limit));
-        black_box(page);
-    })
-    .await;
-    report.add("store.activity.list", size, fixture.clone(), &samples);
+    let samples = report
+        .measure(READ_SAMPLES, async || {
+            let page = store.list(PRINCIPAL, cursor, &args).unwrap();
+            assert_eq!(page.activities.len(), usize::from(args.limit));
+            black_box(page);
+        })
+        .await;
+    report.add("store.activity.list", size.label(), &fixture, &samples);
 
-    let samples = measure(WRITE_SAMPLES, async || {
-        let id = store.start(PRINCIPAL, "run_command").unwrap();
-        store.finish(black_box(id), "succeeded").unwrap();
-    })
-    .await;
+    let samples = report
+        .measure(WRITE_SAMPLES, async || {
+            let id = store.start(PRINCIPAL, "run_command").unwrap();
+            store.finish(black_box(id), "succeeded").unwrap();
+        })
+        .await;
     page_count(&store.db.lock().unwrap());
-    report.add("store.activity.append_and_finish", size, fixture, &samples);
+    report.add(
+        "store.activity.append_and_finish",
+        size.label(),
+        &fixture,
+        &samples,
+    );
 }
 
 pub(crate) fn seed_vm(dir: &Path, size: Size) -> (vm::VmStore, Value) {
@@ -124,39 +131,47 @@ pub(crate) async fn vm(report: &mut Report, size: Size) {
     let path = dir.path().join("vm");
     let (store, fixture) = seed_vm(&path, size);
 
-    let samples = measure(READ_SAMPLES, async || {
-        let rows = store
-            .read_only(|db| vm::vm_status_rows(db, PRINCIPAL, None, None, 50, NOW, None))
-            .unwrap();
-        assert_eq!(rows.len(), size.vm_rows());
-        black_box(rows);
-    })
-    .await;
-    report.add("store.vm.status", size, fixture.clone(), &samples);
+    let samples = report
+        .measure(READ_SAMPLES, async || {
+            let rows = store
+                .read_only(|db| vm::vm_status_rows(db, PRINCIPAL, None, None, 50, NOW, None))
+                .unwrap();
+            assert_eq!(rows.len(), size.vm_rows());
+            black_box(rows);
+        })
+        .await;
+    report.add("store.vm.status", size.label(), &fixture, &samples);
 
     drop(store);
     let mut samples = Vec::new();
-    for index in 0..WRITE_SAMPLES + WARMUP {
+    let (warmup, count) = report.sample_counts(WRITE_SAMPLES);
+    for index in 0..warmup + count {
         let timer = Timer::start();
         let reopened = vm::VmStore::open(&path, NOW).unwrap();
         let sample = timer.stop();
         drop(reopened);
-        if index >= WARMUP {
+        if index >= warmup {
             samples.push(sample);
         }
     }
-    report.add("startup.vm_store.reopen", size, fixture.clone(), &samples);
+    report.add("startup.vm_store.reopen", size.label(), &fixture, &samples);
 
     let store = vm::VmStore::open(&path, NOW).unwrap();
-    let samples = measure(WRITE_SAMPLES, async || {
-        store
-            .transact(|db| {
-                let id = vm::activity(db, PRINCIPAL, FIRST_VM, Action::Start, NOW)?;
-                vm::finish(db, id, Status::Succeeded, NOW, None)
-            })
-            .unwrap();
-    })
-    .await;
+    let samples = report
+        .measure(WRITE_SAMPLES, async || {
+            store
+                .transact(|db| {
+                    let id = vm::activity(db, PRINCIPAL, FIRST_VM, Action::Start, NOW)?;
+                    vm::finish(db, id, Status::Succeeded, NOW, None)
+                })
+                .unwrap();
+        })
+        .await;
     store.read_only(|db| Ok(page_count(db))).unwrap();
-    report.add("store.vm.audit_transaction", size, fixture, &samples);
+    report.add(
+        "store.vm.audit_transaction",
+        size.label(),
+        &fixture,
+        &samples,
+    );
 }

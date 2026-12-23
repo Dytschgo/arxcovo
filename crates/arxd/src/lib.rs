@@ -38,10 +38,3 @@ pub mod development;
 #[cfg(any(unix, test))]
 #[cfg(feature = "full")]
 pub mod unix_shim;
-
-#[cfg(all(
-    test,
-    feature = "full",
-    any(target_os = "windows", target_os = "linux")
-))]
-mod perf;
