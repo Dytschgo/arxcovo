@@ -4,9 +4,14 @@
 #![cfg(windows)]
 pub(crate) use std::process::id as current_process_id;
 
+#[cfg(test)]
+#[path = "win32/event.rs"]
+mod event;
 #[cfg(target_arch = "x86_64")]
 #[path = "win32/launch_acl.rs"]
 pub(crate) mod launch_acl;
+#[cfg(test)]
+pub(crate) use event::create_event;
 use std::{
     ffi::c_void,
     fs::File,
@@ -831,33 +836,6 @@ fn listener_row_words(data: &[u32], bytes: usize, row_words: usize) -> Option<&[
     let data = &data[..bytes / size_of::<u32>()];
     let (&count, rows) = data.split_first()?;
     rows.get(..(count as usize).checked_mul(row_words)?)
-}
-
-/// Unnamed event. `inherit` publishes it to children; otherwise the attributes
-/// pointer is null.
-#[cfg(test)]
-#[must_use = "the event or the creation error"]
-pub(crate) fn create_event(
-    manual_reset: bool,
-    initial_state: bool,
-    inherit: bool,
-) -> io::Result<OwnedHandle> {
-    use windows_sys::Win32::System::Threading::CreateEventW;
-    let attributes = inherit.then(|| SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
-        lpSecurityDescriptor: null_mut(),
-        bInheritHandle: 1,
-    });
-    // SAFETY: optional attributes live through the call. Success transfers one
-    // fresh event handle. No name is published.
-    unsafe {
-        owned(CreateEventW(
-            attributes.as_ref().map_or(null(), std::ptr::from_ref),
-            i32::from(manual_reset),
-            i32::from(initial_state),
-            null(),
-        ))
-    }
 }
 
 /// `OpenProcess` with `bInheritHandle = FALSE`. Success transfers one handle.
