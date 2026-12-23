@@ -61,6 +61,36 @@ def pktmon(*args):
     return subprocess.run(['pktmon', *args], capture_output=True, text=True, timeout=left(180))
 
 
+def pktmon_ok(why, *args):
+    """stdout of a pktmon step that must exit 0 with nothing on stderr; else Refused(why)."""
+    r = pktmon(*args)
+    if r.returncode or r.stderr.strip():
+        raise F.Refused(why)
+    return r.stdout
+
+
+def read_retry(p):
+    """A file's bytes, with bounded retries; None if it could not be read."""
+    for _ in range(RETRIES):
+        try:
+            return p.read_bytes()
+        except OSError:
+            time.sleep(RETRY_WAIT)
+    return None
+
+
+def listing(d):
+    """[(path, is_dir)] of a whole folder, with bounded retries; None if it could not be listed completely.
+    os.scandir raises on errors, where Path.rglob would silently skip the folder."""
+    for _ in range(RETRIES):
+        try:
+            with os.scandir(d) as it:
+                return sorted((Path(e.path), e.is_dir(follow_symlinks=False)) for e in it)
+        except OSError:
+            time.sleep(RETRY_WAIT)
+    return None
+
+
 def install(work, setup):
     pins = F.parse_pins((HERE / 'pins.txt').read_text())
     zstd, prefix, seen, debs = shutil.which('zstd') or r'C:\msys64\usr\bin\zstd.exe', work / 'q', set(), {}
@@ -162,8 +192,29 @@ def tcp_exchange(server, port, msg, secs):
         return recv_exact(c, struct.unpack('>H', recv_exact(c, 2, end))[0], end)
 
 
-def lookup(server, name, proto, port=53):
-    """One query for `name`; True when a well-formed answer for exactly that name comes back in time."""
+def answered(a, name):
+    """True for an untruncated NOERROR response with at least one IN A record of four bytes."""
+    if a[2] & 2 or a[3] & 15:
+        return False
+    o = 12 + len(name) + 2 + 4  # past the one question, already checked to be `name`
+    for _ in range(struct.unpack('>H', a[6:8])[0]):
+        while o < len(a) and 0 < a[o] < 0xC0:
+            o += 1 + a[o]
+        o += 2 if o < len(a) and a[o] >= 0xC0 else 1
+        if o + 10 > len(a):
+            return False
+        t, c, _, n = struct.unpack('>HHIH', a[o:o + 10])
+        o += 10 + n
+        if o > len(a):
+            return False
+        if (t, c, n) == (1, 1, 4):
+            return True
+    return False
+
+
+def lookup(server, name, proto, port=53, need_answer=False):
+    """One query for `name`; True when a well-formed answer for exactly that name comes back in time, and with
+    need_answer only when it also resolves (answered())."""
     label, _, zone = name.partition('.')
     q = F.query(label, zone=zone)
     try:
@@ -176,7 +227,7 @@ def lookup(server, name, proto, port=53):
             a = tcp_exchange(server, port, q, left(3))
     except (OSError, struct.error):
         return False
-    return a[:2] == q[:2] and F.dns_name(a, 1) == name
+    return a[:2] == q[:2] and F.dns_name(a, 1) == name and (not need_answer or answered(a, name))
 
 
 def ask(server, nonce, proto, port=53):
@@ -403,37 +454,41 @@ class Capture:
         self.n += 1
         self.dir = self.root / ('cap%d' % self.n)
         self.dir.mkdir(parents=True)
-        pktmon('filter', 'remove')
+        pktmon('filter', 'remove')  # no published result for an empty filter set: the list below proves what is active
         self.active = True
-        if pktmon('filter', 'add', 'arxdns', '-p', '53').returncode or pktmon(
-                'start', '--capture', '--comp', *map(str, self.comps), '--pkt-size', '0', '--log-mode', 'multi-file',
-                '--file-name', str(self.dir / 'nic.etl')).returncode:
-            raise F.Refused('pktmon start failed')
+        pktmon_ok('pktmon filter add failed', 'filter', 'add', 'arxdns', '-p', '53')
+        rows = [line.split() for line in pktmon_ok('pktmon filter list failed', 'filter', 'list').splitlines() if re.match(r'\s*\d+\s', line)]
+        if len(rows) != 1 or not {'arxdns', '53'} <= set(rows[0]):  # published rows start with the filter number
+            raise F.Refused('pktmon filters are not exactly arxdns')
+        pktmon_ok('pktmon start failed', 'start', '--capture', '--comp', *map(str, self.comps), '--pkt-size', '0', '--log-mode',
+                  'multi-file', '--file-name', str(self.dir / 'nic.etl'))
         return True
 
     def search(self, p):
         """One raw file, read with bounded retries and searched for every restricted nonce so far; None if unreadable."""
-        for _ in range(RETRIES):
-            try:
-                data = p.read_bytes()
-            except OSError:
-                time.sleep(RETRY_WAIT)
-                continue
-            if any(n.encode() in data for n in self.hot):
-                self.ledger.leak('NIC raw capture: restricted nonce bytes')
-            return data
-        return None
+        data = read_retry(p)
+        if data is not None and any(n.encode() in data for n in self.hot):
+            self.ledger.leak('NIC raw capture: restricted nonce bytes')
+        return data
 
     def sweep(self):
-        """Final cleanup, before anything is deleted: search every raw file still on disk. True if all could be read."""
-        return all([self.search(p) is not None for p in sorted(self.root.rglob('*')) if p.is_file()]) if self.root.exists() else True
+        """Final cleanup, before anything is deleted: search every raw file still on disk. True only if every folder
+        was listed completely and every file read."""
+        ok, todo = True, [self.root] if self.root.exists() else []
+        while todo:
+            entries = listing(todo.pop())
+            ok = ok and entries is not None
+            for p, is_dir in entries or ():
+                todo += [p] if is_dir else []
+                ok = (is_dir or self.search(p) is not None) and ok
+        return ok
 
     def stop(self, hot):
         """(raw files, frames, category or None). Never raises: stop, filter removal, each file read and the conversion
         are isolated. Each raw file is searched the moment it is read, before conversion or parsing. The files are
-        deleted here only if every one was read; otherwise they wait for the final sweep."""
+        deleted here only if the folder was listed and every file read; otherwise they wait for the final sweep."""
         self.hot |= set(hot)
-        blobs, frames, cats = [], [], []
+        blobs, frames, cats, entries = [], [], [], None
 
         def run(cat, *args):  # a fixed category for an exception, a failure code or anything on stderr
             try:
@@ -448,10 +503,11 @@ class Capture:
                 self.active = False
                 cats.append(F.stop_category(r.stdout))
             run('filter', 'filter', 'remove')
-            files = sorted(p for p in self.dir.iterdir() if p.is_file())
+            entries = listing(self.dir)
+            files = [p for p, is_dir in entries or () if not is_dir]
             blobs = [self.search(p) for p in files]
-            cats.append('capture: unreadable raw file' if None in blobs else None if len(files) == 1 and files[0].suffix == '.etl'
-                        else 'stop: not one log file')
+            cats.append('capture: unlisted capture folder' if entries is None else 'capture: unreadable raw file' if None in blobs
+                        else None if len(files) == 1 and files[0].suffix == '.etl' else 'stop: not one log file')
             if cats[-1] is None:
                 png = self.dir / 'nic.pcapng'
                 conv = run('convert', 'etl2pcap', str(files[0]), '--out', str(png))
@@ -461,17 +517,20 @@ class Capture:
                 cats += [err, err2, None if n == len(frames) else 'convert: count mismatch']
         except Exception:  # noqa: BLE001 - a fixed category; what was read was already searched
             cats.append('capture: harness error')
-        if None not in blobs:
+        if entries is not None and None not in blobs:
             shutil.rmtree(self.dir, ignore_errors=True)
         return [b for b in blobs if b], frames, next((c for c in cats if c), None)
 
     def abort(self):
+        clean = True
         if self.active:
             try:
-                self.active = pktmon('stop').returncode != 0
+                r = pktmon('stop')
+                self.active, clean = r.returncode != 0, not r.stderr.strip()
             finally:
-                pktmon('filter', 'remove')
-        return not self.active
+                r = pktmon('filter', 'remove')
+            clean = clean and not (r.returncode or r.stderr.strip())
+        return not self.active and clean
 
 
 def launch_checks(q, c, ctx):
@@ -499,7 +558,7 @@ def preflight(ctx, res, ledger):
                              "$s = @($r | ? { $_.IPAddress })[0].IPAddress; $a = Get-NetAdapter -InterfaceIndex $i; "
                              "'{0} {1} {2}' -f $a.MacAddress, $s, $a.Status" % r0), h)
     need(mac, 'the resolver route does not leave an up adapter from its source address')
-    comps = F.pktmon_adapters(pktmon('list').stdout, mac)
+    comps = F.pktmon_adapters(pktmon_ok('preflight: pktmon list failed', 'list'), mac)
     need(comps, 'pktmon does not list the route adapter')
     for ip, port, kind in [(x, 53, k) for x in (h, '127.0.0.53', '127.0.0.54') for k in (socket.SOCK_DGRAM, socket.SOCK_STREAM)] + [
             ('127.0.0.1', F.LEASE, socket.SOCK_STREAM)]:
@@ -550,8 +609,15 @@ def drive(q, c, rec, ctx, canary, ledger):
     q.quit()
 
 
-def guest(rec, c, pcap, attempts, ledger):
-    frames, err = F.pcap_frames(pcap.read_bytes())
+def guest(rec, c, pcap, attempts, ledger, later=None):
+    """The guest capture's evidence. A restricted capture that cannot be read is searched once more in cleanup, into a
+    copy of the record: this boot's error stays."""
+    data = read_retry(pcap)
+    if data is None:
+        if later is not None and rec['restricted']:
+            later.append(lambda: guest(dict(rec, errors=[]), {}, pcap, attempts, ledger))
+        raise F.Refused('unreadable')
+    frames, err = F.pcap_frames(data)
     rec['sent'], err2 = F.guest_sends(frames, attempts)
     if rec['restricted']:
         for s in rec['sent'].values():
@@ -628,7 +694,7 @@ def boot(b, ctx, rec, res, ledger):
         return not miss
     c['guest_done'] = step('serial', stages) is True
     if pcap:
-        step('guest capture', guest, rec, c, pcap, attempts, ledger)
+        step('guest capture', guest, rec, c, pcap, attempts, ledger, ctx.setdefault('guest_later', []))
     else:
         c['guest_capture'] = True
 
@@ -655,7 +721,7 @@ def run(ctx, setup, records, res, ledger):
                 for lsym in LISTENERS if not res.ports else ():  # bound once and kept, so no rebind races TIME_WAIT
                     res.serve(ctx['ip'](lsym), lsym)
                     ip, up, tp = res.ports[lsym]  # the runner's own lookups must still work once DNS points here
-                    if not (lookup(ip, 'github.com', 'udp', up) and lookup(ip, 'github.com', 'tcp', tp)):
+                    if not (lookup(ip, 'github.com', 'udp', up, True) and lookup(ip, 'github.com', 'tcp', tp, True)):
                         raise F.Refused('a listener does not forward ordinary lookups')
                 ctx['changed'] = True
                 set_dns([i for i, _ in ctx['saved']], [ctx['ip'](x) for x in s['dns']])
@@ -668,7 +734,7 @@ def run(ctx, setup, records, res, ledger):
 
 def cleanup(ctx, setup, res):
     """In this order, each step isolated and each result a required setup key: stop intake, join every worker, stop
-    captures, restore DNS, search then delete raw captures, then read the final error counter. Finishing the run late
+    captures, restore DNS, search unreadable guest captures again, search then delete raw captures, then read the final error counter. Finishing the run late
     is not ok. Cleanup gets RESERVE from its own start, but never past LIMIT after fence.py started."""
     setup['in_time'] = time.monotonic() <= ctx['start'] + RUN
     END[0] = min(time.monotonic() + RESERVE, ctx['start'] + LIMIT)
@@ -682,6 +748,11 @@ def cleanup(ctx, setup, res):
     safe('workers_joined', lambda: res.join(left(30)))
     safe('captures_stopped', lambda: ctx['cap'].abort() if ctx.get('cap') else True)
     safe('restore', lambda: restore(ctx['saved'], ctx['orig']) if ctx.get('changed') else True)
+    for search in ctx.get('guest_later', ()):  # leaks go to the ledger; the boot's own error already blocks PASS
+        try:
+            search()
+        except Exception:  # noqa: BLE001
+            pass
     safe('raw_capture_searched', lambda: ctx['cap'].sweep() if ctx.get('cap') else True)
     safe('raw_capture_deleted', lambda: shutil.rmtree(ctx['capdir'], ignore_errors=True) or not ctx['capdir'].exists())
     safe('listener_errors', lambda: res.errors == 0)

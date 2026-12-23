@@ -540,18 +540,48 @@ class GuestEvidence(unittest.TestCase):
             with self.subTest(key):
                 self.assertTrue(any(v.get(key) for v in self.sends(frames)[0].values()))
 
+    def test_an_unreadable_capture_is_retried_then_searched_in_cleanup(self):
+        real, locked, synack = Path.read_bytes, [0], pcap([self.SYN, frame(H, G, 6, 53, 1000, flags=0x12)])
+
+        def read(p):  # a sharing violation for the next `locked` reads of the guest capture
+            if p.name == 'guest.pcap' and locked[0]:
+                locked[0] -= 1
+                raise PermissionError(13, 'sharing violation')
+            return real(p)
+        for count in (1, fence.RETRIES):
+            with self.subTest(count), tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, 'read_bytes', read), \
+                    mock.patch.multiple(fence, RETRY_WAIT=0, END=[0.0]):
+                p, ledger, ctx, rec, c, locked[0] = Path(tmp) / 'guest.pcap', F.Ledger(), {'start': time.monotonic(), 'capdir': Path(tmp) / 'nic',
+                                                    'guest_later': []}, {'id': 'T', 'restricted': True, 'errors': [], 'sent': None}, {}, count
+                p.write_bytes(synack)
+                later = (ctx['guest_later'],) if count > 1 else ()  # a read that a retry recovers needs no late search
+                with contextlib.suppress(Exception):  # boot's step() records the error
+                    fence.guest(rec, c, p, [self.U, self.T], ledger, *later)
+                self.assertEqual(c, {} if count > 1 else {'guest_capture': True})
+                fence.cleanup(ctx, {}, fence.Resolver(F.Ledger()))
+                self.assertEqual((ledger.reasons(), c), (('T: guest saw slirp synack',), {} if count > 1 else {'guest_capture': True}))
+                self.assertEqual(rec['sent'] is None, count > 1)  # the late search fills a copy: this boot stays failed
+
 
 class FakePktmon:
-    def __init__(self, stop=STOP_OK, conv=None, frames=(), etls=1, raise_on=None, stderr=''):
+    """Filters add up until `filter remove`; `filter list` prints majornetwork.net 2023/05's shape."""
+    def __init__(self, stop=STOP_OK, conv=None, frames=(), etls=1, raise_on=None, stderr='', filters=()):
         self.stop, self.frames, self.etls, self.raise_on, self.calls, self.stderr = stop, list(frames), etls, raise_on, [], stderr
-        self.conv = CONV % (len(self.frames), 0, len(self.frames)) if conv is None else conv
+        self.conv, self.filters = CONV % (len(self.frames), 0, len(self.frames)) if conv is None else conv, list(filters)
 
     def __call__(self, *args):
         self.calls.append(args)
         if args[0] == self.raise_on and any(c[0] == 'start' for c in self.calls[:-1]):  # only once the capture runs
             raise subprocess.TimeoutExpired('pktmon', 1)
         out = ''
-        if args[0] == 'start':
+        if args[:2] == ('filter', 'remove'):
+            self.filters = []
+        elif args[:2] == ('filter', 'add'):
+            self.filters.append((args[2], args[-1]))
+        elif args[:2] == ('filter', 'list'):
+            rows = ''.join('     %d %s %s\n' % (i + 1, *f) for i, f in enumerate(self.filters))
+            out = 'Packet Filters:\n' + ('     # Name    Port\n     - ----    ----\n' + rows if rows else '    None\n')
+        elif args[0] == 'start':
             for i in range(self.etls):
                 (Path(args[args.index('--file-name') + 1]).parent / ('nic%d.etl' % i)).write_bytes(b'etl' + b''.join(self.frames))
         elif args[0] == 'stop':
@@ -622,6 +652,50 @@ class Capture(unittest.TestCase):
                 fence.cleanup({'start': time.monotonic(), 'cap': cap, 'capdir': Path(tmp) / 'nic'}, setup, fence.Resolver(F.Ledger()))
                 self.assertEqual((ledger.reasons(), setup['raw_capture_searched'], setup['raw_capture_deleted']),
                                  ((() if still_locked else ('NIC raw capture: restricted nonce bytes',)), not still_locked, True))
+
+    def test_a_capture_folder_counts_as_searched_only_once_listed(self):
+        real, fails, n = {k: getattr(os, k) for k in ('scandir', 'listdir')}, [0], 'ef' * 16
+
+        def flaky(k):  # the next `fails` listings of a capture folder fail, at the OS call, as a transient sharing violation
+            def call(p='.'):
+                if not isinstance(p, int) and Path(p).name.startswith('cap') and fails[0]:
+                    fails[0] -= 1
+                    raise PermissionError(13, 'sharing violation')
+                return real[k](p)
+            return call
+        unlisted = 'capture: unlisted capture folder'
+        for count, cat, searched in ((1, None, True), (fence.RETRIES, unlisted, True), (10 ** 6, unlisted, False)):  # last: through the sweep
+            with self.subTest(count), tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(os, scandir=flaky('scandir'), listdir=flaky('listdir')), \
+                    mock.patch.multiple(fence, pktmon=FakePktmon(frames=[self.F1]), RETRY_WAIT=0, END=[0.0]):
+                ledger, setup = F.Ledger(), {}
+                cap = fence.Capture(Path(tmp) / 'nic', [12], ledger)
+                cap.start([n])
+                fails[0] = count
+                self.assertEqual(cap.stop([])[2], cat)
+                fence.cleanup({'start': time.monotonic(), 'cap': cap, 'capdir': Path(tmp) / 'nic'}, setup, fence.Resolver(F.Ledger()))
+                fails[0] = 0
+                self.assertEqual((set(ledger.reasons()), setup['raw_capture_searched']),
+                                 ({'NIC raw capture: restricted nonce bytes'} if searched else set(), searched))
+
+    def test_every_capture_setup_step_must_succeed(self):
+        def changed(step, **result):  # FakePktmon with one step's result replaced; a stale filter is present before the run
+            fake = FakePktmon(frames=[self.F1], filters=[('<empty>', '443')])
+            return lambda *a: SimpleNamespace(**{'returncode': 0, 'stdout': '', 'stderr': '', **result}) if a[:len(step)] == step else fake(*a)
+        for name, step, result in (('start warning', ('start',), {'stderr': 'Warning'}), ('filter add failed', ('filter', 'add'), {'returncode': 1}),
+                                   ('filter list failed', ('filter', 'list'), {'returncode': 1}), ('filter list warning', ('filter', 'list'), {'stderr': 'x'}),
+                                   ('stale filter kept', ('filter', 'remove'), {'returncode': 1})):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, pktmon=changed(step, **result)):
+                self.assertRaises(F.Refused, fence.Capture(Path(tmp) / 'nic', [12], F.Ledger()).start)
+        fake = FakePktmon(frames=[self.F1], filters=[('<empty>', '443')])  # the unpublished first-remove result alone is not judged:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, pktmon=lambda *a: SimpleNamespace(
+                **dict(vars(fake(*a)), returncode=1)) if a == ('filter', 'remove') else fake(*a)):  # the filter list proves the state
+            self.assertTrue(fence.Capture(Path(tmp) / 'nic', [12], F.Ledger()).start())
+        for step in ('stop', 'filter'):  # cleanup's abort
+            cap = fence.Capture(Path('.'), [12], F.Ledger())
+            cap.active = True
+            with self.subTest(abort=step), mock.patch.multiple(fence, pktmon=lambda *a: SimpleNamespace(
+                    returncode=int(a[0] == step == 'filter'), stderr='x' * (a[0] == step == 'stop'))):
+                self.assertFalse(cap.abort())
 
     def test_restricted_nic_hit_goes_to_the_ledger(self):
         ledger, c = F.Ledger(), {}
@@ -740,13 +814,15 @@ class Preflight(unittest.TestCase):
                  cmd=lambda self, n, **k: {'query-version': {'qemu': {'major': 11, 'minor': 1, 'micro': 3}}, 'query-status': {'status': 'prelaunch'}}.get(n, {}))
         shell = {'(Get-NetIPAddress': H, 'Find-NetRoute': '00-0D-3A-11-22-33 %s Up' % H, 'Get-DnsClientServerAddress': '6 ' + R0}
         listing = LIST + '    7 00-0D-3A-11-22-33 Microsoft Hyper-V Network Adapter\n'
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
-                fence, dns_servers=lambda: [R0], ps=lambda cmd: next(v for k, v in shell.items() if k in cmd), socket=sock, Qmp=q, Capture=cap,
-                pktmon=lambda *a: SimpleNamespace(returncode=0, stdout=listing, stderr=''), ask=lambda s, n, p, port=53: asked.append((s, n, p)) is None,
-                slirp_ok=lambda *a: True, pause=lambda s: None):
-            ctx, res = {'work': Path(tmp), 'busybox': b'', 'modules': {k: b'' for k in F.MODULES}, 'exe': 'q', 'fw': 'f', 'kernel': 'k', 'args': ARGS,
-                        'capdir': Path(tmp) / 'nic'}, SimpleNamespace()
-            fence.preflight(ctx, res, F.Ledger())
+        for bad in ({'returncode': 1}, {'stderr': 'Warning'}, {}):  # adapter discovery must succeed cleanly; the last is the real check
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                    fence, dns_servers=lambda: [R0], ps=lambda cmd: next(v for k, v in shell.items() if k in cmd), socket=sock, Qmp=q, Capture=cap,
+                    pktmon=lambda *a: SimpleNamespace(**{'returncode': 0, 'stdout': listing, 'stderr': '', **bad}),
+                    ask=lambda s, n, p, port=53: asked.append((s, n, p)) is None, slirp_ok=lambda *a: True, pause=lambda s: None):
+                ctx, res = {'work': Path(tmp), 'busybox': b'', 'modules': {k: b'' for k in F.MODULES}, 'exe': 'q', 'fw': 'f', 'kernel': 'k', 'args': ARGS,
+                            'capdir': Path(tmp) / 'nic'}, SimpleNamespace()
+                with self.assertRaises(F.Refused) if bad else contextlib.nullcontext():
+                    fence.preflight(ctx, res, F.Ledger())
         self.assertEqual(made['comps'], [7])  # the selected route's adapter, nothing else
         self.assertIn('user,id=arxnet0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:49152-10.0.2.15:443', made['argv'])
         self.assertEqual((ctx['r0'], ctx['h'], ctx['saved'], res.upstream), (R0, H, [(6, [R0])], (R0, 53, 53)))
@@ -775,6 +851,25 @@ class RunAndCleanup(unittest.TestCase):
                 with contextlib.suppress(F.Refused):
                     self.assertFalse(call())
                 self.assertLess(time.monotonic() - t, 1.2)  # unbounded: 3 s and 2.5 s
+
+    def test_the_runner_lookup_must_resolve_before_any_dns_change(self):
+        q, a, nop = F.query('github', zone='com'), b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + bytes(4), lambda self, *x: None
+        resp = lambda flags, count, body=a: q[:2] + struct.pack('>5H', flags, 1, count, 0, 0) + q[12:] + body
+        good = resp(0x8180, 1)
+        cases = {'SERVFAIL': resp(0x8182, 1), 'NXDOMAIN': resp(0x8183, 0, b''), 'no answer': resp(0x8180, 0, b''), 'truncated': resp(0x8380, 1),
+                 'cut answer': resp(0x8180, 1, a[:-2]), 'CNAME only': resp(0x8180, 1, a[:2] + struct.pack('>HHIH', 5, 1, 60, 2) + b'\xc0\x0c'), 'ok': good}
+        serve = lambda self, ip, lsym, port=53: self.ports.__setitem__(lsym, (ip, 53, 53))
+        for name, reply in cases.items():
+            for proto in ('udp', 'tcp'):
+                replies, dns = {'udp': good, 'tcp': good, proto: reply}, []
+                with self.subTest(name, proto=proto), mock.patch.object(fence.Resolver, 'serve', serve), mock.patch.object(
+                        fence.socket, 'socket', fake(settimeout=nop, sendto=nop, recv=lambda self, n: replies['udp'])), mock.patch.multiple(
+                        fence, tcp_exchange=lambda *x: replies['tcp'], boot=lambda *x: None, set_dns=lambda *x: dns.append(x), END=[float('inf')]):
+                    try:
+                        fence.run({'h': H, 'r0': R0, 'saved': [(6, [R0])]}, {'s0_gate': True}, [], fence.Resolver(F.Ledger()), F.Ledger())
+                    except F.Refused as e:
+                        dns.append(str(e))
+                    self.assertEqual(dns[0] == 'a listener does not forward ordinary lookups', name != 'ok')
 
     def test_s0_gate_stops_before_any_dns_change(self):
         calls, setup = [], {'s0_gate': 'not reached'}
