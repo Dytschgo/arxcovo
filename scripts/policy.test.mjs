@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { budget, eligible, duration, queueMeasurement, RUST_UBUNTU_RUNNER } from './policy.mjs';
+import { budget, eligible, duration, queueMeasurement, RUST_UBUNTU_RUNNER, UBUNTU_OFFLINE, UBUNTU_OFFLINE_STEPS } from './policy.mjs';
 import { actualRuns } from './fixtures/ci-queue-credit-runs.mjs';
 import { historicalSplitFirstAttempt } from './fixtures/ci-split-first-attempt.mjs';
 import { pinnedRustFirstAttempt } from './fixtures/ci-pinned-rust-first-attempt.mjs';
@@ -115,11 +115,13 @@ test('the archive layout includes the build and both shards on the Windows execu
   assertSplitInvalid(data, 'missing independent Windows checks job');
 });
 
+const windowsFenceStep = { name: 'Test authority fence tooling and compiler controls', status: 'completed', conclusion: 'success' };
+
 function fencedSample() {
   const data = splitSample(Array(6).fill([0, 200, 530]), Array(3).fill([850, 860, 870]));
   const first = data.jobs.jobs.find(job => job.name === 'rust (windows-latest)');
   const build = { ...first, id: 11, name: 'rust (windows-latest, build)', completed_at: iso(450) };
-  const checks = { ...first, id: 12, name: 'rust (windows-latest, checks)' };
+  const checks = { ...first, id: 12, name: 'rust (windows-latest, checks)', steps: [windowsFenceStep] };
   const fence = { ...first, id: 13, name: 'authority fence (ubuntu-latest)', labels: [RUST_UBUNTU_RUNNER], completed_at: iso(840) };
   Object.assign(first, { name: 'rust (windows-latest, shard 1/2)', created_at: iso(450), started_at: iso(500), completed_at: iso(800) });
   const second = { ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', completed_at: iso(850) };
@@ -206,6 +208,82 @@ test('the fenced layout adds the Linux authority fence as a worker every gate wa
   data.jobs.jobs.pop();
   data.jobs.total_count = 12;
   assert.equal(measure(data).credit, 'applied', 'the twelve-job main baseline before the fence stays measurable');
+});
+
+const offlineSteps = UBUNTU_OFFLINE_STEPS.map(name => ({ name, status: 'completed', conclusion: 'success' }));
+
+function splitWindowsFenceSample() {
+  const data = fencedSample();
+  data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
+  const checks = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, checks)');
+  const fence = {
+    ...checks, id: 14, name: 'authority fence (windows-latest)', started_at: iso(100), completed_at: iso(849),
+  };
+  checks.steps = [];
+  data.jobs.jobs.push(fence);
+  data.jobs.total_count = 11;
+  data.jobs.jobs.find(job => job.name === 'rust (ubuntu-latest)').steps = offlineSteps;
+  return { data, checks, fence };
+}
+
+test('the standalone Windows fence contributes timing and must succeed before either gate', () => {
+  const { data, checks, fence } = splitWindowsFenceSample();
+  assert.deepEqual([measure(data).credit, measure(data).longestJobSeconds], ['applied', 749]);
+
+  for (const conclusion of ['failure', 'cancelled']) {
+    fence.conclusion = conclusion;
+    assert.equal(measure(data).credit, 'withheld:not-green', conclusion);
+  }
+  fence.conclusion = 'skipped';
+  assertSplitInvalid(data, 'skipped standalone fence');
+  fence.conclusion = 'success';
+  fence.steps = [{ ...windowsFenceStep, conclusion: 'skipped' }];
+  assertSplitInvalid(data, 'green fence job with a skipped test step');
+  fence.steps = [windowsFenceStep];
+  fence.completed_at = iso(851);
+  assertSplitInvalid(data, 'gate created before the Windows fence completed');
+  fence.completed_at = iso(849);
+  fence.labels = [RUST_UBUNTU_RUNNER];
+  assertSplitInvalid(data, 'standalone fence on the wrong runner');
+  data.jobs.jobs.pop();
+  data.jobs.total_count = 10;
+  assertSplitInvalid(data, 'ten jobs without either form of Windows fence');
+  checks.steps = [windowsFenceStep];
+  assert.equal(measure(data).credit, 'applied', 'historical embedded fence remains measurable');
+});
+
+test('the Ubuntu offline worker is part of the twelve-job budget and must execute every suite', () => {
+  const { data } = splitWindowsFenceSample();
+  const rust = data.jobs.jobs.find(job => job.name === 'rust (ubuntu-latest)');
+  const offline = { ...rust, id: 15, name: UBUNTU_OFFLINE, started_at: iso(0), completed_at: iso(850) };
+  rust.steps = [];
+  data.jobs.jobs.push(offline);
+  data.jobs.total_count = 12;
+  assert.deepEqual([measure(data).credit, measure(data).longestJobSeconds], ['applied', 850]);
+  for (const conclusion of ['failure', 'cancelled']) {
+    offline.conclusion = conclusion;
+    assert.equal(measure(data).credit, 'withheld:not-green', conclusion);
+  }
+  offline.conclusion = 'skipped';
+  assertSplitInvalid(data, 'skipped offline job');
+  offline.conclusion = 'success';
+  for (const step of offlineSteps) {
+    offline.steps = offlineSteps.filter(other => other !== step);
+    assertSplitInvalid(data, `missing ${step.name}`);
+    offline.steps.push({ ...step, conclusion: 'skipped' });
+    assertSplitInvalid(data, `skipped ${step.name}`);
+  }
+  offline.steps = offlineSteps;
+  offline.completed_at = iso(851);
+  assertSplitInvalid(data, 'gate created before the offline worker completed');
+  offline.completed_at = iso(850);
+  offline.labels = ['ubuntu-latest'];
+  assertSplitInvalid(data, 'offline worker on an unpinned runner');
+  data.jobs.jobs.pop();
+  data.jobs.total_count = 11;
+  assertSplitInvalid(data, 'missing offline worker cannot pass as the eleven-job CI layout');
+  rust.steps = offlineSteps;
+  assert.equal(measure(data).credit, 'applied', 'historical embedded suites remain measurable');
 });
 
 test('early-created nine-job gates are invalid and retain the original 900-second wall rule', () => {

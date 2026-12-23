@@ -114,10 +114,14 @@ test('main finds the latest full rerun behind a newer partial rerun', () => {
   ]);
 });
 
-test('main recovers a sharded run only with the same complete ten-job topology', () => {
+test('main recovers sharded runs only with the same complete job topology', () => {
   for (const [scenario, state, description] of [
     ['recovery-sharded-full-rerun', 'success', /attempt 2: wall 613s, charged 611s/],
     ['recovery-sharded-topology-changed', 'failure', /attempt 1:.*did not succeed/],
+    ['recovery-windows-fence-full', 'success', /attempt 2: wall 613s, charged 611s/],
+    ['recovery-windows-fence-missing', 'failure', /attempt 1:.*did not succeed/],
+    ['recovery-ubuntu-offline-full', 'success', /attempt 2: wall 613s, charged 611s/],
+    ['recovery-ubuntu-offline-missing', 'failure', /attempt 1:.*did not succeed/],
   ]) {
     const result = evaluate(scenario);
     assert.equal(result.error, null);
