@@ -2092,7 +2092,9 @@ on the run sheet before Create, so that both hold:
   lifetime ends.
 - **Short enough.** It ends, with time left for disposal, before the activation, both
   receipts and the preparation deadline expire ([lifetimes](#activation-and-revocation-bindings)).
-  Disposal needs an active release.
+  Disposal needs an active release. The VM must also expire **and** be disposed before
+  the 4-hour Session 2 grant ends ([mid-segment expiry](#mid-segment-expiry-recovery)),
+  with room left for the remaining signing and teardown cards through `S6-14`.
 
 If no value satisfies both, do not create the VM. Report it instead.
 
@@ -2121,13 +2123,13 @@ observed, and keep storage and producers in place.
   is retired after record 9, so record it `unknown` unless observed in that window.
 - **Rollback:** none; the card changes nothing.
 
-Then **N-LH-08** (no root), same route: observe the VM stopped; restart the **same**
-VM; require the same VM, a distinct boot and fresh readiness (the first boot's
+Then **N-LH-08** (no root), same route: observe the VM stopped; then, before the
+restart, check the remaining lifetime under the
+[VM lifetime rule](#s6-12--restart-and-restage); only then restart the **same** VM.
+Require the same VM, a distinct boot and fresh readiness (the first boot's
 response refuses). The new selection discards the old boot's facts: the first
 record bound to the new boot follows selection and precedes admission, none bound
-to the old boot follows it, and refresh stays continuous while the boot runs. Before
-the restart, check the remaining lifetime under the
-[VM lifetime rule](#s6-12--restart-and-restage). Then let the TEST VM expire, which
+to the old boot follows it, and refresh stays continuous while the boot runs. Then let the TEST VM expire, which
 disposes of it, and record child release, allocation disposition and claims closed or
 retained. Keep the cleanup receipt separate. Keep
 the publisher running while the boot needs live evidence.
@@ -2139,7 +2141,9 @@ one case recovers without a card: a Start is refused before reservation, with th
 worker session still alive, on the same host boot, with the service running and its
 release active, and fully recorded before the VM's lifetime ends. An actor call that
 errors is a locked case below. Record `vm_start` `failed`, no guest attempt, no media
-and no child. Do not restart that VM. A second
+and no child. If the local cancellation missed its slice, the release is proven later,
+at expiry: `vm_start` then reads `interrupted` with cleanup `cleanup_unconfirmed` and the
+VM `recovering`, still with no guest attempt, media or child. Do not restart that VM. A second
 Create is refused until expiry: `state_unavailable` on the native route, or `disk` if
 the disk cap refuses first. At expiry, record one confirmed cleanup, one disposal and
 one discharge. Then a fresh Create with a new request key must be admitted.

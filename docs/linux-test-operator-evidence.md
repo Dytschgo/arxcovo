@@ -212,8 +212,11 @@ running and its release still active, and fully recorded before the VM's
 lifetime ends. Fully recorded means `vm_operation` for that Start no longer
 reads `pending`. An ordinary refusal keeps the session; an actor call that
 errors is a locked case below. Expect `vm_start` to end
-`failed`, no guest attempt, no media and no child. The VM is disposal-only: do
-not restart it. A second Create is refused until expiry; on the native route
+`failed`, no guest attempt, no media and no child. If the local cancellation
+missed its slice (for example while the store was busy), the release is proven
+later, at expiry, instead: `vm_start` then ends `interrupted` with cleanup
+`cleanup_unconfirmed`, the VM reads `recovering`, and there is still no guest
+attempt, media or child. The VM is disposal-only: do not restart it. A second Create is refused until expiry; on the native route
 it answers `state_unavailable` (custody refuses the held clone), or `disk` if
 the disk cap already refuses a second charge. At expiry, require one confirmed
 cleanup, one disposal, one discharge and a settled allocation. Then a fresh
@@ -222,7 +225,7 @@ Create with a new request key is admitted.
 **Lifetime ended first (known limit, accepted 2026-12-23).** If the VM's
 lifetime ends while its refused Start is still being processed or recorded,
 the Start can end `interrupted`, with its own cleanup `confirmed` or
-`unconfirmed`, and the disk may or may not be freed. The service may also fence:
+`cleanup_unconfirmed`, and the disk may or may not be freed. The service may also fence:
 every VM tool then answers `unknown tool or arguments` and no new VM is
 accepted. If this happens, stop the run even if the service stays open. Record
 the Start operation, the VM's state and whether the tools still answer. Keep the

@@ -102,7 +102,8 @@ release under its designated cleanup activity.
 >   refuses unless no permission is stored. (Every controller store open
 >   also checks the V26 table, its indexes and its single-use trigger against
 >   theirs. The backup-owner open checks only the schema version and the v22
->   installed tables.);
+>   installed tables. The read-only dashboard catalog open
+>   (`DashboardCatalog::open`) checks only the schema version.);
 > - the run row, the prepared allocation and the installed-VM enrollment (or
 >   the anchor) still match exactly;
 > - the writer journal, host boot and binding are the registering writer's,
@@ -143,7 +144,27 @@ release under its designated cleanup activity.
 > release nothing for an unreserved boot and are retried at the next sweep. A
 > missed cutoff does not prove that nothing was written: a commit already under
 > way can still finish as `Cancelled`, and a later sweep reads it. If a cutoff
-> hides a contradiction, the storage readback still refuses disposal.
+> hides a contradiction, the storage readback still refuses disposal for an
+> unreserved boot (no closed attempt), a contradicted `Cancelled` permission, or
+> a permission whose preparation and boot conflict with the run. A matching
+> `Pending` permission reads as not cancelled there and leaves the ordinary
+> closed-attempt proof in place, which matters only in an already inconsistent
+> store.
+>
+> **Release proven later, at expiry (this case only).** If local cancellation
+> misses its slice (for example while the store is busy) and the actor route
+> mints no evidence, the refused Start completes with no release proof. The
+> service then keeps the receipt's boot ID and settles the Start in one
+> transaction only if durable rows show the boot unspent: its stored permission
+> for exactly this run is `Pending` or `Cancelled`, passes the verifier with the
+> run unreleased, and no attempt names the boot or its operation. The Start then
+> ends `interrupted` with cleanup unconfirmed and the VM is recovering. No
+> release is recorded or claimed. Expiry releases the boot later through the
+> same local cancellation and disposes as below. A missing, `Reserved`,
+> mismatched, unverifiable or contradicted permission, or an attempt naming the
+> boot or its operation, fences as before. Startup and crash recovery do not
+> take this route. Boot registration refuses while a `Pending` permission is
+> outstanding, and a recovering VM admits no Start.
 >
 > **A cancelled VM is disposal-only.** It cannot be restarted. The charge
 > stays held, and a second Create is refused, until ordinary expiry. On the
@@ -162,7 +183,7 @@ release under its designated cleanup activity.
 >    tolerates two orders: an Expiry owner already pinned on the preparation and
 >    the run, or a scoped expiry tombstone with a confirmed disposal receipt
 >    that interrupted this Start in the same settlement. Then the Start ends
->    `interrupted`, not `failed`. Other orders still fence, for example expiry
+>    `interrupted`, not `failed`. Other orders can still fence, for example expiry
 >    reaching the VM before the Start is marked accepted, or a Start call still
 >    outstanding when the lifetime ends. The disk may already be freed when the
 >    service fences. No unsafe launch or release follows.
@@ -170,9 +191,11 @@ release under its designated cleanup activity.
 >    cleared the stored boot intent, so a completion naming another boot is not
 >    detected there. That needs an inconsistent journal. The branch writes
 >    nothing and grants no launch or release.
-> 3. *Its proof can be pruned first.* A fresh Create prunes expired operation
->    receipts, and the disposal receipt goes with them. Outbox and tombstone
->    retention can also remove the rows. A projection delayed past that fences.
+> 3. *Its proof can be pruned first.* Each fresh Create, Start or Stop admission
+>    prunes expired operation receipts, and the disposal receipt goes with them.
+>    Activity retention keeps only the newest terminal receipts
+>    (`MAX_RECEIPTS` = 128), and outbox and tombstone retention can also remove
+>    the rows. A projection delayed past that fences.
 >
 > Any other terminal state also refuses and fences.
 >
