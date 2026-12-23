@@ -287,5 +287,9 @@ async fn actor_loss_before_disposal_keeps_the_charge() {
         request.cancel();
     })
     .await;
-    assert_eq!(code, ExitCode::Clean);
+    assert_eq!(
+        code,
+        ExitCode::Store,
+        "a clone whose disposal is unconfirmed never reports a clean stop"
+    );
 }
