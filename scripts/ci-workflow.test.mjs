@@ -4,7 +4,7 @@ import { mkdtempDisposableSync, mkdtempSync, readFileSync, rmSync, rmdirSync } f
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { RUST_UBUNTU_RUNNER } from './policy.mjs';
+import { RUST_UBUNTU_RUNNER, UBUNTU_OFFLINE, UBUNTU_OFFLINE_STEPS } from './policy.mjs';
 import yaml from 'js-yaml';
 
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -19,15 +19,16 @@ const rustMatrix = `${matrixHeader}[ubuntu-latest]
 `;
 const rustName = "${{ matrix.os }}${{ matrix.os == 'windows-latest' && ', checks' || '' }}";
 const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
-const verifyNeeds = ['rust', 'authority_fence', 'windows_authority_fence', 'ui', 'windows_build', 'windows_test'];
+const verifyNeeds = ['rust', 'authority_fence', 'windows_authority_fence', 'ui', 'windows_build', 'windows_test', 'ubuntu_offline'];
 const gate = `$rust = '\${{ needs.rust.result }}'
 $ui = '\${{ needs.ui.result }}'
 $windowsBuild = '\${{ needs.windows_build.result }}'
 $windowsTest = '\${{ needs.windows_test.result }}'
 $authorityFence = '\${{ needs.authority_fence.result }}'
 $windowsAuthorityFence = '\${{ needs.windows_authority_fence.result }}'
-if ($rust -ne 'success' -or $ui -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success' -or $windowsAuthorityFence -ne 'success') {
-  Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence windows_authority_fence=$windowsAuthorityFence"
+$ubuntuOffline = '\${{ needs.ubuntu_offline.result }}'
+if ($rust -ne 'success' -or $ui -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success' -or $windowsAuthorityFence -ne 'success' -or $ubuntuOffline -ne 'success') {
+  Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence windows_authority_fence=$windowsAuthorityFence ubuntu_offline=$ubuntuOffline"
   exit 1
 }
 `;
@@ -154,7 +155,7 @@ function stepBlocks(text, id) {
   });
 }
 
-test('ci.yml runs exactly the eleven Ubuntu and Windows jobs on every event, with no macOS leg', () => {
+test('ci.yml runs exactly the twelve Ubuntu and Windows jobs on every event, with no macOS leg', () => {
   assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
   assert.deepEqual(ci.jobs.rust.strategy, { 'fail-fast': false, matrix: { os: ['ubuntu-latest'], include: [{ os: 'windows-latest' }] } });
   for (const id of ['ui', 'verify']) {
@@ -231,7 +232,7 @@ test('the macOS jobs are exactly the steps of the ci.yml rust and ui jobs that r
 
 test('CI runs the independent workers in parallel and requires all Windows build and test jobs', () => {
   assert.deepEqual(workflow.split('\n').filter(line => /^\S/.test(line)), ['name: CI', 'on:', 'concurrency:', 'permissions:', 'jobs:']);
-  assert.deepEqual(Object.keys(jobs), ['rust', 'authority_fence', 'windows_authority_fence', 'windows_build', 'windows_test', 'ui', 'verify']);
+  assert.deepEqual(Object.keys(jobs), ['rust', 'ubuntu_offline', 'authority_fence', 'windows_authority_fence', 'windows_build', 'windows_test', 'ui', 'verify']);
   for (const id of ['rust', 'ui']) {
     const env = id === 'rust' ? "    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n" : '';
     const runner = id === 'rust'
@@ -434,10 +435,10 @@ test('hosted C14 quarantine cannot widen past that single step', () => {
   }
 });
 
-test('required gates reject incomplete Rust, UI, Windows build, Windows test and authority fence results', () => {
+test('required gates reject incomplete results from every worker', () => {
   const actualGate = ci.jobs.verify.steps[0].run;
   assert.equal(actualGate, gate);
-  const dependencies = ['rust', 'ui', 'windows_build', 'windows_test', 'authority_fence', 'windows_authority_fence'];
+  const dependencies = ['rust', 'ui', 'windows_build', 'windows_test', 'authority_fence', 'windows_authority_fence', 'ubuntu_offline'];
   const success = Object.fromEntries(dependencies.map(name => [name, 'success']));
   const statuses = [success, ...dependencies.flatMap(name =>
     ['failure', 'cancelled', 'abandoned', 'skipped', ''].map(status => ({ ...success, [name]: status })))];
@@ -482,6 +483,47 @@ test('required gates reject incomplete Rust, UI, Windows build, Windows test and
   } finally {
     rmSync(gatePath, { force: true });
     rmdirSync(directory);
+  }
+});
+
+function assertUbuntuOfflineWorker(doc) {
+  const worker = doc.jobs.ubuntu_offline;
+  assert.deepEqual(worker, {
+    name: UBUNTU_OFFLINE,
+    'runs-on': RUST_UBUNTU_RUNNER,
+    'timeout-minutes': 20,
+    steps: [
+      doc.jobs.rust.steps[0],
+      {
+        name: 'Check the shipping credential observer offline',
+        run: "python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'",
+      },
+      {
+        name: 'Check the Session 2 scoped root runner offline',
+        run: "python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py'",
+      },
+      {
+        name: 'Test the G3 observer receiver and mailbox relay',
+        shell: 'pwsh',
+        run: "$env:ARX_OBSERVER_SOCKET_TEST = '1'\n" +
+          'python -I -B -m unittest discover -s tools/acceptance/g3_observer -v\n' +
+          'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n',
+      },
+    ],
+  });
+  assert.deepEqual(worker.steps.slice(1).map(step => step.name), UBUNTU_OFFLINE_STEPS);
+  assert.deepEqual(doc.jobs.verify.needs, verifyNeeds);
+}
+
+test('the gated Ubuntu offline job retains every suite and its execution options', () => {
+  assertUbuntuOfflineWorker(ci);
+  const omittedDependency = globalThis.structuredClone(ci);
+  omittedDependency.jobs.verify.needs.pop();
+  assert.throws(() => assertUbuntuOfflineWorker(omittedDependency), assert.AssertionError);
+  for (let index = 1; index <= UBUNTU_OFFLINE_STEPS.length; index++) {
+    const omittedSuite = globalThis.structuredClone(ci);
+    omittedSuite.jobs.ubuntu_offline.steps.splice(index, 1);
+    assert.throws(() => assertUbuntuOfflineWorker(omittedSuite), assert.AssertionError);
   }
 });
 
@@ -537,7 +579,7 @@ function assertAuthorityFenceOnLinuxAndWindows(workflowText) {
     authorityFenceLinuxStep,
   ]);
   assert.deepEqual(doc.jobs.verify.needs, verifyNeeds);
-  assert.match(doc.jobs.verify.steps[0].run, /-or \$authorityFence -ne 'success' -or \$windowsAuthorityFence -ne 'success'\)/);
+  assert.match(doc.jobs.verify.steps[0].run, /-or \$authorityFence -ne 'success' -or \$windowsAuthorityFence -ne 'success'/);
 }
 
 test('authority fence suites run in independent workers and both required gates wait for them', () => {
@@ -545,9 +587,11 @@ test('authority fence suites run in independent workers and both required gates 
   for (const [from, to] of [
     [`  authority_fence:\n${jobs.authority_fence}`, ''],
     [`  windows_authority_fence:\n${jobs.windows_authority_fence}`, ''],
-    ['    runs-on: ubuntu-24.04\n', '    runs-on: windows-latest\n'],
-    ['    runs-on: ubuntu-24.04\n', '    runs-on: macos-latest\n'],
-    ['    timeout-minutes: 20\n    steps:\n', "    timeout-minutes: 20\n    if: ${{ false }}\n    steps:\n"],
+    ...['windows-latest', 'macos-latest'].map(label => [
+      '    name: authority fence (ubuntu-latest)\n    runs-on: ubuntu-24.04\n',
+      `    name: authority fence (ubuntu-latest)\n    runs-on: ${label}\n`,
+    ]),
+    [`  authority_fence:\n${jobs.authority_fence}`, `  authority_fence:\n${jobs.authority_fence.replace('    steps:\n', '    if: ${{ false }}\n    steps:\n')}`],
     ["      - name: Test authority fence tooling and Linux compiler controls\n        shell: pwsh\n",
       "      - name: Test authority fence tooling and Linux compiler controls\n        if: runner.os == 'Windows'\n        shell: pwsh\n"],
     [`          ${authorityFenceDiscover} -v\n`, `          ${authorityFenceDiscover.replace("'test_*.py'", "'test_check.py'")} -v\n`],
@@ -926,9 +970,10 @@ test('Rust retains every native, Python and package validation with exact comman
     `name: Pure Unix experiment guards (no provisioning)
         run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'`,
     `name: Check the shipping credential observer offline
+        if: runner.os != 'Linux'
         run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'`,
     `name: Check the Session 2 scoped root runner offline
-        if: runner.os != 'macOS'
+        if: runner.os == 'Windows'
         run: python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py'`,
     `name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
@@ -954,13 +999,6 @@ test('Rust retains every native, Python and package validation with exact comman
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'`,
     `name: Check the open-minimal fixture responder without a guest
         run: python -I -B -m unittest discover -s tools/acceptance/g3_fixture -v`,
-    `name: Test the G3 observer receiver and mailbox relay
-        if: runner.os == 'Linux'
-        shell: pwsh
-        run: |
-          $env:ARX_OBSERVER_SOCKET_TEST = '1'
-          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Test paused-trial ACL rollback on a scratch bundle
         if: runner.os == 'Windows'
         shell: pwsh
@@ -1671,8 +1709,8 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
   const concurrency = workflow.match(/^concurrency:\n((?:[ \t]+[^\n]*\n)+)/m)?.[1];
   assert.equal(concurrency, "  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n");
   assert.equal((workflow.match(/^\s*concurrency:/gm) ?? []).length, 1);
-  for (const name of ['rust', 'authority_fence', 'windows_authority_fence', 'windows_build', 'windows_test', 'ui', 'verify']) {
-    const timeout = name === 'rust' ? rustTimeout : name === 'authority_fence' ? '    timeout-minutes: 20'
+  for (const name of Object.keys(jobs)) {
+    const timeout = name === 'rust' ? rustTimeout : ['ubuntu_offline', 'authority_fence'].includes(name) ? '    timeout-minutes: 20'
       : name.startsWith('windows_') ? '    timeout-minutes: 25' : '    timeout-minutes: 12';
     assert.deepEqual(jobs[name].match(/^ {4}timeout-minutes:.*$/gm), [timeout], name);
   }
@@ -1682,6 +1720,7 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
     '        timeout-minutes: 2',
     '        timeout-minutes: 2',
     '        timeout-minutes: 5',
+    '    timeout-minutes: 20',
     '    timeout-minutes: 20',
     '    timeout-minutes: 25',
     '    timeout-minutes: 25',

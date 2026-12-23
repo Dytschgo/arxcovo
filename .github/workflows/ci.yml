@@ -55,9 +55,10 @@ jobs:
       - name: Pure Unix experiment guards (no provisioning)
         run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'
       - name: Check the shipping credential observer offline
+        if: runner.os != 'Linux'
         run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'
       - name: Check the Session 2 scoped root runner offline
-        if: runner.os != 'macOS'
+        if: runner.os == 'Windows'
         run: python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py'
       - name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
@@ -83,13 +84,6 @@ jobs:
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'
       - name: Check the open-minimal fixture responder without a guest
         run: python -I -B -m unittest discover -s tools/acceptance/g3_fixture -v
-      - name: Test the G3 observer receiver and mailbox relay
-        if: runner.os == 'Linux'
-        shell: pwsh
-        run: |
-          $env:ARX_OBSERVER_SOCKET_TEST = '1'
-          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test paused-trial ACL rollback on a scratch bundle
         if: runner.os == 'Windows'
         shell: pwsh
@@ -383,6 +377,24 @@ jobs:
         run: python3 -I -B tools/ci/m3-containers/run.py --mode live
       - name: Read-only service artifact checks
         run: python -I scripts/test-service-artifacts.py
+  ubuntu_offline:
+    name: offline harnesses (ubuntu-latest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check the shipping credential observer offline
+        run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'
+      - name: Check the Session 2 scoped root runner offline
+        run: python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py'
+      - name: Test the G3 observer receiver and mailbox relay
+        shell: pwsh
+        run: |
+          $env:ARX_OBSERVER_SOCKET_TEST = '1'
+          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   authority_fence:
     name: authority fence (ubuntu-latest)
     runs-on: ubuntu-24.04
@@ -712,7 +724,7 @@ jobs:
         run: npm run test:desktop
   verify:
     name: verify (${{ matrix.os }})
-    needs: [rust, authority_fence, windows_authority_fence, ui, windows_build, windows_test]
+    needs: [rust, authority_fence, windows_authority_fence, ui, windows_build, windows_test, ubuntu_offline]
     if: ${{ always() }}
     permissions:
       actions: read
@@ -733,8 +745,9 @@ jobs:
           $windowsTest = '${{ needs.windows_test.result }}'
           $authorityFence = '${{ needs.authority_fence.result }}'
           $windowsAuthorityFence = '${{ needs.windows_authority_fence.result }}'
-          if ($rust -ne 'success' -or $ui -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success' -or $windowsAuthorityFence -ne 'success') {
-            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence windows_authority_fence=$windowsAuthorityFence"
+          $ubuntuOffline = '${{ needs.ubuntu_offline.result }}'
+          if ($rust -ne 'success' -or $ui -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success' -or $windowsAuthorityFence -ne 'success' -or $ubuntuOffline -ne 'success') {
+            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence windows_authority_fence=$windowsAuthorityFence ubuntu_offline=$ubuntuOffline"
             exit 1
           }
       - name: Check out Windows nextest verifier

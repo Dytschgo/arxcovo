@@ -8,8 +8,8 @@ const shardedJobNames = new Set([
   ...[...jobNames].filter(name => name !== 'rust (windows-latest)'),
   'rust (windows-latest, shard 1/2)', 'rust (windows-latest, shard 2/2)',
 ]);
-// Historical layouts with macOS only. Current CI has one fence worker per OS
-// and no macOS jobs. A Windows worker failure never qualifies for this retry.
+// Historical layouts with macOS only. The current Ubuntu/Windows workflow
+// has separate fence and Ubuntu offline workers and never qualifies for this retry.
 const archivedJobNames = new Set([
   ...shardedJobNames, 'rust (windows-latest, build)', 'rust (windows-latest, checks)', 'authority fence (ubuntu-latest)',
 ]);

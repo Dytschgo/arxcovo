@@ -5,6 +5,7 @@ import { mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SourceTextModule, SyntheticModule, createContext } from 'node:vm';
+import { UBUNTU_OFFLINE, UBUNTU_OFFLINE_STEPS } from '../policy.mjs';
 
 const scenario = process.argv[2];
 const writeError = scenario.startsWith('status-');
@@ -102,7 +103,8 @@ function recoveryJobs(attempt) {
       ];
     }
   }
-  if (scenario.startsWith('recovery-windows-fence-')) {
+  const offlineWorker = scenario.startsWith('recovery-ubuntu-offline-');
+  if (offlineWorker || scenario.startsWith('recovery-windows-fence-')) {
     for (let i = jobs.length - 1; i >= 0; i--) {
       if (jobs[i].name.endsWith('(macos-latest)')) jobs.splice(i, 1);
     }
@@ -115,7 +117,7 @@ function recoveryJobs(attempt) {
       [13, 'authority fence (ubuntu-latest)', 'ubuntu-24.04'],
       [14, 'authority fence (windows-latest)', 'windows-latest'],
     ]) {
-      if (id === 14 && attempt === 2 && scenario.endsWith('missing')) continue;
+      if (id === 14 && attempt === 2 && scenario === 'recovery-windows-fence-missing') continue;
       const shard = id === 11 || id === 12;
       jobs.push({
         ...checks, id, name, labels: [label], conclusion: 'success',
@@ -124,6 +126,15 @@ function recoveryJobs(attempt) {
         completed_at: at(offset + (id === 10 ? 300 : workerEnd)),
         steps: id === 14 ? [{ name: 'Test authority fence tooling and compiler controls', status: 'completed', conclusion: 'success' }] : [],
       });
+    }
+    const ubuntu = jobs.find(job => job.name === 'rust (ubuntu-latest)');
+    const steps = UBUNTU_OFFLINE_STEPS.map(name => ({ name, status: 'completed', conclusion: 'success' }));
+    if (offlineWorker) {
+      if (!(attempt === 2 && scenario.endsWith('missing'))) {
+        jobs.push({ ...ubuntu, id: 15, name: UBUNTU_OFFLINE, steps });
+      }
+    } else {
+      ubuntu.steps = steps;
     }
     for (const gate of jobs.filter(job => job.name.startsWith('verify ('))) {
       gate.steps = [{ name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: firstRed ? 'skipped' : 'success' }];
