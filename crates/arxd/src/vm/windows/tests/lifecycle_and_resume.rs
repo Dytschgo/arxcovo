@@ -244,13 +244,8 @@ async fn docker_trial_listener_belongs_to_the_held_fixture_child() {
 
 #[tokio::test]
 async fn creation_time_job_holds_child_and_excludes_other_inheritable_handles() {
-    let attrs = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
-        lpSecurityDescriptor: null_mut(),
-        bInheritHandle: 1,
-    };
     // A separate inheritable event is deliberately absent from the handle list.
-    let probe = unsafe { owned(CreateEventW(&raw const attrs, 1, 0, null())) }.unwrap();
+    let probe = crate::win32::create_event(true, false, true).unwrap();
     let Some((mut child, stdio)) = fixture_launch(probe.as_raw_handle() as usize) else {
         return;
     };

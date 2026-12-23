@@ -103,6 +103,8 @@ mod tests {
                 let watch = JobWatch::attach(&job).unwrap();
                 drop(job);
                 if empty {
+                    // SAFETY: the watch owns the completion port, and this
+                    // synthetic notification carries a null overlapped pointer.
                     succeeded(unsafe {
                         PostQueuedCompletionStatus(
                             watch.0.as_raw_handle(),
@@ -117,8 +119,7 @@ mod tests {
             } else {
                 None
             };
-            let process =
-                unsafe { owned(CreateEventW(null(), 1, i32::from(exited), null())) }.unwrap();
+            let process = crate::win32::create_event(true, exited, false).unwrap();
             let slot = Slot {
                 charge: tempfile::tempfile().unwrap(),
                 state: RefCell::new(ChildState {
