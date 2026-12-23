@@ -137,7 +137,8 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mutants-${{ matrix.scope }}-shard-${{ matrix.shard }}
-          # The artifact root is mutants/: scope-mutants.json and mutants.out/outcomes.json.
+          # The artifact root is mutants/. An empty shard writes its receipt
+          # at the same outcomes.json path as a populated shard.
           path: |
             ${{ runner.temp }}/mutants/scope-mutants.json
             ${{ runner.temp }}/mutants/mutants.out/outcomes.json
@@ -196,8 +197,8 @@ jobs:
           set -euo pipefail
           # Name every shard explicitly; the summarizer refuses a missing,
           # repeated or mislabeled shard and any mutant outside the scope.
-          # A library-judged scope also proves from each baseline log that its
-          # filter ran tests, and only tests of its module.
+          # For a library-judged scope, every populated shard proves from its
+          # baseline log that its filter ran only tests of its module.
           args=()
           for ((k = 0; k < SHARD_COUNT; k++)); do
             dir="$SHARDS/mutants-$SCOPE-shard-$k"

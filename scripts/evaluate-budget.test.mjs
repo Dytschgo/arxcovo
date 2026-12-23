@@ -13,15 +13,34 @@ test('fast main passes without history or a candidate measurement', async () => 
   const { io, posts } = fixture();
   io.getCandidateRun = () => assert.fail('fast baseline needs no candidate');
   await evaluatePullRequests(io);
-  assert.equal(posts.at(-1).state, 'success');
+  assert.deepEqual(posts.map(post => post.state), ['success']);
   assert.match(posts.at(-1).description, /42: attempt 1: wall 40s/);
 });
-test('measurement failure invalidates old success for every discovered PR', async () => {
+test('measurement failure invalidates old success for every discovered ready PR', async () => {
   const { io, posts, pr } = fixture();
-  io.listPullRequests = () => [pr, { ...pr, number: 2, head: { sha: 'b'.repeat(40) } }];
+  io.listPullRequests = () => [pr, { ...pr, number: 2, draft: true, head: { sha: 'b'.repeat(40) } }];
   io.getMainRun = () => { throw Error('API failed'); };
   await assert.rejects(evaluatePullRequests(io));
-  assert.deepEqual(posts.map(post => post.state), ['failure', 'failure']);
+  assert.deepEqual(posts.map(({ sha, state }) => [sha, state]), [[pr.head.sha, 'failure']]);
+});
+test('draft consumes no statuses across main measurements and is evaluated when ready on the same head', async () => {
+  const { io, posts, pr } = fixture();
+  pr.draft = true;
+  for (const main of [{ runId: 41, pending: true }, { runId: 41, seconds: 40, conclusion: 'success' }]) {
+    io.getMainRun = () => main;
+    await evaluatePullRequests(io);
+  }
+  assert.deepEqual(posts, []);
+  io.getPullRequest = () => ({ ...pr, draft: false });
+  await evaluatePullRequests(io);
+  assert.deepEqual(posts.map(({ sha, state }) => [sha, state]), [[pr.head.sha, 'success']]);
+});
+test('PR converted to draft during evaluation receives no final status', async () => {
+  const { io, posts, pr } = fixture();
+  let reads = 0;
+  io.getPullRequest = () => ({ ...pr, draft: ++reads > 1 });
+  await evaluatePullRequests(io);
+  assert.deepEqual(posts, []);
 });
 test('removed label cannot reuse the old ci-speed snapshot', async () => {
   const { io, posts, pr } = fixture();
@@ -50,6 +69,19 @@ test('falling back to the failed first attempt invalidates a success from the sa
   assert.match(posts[0].description, /^Main run 42: attempt 1:/);
 });
 
+test('changed main timing invalidates old success before reading a candidate', async () => {
+  const { io, posts, pr } = fixture();
+  pr.labels = [{ name: 'ci-speed' }];
+  io.getStatus = () => ({ state: 'success', description: 'Main run 42: attempt 1: wall 700s, charged 690s; budget satisfied' });
+  io.getMainRun = () => ({ runId: 42, seconds: 931, chargedSeconds: 930, longestJobSeconds: 930, credit: 'applied', conclusion: 'success' });
+  io.getCandidateRun = () => {
+    assert.deepEqual(posts.map(post => post.state), ['pending']);
+    return null;
+  };
+  await evaluatePullRequests(io);
+  assert.deepEqual(posts.map(post => post.state), ['pending', 'failure']);
+});
+
 test('a non-green main under 900 seconds blocks without reading a speed candidate', async () => {
   const { io, posts, pr } = fixture();
   pr.labels = [{ name: 'ci-speed' }];
@@ -66,7 +98,7 @@ test('repeated idle evaluations never consume statuses for unchanged results', a
     const publisher = statusPublisher({ readStatus: sha => stored.get(sha), createStatus: (sha, state, description) => { posts.push({ sha, state, description }); stored.set(sha, { state, description }); } });
     await evaluatePullRequests({ ...io, getStatus: publisher.get, postStatus: publisher.post });
   }
-  assert.deepEqual(posts.map(post => post.state), ['pending', 'success']);
+  assert.deepEqual(posts.map(post => post.state), ['success']);
 });
 test('a capped PR cannot strand a fresh PR pending', async () => {
   const { io, posts, pr } = fixture();

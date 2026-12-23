@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { duration, queueMeasurement, unfinishedMainRun } from './policy.mjs';
-import { evaluateEvent, statusPublisher } from './evaluate-budget.mjs';
+import { evaluateEvent, StatusLimitError, statusPublisher } from './evaluate-budget.mjs';
 
 const repository = process.env.GITHUB_REPOSITORY;
 if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository ?? '')) throw Error('Invalid repository');
@@ -41,7 +41,20 @@ const getMainRun = () => {
 };
 const statuses = statusPublisher({
   readStatus: sha => api(`commits/${sha}/status?per_page=100`).statuses.find(status => status.context === 'ci-time-budget') ?? null,
-  createStatus: (sha, state, description) => api(`statuses/${sha}`, ['-X', 'POST', '-f', `state=${state}`, '-f', 'context=ci-time-budget', '-f', `description=${description}`]),
+  createStatus: (sha, state, description) => {
+    try {
+      return api(`statuses/${sha}`, ['-X', 'POST', '-f', `state=${state}`, '-f', 'context=ci-time-budget', '-f', `description=${description}`]);
+    } catch (error) {
+      // gh api emits GitHub's structured response on stdout even on HTTP errors.
+      let response;
+      try { response = JSON.parse(error.stdout); } catch { throw error; }
+      if ((response?.status === '422' || response?.status === 422) &&
+          response.errors === 'Validation failed: This SHA and context has reached the maximum number of statuses.') {
+        throw new StatusLimitError(sha);
+      }
+      throw error;
+    }
+  },
 });
 const postStatus = statuses.post;
 

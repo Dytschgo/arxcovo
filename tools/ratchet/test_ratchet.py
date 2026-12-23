@@ -1451,6 +1451,30 @@ class MutationTests(unittest.TestCase):
                 self.assertEqual([len(part) for part in slices], sizes)
                 self.assertEqual(sum(slices, []), names)
 
+    def test_backup_custody_matrices_preserve_every_populated_december_21_slice(self):
+        for scope, total, old_count in (("compose-backup-custody", 105, 13),
+                                        ("compose-backup-custody-unix", 73, 12)):
+            with self.subTest(scope=scope):
+                names = list(range(total))
+                old_slices = [shard_slice(names, k, old_count) for k in range(old_count)]
+                jobs = matrix(scope)["shards"]["include"]
+                scheduled = [shard_slice(names, job["shard"], job["shards"]) for job in jobs]
+                self.assertEqual(scheduled, old_slices[:-1])
+                self.assertTrue(all(scheduled))
+                self.assertEqual(sum(scheduled, []), names)
+
+    def test_slow_scope_matrices_cover_the_scheduled_inventories_without_empty_shards(self):
+        # Inventories published by the December 14 and 21 Mutants runs.
+        for scope, total in (("service-owner-profile-fence", 106),
+                             ("service-owner-profile-fence", 104),
+                             ("cluster-peer-wire", 125)):
+            with self.subTest(scope=scope, total=total):
+                names = list(range(total))
+                jobs = matrix(scope)["shards"]["include"]
+                scheduled = [shard_slice(names, job["shard"], job["shards"]) for job in jobs]
+                self.assertTrue(all(scheduled))
+                self.assertEqual(sum(scheduled, []), names)
+
     def test_complete_shard_set_merges_and_scores_caught_over_caught_plus_missed(self):
         summary = self.summary()
         self.assertEqual({key: summary[key] for key in ("total", "caught", "missed", "timeout", "unviable")},
@@ -1918,6 +1942,86 @@ class MutationTests(unittest.TestCase):
         for extra in ({"lib_tests": None}, {"lib_tests_passed": 3}):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "lib_tests"):
                 read_summary({**plain, **extra})
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_empty_shard_requires_a_receipt_and_never_covers_dropped_mutants(self):
+        labels = ("1:1: x", "2:2: y")
+        listed = listing(*labels, file=SECURITY)
+
+        def cargo(full_list, shard_list):
+            def fake(argv, **_):
+                if "--version" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"cargo-mutants 27.1.0\n")
+                if "--list" in argv:
+                    rows = shard_list if "--shard" in argv else full_list
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rows).encode())
+                # The real tool exits cleanly with no outcome or baseline for an empty slice.
+                return subprocess.CompletedProcess(argv, 0)
+            return fake
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            empty = root / "empty"
+            with patch("collect_mutants.subprocess.run", side_effect=cargo(listed, [])) as invoked:
+                self.assertEqual(collect_mutants.run("lib-scope", empty, 1, "2/3"), 0)
+                self.assertTrue(all("--list" in call.args[0] or "--version" in call.args[0]
+                                    for call in invoked.call_args_list))
+
+            empty_outcomes = empty / "mutants.out/outcomes.json"
+            receipt = empty_outcomes.read_bytes()
+            self.assertFalse((empty / collect_mutants.BASELINE_LOG).exists())
+            for full_list, shard_list, message in (
+                ([], [], "nonempty JSON array"),
+                (listed, listed[1:], "selected mutants for expected empty shard"),
+            ):
+                rejected = root / "rejected"
+                with self.subTest(message), patch("collect_mutants.subprocess.run",
+                                                 side_effect=cargo(full_list, shard_list)):
+                    with self.assertRaisesRegex(ValueError, message):
+                        collect_mutants.run("lib-scope", rejected, 1, "2/3")
+                    self.assertFalse((rejected / "mutants.out/outcomes.json").exists())
+            empty_list = empty / MUTANT_LIST
+            doc = root / "outcomes.json"
+            log = root / "baseline.log"
+            log.write_bytes(lib_log(*SECURITY_TESTS))
+            args = ["collect_mutants.py", "summarize", "--scope", "lib-scope", "--commit", COMMIT,
+                    "--platform", PLATFORM]
+            first = root / "first.json"
+            first.write_text(json.dumps(lib_outcomes((labels[0], "CaughtMutant"))), encoding="utf-8")
+            for index, path, baseline in ((0, first, log), (1, doc, log), (2, empty_outcomes, empty / "absent.log")):
+                args.extend(["--shard", f"{index}/3", str(path), "--mutants", str(empty_list),
+                             "--baseline-log", str(baseline)])
+
+            def cli():
+                output = io.StringIO()
+                with patch("sys.argv", args), redirect_stdout(output):
+                    self.assertEqual(collect_mutants.main(), 0)
+                return json.loads(output.getvalue())
+
+            good = lib_outcomes((labels[1], "MissedMutant"))
+            doc.write_text(json.dumps(good), encoding="utf-8")
+            summary = cli()
+            self.assertEqual((summary["total"], summary["score_percent"], summary["lib_tests_passed"]), (2, 50, 2))
+            empty_outcomes.unlink()
+            with self.assertRaises(FileNotFoundError):
+                cli()
+            empty_outcomes.write_bytes(receipt[:-1])
+            with self.assertRaises(json.JSONDecodeError):
+                cli()
+            empty_outcomes.write_bytes(receipt)
+            forged = json.dumps({**json.loads(receipt), "shard": "1/3"}).encode()
+            doc.write_bytes(forged)
+            with self.assertRaisesRegex(ValueError, "cannot report an empty slice"):
+                cli()
+            for bad, message in ((dict(good, end_time=None), "did not finish"),
+                                 (lib_outcomes(), "outcomes differ from its slice")):
+                doc.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    cli()
+            doc.write_text(json.dumps(good), encoding="utf-8")
+            empty_list.write_text("[]", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "nonempty JSON array"):
+                cli()
 
     @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
     def test_run_fails_the_shard_when_the_library_baseline_ran_nothing(self):

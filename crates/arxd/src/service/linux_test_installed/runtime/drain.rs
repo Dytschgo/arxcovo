@@ -236,9 +236,18 @@ impl InstalledTestRuntime {
             anyhow::ensure!(self.release.grants.revoke_taken(), UNCONFIRMED);
             joined.unwrap_or_else(|_| Err(anyhow!(UNCONFIRMED)))?;
             let effects = self.effects.clone();
+            let release = self.release.clone();
             timeout_at(
                 by,
-                tokio::task::spawn_blocking(move || effects.retire_route()),
+                tokio::task::spawn_blocking(move || {
+                    let retired = effects.retire_route();
+                    let clock_failure_utc_ms = effects
+                        .paired_clock()
+                        .filter(|clock| clock.failed())
+                        .map(|clock| clock.last_good().release().utc_ms);
+                    release.persist_withdrawal_at_shutdown(clock_failure_utc_ms);
+                    retired
+                }),
             )
             .await
             .map_err(|_| anyhow!(UNCONFIRMED))??

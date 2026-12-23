@@ -274,8 +274,25 @@ struct GateState {
     lh03: Option<ReceiptRecord>,
     active: Option<ActiveRelease>,
     pending_inverse: Option<PendingInverse>,
+    /// A witness-loss inverse owed in memory whose journal transaction has yet to commit.
+    witness_inverse_retry: Option<WitnessInverseRetry>,
     /// Recovery readback challenges answered this lifetime, with their monotonic expiry.
     readback_seen: Vec<([u8; 32], u64)>,
+}
+
+const WITNESS_INVERSE_RETRIES: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct WitnessInverseRetry {
+    recorded_utc_ms: u64,
+    observer_attempts_left: u8,
+}
+
+impl GateState {
+    fn runnable_inverse(&self) -> Option<PendingInverse> {
+        self.pending_inverse
+            .filter(|_| self.witness_inverse_retry.is_none())
+    }
 }
 
 /// Release gate over held-custody `release.sqlite3`; always opens closed, never auto-activates.
@@ -404,8 +421,31 @@ impl ReleaseGate {
             Some(active.incarnation),
         );
         let pending = active.to_pending();
-        let _ = self.latch_inverse(state, pending, "witness_loss", "witness_loss", utc_ms);
+        if self
+            .latch_inverse(state, pending, "witness_loss", "witness_loss", utc_ms)
+            .is_err()
+            && state.pending_inverse == Some(pending)
+        {
+            state.witness_inverse_retry = Some(WitnessInverseRetry {
+                recorded_utc_ms: utc_ms,
+                observer_attempts_left: WITNESS_INVERSE_RETRIES,
+            });
+        }
         pending
+    }
+
+    fn retry_witness_inverse(&self, state: &mut GateState) -> Option<PendingInverse> {
+        let pending = state.pending_inverse?;
+        let retry = state.witness_inverse_retry?;
+        self.latch_inverse(
+            state,
+            pending,
+            "witness_loss",
+            "witness_loss",
+            retry.recorded_utc_ms,
+        )
+        .ok()?;
+        Some(pending)
     }
 
     /// Open `release.sqlite3` under held custody, closed, without any blanket revocation.
@@ -441,6 +481,7 @@ impl ReleaseGate {
                 lh03,
                 active: None,
                 pending_inverse,
+                witness_inverse_retry: None,
                 readback_seen: Vec::new(),
             }),
             #[cfg(test)]
@@ -450,6 +491,10 @@ impl ReleaseGate {
 
     pub(crate) fn pending_inverse(&self) -> Option<PendingInverse> {
         self.state.lock().ok().and_then(|s| s.pending_inverse)
+    }
+
+    pub(crate) fn runnable_inverse(&self) -> Option<PendingInverse> {
+        self.state.lock().ok().and_then(|s| s.runnable_inverse())
     }
 
     /// Confirm an inverse ONLY AFTER drain + restoration. Under both locks the target, effective
@@ -469,7 +514,7 @@ impl ReleaseGate {
             .lock()
             .map_err(|_| anyhow::anyhow!("release gate unavailable"))?;
         let selection_guard = selection.lock_writer()?;
-        let Some(p) = state.pending_inverse else {
+        let Some(p) = state.runnable_inverse() else {
             return Ok(false);
         };
         let target = selection_preimage_digest(preimage_enrollment.as_deref());
@@ -524,9 +569,13 @@ impl ReleaseGate {
     ) -> Option<PendingInverse> {
         self.fence_unresolved_custody();
         let Ok(mut state) = self.state.lock() else {
+            selection.fence_public_release();
             return None;
         };
         let selection_guard = selection.lock_writer().ok();
+        if selection_guard.is_none() {
+            selection.fence_public_release();
+        }
         if let Some(active) = state.active.take() {
             self.fail_active_witness(&mut state, selection_guard.as_ref(), &active, now_utc_ms);
             return state.pending_inverse;
@@ -560,21 +609,38 @@ impl ReleaseGate {
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    /// The clock hook has sealed and drained checkpoints. Withdraw here when both locks
-    /// are available. A sample taken inside either lock leaves the active key for the
-    /// current witness check or the passive observer to withdraw and schedule its inverse.
+    /// The clock hook has sealed and drained checkpoints. Hide the selection immediately.
+    /// A sample taken inside either lock leaves the active key for witness checking or drain.
     pub(super) fn close_after_clock_failure(
         &self,
         selection: Option<&InstalledLinuxSelection>,
         now_utc_ms: u64,
     ) {
         self.close_immediately();
+        if let Some(selection) = selection {
+            selection.fence_public_release();
+        }
         if let Ok(mut state) = self.state.try_lock()
             && let Some(selection_guard) =
                 selection.and_then(InstalledLinuxSelection::try_lock_writer)
             && let Some(active) = state.active.take()
         {
             self.fail_active_witness(&mut state, Some(&selection_guard), &active, now_utc_ms);
+        }
+    }
+
+    /// After shutdown has closed selection and joined the observer, attempt the remaining
+    /// witness-loss write once. Startup can recover from the durable activation row.
+    pub(super) fn persist_withdrawal_at_shutdown(&self, clock_failure_utc_ms: Option<u64>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some(now) = clock_failure_utc_ms
+            && let Some(active) = state.active.take()
+        {
+            self.fail_active_witness(&mut state, None, &active, now);
+        } else {
+            let _ = self.retry_witness_inverse(&mut state);
         }
     }
 
@@ -706,6 +772,7 @@ impl ReleaseGate {
             self.fence_unresolved_custody();
             return Err(error);
         }
+        state.witness_inverse_retry = None;
         Ok(())
     }
 
@@ -940,12 +1007,18 @@ impl ReleaseGate {
     ) -> Option<PendingInverse> {
         let Ok(mut state) = self.state.lock() else {
             self.fence_unresolved_custody();
+            selection.fence_public_release();
             return None;
         };
-        let Ok(selection_guard) = selection.lock_writer() else {
+        if let Some(retry) = state.witness_inverse_retry.as_mut() {
+            retry.observer_attempts_left = retry.observer_attempts_left.checked_sub(1)?;
+            return self.retry_witness_inverse(&mut state);
+        }
+        let (selection_guard, poisoned) = selection.lock_writer_for_withdrawal();
+        if poisoned {
             self.fence_unresolved_custody();
-            return None;
-        };
+            selection.fence_public_release();
+        }
         let snap = selection_guard.snapshot();
         let s = sample(&snap);
         if !s.local_custody_ok {
