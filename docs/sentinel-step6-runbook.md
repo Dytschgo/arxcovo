@@ -2077,6 +2077,24 @@ Then **N-LH-07** (no root), following the
 5. From Claude Code on the installed local MCP route, compare the TEST tool set and
    create a fresh Ubuntu TEST VM of 4 vCPU and 4 GiB
    ([E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)).
+   Set its lifetime explicitly, as below.
+
+**VM lifetime (`ttl_s`).** Pass `ttl_s` on `vm_create`: 60 seconds to 30 days,
+default 7 days. The installed route has no extend or delete tool, so this value is
+final, and expiry is the only way this route disposes of the VM. Do not use the
+default: it would outlast the activation, and `N-LH-08` could not finish. Fix the value
+on the run sheet before Create, so that both hold:
+
+- **Long enough.** It covers the first boot, S6-13, the stop, the restart and every
+  check on the restarted VM. At **every** `vm_start`, at least **10 minutes** of
+  lifetime must remain. If less remains, do not start the VM: stop and report. Every
+  Start must be fully recorded (`vm_operation` no longer reads `pending`) before the
+  lifetime ends.
+- **Short enough.** It ends, with time left for disposal, before the activation, both
+  receipts and the preparation deadline expire ([lifetimes](#activation-and-revocation-bindings)).
+  Disposal needs an active release.
+
+If no value satisfies both, do not create the VM. Report it instead.
 
 Pass: the QEMU process for that create operation uses the pinned executable and
 KVM, with a guest-readiness response tied to this VM and first boot. A QMP handshake
@@ -2107,8 +2125,11 @@ Then **N-LH-08** (no root), same route: observe the VM stopped; restart the **sa
 VM; require the same VM, a distinct boot and fresh readiness (the first boot's
 response refuses). The new selection discards the old boot's facts: the first
 record bound to the new boot follows selection and precedes admission, none bound
-to the old boot follows it, and refresh stays continuous while the boot runs. Then dispose of the TEST VM and record child release, allocation
-disposition and claims closed or retained. Keep the cleanup receipt separate. Keep
+to the old boot follows it, and refresh stays continuous while the boot runs. Before
+the restart, check the remaining lifetime under the
+[VM lifetime rule](#s6-12--restart-and-restage). Then let the TEST VM expire, which
+disposes of it, and record child release, allocation disposition and claims closed or
+retained. Keep the cleanup receipt separate. Keep
 the publisher running while the boot needs live evidence.
 
 #### Refused Start and locked cases
@@ -2116,18 +2137,25 @@ the publisher running while the boot needs live evidence.
 Under the [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md),
 one case recovers without a card: a Start is refused before reservation, with the
 worker session still alive, on the same host boot, with the service running and its
-release active. An actor call that errors is a locked case below. Record `vm_start`
-`failed`, no guest attempt, no media and no child. Do not restart that VM. A second
-Create is refused until expiry: STATE_UNAVAILABLE on the native route, or `disk` if
+release active, and fully recorded before the VM's lifetime ends. An actor call that
+errors is a locked case below. Record `vm_start` `failed`, no guest attempt, no media
+and no child. Do not restart that VM. A second
+Create is refused until expiry: `state_unavailable` on the native route, or `disk` if
 the disk cap refuses first. At expiry, record one confirmed cleanup, one disposal and
-one discharge. Then a fresh Create with a new request key must be admitted. Expiry
-reaching the clone before the failed Start is projected gives the same result.
+one discharge. Then a fresh Create with a new request key must be admitted.
+
+**Lifetime ended first (known limit, accepted 2026-12-23).** If the VM's lifetime ends
+while its refused Start is still being processed or recorded, the Start can end
+`interrupted`, the disk may or may not be freed, and the service may fence and accept no
+new VMs. **Stop the run**, even if the service stays open. Record the Start operation,
+the VM's state and whether the VM tools still answer, keep the store and all remaining
+rows, and get a separately reviewed recovery plan.
 
 Every other case stays locked, and no case is recovered after a reboot. There is
 no supported forced clearance. In each case: **stop the run, keep the evidence and
 get a separately reviewed recovery plan.** No agent retry, and no root card clears it.
-Locked cases release no storage, but a local cancellation may already have committed
-and expiry may still record its claim.
+The locked cases in this table release no storage, but a local cancellation may
+already have committed and expiry may still record its claim.
 
 | Locked case | Evidence to keep |
 | --- | --- |

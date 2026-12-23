@@ -200,28 +200,40 @@ no registered boot for it and release of any prior run. The VM stays stopped
 with the prior release receipt and media charge intact. A registered boot
 requires independent worker and transport release under its cleanup activity.
 That release is either the closed attempt or the cancelled, unused
-reservation permission below. A missing permission keeps the boot quarantined.
+reservation permission below. A missing permission is not a proof: without a
+valid closed attempt the boot stays quarantined.
 
 ## Cancelled Start and locked cases
 
 The [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md)
 recovers one case only: a Start refused before its reservation, with the
 worker session still alive, on the same host boot, with the service still
-running and its release still active. An ordinary refusal keeps the session;
-an actor call that errors is a locked case below. Expect `vm_start` to end
+running and its release still active, and fully recorded before the VM's
+lifetime ends. Fully recorded means `vm_operation` for that Start no longer
+reads `pending`. An ordinary refusal keeps the session; an actor call that
+errors is a locked case below. Expect `vm_start` to end
 `failed`, no guest attempt, no media and no child. The VM is disposal-only: do
 not restart it. A second Create is refused until expiry; on the native route
-it answers STATE_UNAVAILABLE (custody refuses the held clone), or `disk` if
+it answers `state_unavailable` (custody refuses the held clone), or `disk` if
 the disk cap already refuses a second charge. At expiry, require one confirmed
 cleanup, one disposal, one discharge and a settled allocation. Then a fresh
-Create with a new request key is admitted. If expiry reaches the clone before
-the failed Start is projected, the result is the same and the service stays
-open.
+Create with a new request key is admitted.
+
+**Lifetime ended first (known limit, accepted 2026-12-23).** If the VM's
+lifetime ends while its refused Start is still being processed or recorded,
+the Start can end `interrupted`, with its own cleanup `confirmed` or
+`unconfirmed`, and the disk may or may not be freed. The service may also fence:
+every VM tool then answers `unknown tool or arguments` and no new VM is
+accepted. If this happens, stop the run even if the service stays open. Record
+the Start operation, the VM's state and whether the tools still answer. Keep the
+store and all remaining rows. Get a separately reviewed recovery plan. The
+[ADR](adr/0096-linux-test-storage-custody.md) lists this limit and two related
+gaps in its proof checks.
 
 Every other case stays locked. No supported forced clearance exists, and no
-case below is recovered after a reboot. Locked cases release no storage, but
-not every one writes nothing: a local cancellation may already have
-committed, and expiry may still record its claim on the VM and run.
+case below is recovered after a reboot. The locked cases in this table release
+no storage, but not every one writes nothing: a local cancellation may already
+have committed, and expiry may still record its claim on the VM and run.
 
 | Locked case | What the operator does |
 | --- | --- |

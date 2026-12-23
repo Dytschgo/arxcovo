@@ -78,10 +78,12 @@ release under its designated cleanup activity.
 > permission.** This adds exactly one way to prove that a registered boot never
 > launched, for exactly one case: a Start is refused after boot registration and
 > before reservation, with the worker session still alive, on the same host
-> boot, while the service is still running and its release is still active. An
+> boot, while the service is still running and its release is still active, and
+> the refused Start is fully recorded before the VM's lifetime ends. An
 > ordinary refusal comes back as a `Refused` frame, so the session survives. An
-> actor call that errors is not this case (see what stays locked). Nothing else
-> is recovered by this addition.
+> actor call that errors is not this case (see what stays locked), and neither
+> is a lifetime that ends first (see known limits). Nothing else is recovered by
+> this addition.
 >
 > Boot registration commits one versioned `Pending` reservation permission
 > (`linux_test_start_permit_v1`, VM schema v26) in the same transaction as the
@@ -97,7 +99,7 @@ release under its designated cleanup activity.
 > requires every one of these to hold:
 >
 > - the guest attempt table matches its canonical definition. A missing one
->   refuses unless no permission was ever issued. (Every controller store open
+>   refuses unless no permission is stored. (Every controller store open
 >   also checks the V26 table, its indexes and its single-use trigger against
 >   theirs. The backup-owner open checks only the schema version and the v22
 >   installed tables.);
@@ -132,27 +134,47 @@ release under its designated cleanup activity.
 > `Cancelled` permission that cancellation durably refuses (another target, a
 > failed check, an attempt naming the boot or its operation, a run already
 > released): nothing is released, no actor Release call is made and no release
-> evidence is minted. It never falls through to another proof. Transient
-> failures (the store lock, the cancellation cutoff, a writer grant the store no
-> longer holds, a store error) are neither: they commit nothing and take the
-> actor route, which mints evidence only from a closed attempt in the
-> service's own ledger, so they release nothing for an unreserved boot and are
-> retried at the next sweep.
+> evidence is minted. A cancellation read as contradicted never falls through to
+> another proof. Transient failures (the store lock, the cancellation cutoff, a
+> writer grant the store no longer holds, a store error, or a ledger that does
+> not open because its attempt table is missing or altered) are neither. They
+> give no release evidence themselves and take the actor route, which mints
+> evidence only from a closed attempt in the service's own ledger, so they
+> release nothing for an unreserved boot and are retried at the next sweep. A
+> missed cutoff does not prove that nothing was written: a commit already under
+> way can still finish as `Cancelled`, and a later sweep reads it. If a cutoff
+> hides a contradiction, the storage readback still refuses disposal.
 >
 > **A cancelled VM is disposal-only.** It cannot be restarted. The charge
 > stays held, and a second Create is refused, until ordinary expiry. On the
-> native route that refusal is STATE_UNAVAILABLE: storage custody refuses to
+> native route that refusal is `state_unavailable`: storage custody refuses to
 > admit while a clone is held, before the VM store's own `busy` check. A disk
 > cap that cannot fit a second charge answers `disk` first. Expiry disposal
 > runs under its designated Expiry disposal owner with a live release. It
 > disposes of the clone, discharges the prepared-media charge once and settles
 > the allocation. A fresh Create is then the route. The failed Start's own
-> activity, recorded as the run's release owner, is not a cleanup route. If
-> expiry pins or settles the run before the refused Start's completion is
-> projected, the projector accepts exactly that outcome and does not fence: an
-> Expiry owner pinned on the preparation and the run, or a scoped expiry
-> tombstone with a confirmed disposal receipt that interrupted this Start in
-> the same settlement. Any other terminal state still refuses and fences.
+> activity, recorded as the run's release owner, is not a cleanup route.
+>
+> **Known limits (accepted by the owner, Dylan, 2026-12-23).**
+>
+> 1. *The VM's lifetime ends while its refused Start is still being processed or
+>    recorded.* The service may fence and stop accepting new VMs. The projector
+>    tolerates two orders: an Expiry owner already pinned on the preparation and
+>    the run, or a scoped expiry tombstone with a confirmed disposal receipt
+>    that interrupted this Start in the same settlement. Then the Start ends
+>    `interrupted`, not `failed`. Other orders still fence, for example expiry
+>    reaching the VM before the Start is marked accepted, or a Start call still
+>    outstanding when the lifetime ends. The disk may already be freed when the
+>    service fences. No unsafe launch or release follows.
+> 2. *The second of those orders does not check the boot ID.* Expiry has already
+>    cleared the stored boot intent, so a completion naming another boot is not
+>    detected there. That needs an inconsistent journal. The branch writes
+>    nothing and grants no launch or release.
+> 3. *Its proof can be pruned first.* A fresh Create prunes expired operation
+>    receipts, and the disposal receipt goes with them. Outbox and tombstone
+>    retention can also remove the rows. A projection delayed past that fences.
+>
+> Any other terminal state also refuses and fences.
 >
 > **What stays locked (quarantined).** This addition does not recover:
 >
@@ -173,9 +195,9 @@ release under its designated cleanup activity.
 > or an empty cgroup. A boot registered before v26 has no permission, so
 > cancellation never proves it, but its valid ordinary closure (a closed
 > attempt) still releases it. Unregistered boots keep the existing no-launch
-> receipt (`NeverLaunched`). In each locked case the service releases no
-> storage: nothing is disposed, discharged or settled, and the permission, run,
-> allocation and charge stay as evidence. Some writes can still happen first: a
+> receipt (`NeverLaunched`). In each case listed under what stays locked, the
+> service releases no storage: nothing is disposed, discharged or settled, and
+> the permission, run, allocation and charge stay as evidence. Some writes can still happen first: a
 > local cancellation may already have committed, and expiry can still record
 > its claim (the VM's lease cleanup route and Expiry activity, and the disposal
 > owner pinned on the run and preparation).
