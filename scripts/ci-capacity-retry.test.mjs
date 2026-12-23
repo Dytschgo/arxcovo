@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { URLSearchParams } from 'node:url';
 import { retryCapacity, runWatcher } from './ci-capacity-retry.mjs';
+import { RUST_UBUNTU_RUNNER, UBUNTU_OFFLINE } from './policy.mjs';
 
 // Trimmed job and annotation responses from attempt 1 of CI run 46688402630.
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/ci-capacity-cancel.json', import.meta.url), 'utf8'));
@@ -194,6 +195,15 @@ test('PR, main-push and manual runs without macOS jobs never trigger a capacity 
     for (const conclusion of ['failure', 'cancelled', 'skipped']) {
       windowsFence.conclusion = conclusion;
       assert.equal(s.retry(), false, `${event}: Windows fence ${conclusion}`);
+      assert.deepEqual(s.requests.splice(0), reads);
+    }
+    windowsFence.conclusion = 'success';
+    const offline = { ...checks, id: 15, name: UBUNTU_OFFLINE, labels: [RUST_UBUNTU_RUNNER] };
+    s.jobs.push(offline);
+    assert.equal(s.jobs.length, 12);
+    for (const conclusion of ['success', 'failure', 'cancelled', 'skipped']) {
+      offline.conclusion = conclusion;
+      assert.equal(s.retry(), false, `${event}: Ubuntu offline ${conclusion}`);
       assert.deepEqual(s.requests.splice(0), reads);
     }
   }

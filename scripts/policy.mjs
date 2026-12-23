@@ -6,6 +6,13 @@ const AUTHORITY_FENCE = 'authority fence (ubuntu-latest)';
 const WINDOWS_AUTHORITY_FENCE = 'authority fence (windows-latest)';
 const WINDOWS_AUTHORITY_FENCE_STEP = 'Test authority fence tooling and compiler controls';
 const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
+const UBUNTU_RUST = 'rust (ubuntu-latest)';
+export const UBUNTU_OFFLINE = 'offline harnesses (ubuntu-latest)';
+export const UBUNTU_OFFLINE_STEPS = [
+  'Check the shipping credential observer offline',
+  'Check the Session 2 scoped root runner offline',
+  'Test the G3 observer receiver and mailbox relay',
+];
 const MAIN_STALE_SECONDS = 60 * 60;
 
 export function budget(latest, candidate, speed) {
@@ -51,9 +58,11 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
   if (!payload || ![3, 9, 10, 11, 12, 13].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
   const split = payload.total_count !== 3;
-  // The old ten-job layout with macOS had no fence. Without macOS, ten
-  // jobs ran the Windows fence under Windows checks, and eleven run it separately.
-  const splitWindowsFence = payload.total_count === 11;
+  // Twelve jobs can be the old macOS archive or the current Ubuntu/Windows
+  // layout. The separate Windows fence and Ubuntu offline worker identify the latter.
+  const splitUbuntuOffline = payload.total_count === 12 &&
+    payload.jobs.some(job => [WINDOWS_AUTHORITY_FENCE, UBUNTU_OFFLINE].includes(job?.name));
+  const splitWindowsFence = payload.total_count === 11 || splitUbuntuOffline;
   const twoPlatform = splitWindowsFence || (payload.total_count === 10 && payload.jobs.some(job => job?.name === AUTHORITY_FENCE));
   const platforms = twoPlatform ? ['ubuntu-latest', 'windows-latest'] : ['ubuntu-latest', 'windows-latest', 'macos-latest'];
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
@@ -75,6 +84,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
   }
   if (fenced) names.set(AUTHORITY_FENCE, { label: RUST_UBUNTU_RUNNER, gate: false });
   if (splitWindowsFence) names.set(WINDOWS_AUTHORITY_FENCE, { label: 'windows-latest', gate: false });
+  if (splitUbuntuOffline) names.set(UBUNTU_OFFLINE, { label: RUST_UBUNTU_RUNNER, gate: false });
   const windowsFenceWorker = splitWindowsFence ? WINDOWS_AUTHORITY_FENCE : WINDOWS_CHECKS;
   const ids = new Set(), intervals = [];
   for (const job of payload.jobs) {
@@ -83,13 +93,17 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
         job.run_id !== run.id || job.run_attempt !== attempt || job.head_sha !== run.head_sha ||
         !Array.isArray(job.labels) || job.labels.length !== 1 || job.labels[0] !== expected.label ||
         job.status !== 'completed' || typeof job.conclusion !== 'string' || !job.conclusion || job.conclusion === 'skipped') return unavailable('jobs-invalid');
-    // Before the split, require positive evidence of the embedded test. The
-    // ten-job layout must not accept a run that simply dropped the new job.
-    const requiredStep = sharded && expected.gate ? WINDOWS_COVERAGE_STEP
-      : twoPlatform && job.name === windowsFenceWorker ? WINDOWS_AUTHORITY_FENCE_STEP : null;
-    if (requiredStep && job.conclusion === 'success') {
-      const checks = Array.isArray(job.steps) && job.steps.filter(step => step?.name === requiredStep);
-      if (checks?.length !== 1 || checks[0].status !== 'completed' || checks[0].conclusion !== 'success') return unavailable('jobs-invalid');
+    // Require positive evidence even in older layouts with the suites embedded,
+    // so omitting a worker cannot turn current metadata into a valid old layout.
+    const requiredSteps = sharded && expected.gate ? [WINDOWS_COVERAGE_STEP]
+      : twoPlatform && job.name === windowsFenceWorker ? [WINDOWS_AUTHORITY_FENCE_STEP]
+      : splitWindowsFence && job.name === (splitUbuntuOffline ? UBUNTU_OFFLINE : UBUNTU_RUST)
+        ? UBUNTU_OFFLINE_STEPS : [];
+    if (job.conclusion === 'success') {
+      for (const requiredStep of requiredSteps) {
+        const checks = Array.isArray(job.steps) && job.steps.filter(step => step?.name === requiredStep);
+        if (checks?.length !== 1 || checks[0].status !== 'completed' || checks[0].conclusion !== 'success') return unavailable('jobs-invalid');
+      }
     }
     ids.add(job.id);
     const c = timestamp(job.created_at), s = timestamp(job.started_at), e = timestamp(job.completed_at);

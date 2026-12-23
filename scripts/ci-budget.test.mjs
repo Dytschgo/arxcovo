@@ -120,6 +120,8 @@ test('main recovers sharded runs only with the same complete job topology', () =
     ['recovery-sharded-topology-changed', 'failure', /attempt 1:.*did not succeed/],
     ['recovery-windows-fence-full', 'success', /attempt 2: wall 613s, charged 611s/],
     ['recovery-windows-fence-missing', 'failure', /attempt 1:.*did not succeed/],
+    ['recovery-ubuntu-offline-full', 'success', /attempt 2: wall 613s, charged 611s/],
+    ['recovery-ubuntu-offline-missing', 'failure', /attempt 1:.*did not succeed/],
   ]) {
     const result = evaluate(scenario);
     assert.equal(result.error, null);
