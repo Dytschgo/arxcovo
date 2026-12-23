@@ -353,7 +353,7 @@ fn enrolled_host_and_range_headers_reach_each_fixed_upstream() {
 #[test]
 fn backup_sqlite_helper_subcommand_refuses_bare_invocation_and_runs_isolated_copy() {
     use std::fs::{self, File, OpenOptions};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
 
@@ -423,15 +423,18 @@ fn backup_sqlite_helper_subcommand_refuses_bare_invocation_and_runs_isolated_cop
         .unwrap();
     drop(cfg_write);
 
-    let dup_high = |fd: i32| -> OwnedFd {
-        let d = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
-        assert!(d >= 10);
-        unsafe { OwnedFd::from_raw_fd(d) }
+    let dup_high = |fd: BorrowedFd<'_>| -> OwnedFd {
+        use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_getfd};
+
+        let duplicate = fcntl_dupfd_cloexec(fd, 10).unwrap();
+        assert!(duplicate.as_raw_fd() >= 10);
+        assert!(fcntl_getfd(&duplicate).unwrap().contains(FdFlags::CLOEXEC));
+        duplicate
     };
-    let vol_h = dup_high(vol_dir_file.as_raw_fd());
-    let dst_h = dup_high(dst_file.as_raw_fd());
-    let cfg_h = dup_high(cfg_read.as_raw_fd());
-    let res_h = dup_high(res_write.as_raw_fd());
+    let vol_h = dup_high(vol_dir_file.as_fd());
+    let dst_h = dup_high(dst_file.as_fd());
+    let cfg_h = dup_high(cfg_read.as_fd());
+    let res_h = dup_high(res_write.as_fd());
     let (v_raw, d_raw, c_raw, r_raw) = (
         vol_h.as_raw_fd(),
         dst_h.as_raw_fd(),

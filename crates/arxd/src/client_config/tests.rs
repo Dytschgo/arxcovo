@@ -81,12 +81,13 @@ pub(super) fn private_temp_dir() -> tempfile::TempDir {
 
 #[cfg(unix)]
 pub(super) fn assert_close_on_exec(file: ClientHandle<'_>) {
-    use std::os::fd::AsRawFd;
+    use rustix::io::{FdFlags, fcntl_getfd};
 
-    // SAFETY: `file` holds a live descriptor and F_GETFD takes no variadic argument.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-    assert_ne!(flags, -1, "descriptor flags acquired");
-    assert_ne!(flags & libc::FD_CLOEXEC, 0, "noninheritable descriptor");
+    let flags = fcntl_getfd(file).expect("descriptor flags acquired");
+    assert!(
+        flags.contains(FdFlags::CLOEXEC),
+        "noninheritable descriptor"
+    );
 }
 
 struct Fixture {
