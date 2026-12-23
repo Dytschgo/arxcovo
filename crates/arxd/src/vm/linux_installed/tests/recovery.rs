@@ -87,7 +87,10 @@ fn prepare_refusal_releases_exact_registered_boot() {
         assert!(!fx.charged(), "no attempt row before the refusal");
         let mut other = boot;
         other.boot_id[0] ^= 1;
-        assert!(recover(&rt, &p, other).is_none(), "only the registered boot");
+        assert!(
+            recover(&rt, &p, other).is_none(),
+            "only the registered boot"
+        );
         let ev = recover(&rt, &p, boot);
         assert_eq!(
             ev.map(ReleaseEvidence::boot),
@@ -99,7 +102,10 @@ fn prepare_refusal_releases_exact_registered_boot() {
         assert!(!fx.charged(), "nothing reserved after the cancellation");
         assert!(!fx.server.running(&boot) && !fx.server.closed(&boot));
         // Recovery is idempotent: the same proof again, still nothing charged.
-        assert_eq!(recover(&rt, &p, boot).map(ReleaseEvidence::boot), Some(boot));
+        assert_eq!(
+            recover(&rt, &p, boot).map(ReleaseEvidence::boot),
+            Some(boot)
+        );
         assert!(!fx.charged());
     }
 }
