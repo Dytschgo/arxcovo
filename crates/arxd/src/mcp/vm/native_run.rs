@@ -44,6 +44,11 @@ const GATE_RETRY: Duration = Duration::from_millis(10);
 /// ledger write fails transiently.
 const FENCE_RETRY_DELAY: Duration = Duration::from_millis(20);
 const FENCE_RETRY_WINDOW: Duration = Duration::from_secs(3);
+/// Prompt retry for a script receipt whose settlement found the store
+/// connection held by another caller, such as a client polling the
+/// receipt. Waiting for the next ping instead would retry once a period,
+/// and a frequent reader could hold the store at each of those instants.
+const RECEIPT_RETRY: Duration = Duration::from_millis(20);
 /// After a stop, drain or loss signal, an in-flight script exchange gets at
 /// most this long, well inside any script's own timeout, before the owner
 /// abandons it as channel loss and tears down.
@@ -137,6 +142,9 @@ struct State {
     queued: Option<ScriptJob>,
     /// Admitted receipts whose settlement failed; retried, never dropped.
     unsettled: Vec<(PendingOperation, Settlement)>,
+    /// A settlement since the last retry found the store held, so the live
+    /// loop retries after [`RECEIPT_RETRY`] rather than at its next ping.
+    contended: bool,
 }
 
 /// One durably admitted guest script for the owned channel.
@@ -348,12 +356,13 @@ impl Run {
             self.withdraw();
             disposition = ReceiptDisposition::Withdrawn;
         });
-        if settled.is_err() {
+        if let Err(error) = settled {
             if supervisor.controller.native_clock().monotonic >= worker.deadline() {
                 self.withdraw();
                 disposition = ReceiptDisposition::Withdrawn;
             }
             if let Ok(mut state) = self.state.lock() {
+                state.contended |= store::contended(&error);
                 state.unsettled.push((worker, settlement));
             }
         }
@@ -363,11 +372,10 @@ impl Run {
     }
 
     fn retry_receipts(&self, supervisor: &Supervisor) -> ReceiptDisposition {
-        let Ok(pending) = self
-            .state
-            .lock()
-            .map(|mut state| std::mem::take(&mut state.unsettled))
-        else {
+        let Ok(pending) = self.state.lock().map(|mut state| {
+            state.contended = false;
+            std::mem::take(&mut state.unsettled)
+        }) else {
             return ReceiptDisposition::Withdrawn;
         };
         let mut disposition = ReceiptDisposition::Verified;
@@ -387,6 +395,13 @@ impl Run {
             .iter()
             .map(|(worker, _)| worker.deadline())
             .min()
+    }
+
+    /// Whether an unsettled receipt last met a held store connection.
+    fn receipt_contended(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.contended && !state.unsettled.is_empty())
     }
 
     fn publish(&self, id: Id, supervisor: &Supervisor) -> bool {
@@ -1149,6 +1164,7 @@ impl Run {
             ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let receipt_deadline = self.receipt_deadline();
+                let contended = self.receipt_contended();
                 tokio::select! {
                     biased;
                     () = supervisor.cancel.cancelled() => break,
@@ -1161,6 +1177,13 @@ impl Run {
                     } => {}
                     () = self.scripts.notified() => {}
                     _ = ping.tick() => {}
+                    // Only the receipt retry: no ping or dispatch rides on it.
+                    () = tokio::time::sleep(RECEIPT_RETRY), if contended => {
+                        if self.retry_receipts(supervisor) == ReceiptDisposition::Withdrawn {
+                            break;
+                        }
+                        continue;
+                    }
                 }
                 if self.retry_receipts(supervisor) == ReceiptDisposition::Withdrawn {
                     break;

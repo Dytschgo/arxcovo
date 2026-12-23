@@ -153,6 +153,8 @@ type SharedEnr = Arc<ValidatedLinuxTestVmEnrollment>;
 /// `closed` is the terminal fence every listener read observes without taking `writer`.
 pub(crate) struct InstalledLinuxSelection {
     closed: AtomicBool,
+    #[cfg(any(test, target_os = "linux"))]
+    public_release_fenced: AtomicBool,
     writer: Mutex<()>,
     tx: watch::Sender<Selection>,
     #[cfg(test)]
@@ -165,6 +167,8 @@ impl Default for InstalledLinuxSelection {
         let tx = watch::channel(Selection::default()).0;
         Self {
             closed,
+            #[cfg(any(test, target_os = "linux"))]
+            public_release_fenced: AtomicBool::new(false),
             writer,
             tx,
             #[cfg(test)]
@@ -180,7 +184,7 @@ pub(crate) struct SelectionWriteGuard<'a> {
 }
 
 /// Short listener borrow whose admission and ACK checks re-read the terminal fence.
-pub(crate) struct SelectionView<'a>(watch::Ref<'a, Selection>, &'a AtomicBool);
+pub(crate) struct SelectionView<'a>(watch::Ref<'a, Selection>, &'a InstalledLinuxSelection);
 
 #[derive(Clone, Default)]
 pub(crate) struct Selection {
@@ -247,7 +251,7 @@ impl Selection {
 
 impl SelectionView<'_> {
     fn stopped(&self) -> bool {
-        self.1.load(Ordering::SeqCst) || self.0.stopped
+        self.1.is_closed() || self.0.stopped
     }
     pub(crate) fn authenticate(
         &self,
@@ -277,7 +281,10 @@ impl SelectionView<'_> {
     }
     #[cfg(test)]
     pub(crate) fn permits_public(&self, b: &IntakeBinding) -> bool {
-        b.is_strict() && self.0.public_release == Some(b.incarnation) && self.matches(b)
+        !self.1.public_release_fenced.load(Ordering::SeqCst)
+            && b.is_strict()
+            && self.0.public_release == Some(b.incarnation)
+            && self.matches(b)
     }
 }
 
@@ -341,7 +348,10 @@ impl SelectionWriteGuard<'_> {
             && s.bound_uid.zip(enr).is_none_or(|(u, c)| u == c.uid())
     }
     pub(crate) fn publish_release_locked(&self, inc: u64) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.sel.is_closed(), "selection closed");
+        anyhow::ensure!(
+            !self.sel.is_closed() && !self.sel.public_release_fenced.load(Ordering::SeqCst),
+            "selection closed"
+        );
         let ok = self.sel.tx.send_if_modified(|s| {
             let ok = !s.stopped && s.incarnation == inc && s.enrollment.is_some();
             s.public_release = if ok { Some(inc) } else { s.public_release };
@@ -391,7 +401,7 @@ impl InstalledLinuxSelection {
         }
     }
     pub(crate) fn read(&self) -> SelectionView<'_> {
-        SelectionView(self.tx.borrow(), &self.closed)
+        SelectionView(self.tx.borrow(), self)
     }
     pub(crate) fn lock_writer(&self) -> anyhow::Result<SelectionWriteGuard<'_>> {
         let lock = self
@@ -438,7 +448,26 @@ impl InstalledLinuxSelection {
 #[cfg(any(test, target_os = "linux"))]
 impl InstalledLinuxSelection {
     pub(crate) fn snapshot(&self) -> SelectionSnapshot {
-        self.tx.borrow().snapshot(self.is_closed())
+        let mut snapshot = self.tx.borrow().snapshot(self.is_closed());
+        if self.public_release_fenced.load(Ordering::SeqCst) {
+            snapshot.public_release = None;
+        }
+        snapshot
+    }
+    /// Hide public release for this lifetime after the checkpoint registry has drained.
+    /// Recovery control can still use the enrolled selection.
+    fn fence_public_release(&self) {
+        self.public_release_fenced.store(true, Ordering::SeqCst);
+    }
+    /// The writer mutex protects unit data. Retain poison for every ordinary writer.
+    fn lock_writer_for_withdrawal(&self) -> (SelectionWriteGuard<'_>, bool) {
+        let lock = self.writer.lock();
+        let poisoned = lock.is_err();
+        let guard = SelectionWriteGuard {
+            _g: lock.unwrap_or_else(PoisonError::into_inner),
+            sel: self,
+        };
+        (guard, poisoned)
     }
     pub(crate) fn try_lock_writer(&self) -> Option<SelectionWriteGuard<'_>> {
         let g = self.writer.try_lock().ok()?;

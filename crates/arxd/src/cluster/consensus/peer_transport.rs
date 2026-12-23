@@ -833,6 +833,13 @@ pub(super) struct GatedCallTrace {
     inbound: Mutex<Vec<(SocketAddr, TimedStage)>>,
     server_events: Mutex<GatedServerEvents>,
     server_changed: tokio::sync::Notify,
+    // The selected caller enters its exchange only after the fixture releases it.
+    released: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+    // Calls the Engine dropped while the fixture still held them, and the
+    // entry count of the call that entered.
+    reselected: std::sync::atomic::AtomicUsize,
+    entries: std::sync::OnceLock<usize>,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -851,6 +858,29 @@ type TimedStage = (Duration, &'static str, Option<String>);
 
 #[cfg(all(test, target_os = "linux"))]
 impl GatedCallTrace {
+    /// Let the selected caller enter its exchange. Its RPC deadline starts then.
+    pub(super) fn release_caller(&self) {
+        self.released.store(true, AtomicOrdering::Release);
+        self.release.notify_waiters();
+    }
+
+    async fn caller_released(&self) {
+        loop {
+            let notified = self.release.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.released.load(AtomicOrdering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// The selected caller's exchange entry, once it has entered.
+    pub(super) fn entry(&self) -> Option<Instant> {
+        self.entry.get().copied()
+    }
+
     fn set_source(&self, source: SocketAddr) {
         let _ = self.source.set(source);
         self.server_changed.notify_one();
@@ -949,6 +979,10 @@ impl GatedCallTrace {
         unrelated.extend_from_slice(&events.unrelated);
         (
             self.soft_ttl.get().copied(),
+            (
+                self.entries.get().copied(),
+                self.reselected.load(AtomicOrdering::Relaxed),
+            ),
             self.caller.lock().unwrap().clone(),
             inbound,
             unrelated,
@@ -1021,6 +1055,22 @@ impl TestHooks {
             return None;
         }
         armed.take().map(|(_, trace, sender)| (trace, sender))
+    }
+
+    // A selected call dropped before it entered its exchange never reached the
+    // transport. The next call to the same target takes the selection.
+    #[cfg(all(test, target_os = "linux"))]
+    fn reselect_gated_caller(
+        &self,
+        target: NodeId,
+        trace: Arc<GatedCallTrace>,
+        sender: oneshot::Sender<GatedCallerOutcome>,
+    ) {
+        let mut armed = self.gated_caller.lock().unwrap();
+        if armed.is_none() && trace.entry.get().is_none() {
+            trace.reselected.fetch_add(1, AtomicOrdering::Relaxed);
+            *armed = Some((target, trace, sender));
+        }
     }
 
     fn emit(&self, event: Event) {
