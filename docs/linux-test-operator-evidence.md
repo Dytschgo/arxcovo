@@ -205,24 +205,35 @@ reservation permission below. A missing permission keeps the boot quarantined.
 ## Cancelled Start and locked cases
 
 The [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md)
-recovers one case only: a Start refused, or whose actor call returned an
-error, before its reservation, on the same host boot, with the service still
-running and its release still active. Expect `vm_start` to end `failed`, no
-guest attempt, no media and no child. The VM is disposal-only: do not restart
-it. A second Create answers `busy` until expiry. At expiry, require one
-confirmed cleanup, one disposal, one discharge and a settled allocation. Then
-a fresh Create with a new request key is admitted.
+recovers one case only: a Start refused before its reservation, with the
+worker session still alive, on the same host boot, with the service still
+running and its release still active. An ordinary refusal keeps the session;
+an actor call that errors is a locked case below. Expect `vm_start` to end
+`failed`, no guest attempt, no media and no child. The VM is disposal-only: do
+not restart it. A second Create is refused until expiry; on the native route
+it answers STATE_UNAVAILABLE (custody refuses the held clone), or `disk` if
+the disk cap already refuses a second charge. At expiry, require one confirmed
+cleanup, one disposal, one discharge and a settled allocation. Then a fresh
+Create with a new request key is admitted. If expiry reaches the clone before
+the failed Start is projected, the result is the same and the service stays
+open.
 
 Every other case stays locked. No supported forced clearance exists, and no
-case below is recovered after a reboot.
+case below is recovered after a reboot. Locked cases release no storage, but
+not every one writes nothing: a local cancellation may already have
+committed, and expiry may still record its claim on the VM and run.
 
 | Locked case | What the operator does |
 | --- | --- |
 | Daemon crash after the Start receipt | Stop the run. Keep the store, permission, run row, allocation and charge as evidence. Get a separately reviewed recovery plan. |
-| Host reboot with a Pending permission | Stop the run. Keep the same evidence. Do not edit the writer row or the permission. Get a separately reviewed recovery plan. |
+| Host reboot with a Pending permission, or a Cancelled one whose disposal did not finish | Stop the run. Keep the same evidence. Do not edit the writer row or the permission. Get a separately reviewed recovery plan. |
+| Failed worker session (transport error, lane timeout, journal answer after its cutoff) | Stop the run. The boot may be released, but the disk stays charged and Create stays refused. Keep the permission, run row, allocation, charge and expiry claim state as evidence. Get a separately reviewed recovery plan. |
 | Release withdrawn or actor lost before disposal | Stop the run. Keep the charge, claim and tombstone state as evidence. Get a separately reviewed recovery plan. |
 | A Start transfer that stays stuck | Stop the run. Keep the evidence; the boot is never released through the stuck transfer. Get a separately reviewed recovery plan. |
 | A reserved attempt (including a lost reservation reply) | Ordinary attempt reconciliation only; the permission is not a proof for it. |
+
+A boot registered before v26 has no permission: cancellation never proves it,
+but its ordinary closed attempt still does.
 
 ## Is the receipt still current?
 

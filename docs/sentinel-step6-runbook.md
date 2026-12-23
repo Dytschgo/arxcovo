@@ -2114,21 +2114,26 @@ the publisher running while the boot needs live evidence.
 #### Refused Start and locked cases
 
 Under the [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md),
-one case recovers without a card: a Start is refused, or its actor call returns
-an error, before reservation, on the same host boot, with the service running
-and its release active. Record `vm_start` `failed`, no guest attempt, no media
-and no child. Do not restart that VM. A second Create answers `busy` until expiry.
-At expiry, record one confirmed cleanup, one disposal and one discharge. Then a
-fresh Create with a new request key must be admitted.
+one case recovers without a card: a Start is refused before reservation, with the
+worker session still alive, on the same host boot, with the service running and its
+release active. An actor call that errors is a locked case below. Record `vm_start`
+`failed`, no guest attempt, no media and no child. Do not restart that VM. A second
+Create is refused until expiry: STATE_UNAVAILABLE on the native route, or `disk` if
+the disk cap refuses first. At expiry, record one confirmed cleanup, one disposal and
+one discharge. Then a fresh Create with a new request key must be admitted. Expiry
+reaching the clone before the failed Start is projected gives the same result.
 
 Every other case stays locked, and no case is recovered after a reboot. There is
 no supported forced clearance. In each case: **stop the run, keep the evidence and
 get a separately reviewed recovery plan.** No agent retry, and no root card clears it.
+Locked cases release no storage, but a local cancellation may already have committed
+and expiry may still record its claim.
 
 | Locked case | Evidence to keep |
 | --- | --- |
 | Daemon crash after the Start receipt | Store, permission, run row, allocation, charge |
-| Host reboot (S6-03c or any other) with a Pending permission | The same; do not edit the writer row or the permission |
+| Host reboot (S6-03c or any other) with a Pending permission, or a Cancelled one whose disposal did not finish | The same; do not edit the writer row or the permission |
+| Failed worker session (transport error, lane timeout, journal answer after its cutoff) | Permission, run row, allocation, charge, expiry claim state |
 | Release withdrawn or actor lost before disposal | Charge, claim and tombstone state |
 | A Start transfer that stays stuck | The boot, which is never released through the stuck transfer |
 
