@@ -157,7 +157,7 @@ impl Wire for CString {
 // one call; if none fits, the call refuses. Only an accepted sample is pinned, and
 // concurrent first callers all return the one value that was pinned first.
 const ORIGIN_BOUND: Duration = Duration::from_micros(50);
-const ORIGIN_ATTEMPTS: usize = 1;
+const ORIGIN_ATTEMPTS: usize = 4;
 
 static BASE: OnceLock<Instant> = OnceLock::new();
 
@@ -183,8 +183,8 @@ fn sample() -> Result<Sample> {
     })
 }
 
-fn calibrate(mut sample: impl FnMut() -> Result<Sample>) -> Result<Instant> {
-    for _ in 0..ORIGIN_ATTEMPTS {
+fn calibrate(attempts: usize, mut sample: impl FnMut() -> Result<Sample>) -> Result<Instant> {
+    for _ in 0..attempts {
         let Sample {
             before,
             ticks,
@@ -201,7 +201,7 @@ fn pinned(base: &OnceLock<Instant>, sample: impl FnMut() -> Result<Sample>) -> R
     if let Some(base) = base.get() {
         return Ok(*base);
     }
-    let candidate = calibrate(sample)?;
+    let candidate = calibrate(ORIGIN_ATTEMPTS, sample)?;
     Ok(*base.get_or_init(|| candidate))
 }
 
@@ -255,10 +255,27 @@ mod tests {
         let (before, ticks) = (Instant::now(), Duration::from_secs(7));
         let calls = AtomicUsize::new(0);
         assert_eq!(
-            calibrate(sampler(before, ticks, 0, &calls)),
+            calibrate(ORIGIN_ATTEMPTS, sampler(before, ticks, 0, &calls)),
             Ok(expected(before, ticks))
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The CI failure (#1104, `files.rs:473` `Err(Binding)`): the former single
+    /// attempt refuses on one preempted first sample; the bounded retry accepts the
+    /// next sample, which fits.
+    #[test]
+    fn one_preempted_sample_refused_the_single_attempt_and_is_now_resampled() {
+        let (before, ticks) = (Instant::now(), Duration::from_secs(7));
+        let calls = AtomicUsize::new(0);
+        assert_eq!(calibrate(1, sampler(before, ticks, 1, &calls)), Err(BAD));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            calibrate(ORIGIN_ATTEMPTS, sampler(before, ticks, 1, &calls)),
+            Ok(expected(before, ticks))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -303,7 +320,7 @@ mod tests {
     #[test]
     fn a_sampler_error_refuses_without_resampling() {
         let calls = AtomicUsize::new(0);
-        let refused = calibrate(|| {
+        let refused = calibrate(ORIGIN_ATTEMPTS, || {
             calls.fetch_add(1, Ordering::SeqCst);
             Err(BAD)
         });
