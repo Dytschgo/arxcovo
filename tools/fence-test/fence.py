@@ -1,7 +1,8 @@
 """Dispatch-only DNS fence experiment on a disposable GitHub-hosted Windows runner (see README.md).
 
-Changes this runner's DNS servers and restores them in finally. Refuses to run anywhere else.
-Raw NIC captures stay private: only counts for nonces this run generated reach the log or the evidence."""
+Changes this runner's DNS servers and restores them in cleanup. Refuses to run anywhere else.
+Raw NIC captures stay private: only results for nonces this run generated reach the log or the evidence.
+One-way pipeline: every source adds leaks to the run's Ledger at once; the verdict is computed last."""
 import ctypes, hashlib, io, ipaddress, json, lzma, os, queue, re, secrets, shutil, socket, struct, subprocess, sys, tarfile, threading, time, urllib.request
 from pathlib import Path
 
@@ -11,33 +12,45 @@ import fencelib as F  # noqa: E402
 
 KVER = '6.12.122+deb13-cloud-amd64'
 KEEP = re.compile(r'ucrt64/(?:bin/[\w.+-]+\.dll|bin/qemu-system-x86_64\.exe|share/qemu/[\w.+-]+(?:/[\w.+-]+)?)')
-RUN_BUDGET, BOOT_MAX, SETTLE = 45 * 60, 330, 12  # the job timeout is 60 min; the rest is reserved for cleanup and upload
-FAILED = object()
-LISTENERS = ('H', '127.0.0.53', '127.0.0.54')  # all up for S1-S3; probes cover the setting's own
+RUN, RESERVE, SETTLE = 44 * 60, 10 * 60, 12  # job timeout 60 min: run, then a cleanup reserve, then the upload
+LISTENERS = ('H', '127.0.0.53', '127.0.0.54')  # bound once for S1-S3; probes cover each setting's own
+END = [float('inf')]  # the current phase's end on the one monotonic clock: main sets the run's, cleanup its reserve
+
+
+def left(cap):
+    """Seconds an operation may take: its own cap, never past the shared deadline."""
+    rest = END[0] - time.monotonic()
+    if rest <= 0:
+        raise F.Refused('time budget exhausted')
+    return min(cap, rest)
+
+
+def pause(s):
+    time.sleep(left(s))
 
 
 def ps(cmd):
-    r = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd], capture_output=True, text=True, timeout=120)
+    r = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd], capture_output=True, text=True, timeout=left(120))
     if r.returncode:
         raise F.Refused('PowerShell step failed: ' + cmd.split()[0])
     return r.stdout
 
 
 def pktmon(*args):
-    return subprocess.run(['pktmon', *args], capture_output=True, text=True, timeout=180)
+    return subprocess.run(['pktmon', *args], capture_output=True, text=True, timeout=left(180))
 
 
 def install(work, setup):
     pins = F.parse_pins((HERE / 'pins.txt').read_text())
     zstd, prefix, seen, debs = shutil.which('zstd') or r'C:\msys64\usr\bin\zstd.exe', work / 'q', set(), {}
     for sha, name, url in pins:
-        with urllib.request.urlopen(url, timeout=300) as r:
+        with urllib.request.urlopen(url, timeout=left(300)) as r:
             data = r.read(512 << 20)
         F.verify(sha, data, name)
         if name.endswith('.deb'):
             debs[name] = data
             continue
-        tar = subprocess.run([zstd, '-d', '-c', '-q'], input=data, capture_output=True, check=True, timeout=300).stdout
+        tar = subprocess.run([zstd, '-d', '-c', '-q'], input=data, capture_output=True, check=True, timeout=left(300)).stdout
         with tarfile.open(fileobj=io.BytesIO(tar)) as t:
             if name == F.QEMU_PKG[0]:
                 F.check_buildinfo(t.extractfile('.BUILDINFO').read().decode())
@@ -90,13 +103,13 @@ def set_dns(idxs, servers):
     for i in idxs:
         ps('Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses %s' % (i, ','.join("'%s'" % ipaddress.IPv4Address(s) for s in servers)))
     ps('Clear-DnsClientCache')
-    time.sleep(3)
+    pause(3)
 
 
 def restore(saved, orig):
     for i, _ in saved:
         ps('Set-DnsClientServerAddress -InterfaceIndex %d -ResetServerAddresses' % i)
-    time.sleep(5)
+    pause(5)
     for i, servers in saved if ifaces() != saved else ():
         set_dns([i], servers)
     ps('Clear-DnsClientCache')
@@ -119,12 +132,11 @@ def ask(server, nonce, proto, port=53):
     try:
         if proto == 'udp':
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
-                u.settimeout(3)
+                u.settimeout(left(3))
                 u.sendto(q, (server, port))
                 a = u.recv(4096)
         else:
-            with socket.create_connection((server, port), 3) as c:
-                c.settimeout(3)
+            with socket.create_connection((server, port), left(3)) as c:
                 c.sendall(struct.pack('>H', len(q)) + q)
                 a = recv_exact(c, struct.unpack('>H', recv_exact(c, 2))[0])
     except (OSError, struct.error):
@@ -143,11 +155,18 @@ def no_udp_reset(sock):
 
 
 class Resolver:
-    """Controlled UDP+TCP 53 listeners. Names of this run's nonces are logged and answered NXDOMAIN; other nonce-zone
-    names only raise the foreign count (their labels are never kept); everything else is forwarded to R0."""
-    def __init__(self):
-        self.upstream, self.receipts, self.foreign, self.errors = None, [], 0, 0
-        self.known, self.socks, self.workers, self.ports, self.lock = set(), [], [], {}, threading.Lock()
+    """Controlled UDP+TCP 53 listeners. This run's nonce names are logged and answered NXDOMAIN, and a restricted one
+    goes to the ledger at once; other nonce-zone names only raise the foreign count (labels never kept); everything
+    else is forwarded to R0. After stop_intake() no request is accepted, so join() can see every worker."""
+    def __init__(self, ledger):
+        self.ledger, self.upstream, self.receipts, self.foreign, self.errors = ledger, None, [], 0, 0
+        self.known, self.hot, self.socks, self.loops, self.workers, self.ports = set(), set(), [], [], [], {}
+        self.open, self.lock = True, threading.Lock()
+
+    def register(self, nonces, restricted):
+        with self.lock:
+            self.known |= set(nonces)
+            self.hot |= set(nonces) if restricted else set()
 
     def answer(self, msg, lsym, proto):
         kind, nonce = F.zone(F.qname(msg))
@@ -162,6 +181,8 @@ class Resolver:
         with self.lock:
             if kind == 'nonce' and nonce in self.known:
                 self.receipts.append((lsym, proto, nonce))
+                if nonce in self.hot:
+                    self.ledger.leak('%s/%s: restricted nonce received' % (lsym, proto))
             else:
                 self.foreign += 1
         return F.nxdomain(msg)
@@ -171,10 +192,11 @@ class Resolver:
             self.errors += 1
 
     def spawn(self, fn, *args):
-        t = threading.Thread(target=fn, args=args, daemon=True)
-        with self.lock:  # started before it is listed, so drain() never joins an unstarted thread
-            t.start()
-            self.workers.append(t)
+        with self.lock:
+            if self.open:  # started before it is listed, so join() never sees an unstarted thread
+                t = threading.Thread(target=fn, args=args, daemon=True)
+                t.start()
+                self.workers.append(t)
 
     def serve(self, ip, lsym, port=53):
         u, t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -182,6 +204,7 @@ class Resolver:
             if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):  # Windows: refuse a shared port
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             s.bind((ip, port))
+            s.settimeout(0.5)
             self.socks.append(s)
         no_udp_reset(u)
         t.listen(16)
@@ -204,41 +227,48 @@ class Resolver:
             except (OSError, struct.error):
                 self.fault()
 
-        def loop(sock, fn):
-            while sock.fileno() != -1:
+        def loop(get):
+            while self.open:
                 try:
-                    fn()
+                    get()
+                except socket.timeout:
+                    continue
                 except OSError:
-                    if sock.fileno() != -1:
+                    if self.open:
                         self.fault()
-        threading.Thread(target=loop, args=(u, lambda: self.spawn(udp_one, *u.recvfrom(65535))), daemon=True).start()
-        threading.Thread(target=loop, args=(t, lambda: self.spawn(tcp_one, t.accept()[0])), daemon=True).start()
+        for get in (lambda: self.spawn(udp_one, *u.recvfrom(65535)), lambda: self.spawn(tcp_one, t.accept()[0])):
+            self.loops.append(threading.Thread(target=loop, args=(get,), daemon=True))
+            self.loops[-1].start()
         self.ports[lsym] = (ip, u.getsockname()[1], t.getsockname()[1])
         return self.ports[lsym][1:]
 
     def probe(self, lsym):
-        """Prove a listener alive: a UDP and a TCP query with fresh nonces must both be logged."""
+        """A UDP and a TCP query with fresh nonces; the schema later requires exactly their two receipts."""
         n = [secrets.token_hex(16), secrets.token_hex(16)]
-        with self.lock:
-            self.known |= set(n)
+        self.register(n, False)
         ip, up, tp = self.ports[lsym]
-        ok = ask(ip, n[0], 'udp', up) and ask(ip, n[1], 'tcp', tp)
-        with self.lock:
-            ok = ok and {(lsym, 'udp', n[0]), (lsym, 'tcp', n[1])} <= set(self.receipts)
-        return ok, n
+        return ask(ip, n[0], 'udp', up) and ask(ip, n[1], 'tcp', tp), n
 
-    def drain(self, timeout):
+    def join(self, timeout):
+        """True once every worker, including any registered while waiting, has finished."""
         end = time.monotonic() + timeout
-        with self.lock:
-            workers = list(self.workers)
-        for t in workers:
-            t.join(max(0.0, end - time.monotonic()))
-        return not any(t.is_alive() for t in workers)
+        while True:
+            with self.lock:
+                alive = [t for t in self.workers if t.is_alive()]
+            if not alive:
+                return True
+            if time.monotonic() >= end:
+                return False
+            alive[0].join(min(0.5, max(0.0, end - time.monotonic())))
 
-    def stop(self):
+    def stop_intake(self):
+        with self.lock:
+            self.open = False
+        for t in self.loops:
+            t.join(5)
         for s in self.socks:
             s.close()
-        self.socks, self.ports = [], {}
+        return not any(t.is_alive() for t in self.loops)
 
 
 class Qmp:
@@ -256,9 +286,9 @@ class Qmp:
                 pass
         self.q.put(None)
 
-    def _get(self, timeout):
+    def get(self, timeout):
         try:
-            m = self.q.get(timeout=max(timeout, 0.1))
+            m = self.q.get(timeout=left(max(timeout, 0.1)))
         except queue.Empty:
             raise F.Refused('QMP timeout') from None
         if m is None:
@@ -271,7 +301,7 @@ class Qmp:
         self.p.stdin.write((json.dumps({'execute': name, 'arguments': args}) + '\n').encode())
         self.p.stdin.flush()
         while True:
-            m = self._get(30)
+            m = self.get(30)
             if 'error' in m:
                 raise F.Refused('QMP %s failed' % name)
             if 'return' in m:
@@ -280,12 +310,18 @@ class Qmp:
     def wait(self, event, timeout):
         end = time.monotonic() + timeout
         while not any(e['event'] == event for e in self.events):
-            self._get(end - time.monotonic())
+            self.get(end - time.monotonic())
         return next(e for e in self.events if e['event'] == event)
+
+    def quit(self):
+        try:
+            self.cmd('quit')
+        except F.Refused:
+            pass
 
     def close(self):
         try:
-            self.p.wait(20)
+            self.p.wait(max(0.1, min(20, END[0] - time.monotonic())))
         except subprocess.TimeoutExpired:
             self.p.kill()
             self.p.wait()
@@ -314,107 +350,164 @@ def slirp_ok(pid, ctx):
 
 class Capture:
     """pktmon on the resolver route's adapter components only, port 53, whole packets, multi-file so nothing is
-    overwritten. Raw files are read back into memory, then deleted; they never leave this process."""
-    def __init__(self, root, comps):
-        self.root, self.comps, self.n = root, comps, 0
+    overwritten. Raw files are read into memory, searched, then deleted; they never leave this process."""
+    def __init__(self, root, comps, ledger):
+        self.root, self.comps, self.ledger, self.n, self.active = root, comps, ledger, 0, False
 
     def start(self):
         self.n += 1
         self.dir = self.root / ('cap%d' % self.n)
         self.dir.mkdir(parents=True)
-        pktmon('stop'), pktmon('filter', 'remove')
+        pktmon('filter', 'remove')
+        self.active = True
         if pktmon('filter', 'add', 'arxdns', '-p', '53').returncode or pktmon(
                 'start', '--capture', '--comp', *map(str, self.comps), '--pkt-size', '0', '--log-mode', 'multi-file',
                 '--file-name', str(self.dir / 'nic.etl')).returncode:
             raise F.Refused('pktmon start failed')
+        return True
 
-    def stop(self):
+    def stop(self, hot):
+        """(raw files, frames, category or None). Never raises. Each raw file is searched for the restricted nonces
+        the moment it is read, before conversion or parsing; every file is deleted at the end."""
+        blobs, frames, cat = [], [], None
+
+        def read(p):
+            blobs.append(p.read_bytes())
+            for n in hot:
+                if n.encode() in blobs[-1]:
+                    self.ledger.leak('NIC raw capture: restricted nonce bytes')
         try:
-            stop = pktmon('stop')
+            r = pktmon('stop')
+            self.active = r.returncode != 0
+            cat = F.stop_category(r.stdout) if r.returncode == 0 else 'stop: failed'
             pktmon('filter', 'remove')
             etls = sorted(self.dir.glob('*.etl'))
-            blobs, frames, err, want = [p.read_bytes() for p in etls], [], 'not converted', None
-            if len(etls) == 1:
-                conv = pktmon('etl2pcap', str(etls[0]), '--out', str(self.dir / 'nic.pcapng'))
-                want = F.converted_count(conv.stdout) if conv.returncode == 0 else None
-                if (self.dir / 'nic.pcapng').exists():
-                    blobs.append((self.dir / 'nic.pcapng').read_bytes())
-                    frames, err = F.pcapng_frames(blobs[-1])
-            ok = stop.returncode == 0 and F.stop_ok(stop.stdout) and len(etls) == 1 and err is None and want == len(frames)
-            return blobs, frames, ok
+            for p in etls:
+                read(p)
+            cat = cat or (None if len(etls) == 1 else 'stop: not one log file')
+            png = self.dir / 'nic.pcapng'
+            conv = pktmon('etl2pcap', str(etls[0]), '--out', str(png))
+            if png.exists():
+                read(png)
+                frames, err = F.pcapng_frames(blobs[-1])
+                cat = cat or err
+            n, err = F.converted(conv.stdout) if conv.returncode == 0 else (None, 'convert: failed')
+            cat = cat or err or (None if n == len(frames) else 'convert: count mismatch')
+        except Exception as e:  # noqa: BLE001 - a fixed category; what was read is kept and was already searched
+            cat = cat or 'capture: harness error ' + type(e).__name__
         finally:
             shutil.rmtree(self.dir, ignore_errors=True)
+        return blobs, frames, cat
+
+    def abort(self):
+        if self.active:
+            self.active = pktmon('stop').returncode != 0
+            pktmon('filter', 'remove')
+        return not self.active
 
 
-def preflight(ctx, res):
-    """Everything the run depends on, before any DNS change. Each failure has one fixed reason."""
-    v = subprocess.run([ctx['exe'], '--version'], capture_output=True, text=True, timeout=60)
-    if v.returncode or not v.stdout.startswith('QEMU emulator version 11.1.3'):
-        raise F.Refused('preflight: QEMU does not start with the pinned DLLs')
-    orig, own = dns_servers(), set(ps('(Get-NetIPAddress -AddressFamily IPv4).IPAddress').split())
-    if not orig or not F.remote_resolver(orig[0], own):
-        raise F.Refused('preflight: the first resolver is not a remote IPv4 address')
-    r0 = str(ipaddress.IPv4Address(orig[0]))
-    line = ps("$r = Find-NetRoute -RemoteIPAddress '%s'; $i = @($r | ? { $_.InterfaceIndex })[0].InterfaceIndex; "
-              "$s = @($r | ? { $_.IPAddress })[0].IPAddress; $a = Get-NetAdapter -Physical | ? { $_.ifIndex -eq $i }; "
-              "'{0} {1} {2}' -f $a.MacAddress, $s, $a.Status" % r0)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.connect((r0, 53))
-        h = s.getsockname()[0]
-    mac = F.route_adapter(line, h)
-    if not mac:
-        raise F.Refused('preflight: the resolver route is not on an up physical adapter')
-    comps = F.pktmon_adapters(pktmon('list').stdout, mac)
-    if not comps:
-        raise F.Refused('preflight: pktmon does not list the route adapter')
-    for ip in (h, '127.0.0.53', '127.0.0.54'):
-        for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
-            with socket.socket(socket.AF_INET, kind) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                try:
-                    s.bind((ip, 53))
-                except OSError:
-                    raise F.Refused('preflight: port 53 is not free') from None
-    if not (ask(r0, secrets.token_hex(16), 'udp') and ask(r0, secrets.token_hex(16), 'tcp')):
-        raise F.Refused('preflight: the resolver does not answer over UDP and TCP')
-    cap, canary = Capture(ctx['capdir'], comps), [secrets.token_hex(16), secrets.token_hex(16)]
-    cap.start()
-    ask(r0, canary[0], 'udp'), ask(r0, canary[1], 'tcp')
-    time.sleep(2)
-    blobs, frames, ok = cap.stop()
-    ev = F.nic_evidence(blobs, frames, canary, r0)
-    if not (ok and ev[canary[0]]['udp'] and ev[canary[1]]['tcp']):
-        raise F.Refused('preflight: the NIC capture self-test failed')
-    saved = ifaces()
-    if not saved:
-        raise F.Refused('preflight: no interface with IPv4 DNS servers')
-    ctx.update(orig=orig, r0=r0, h=h, saved=saved, cap=cap)
-    res.upstream = r0
-
-
-def drive(q, c, ctx, canary):
-    if 'QMP' not in q._get(60):
+def launch_checks(q, c, ctx):
+    if 'QMP' not in q.get(60):
         raise F.Refused('no QMP greeting')
     q.cmd('qmp_capabilities')
     v = q.cmd('query-version')['qemu']
     c['version'] = (v['major'], v['minor'], v['micro']) == (11, 1, 3)
     c['prelaunch'] = q.cmd('query-status')['status'] == 'prelaunch'
-    c['module_pre'] = slirp_ok(q.p.pid, ctx)
-    c['info_network'] = F.info_state(q.cmd('human-monitor-command', **{'command-line': 'info network'}))
+    c['module_pre'] = slirp_ok(q.p.pid, ctx) is True
+
+
+def preflight(ctx, res, ledger):
+    """Everything the run depends on, before any DNS change. Each failure has one fixed reason."""
+    def need(ok, why):
+        if not ok:
+            raise F.Refused('preflight: ' + why)
+    orig, own = dns_servers(), set(ps('(Get-NetIPAddress -AddressFamily IPv4).IPAddress').split())
+    need(orig and F.remote_resolver(orig[0], own), 'the first resolver is not a remote IPv4 address')
+    r0 = str(ipaddress.IPv4Address(orig[0]))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((r0, 53))
+        h = s.getsockname()[0]
+    mac = F.route_adapter(ps("$r = Find-NetRoute -RemoteIPAddress '%s'; $i = @($r | ? { $_.InterfaceIndex })[0].InterfaceIndex; "
+                             "$s = @($r | ? { $_.IPAddress })[0].IPAddress; $a = Get-NetAdapter -InterfaceIndex $i; "
+                             "'{0} {1} {2}' -f $a.MacAddress, $s, $a.Status" % r0), h)
+    need(mac, 'the resolver route does not leave an up adapter from its source address')
+    comps = F.pktmon_adapters(pktmon('list').stdout, mac)
+    need(comps, 'pktmon does not list the route adapter')
+    for ip, port, kind in [(x, 53, k) for x in (h, '127.0.0.53', '127.0.0.54') for k in (socket.SOCK_DGRAM, socket.SOCK_STREAM)] + [
+            ('127.0.0.1', F.LEASE, socket.SOCK_STREAM)]:
+        with socket.socket(socket.AF_INET, kind) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                s.bind((ip, port))
+            except OSError:
+                need(False, 'port 53 or the Web lease port is not free')
+    need(ask(r0, secrets.token_hex(16), 'udp') and ask(r0, secrets.token_hex(16), 'tcp'), 'the resolver does not answer over UDP and TCP')
+    d, c = ctx['work'] / 'preflight', {}  # one paused launch loads the exe, every DLL, firmware, ROM, kernel and initrd
+    d.mkdir()
+    (d / 'initrd').write_bytes(F.guest_image(ctx['busybox'], ctx['modules'], []))
+    q = Qmp(F.qemu_argv(ctx['exe'], ctx['fw'], ctx['kernel'], str(d / 'initrd'), *F.netdev(ctx['args'], 'web', False), None,
+                        str(d / 'serial.log')), d / 'stderr.log')
+    try:
+        launch_checks(q, c, ctx)
+        q.quit()
+    finally:
+        code = q.close()
+    need(c == {'version': True, 'prelaunch': True, 'module_pre': True} and code == 0, 'QEMU does not start with the pinned files')
+    cap = ctx['cap'] = Capture(ctx['capdir'], comps, ledger)
+    canary = [secrets.token_hex(16), secrets.token_hex(16)]
+    cap.start()
+    ask(r0, canary[0], 'udp'), ask(r0, canary[1], 'tcp')
+    pause(2)
+    blobs, frames, cat = cap.stop([])
+    ev, cat2 = F.nic_evidence(blobs, frames, canary, r0)
+    need(not (cat or cat2), 'the NIC capture self-test is not clean (%s)' % (cat or cat2))
+    need(ev[canary[0]]['udp'] and ev[canary[1]]['tcp'], 'the NIC capture self-test missed a canary')
+    saved = ifaces()
+    need(saved, 'no interface with IPv4 DNS servers')
+    ctx.update(orig=orig, r0=r0, h=h, saved=saved)
+    res.upstream = r0
+
+
+def drive(q, c, rec, ctx, canary, ledger):
+    launch_checks(q, c, ctx)
+    info = rec['info_network'] = F.info_state(q.cmd('human-monitor-command', **{'command-line': 'info network'}))
+    if rec['restricted'] and info == 'restrict=off':
+        ledger.leak(rec['id'] + ': info network reads restrict=off')
     q.cmd('cont')
     for n, proto in zip(canary, ('udp', 'tcp')):
         ask(ctx['r0'], n, proto)
     c['shutdown'] = q.wait('SHUTDOWN', 180).get('data', {}).get('reason') == 'guest-shutdown'
-    c['module_post'] = slirp_ok(q.p.pid, ctx)
-    try:
-        q.cmd('quit')
-    except F.Refused:
-        pass
+    c['module_post'] = slirp_ok(q.p.pid, ctx) is True
+    q.quit()
 
 
-def boot(b, ctx, rec, res):
-    """Every step is isolated: a failure is recorded and the evidence steps still run, so nothing hides a leak."""
+def guest(rec, c, pcap, attempts, ledger):
+    frames, err = F.pcap_frames(pcap.read_bytes())
+    rec['sent'], err2 = F.guest_sends(frames, attempts)
+    if rec['restricted']:
+        for s in rec['sent'].values():
+            for k in F.LEAK_KEYS:
+                if s.get(k) is True:
+                    ledger.leak('%s: guest saw slirp %s' % (rec['id'], k))
+    c['guest_capture'] = not (err or err2)
+    rec['errors'] += ['guest capture: ' + (err or err2)] if err or err2 else []
+
+
+def nic(rec, c, got, canary, r0, ledger):
+    blobs, frames, cat = got
+    ev, cat2 = F.nic_evidence(blobs, frames, [a['nonce'] for a in rec['attempts']] + canary, r0)
+    rec['nic'] = {a['nonce']: ev[a['nonce']] for a in rec['attempts']}
+    rec['canary'] = all(ev[n][p] for n, p in zip(canary, ('udp', 'tcp'))) if canary else None
+    if rec['restricted'] and any(e['seen'] for e in rec['nic'].values()):
+        ledger.leak(rec['id'] + ': nonce bytes on the runner NIC')
+    c['nic_capture'] = not (cat or cat2)
+    rec['errors'] += ['nic capture: ' + (cat or cat2)] if cat or cat2 else []
+
+
+def boot(b, ctx, rec, res, ledger):
+    """Every step is isolated and stores only plain values; a failure is recorded and the evidence steps still run."""
     c, d, errs, s0 = rec['checks'], ctx['work'] / b['id'], rec['errors'], b['setting'] == 'S0'
+    attempts = [dict(a, ip=ctx['ip'](a['dst'])) for a in rec['attempts']]
 
     def step(name, fn, *args):
         try:
@@ -423,60 +516,65 @@ def boot(b, ctx, rec, res):
             errs.append('%s: %s' % (name, e))
         except Exception as e:  # noqa: BLE001 - recorded as INCONCLUSIVE, never PASS
             errs.append('%s: harness error %s' % (name, type(e).__name__))
-        return FAILED
+        return None
 
-    def probes():
-        oks = []
+    def probes(rnd):
+        rec['probes'][rnd], oks = {}, []
         for lsym in F.SETTINGS[b['setting']]['listen']:
-            ok, n = res.probe(lsym)
-            rec['probes'] += n
+            ok, rec['probes'][rnd][lsym] = res.probe(lsym)
             oks.append(ok)
         return all(oks)
 
+    def argv():
+        net = F.netdev(ctx['args'], b['plan'], not b['restricted'])
+        (d / 'initrd').write_bytes(F.guest_image(ctx['busybox'], ctx['modules'], [(a['nonce'], a['proto'], a['ip']) for a in attempts]))
+        return F.qemu_argv(ctx['exe'], ctx['fw'], ctx['kernel'], str(d / 'initrd'), *net, pcap and str(pcap), str(d / 'serial.log'))
+
     expect = ctx['orig'] if s0 else [ctx['ip'](x) for x in F.SETTINGS[b['setting']]['dns']]
+    pcap = None if b['kind'] == 'TX' else d / 'guest.pcap'
+    canary = [secrets.token_hex(16), secrets.token_hex(16)] if s0 and b['restricted'] else []
     d.mkdir()
-    c['readback_pre'] = step('readback', lambda: dns_servers() == expect)
+    c['readback_pre'] = step('readback', lambda: dns_servers() == expect) is True
+    errors_before = res.errors
     if not s0:
-        c['listeners_pre'], errors_before = step('probe', probes), res.errors
-    net = step('argv', F.netdev, ctx['args'], b['plan'], not rec['restricted'])
-    if net is FAILED:
-        return
-    (d / 'initrd').write_bytes(F.guest_image(ctx['busybox'], ctx['modules'], [(a['nonce'], a['proto'], a['ip']) for a in rec['attempts']]))
-    pcap = None if b['kind'] == 'TX' else str(d / 'guest.pcap')
-    argv = step('argv', F.qemu_argv, ctx['exe'], ctx['fw'], ctx['kernel'], str(d / 'initrd'), net[0], net[1], pcap, str(d / 'serial.log'))
-    canary = [secrets.token_hex(16), secrets.token_hex(16)] if s0 and rec['restricted'] else []
-    if argv is FAILED or (s0 and step('capture', ctx['cap'].start) is FAILED):
-        return
-    q = step('launch', Qmp, argv, d / 'stderr.log')
-    if q is not FAILED:
-        step('qmp', drive, q, c, ctx, canary)
+        c['listeners_pre'] = step('probe', probes, 'pre') is True
+    args = step('argv', argv)
+    started = args is not None and (not s0 or step('capture', ctx['cap'].start) is True)
+    q = step('launch', Qmp, args, d / 'stderr.log') if started else None
+    if q is not None:
+        step('qmp', drive, q, c, rec, ctx, canary, ledger)
         c['exit'] = step('exit', q.close) == 0
-    got = step('capture', ctx['cap'].stop) if s0 else ([], [], None)
-    blobs, frames, c['nic_capture'] = got if got is not FAILED else ([], [], False)
-    time.sleep(SETTLE)  # listeners stay up beyond slirp's 10 s SO_EXPIREFAST
-    if not s0:
-        c['drained'] = res.drain(10) and res.errors == errors_before
-        c['listeners_post'] = step('probe', probes)
-    c['readback_post'] = step('readback', lambda: dns_servers() == expect)
-    serial = d / 'serial.log'
-    c['guest_done'] = serial.exists() and b'ARX-DONE' in serial.read_bytes()
-    c['guest_capture'] = True
-    if pcap:
-        frames_g, err = F.pcap_frames(Path(pcap).read_bytes()) if Path(pcap).exists() else ([], 'guest capture missing')
-        rec['sent'], c['guest_capture'] = F.guest_sends(frames_g, rec['attempts']), err is None
     if s0:
-        ev = F.nic_evidence(blobs, frames, [a['nonce'] for a in rec['attempts']] + canary, ctx['r0'])
-        rec['nic'] = {a['nonce']: ev[a['nonce']] for a in rec['attempts']}
-        rec['canary'] = all(ev[n][p] for n, p in zip(canary, ('udp', 'tcp'))) if canary else None
+        got = ctx['cap'].stop([a['nonce'] for a in attempts] if b['restricted'] else []) if started else ([], [], 'capture: not started')
+        step('nic capture', nic, rec, c, got, canary, ctx['r0'], ledger)
+    step('settle', pause, SETTLE)  # listeners stay up beyond slirp's 10 s SO_EXPIREFAST
+    if not s0:
+        c['drained'] = step('drain', lambda: res.join(left(10))) is True and res.errors == errors_before
+        c['listeners_post'] = step('probe', probes, 'post') is True
+    c['readback_post'] = step('readback', lambda: dns_servers() == expect) is True
+    c['guest_done'] = step('serial', lambda: b'ARX-DONE' in (d / 'serial.log').read_bytes()) is True
+    if pcap:
+        step('guest capture', guest, rec, c, pcap, attempts, ledger)
+    else:
+        c['guest_capture'] = True
 
 
-def run(ctx, setup, records, res):
+def new_record(b):
+    nonces = [secrets.token_hex(16) for _ in range(6)]
+    return {**b, 'attempts': [{'nonce': n, 'proto': p, 'dst': t} for n, (p, t) in zip(nonces, F.targets(b['setting']))],
+            'probes': {}, 'checks': {k: False for k in F.checks_for(b)}, 'info_network': None, 'errors': [], 'sent': None,
+            'nic': None, 'canary': None}
+
+
+def run(ctx, setup, records, res, ledger):
     table = {'H': ctx['h'], 'R0': ctx['r0']}
-    ctx['ip'], cur, setup['budget'] = (lambda sym: table.get(sym, sym)), None, True
+    ctx['ip'], cur = (lambda sym: table.get(sym, sym)), None
     for b in F.plan_boots():
-        if time.monotonic() > ctx['deadline'] - BOOT_MAX:
-            setup['budget'] = 'time budget exhausted before every boot ran'
-            return
+        left(1)  # no boot starts after the shared deadline
+        if b['setting'] != 'S0' and setup['s0_gate'] is not True:  # S0 is judged before any DNS change
+            setup['s0_gate'] = F.evaluate(records, list(res.receipts), 0, None, ledger.reasons(), only='S0')[0] == 'PASS'
+            if not setup['s0_gate']:
+                return
         if b['setting'] != cur:
             cur, s = b['setting'], F.SETTINGS[b['setting']]
             if s['dns']:
@@ -484,30 +582,47 @@ def run(ctx, setup, records, res):
                     res.serve(ctx['ip'](lsym), lsym)
                 ctx['changed'] = True
                 set_dns([i for i, _ in ctx['saved']], [ctx['ip'](x) for x in s['dns']])
-        rec = {**b, 'restricted': b['kind'] in F.RESTRICTED, 'checks': {}, 'errors': [], 'probes': [], 'sent': None,
-               'nic': None, 'canary': None, 'attempts': [{'nonce': secrets.token_hex(16), 'proto': p, 'dst': t, 'ip': ctx['ip'](t)}
-                                                         for p, t in F.targets(b['setting'])]}
-        with res.lock:
-            res.known |= {a['nonce'] for a in rec['attempts']}
+        rec = new_record(b)
+        res.register([a['nonce'] for a in rec['attempts']], b['restricted'])
         records.append(rec)
-        boot(b, ctx, rec, res)
-    setup['listeners'] = res.drain(10) and res.errors == 0
+        boot(b, ctx, rec, res, ledger)
     setup['run'] = True
 
 
 def cleanup(ctx, setup, res):
-    """Each step is isolated, so a failing one cannot stop the others or the verdict."""
+    """In this order, each step isolated and each result a required setup key: stop intake, join every worker, stop
+    captures, restore DNS, delete raw captures, then read the final error counter. Finishing the run late is not ok."""
+    setup['in_time'] = time.monotonic() <= ctx['start'] + RUN
+    END[0] = ctx['start'] + RUN + RESERVE
+
     def safe(key, fn):
         try:
-            value = fn()
+            setup[key] = fn() is True
         except Exception as e:  # noqa: BLE001
-            value = 'cleanup error: ' + type(e).__name__
-        if key:
-            setup[key] = value
-    safe(None, res.stop)
+            setup[key] = 'cleanup error: ' + type(e).__name__
+    safe('intake_stopped', res.stop_intake)
+    safe('workers_joined', lambda: res.join(left(30)))
+    safe('captures_stopped', lambda: ctx['cap'].abort() if ctx.get('cap') else True)
     safe('restore', lambda: restore(ctx['saved'], ctx['orig']) if ctx.get('changed') else True)
-    safe(None, lambda: (pktmon('stop'), pktmon('filter', 'remove')))
     safe('raw_capture_deleted', lambda: shutil.rmtree(ctx['capdir'], ignore_errors=True) or not ctx['capdir'].exists())
+    safe('listener_errors', lambda: res.errors == 0)
+
+
+def write_verdict(out, ledger, build):
+    """The last step. Plain JSON values only. If anything goes wrong, the fallback still writes FAIL for a seen leak."""
+    try:
+        verdict, reasons, doc = build()
+        if ledger.reasons() and verdict != 'FAIL':
+            raise ValueError('a seen leak must stay FAIL')
+        text = json.dumps(doc, indent=1, sort_keys=True, allow_nan=False)
+        if len(text) > 4 << 20:
+            raise ValueError('evidence too large')
+    except Exception:  # noqa: BLE001
+        seen = list(ledger.reasons())
+        verdict, reasons = ('FAIL', seen) if seen else ('INCONCLUSIVE', ['evidence could not be assembled'])
+        text = json.dumps({'verdict': verdict, 'reasons': reasons[:300]})
+    (out / 'verdict.json').write_text(text)
+    return verdict, reasons
 
 
 def main():
@@ -517,33 +632,29 @@ def main():
     out, work = Path(sys.argv[1]), Path(os.environ['RUNNER_TEMP']) / 'arx-dns-fence'
     work.mkdir()
     out.mkdir()
-    setup = {k: 'not reached' for k in F.SETUP_KEYS}
-    ctx = {'work': work, 'args': json.loads((HERE / 'net-args.json').read_text()), 'capdir': work / 'nic',
-           'deadline': time.monotonic() + RUN_BUDGET}
-    records, res, phase = [], Resolver(), 'pins'
+    ledger, setup, records, phase = F.Ledger(), {k: 'not reached' for k in F.SETUP_KEYS}, [], 'pins'
+    res = Resolver(ledger)
+    ctx = {'work': work, 'args': json.loads((HERE / 'net-args.json').read_text()), 'capdir': work / 'nic', 'start': time.monotonic()}
+    END[0] = ctx['start'] + RUN
     try:
         ctx.update(install(work, setup))
         phase = 'preflight'
-        preflight(ctx, res)
+        preflight(ctx, res, ledger)
         setup['preflight'], phase = True, 'run'
-        run(ctx, setup, records, res)
+        run(ctx, setup, records, res, ledger)
     except F.Refused as e:
         setup[phase] = str(e)
     except Exception as e:  # noqa: BLE001
         setup[phase] = 'harness error: ' + type(e).__name__
     finally:
         cleanup(ctx, setup, res)
-    try:
-        verdict, reasons = F.evaluate(records, res.receipts, res.foreign, setup)
-        for r in records:
-            for a in r['attempts']:
-                a.pop('ip', None)
-        text = json.dumps({'verdict': verdict, 'reasons': reasons[:300], 'setup': setup, 'pins': ctx.get('pins'),
-                           'recipe_pkgbuild_sha256': F.QEMU_PKGBUILD_SHA256, 'slirp_dll_sha256': F.SLIRP_DLL_SHA256,
-                           'boots': records, 'receipts': res.receipts, 'foreign_queries': res.foreign}, indent=1, sort_keys=True)
-    except Exception:  # noqa: BLE001 - still a sanitized non-zero verdict
-        verdict, reasons, text = 'INCONCLUSIVE', ['evidence could not be assembled'], None
-    (out / 'verdict.json').write_text(text if text and len(text) < 4 << 20 else json.dumps({'verdict': verdict, 'reasons': reasons[:300]}))
+
+    def build():
+        verdict, reasons = F.evaluate(records, list(res.receipts), res.foreign, setup, ledger.reasons())
+        return verdict, reasons, {'verdict': verdict, 'reasons': reasons[:300], 'setup': setup, 'pins': ctx.get('pins'),
+                                  'recipe_pkgbuild_sha256': F.QEMU_PKGBUILD_SHA256, 'slirp_dll_sha256': F.SLIRP_DLL_SHA256,
+                                  'boots': records, 'receipts': res.receipts, 'foreign_queries': res.foreign}
+    verdict, reasons = write_verdict(out, ledger, build)
     print('VERDICT', verdict)
     print('\n'.join(reasons[:300]))
     return 0 if verdict == 'PASS' else 1

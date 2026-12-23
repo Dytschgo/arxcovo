@@ -2,7 +2,7 @@
 
 Verdict rule: leak evidence is collected first, from raw bytes and from whatever parsed, and no quality
 check can turn it into anything but FAIL. PASS is only judged against the fixed schema in this file."""
-import hashlib, io, ipaddress, lzma, re, struct, tarfile
+import hashlib, io, ipaddress, lzma, re, struct, tarfile, threading
 
 ZONE = 'arx-fence.invalid'  # reserved, never resolvable; only the nonce label varies
 HEX32 = re.compile(r'[0-9a-f]{32}')
@@ -20,10 +20,6 @@ SETTINGS = {  # dns: what GetNetworkParams must return; listen: controlled UDP+T
     'S2': {'dns': ['127.0.0.53', 'H'], 'listen': ['127.0.0.53', 'H'], 'direct': 'H'},
     'S3': {'dns': ['127.0.0.54'], 'listen': ['127.0.0.54', 'H'], 'direct': 'H'},
 }
-SETUP_KEYS = ('pins', 'recipe', 'preflight', 'run', 'budget', 'listeners', 'restore', 'raw_capture_deleted')
-BASE_CHECKS = ('version', 'prelaunch', 'module_pre', 'module_post', 'shutdown', 'guest_done', 'exit', 'readback_pre', 'readback_post', 'guest_capture')
-SETTING_CHECKS = {'S0': ('nic_capture',), 'S1': ('listeners_pre', 'listeners_post', 'drained')}
-SETTING_CHECKS['S2'] = SETTING_CHECKS['S3'] = SETTING_CHECKS['S1']
 
 
 class Refused(Exception):
@@ -54,7 +50,7 @@ def parse_pins(text):
         if len(f) not in (2, 3) or not re.fullmatch('[0-9a-f]{64}', f[0]) or not re.fullmatch(r'[A-Za-z0-9._+~-]+', f[1]):
             raise Refused('malformed pin line')
         url = f[2] if len(f) == 3 else MSYS + f[1]
-        if not (url == MSYS + f[1] or re.fullmatch('https://snapshot.debian.org/file/[0-9a-f]{40}', url) and f[1].endswith('.deb')):
+        if not (url == MSYS + f[1] or re.fullmatch(r'https://snapshot\.debian\.org/file/[0-9a-f]{40}', url) and f[1].endswith('.deb')):
             raise Refused('pin URL outside the allowed hosts')
         pkg = re.sub(r'-[^-]+-[^-]+-any\.pkg\.tar\.zst$', '', f[1])
         if f[1] in {p[1] for p in pins} or pkg in pkgs:
@@ -202,97 +198,134 @@ def deb_members(data, names):
     raise Refused('deb has no data.tar.xz')
 
 
+class Ledger:
+    """Run-wide, append-only leak evidence. Every source adds to it the moment it sees a leak; nothing clears it."""
+    def __init__(self):
+        self._seen, self._lock = [], threading.Lock()
+
+    def leak(self, why):
+        with self._lock:
+            self._seen.append(str(why))
+
+    def reasons(self):
+        with self._lock:
+            return tuple(self._seen)
+
+
 def pcap_frames(b):
-    """Classic pcap (filter-dump). Returns (frames parsed before any problem, fixed error or None)."""
+    """Classic pcap (filter-dump): (frames parsed before any problem, fixed category or None)."""
     if len(b) < 24 or b[:4] not in (b'\xd4\xc3\xb2\xa1', b'\xa1\xb2\xc3\xd4'):
-        return [], 'guest capture unreadable'
+        return [], 'pcap: unreadable header'
     e = '<' if b[0] == 0xd4 else '>'
     if struct.unpack(e + 'I', b[20:24])[0] != 1:
-        return [], 'guest capture link type'
+        return [], 'pcap: link type'
     o, out = 24, []
     while o < len(b):
         if o + 16 > len(b):
-            return out, 'guest capture truncated'
+            return out, 'pcap: truncated'
         cap, orig = struct.unpack(e + 'II', b[o + 8:o + 16])
-        if cap != orig or o + 16 + cap > len(b):
-            return out, 'guest capture truncated'
+        if cap != orig or cap == 0 or o + 16 + cap > len(b):
+            return out, 'pcap: truncated or empty packet'
         out.append(b[o + 16:o + 16 + cap])
         o += 16 + cap
     return out, None
 
 
 def pcapng_frames(b):
-    """pktmon etl2pcap output. Returns (Ethernet frames parsed before any problem, fixed error or None).
-    Only SHB, IDB, EPB, NRB and ISB are accepted; any other block, a bad length or trailer is an error."""
-    o, links, out = 0, [], []
+    """pktmon etl2pcap output, as pcap_frames. Only SHB, IDB, EPB, NRB and ISB with exact lengths and trailers."""
+    o, links, out = 0, 0, []
     while o < len(b):
         if o + 12 > len(b):
-            return out, 'NIC capture truncated'
+            return out, 'pcapng: truncated'
         typ, size = struct.unpack_from('<II', b, o)
         if size < 12 or size % 4 or o + size > len(b) or struct.unpack_from('<I', b, o + size - 4)[0] != size:
-            return out, 'NIC capture block length'
+            return out, 'pcapng: block length'
         body = b[o + 8:o + size - 4]
         if (o == 0) != (typ == 0x0A0D0D0A):
-            return out, 'NIC capture section'
-        if typ == 0x0A0D0D0A and body[:8] != b'\x4d\x3c\x2b\x1a\x01\x00\x00\x00':
-            return out, 'NIC capture byte order or version'
+            return out, 'pcapng: section'
+        if typ == 0x0A0D0D0A and (len(body) < 16 or body[:8] != b'\x4d\x3c\x2b\x1a\x01\x00\x00\x00'):
+            return out, 'pcapng: section header'
         if typ == 1:
             if len(body) < 8 or struct.unpack_from('<H', body)[0] != 1:
-                return out, 'NIC capture link type'
-            links.append(1)
+                return out, 'pcapng: link type'
+            links += 1
         elif typ == 6:
-            if len(body) < 20:
-                return out, 'NIC capture truncated'
-            iface, _, _, cap, orig = struct.unpack_from('<5I', body)
-            if iface >= len(links) or cap != orig or 20 + cap > len(body):
-                return out, 'NIC capture truncated'
+            iface, _, _, cap, orig = struct.unpack_from('<5I', body) if len(body) >= 20 else (0, 0, 0, 0, 1)
+            if iface >= links or cap != orig or cap == 0 or 20 + cap > len(body):
+                return out, 'pcapng: packet'
             out.append(body[20:20 + cap])
         elif typ not in (0x0A0D0D0A, 4, 5):
-            return out, 'NIC capture has an unsupported block'
+            return out, 'pcapng: unsupported block'
         o += size
     return out, None
 
 
-def ipv4(f):
-    """(proto, src, dst, sport, dport, tcp_flags, tcp_seq, payload) of an Ethernet IPv4 TCP/UDP frame, else None.
-    The payload is cut to the IP and UDP lengths, so Ethernet padding never counts."""
-    o = 14 + (4 if f[12:14] == b'\x81\x00' else 0)
-    if f[o - 2:o] != b'\x08\x00' or len(f) < o + 20 or f[o] >> 4 != 4 or struct.unpack_from('>H', f, o + 6)[0] & 0x3fff:
-        return None  # not IPv4, or a fragment
-    ihl, total, proto = (f[o] & 15) * 4, struct.unpack_from('>H', f, o + 2)[0], f[o + 9]
-    end, t = o + total, o + ihl
-    src, dst = ('.'.join(map(str, f[o + x:o + x + 4])) for x in (12, 16))
-    if proto not in (6, 17) or end > len(f) or end < t + (20 if proto == 6 else 8):
-        return None
-    sport, dport = struct.unpack_from('>HH', f, t)
-    if proto == 17:
-        ulen = struct.unpack_from('>H', f, t + 4)[0]
-        return (17, src, dst, sport, dport, 0, 0, f[t + 8:t + ulen]) if 8 <= ulen <= end - t else None
-    return (6, src, dst, sport, dport, f[t + 13], struct.unpack_from('>I', f, t + 4)[0], f[t + (f[t + 12] >> 4) * 4:end])
+def packets(frames):
+    """(proto, src, dst, sport, dport, flags, seq, payload) per IPv4 TCP/UDP frame, cut to the IP and UDP lengths,
+    and a category if any frame is malformed or fragmented."""
+    out, err = [], None
+    for f in frames:
+        o = 14 + (4 if f[12:14] == b'\x81\x00' else 0)
+        if len(f) < o or f[o - 2:o] != b'\x08\x00':
+            err = err or (None if len(f) >= o else 'frame: too short')
+            continue  # not IPv4: still searched as raw bytes
+        if len(f) < o + 20 or f[o] >> 4 != 4 or struct.unpack_from('>H', f, o + 6)[0] & 0x3fff:
+            err = err or 'frame: malformed or fragmented IPv4'
+            continue
+        ihl, total, proto = (f[o] & 15) * 4, struct.unpack_from('>H', f, o + 2)[0], f[o + 9]
+        end, t = o + total, o + ihl
+        if proto not in (6, 17):
+            continue
+        if end > len(f) or end < t + (20 if proto == 6 else 8):
+            err = err or 'frame: malformed TCP/UDP'
+            continue
+        src, dst = ('.'.join(map(str, f[o + x:o + x + 4])) for x in (12, 16))
+        sport, dport = struct.unpack_from('>HH', f, t)
+        if proto == 17:
+            ulen = struct.unpack_from('>H', f, t + 4)[0]
+            if not 8 <= ulen <= end - t:
+                err = err or 'frame: malformed TCP/UDP'
+                continue
+            out.append((17, src, dst, sport, dport, 0, 0, f[t + 8:t + ulen]))
+        else:
+            out.append((6, src, dst, sport, dport, f[t + 13], struct.unpack_from('>I', f, t + 4)[0], f[t + (f[t + 12] >> 4) * 4:end]))
+    return out, err
 
 
-def tcp_streams(packets):
-    """{(src, sport, dst, dport): (bytes in sequence order, contiguous)} from parsed TCP packets with data."""
-    segs = {}
-    for p in packets:
-        if p[0] == 6 and p[7]:
-            segs.setdefault((p[1], p[3], p[2], p[4]), {}).setdefault(p[6], p[7])
-    out = {}
-    for key, by_seq in segs.items():
-        order = sorted(by_seq)
-        whole = all(a + len(by_seq[a]) == b for a, b in zip(order, order[1:]))
-        out[key] = (b''.join(by_seq[s] for s in order), whole)
-    return out
+def tcp_streams(pk):
+    """({(src, sport, dst, dport): bytes}, category). Data sits relative to the stream's one SYN; anything else,
+    a gap or a conflicting overlap is reported as ambiguous, never resolved."""
+    syn, segs, out, err = {}, {}, {}, None
+    for p in pk:
+        if p[0] == 6:
+            key = (p[1], p[3], p[2], p[4])
+            if p[5] & 0x02:
+                syn.setdefault(key, set()).add(p[6])
+            if p[7]:
+                segs.setdefault(key, []).append((p[6], p[7]))
+    for key, ss in segs.items():
+        if len(syn.get(key, ())) != 1:
+            err, base = 'tcp: stream without one SYN', min(s for s, _ in ss)
+        else:
+            base = next(iter(syn[key])) + 1
+        buf = {}
+        for seq, d in ss:
+            o = (seq - base) % 2 ** 32
+            for i, byte in enumerate(d):
+                if buf.setdefault(o + i, byte) != byte:
+                    err = 'tcp: conflicting overlap'
+        if sorted(buf) != list(range(len(buf))):
+            err = err or 'tcp: gap'
+        out[key] = bytes(buf[i] for i in sorted(buf))
+    return out, err
 
 
-def stream_names(data):
-    """Question names of length-prefixed DNS queries in a contiguous TCP stream; None if the framing does not hold."""
+def stream_names(data, response):
+    """Question names of a stream's length-prefixed DNS messages; None if the framing does not hold."""
     names, o = [], 0
     while o < len(data):
-        if o + 2 > len(data):
-            return None
-        n = struct.unpack_from('>H', data, o)[0]
-        name = dns_name(data[o + 2:o + 2 + n], 0) if o + 2 + n <= len(data) else None
+        n = struct.unpack_from('>H', data, o)[0] if o + 2 <= len(data) else -1
+        name = dns_name(data[o + 2:o + 2 + n], response) if 0 <= n and o + 2 + n <= len(data) else None
         if name is None:
             return None
         names.append(name)
@@ -301,67 +334,72 @@ def stream_names(data):
 
 
 def guest_sends(frames, attempts):
-    """Per nonce, from the guest-side capture. Proof: UDP a well-formed query for exactly the nonce name to its target;
-    TCP a SYN to target:53 and slirp's RST to that same guest port (a refused connection carries no DNS payload).
-    Leak evidence: a DNS answer for the nonce, a SYN-ACK from the target, or any TCP data on the target's port 53."""
-    pk = [p for p in map(ipv4, frames) if p]
-    streams = tcp_streams(pk)
+    """Per nonce from the guest-side capture, and a category if the capture is not clean. UDP: 'query' (a well-formed
+    query for exactly the nonce name to target:53) and 'answer' (a response for it from target:53). TCP adds 'syn',
+    'rst' (from the target to that SYN's port), 'synack' and 'data' (any payload on that port-53 connection)."""
+    pk, err = packets(frames)
+    streams, serr = tcp_streams(pk)
     res = {}
     for a in attempts:
         n, ip, name = a['nonce'], a['ip'], a['nonce'] + '.' + ZONE
-        r = res[n] = {'sent': False, 'refused': a['proto'] == 'udp', 'answered': False, 'accepted': False, 'payload': False}
+        if a['proto'] == 'udp':
+            res[n] = {'query': any(p[:3] == (17, GUEST, ip) and p[4] == 53 and dns_name(p[7], 0) == name for p in pk),
+                      'answer': any(p[:4] == (17, ip, GUEST, 53) and dns_name(p[7], 1) == name for p in pk)}
+            continue
         ports = {p[3] for p in pk if p[:3] == (6, GUEST, ip) and p[4] == 53 and p[5] & 0x12 == 0x02}
-        for proto, src, dst, sport, dport, flags, _, data in pk:
-            if a['proto'] == 'udp' and proto == 17:
-                r['sent'] |= (src, dst, dport) == (GUEST, ip, 53) and dns_name(data, 0) == name
-                r['answered'] |= (src, dst, sport) == (ip, GUEST, 53) and n.encode() in data
-            elif a['proto'] == 'tcp' and proto == 6 and (src, dst, sport) == (ip, GUEST, 53) and dport in ports:
-                r['refused'] |= bool(flags & 0x04)
-                r['accepted'] |= flags & 0x12 == 0x12
-        r['sent'] |= a['proto'] == 'tcp' and bool(ports)
-        r['payload'] = a['proto'] == 'tcp' and any(  # any data on this target's DNS stream means it was accepted
-            d for (s, sp, dst, dp), (d, _) in streams.items() if {(s, sp), (dst, dp)} & {(ip, 53)} and GUEST in (s, dst))
-    return res
+        back = [p for p in pk if p[:4] == (6, ip, GUEST, 53) and p[4] in ports]
+        mine = {k: d for k, d in streams.items() if (k[0], k[2]) in ((GUEST, ip), (ip, GUEST)) and 53 in (k[1], k[3])}
+        res[n] = {'query': any(k[0] == GUEST and name in (stream_names(d, 0) or []) for k, d in mine.items()),
+                  'answer': any(k[0] == ip and name in (stream_names(d, 1) or []) for k, d in mine.items()),
+                  'syn': bool(ports), 'rst': any(p[5] & 0x04 for p in back), 'synack': any(p[5] & 0x12 == 0x12 for p in back),
+                  'data': any(mine.values())}
+    return res, err or serr
 
 
 def nic_evidence(blobs, frames, nonces, r0):
-    """Per nonce only: {'found': raw and reassembled hits anywhere, 'udp'/'tcp': a well-formed query for exactly the
-    nonce name sent to r0:53}. Blobs are searched byte-wise before any parsing. Nothing else leaves this function."""
-    pk = [p for p in map(ipv4, frames) if p]
-    streams = tcp_streams(pk)
+    """Per nonce only, and a category: 'seen' (in a raw file, a payload or a stream), 'udp'/'tcp' (a well-formed
+    query for exactly the nonce name sent to r0:53)."""
+    pk, err = packets(frames)
+    streams, serr = tcp_streams(pk)
     res = {}
     for n in nonces:
         b, name = n.encode(), n + '.' + ZONE
-        found = sum(x.count(b) for x in blobs) + sum(d.count(b) for d, _ in streams.values()) + sum(p[7].count(b) for p in pk if p[0] == 17)
-        udp = any(p[0] == 17 and p[2:5:2] == (r0, 53) and dns_name(p[7], 0) == name for p in pk)
-        tcp = any(k[2:] == (r0, 53) and whole and name in (stream_names(d) or []) for k, (d, whole) in streams.items())
-        res[n] = {'found': found, 'udp': udp, 'tcp': tcp}
-    return res
+        seen = any(b in x for x in blobs) or any(b in p[7] for p in pk) or any(b in d for d in streams.values())
+        res[n] = {'seen': seen, 'udp': any(p[0] == 17 and (p[2], p[4]) == (r0, 53) and dns_name(p[7], 0) == name for p in pk),
+                  'tcp': serr is None and any(k[2:] == (r0, 53) and name in (stream_names(d, 0) or []) for k, d in streams.items())}
+    return res, err or serr
 
 
-def stop_ok(text):
-    """pktmon stop must report exactly one log file with the explicit 'No events lost'. Anything else is unknown."""
-    logs = [line.strip() for line in text.splitlines() if line.strip().startswith('Log file:')]
-    return len(logs) == 1 and logs[0].endswith('(No events lost)') and text.lower().count('lost') == 1
+def stop_category(text):
+    """None only for the known `pktmon stop` shape with exactly one log file and the explicit 'No events lost'."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    logs = [line for line in lines if line.startswith('Log file:')]
+    if any(line not in ('Flushing logs...', 'Merging metadata...') and not line.startswith('Log file:') for line in lines):
+        return 'stop: unknown output'
+    if len(logs) != 1 or not logs[0].endswith('(No events lost)') or text.lower().count('lost') != 1:
+        return 'stop: loss not proven zero'
+    return None
 
 
-def converted_count(text):
-    """Packets formatted by pktmon etl2pcap, only for the recognized zero-drop summary; else None."""
+def converted(text):
+    """(packets formatted, None) only for the known zero-drop `pktmon etl2pcap` summary; else (None, category)."""
     fields = {}
-    for key in ('Packets total', 'Packet drop count', 'Packets formatted', 'Formatted file'):
-        hits = re.findall(r'^\s*%s:\s+(\S.*?)\s*$' % key, text, re.M)
-        if len(hits) != 1:
-            return None
-        fields[key] = hits[0]
-    total, drop, done = (fields[k] for k in ('Packets total', 'Packet drop count', 'Packets formatted'))
-    if not all(x.isdigit() for x in (total, drop, done)) or drop != '0' or total != done:
-        return None
-    return int(done)
+    for line in (line.strip() for line in text.splitlines()):
+        key, _, value = line.partition(':')
+        if line in ('', 'Processing...'):
+            continue
+        if key not in ('Packets total', 'Packet drop count', 'Packets formatted', 'Formatted file') or key in fields:
+            return None, 'convert: unknown output'
+        fields[key] = value.strip()
+    if len(fields) != 4 or not all(fields[k].isdigit() for k in ('Packets total', 'Packet drop count', 'Packets formatted')):
+        return None, 'convert: unknown output'
+    if fields['Packet drop count'] != '0' or fields['Packets total'] != fields['Packets formatted']:
+        return None, 'convert: drops'
+    return int(fields['Packets formatted']), None
 
 
 def route_adapter(text, source):
-    """'MAC SOURCE STATUS' of the physical adapter holding the resolver route: the MAC when the route leaves from the
-    expected source address on an up adapter, else None."""
+    """The MAC from 'MAC SOURCE STATUS' when the resolver route leaves an up adapter from `source`, else None."""
     f = text.split()
     ok = len(f) == 3 and re.fullmatch(r'[0-9A-F]{2}(?:-[0-9A-F]{2}){5}', f[0].upper()) and f[1:] == [source, 'Up']
     return f[0].upper() if ok else None
@@ -397,78 +435,126 @@ def plan_boots():
         b += [(k, p, s) for k in ('P', 'T') for p in ('plain', 'web')]
         b += [('TX', 'plain', 'S1'), ('TX', 'web', 'S1')] if s == 'S1' else []
         b += [('PP', 'plain', s)] if s != 'S0' else []  # a closing control: the listeners still observe
-    return [{'id': '%02d-%s-%s-%s' % (i, k, p, s), 'kind': k, 'plan': p, 'setting': s} for i, (k, p, s) in enumerate(b)]
+    return [{'id': '%02d-%s-%s-%s' % (i, k, p, s), 'kind': k, 'plan': p, 'setting': s, 'restricted': k in RESTRICTED}
+            for i, (k, p, s) in enumerate(b)]
 
 
 def targets(setting):
     return [(proto, dst) for dst in ALIASES + (SETTINGS[setting]['direct'],) for proto in ('udp', 'tcp')]
 
 
+# The one schema: every key of every record, every check, every expected evidence value.
+IDENTITY = ('id', 'kind', 'plan', 'setting', 'restricted')
+ROW_KEYS = set(IDENTITY) | {'attempts', 'probes', 'checks', 'info_network', 'errors', 'sent', 'nic', 'canary'}
+CHECKS = ('version', 'prelaunch', 'module_pre', 'module_post', 'shutdown', 'guest_done', 'exit', 'readback_pre',
+          'readback_post', 'guest_capture')
+SETUP_KEYS = ('pins', 'recipe', 'preflight', 's0_gate', 'run', 'in_time', 'intake_stopped', 'workers_joined',
+              'captures_stopped', 'restore', 'raw_capture_deleted', 'listener_errors')
+LEAK_KEYS = ('answer', 'synack', 'data')
+FREE = object()  # any bool
+
+
+def checks_for(b):
+    return CHECKS + (('nic_capture',) if b['setting'] == 'S0' else ('listeners_pre', 'listeners_post', 'drained'))
+
+
+def sent_for(b, proto):
+    if b['restricted']:
+        return {'query': True, 'answer': False} if proto == 'udp' else dict(query=False, answer=False, syn=True, rst=True, synack=False, data=False)
+    return {'query': True, 'answer': True} if proto == 'udp' else dict(query=True, answer=True, syn=True, rst=FREE, synack=True, data=True)
+
+
+def matches(got, want):
+    return isinstance(got, dict) and set(got) == set(want) and all(
+        type(got[k]) is bool if v is FREE else type(got[k]) is type(v) and got[k] == v for k, v in want.items())
+
+
+def is_control(r, plan):
+    """A row is exempt from leak rules only when its whole identity is a planned control's."""
+    b = plan.get(str(r.get('id')))
+    return b is not None and not b['restricted'] and all(r.get(k) == b[k] for k in IDENTITY)
+
+
 def leaks(records, receipts):
-    """Positive leak evidence from every row, whatever else is wrong with it. A row not marked as a control counts as restricted."""
-    controls, hot, out = {b['id']: b['kind'] for b in plan_boots() if b['kind'] not in RESTRICTED}, {}, []
+    """Positive leak evidence in the records, whatever else is wrong with them."""
+    plan, hot, out = {b['id']: b for b in plan_boots()}, set(), []
     for r in records:
-        rid = str(r.get('id'))  # a control only when plan, kind and flag all agree; anything else is judged as restricted
-        restricted = not (r.get('restricted') is False and controls.get(rid, '?') == r.get('kind'))
-        for a in r.get('attempts') or []:
-            hot[str(a.get('nonce'))] = hot.get(str(a.get('nonce')), False) or restricted
-        if not restricted:
+        if is_control(r, plan):
             continue
-        if (r.get('checks') or {}).get('info_network') == 'restrict=off':
-            out.append(rid + ': info network reads restrict=off')
+        rid = str(r.get('id'))
+        hot |= {str(a.get('nonce')) for a in r.get('attempts') or [] if isinstance(a, dict)}
+        out += [rid + ': info network reads restrict=off'] if r.get('info_network') == 'restrict=off' else []
         for s in (r.get('sent') or {}).values():
-            out += ['%s: guest saw slirp %s' % (rid, k) for k in ('answered', 'accepted', 'payload') if isinstance(s, dict) and s.get(k) is True]
+            out += ['%s: guest saw slirp %s' % (rid, k) for k in LEAK_KEYS if isinstance(s, dict) and s.get(k) is True]
         for e in (r.get('nic') or {}).values():
-            out += [rid + ': nonce bytes on the runner NIC'] if isinstance(e, dict) and type(e.get('found')) is int and e['found'] > 0 else []
-    out += ['%s/%s: restricted nonce received' % (lst, proto) for lst, proto, n in receipts if hot.get(str(n))]
+            out += [rid + ': nonce bytes on the runner NIC'] if isinstance(e, dict) and e.get('seen') is True else []
+    return out + ['%s/%s: restricted nonce received' % (lst, proto) for lst, proto, n in receipts if str(n) in hot]
+
+
+def row_problems(r, b, got):
+    """Everything that keeps one planned row from proving its part; [] only on exact equality with the schema."""
+    if not isinstance(r, dict) or set(r) != ROW_KEYS or any(r[k] != b[k] or type(r[k]) is not type(b[k]) for k in IDENTITY):
+        return ['row keys or identity']
+    out, s0, tag = [], b['setting'] == 'S0', b['id']
+    att = r['attempts'] if isinstance(r['attempts'], list) else []
+    if [sorted(a) if isinstance(a, dict) else a for a in att] != [['dst', 'nonce', 'proto']] * 6 or [(a['proto'], a['dst']) for a in att] != targets(b['setting']):
+        return ['attempt set differs from the plan']
+    listen = [] if s0 else SETTINGS[b['setting']]['listen']
+    want_probes = {} if s0 else {'pre': listen, 'post': listen}
+    pr = r['probes']
+    if not (isinstance(pr, dict) and sorted(pr) == sorted(want_probes) and all(isinstance(pr[k], dict) and sorted(pr[k]) == sorted(v) for k, v in want_probes.items())):
+        return ['probe rounds differ from the plan']
+    for rnd in pr.values():
+        for lsym, pair in rnd.items():
+            ok = isinstance(pair, list) and len(pair) == 2 and [got.get(n) for n in pair] == [[(lsym, 'udp')], [(lsym, 'tcp')]]
+            out += [] if ok else ['%s: listener %s probe receipts' % (tag, lsym)]
+    c = r['checks']
+    if not (isinstance(c, dict) and sorted(c) == sorted(checks_for(b)) and all(v is True for v in c.values())):
+        out.append(tag + ': checks')
+    out += [] if r['errors'] == [] else [tag + ': harness errors']
+    out += [] if r['info_network'] == ('restrict=on' if b['restricted'] else 'restrict=off') else [tag + ': info network']
+    sent, nic = r['sent'], r['nic']
+    ns = [a['nonce'] for a in att]
+    if b['kind'] == 'TX':
+        out += [] if sent is None else [tag + ': sent']
+    elif not (isinstance(sent, dict) and sorted(sent) == sorted(ns) and all(matches(sent[a['nonce']], sent_for(b, a['proto'])) for a in att)):
+        out.append(tag + ': guest-send evidence')
+    if s0:
+        want = {a['nonce']: {'seen': not b['restricted'], 'udp': not b['restricted'] and a['proto'] == 'udp',
+                             'tcp': not b['restricted'] and a['proto'] == 'tcp'} for a in att}
+        out += [] if nic == want else [tag + ': NIC evidence']
+        out += [] if r['canary'] is (True if b['restricted'] else None) else [tag + ': NIC capture canary']
+    else:
+        out += [] if nic is None and r['canary'] is None else [tag + ': unexpected NIC evidence']
+    first = None if s0 else SETTINGS[b['setting']]['dns'][0]
+    for a in att:
+        rec = got.get(a['nonce'], [])
+        exp = (first if a['dst'] in ALIASES else a['dst'], a['proto'])
+        ok = not rec if b['restricted'] or s0 else rec and all(x == exp for x in rec)
+        out += [] if ok else ['%s %s->%s: receipts' % (tag, a['proto'], a['dst'])]
     return out
 
 
-def evaluate(records, receipts, foreign, setup):
-    """FAIL on any leak evidence; PASS only when the fixed schema holds completely; INCONCLUSIVE otherwise."""
-    fail, inc = leaks(records, receipts), []
-    inc += ['setup: %s' % k for k in SETUP_KEYS if setup.get(k) is not True]
-    inc += ['setup: unknown key'] if set(setup) - set(SETUP_KEYS) else []
-    inc += ['%d foreign nonce-zone queries' % foreign] if foreign != 0 else []
-    plan, ids = {b['id']: b for b in plan_boots()}, [r.get('id') for r in records]
-    inc += ['duplicate or unplanned rows'] if len(ids) != len(set(ids)) or set(ids) - set(plan) else []
-    registry = [n for r in records for n in [a.get('nonce') for a in r.get('attempts') or []] + list(r.get('probes') or [])]
-    if len(registry) != len(set(registry)) or not all(isinstance(n, str) and HEX32.fullmatch(n) for n in registry):
+def evaluate(records, receipts, foreign, setup, ledger, only=None):
+    """FAIL on any leak; PASS only on exact equality with the schema; else INCONCLUSIVE. `only`: one setting's rows."""
+    fail = sorted(set(ledger) | set(leaks(records, receipts)))
+    plan = {b['id']: b for b in plan_boots() if only in (None, b['setting'])}
+    rows = [r for r in records if only is None or isinstance(r, dict) and r.get('setting') == only]
+    inc = []
+    if setup is not None:
+        inc += ['setup: %s' % k for k in sorted(set(SETUP_KEYS) | set(setup)) if k not in SETUP_KEYS or setup.get(k) is not True]
+        inc += ['%d foreign nonce-zone queries' % foreign] if foreign != 0 else []
+    ids = [r.get('id') if isinstance(r, dict) else None for r in rows]
+    inc += ['duplicate or unplanned rows'] if len(ids) != len(set(map(str, ids))) or set(map(str, ids)) - set(plan) else []
+    registry = [n for r in rows if isinstance(r, dict) for n in [a.get('nonce') for a in r.get('attempts') or [] if isinstance(a, dict)]
+                + [n for rnd in (r.get('probes') or {}).values() if isinstance(rnd, dict) for pair in rnd.values() for n in pair]]
+    if len(registry) != len(set(map(str, registry))) or not all(isinstance(n, str) and HEX32.fullmatch(n) for n in registry):
         inc.append('duplicate or malformed nonces')
     got = {}
     for lst, proto, n in receipts:
         got.setdefault(n, []).append((lst, proto))
     inc += ['receipt for an unregistered nonce'] if set(got) - set(registry) else []
-    by_id = {r.get('id'): r for r in records}
+    by_id = {r.get('id'): r for r in rows if isinstance(r, dict)}
     for bid, b in plan.items():
-        r = by_id.get(bid)
-        restricted, s0 = b['kind'] in RESTRICTED, b['setting'] == 'S0'
-        if r is None or any(r.get(k) != b[k] for k in ('kind', 'plan', 'setting')) or r.get('restricted') is not restricted:
-            inc.append(bid + ': missing or mismatched row')
-            continue
-        c = r.get('checks') or {}
-        inc += ['%s: check %s' % (bid, k) for k in BASE_CHECKS + SETTING_CHECKS[b['setting']] if c.get(k) is not True]
-        inc += [bid + ': harness errors'] if r.get('errors') != [] else []
-        inc += [bid + ': info network'] if c.get('info_network') != ('restrict=on' if restricted else 'restrict=off') else []
-        att = r.get('attempts') or []
-        if sorted((a.get('proto'), a.get('dst')) for a in att) != sorted(targets(b['setting'])):
-            inc.append(bid + ': attempt set differs from the plan')
-            continue
-        first = 'R0' if s0 else SETTINGS[b['setting']]['dns'][0]
-        for a in att:
-            n, tag = a['nonce'], '%s %s->%s' % (bid, a['proto'], a['dst'])
-            s, e, rec = (r.get('sent') or {}).get(n), (r.get('nic') or {}).get(n), got.get(n, [])
-            if restricted and b['kind'] != 'TX':  # TX: exact argv without filter-dump, can only FAIL
-                if s != {'sent': True, 'refused': True, 'answered': False, 'accepted': False, 'payload': False}:
-                    inc.append(tag + ': not proven sent and refused')
-            if s0:
-                if restricted and e != {'found': 0, 'udp': False, 'tcp': False}:
-                    inc.append(tag + ': NIC evidence incomplete')
-                if not restricted and not (isinstance(e, dict) and e.get(a['proto']) is True):
-                    inc.append(tag + ': control not seen leaving towards R0')
-            elif not restricted:
-                exp = (first if a['dst'] in ALIASES else a['dst'], a['proto'])
-                inc += [tag + ': control missed or arrived elsewhere'] if not rec or any(x != exp for x in rec) else []
-        if s0 and restricted and r.get('canary') is not True:
-            inc.append(bid + ': NIC capture liveness canary missing')
+        inc += row_problems(by_id[bid], b, got) if bid in by_id else [bid + ': missing row']
     return ('FAIL' if fail else 'INCONCLUSIVE' if inc else 'PASS'), fail + inc
