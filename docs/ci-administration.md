@@ -58,20 +58,6 @@ wall-time rule in effect with the same 900 s threshold. Above that threshold,
 with strict reductions in charged time and longest job execution. Candidates
 use attempt 1 of the latest completed same-head, same-repository PR run.
 
-The Windows authority fence suite runs alongside the Windows checks and
-build jobs. The `offline harnesses (ubuntu-latest)` worker runs the Ubuntu
-shipping credential observer, Session 2 scoped root runner and G3 observer
-fixture suites on `ubuntu-24.04` in parallel with Rust. Both required
-`verify` contexts require success from every worker, including both fences
-and the offline worker. The Windows fence restores the shared Windows
-dependency cache on eligible runs with cache writes disabled.
-
-The charged-v1 validator recognizes the current twelve-job layout and
-requires successful steps for all three offline suites. It looks for those
-steps in Ubuntu Rust for the eleven-job layout, and for the embedded Windows
-fence in Windows checks for the ten-job Ubuntu/Windows layout. The macOS
-capacity retry applies to historical runs with macOS workers in CI.
-
 With the runner recovery amendment, the latest main push CI run is
 authoritative. An unfinished run keeps the status pending. A missing baseline
 or a completed non-green baseline makes the budget status fail even below
