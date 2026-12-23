@@ -19,6 +19,9 @@ use crate::{
 
 /// Clearly past the proxy's 250 ms local slice, well inside the 2 s release budget.
 const HOLD: Duration = Duration::from_millis(700);
+/// The hold also lasts until the first actor Release arrives, but never past this, still inside
+/// the release budget.
+const HOLD_CAP: Duration = Duration::from_millis(1_800);
 const LOCAL_SLICE: Duration = Duration::from_millis(250);
 
 fn text(db: &Path, sql: &str) -> String {
@@ -176,6 +179,7 @@ async fn refused_start(
         *script.hold.lock().unwrap() = Some(StoreHold {
             counters: fx.counters.clone(),
             span: HOLD,
+            cap: HOLD_CAP,
         });
         let start = vm_tool(
             &mut raw,

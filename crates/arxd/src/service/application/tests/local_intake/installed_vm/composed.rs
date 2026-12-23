@@ -33,17 +33,20 @@ struct Actor {
     /// When that hold took the store, and when its holder was about to let it go.
     held: Arc<Mutex<HoldTimes>>,
     /// When each Release (`GuestRecover`/`GuestForce`) reached the actor.
-    releases: Mutex<Vec<std::time::Instant>>,
+    releases: Arc<Mutex<Vec<std::time::Instant>>>,
     /// Answer Release with `Released` instead of refusing it.
     answer_released: AtomicBool,
     /// Dispose through a real nested journal request, recording each settled answer.
     nested: Mutex<Option<Vec<Option<bool>>>>,
 }
 
-/// The runtime's own VM store, held for `span` on another thread.
+/// The runtime's own VM store, held on another thread for at least `span` and until the first
+/// Release reached the actor (so the proxy's local slice ran wholly inside the hold however late
+/// it began), never past `cap`.
 struct StoreHold {
     counters: Arc<LiveCounters>,
     span: Duration,
+    cap: Duration,
 }
 
 #[derive(Default)]
@@ -68,11 +71,16 @@ impl Actor {
             .ok_or_else(|| anyhow::anyhow!("no runtime store"))?;
         let (taken, wait) = std::sync::mpsc::channel();
         let held = Arc::clone(&self.held);
+        let releases = Arc::clone(&self.releases);
         std::thread::spawn(move || {
             let _ = store.transact(|_| {
-                held.lock().unwrap().from = Some(std::time::Instant::now());
+                let from = std::time::Instant::now();
+                held.lock().unwrap().from = Some(from);
                 let _ = taken.send(());
                 std::thread::sleep(hold.span);
+                while releases.lock().unwrap().is_empty() && from.elapsed() < hold.cap {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 held.lock().unwrap().to = Some(std::time::Instant::now());
                 Ok(())
             });
