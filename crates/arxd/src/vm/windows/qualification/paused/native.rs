@@ -22,8 +22,8 @@ use super::{
 };
 #[cfg(test)]
 use super::{
-    CreateEventW, GIB, IDLE_TICKS, JOB_CPU_RATE, JOB_MEMORY_BYTES, LOGON_INTERACTIVE, current_user,
-    local, null, open_directory, ram_policy, user_sid,
+    GIB, IDLE_TICKS, JOB_CPU_RATE, JOB_MEMORY_BYTES, LOGON_INTERACTIVE, current_user, local, null,
+    open_directory, ram_policy, user_sid,
 };
 use crate::vm::qualification_record::FaultRecord;
 use inventory::{restricted_environment as environment, safe_dll_search};

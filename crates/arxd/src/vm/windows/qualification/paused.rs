@@ -29,10 +29,7 @@ use super::{
     verify_child_policy, verify_image, wait, wts_sample,
 };
 #[cfg(test)]
-use super::{
-    CreateEventW, IDLE_TICKS, LOGON_INTERACTIVE, current_user, local, null, open_directory,
-    user_sid,
-};
+use super::{IDLE_TICKS, LOGON_INTERACTIVE, current_user, local, null, open_directory, user_sid};
 use crate::vm::guest::network_probe::WitnessReport;
 use crate::vm::qmp::RunStatus;
 use crate::vm::qualification_record::{
