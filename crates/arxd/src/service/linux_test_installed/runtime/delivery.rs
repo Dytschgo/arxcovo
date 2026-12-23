@@ -505,8 +505,14 @@ impl InstalledTestRuntime {
                 let last = stop.is_cancelled();
                 match runtime.sessions.operation_optional(run.owned, run.live_key) {
                     Ok(Some((receipt, Some(done)))) => {
+                        // ADR 0096 addition: a refused Start keeps its boot ID; the settlement
+                        // accepts it only while that boot's stored permission is unspent.
+                        let refused = (run.kind == OutboxKind::Start
+                            && matches!(done, LiveCompletion::StartFailed(None)))
+                        .then_some(receipt.boot.boot_id);
                         let (completion, cause, boot) =
                             extract_verified_completion(run.kind, receipt, done);
+                        let boot = boot.or(refused);
                         #[cfg(test)]
                         {
                             // A blocking test barrier must not stall the runtime's other tasks.

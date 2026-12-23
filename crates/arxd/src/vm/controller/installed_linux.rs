@@ -30,7 +30,7 @@ use crate::{
             linux_test::{
                 BootEpoch, ReleaseOwner, ReleaseRoute, current_boot, current_boot_with_release,
                 disposal_owner, pin_disposal_release, record_boot, record_release, record_restart,
-                release_boot, require_released_boot, settle_released_scoped,
+                release_boot, require_released_boot, settle_released_scoped, start_permit,
             },
         },
     },
@@ -194,6 +194,9 @@ fn settle_run_in_tx(db: &Connection, s: RunSettlement, now: i64) -> Result<Statu
             s.boot_id == Some(intent.tentative.request.boot),
             "Start completion does not match its durable boot intent"
         );
+        if s.completion == Completion::CleanupUnconfirmed {
+            require_unlaunched_refused_start(db, &s, intent.tentative)?;
+        }
     }
     let status = settle_pending_run_activity(db, s, now)?;
     let to = if status == Status::Succeeded {
@@ -243,6 +246,26 @@ fn settle_pending_run_activity(db: &Connection, s: RunSettlement, now: i64) -> R
         record_release(db, claim_scope, existing, s.activity_id)?;
     }
     store::settle_with_script(db, s.activity_id, now, s.completion, None, s.cause)
+}
+
+/// A refused Start that kept its boot ID without release evidence (ADR 0096 addition) settles
+/// as cleanup unconfirmed, with no release recorded, only while durable rows show the boot never
+/// launched: the boot intent names this Start, and its stored permission is unspent with no
+/// attempt naming the boot or its operation. Expiry later proves the release. Anything else
+/// refuses, so the caller fences as before.
+fn require_unlaunched_refused_start(
+    db: &Connection,
+    s: &RunSettlement,
+    boot: BootEpoch,
+) -> Result<()> {
+    ensure!(
+        s.kind == OutboxKind::Start
+            && (boot.request.operation, boot.request.activity) == (s.operation_id, s.activity_id),
+        "refused Start does not own its boot intent"
+    );
+    let (create_op, claim_scope, _) = installed_linux::load_vm_storage_meta(db, s.vm_id)?
+        .ok_or_else(|| anyhow::anyhow!("refused Start missing VM storage metadata"))?;
+    start_permit::require_unspent(db, claim_scope, create_op, boot)
 }
 
 /// A refused Start whose expiry disposal finished before its projection ran (ADR 0096

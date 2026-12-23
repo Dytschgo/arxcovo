@@ -135,7 +135,7 @@ mod rows;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) use rows::{
     CancelOutcome, CurrentWriter, PermitRun, PermitTarget, cancel_unreserved, cancelled,
-    ensure_attempt_table, issue, reserve,
+    ensure_attempt_table, issue, require_unspent, reserve,
 };
 #[cfg(test)]
 pub(crate) use rows::{CancelledStart, cancel, settle_for_fixture};

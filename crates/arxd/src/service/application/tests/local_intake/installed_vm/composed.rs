@@ -14,7 +14,8 @@ use crate::{
         protocol::{Scope, Verb},
     },
     vm::linux_installed::{
-        ActorBackendProxy, ActorRpc, GrantIssuer, JournalServer, StorageSettlement, composed_server,
+        ActorBackendProxy, ActorRpc, GrantIssuer, JournalServer, LedgerView, StorageSettlement,
+        composed_server, dispose_through_records,
     },
 };
 
@@ -27,26 +28,96 @@ struct Actor {
     /// Any other request (Release, Ready, Stop) reached the actor.
     other: AtomicU64,
     lost: AtomicBool,
+    /// Hold the runtime's own VM store from inside the next refused Start.
+    hold: Mutex<Option<StoreHold>>,
+    /// When that hold took the store, and when its holder was about to let it go.
+    held: Arc<Mutex<HoldTimes>>,
+    /// When each Release (`GuestRecover`/`GuestForce`) reached the actor.
+    releases: Mutex<Vec<std::time::Instant>>,
+    /// Answer Release with `Released` instead of refusing it.
+    answer_released: AtomicBool,
+    /// Dispose through a real nested journal request, recording each settled answer.
+    nested: Mutex<Option<Vec<Option<bool>>>>,
+}
+
+/// The runtime's own VM store, held for `span` on another thread.
+struct StoreHold {
+    counters: Arc<LiveCounters>,
+    span: Duration,
+}
+
+#[derive(Default)]
+struct HoldTimes {
+    from: Option<std::time::Instant>,
+    to: Option<std::time::Instant>,
+}
+
+impl Actor {
+    /// Take the runtime's own VM store before the refused Start answers, so the proxy's local
+    /// cancellation that follows meets a held store. Returns once the store is held.
+    fn begin_hold(&self) -> anyhow::Result<()> {
+        let Some(hold) = self.hold.lock().unwrap().take() else {
+            return Ok(());
+        };
+        let store = hold
+            .counters
+            .permits
+            .lock()
+            .unwrap()
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("no runtime store"))?;
+        let (taken, wait) = std::sync::mpsc::channel();
+        let held = Arc::clone(&self.held);
+        std::thread::spawn(move || {
+            let _ = store.transact(|_| {
+                held.lock().unwrap().from = Some(std::time::Instant::now());
+                let _ = taken.send(());
+                std::thread::sleep(hold.span);
+                held.lock().unwrap().to = Some(std::time::Instant::now());
+                Ok(())
+            });
+        });
+        wait.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow::anyhow!("the runtime store was not free to hold"))
+    }
 }
 
 impl ActorRpc for Actor {
     fn call(
         &self,
         verb: Verb,
-        _: Scope,
-        _: Vec<u8>,
+        scope: Scope,
+        body: Vec<u8>,
         _: Duration,
-        _: Option<&dyn JournalServer>,
+        journal: Option<&dyn JournalServer>,
     ) -> anyhow::Result<(Verb, Vec<u8>)> {
         match verb {
             // A refusal: no status disposition, so nothing was started.
             Verb::GuestStart => {
                 self.starts.fetch_add(1, Ordering::SeqCst);
+                self.begin_hold()?;
                 Ok((Verb::Observation, Vec::new()))
+            }
+            Verb::GuestRecover | Verb::GuestForce => {
+                self.other.fetch_add(1, Ordering::SeqCst);
+                self.releases
+                    .lock()
+                    .unwrap()
+                    .push(std::time::Instant::now());
+                if self.answer_released.load(Ordering::SeqCst) {
+                    return Ok((Verb::Status, b"\"Released\"".to_vec()));
+                }
+                anyhow::bail!("{verb:?} reached the actor")
             }
             Verb::GuestDispose => {
                 self.disposes.fetch_add(1, Ordering::SeqCst);
                 anyhow::ensure!(!self.lost.load(Ordering::SeqCst), "actor lost");
+                if let Some(seen) = self.nested.lock().unwrap().as_mut() {
+                    let journal = journal.ok_or_else(|| anyhow::anyhow!("no journal"))?;
+                    let settled = dispose_through_records(journal, scope, &body);
+                    seen.push(settled);
+                    anyhow::ensure!(settled == Some(true), "nested disposal {settled:?}");
+                }
                 Ok((Verb::Status, b"\"Disposed\"".to_vec()))
             }
             other => {
@@ -91,9 +162,20 @@ impl StorageSettlement for Observed {
 
 /// The real route over each store the runtime opens.
 fn route(actor: &Arc<Actor>) -> Route {
+    route_over(actor, |store| composed_server(store, (UID, GID)).unwrap())
+}
+
+/// The real route with `journal` built over each store the runtime opens.
+fn route_over(
+    actor: &Arc<Actor>,
+    journal: impl Fn(Arc<crate::store::vm::VmStore>) -> (Arc<dyn JournalServer>, Arc<dyn LedgerView>)
+    + Send
+    + Sync
+    + 'static,
+) -> Route {
     let actor = Arc::clone(actor);
     Box::new(move |store| {
-        let journal = composed_server(store, (UID, GID)).unwrap();
+        let journal = journal(store);
         let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
         Arc::new(ActorBackendProxy::new(
             actor.clone(),
@@ -459,3 +541,5 @@ async fn a_conflicting_terminal_start_still_fences() {
     })
     .await;
 }
+
+mod unspent;

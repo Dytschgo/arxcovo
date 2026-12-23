@@ -41,6 +41,8 @@ use crate::{
 };
 #[cfg(test)]
 pub(in crate::vm) use records::issue_probe_receipt;
+#[cfg(test)]
+pub(crate) use records::{ScriptedDispose, dispose_through_records};
 use std::{
     collections::HashMap,
     fs::File,
@@ -384,7 +386,18 @@ impl WriterGrants for StoreGrant {
 #[cfg(test)]
 pub(crate) fn composed_server(
     store: Arc<VmStore>,
+    owner: (u32, u32),
+) -> anyhow::Result<(Arc<dyn JournalServer>, Arc<dyn LedgerView>)> {
+    composed_server_with(store, owner, None)
+}
+
+/// [`composed_server`], and with `disposal` its nested Dispose runs the records path under the
+/// given release authorization up to the scripted storage answer.
+#[cfg(test)]
+pub(crate) fn composed_server_with(
+    store: Arc<VmStore>,
     (uid, gid): (u32, u32),
+    disposal: Option<(Arc<dyn LiveAuthorization>, records::ScriptedDispose)>,
 ) -> anyhow::Result<(Arc<dyn JournalServer>, Arc<dyn LedgerView>)> {
     use crate::vm::linux_test_admission::{
         native::tests::make_authority, owner_custody::fixtures::attest_scope,
@@ -393,12 +406,15 @@ pub(crate) fn composed_server(
     (id.owner.uid, id.owner.primary_gid) = (uid, gid);
     let scope = attest_scope(&id, &id).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let journal = LocalGuestJournal::new(store.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let ledger = ServiceLedger::with_grants(
+    let mut ledger = ServiceLedger::with_grants(
         Arc::new(journal),
         &scope,
         Arc::new(StoreGrant(store)),
         Arc::new(AlwaysLive),
     );
+    if let Some((release, dispose)) = disposal {
+        ledger.sources = records::Sources::composed(release, dispose);
+    }
     let leaves = Arc::new(LeafRegistry::new(std::process::id()));
     let server = Arc::new(GuestJournalServer::new(
         ledger,

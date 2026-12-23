@@ -489,6 +489,30 @@ pub(crate) fn settle_for_fixture(db: &Connection, boot: Id, launched: bool) -> R
     Ok(())
 }
 
+/// A refused Start's registered boot is still unspent (ADR 0096 addition): the permission for
+/// exactly this run is `Pending`, or `Cancelled` by a local cancellation whose answer came too
+/// late, it passes the shared verifier with its run unreleased, and no attempt names the boot or
+/// its operation. Every other state refuses, including a missing, reserved, mismatched or
+/// contradicted permission. Writes nothing.
+pub(crate) fn require_unspent(
+    db: &Connection,
+    scope: Id,
+    preparation: Id,
+    boot: BootEpoch,
+) -> Result<()> {
+    let p = by_epoch(db, scope, boot.epoch)?
+        .ok_or_else(|| anyhow::anyhow!("Linux TEST start permit missing"))?;
+    ensure!(
+        (p.preparation, p.boot) == (preparation, boot) && matches!(p.state, PENDING | CANCELLED),
+        "Linux TEST start permit spent or conflicting"
+    );
+    ensure!(
+        verify(db, &p, Writer::Replay)?.is_none(),
+        "Linux TEST start permit run already released"
+    );
+    require_no_attempt(db, boot)
+}
+
 /// Whether the recorded run of `scope` is released by its cancelled, unused permission, read
 /// on `host_boot`, the caller's current host boot. `false`: no permission, or a pending or
 /// reserved one (the ordinary closed-attempt proof still applies). Every other case is an error
