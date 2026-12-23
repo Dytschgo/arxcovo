@@ -826,6 +826,46 @@ fn custody_remove_verified_unlinks_restored_replacement_from_cleanup_slot() -> R
 }
 
 #[cfg(unix)]
+#[test]
+fn custody_remove_verified_keeps_the_attributed_leaf_when_the_cleanup_slot_is_unreadable()
+-> Result<()> {
+    // An interrupted cleanup slot whose entry cannot be inspected (here a
+    // symlink refused by O_NOFOLLOW) is unknown state. Cleanup must stop before
+    // it verifies, renames or deletes the attributed leaf, and it must report
+    // the refusal instead of treating the slot as empty.
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let state = tempfile::tempdir()?;
+    let managed = ManagedBackupDir::new(root.path(), state.path(), None)?;
+    let op = [0x65; 16];
+    let mut writer = managed.begin_staging(op)?;
+    writer.write_chunk(b"attributed leaf")?;
+    let witness = writer.witness();
+    drop(writer);
+    let path = managed.staging_path(op)?;
+    let decoy = state.path().join("decoy");
+    fs::write(&decoy, b"decoy target")?;
+    let slot_leaf = managed
+        .staging_dir
+        .join(format!(".cleanup-{}.part", hex::encode(op)))
+        .join("leaf");
+    fs::create_dir(slot_leaf.parent().context("slot")?)?;
+    std::os::unix::fs::symlink(&decoy, &slot_leaf)?;
+
+    let error = remove_verified(&managed.namespace.staging, &path, witness, || {
+        panic!("an uninspectable cleanup slot must not reach verification");
+    })
+    .expect_err("an uninspectable cleanup slot must be refused");
+    let error = error
+        .downcast_ref::<std::io::Error>()
+        .context("cleanup slot refusal must carry the OS error")?;
+    assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+    assert_eq!(fs::read(&path)?, b"attributed leaf");
+    assert!(fs::symlink_metadata(&slot_leaf)?.file_type().is_symlink());
+    assert_eq!(fs::read(&decoy)?, b"decoy target");
+    Ok(())
+}
+
+#[cfg(unix)]
 fn run_retire_cli_with_pty(
     test_name: &str,
     state: &Path,

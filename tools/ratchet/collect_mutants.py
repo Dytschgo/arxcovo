@@ -22,7 +22,7 @@ OWNER = "crates/arxd/src/vm/compose_backup_owner.rs"
 CHECKED_CLOCK = "crates/arxd/src/cluster/consensus/checked_clock.rs"
 BACKUP_PINS = {
     BACKUP: "88eacb49f285ddd741f0f9e5878c737f3e397a1e8b16d0250caeac0c26cd617a",
-    OWNER: "a470fd23f8f8731017d73398c26844341bf8b4572db01aff964de6256da69374",
+    OWNER: "b8340aa9b989c9dc7a6aa19c22715b53b10c17abebc34924a167b4a6801061e3",
 }
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
 DASHBOARD_TERMINAL = "crates/arxd/src/dashboard/streams/terminal.rs"
