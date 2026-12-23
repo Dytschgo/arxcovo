@@ -33,6 +33,7 @@ use std::{
     time::Instant,
 };
 
+mod expiry_race;
 #[path = "tests/storage.rs"]
 mod storage;
 mod tx1_tx2;

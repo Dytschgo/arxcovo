@@ -166,8 +166,13 @@ fn settle_run_in_tx(db: &Connection, s: RunSettlement, now: i64) -> Result<Statu
     let q = "SELECT status FROM activity WHERE id=?1";
     let current: i64 = db.query_row(q, [s.activity_id], |r| r.get(0))?;
     if current != 0 {
-        // Replay preserves a matching terminal projection unchanged and refuses any other.
         let status = Status::from_code(current)?;
+        if expiry_settled_refused_start(db, &row, &s, status)? {
+            // Expiry disposal overtook this refused Start's projection and already settled its
+            // activity and outbox row. Nothing is left to project, and nothing is written.
+            return Ok(status);
+        }
+        // Replay preserves a matching terminal projection unchanged and refuses any other.
         let possible = match s.completion {
             Completion::Succeeded => matches!(status, Status::Succeeded | Status::Interrupted),
             Completion::Failed => matches!(status, Status::Failed | Status::Interrupted),
@@ -233,10 +238,101 @@ fn settle_pending_run_activity(db: &Connection, s: RunSettlement, now: i64) -> R
         release_boot(db, create_op, claim_scope, owner, now)?;
         return Ok(Status::Succeeded);
     }
-    if start_failed {
+    if start_failed && !expiry_pinned_release(db, create_op, claim_scope, existing, s.activity_id)?
+    {
         record_release(db, claim_scope, existing, s.activity_id)?;
     }
     store::settle_with_script(db, s.activity_id, now, s.completion, None, s.cause)
+}
+
+/// A refused Start whose expiry disposal finished before its projection ran (ADR 0096
+/// addition). Accepted only on durable proof that daemon expiry settled this exact VM row: the
+/// scoped tombstone of this enrollment, owner and generation names a succeeded, cleanup-confirmed
+/// expiry activity whose tombstone and disposal receipt match, the VM row is gone, and this
+/// Start activity was interrupted with confirmed cleanup by that same settlement (same instant,
+/// earlier terminal order). The outbox row is then either already settled by expiry, or still
+/// in flight for expiry's own outbox completion. Anything else is a real conflict.
+fn expiry_settled_refused_start(
+    db: &Connection,
+    row: &OutboxRecord,
+    s: &RunSettlement,
+    status: Status,
+) -> Result<bool> {
+    let row_open = match row.state {
+        OutboxState::Settled => row.boot_intent.is_none(),
+        OutboxState::Pending | OutboxState::Dispatched => row
+            .boot_intent
+            .as_ref()
+            .is_none_or(|i| s.boot_id == Some(i.tentative.request.boot)),
+        OutboxState::Failed => false,
+    };
+    if !(s.kind == OutboxKind::Start
+        && s.completion == Completion::Failed
+        && s.boot_id.is_some()
+        && status == Status::Interrupted
+        && row_open)
+    {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM installed_linux_tombstones t
+           JOIN vm_tombstones x ON x.id=t.vm_id AND x.principal=t.principal
+             AND x.activity_id=t.cleanup_activity_id
+           JOIN activity k ON k.id=x.activity_id AND k.vm=x.id
+             AND k.action=7 AND k.status=1 AND k.cleanup_confirmed=1
+           JOIN activity s ON s.id=?5 AND s.vm=t.vm_id AND s.action=?6 AND s.status=?7
+             AND s.cleanup_confirmed=1 AND s.finished_ms=k.finished_ms
+             AND s.terminal_order<k.terminal_order
+           JOIN linux_test_disposal_v1 d ON d.vm=t.vm_id AND d.generation=t.generation
+             AND d.principal=t.principal AND d.scope_id=?8
+           JOIN vm_operations o ON o.operation_id=d.operation AND o.vm=d.vm
+             AND o.activity_id=d.activity_id AND o.principal=d.principal
+           WHERE t.vm_id=?1 AND t.enrollment_id=?2 AND t.owner_id=?3 AND t.generation=?4
+             AND NOT EXISTS(SELECT 1 FROM vm_instances WHERE id=t.vm_id))",
+        params![
+            row.vm_id,
+            row.enrollment_id,
+            row.owner_id,
+            row.generation,
+            s.activity_id,
+            Action::Start as i64,
+            Status::Interrupted.code(),
+            row.claim_scope
+        ],
+        |r| r.get(0),
+    )?)
+}
+
+/// Expiry custody already pinned this exact run's release under its live disposal owner before
+/// the refused Start's projection ran (ADR 0096 addition). Then the run is released and the
+/// Start records no second owner. Only the exact designated Expiry owner, pinned on the
+/// preparation, for this boot epoch counts; any other recorded owner still refuses in
+/// [`record_release`].
+fn expiry_pinned_release(
+    db: &Connection,
+    create_op: Id,
+    claim_scope: Id,
+    boot: BootEpoch,
+    start: i64,
+) -> Result<bool> {
+    let Some((run, Some(owner))) = current_boot_with_release(db, claim_scope)? else {
+        return Ok(false);
+    };
+    if run != boot || owner == start {
+        return Ok(false);
+    }
+    let pinned: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM linux_test_preparation_v1
+           WHERE scope_id=?1 AND cleanup_owner=?2)",
+        params![claim_scope, owner],
+        |r| r.get(0),
+    )?;
+    let expected = ReleaseOwner {
+        activity: owner,
+        route: ReleaseRoute::Expiry,
+        boot: Some(boot),
+    };
+    Ok(pinned && disposal_owner(db, create_op, claim_scope)? == Some(expected))
 }
 
 /// The exact Enroll outbox row admitted with `plan`.
