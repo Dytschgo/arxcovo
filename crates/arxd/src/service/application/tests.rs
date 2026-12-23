@@ -82,6 +82,7 @@ struct Injected {
     endpoint: crate::local::Endpoint,
     events: Arc<Mutex<Vec<&'static str>>>,
     failure: Option<&'static str>,
+    seed_abandoned: bool,
     dashboard: Option<DashboardFixture>,
     /// ADR 0086 PR 3: a scripted owner session for the worker supervisor.
     owner: Option<Arc<crate::service::owner_worker::tests::Fake>>,
@@ -240,9 +241,11 @@ impl Hooks for Injected {
     fn store(&self, _: &Layout) -> Result<Activity, ExitCode> {
         self.event("store")?;
         let activity = Activity::open_service_fixture(&self.dir).map_err(|_| ExitCode::Store)?;
-        activity
-            .start("abandoned", "list_hosts")
-            .map_err(|_| ExitCode::Store)?;
+        if self.seed_abandoned {
+            activity
+                .start("abandoned", "list_hosts")
+                .map_err(|_| ExitCode::Store)?;
+        }
         Ok(activity)
     }
     fn bind(&self, _: &Layout, client: String) -> Result<Listener, ExitCode> {
@@ -336,6 +339,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         endpoint,
         events: std::sync::Arc::default(),
         failure,
+        seed_abandoned: true,
         dashboard: None,
         owner: None,
         owner_profile: false,
@@ -1935,3 +1939,6 @@ fn state_store_errors_keep_permissions_separate_from_storage_failures() {
         ExitCode::Store
     );
 }
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) mod perf;
