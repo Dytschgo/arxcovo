@@ -150,19 +150,59 @@ impl Wire for CString {
 
 // On Linux both processes share CLOCK_MONOTONIC. Pin the conversion once, so receive
 // then re-encode is exact. Never serialize the process-local Instant representation.
+//
+// A sample brackets one CLOCK_MONOTONIC read between two Instant reads and is
+// accepted only if the bracket is at most ORIGIN_BOUND wide. A preempted (or cold,
+// first-call) sample is discarded and taken again, at most ORIGIN_ATTEMPTS times in
+// one call; if none fits, the call refuses. Only an accepted sample is pinned, and
+// concurrent first callers all return the one value that was pinned first.
+const ORIGIN_BOUND: Duration = Duration::from_micros(50);
+const ORIGIN_ATTEMPTS: usize = 4;
+
+static BASE: OnceLock<Instant> = OnceLock::new();
+
 fn origin() -> Result<Instant> {
+    pinned(&BASE, sample)
+}
+
+struct Sample {
+    before: Instant,
+    ticks: Duration,
+    width: Duration,
+}
+
+fn sample() -> Result<Sample> {
     use rustix::time::{ClockId, clock_gettime};
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    if let Some(base) = BASE.get() {
-        return Ok(*base);
-    }
     let before = Instant::now();
     let now = clock_gettime(ClockId::Monotonic);
-    let elapsed = before.elapsed();
-    require(elapsed <= Duration::from_micros(50))?;
-    let ticks = Duration::try_from(now).map_err(|_| BAD)?;
-    let base = (before + elapsed / 2).checked_sub(ticks).ok_or(BAD)?;
-    Ok(*BASE.get_or_init(|| base))
+    let width = before.elapsed();
+    Ok(Sample {
+        before,
+        ticks: Duration::try_from(now).map_err(|_| BAD)?,
+        width,
+    })
+}
+
+fn calibrate(attempts: usize, mut sample: impl FnMut() -> Result<Sample>) -> Result<Instant> {
+    for _ in 0..attempts {
+        let Sample {
+            before,
+            ticks,
+            width,
+        } = sample()?;
+        if width <= ORIGIN_BOUND {
+            return (before + width / 2).checked_sub(ticks).ok_or(BAD);
+        }
+    }
+    Err(BAD)
+}
+
+fn pinned(base: &OnceLock<Instant>, sample: impl FnMut() -> Result<Sample>) -> Result<Instant> {
+    if let Some(base) = base.get() {
+        return Ok(*base);
+    }
+    let candidate = calibrate(ORIGIN_ATTEMPTS, sample)?;
+    Ok(*base.get_or_init(|| candidate))
 }
 
 impl Wire for Instant {
@@ -174,5 +214,145 @@ impl Wire for Instant {
         origin()?
             .checked_add(Duration::from_nanos(read(input)?))
             .ok_or(BAD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const SLOW: Duration = ORIGIN_BOUND.saturating_add(Duration::from_nanos(1));
+
+    /// A sampler whose first `slow` samples are one nanosecond too wide, then fit.
+    /// `calls` counts every sample taken.
+    fn sampler(
+        before: Instant,
+        ticks: Duration,
+        slow: usize,
+        calls: &AtomicUsize,
+    ) -> impl FnMut() -> Result<Sample> + '_ {
+        move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Sample {
+                before,
+                ticks,
+                width: if n < slow { SLOW } else { ORIGIN_BOUND },
+            })
+        }
+    }
+
+    fn expected(before: Instant, ticks: Duration) -> Instant {
+        (before + ORIGIN_BOUND / 2).checked_sub(ticks).unwrap()
+    }
+
+    #[test]
+    fn bound_is_fifty_microseconds_inclusive() {
+        assert_eq!(ORIGIN_BOUND, Duration::from_micros(50));
+        let (before, ticks) = (Instant::now(), Duration::from_secs(7));
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            calibrate(ORIGIN_ATTEMPTS, sampler(before, ticks, 0, &calls)),
+            Ok(expected(before, ticks))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The CI failure (#1104, `files.rs:473` `Err(Binding)`): the former single
+    /// attempt refuses on one preempted first sample; the bounded retry accepts the
+    /// next sample, which fits.
+    #[test]
+    fn one_preempted_sample_refused_the_single_attempt_and_is_now_resampled() {
+        let (before, ticks) = (Instant::now(), Duration::from_secs(7));
+        let calls = AtomicUsize::new(0);
+        assert_eq!(calibrate(1, sampler(before, ticks, 1, &calls)), Err(BAD));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            calibrate(ORIGIN_ATTEMPTS, sampler(before, ticks, 1, &calls)),
+            Ok(expected(before, ticks))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn slow_first_samples_are_discarded_and_a_fitting_one_is_pinned() {
+        let (before, ticks) = (Instant::now(), Duration::from_secs(7));
+        let calls = AtomicUsize::new(0);
+        let base = OnceLock::new();
+        assert_eq!(
+            pinned(&base, sampler(before, ticks, 3, &calls)),
+            Ok(expected(before, ticks))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // The pinned value is the accepted sample's, never a discarded one's.
+        assert_eq!(base.get(), Some(&expected(before, ticks)));
+        // Pinned once: no further sample is taken.
+        assert_eq!(
+            pinned(&base, || panic!("resampled")),
+            Ok(expected(before, ticks))
+        );
+    }
+
+    #[test]
+    fn every_slow_sample_refuses_after_a_bounded_number_and_pins_nothing() {
+        let (before, ticks) = (Instant::now(), Duration::from_secs(7));
+        let calls = AtomicUsize::new(0);
+        let base = OnceLock::new();
+        assert_eq!(
+            pinned(&base, sampler(before, ticks, usize::MAX, &calls)),
+            Err(BAD)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), ORIGIN_ATTEMPTS);
+        assert!(base.get().is_none());
+        // A later call samples afresh and may pin.
+        let later = AtomicUsize::new(0);
+        assert_eq!(
+            pinned(&base, sampler(before, ticks, 0, &later)),
+            Ok(expected(before, ticks))
+        );
+        assert_eq!(later.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_sampler_error_refuses_without_resampling() {
+        let calls = AtomicUsize::new(0);
+        let refused = calibrate(ORIGIN_ATTEMPTS, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(BAD)
+        });
+        assert_eq!(refused, Err(BAD));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_first_use_returns_one_pinned_value() {
+        const THREADS: usize = 8;
+        let before = Instant::now();
+        let base = OnceLock::new();
+        let start = Barrier::new(THREADS);
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|i| {
+                    let (base, start) = (&base, &start);
+                    s.spawn(move || {
+                        // Each thread would compute a different base, after one slow sample.
+                        let ticks = Duration::from_secs(1 + u64::try_from(i).unwrap());
+                        let calls = AtomicUsize::new(0);
+                        start.wait();
+                        pinned(base, sampler(before, ticks, 1, &calls)).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let held = *base.get().unwrap();
+        assert!(results.iter().all(|r| *r == held));
+        assert!((0..THREADS).any(|i| {
+            held == expected(before, Duration::from_secs(1 + u64::try_from(i).unwrap()))
+        }));
     }
 }
