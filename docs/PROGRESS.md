@@ -50,7 +50,7 @@ The six timing runs were attempts 2, 3 and 4 of [51128894912](https://github.com
 
 ### Step 6: new finding, decision needed
 
-- The Round 6 build has a recovery gap. If the first Linux TEST Start is refused after its boot is registered, nothing can release that boot. One proven trigger is the single clock sample fixed by #1109. See the two new P2 entries in [ROADMAP](ROADMAP.md#known-issues--later-release). Source trace and design: Codex `gpt-6.3-astra` high. **Unverified on real hardware.**
+- The Round 6 build has a recovery gap. If the first Linux TEST Start is refused after its boot is registered, nothing can release that boot. By source reading, one trigger is a slow single clock sample, which #1109 fixes. A deterministic test proves the refusal, but no Linux TEST Start has been seen to fail this way. See the two new P2 entries in [ROADMAP](ROADMAP.md#known-issues--later-release). Source trace and design: Codex `gpt-6.3-astra` high. **Unverified on real hardware.**
 - **`S6-04` is on hold.** `S6-03c-verify` can still run after the reconnect.
 - **Open with Dylan:** (1) freeze a new build with #1109 and the recovery fix, or keep Round 6 with a stop rule; (2) if refreezing, a narrow ADR 0096 addendum. The coordinator and Astra recommend refreezing with both.
 - By source and runbook reading, a refreeze repeats the Step 5 proofs, the release artifacts, `N-trace` and its approval, and the cards bound to the build. The completed root cards stay valid. The last trace used about 98% of its event limit, so check that first.
