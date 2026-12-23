@@ -207,9 +207,9 @@ reservation permission below. A missing permission keeps the boot quarantined.
 The [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md)
 recovers one case only: a Start refused, or whose actor call returned an
 error, before its reservation, on the same host boot, with the service still
-running and its release still active. Expect m_start to end ailed, no
+running and its release still active. Expect `vm_start` to end `failed`, no
 guest attempt, no media and no child. The VM is disposal-only: do not restart
-it. A second Create answers usy until expiry. At expiry, require one
+it. A second Create answers `busy` until expiry. At expiry, require one
 confirmed cleanup, one disposal, one discharge and a settled allocation. Then
 a fresh Create with a new request key is admitted.
 

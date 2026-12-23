@@ -2116,8 +2116,8 @@ the publisher running while the boot needs live evidence.
 Under the [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md),
 one case recovers without a card: a Start is refused, or its actor call returns
 an error, before reservation, on the same host boot, with the service running
-and its release active. Record m_start ailed, no guest attempt, no media
-and no child. Do not restart that VM. A second Create answers usy until expiry.
+and its release active. Record `vm_start` `failed`, no guest attempt, no media
+and no child. Do not restart that VM. A second Create answers `busy` until expiry.
 At expiry, record one confirmed cleanup, one disposal and one discharge. Then a
 fresh Create with a new request key must be admitted.
 
