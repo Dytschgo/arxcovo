@@ -279,43 +279,40 @@ fn require_bindings(
         allocated == 1,
         "Linux TEST start permit allocation mismatch"
     );
-    let bound: i64 = match p.enrollment {
-        Some(enrollment) => {
-            ensure!(t.claim == p.scope, "Linux TEST start permit claim mismatch");
-            // The installed VM still belongs to the same enrollment, whose owner credentials
-            // are the service's attested owner.
-            db.query_row(
-                "SELECT count(*) FROM installed_linux_vms i
+    let bound: i64 = if let Some(enrollment) = p.enrollment {
+        ensure!(t.claim == p.scope, "Linux TEST start permit claim mismatch");
+        // The installed VM still belongs to the same enrollment, whose owner credentials
+        // are the service's attested owner.
+        db.query_row(
+            "SELECT count(*) FROM installed_linux_vms i
                  JOIN installed_linux_enrollments e ON e.id=i.enrollment_id
                     AND e.owner_id=i.owner_id AND e.principal=i.principal
                  WHERE i.vm_id=?1 AND i.generation=?2 AND i.owner_id=?3 AND i.enrollment_id=?4
                    AND i.principal=?5 AND i.claim_scope=?6 AND e.uid=?7 AND e.gid=?8",
-                params![
-                    t.vm,
-                    t.generation,
-                    t.owner,
-                    enrollment,
-                    p.principal,
-                    p.scope,
-                    current.owner_uid,
-                    current.owner_gid
-                ],
-                |row| row.get(0),
-            )?
-        }
-        None => {
-            ensure!(
-                t.claim == p.preparation,
-                "Linux TEST start permit claim mismatch"
-            );
-            db.query_row(
-                "SELECT count(*) FROM linux_test_scope_v1 s
+            params![
+                t.vm,
+                t.generation,
+                t.owner,
+                enrollment,
+                p.principal,
+                p.scope,
+                current.owner_uid,
+                current.owner_gid
+            ],
+            |row| row.get(0),
+        )?
+    } else {
+        ensure!(
+            t.claim == p.preparation,
+            "Linux TEST start permit claim mismatch"
+        );
+        db.query_row(
+            "SELECT count(*) FROM linux_test_scope_v1 s
                  WHERE s.id=?1 AND s.anchor=?2
                    AND NOT EXISTS (SELECT 1 FROM installed_linux_vms WHERE vm_id=?3)",
-                params![p.scope, t.owner, t.vm],
-                |row| row.get(0),
-            )?
-        }
+            params![p.scope, t.owner, t.vm],
+            |row| row.get(0),
+        )?
     };
     ensure!(bound == 1, "Linux TEST start permit owner mismatch");
     let (journal, host_boot, binding, epoch): ([u8; 32], Id, [u8; 32], i64) = db.query_row(

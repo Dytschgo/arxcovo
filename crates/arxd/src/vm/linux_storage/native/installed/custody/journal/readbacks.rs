@@ -53,15 +53,15 @@ fn recorded_owner(db: &Connection, activity: i64, boot: BootEpoch) -> Result<Rel
     let action: i64 = db.query_row("SELECT action FROM activity WHERE id=?1", [activity], |r| {
         r.get(0)
     })?;
+    // A failed Start (action 3) records its own activity as the run's release owner. That
+    // proves the boot released, but a Start is no cleanup route: storage settles such a run
+    // only through the designated Expiry disposal owner (which `released` reads first), or a
+    // later Recovery after restart. Never map it to another route.
+    ensure!(action != 3, UNCONFIRMED);
     let route = match action {
         4 => ReleaseRoute::Stop,
         10 => ReleaseRoute::Recovery,
         7 => ReleaseRoute::Expiry,
-        // A failed Start records its own activity as the run's release owner. That proves the
-        // boot released, but a Start is no cleanup route: storage settles such a run only
-        // through the designated Expiry disposal owner (which `released` reads first), or a
-        // later Recovery after restart. Never map it to another route.
-        3 => return Err(UNCONFIRMED.into()),
         _ => return Err(UNCONFIRMED.into()),
     };
     Ok(ReleaseOwner {
