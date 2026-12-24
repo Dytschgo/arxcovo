@@ -358,6 +358,8 @@ session: the two grants `G1` and `G2` below. This accepts the design and the rul
   generated approval text.
 - **No later grant is approved here.** Installing the shipping record, opening TEST and the
   teardown each need a decision of their own.
+- **One part is only proposed**: the exception for
+  [passwordless rules the host already has](#proposed-exception-passwordless-rules-the-host-already-has).
 - Everything here is **unverified on real hardware**.
 
 ### Decision
@@ -456,6 +458,44 @@ outside every grant, fail closed, full audit.
   first card, which measures again.
 - **Approval text.** The text and the counts the owner sees are generated from the plan
   and the card table.
+
+### Proposed exception: passwordless rules the host already has
+
+Status: **PROPOSED, waits for Dylan's decision.** Until then the rule above stands without an
+exception: any passwordless rule other than the one for `arxd service status` stops `G1` and `G2`.
+
+**Why.** Desktop packages on the host give the administrators' group passwordless rules for a few
+helper commands. **They existed before, and Arxcovo neither creates nor changes them.** Any
+program under the owner login can already use them, with or without a grant. But they are
+passwordless routes to root, so the install card would refuse.
+
+**What changes.** The plan of a grant may name these rules. The list is empty by default.
+
+- **Exact lines.** The plan holds the lines as sudo prints them, taken from the reviewed output
+  of card `S6-04`, denied commands included. They are fixed text under the plan's digest, and the
+  approval text shows them word for word. The install card requires exactly these lines, in this
+  order, plus at most the status rule, and afterwards exactly those plus the two of the grant.
+  There are no patterns, no package names and nothing to ignore.
+- **Exact files.** A sudo rule names only a path. So the plan also names, for each allowed
+  command, the file behind it after all links, and its SHA-256, and in the same way the files
+  such a script sources. Before it publishes, the install card checks each path and digest, that
+  root owns the file and every directory on the way, and that nobody else may write them.
+- **Never allowed**, whatever a plan says: `ALL`, a pattern or a directory as the command, a shell
+  or an interpreter, `env`, `sudo`, `su`, Arxcovo's own programs, `SETENV` and `!authenticate`.
+  This list is a safety net. The protection is that a person reviews the lines and the files.
+
+**Limits.**
+
+- The exception is only for `G1` and `G2`. Steps 2 and 5 of the deployment of the
+  `service status` rule stay as they are.
+- A package update that changes a rule or a named file refuses, in `--check` before the approval
+  or in the install card. It needs a new review and a new plan.
+- Rules and files are checked at the install, not again during the grant. Packages must not be
+  updated while a grant is open.
+- What these programs load beyond the named files, such as libraries and other commands, is not
+  pinned.
+- A mistake in one of these programs that gives root also gives control over the grant. The
+  exception accepts that risk for the time of a grant; without a grant the host has it too.
 
 ### What a hostile program under the owner login can still do
 

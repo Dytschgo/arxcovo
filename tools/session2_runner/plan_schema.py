@@ -148,6 +148,24 @@ _HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOST_RE = re.compile(_HOST_LABEL + r"(?:\." + _HOST_LABEL + r")*", re.ASCII)
 _RESERVED_LITERALS = frozenset({"all", "root", "localhost", "defaults"})
 
+# What the install card compares of `sudo -l`, as grep -E and as Python read it: each line
+# with a passwordless rule or default. With known rules also each line that denies a command,
+# because a known rule may count on it.
+SUDO_LINES = "NOPASSWD|!authenticate"
+SUDO_LINES_KNOWN = SUDO_LINES + r"|^    \(.*[ ,]!"
+MAX_KNOWN_RULES = 32
+MAX_KNOWN_FILES = 64
+_KNOWN_RULE_RE = re.compile(r"    \([^()]{1,200}\) ([ -~]{1,4000})", re.ASCII)
+# One command of a line: tags, `!`, the command, then a regular expression up to its `$` or
+# plain arguments, in which sudo escapes a comma.
+_RULE_COMMAND_RE = re.compile(
+    r"((?:[A-Z_]+: )*)(!?)((?:\\.|[^\\ ,])+)"
+    r"(?: \^(?:\\.|[^\\$])*\$| (?!\^)(?:\\.|[^\\,])*)?(?:, (?=.)|$)", re.ASCII)
+# A safety net: no known rule may start one of these, whatever a plan says.
+_NEVER_KNOWN_RE = re.compile(
+    r"/usr/local/libexec/arxcovo.*|.*/(?:(?:(?:r?ba|da|z|k|t?c|fi)?sh|busybox|env|sudo|su|python|perl"
+    r"|ruby|lua|node|php|[gm]?awk)[0-9.]*)", re.ASCII)
+
 class PlanError(ValueError):
     """The plan, a literal or an issued card failed validation."""
 
@@ -228,7 +246,8 @@ class Plan:
     __slots__ = ("raw", "shape", "continuation", "boot_id", "issued_utc_epoch",
                  "expires_utc_epoch", "issued_boottime_s", "owner_login", "owner_uid", "owner_gid",
                  "sudo_host", "machine_id_sha256", "bundle_dir", "issued_dir",
-                 "reviewed_evidence_sha256", "paths", "inputs", "cards")
+                 "reviewed_evidence_sha256", "paths", "inputs", "cards", "known_rules",
+                 "known_files")
 
     @property
     def expires_boottime_s(self):
@@ -347,10 +366,53 @@ def _parse_continuation(obj, shape):
     return tuple(prior), tuple(completed)
 
 
+def _parse_known_rules(obj):
+    """The passwordless rules the login had before, as (lines, files).
+
+    `lines` are fixed text, exactly as `sudo -l -U` prints them into a pipe and in that
+    order. `files` names what is behind them: each command a line allows, and what such a
+    script sources, with the resolved path and digest. So `ALL`, a pattern or a directory
+    cannot be allowed: it cannot be named. A person reviews both; this is a safety net.
+    """
+    _exact_keys(obj, ("lines", "files"), "known_sudo_rules")
+    lines, files = obj["lines"], obj["files"]
+    if not isinstance(lines, list) or not 1 <= len(lines) <= MAX_KNOWN_RULES:
+        _fail(f"known_sudo_rules.lines must list 1 to {MAX_KNOWN_RULES} lines")
+    if not isinstance(files, list) or len(files) > MAX_KNOWN_FILES:
+        _fail(f"known_sudo_rules.files must list at most {MAX_KNOWN_FILES} files")
+    named = collections.OrderedDict()
+    for entry in files:
+        _exact_keys(entry, ("name", "path", "sha256"), "known file")
+        name = validate_safe_path(entry["name"], "known file name")
+        if name in named:
+            _fail(f"known file {name} is listed twice")
+        named[name] = (validate_safe_path(entry["path"], f"known file {name}: path"),
+                       _hex64(entry["sha256"], f"known file {name}: sha256"))
+    for line in lines:
+        rule = _KNOWN_RULE_RE.fullmatch(line) if isinstance(line, str) else None
+        if not rule or "@@" in line or not re.search(SUDO_LINES_KNOWN, line):
+            _fail(f"not a line of `sudo -l` with a passwordless or denied command: {line!r}")
+        text, end = rule.group(1), 0
+        while end < len(text):
+            command = _RULE_COMMAND_RE.match(text, end)
+            if not command or "SETENV:" in command.group(1).split():
+                _fail(f"known rule cannot be read or keeps the environment: {line!r}")
+            end = command.end()
+            if command.group(2):
+                continue  # denied
+            name = command.group(3)
+            if name not in named:
+                _fail(f"known rule allows {name!r}, which known_sudo_rules.files does not name")
+            for path in (name, named[name][0]):
+                if _NEVER_KNOWN_RE.fullmatch(path):
+                    _fail(f"known rule allows {path}: never a shell, an interpreter or Arxcovo itself")
+    return tuple(lines), tuple((name, *rest) for name, rest in named.items())
+
+
 def validate_plan(obj, production=True):
-    if not isinstance(obj, dict) or set(obj) not in (set(_PLAN_KEYS),
-                                                     set(_PLAN_KEYS) | {"continuation"}):
-        _fail(f"plan keys must be exactly {sorted(_PLAN_KEYS)} (plus optional continuation)")
+    if not isinstance(obj, dict) or set(obj) - {"continuation", "known_sudo_rules"} != set(_PLAN_KEYS):
+        _fail(f"plan keys must be exactly {sorted(_PLAN_KEYS)} (plus optional continuation and "
+              "known_sudo_rules)")
     if obj["schema"] != PLAN_SCHEMA:
         _fail(f"schema must be {PLAN_SCHEMA}")
     plan = Plan()
@@ -394,6 +456,8 @@ def validate_plan(obj, production=True):
     plan.inputs = _parse_inputs(obj["inputs"], plan.paths)
     plan.continuation = (_parse_continuation(obj["continuation"], shape)
                          if "continuation" in obj else None)
+    plan.known_rules, plan.known_files = (
+        _parse_known_rules(obj["known_sudo_rules"]) if "known_sudo_rules" in obj else ((), ()))
     done = len(plan.continuation[1]) if plan.continuation else 0
     expected, cards = shape.cards[done:], obj["cards"]
     if not isinstance(cards, list) or len(cards) != len(expected):

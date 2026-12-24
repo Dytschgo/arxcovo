@@ -212,7 +212,7 @@ def as_owner(*argv):
 class Grant:
     """Builds and renders a harmless G1 grant for this machine."""
 
-    def __init__(self, work, name, first=""):
+    def __init__(self, work, name, first="", **extra_plan):
         self.home = Path(pwd.getpwnam(LOGIN).pw_dir)
         self.bundle, self.issued, self.out = self.home / name, self.home / "issued", work / name
         self.boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -230,7 +230,7 @@ class Grant:
             inputs=[{"name": "example-input.json", "sha256": hashlib.sha256(INPUT).hexdigest(),
                      "bytes": len(INPUT), "large": False}],
             cards=[{"id": card, "review_sha256": hashlib.sha256(text).hexdigest(),
-                    "max_runtime_seconds": 60} for card, text in self.cards.items()])
+                    "max_runtime_seconds": 60} for card, text in self.cards.items()], **extra_plan)
         self.out.mkdir()
         (self.out / "plan.json").write_bytes(encode(plan))
         pins = build_runner.build(self.out / "plan.json", self.bundle)
@@ -250,6 +250,11 @@ class Grant:
     def install(self):
         out = run("bash", self.install_card)
         check("session2_grant=installed shape=G1" in out, "install", out)
+
+    def check(self, code=0):
+        """`--check` as the login, before any approval."""
+        return run("runuser", "-u", LOGIN, "--", "bash", "-s", "--", "--check", code=code,
+                   input=Path(self.install_card).read_text())
 
     def issue(self, card):
         path = self.issued / f"{card}-issued.sh"
@@ -334,6 +339,107 @@ def refuses(grant, name, why):
     return out
 
 
+def test_known_rules(work):
+    """Passwordless rules like those a desktop package gives a group: regular expressions with
+    commas, a denied command, a wildcard, a very long list; and scripts behind links."""
+    run("groupadd", "--force", "wheel")
+    run("usermod", "-aG", "wheel", LOGIN)
+    share, bin_dir = Path("/usr/local/lib/arx-root-test"), Path("/usr/local/bin")
+    for path in (share.parent.parent, share.parent, bin_dir):
+        os.chown(path, 0, 0), path.chmod(0o755)
+    share.mkdir(), share.chmod(0o755)
+    for name in ("display", "dns", "net.sh"):
+        (share / name).write_text(f"#!/usr/bin/bash\n# {name}\n")
+        (share / name).chmod(0o755)
+    display, dns = bin_dir / "arx-display", bin_dir / "arx-dns"
+    display.symlink_to("../lib/arx-root-test/display")
+    (share / "dns-link").symlink_to("dns")
+    dns.symlink_to(share / "dns-link")
+    clock = Path("/usr/bin/timedatectl")
+    options = [f"{display} --option-{n}" for n in range(60)]
+    allow = "%wheel ALL=(root) NOPASSWD: "
+    rules = [
+        "Cmnd_Alias ARX_LONG = " + ", \\\n    ".join(options),
+        f"{allow}{display} ^/dev/usb/hiddev[0-9]+$, {display} ^/dev/usb/hiddev[0-9]+ [+-]?[0-9]{{1,5}}$, "
+        f"{display} --detect /dev/usb/hiddev*",
+        f"%wheel ALL=(root) !{display} *..*",
+        f"%wheel ALL=(ALL) NOPASSWD: {dns} ^(DHCP|Custom [0-9., ]+|[a-z]{{2,3}}(\\.UTF-8)?)$",
+        f"{allow}{clock} set-timezone *, {display} a\\,b\\:c\\=d",
+        f"{allow}ARX_LONG",
+    ]
+    lines = [
+        f"    (root) NOPASSWD: {display} ^/dev/usb/hiddev[0-9]+$, {display} ^/dev/usb/hiddev[0-9]+ "
+        f"[+-]?[0-9]{{1,5}}$, {display} --detect /dev/usb/hiddev*",
+        f"    (root) !{display} *..*",
+        f"    (ALL) NOPASSWD: {dns} ^(DHCP|Custom [0-9., ]+|[a-z]{{2,3}}(\\.UTF-8)?)$",
+        f"    (root) NOPASSWD: {clock} set-timezone *, {display} a\\,b\\:c\\=d",
+        "    (root) NOPASSWD: " + ", ".join(options),
+    ]
+    policy = Path("/etc/sudoers.d/30-arx-root-test")
+
+    def write(some):
+        policy.write_text("\n".join(some) + "\n")
+        policy.chmod(0o440)
+        run("visudo", "-c", "-q")
+
+    write(rules)
+    for argv in (["sudo", "-l", "-U", LOGIN], as_owner("-l")):
+        out = run(*argv).split("\n")
+        check([line for line in out if line in lines] == lines, "how sudo prints the rules", "\n".join(out))
+    files = [{"name": str(name), "path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+             for name, path in ((display, share / "display"), (dns, share / "dns"),
+                                (share / "net.sh", share / "net.sh"), (clock, clock))]
+    refuses(Grant(work, "unknown"), "rules the plan does not name", "baseline_passwordless_route")
+    grant = Grant(work, "known", known_sudo_rules={"lines": lines, "files": files})
+    out = grant.check()
+    for line in ("sudo_rules", *(f"known_file:{entry['name']}" for entry in files)):
+        check(f"pass {line}\n" in out, line, out)
+
+    def both_refuse(name, why, shown=None):
+        out = grant.check(code=1)
+        check(f"refuse {shown or why}\n" in out, f"--check: {name}", out)
+        refuses(grant, name, why)
+        check(not RUNNER.parent.exists() and not SUDOERS.exists(), f"{name}: something is left")
+
+    for name, some in (("the denied command is gone", rules[:2] + rules[3:]),
+                       ("the denied command comes first", [rules[0], rules[2], rules[1], *rules[3:]]),
+                       ("a rule more", [*rules, allow + "/usr/bin/id"]), ("a rule less", rules[:-1]),
+                       ("a rule changed", [*rules[:-2], rules[-2].replace("a\\,b", "a\\,c"), rules[-1]])):
+        write(some)
+        both_refuse(name, "baseline_passwordless_route", "sudo_rules")
+    write(rules)
+    owner = pwd.getpwnam(LOGIN).pw_uid
+    script, text = share / "display", (share / "display").read_text()
+    (share / "copy").write_text(text), (share / "copy").chmod(0o755)
+
+    def relink(target):
+        display.unlink(), display.symlink_to(target)
+
+    for name, entry, change, undo in (
+            ("an updated script", display, lambda: script.write_text(text + "\n"), lambda: script.write_text(text)),
+            ("a script others may write", display, lambda: script.chmod(0o775), lambda: script.chmod(0o755)),
+            ("a sourced file of the login", share / "net.sh", lambda: os.chown(share / "net.sh", owner, 0),
+             lambda: os.chown(share / "net.sh", 0, 0)),
+            ("a directory of the login", display, lambda: os.chown(share, owner, 0), lambda: os.chown(share, 0, 0)),
+            ("a directory others may write", display, lambda: bin_dir.chmod(0o777), lambda: bin_dir.chmod(0o755)),
+            ("the same text at another path", display, lambda: relink(share / "copy"),
+             lambda: relink("../lib/arx-root-test/display")),
+            ("a link to nothing", display, lambda: relink(share / "none"),
+             lambda: relink("../lib/arx-root-test/display")),
+            ("a link to itself", display, lambda: relink(display), lambda: relink("../lib/arx-root-test/display"))):
+        change()
+        both_refuse(name, f"known_file:{entry}")
+        undo()
+    grant.install()
+    grant.issue("S6-05")
+    verb("next")
+    verb("revoke")
+    grant.gone("the grant beside known rules")
+    policy.unlink()
+    print("pass grant: known passwordless rules, as sudo prints them, are accepted word for word; any "
+          "other rule, order, script, owner or link refuses, in --check and in the install")
+
+
 def abandon(work, name):
     """A grant whose `next` was killed while its card runs, and whose record is damaged, so
     nobody can tell whether a card runs. systemd now waits to start the timer's service again."""
@@ -391,8 +497,7 @@ def test_grant(work):
     test_find_card(work)
 
     grant = Grant(work, "whole")
-    run("runuser", "-u", LOGIN, "--", "bash", "-s", "--", "--check",
-        input=Path(grant.install_card).read_text())
+    check("unknown sudo_rules (root only)" in grant.check(), "a login without passwordless rules")
     grant.install()
     for number, card in enumerate(grant.cards, 1):
         grant.issue(card)
@@ -431,6 +536,8 @@ def test_grant(work):
     more.chmod(0o440)
     print("pass grant: another passwordless rule, a default that lifts the password for a command or "
           "a target user, and a later password rule refuse the install")
+
+    test_known_rules(work)
 
     grant = Grant(work, "pipes")
     grant.install()

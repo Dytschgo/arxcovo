@@ -17,7 +17,7 @@ import plan_schema as schema
 import render_grant as render
 import session2_runner as runner
 import shared_blocks as shared
-from test_plan_schema import CARD_IDS, encode, make_plan, plan_input, review_bytes
+from test_plan_schema import CARD_IDS, encode, known_rules, make_plan, plan_input, review_bytes
 
 RUNNER_SHA = "c1" * 32
 PY_SHA = "d2" * 32
@@ -364,6 +364,22 @@ class RenderTests(unittest.TestCase):
         self.assertLess(stop, self.install.index('\narchive_prior_evidence "$STATE"'))
         self.assertLess(stop, self.install.index('write_new "$TIMER_SERVICE"'))
 
+    def test_known_sudo_rules_stand_in_the_card_and_the_approval_text_word_for_word(self):
+        known = known_rules()
+        files = render_plan(encode(make_plan(known_sudo_rules=known)))
+        card, text = (files[name].decode() for name in ("S6-session2-grant-install.sh", "approval.txt"))
+        block = "\n".join(known["lines"]) + "\n"
+        self.assertIn("<<'KNOWN_RULES'\n" + block + "KNOWN_RULES\n", card)
+        self.assertIn("different:\n" + block + "Files behind", text)
+        self.assertIn("  /usr/bin/example-display: SHA-256 " + "d1" * 32 + "\n", text)
+        self.assertIn("  /usr/bin/example-dns -> /usr/share/example/bin/dns: SHA-256 " + "d2" * 32 + "\n", text)
+        for entry in known["files"]:
+            self.assertIn(f"  '{entry['name']} {entry['path']} {entry['sha256']}'\n", card)
+        # the default: nothing is known and the text says nothing about it
+        self.assertIn("<<'KNOWN_RULES'\nKNOWN_RULES\n", self.install)
+        self.assertIn("KNOWN_FILES=(\n\n)\n", self.install)
+        self.assertNotIn("already has", self.files["approval.txt"].decode())
+
     def test_nothing_is_archived_while_the_runner_of_an_earlier_grant_is_there(self):
         text = self.install
         self.assertIn('for path in "$LIBEXEC" ', text)
@@ -704,8 +720,8 @@ class RoutesTests(unittest.TestCase):
     STATUS = RULE.format("d4" * 32, render.ARXD_STATUS_COMMAND)
     NEXT, REVOKE = RULE.format(RUNNER_SHA, RUNNER + " next"), RULE.format(RUNNER_SHA, RUNNER + " revoke")
 
-    def setUp(self):
-        install = render_plan(encode(make_plan()))["S6-session2-grant-install.sh"].decode()
+    def setUp(self, **plan):
+        install = render_plan(encode(make_plan(**plan)))["S6-session2-grant-install.sh"].decode()
         self.block = install.split("# BEGIN routes\n", 1)[1].split("# END routes\n", 1)[0]
 
     def card(self, before, after, late="", long="", bound="", convert="return 0"):
@@ -764,6 +780,28 @@ class RoutesTests(unittest.TestCase):
         for name, after in cases.items():
             self.assertEqual(self.card(self.GENERAL, self.GENERAL + after), "effective", name)
         self.assertEqual(self.card(self.STATUS, both), "effective", "the status rule is gone")
+
+    def test_known_rules_must_all_be_there_in_their_order_and_nothing_else(self):
+        self.setUp(known_sudo_rules=known_rules())
+        both = self.NEXT + self.REVOKE
+        lines = [line + "\n" for line in known_rules()["lines"]]
+        known = "".join(lines)
+        for before in (known, self.GENERAL + known, known + self.STATUS, self.STATUS + known,
+                       lines[0] + self.GENERAL + "".join(lines[1:])):
+            self.assertEqual(self.card(before, before + both), "installed")
+            self.assertEqual(self.card(before, both + before), "installed")
+        others = {
+            "none": "", "one missing": "".join(lines[:-1]), "the deny line missing": lines[0] + "".join(lines[2:]),
+            "the deny line first": lines[1] + lines[0] + "".join(lines[2:]), "one twice": known + lines[3],
+            "one more": known + "    (root) NOPASSWD: /usr/bin/id\n", "a deny line more": known + "    (root) !/usr/bin/id\n",
+            "a character more": known.replace("hiddev*", "hiddev**"), "two status rules": known + self.STATUS * 2,
+            "another target user": known.replace("(ALL)", "(root)"),
+        }
+        for name, before in others.items():
+            self.assertEqual(self.card(before, before + both), "baseline", name)
+            self.assertEqual(self.card(known, before + both), "effective", name)
+        # a pattern of a known rule is text here: what it would match is another line
+        self.assertEqual(self.card(known.replace("[0-9]+$", "7$"), known + both), "baseline")
 
     def test_a_later_rule_that_asks_for_a_password_refuses(self):
         for verb in ("next", "revoke"):

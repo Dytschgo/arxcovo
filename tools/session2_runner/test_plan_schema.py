@@ -85,6 +85,79 @@ def encode(plan):
     return json.dumps(plan, sort_keys=True).encode("ascii")
 
 
+def known_rules():
+    """Rules a desktop package may bring, as `sudo -l -U` prints them, and what is behind them."""
+    display, dns = "/usr/bin/example-display", "/usr/bin/example-dns"
+    return {"lines": [
+        f"    (root) NOPASSWD: {display} ^/dev/usb/hiddev[0-9]+$, {display} "
+        f"^/dev/usb/hiddev[0-9]+ [+-]?[0-9]{{1,5}}$, {display} --detect /dev/usb/hiddev*",
+        f"    (root) !{display} *..*",
+        f"    (ALL) NOPASSWD: {dns} ^(DHCP|Custom [0-9., ]+)$",
+        "    (root : root) NOPASSWD: /usr/bin/timedatectl set-timezone *",
+    ], "files": [
+        {"name": display, "path": display, "sha256": "d1" * 32},
+        {"name": dns, "path": "/usr/share/example/bin/dns", "sha256": "d2" * 32},
+        {"name": "/usr/share/example/lib/net.sh", "path": "/usr/share/example/lib/net.sh",
+         "sha256": "d3" * 32},
+        {"name": "/usr/bin/timedatectl", "path": "/usr/bin/timedatectl", "sha256": "d4" * 32},
+    ]}
+
+
+class KnownRulesTests(unittest.TestCase):
+    def load(self, known):
+        return schema.load_plan(encode(make_plan(known_sudo_rules=known)))
+
+    def allow(self, command, name="/usr/bin/x", path=None):
+        known = known_rules()
+        known["lines"].append(f"    (root) {command}")
+        known["files"].append({"name": name, "path": path or name, "sha256": "d5" * 32})
+        return known
+
+    def test_the_lines_and_files_are_kept_word_for_word_and_in_order(self):
+        known = known_rules()
+        plan = self.load(known)
+        self.assertEqual(plan.known_rules, tuple(known["lines"]))
+        self.assertEqual(plan.known_files, tuple(tuple(f.values()) for f in known["files"]))
+        plan = schema.load_plan(encode(make_plan()))
+        self.assertEqual((plan.known_rules, plan.known_files), ((), ()))
+        for fine in ("NOPASSWD: /usr/bin/x", 'NOPASSWD: /usr/bin/x ""', "NOPASSWD: /usr/bin/x a\\, /bin/sh",
+                     "NOSETENV: NOPASSWD: /usr/bin/x ^a, /usr/bin/bash$", "NOPASSWD: /usr/bin/x, !/usr/bin/bash"):
+            self.load(self.allow(fine))
+
+    def test_what_a_known_rule_may_never_allow(self):
+        for never in ("NOPASSWD: ALL", "NOPASSWD: /usr/bin/x, ALL", "NOPASSWD: /usr/bin/*", "NOPASSWD: /usr/bin/",
+                      "NOPASSWD: ^/usr/bin/.*$", "NOPASSWD: sudoedit /etc/hosts", "NOPASSWD: /usr/bin/bash",
+                      "NOPASSWD: /usr/bin/x ^a$, /usr/bin/bash", "NOPASSWD: /usr/bin/x a, /usr/bin/bash",
+                      "SETENV: NOPASSWD: /usr/bin/x", "NOPASSWD: /usr/bin/x, SETENV: /usr/bin/x b",
+                      "CWD=* NOPASSWD: /usr/bin/x", "NOPASSWD: /usr/bin/x ^a", "NOPASSWD: /usr/bin/x, ",
+                      "/usr/bin/x", "NOPASSWD: /usr/bin/x @@STATE_DIR@@", "NOPASSWD: /usr/bin/x\nKNOWN_RULES",
+                      "NOPASSWD: /usr/bin/x \u00e9"):
+            with self.subTest(rule=never), self.assertRaises(schema.PlanError):
+                self.load(self.allow(never))
+        names = ("sh", "bash", "rbash", "dash", "zsh", "fish", "busybox", "env", "sudo", "su", "python3",
+                 "python3.13", "perl", "ruby", "lua5.4", "node", "php", "awk", "gawk")
+        for path in (*(f"/usr/bin/{name}" for name in names), schema.PRODUCTION_PATHS["runner_path"],
+                     "/usr/local/libexec/arxcovo/arxd"):
+            for name, target in ((path, path), ("/usr/bin/x", path), (path, "/usr/bin/x")):
+                with self.subTest(name=name, path=target), self.assertRaises(schema.PlanError):
+                    self.load(self.allow(f"NOPASSWD: {name}", name, target))
+        for line in ("    Defaults!/usr/bin/x !authenticate", "    !authenticate", "(root) NOPASSWD: /usr/bin/x"):
+            with self.subTest(line=line), self.assertRaises(schema.PlanError):
+                self.load(dict(known_rules(), lines=[line]))
+
+    def test_a_malformed_table_refuses(self):
+        good = known_rules()
+        first = good["files"][0]
+        for bad in (None, [], {}, dict(good, lines=[]), dict(good, lines="x"), dict(good, lines=[1]),
+                    dict(good, files=[]), dict(good, files=good["files"][1:]), dict(good, more=1),
+                    dict(good, files=good["files"] + [first]), dict(good, lines=good["lines"] * 9),
+                    dict(good, files=[dict(first, sha256="x"), *good["files"][1:]]),
+                    dict(good, files=[dict(first, path="/usr/bin/../x"), *good["files"][1:]]),
+                    dict(good, files=[dict(first, note="x"), *good["files"][1:]])):
+            with self.subTest(bad=bad), self.assertRaises(schema.PlanError):
+                self.load(bad)
+
+
 class PlanTests(unittest.TestCase):
     def assert_refused(self, plan, production=True):
         with self.assertRaises(schema.PlanError):

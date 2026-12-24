@@ -101,7 +101,8 @@ values. After a reboot, run `S6-05-reattach` before a `G1` plan that continues.
    starts at plan time, so review promptly. A `G1` plan that continues after a stop adds
    a `continuation` block (`prior_plan_sha256`, `prior_audit_sha256`,
    `prior_plan_cards`, `completed_cards`). The completed cards must be an exact prefix
-   of the shape, and `cards` must be exactly the rest.
+   of the shape, and `cards` must be exactly the rest. If the host already gives the login
+   passwordless rules, add `known_sudo_rules` ([below](#known-passwordless-sudo-rules)).
 2. On a reviewed Linux build host, run
    `python3 -I -B build_runner.py --plan PLAN --out DIR`. The production build
    never defines `ARXCOVO_TEST_ALLOW_NONROOT` and refuses an ELF carrying the
@@ -124,6 +125,41 @@ values. After a reboot, run `S6-05-reattach` before a `G1` plan that continues.
 5. Copy `session2-runner`, `session2_runner.py`, `session2-plan.v2.json`,
    `review/<card-id>.sh` and `inputs/<name>` into the owner bundle directory. Independently review
    the rendered install card and pin its digest. Run its `--check` without root.
+
+### Known passwordless sudo rules
+
+**Waits for Dylan's decision** (ADR 0093, "Proposed exception"). A desktop package may already
+give the login passwordless rules. Without `known_sudo_rules` the install card refuses them.
+With it, the login must have exactly these rules, in this order, plus at most the
+`arxd service status` rule. One line more, less or different refuses.
+
+```json
+"known_sudo_rules": {
+  "lines": ["    (root) NOPASSWD: /usr/local/bin/example-dns ^(DHCP|Custom [0-9., ]+)$",
+            "    (root) !/usr/local/bin/example-dns *..*"],
+  "files": [{"name": "/usr/local/bin/example-dns", "path": "/usr/local/lib/example/dns", "sha256": "..."}]
+}
+```
+
+- **`lines`** come from the reviewed output of card `S6-04`, unchanged, with their four leading
+  spaces and in sudo's order: every line with `NOPASSWD` and every line with a denied command
+  (`!`). `S6-04` must print them through a pipe, `sudo -l -U LOGIN | cat`. Into a file or a
+  terminal, sudo breaks long lines.
+- **`files`** says what is behind the lines. `name` is the command as the line spells it, `path`
+  the file after all links, `sha256` its digest. Every allowed command needs an entry. Add one
+  more for each file that such a script sources; nothing finds those for you.
+- **The install card checks each file as root** before it publishes: the resolved path and the
+  digest, that the file and every directory on the way belong to root, and that no group and
+  nobody else may write them. `--check` does the same without root and also compares the lines,
+  so a package update refuses there and not after the approval. What the login may not read
+  shows as `unknown … (root only)`.
+- **Not checked again during the grant.** Do not update packages while a grant is open. After an
+  update, review the lines and files again and write a new plan.
+- **A person reviews the lines and the files.** `plan_schema.py` refuses a few things whatever the
+  plan says: `ALL`, a pattern or a directory as the command (they cannot be named in `files`), a
+  shell or an interpreter, `env`, `sudo`, `su`, anything of Arxcovo's in `/usr/local/libexec`,
+  `SETENV` and `!authenticate`. That is only a safety net. It does not know what a script does,
+  and it misses, for example, an editor or a package manager.
 
 Rendered files, plan values and pins are owner-private. Keep them out of the
 repository and of agent output.
@@ -149,9 +185,9 @@ repository and of agent output.
   as it is. If the disk cannot even copy it, the install refuses and a separate card is needed.
 - The install card compares the login's passwordless sudo rules, as `sudo -l -U` prints them,
   with the expected ones line by line. The format is that of sudo 1.9.15 to 1.9.17; another
-  one refuses the install and leaves no grant. `sudo -l` leaves out `Defaults` for a command or
-  a target user, so the card asks `cvtsudoers` for those and refuses any with `authenticate`,
-  `exempt_group` or `pam_service`. Others, such as `setenv` for the runner, it does not see.
+  one refuses the install and leaves no grant. The card also asks `cvtsudoers` for `Defaults`
+  for a command or a target user and refuses any with `authenticate`, `exempt_group` or
+  `pam_service`. Others, such as `setenv` for the runner, it does not refuse.
 - If `bash` is replaced while a card runs and `next` dies before it recorded the card's PID, the
   card is not recognised and counts as ended. Do not update the host during a grant.
 - Nothing is written to the caller before the grant is settled and the lock is free, and each

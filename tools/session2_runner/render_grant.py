@@ -247,8 +247,78 @@ bundle_checks() {
     verdict "input:$1" bundle_file "$2" "$BUNDLE/inputs/$1"
   done
 }
+# BEGIN routes
+without() { grep -v -x -F -e "$1" -e "$2" || true; }
+# The passwordless rules the login had before this grant, from the plan.
+known_rules() {
+  cat <<'KNOWN_RULES'
+@@KNOWN_RULES@@KNOWN_RULES
+}
+# Every rule and default that spares OWNER_LOGIN its password, a line each and in the order
+# of sudo, as `sudo -l -U` prints them into a pipe. Whole lines are compared, so anything
+# more, less or different refuses. A general rule that asks for a password is not listed.
+# cvtsudoers adds defaults for a command or a target user that change the login check.
+readonly PASSWORDLESS='    (root : root) CWD=/ NOSETENV: NOPASSWD: sha256:'
+readonly STATUS_RULE='    \(root : root\) CWD=/ NOSETENV: NOPASSWD: sha256:[0-9a-f]{64} @@ARXD_STATUS_COMMAND@@'
+sudo_lines() { { sudo "$@" 2>&1 || true; } | { grep -E '@@SUDO_LINES@@' || true; }; }
+routes() {
+  sudo_lines -l -U "$OWNER_LOGIN"
+  { cvtsudoers -f sudoers -d command,runas -s aliases,privileges /etc/sudoers 2>&1 ||
+    echo authenticate=unknown; } | { grep -E 'authenticate|exempt_group|pam_service' || true; }
+}
+# Exactly the known rules, and at most one more: the arxd status rule.
+baseline_routes_ok() {
+  local status
+  status=$(printf '%s\n' "$1" | { grep -x -E "$STATUS_RULE" || true; })
+  [ "${status%%$'\n'*}" = "$status" ] &&
+    [ "$(printf '%s\n' "$1" | { grep -v -x -E "$STATUS_RULE" || true; })" = "$(known_rules)" ]
+}
+only_session2_added() {
+  local now next="$PASSWORDLESS$RUNNER_SHA256 $RUNNER next" revoke="$PASSWORDLESS$RUNNER_SHA256 $RUNNER revoke"
+  now=$(routes)
+  [ "$(printf '%s\n' "$now" | without "$next" "$revoke")" = "$1" ] &&
+    [ "$(printf '%s\n' "$now" | grep -x -F -e "$next" -e "$revoke")" = "$next"$'\n'"$revoke" ]
+}
+# sudo applies the last rule that matches: one that asks for a password must not follow.
+both_apply() {
+  local word rule
+  for word in next revoke; do
+    rule=$(sudo -ll -U "$OWNER_LOGIN" -- "$RUNNER" "$word" 2>/dev/null) || rule=''
+    [ "${rule%%$'\n'*}" = "Sudoers entry: $SUDOERS" ] ||
+      { echo "refuse overridden:$word (a later sudo rule applies)"; return 1; }
+    echo "pass applies:$word"
+  done
+}
+# END routes
+# NAME PATH SHA256: what is behind the known rules
+KNOWN_FILES=(
+@@KNOWN_FILE_LINES@@
+)
+readonly KNOWN_FILES
+root_only() {
+  local uid mode
+  read -r uid mode < <(stat -c '%u %a' -- "$1") && [ "$uid" = 0 ] && [ $((8#$mode & 8#022)) -eq 0 ]
+}
+# Follow NAME link by link to PATH. On the way only root may change anything, so nobody
+# else can put another file behind the rule.
+known_file() {
+  local at=$1 dir up link hops=0
+  while :; do
+    dir=${at%/*}
+    [ "$(realpath -e -- "${dir:-/}")" = "${dir:-/}" ] || return 1
+    up=$dir
+    while root_only "${up:-/}" || return 1; [ -n "$up" ]; do up=${up%/*}; done
+    [ -L "$at" ] || break
+    hops=$((hops + 1))
+    [ "$hops" -le 8 ] || return 1
+    link=$(readlink -- "$at") || return 1
+    case $link in /*) ;; *) link=$dir/$link ;; esac
+    at=$(realpath -m -s -- "$link") || return 1
+  done
+  [ "$at" = "$2" ] && [ -f "$at" ] && root_only "$at" && sha_is "$3" "$at"
+}
 preconditions() {
-  local tool path
+  local tool path entry
   verdict boot_id boot_ok
   verdict grant_ttl ttl_ok
   verdict machine_id machine_ok
@@ -258,6 +328,14 @@ preconditions() {
   verdict libexec_parent test -d /usr/local/libexec
   for path in "$LIBEXEC" "$INPUTS_DIR" "$LARGE_DIR" "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"; do
     verdict "absent:$path" absent "$path"
+  done
+  for entry in "${KNOWN_FILES[@]}"; do
+    set -- $entry
+    if [ -e "$1" ] && [ ! -r "$1" ]; then
+      echo "unknown known_file:$1 (root only)"
+    else
+      verdict "known_file:$1" known_file "$@"
+    fi
   done
   for path in "$STATE" "$LOGDIR"; do
     if absent "$path"; then
@@ -280,6 +358,12 @@ if [ "${1-}" = --check ]; then
   verdict owner_uid test "$(id -u)" = "$OWNER_UID"
   preconditions
   bundle_checks
+  # sudo shows a login its own rules without a password if one of them needs none.
+  if sudo -n -l < /dev/null >/dev/null 2>&1; then
+    verdict sudo_rules baseline_routes_ok "$(sudo_lines -n -l < /dev/null)"
+  else
+    echo "unknown sudo_rules (root only)"
+  fi
   if [ "$refusals" -eq 0 ]; then exit 0; fi
   exit 1
 fi
@@ -292,41 +376,6 @@ snap() {
   find /etc/sudoers.d -mindepth 1 -printf '%f %y %U:%G %m %s\n' | sort
   find /etc/sudoers.d -type f -exec sha256sum {} + | sort
 }
-without() { grep -v -x -F -e "$1" -e "$2" || true; }
-# BEGIN routes
-# Every rule and default that spares OWNER_LOGIN its password, a line each, as
-# `sudo -l -U` prints them into a pipe. Whole lines are compared, so anything more,
-# less or different refuses. A general rule that asks for a password is not listed.
-# `sudo -l` leaves out defaults bound to a command or a target user; cvtsudoers has them.
-readonly PASSWORDLESS='    (root : root) CWD=/ NOSETENV: NOPASSWD: sha256:'
-routes() {
-  {
-    { sudo -l -U "$OWNER_LOGIN" 2>&1 || true; } | { grep -E 'NOPASSWD|!authenticate' || true; }
-    { cvtsudoers -f sudoers -d command,runas -s aliases,privileges /etc/sudoers 2>&1 ||
-      echo authenticate=unknown; } | { grep -E 'authenticate|exempt_group|pam_service' || true; }
-  } | sort
-}
-baseline_routes_ok() {
-  local status='@@ARXD_STATUS_COMMAND@@'
-  [ -z "$1" ] && return 0
-  [ "${1#"$PASSWORDLESS"}" != "$1" ] && [[ "${1#"$PASSWORDLESS"}" =~ ^[0-9a-f]{64}\ (.*)$ ]] &&
-    [ "${BASH_REMATCH[1]}" = "$status" ]
-}
-only_session2_added() {
-  [ "$(routes)" = "$({ if [ -n "$1" ]; then printf '%s\n' "$1"; fi
-    printf '%s\n' "$PASSWORDLESS$RUNNER_SHA256 $RUNNER next" "$PASSWORDLESS$RUNNER_SHA256 $RUNNER revoke"; } | sort)" ]
-}
-# sudo applies the last rule that matches: one that asks for a password must not follow.
-both_apply() {
-  local word rule
-  for word in next revoke; do
-    rule=$(sudo -ll -U "$OWNER_LOGIN" -- "$RUNNER" "$word" 2>/dev/null) || rule=''
-    [ "${rule%%$'\n'*}" = "Sudoers entry: $SUDOERS" ] ||
-      { echo "refuse overridden:$word (a later sudo rule applies)"; return 1; }
-    echo "pass applies:$word"
-  done
-}
-# END routes
 # BEGIN archive_prior_evidence
 # Copy retained evidence of an earlier, revoked grant into a hidden staging
 # directory, verify the copy, publish it with one rename, and only then remove
@@ -808,6 +857,9 @@ def render_install_card(plan, plan_bytes, pins, sudoers):
         "BOOT_UNIT_TEXT": boot,
         "SUDOERS_TEXT": sudoers.decode("ascii"),
         "ARXD_STATUS_COMMAND": ARXD_STATUS_COMMAND,
+        "SUDO_LINES": schema.SUDO_LINES_KNOWN if plan.known_rules else schema.SUDO_LINES,
+        "KNOWN_RULES": "".join(line + "\n" for line in plan.known_rules),
+        "KNOWN_FILE_LINES": "\n".join(f"  '{' '.join(entry)}'" for entry in plan.known_files),
     })
     return _fill(INSTALL_TEMPLATE, values)
 
@@ -884,6 +936,14 @@ def render_approval(plan, plan_sha):
               f"(UTC second {plan.expires_utc_epoch}), on this boot only.",
               f"Inputs copied into root custody and checked: {len(plan.inputs)}"]
     lines += [f"  {entry.name}: {entry.size} bytes, SHA-256 {entry.sha256}" for entry in plan.inputs]
+    if plan.known_rules:
+        lines += ["", "Passwordless sudo rules this login already has. They were there before; this "
+                  "grant does not create them. The install card refuses if one line is more, less or "
+                  "different:", *plan.known_rules,
+                  "Files behind these rules. The install card refuses if one has changed or if "
+                  "anyone but root can change it:"]
+        lines += [f"  {name}{'' if name == path else f' -> {path}'}: SHA-256 {sha256}"
+                  for name, path, sha256 in plan.known_files]
     lines += ["", *shape.notices, HOSTILE_NOTICE, "",
               f"Plan SHA-256: {plan_sha}",
               f"Reviewed evidence SHA-256: {plan.reviewed_evidence_sha256}"]
