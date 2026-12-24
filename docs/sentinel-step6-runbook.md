@@ -967,8 +967,9 @@ Session 2 arrives remotely. A reboot or a returning desktop session voids the id
 > [proposed ADR 0093 amendment](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one-proposed)
 > splits this session into several grants. The runner in this tree builds only the
 > proposed grants, not the single grant below. The steps, card order and recovery table
-> in this section are for the single grant and have not been rewritten. Until the owner
-> decides and they are, do not run Session 2 from this tree.
+> in this section are for the single grant and have not been rewritten. After the second
+> grant the test volume and its quota view would be detached, not mounted. Until the owner
+> decides and the steps are rewritten, do not run Session 2 from this tree.
 
 Dylan decided on 2026-12-21 that Session 2 uses **one** Path A approval under the
 [ADR 0093 amendment](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner).

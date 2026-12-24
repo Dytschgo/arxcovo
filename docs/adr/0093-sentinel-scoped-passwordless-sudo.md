@@ -386,13 +386,17 @@ recovery cards outside every grant, fail closed, full audit.
 - **Inputs.** The approved install card copies every plan input into root custody and
   checks the copy against the plan. Plan cards read only those copies. The schema, and
   the runner again before each start, refuse a card whose text names a path the owner
-  login can write. This reads literal text: a path assembled at run time is for the card
-  review to find.
+  login can write. That check reads literal text. The card-set lint, before the review, also
+  refuses the common shell ways to build a path at run time. It does not find every one:
+  Python code, values joined without a slash and command output are left to the card review.
 - **The one owner file still read** after the install is the issued card, compared with
   the review copy. It is opened without following links or blocking and must be one
   regular file with one link and at most 1 MiB.
 - **Two clocks.** The wrapper, the runner and the install card confirm the boot and then
-  check both the wall clock and the time since boot. The 4-hour limits are constants.
+  check both the wall clock and the time since boot. The 4-hour limits are constants. A
+  deadline that a card itself sets cannot end after the grant: the runner refuses to start
+  the card unless its whole runtime and that deadline still fit. The fixed cap of 8 hours
+  matters only for cards outside a grant and for later grants, which need their own change.
 - **Revocation.** `revoke` writes the marker and removes the drop-in in the wrapper,
   before the runner starts.
 - **Continuation.** `G1` can continue after a stop. `G2` cannot; it is repeated from its
@@ -421,9 +425,40 @@ inputs in root custody are the ones pinned there. This holds for values fixed in
 or the plan. It says nothing about whether the approved text is right, and a card that
 reads host state sees whatever that state is.
 
-### Open conflict
+### Taking the test directory back
 
-**PROPOSED, needs the owner's decision.** `S6-10-close` has to take the test directory back
-from the owner login. That login can write the directory at that moment, and no plan card
-may name an owner-writable path. The code keeps the rule, so `G2` cannot be completed until
-the design settles this.
+**PROPOSED, needs the owner's decision.** `G2` hands `/srv/test` to the owner login, and
+`S6-10-close` takes it back. It does not change the owner in place: a process that already
+has the directory open would keep its access. One shared block, `detach_test_volume`, does
+it after the card has stopped everything, the writer socket and slice included:
+
+1. It reads the mount table and requires the mount IDs, device and file system type that
+   `G1` measured, and the UUID on the device. A mount on top of the directory, inside it, or
+   of the same device elsewhere refuses. The owner login can make such a mount through FUSE.
+2. It unmounts the quota view and then the volume, without force, without a lazy unmount
+   and without following a link. If either is busy, the card stops.
+3. It opens the loop device exclusively. That fails while the file system is alive
+   anywhere, also as a private copy in another mount namespace or behind an open file,
+   where step 2 sees nothing.
+4. In a mount namespace of its own, it mounts the volume below a root-only directory with
+   `nosuid`, `nodev` and `noexec`, makes the volume's top directory root-only, and compares
+   the expected directories: inode, owner, mode, no content, no access list or attribute. It
+   reports anything else without opening it and deletes nothing.
+5. It unmounts the volume and repeats step 3. The loop devices, the golden volume and the
+   network namespace stay as they were.
+
+A stop in steps 2 or 3 is a hold. Nothing of ours runs, but a process of the owner login can
+still write to the volume. The grant ends as after any failed card. Once that process has
+ended, `S6-10-stop-recovery`, which carries the same block, finishes the work with its own
+approval. A hostile program can keep up this hold for as long as it runs. A finding in step 4
+also fails the card, with the volume already detached.
+
+**After `G2` the test volume and its quota view are detached.** Mount IDs change when they
+are mounted again. So a later grant that pins them needs `S6-05-reattach`, with its own
+approval, before that grant's plan is reviewed: one more approval than the options memo
+counts.
+
+The block may name the directory only because the schema pins the block's SHA-256 and the two
+cards that may carry it. The runner checks this again. No test mounts anything: that the
+exclusive open sees a hidden copy follows from how Linux documents it and is **unverified on
+real hardware**. It should be shown once in a throwaway VM before `G2` is approved.
