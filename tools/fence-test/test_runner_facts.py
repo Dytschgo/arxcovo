@@ -27,6 +27,8 @@ class Facts(unittest.TestCase):
         def urlopen(req, timeout):
             self.asked.append((req.get_method(), req.full_url))
             got = status(req.full_url)
+            if isinstance(got, Exception):
+                raise got
             if got != 200:
                 raise X.urllib.request.HTTPError(req.full_url, got, T.H, None, None)
             return T.fake(status=200)()
@@ -64,6 +66,9 @@ class Facts(unittest.TestCase):
         self.assertEqual((code, re.findall('not served: (.*)', log)), (1, ['mingw-w64-ucrt-x86_64-libslirp-4.9.7-2-any.pkg.tar.zst']))
         seen = set()
         self.assertEqual(self.go(status=lambda url: 200 if url in seen else seen.add(url) or 503)[0], 0)
+        for error in (X.http.client.BadStatusLine('x'), ConnectionResetError()):
+            seen.clear()
+            self.assertEqual(self.go(status=lambda url: 200 if url in seen else seen.add(url) or error)[0], 0)
 
     def test_it_runs_only_where_the_filter_readback_does(self):
         for env in ({}, TP.Guards.ENV, T.Guards.MAIN, {**TR.ENV, 'RUNNER_ENVIRONMENT': 'self-hosted'}):
@@ -90,6 +95,16 @@ class Facts(unittest.TestCase):
                 mock.patch.object(fence.shutil, 'which', lambda t: t):
             self.assertRaisesRegex(F.Refused, r'\(owner data folder\)', R.P.preconditions, {'RUNNER_TEMP': tmp}, 'trial')
             self.assertRaisesRegex(F.Refused, r'\(owner data folder\)', R.guard, TR.ENV)
+
+    def test_the_probe_names_only_the_temp_folder_when_that_is_a_file(self):
+        real = fence.os.stat
+
+        def stat(p, *a, **k):  # below a file: as Linux answers; Windows says not found
+            if str(p).startswith(__file__) and str(p) != __file__:
+                raise NotADirectoryError(20, 'not a directory')
+            return real(p, *a, **k)
+        with mock.patch.object(fence.os, 'stat', stat), mock.patch.multiple(R.P, OWNER_DATA='none', elevated=lambda: True), mock.patch.object(fence.shutil, 'which', lambda t: t):
+            self.assertRaisesRegex(F.Refused, r'\(RUNNER_TEMP\)', R.P.preconditions, {'RUNNER_TEMP': __file__}, 'trial')
         self.assertEqual((fence.there('denied-not-there'), fence.there(Path(__file__))), (False, True))
 
 

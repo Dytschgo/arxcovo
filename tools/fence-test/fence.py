@@ -18,7 +18,7 @@ LISTENERS = ('H', '127.0.0.53', '127.0.0.54')  # bound once for S1-S3; probes co
 END = [float('inf')]  # the current phase's end on the one monotonic clock: main sets the run's, cleanup its reserve
 RETRIES, RETRY_WAIT = 5, 0.5  # raw-file reads and deletions, and the verdict write
 FETCHES, FETCH_WAIT = 4, 5  # tries per pinned download
-LOOKUPS = 3  # tries of the preflight's one UDP lookup before any capture; every other lookup gets one
+LOOKUPS = 3  # tries of the two UDP lookups that patient() makes; every other lookup gets one
 WORKFLOW = 'Dytschgo/arxcovo/.github/workflows/qemu-dns-fence.yml@refs/heads/main'
 OWNER_DATA = r'D:\ArxcovoData'  # only the owner's own machine has it
 
@@ -670,18 +670,25 @@ def resolver_adapter():
     return orig, r0, h, comps
 
 
-def resolver_answers(r0):
-    """R0 answers over UDP and over TCP. A UDP packet can get lost, so a missing answer is asked for again, with a new name;
-    a wrong answer or an error is not. TCP repeats lost packets itself and gets one try: the rest of a second connection
-    could reach the first capture without its SYN. After a retry a late answer gets time to arrive before that capture."""
+def patient(what, once):
+    """(whether once() was answered well, tries used). A UDP packet can get lost, so a missing answer (None) is asked for
+    again; a wrong answer or an error is final. Never used while a capture runs or for a lookup that is judged."""
     for i in range(1, LOOKUPS + 1):
-        got = heard(r0, secrets.token_hex(16) + '.' + F.ZONE, 'udp')
+        got = once()
         if got is not None:
             break
-        print('preflight: no answer from the resolver over UDP, try %d of %d' % (i, LOOKUPS), flush=True)
-    if got and i > 1:
+        print('no answer over UDP from the %s, try %d of %d' % (what, i, LOOKUPS), flush=True)
+    return got is True, i
+
+
+def resolver_answers(r0):
+    """R0 answers over UDP, with a new name for each try, and over TCP. TCP repeats lost packets itself and gets one try: the
+    rest of a second connection could reach the first capture without its SYN. After a retry a late answer gets time to
+    arrive before that capture."""
+    ok, tries = patient('resolver', lambda: heard(r0, secrets.token_hex(16) + '.' + F.ZONE, 'udp'))
+    if ok and tries > 1:
         pause(SETTLE)
-    return got is True and ask(r0, secrets.token_hex(16), 'tcp')
+    return ok and ask(r0, secrets.token_hex(16), 'tcp')
 
 
 def preflight(ctx, res, ledger):
@@ -848,7 +855,8 @@ def run(ctx, setup, records, res, ledger):
                 for lsym in LISTENERS if not res.ports else ():  # bound once and kept, so no rebind races TIME_WAIT
                     res.serve(ctx['ip'](lsym), lsym)
                     ip, up, tp = res.ports[lsym]  # the runner's own lookups must still work once DNS points here
-                    if not (lookup(ip, 'github.com', 'udp', up, True) and lookup(ip, 'github.com', 'tcp', tp, True)):
+                    # every capture is finished, and neither receipts nor counts see this name: a lost UDP answer is asked for again
+                    if not (patient('listener', lambda: heard(ip, 'github.com', 'udp', up, True))[0] and lookup(ip, 'github.com', 'tcp', tp, True)):
                         raise F.Refused('a listener does not forward ordinary lookups')
                 ctx['changed'] = True
                 set_dns([i for i, _ in ctx['saved']], [ctx['ip'](x) for x in s['dns']])
@@ -882,7 +890,8 @@ def cleanup(ctx, setup, res):
         except Exception:  # noqa: BLE001
             pass
     if setup['captures_stopped'] is not True and (ctx['cap'].active or ctx['cap'].filtered):
-        safe('captures_stopped', ctx['cap'].abort)
+        with contextlib.suppress(Exception):  # only to leave nothing running: the first result stands
+            ctx['cap'].abort()
     safe('raw_capture_searched', lambda: ctx['cap'].sweep() if ctx.get('cap') else True)
     safe('raw_capture_deleted', lambda: ctx['cap'].erase() if ctx.get('cap') else delete(ctx['capdir']))
     safe('listener_errors', lambda: res.errors == 0)

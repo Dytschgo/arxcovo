@@ -17,14 +17,14 @@ pinned kernel's three modules depend on nothing outside themselves, and that vir
 change, a preflight refuses with one fixed reason unless: R0 (the first resolver) is remote and its route leaves an up
 adapter that pktmon lists; port 53 and the Web lease port are free; R0 answers over UDP and TCP; one paused launch of
 the Web argv reports QEMU 11.1.3 in `prelaunch` with the pinned libslirp DLL (path and hash) loaded and exits cleanly
-(it does not check other DLLs or boot the guest); and a pktmon self-test is clean and shows both canaries. Only R0's UDP
-check is repeated: up to three tries, each missing answer logged, a wrong answer or an error final. After a retry the
-harness waits 12 seconds, so that a late answer does not reach the first capture. TCP is not repeated, because a
-leftover of the first connection could reach that capture without its start, and neither is any lookup during or after a
-capture. Before the first DNS change, each listener must also forward an ordinary lookup, over UDP and over TCP (a TCP
-client is forwarded over TCP), and get an untruncated answer with an address. Every pktmon setup command must exit 0
-with no stderr and readable output, and `pktmon filter list` must show only this run's filter. The result of the first
-`pktmon filter remove` is not judged; the filter list proves the state instead.
+(it does not check other DLLs or boot the guest); and a pktmon self-test is clean and shows both canaries. Two UDP
+checks are repeated when no answer comes: R0's, before the first capture, and each listener's forwarding check below,
+after the last one. They get up to three tries, each missing answer is logged, and a wrong answer or an error is final.
+After a retry of R0's check the harness waits 12 seconds, so that a late answer does not reach the first capture. No TCP
+check and no judged lookup is repeated. Before the first DNS change, each listener must also forward an ordinary lookup,
+over UDP and over TCP (a TCP client is forwarded over TCP), and get an untruncated answer with an address. Every pktmon
+setup command must exit 0 with no stderr and readable output, and `pktmon filter list` must show only this run's filter.
+The result of the first `pktmon filter remove` is not judged; the filter list proves the state instead.
 
 Then 21 boots (`fencelib.plan_boots`), 126 planned attempts: six per boot, UDP and TCP to 10.0.2.3, 10.0.2.2 and
 the direct target. The guest prints fixed markers once its applets, drivers and network are up; a missing one is a
@@ -73,8 +73,9 @@ file stays locked through every read at capture stop; and during cleanup the fil
 locked, so it cannot be listed. `fence.py` does not keep the file's path, so it never tries to read it directly, and
 later deletes it if the lock clears. The search then counts as incomplete, so this cannot produce PASS.
 
-A capture that does not stop keeps its port 53 filter and its files; the next start and cleanup try again to stop it. The
-raw files count as deleted only when the capture has stopped, the file of every tried start was seen and the folder is gone.
+A capture that does not stop keeps its port 53 filter and its files; the next start and cleanup try again to stop it.
+If it still cannot be stopped, the remaining S0 boots do not start QEMU, and the run ends before any DNS change. The raw
+files count as deleted only when the capture has stopped, the file of every tried start was seen and the folder is gone.
 
 INCONCLUSIVE therefore never means "no leak found". It never allows the relaxed host-DNS rule to ship, and it never
 allows a rerun without a new owner decision.

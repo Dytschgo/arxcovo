@@ -159,7 +159,7 @@ def preconditions(env, mode):
     if mode != 'leftovers':
         bad += [t for t in ('pktmon', 'powershell.exe') if not shutil.which(t)] + ([] if elevated() else ['elevation'])
         work = work_folder(env)
-        bad += ['trial folder'] if work and (there(work) or there(done(work))) else []
+        bad += ['trial folder'] if 'RUNNER_TEMP' not in bad and (there(work) or there(done(work))) else []
     if bad:
         raise F.Refused('refusing: precondition (%s)' % ','.join(bad))
 

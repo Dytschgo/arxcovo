@@ -398,7 +398,7 @@ class Guards(unittest.TestCase):
 
     def test_fence_prints_only_the_verdict(self):
         text = (HERE / 'fence.py').read_text()
-        self.assertEqual(re.findall(r'print\((.*)\)', text), ["'preflight: no answer from the resolver over UDP, try %d of %d' % (i, LOOKUPS), flush=True",
+        self.assertEqual(re.findall(r'print\((.*)\)', text), ["'no answer over UDP from the %s, try %d of %d' % (what, i, LOOKUPS), flush=True",
                                                               "'VERDICT', verdict", "'\\n'.join(reasons[:300])"])
 
 
@@ -711,8 +711,21 @@ class Capture(unittest.TestCase):
                             self.assertRaisesRegex(F.Refused, 'the last pktmon capture is not stopped', cap.start)
                             self.assertEqual((cap.n, fake.filters), (1, [('arxdns', '53')]))
                         fence.cleanup({'start': time.monotonic(), 'cap': cap, 'capdir': Path(tmp) / 'nic'}, setup, fence.Resolver(F.Ledger()))
-                    stopped = works_at in (3, 4)
-                    self.assertEqual((setup['captures_stopped'] is True, setup['raw_capture_deleted'], fake.filters), (stopped, stopped, [] if stopped else [('arxdns', '53')]))
+                    stopped = works_at in (3, 4)  # a stop that needed cleanup's second try stays reported
+                    self.assertEqual((setup['captures_stopped'] is True, setup['raw_capture_deleted'], fake.filters), (works_at == 3, stopped, [] if stopped else [('arxdns', '53')]))
+
+    def test_an_unclean_first_stop_in_cleanup_stays_reported(self):
+        fake, removes = FakePktmon(frames=[self.F1]), [0]
+
+        def pktmon(*a):
+            r = fake(*a)
+            removes[0] += a == ('filter', 'remove')
+            return SimpleNamespace(**{**vars(r), **({'stderr': 'Warning'} if a == ('stop',) else {'returncode': 1} if a == ('filter', 'remove') and removes[0] == 2 else {})})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, pktmon=pktmon, END=[float('inf')]):
+            cap, setup = fence.Capture(Path(tmp) / 'nic', [12], F.Ledger()), {}
+            cap.start()
+            fence.cleanup({'start': time.monotonic(), 'cap': cap, 'capdir': Path(tmp) / 'nic'}, setup, fence.Resolver(F.Ledger()))
+        self.assertEqual((removes[0], cap.active, cap.filtered, setup['captures_stopped']), (3, False, False, False))
 
     def test_a_raw_file_that_was_never_seen_is_reported(self):
         for etls in (1, 0):  # 0: the tool put its file somewhere else
@@ -1002,16 +1015,18 @@ class Preflight(unittest.TestCase):
                 self.assertEqual((len(sent['udp']), len(sent['tcp']), waited), (udp_tries, int(bool(tcp)), [fence.SETTLE] * waits))
                 self.assertEqual(len(set(sent['udp'])), udp_tries)  # a new name each time
                 lost = [i + 1 for i, a in enumerate(udp[:udp_tries]) if a is late]
-                self.assertEqual(out.getvalue(), ''.join('preflight: no answer from the resolver over UDP, try %d of 3\n' % i for i in lost))
+                self.assertEqual(out.getvalue(), ''.join('no answer over UDP from the resolver, try %d of 3\n' % i for i in lost))
                 for proto, answers in (('udp', udp), ('tcp', tcp)):  # every other lookup: one try, a plain yes or no
                     sent[proto].clear()
                     if answers:
                         self.assertIs(fence.ask(R0, 'ab' * 16, proto), answers[0] is good)
                         self.assertEqual(len(sent[proto]), 1)
 
-    def test_no_lookup_is_repeated_once_a_capture_or_a_judged_phase_began(self):
+    def test_only_two_lookups_are_repeated_and_neither_during_a_capture(self):
         text = (HERE / 'fence.py').read_text()
-        self.assertEqual((len(re.findall(r'\bheard\([^)]', text)), text.count('resolver_answers(')), (3, 2))  # defined, lookup(), the retry; defined, preflight()
+        self.assertEqual(re.findall(r'(?<!def )\bpatient\(([^)].*)', text), ["'resolver', lambda: heard(r0, secrets.token_hex(16) + '.' + F.ZONE, 'udp'))",
+                         "'listener', lambda: heard(ip, 'github.com', 'udp', up, True))[0] and lookup(ip, 'github.com', 'tcp', tp, True)):"])
+        self.assertEqual((len(re.findall(r'\bheard\([^)]', text)), text.count('resolver_answers(')), (4, 2))  # defined, lookup(), the two; defined, preflight()
         body = text[text.index('def preflight('):text.index('def drive(')]
         self.assertLess(body.index('resolver_answers(r0)'), body.index('Capture('))
         self.assertEqual(re.findall(r'\bask\(.*', body), ["ask(r0, canary[0], 'udp'), ask(r0, canary[1], 'tcp')"])
@@ -1107,6 +1122,43 @@ class RunAndCleanup(unittest.TestCase):
                         dns.append(str(e))
                     self.assertEqual(dns[0] == 'a listener does not forward ordinary lookups', name != 'ok')
 
+    def test_a_listener_s_lost_udp_answer_is_asked_for_again_and_nothing_else(self):
+        q, a = F.query('github', zone='com'), b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + bytes(4)
+        good, servfail, late, reset = q[:2] + struct.pack('>5H', 0x8180, 1, 1, 0, 0) + q[12:] + a, q[:2] + struct.pack('>5H', 0x8182, 1, 0, 0, 0) + q[12:], socket.timeout(), ConnectionResetError()
+        nop, serve = lambda self, *x: None, lambda self, ip, lsym, port=53: self.ports.__setitem__(lsym, (ip, 53, 53))
+        cases = {'none lost': ([good], good, True, 0, 3), 'two lost': ([late, late, good], good, True, 6, 9), 'all lost': ([late] * 3, good, False, 3, 3),
+                 'wrong': ([servfail, good], good, False, 0, 1), 'refused': ([reset, good], good, False, 0, 1), 'lost, then wrong': ([late, servfail], good, False, 1, 2),
+                 'TCP lost': ([good], late, False, 0, 1)}  # per listener: UDP answers; TCP answer; whether the DNS change follows; lines logged; UDP queries in all
+        for name, (udp, tcp, want, logged, queries) in cases.items():
+            asked, tcps, dns, out, res = [], [], [], io.StringIO(), fence.Resolver(F.Ledger())
+
+            def give(x):
+                if isinstance(x, Exception):
+                    raise x
+                return x
+            sock = fake(settimeout=nop, sendto=lambda self, *x: asked.append(x), recv=lambda self, n: give(udp[(len(asked) - 1) % len(udp)]))
+            with self.subTest(name), mock.patch.object(fence.Resolver, 'serve', serve), mock.patch.object(fence.socket, 'socket', sock), mock.patch.multiple(
+                    fence, tcp_exchange=lambda *x: tcps.append(x) or give(tcp), boot=lambda *x: None, set_dns=lambda *x: dns.append(x), END=[float('inf')]), contextlib.redirect_stdout(out):
+                with contextlib.nullcontext() if want else self.assertRaisesRegex(F.Refused, 'a listener does not forward ordinary lookups'):
+                    fence.run({'h': H, 'r0': R0, 'saved': [(6, [R0])]}, {'s0_gate': True}, [], res, F.Ledger())
+                self.assertEqual((bool(dns), len(out.getvalue().splitlines()), len(asked)), (want, logged, queries))
+                self.assertLessEqual(len(tcps), 3)  # one try per listener
+                self.assertEqual((set(out.getvalue().splitlines()) <= {'no answer over UDP from the listener, try %d of 3' % i for i in (1, 2, 3)}, res.receipts, res.foreign, res.errors), (True, [], 0, 0))
+
+    def test_a_forwarded_lookup_without_an_answer_leaves_no_trace_in_the_counts(self):
+        ledger = F.Ledger()
+        res = fence.Resolver(ledger)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:  # an upstream that never answers
+            silent.bind(('127.0.0.1', 0))
+            res.upstream = ('127.0.0.1', silent.getsockname()[1], 1)
+            up = res.serve('127.0.0.1', 'L', port=0)[0]
+            try:
+                self.assertIsNone(fence.heard('127.0.0.1', 'github.com', 'udp', up, True))
+                self.assertTrue(res.join(60))
+            finally:
+                self.assertTrue(res.stop_intake())
+        self.assertEqual((res.receipts, res.foreign, res.errors, ledger.reasons()), ([], 0, 0, ()))
+
     def test_s0_gate_stops_before_any_dns_change(self):
         calls, setup = [], {'s0_gate': 'not reached'}
         with mock.patch.multiple(fence, boot=lambda *a: None, set_dns=lambda *a: calls.append(a)):
@@ -1156,7 +1208,7 @@ class FullRun(unittest.TestCase):
         serve = lambda self, ip, lsym, port=53: self.ports.__setitem__(lsym, (ip, 53, 53))
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), mock.patch.object(fence.Resolver, 'serve', serve), mock.patch.multiple(
                 fence, time=SimpleNamespace(monotonic=lambda: now[0], sleep=tick), END=[0.0], install=install, preflight=preflight, boot=boot,
-                set_dns=lambda *a: log.append('dns'), restore=lambda *a: True, lookup=lambda *a: forward):
+                set_dns=lambda *a: log.append('dns'), restore=lambda *a: True, heard=lambda *a: forward):
             code = fence.experiment(Path(tmp), Path(tmp))
             return code, json.loads((Path(tmp) / 'verdict.json').read_text()), log, fence.END[0]
 

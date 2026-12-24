@@ -2,7 +2,7 @@
 every pinned file is still served, whether the harness reads this runner's resolver, route and adapter, and how many
 interfaces have DNS servers. It downloads nothing, changes nothing, sends no lookup and captures nothing.
 Only fixed strings, counts, public package names and letters that stand for addresses are printed."""
-import contextlib, os, sys, threading, time, urllib.request
+import contextlib, http.client, os, sys, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,7 +18,7 @@ TRIES, WAIT = 3, 2
 def served(url):
     """Whether a HEAD request for the pinned file is answered with 200, in a few tries."""
     for i in range(TRIES):
-        with contextlib.suppress(OSError):  # HTTP errors too
+        with contextlib.suppress(OSError, http.client.HTTPException):  # HTTP error codes too
             with urllib.request.urlopen(urllib.request.Request(url, method='HEAD'), timeout=30) as r:
                 return r.status == 200
         time.sleep(WAIT * (i < TRIES - 1))
