@@ -12,16 +12,20 @@ file, the temp folder exists, `pktmon`, `powershell.exe` and `zstd` are there, t
 exists (one that cannot be read counts as there) and no earlier run left its work folder.
 
 Setup tries each download up to four times, from its one pinned URL. A file that is gone, or whose bytes are not the
-pinned ones, ends the run; there is no other source. Setup checks every download's SHA-256, the recipe binding, that the pinned kernel's three modules depend on nothing
-outside themselves, and that virtio PCI is built in. Before any DNS change, a preflight refuses with one fixed reason
-unless: R0 (the first resolver) is remote and its route leaves an up adapter that pktmon lists; port 53 and the Web lease
-port are free; R0 answers over UDP and TCP; one paused launch of the Web argv reports QEMU 11.1.3 in `prelaunch`
-with the pinned libslirp DLL (path and hash) loaded and exits cleanly (it does not check other DLLs or boot the
-guest); and a pktmon self-test is clean and shows both canaries. Before the first DNS change, each listener must also
-forward an ordinary lookup, over UDP and over TCP (a TCP client is forwarded over TCP), and get an untruncated answer
-with an address. Every pktmon setup command must exit 0 with no stderr and readable output, and `pktmon filter list` must show only this
-run's filter. The result of the first `pktmon filter remove` is not judged, because no published source shows what it
-returns with no filters present; the filter list proves the state instead.
+pinned ones, ends the run; there is no other source. Setup checks every download's SHA-256, the recipe binding, that the
+pinned kernel's three modules depend on nothing outside themselves, and that virtio PCI is built in. Before any DNS
+change, a preflight refuses with one fixed reason unless: R0 (the first resolver) is remote and its route leaves an up
+adapter that pktmon lists; port 53 and the Web lease port are free; R0 answers over UDP and TCP; one paused launch of
+the Web argv reports QEMU 11.1.3 in `prelaunch` with the pinned libslirp DLL (path and hash) loaded and exits cleanly
+(it does not check other DLLs or boot the guest); and a pktmon self-test is clean and shows both canaries. Only R0's UDP
+check is repeated: up to three tries, each missing answer logged, a wrong answer or an error final. After a retry the
+harness waits 12 seconds, so that a late answer does not reach the first capture. TCP is not repeated, because a
+leftover of the first connection could reach that capture without its start, and neither is any lookup during or after a
+capture. Before the first DNS change, each listener must also forward an ordinary lookup, over UDP and over TCP (a TCP
+client is forwarded over TCP), and get an untruncated answer with an address. Every pktmon setup command must exit 0
+with no stderr and readable output, and `pktmon filter list` must show only this run's filter. The result of the first
+`pktmon filter remove` is not judged, because no published source shows what it returns with no filters present; the
+filter list proves the state instead.
 
 Then 21 boots (`fencelib.plan_boots`), 126 planned attempts: six per boot, UDP and TCP to 10.0.2.3, 10.0.2.2 and
 the direct target. The guest prints fixed markers once its applets, drivers and network are up; a missing one is a

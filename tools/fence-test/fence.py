@@ -18,6 +18,7 @@ LISTENERS = ('H', '127.0.0.53', '127.0.0.54')  # bound once for S1-S3; probes co
 END = [float('inf')]  # the current phase's end on the one monotonic clock: main sets the run's, cleanup its reserve
 RETRIES, RETRY_WAIT = 5, 0.5  # raw-file reads and deletions, and the verdict write
 FETCHES, FETCH_WAIT = 4, 5  # tries per pinned download
+LOOKUPS = 3  # tries of the preflight's one UDP lookup before any capture; every other lookup gets one
 WORKFLOW = 'Dytschgo/arxcovo/.github/workflows/qemu-dns-fence.yml@refs/heads/main'
 OWNER_DATA = r'D:\ArxcovoData'  # only the owner's own machine has it
 
@@ -280,9 +281,9 @@ def answered(a, name):
     return False
 
 
-def lookup(server, name, proto, port=53, need_answer=False):
+def heard(server, name, proto, port=53, need_answer=False):
     """One query for `name`; True when a well-formed answer for exactly that name comes back in time, and with
-    need_answer only when it also resolves (answered())."""
+    need_answer only when it also resolves (answered()). None when nothing came in time, False for anything else."""
     label, _, zone = name.partition('.')
     q = F.query(label, zone=zone)
     try:
@@ -293,9 +294,16 @@ def lookup(server, name, proto, port=53, need_answer=False):
                 a = u.recv(4096)
         else:
             a = tcp_exchange(server, port, q, left(3))
+    except socket.timeout:
+        return None
     except (OSError, struct.error):
         return False
     return a[:2] == q[:2] and F.dns_name(a, 1) == name and (not need_answer or answered(a, name))
+
+
+def lookup(*args):
+    """heard(), as a plain yes or no: one try, and no answer is a no."""
+    return heard(*args) is True
 
 
 def ask(server, nonce, proto, port=53):
@@ -662,6 +670,20 @@ def resolver_adapter():
     return orig, r0, h, comps
 
 
+def resolver_answers(r0):
+    """R0 answers over UDP and over TCP. A UDP packet can get lost, so a missing answer is asked for again, with a new name;
+    a wrong answer or an error is not. TCP repeats lost packets itself and gets one try: the rest of a second connection
+    could reach the first capture without its SYN. After a retry a late answer gets time to arrive before that capture."""
+    for i in range(1, LOOKUPS + 1):
+        got = heard(r0, secrets.token_hex(16) + '.' + F.ZONE, 'udp')
+        if got is not None:
+            break
+        print('preflight: no answer from the resolver over UDP, try %d of %d' % (i, LOOKUPS), flush=True)
+    if got and i > 1:
+        pause(SETTLE)
+    return got is True and ask(r0, secrets.token_hex(16), 'tcp')
+
+
 def preflight(ctx, res, ledger):
     """Everything the run depends on, before any DNS change. Each failure has one fixed reason."""
     orig, r0, h, comps = resolver_adapter()
@@ -673,7 +695,7 @@ def preflight(ctx, res, ledger):
                 s.bind((ip, port))
             except OSError:
                 need(False, 'port 53 or the Web lease port is not free')
-    need(ask(r0, secrets.token_hex(16), 'udp') and ask(r0, secrets.token_hex(16), 'tcp'), 'the resolver does not answer over UDP and TCP')
+    need(resolver_answers(r0), 'the resolver does not answer over UDP and TCP')
     d, c = ctx['work'] / 'preflight', {}  # one paused Web-argv launch: version, prelaunch state, the pinned libslirp loaded
     d.mkdir()
     (d / 'initrd').write_bytes(F.guest_image(ctx['busybox'], ctx['modules'], []))

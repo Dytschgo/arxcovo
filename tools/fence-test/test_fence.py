@@ -396,7 +396,8 @@ class Guards(unittest.TestCase):
 
     def test_fence_prints_only_the_verdict(self):
         text = (HERE / 'fence.py').read_text()
-        self.assertEqual(re.findall(r'print\((.*)\)', text), ["'VERDICT', verdict", "'\\n'.join(reasons[:300])"])
+        self.assertEqual(re.findall(r'print\((.*)\)', text), ["'preflight: no answer from the resolver over UDP, try %d of %d' % (i, LOOKUPS), flush=True",
+                                                              "'VERDICT', verdict", "'\\n'.join(reasons[:300])"])
 
 
 class Wire(unittest.TestCase):
@@ -964,7 +965,7 @@ class Preflight(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
                     fence, dns_servers=lambda: [R0], ps=lambda cmd: next(v for k, v in shell.items() if k in cmd), socket=sock, Qmp=q, Capture=cap,
                     pktmon=lambda *a: SimpleNamespace(**{'returncode': 0, 'stdout': listing, 'stderr': '', **bad}),
-                    ask=lambda s, n, p, port=53: asked.append((s, n, p)) is None, slirp_ok=lambda *a: True, pause=lambda s: None):
+                    ask=lambda s, n, p, port=53: asked.append((s, n, p)) is None, heard=lambda s, n, p: True, slirp_ok=lambda *a: True, pause=lambda s: None):
                 ctx, res = {'work': Path(tmp), 'busybox': b'', 'modules': {k: b'' for k in F.MODULES}, 'exe': 'q', 'fw': 'f', 'kernel': 'k', 'args': ARGS,
                             'capdir': Path(tmp) / 'nic'}, SimpleNamespace()
                 with self.assertRaises(F.Refused) if bad else contextlib.nullcontext():
@@ -972,6 +973,44 @@ class Preflight(unittest.TestCase):
         self.assertEqual(made['comps'], [7])  # the selected route's adapter, nothing else
         self.assertIn('user,id=arxnet0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:49152-10.0.2.15:443', made['argv'])
         self.assertEqual((ctx['r0'], ctx['h'], ctx['saved'], res.upstream), (R0, H, [(6, [R0])], (R0, 53, 53)))
+
+
+    def test_only_a_missing_udp_answer_is_asked_for_again(self):
+        late, reset, short = socket.timeout(), ConnectionResetError(), b'x'
+        good, wrong = lambda q: F.nxdomain(q), lambda q: F.nxdomain(F.query('ee' * 16))
+        cases = {'at once': ([good], [good], True, 1, 0), 'one lost': ([late, good], [good], True, 2, 1), 'two lost': ([late, late, good], [good], True, 3, 1),
+                 'all lost': ([late] * 9, [], False, 3, 0), 'wrong': ([wrong, good], [], False, 1, 0), 'too short': ([short, good], [], False, 1, 0),
+                 'refused': ([reset, good], [], False, 1, 0), 'lost, then wrong': ([late, wrong, good], [], False, 2, 0),
+                 'TCP lost': ([good], [late, good], False, 1, 0), 'TCP wrong': ([good], [wrong, good], False, 1, 0)}
+        for name, (udp, tcp, want, udp_tries, waits) in cases.items():
+            sent, waited, out = {'udp': [], 'tcp': []}, [], io.StringIO()
+
+            def reply(proto, q):
+                sent[proto].append(q)
+                a = {'udp': udp, 'tcp': tcp}[proto][len(sent[proto]) - 1]
+                if isinstance(a, Exception):
+                    raise a
+                return a if isinstance(a, bytes) else a(q)
+            sock = fake(settimeout=lambda self, t: None, sendto=lambda self, q, to: setattr(self, 'q', q), recv=lambda self, n: reply('udp', self.q))
+            with self.subTest(name), mock.patch.object(fence.socket, 'socket', sock), mock.patch.multiple(
+                    fence, tcp_exchange=lambda ip, port, q, secs: reply('tcp', q), pause=waited.append, END=[float('inf')]), contextlib.redirect_stdout(out):
+                self.assertIs(fence.resolver_answers(R0), want)
+                self.assertEqual((len(sent['udp']), len(sent['tcp']), waited), (udp_tries, int(bool(tcp)), [fence.SETTLE] * waits))
+                self.assertEqual(len(set(sent['udp'])), udp_tries)  # a new name each time
+                lost = [i + 1 for i, a in enumerate(udp[:udp_tries]) if a is late]
+                self.assertEqual(out.getvalue(), ''.join('preflight: no answer from the resolver over UDP, try %d of 3\n' % i for i in lost))
+                for proto, answers in (('udp', udp), ('tcp', tcp)):  # every other lookup: one try, a plain yes or no
+                    sent[proto].clear()
+                    if answers:
+                        self.assertIs(fence.ask(R0, 'ab' * 16, proto), answers[0] is good)
+                        self.assertEqual(len(sent[proto]), 1)
+
+    def test_no_lookup_is_repeated_once_a_capture_or_a_judged_phase_began(self):
+        text = (HERE / 'fence.py').read_text()
+        self.assertEqual((len(re.findall(r'\bheard\([^)]', text)), text.count('resolver_answers(')), (3, 2))  # defined, lookup(), the retry; defined, preflight()
+        body = text[text.index('def preflight('):text.index('def drive(')]
+        self.assertLess(body.index('resolver_answers(r0)'), body.index('Capture('))
+        self.assertEqual(re.findall(r'\bask\(.*', body), ["ask(r0, canary[0], 'udp'), ask(r0, canary[1], 'tcp')"])
 
 
 class RunAndCleanup(unittest.TestCase):
