@@ -329,7 +329,7 @@ install card enforces it on the host as well.
 | # | Rule | Enforced by | Test |
 | --- | --- | --- | --- |
 | 1 | Only nonce, boot and issue time are open | Schema, runtime, lint | `test_rule_1_…`, `test_next_refuses_a_card_text_the_plan_rules_forbid` |
-| 2 | No plan card names an owner-writable path; the test directory only inside `detach_test_volume` | Schema and runtime for paths written out in the text; lint also for the shell forms above | `test_rule_2_…`, `test_plan_schema.py`, `DetachTestVolumeTests` |
+| 2 | No plan card names an owner-writable path; the test directory only inside `detach_test_volume`, called with `strict` by `S6-10-close` and `S6-05-reattach` and with `report` by `S6-10-stop-recovery` | Schema and runtime for paths written out in the text; lint also for the shell forms above | `test_rule_2_…`, `test_plan_schema.py`, `DetachTestVolumeTests` |
 | 3 | Owner files only through `take_owner_file` | Lint for recovery cards; the install card is rendered with it | `test_rule_3_…`, `TakeOwnerFileTests` |
 | 4 | No owner file before `begin` | Lint for recovery cards | `test_rule_4_…` |
 | 5 | One placeholder, one value | Lint, for the relations the manifest declares | `test_rule_5_…` |

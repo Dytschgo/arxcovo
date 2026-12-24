@@ -70,6 +70,9 @@ WORKLOAD_CARDS = ("S6-08-handover", "S6-09", "S6-10-close", "S6-14-restore-timer
 OPEN_RECOVERY_CARDS = ("S6-10-stop-recovery", "S6-14-restore-timer-prestage")
 # What must be stopped and named by a card before it takes the directory back.
 TAKE_BACK_STOPS = ("arxcovo-writer-provision.socket", "arxcovo.slice", "populated 0")
+# How each card must call the block. With findings `strict` fails and `report` does not:
+# with `report` in a plan card the grant would go on after a finding.
+TAKE_BACK_MODES = {"S6-10-close": "strict", "S6-05-reattach": "strict", "S6-10-stop-recovery": "report"}
 # Rule 13. Cards that start or stop the services.
 SERVICE_CARDS = ("S6-10", "S6-10-close", "S6-10-stop-recovery")
 # Rule 14. The only card that runs before the volumes exist, and the two floors.
@@ -438,8 +441,11 @@ class CardSet:
                     or not re.fullmatch(re.escape(block) + r"(?: '[^' ]+'| \"\$[A-Za-z_]\w*\")+",
                                         text.code[calls[0]])):
                 text.fail("2", None, f"must call {block} once, at the top level, on a line of its own")
-            elif not checks or checks[0] > calls[0]:
-                text.fail("8", calls[0], "takes the test directory back before require_no_workload")
+            else:
+                if text.code[calls[0]].split(" ")[1] != f"'{TAKE_BACK_MODES[card]}'":
+                    text.fail("2", calls[0], f"must call {block} with '{TAKE_BACK_MODES[card]}'")
+                if not checks or checks[0] > calls[0]:
+                    text.fail("8", calls[0], "takes the test directory back before require_no_workload")
             reached = text.reached()
             seen = "\n".join(line for i, line in enumerate(text.code) if text.block[i] is None
                              and (text.owner[i] is None or text.owner[i] in reached))

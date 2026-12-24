@@ -44,8 +44,10 @@ TAKE = "take_owner_file /home/owner/step6/example.json /run/example/example.json
 WORKLOAD = "require_no_workload() {\n  systemctl list-units --state=running example.slice\n}\n"
 STOPS = ("systemctl stop arxcovo-writer-provision.socket arxcovo.slice\n"
          "grep -Fxq 'populated 0' /sys/fs/cgroup/arxcovo.slice/cgroup.events\n")
-DETACH = ("detach_test_volume '/dev/loop41' '7:41' '0a0b0c0d-0000-4000-8000-0000000000aa' '501' '500' "
-          "'claims=12:0:2001:2770' 'lost+found=11:0:0:700'\n")
+DETACH = {card: f"detach_test_volume '{mode}' '/dev/loop41' '7:41' "
+                "'0a0b0c0d-0000-4000-8000-0000000000aa' '501' '500' "
+                "'claims=12:0:2001:2770' 'lost+found=11:0:0:700'\n"
+          for card, mode in lint.TAKE_BACK_MODES.items()}
 
 
 def measure_functions():
@@ -68,7 +70,7 @@ def toy_card(card):
     if card in lint.WORKLOAD_CARDS:
         parts += [STOPS if card in schema.TAKE_BACK_CARDS else "", WORKLOAD, "require_no_workload\n"]
     if card in schema.TAKE_BACK_CARDS:
-        parts += [shared.framed("detach_test_volume"), DETACH]
+        parts += [shared.framed("detach_test_volume"), DETACH[card]]
     if card in lint.SERVICE_CARDS:
         parts += [shared.framed("require_not_enabled"), "systemctl stop arxd.service\n",
                   "require_not_enabled arxd.service\n"]
@@ -273,10 +275,16 @@ class RuleTests(LintCase):
     def test_rule_2_only_the_block_takes_the_test_directory_back(self):
         for card in schema.TAKE_BACK_CARDS:
             with self.subTest(card=card):
-                for new in ("", DETACH + DETACH, DETACH.replace("\n", " || true\n"), "if true; then\n  "
-                            + DETACH + "fi\n", "x=1; " + DETACH, "take() {\n  " + DETACH + "}\ntake\n",
-                            "detach_test_volume\n", DETACH.replace("\n", " &\n")):
-                    self.assert_fails("2", "must call detach_test_volume once", self.swap(card, DETACH, new))
+                call = DETACH[card]
+                for new in ("", call + call, call.replace("\n", " || true\n"), "if true; then\n  "
+                            + call + "fi\n", "x=1; " + call, "take() {\n  " + call + "}\ntake\n",
+                            "detach_test_volume\n", call.replace("\n", " &\n")):
+                    self.assert_fails("2", "must call detach_test_volume once", self.swap(card, call, new))
+                mode = f" '{lint.TAKE_BACK_MODES[card]}'"
+                other = " 'report'" if mode == " 'strict'" else " 'strict'"
+                for wrong in (other, "", ' "$mode"', " '-'"):
+                    self.assert_fails("2", f"must call detach_test_volume with{mode}",
+                                      self.swap(card, call, call.replace(mode, wrong)))
                 self.assert_fails("8", "before require_no_workload", self.swap(
                     card, "\nrequire_no_workload\n", "\nrequire_no_workload_later\n"))
                 for stop in lint.TAKE_BACK_STOPS:
@@ -284,7 +292,7 @@ class RuleTests(LintCase):
                         {card: cards[card].replace(stop, "other")}))
         for card in ("S6-10", "S6-05-rollback"):
             self.assert_fails("2", "may carry detach_test_volume",
-                              self.add(card, shared.framed("detach_test_volume") + DETACH))
+                              self.add(card, shared.framed("detach_test_volume") + DETACH["S6-10-close"]))
         for card in lint.OPEN_RECOVERY_CARDS:
             for line in ("umount /srv/test", "ls /srv/quota-view", 'x="/srv/test"'):
                 self.assert_fails("2", "may name the test directory", self.add(card, line + "\n"))
