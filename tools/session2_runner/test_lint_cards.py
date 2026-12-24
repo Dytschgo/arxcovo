@@ -243,6 +243,7 @@ class RuleTests(LintCase):
                 ("cat $'\\x2fhome/x'", "an escape inside"), ("cat $'\\057home/x'", "an escape inside"),
                 ("cat $(echo /srv)/test/x", "command output"), ("cat `echo /srv`/test/x", "command output"),
                 ("cd /srv && cat test/x", "cd only to / or a fixed path"), ("cd /\nls srv/test/x", "names /srv/test without"), ("cd /; ls run/user/1", "names /run/user without"),
+                ("cd /\ncat home/owner/x", "names /home without"),
                 ("(cd /srv; ls)", "cd only to / or a fixed path"), ("cd srv", "cd only to / or a fixed path"),
                 ('cd "$1"', "cd only to / or a fixed path"), ("cd", "cd only to / or a fixed path"),
                 ("if true; then pushd /srv; fi", "cd only to / or a fixed path"),

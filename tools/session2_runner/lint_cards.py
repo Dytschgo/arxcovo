@@ -404,7 +404,8 @@ class CardSet:
                 if any(schema.under(path, root) for root in writable):
                     text.fail("2", index, f"names {path} in pieces")
             for root in writable:  # after `cd /`, srv/test is /srv/test
-                if re.search(rf"(?<![\w/.$}}-]){re.escape(root[1:])}(?:/|\s|$)", bare) and "/" in root[1:]:
+                end = r"(?:/|\s|$)" if "/" in root[1:] else "/"  # `home` alone is a word
+                if re.search(rf"(?<![\w/.$}}-]){re.escape(root[1:])}{end}", bare):
                     text.fail("2", index, f"names {root} without its first slash")
             for match in _CD_RE.finditer(bare):
                 target = match.group(1) or ""
