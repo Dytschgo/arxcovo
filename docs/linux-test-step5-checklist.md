@@ -55,7 +55,7 @@ evidence.
 | V24 private LH-03 reservation | Done | [#881](https://github.com/Dytschgo/arxcovo/pull/881) | Nothing |
 | Step 3c-2 (B2) | Done | [#998](https://github.com/Dytschgo/arxcovo/pull/998) (`b11fed5ee`): `attest_accepted`, `owner_custody/service.rs` and the caller census in [`test_linux_owner_custody.py`](../tools/ci/authority-fence/test_linux_owner_custody.py). Separate Claude `claude-opus-5-5` high security review R2 and R3 PASS | Re-run the authority-fence suite and the caller census at the review commit (Section 4) |
 | Step 3d (actor proxies and server) | Done | [#1007](https://github.com/Dytschgo/arxcovo/pull/1007) (`f2799b610`): `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server, M1 `ActorCgroup::open` placement. Claude `claude-opus-5-5` high cross-family review R1, R2 and the merge-update PASS. The authenticated held-VM restart-media reopen landed afterwards in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012) (`cb138b26b`) | Step 5 confirms that #1007 and #1012 together meet the Step 3d acceptance requirement for authenticated, drained restart-media handles ([owner decision 2026-12-10](PROGRESS.md#owner-decisions-recorded-2026-12-10)); this refresh did not re-check it. Every installed-actor path remains **unverified on real hardware** |
-| Step 3e (stock-Arch producers) | Done in code, **Open: launch and publication gate** (the only open pre-Step-5 code gate) | [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) (`5420d70f4`): `StockAllocatorIssuer`, `StockGroupQuota` with the confined `GroupQuotaObserver` and the `ext4_mount` quota view exception, `StockTrimPolicy` with the narrow `/usr/bin/mount` and `/bin/mount` grammar, and `HostStorageProducers::stock()` and `stock_writer()` wiring. [`provisioning.rs`](../crates/arxd/src/vm/linux_storage/native/provisioning.rs) is blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7`, the exact approved blob. Claude `claude-opus-5-5` high R1 PASS | **Remaining for Step 5:** see [the only open code gate](#the-only-open-pre-step-5-code-gate) below. Review nits N1 to N4 go to Sentinel: see [the readiness runbook](sentinel-test-vm-readiness.md#effective-limits-data-mount-and-workload-separation). |
+| Step 3e (stock-Arch producers) | Done in code, **Open: launch and publication gate** (the only open pre-Step-5 code gate) | [#1008](https://github.com/Dytschgo/arxcovo/pull/1008) (`5420d70f4`): `StockAllocatorIssuer`, `StockGroupQuota` with the confined `GroupQuotaObserver` and the `ext4_mount` quota view exception, `StockTrimPolicy` with the narrow `/usr/bin/mount` and `/bin/mount` grammar, and `HostStorageProducers::stock()` and `stock_writer()` wiring. [`provisioning.rs`](../crates/arxd/src/vm/linux_storage/native/provisioning.rs) was blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7`, the exact approved blob, at `5420d70f4`; #1047 changed it later (see section 4). Claude `claude-opus-5-5` high R1 PASS | **Remaining for Step 5:** see [the only open code gate](#the-only-open-pre-step-5-code-gate) below. Review nits N1 to N4 go to Sentinel: see [the readiness runbook](sentinel-test-vm-readiness.md#effective-limits-data-mount-and-workload-separation). |
 | Step 4 operator documents | Done | [#1009](https://github.com/Dytschgo/arxcovo/pull/1009) (`e8fdd0cc6`, independent Codex `gpt-6.3-astra` high R1 FAIL then R2 PASS): [readiness runbook](sentinel-test-vm-readiness.md), [operator evidence](linux-test-operator-evidence.md), [path collector](../scripts/sentinel-installed-paths.py), and [ADR 0099](adr/0099-installing-owner-linux-test-custody.md) **Accepted** (Step 4) | Re-check these at the Step 5 commit. They carry no authority to run anything on Sentinel. |
 
 ### The only open pre-Step-5 code gate
@@ -223,11 +223,25 @@ in-process fixtures, so the real helpers, KVM and Sentinel paths remain
   | `native/scope.rs` | 175, 181, 192, 211 | `observe_live_scope` 175–212: `ScopeHook::capture`, the registered-source service sample, and the grant re-read and `at_return` check. |
   | `provisioning.rs` | 34, 82–91, before 383 | [Step 3e quota view exception](adr/0101-limited-root-service-handshake.md#step-3e-quota-view-exception-2026-12-12): `pub(super) mod mounts`, the single mount-info read with the pinned quota view, and the extracted `pub(super) fn mountinfo()`. Blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7`, the required post-3e blob. |
 
+  At `0f888f5c9` (2026-12-24) the frozen set differs from the base in 5 files (+218/−29).
+  The rows above still hold, except for the `provisioning.rs` row, which this table
+  replaces. Unchanged from the base: `fixtures.rs`, `owner_authority.rs` and, under `native/`, `child.rs`,
+  `endpoints.rs`, `tests.rs`, `transfer.rs`, `transfer/tests.rs` and
+  `transfer/tests/fixture.rs`. Changed or added since
+  `cb138b26b`:
+
+  | Changed file | Hunks (base line) | ADR 0101 exception row |
+  | --- | --- | --- |
+  | `native/installed.rs` | 208, 294 | [`O_PATH` exception, #1032](adr/0101-limited-root-service-handshake.md#pre-freeze-owner_custody-o_path-exception-pr-1032-2026-12-16), approved by the babysitter. **Owner confirmation is pending.** |
+  | `native/installed/tests.rs` | 232 | The regression test for #1032, in a second frozen file. **Owner confirmation is pending.** |
+  | `provisioning.rs` | 34; after 91 | Step 3e quota view exception, still as approved. |
+  | `provisioning.rs` | 82–87, 109–113, 390 | **No approved row.** [#1047](adr/0101-limited-root-service-handshake.md#unrecorded-provisioningrs-change-pr-1047-2026-12-17-owner-confirmation-pending) changed the file to blob `48b836429e261f6eb85895bd5b8088cbc60ed434` and removed the Step 3e `mountinfo()` helper. **Owner confirmation is pending, so this check is not a pass.** |
+
   Step 5 still has to verify, at its own commit, that no hunk falls outside these rows
   and that the stop-rule lines (for example `native/installed.rs:239–269` and the
-  credential checks at `provisioning.rs` base lines 354–366) are byte-identical; the
-  last hunks above touch base lines 211 in `scope.rs`, 109 in `installed.rs` and 160 in
-  `native.rs`. `owner_custody.rs` and the new `owner_custody/service.rs` are not frozen.
+  credential checks at `provisioning.rs` base lines 354–366) are byte-identical. At
+  `0f888f5c9` both are: the nearest hunks are at base lines 208 and 294 in `installed.rs`,
+  and at 109–113 and 390 in `provisioning.rs`. `owner_custody.rs` and the new `owner_custody/service.rs` are not frozen.
   Review them with B2.
 - [ ] Independent product/code review and a separate cross-family security review of
   B2, and the recorded helper and IPC security review of 3c-1.
