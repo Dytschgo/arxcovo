@@ -254,6 +254,7 @@ class WrapperTests(unittest.TestCase):
                 self.assertFalse(self.sudoers.exists())
                 # only the test build's own banner may come before the unlink
                 self.assertLess(gone_after, 2 + 1.5)
+                self.assertLess(time.monotonic() - started, 2 + 3)  # one wait, not one each
 
     def test_expired_wrapper_marks_before_the_grant_goes(self):
         import session2_runner as runner

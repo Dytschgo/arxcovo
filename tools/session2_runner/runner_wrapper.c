@@ -177,20 +177,21 @@ static void sha256_final(sha256_ctx *ctx, uint8_t out[32])
 
 static void on_alarm(int signum) { (void)signum; }
 
-/* One message, at most two seconds: a caller that does not read its pipe must
- * not hold up the wrapper. The timer repeats, so one that fires just before
- * write() starts cannot leave it waiting. */
+/* All messages together wait at most about two seconds: a caller that does not
+ * read its pipe must not hold up the wrapper. The timer repeats, so one that
+ * fires just before write() starts cannot leave it waiting. */
 static void say(const char *msg)
 {
+    static int unread = 0;
     const struct itimerval on = {{0, 100000}, {2, 0}}, off = {{0, 0}, {0, 0}};
     struct sigaction action;
     ssize_t rc;
     memset(&action, 0, sizeof(action));
     action.sa_handler = on_alarm; /* no SA_RESTART: write() returns EINTR */
-    if (sigaction(SIGALRM, &action, NULL) != 0 || setitimer(ITIMER_REAL, &on, NULL) != 0)
+    if (unread || sigaction(SIGALRM, &action, NULL) != 0 || setitimer(ITIMER_REAL, &on, NULL) != 0)
         return;
     rc = write(STDERR_FILENO, msg, strlen(msg));
-    (void)rc;
+    unread = rc < 0 && errno == EINTR;
     (void)setitimer(ITIMER_REAL, &off, NULL);
 }
 
