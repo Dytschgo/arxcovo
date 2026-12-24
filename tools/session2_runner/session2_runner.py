@@ -1536,7 +1536,7 @@ class Runner:
                 break
             ops.sleep(POLL_SECONDS)
         timed_out = rc != 0 and elapsed > card.max_runtime_seconds
-        if timed_out:  # the whole group, also when only the leader has ended
+        if rc != 0:  # past its limit or failed: nothing of the card may outlive the runner
             if stop_card(ops, inflight) == "gone" and handle.poll() is None:
                 ops.killpg(handle.pid, SIGKILL)  # our own unreaped child
             rc = handle.wait()

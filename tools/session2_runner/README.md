@@ -174,7 +174,8 @@ repository and of agent output.
 - A refusal, a non-zero exit, a change to `/etc/sudoers.d` or a runtime overrun
   aborts the session and revokes the grant. The only excused change is the
   removal of exactly the pinned `arxcovo-session2` entry once the expiry marker
-  exists (`sudoers_d_status` `session2_grant_revoked`). An overrun sends
+  exists (`sudoers_d_status` `session2_grant_revoked`). An overrun, or a failed card that leaves
+  a child in its group, sends
   `SIGTERM` to the verified process group, waits the full 5 s while any
   non-zombie member lives, then sends `SIGKILL`.
 - `next` and `revoke` absorb the signals a terminal can send, stop signals included. While
