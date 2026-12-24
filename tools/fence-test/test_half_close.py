@@ -85,6 +85,10 @@ class HalfClose(unittest.TestCase):
         self.assertEqual((code, log.count(': 10 answer;')), (0, 3), log)
         self.assertIn('RESULT NOT CONFIRMED: that needs at least 8 answers of 10 for A and at most 2 for B', log)
 
+    def test_only_c_waits_before_it_closes(self):
+        _, log, _ = self.go('answers', PAUSE=.5, TRIES=1)
+        self.assertEqual([(v, float(ms) >= 490) for v, ms in re.findall(r'  ([ABC]) try +1  answer +(\d+\.\d) ms', log)], [('A', False), ('B', False), ('C', True)], log)
+
     def test_every_other_end_is_named(self):
         for how, limit, want in (('closes', 2, 'closed'), ('resets', 2, 'reset'), ('silent', .2, 'timeout'), ('another', 2, 'another answer'), ('cut', 2, 'closed after part of an answer')):
             with self.subTest(how):
