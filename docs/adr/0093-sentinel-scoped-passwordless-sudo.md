@@ -218,7 +218,9 @@ interpreter line, executed by descriptor.
 4. **Recovery outside the grant.** `S6-10-stop-recovery`,
    `S6-14-restore-timer-prestage`, `S6-rollback-legacy`, the install card and the
    fallback `S6-session2-grant-revoke` card are never in the plan. Each remains
-   one Path A card.
+   one Path A card. *2026-12-24:* the
+   [combined undo card](0088-homelab-agent-sudo-via-secret-cards.md#amendment-2026-12-24-one-combined-undo-card)
+   is the one exception. It too is never in the plan.
 5. **Fail closed, fully audited.** Each card is rendered, independently reviewed
    and hash-pinned before the install card opens. A refusal, a non-zero exit, a
    runtime overrun, a change to `/etc/sudoers.d`, expiry or a reboot aborts the

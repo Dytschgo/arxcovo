@@ -1580,7 +1580,9 @@ legacy binary can still open the persistent state after a D2-2 service has run i
 established.
 
 Each root step keeps its own [Path A](0088-homelab-agent-sudo-via-secret-cards.md) one-use
-card with Dylan typing `Authorized`. The flow has not been run and is **unverified on real
+card with Dylan typing `Authorized`. *2026-12-24:* for the rollback, the
+[combined undo card](0088-homelab-agent-sudo-via-secret-cards.md#amendment-2026-12-24-one-combined-undo-card)
+is the one exception. The flow has not been run and is **unverified on real
 hardware**. Merging this record is not a card authorization.
 
 ###### D2-3 qualification record (2026-12-15)

@@ -141,6 +141,11 @@ one Path A card installs a separate, time-limited drop-in,
 cards one at a time. Everything outside
 [that workflow](#session-2-single-approval-workflow) still follows the rules above.
 
+**Exception for the undo (2026-12-24).** Under the
+[ADR 0088 amendment](adr/0088-homelab-agent-sudo-via-secret-cards.md#amendment-2026-12-24-one-combined-undo-card),
+one [combined undo card](#combined-undo-card) runs the recovery steps back to the old
+service without a person's look between them; that look stays required for every other card.
+
 **Path A runs only in Codex execution threads.** Claude Code's shell harness blocks
 the `rm -f` cleanup in the loader below, so root cards, including
 `S6-session2-grant-install` and every recovery card, run only in a Codex execution
@@ -1019,7 +1024,8 @@ its grant and this whole workflow are **unverified on real hardware**.
 6. **Any stop.** A refusal, a failed card, a runtime overrun, expiry or a reboot
    revokes the grant on its own. The audit names the `recovery_card`. Recovery
    cards are never in the plan: each one needs its own Path A card and its own
-   `Authorized`. If the runner cannot revoke, use the fallback
+   `Authorized`, except inside the [combined undo card](#combined-undo-card).
+   If the runner cannot revoke, use the fallback
    `S6-session2-grant-revoke` card (Path A).
 
 #### Mid-segment expiry recovery
@@ -1087,7 +1093,9 @@ or, in recovery, `S6-14-restore-timer-prestage` restores those recorded values. 
 private card set starts the hold later than `S6-05`, rows before the hold read "as
 recorded" and the prestage card has nothing to restore there. In the table, **Held**
 means stopped with the recorded values kept, and **every** named recovery card is its
-own independently authorized Path A card with its own `Authorized`.
+own independently authorized Path A card with its own `Authorized`. The one exception is a
+return to the old service with the [combined undo card](#combined-undo-card). It runs its
+steps in its own order, not in the order of this table.
 
 The `S6-14` teardown path applies only where TEST may have been activated. Its
 prerequisite is a **confirmed** TEST revocation, taken while the service still runs:
@@ -1116,7 +1124,7 @@ custody, keep the timer held and stop for Dylan.
 | `S6-14` record-move card | Withdrawal receipt kept; record in `/etc/arxcovo` or already in `<backup-dir>`; service stopped or started with TEST closed | Stage withdrawn | Held | A fresh `S6-14` record-move card for whatever it did not finish (move the record unless Dylan keeps TEST enabled, start with TEST closed, restore the prior boot-enable state); then `S6-14-restore-timer-prestage` |
 | After `S6-14`, before `S6-14-restore-timer` | Teardown complete; READY with TEST closed | Services running, TEST closed | Held | `S6-14-restore-timer-prestage` |
 | `S6-14-restore-timer` in flight | Teardown complete | Services running, TEST closed | Restored if the card finished; unknown if it was killed | Finished: none. Killed or failed: `S6-14-restore-timer-prestage` |
-| Return to the legacy release at any point | Per the row above | Per the row above | Held until restored | Confirmed TEST revocation first if activation was accepted; `S6-10-stop-recovery` if services run; `S6-rollback-legacy`; then `S6-14-restore-timer-prestage` |
+| Return to the legacy release, only until `S6-10` has begun | Per the row where it stopped | Per the row where it stopped | Held until restored | `S6-10-stop-recovery` first if `G2` stopped after the handover; then the [combined undo card](#combined-undo-card). Once `S6-10` has begun there is no prepared way back |
 
 ### Decision memo: package path and guest memory
 
@@ -1355,7 +1363,8 @@ interrupted. The reboot clears `/run`.
   --hash-alg=sha256 --block-size=4096`) and record it before rendering.
 - **Preconditions:** the legacy files are moved by
   [S6-03b](#s6-03b--back-up-and-relocate-the-legacy-files) and the reboot is done
-  (or a verified absent install); S6-02; D3.
+  (or a verified absent install); S6-02; D3; the
+  [combined undo card](#combined-undo-card) has passed its tests, audit and review.
 - **Outline:**
 
   ```sh
@@ -1388,8 +1397,44 @@ interrupted. The reboot clears `/run`.
   and drop-in digests equal the frozen commit; `arx-lookup` is locked with no
   sudo; `ActiveState` and `UnitFileState` before and after (target: inactive,
   disabled until S6-09); no second drop-in.
-- **Rollback:** `service uninstall` with the incoming binary, then the
-  [E10-Backup rollback](#inventory-backup-and-rollback-e10-backup).
+- **Rollback:** `S6-04-rollback`, then the
+  [E10-Backup rollback](#inventory-backup-and-rollback-e10-backup), both as parts of the
+  combined undo card below.
+
+**Why not `arxd service uninstall`.** If S6-04 is interrupted while the installer writes a
+unit file, a half-written file can remain. `service uninstall` then refuses and changes
+nothing. That refusal is intended
+([ADR 0014](adr/0014-unix-owner-lifecycle-corrections.md)). That the installer can leave such
+a file is a small product defect that fails closed ([roadmap](ROADMAP.md)).
+`S6-04-rollback` handles this case. It touches only files it can identify by digest, or as an
+exact beginning of our own file, and sets them aside. It is valid only before the first
+`arxd` start.
+
+**Open.** [ADR 0101](adr/0101-limited-root-service-handshake.md#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16)
+still requires an uninstall with the outgoing binary for every removal of a D2-2 generation.
+`S6-04-rollback` differs from that rule, and no exception is recorded. Settle this before the
+card is issued.
+
+#### Combined undo card
+
+Dylan accepted the design of this one card, "back to the old service", on 2026-12-24
+([ADR 0088 amendment](adr/0088-homelab-agent-sudo-via-secret-cards.md#amendment-2026-12-24-one-combined-undo-card)).
+No card is approved, and it does not exist yet. It is **unverified on real hardware**.
+
+- **Steps, in this order:** where their traces exist, `S6-06-rollback`,
+  `S6-14-restore-timer-prestage` and `S6-05-rollback`; then `S6-04-rollback`,
+  `S6-rollback-legacy` and `S6-04-old-service`. Each step keeps all its automatic checks.
+- **Start of the old service:** only if every recorded fingerprint matches. Otherwise the
+  card stops and starts nothing.
+- **New files** are set aside, never deleted.
+- **After an interruption** the same card can be run again. Each repeat is a new typed
+  approval.
+- **Limit:** it works only until the new program's setup has begun (card `S6-10`). After that
+  there is no prepared way back to the old release.
+- **Approvals:** 1 in most cases. 2 when the session stops in grant `G2` after the handover:
+  `S6-10-stop-recovery` stays a separate card, and a person reads its findings first.
+- **Before S6-04 is issued,** this card must pass its own tests, with an interruption after
+  every part, an independent audit and a Neon review of a redacted copy.
 
 ### S6-05 — Provision the TEST storage volume
 
@@ -2239,9 +2284,9 @@ through ordinary attempt reconciliation. See the
   claims listed; sudo cleared.
 - **Rollback:** restore the moved record, then repeat S6-12, which publishes a
   fresh stage with a new transaction ID and new deadlines (a withdrawn or spent preparation
-  is never put back). To return to
-  the legacy release, use the S6-04 rollback, with the usual matched-generation
-  order for the incoming release.
+  is never put back). There is no
+  prepared way back to the legacy release from here
+  ([limit](#combined-undo-card)).
 
 ## 5. Review items carried into the evidence
 
