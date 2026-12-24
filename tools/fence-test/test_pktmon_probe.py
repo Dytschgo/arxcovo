@@ -1,5 +1,6 @@
 """Offline tests of the pktmon trial: a stateful fake stands in for the tool, so no pktmon, admin or network."""
-import contextlib, io, os, random, re, struct, subprocess, tempfile, unittest
+import contextlib, io, os, random, re, struct, subprocess, sys, tempfile, unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -32,10 +33,10 @@ class Tool:
     change: {step: result fields}, always. fail: {call number: kind}, once: 'exit 1', 'timeout' and 'cancel' happen before the
     step takes effect, the same with ' late' after it; 'stderr' is exit 0 with a warning. stuck: stop never works.
     stale: a filter that remove leaves behind; sticky: remove says yes and removes nothing. portless: add takes the name only. layout: how a filter row is printed."""
-    def __init__(self, change=None, fail=None, etls=1, frames=None, stuck=False, stale=(), sticky=False, portless=False, layout='     %d %s\n'):
+    def __init__(self, change=None, fail=None, etls=1, frames=None, stuck=False, stale=(), sticky=False, portless=False, layout='     %d %s \n'):
         self.change, self.fail, self.etls, self.stuck, self.stale = change or {}, dict(fail or {}), etls, stuck, list(stale)
         self.frames = dns_frames() + dns_frames('private-name', 'contoso.internal', 5009) if frames is None else frames
-        self.port, self.layout, self.rows, self.running, self.astray = '' if portless else '    53', layout, list(stale), False, False
+        self.port, self.layout, self.rows, self.running, self.astray = '' if portless else '   53', layout, list(stale), False, False
         self.calls, self.captured_unfiltered, self.sticky = [], False, sticky
 
     def __call__(self, *args):
@@ -59,9 +60,9 @@ class Tool:
             self.rows, out = self.rows + [args[2] + self.port], 'Filter added.\n'
         elif step == 'filter list':
             rows = ''.join(self.layout % (i + 1, row) for i, row in enumerate(self.rows))
-            out = 'Packet Filters:\n' + ('     # Name    Port\n     - ----    ----\n' + rows if rows else '    None\n')
+            out = 'Packet Filters:\n' + ('     # Name   Port \n     - ----   ---- \n' + rows if rows else '    None\n')
         elif step == 'start':
-            self.captured_unfiltered |= self.rows != ['arxdns    53']
+            self.captured_unfiltered |= self.rows != ['arxdns   53']
             self.running, self.astray, out = True, not self.etls, START
             for i in range(self.etls):
                 (Path(args[args.index('--file-name') + 1]).parent / ('nic%d.etl' % i)).write_bytes(b'\0etl' + b''.join(self.frames) + b'\0' * i)
@@ -149,7 +150,7 @@ class Run(unittest.TestCase):
             finally:
                 self.log = printed.getvalue()
         self.assertEqual(self.log.splitlines(), out)
-        self.assertEqual(private(self.log), [])
+        self.assertEqual((private(self.log), self.log.isascii()), ([], True))  # the runner's console may not take more
         self.assertFalse(tool.captured_unfiltered)
         return code, self.log
 
@@ -161,10 +162,10 @@ class Run(unittest.TestCase):
                 'raw files deleted': not (self.work / 'nic').exists() and not tool.astray and not tool.running}
         for name, ok in true.items():
             self.assertTrue(ok or said[name] == 'NOT CONFIRMED', (name, log))
-        self.assertEqual(self.work.exists(), 'NOT CONFIRMED' in said.values(), log)
+        self.assertEqual((self.work.exists(), P.done(self.work).exists()), ('NOT CONFIRMED' in said.values(), 'NOT CONFIRMED' not in said.values()), log)
 
     def assertClean(self, tool, log):
-        self.assertEqual((tool.running, tool.rows, self.work.exists()), (False, [], False))
+        self.assertEqual((tool.running, tool.rows, self.work.exists(), P.done(self.work).exists()), (False, [], False, True))
         self.assertNotIn('NOT CONFIRMED', log)
 
     def leftovers(self, tool):
@@ -238,7 +239,7 @@ class Run(unittest.TestCase):
 
         def later(*a):
             seen.append(a[:2])
-            tool.port = '' if seen.count(('filter', 'add')) > 1 else '    53'
+            tool.port = '' if seen.count(('filter', 'add')) > 1 else '   53'
             return real(*a)
         code, log = self.go(tool, pktmon=later)
         self.assertEqual((code, tool.calls.count('filter list') > 1, 'start' in tool.calls), (1, True, False))
@@ -366,7 +367,30 @@ class Run(unittest.TestCase):
         code, log = self.leftovers(tool)
         self.assertEqual(code, 0)
         self.assertClean(tool, log)
-        self.assertEqual(self.leftovers(None), (0, 'no trial folder: the trial never started, or it confirmed its cleanup'))
+        self.assertEqual(self.leftovers(None), (0, 'nothing left behind: the trial confirmed its cleanup'))
+        P.done(self.work).rmdir()
+        self.assertEqual(self.leftovers(None), (2, 'nothing was started: there is no trial folder'))
+        with mock.patch.object(P.os, 'stat', side_effect=PermissionError):  # no answer is not a no
+            self.assertTrue(P.there(self.work))
+
+    def test_a_marker_that_cannot_be_turned_stays_armed(self):
+        with mock.patch.object(P.os, 'rename', side_effect=PermissionError):
+            code, log = self.go(Tool())
+        self.assertEqual((code, self.work.exists()), (1, True))
+        self.assertIn('raw files deleted          NOT CONFIRMED', log)
+
+    def test_undecodable_output_is_reported_and_cleaned_up_after(self):
+        for step in ('list', 'filter add', 'filter list', 'start', 'stop', 'etl2pcap'):
+            for field in ('stdout', 'stderr'):  # Python 3.12 on Windows returns None for text it cannot decode
+                with self.subTest(step=step, field=field):
+                    tool = Tool(change={step: {field: None}})
+                    code, log = self.go(tool)
+                    if (step, field) in (('filter add', 'stdout'), ('start', 'stdout')):  # the harness does not read these
+                        self.assertEqual(code, 0)
+                    else:
+                        self.assertIn('undecodable', log)
+                        self.assertEqual(code, 1)
+                    self.assertHonest(tool, log)
 
     def test_a_folder_that_is_already_there_stays_armed(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, pktmon=None):
@@ -403,20 +427,27 @@ class Guards(unittest.TestCase):
         def run(env, argv=('trial',), **patches):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), mock.patch.object(P.threading, 'excepthook', None), \
-                    mock.patch.object(P.Path, 'exists', lambda self: False), mock.patch.multiple(P, **patches):
+                    mock.patch.multiple(P, **{'preconditions': lambda env, mode: None, **patches}):
                 return P.main(list(argv), env), out.getvalue()
 
         def never(*a):
             self.fail('ran')
-        self.assertEqual(run({}, trial=never, leftovers=never)[0], 1)
-        self.assertEqual(run(self.ENV, trial=never), (1, 'refusing: this is not a disposable runner\n'))  # no RUNNER_TEMP
+        self.assertEqual(run({}, trial=never, leftovers=never)[0], 2)
 
         def boom(work, out):
             raise OSError(FOREIGN)
         with tempfile.TemporaryDirectory() as tmp:
             env = {**self.ENV, 'RUNNER_TEMP': tmp, 'GITHUB_STEP_SUMMARY': os.path.join(tmp, 's.md')}
-            self.assertEqual(run(env, ('other',), trial=never, leftovers=never)[0], 1)
-            self.assertEqual(run(env, trial=boom), (1, 'error OSError\n'))
+            for argv in ((), ('other',), ('trial', 'trial')):
+                self.assertEqual(run(env, argv, trial=never, leftovers=never), (2, 'refusing: unknown mode\nnothing was started\n'))
+            self.assertEqual(run(env, ('guard',), trial=never, leftovers=never), (0, RealEntry.PASSED))
+            self.assertEqual(run(env, trial=boom), (2, 'error OSError\nnothing was started\n'))
+            work = P.work_folder(env)
+            for folder, said in ((work, 'a trial has begun; this step did not clean up after it'), (P.done(work), 'the trial confirmed its cleanup')):
+                folder.mkdir()  # a refused cleanup step says what it sees and touches nothing
+                self.assertEqual(run({**env, 'GITHUB_REF': 'x'}, ('leftovers',), leftovers=never),
+                                 (1, 'refusing: not the reviewed GitHub-hosted dispatch (GITHUB_REF)\n%s\n' % said))
+                folder.rmdir()
             self.assertEqual(run(env, trial=lambda work, out: out.append('a line') or 0), (0, ''))
             self.assertEqual(Path(env['GITHUB_STEP_SUMMARY']).read_text(), '```text\na line\n```\n')
 
@@ -444,8 +475,122 @@ class Guards(unittest.TestCase):
 
     def test_the_probe_reaches_no_qemu_dns_or_verdict_code(self):
         text = (T.HERE / 'pktmon_probe.py').read_text()
-        self.assertNotRegex(text, r'set_dns|restore\(|Resolver|Qmp|install\(|preflight\(|evaluate|write_verdict|publish|experiment\(|subprocess\.|urllib|powershell')
-        self.assertEqual(re.findall(r'print\((.*)\)', text), ['line, flush=True', "'      | ' + m, flush=True", "str(e) if isinstance(e, F.Refused) else 'error ' + type(e).__name__"])
+        self.assertNotRegex(text, r'set_dns|restore\(|Resolver|Qmp|install\(|preflight\(|evaluate|write_verdict|publish|experiment\(|subprocess\.|urllib|fence\.ps\(')
+        self.assertEqual(re.findall(r'print\((.*)\)', text), ['line, flush=True', "'      | ' + m, flush=True", "'every guard and precondition passed; ' + NOTHING",
+                                                              "str(e) if isinstance(e, F.Refused) else 'error ' + type(e).__name__",
+                                                              'LEFT if left else CONFIRMED if confirmed else NOTHING'])
+
+
+HOSTED = os.name == 'nt' and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+# The runner supplies these itself; on a hosted Windows runner the tests below never set them, except to make one wrong.
+RUNNERS_OWN = ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'RUNNER_OS', 'USERNAME', 'ImageOS', 'GITHUB_REPOSITORY')
+
+
+class RealEntry(unittest.TestCase):
+    """The guards of both programs as child processes with the machine's own environment. Only what an ordinary CI run lacks is
+    set: event, actor, ref, SHA, attempt, workflow file and marker. The probe runs in its `guard` mode, which stops after
+    the checks. fence.main() gets no output argument, so once its checks pass it ends on sys.argv[1], before its first
+    mkdir, and its experiment() is taken out as well. Elsewhere than on a hosted runner the runner's own values are set too."""
+    PROBE = [str(T.HERE / 'pktmon_probe.py'), 'guard']
+    STUBBED = "import sys; sys.path.insert(0, %r); import %s; %s"
+    PASSED = 'every guard and precondition passed; nothing was started\n'
+    MACHINE = {'owner data folder', 'pktmon', 'powershell.exe', 'elevation'}  # what a machine that is no hosted runner may lack
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.tmp = tmp.name
+
+    def env(self, given, **change):
+        """This process's environment with `given`, then `change` (None removes a name). As Windows does, names are matched
+        without case, so none is there twice."""
+        given = {**{k: v for k, v in given.items() if not (HOSTED and k in RUNNERS_OWN)}, **({} if HOSTED else {'RUNNER_TEMP': self.tmp}), **change}
+        drop = {k.upper() for k in (*given, 'ARXCOVO_DNS_FENCE', 'REVIEWED_SHA', 'ARXCOVO_PKTMON_PROBE', 'PKTMON_PROBE_SHA', 'GITHUB_STEP_SUMMARY')}
+        return {**{k: v for k, v in os.environ.items() if k.upper() not in drop}, **{k: v for k, v in given.items() if v is not None}}
+
+    def children(self, cases):
+        """[(name, child result)] of (name, arguments, environment) cases, a few at a time."""
+        def one(case):
+            return case[0], subprocess.run([sys.executable, '-I', '-B', *case[1]], env=case[2], cwd=T.ROOT, capture_output=True, text=True, timeout=60)
+        with ThreadPoolExecutor(4) as pool:
+            return list(pool.map(one, cases))
+
+    def stub(self, module, code):
+        return ['-c', self.STUBBED % (str(T.HERE), module, code)]
+
+    def each_wrong(self, given, args):
+        return self.children([('%s %s' % (k, v), args, self.env(given, **{k: v})) for k in given for v in (None, 'other')])
+
+    def test_the_probe_accepts_this_machine_through_its_real_entry(self):
+        (_, r), = self.children([('real', self.PROBE, self.env(Guards.ENV))])
+        if HOSTED:
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, self.PASSED, ''))
+            return
+        refused = re.fullmatch(r'refusing: precondition \((.*)\)\nnothing was started\n', r.stdout)  # past guard() in any case
+        self.assertTrue(r.stdout == self.PASSED or refused and set(refused[1].split(',')) <= self.MACHINE, (r.stdout, r.stderr))
+
+    def test_each_wrong_variable_alone_is_named_by_the_probe(self):
+        named = {'GITHUB_SHA': 'PKTMON_PROBE_SHA', 'GITHUB_WORKFLOW_SHA': 'PKTMON_PROBE_SHA'}  # checked against each other
+        results = self.each_wrong(Guards.ENV, self.PROBE)
+        results += self.children([(k + ' set', self.PROBE, self.env(Guards.ENV, **{k: 'a' * 40})) for k in ('ARXCOVO_DNS_FENCE', 'REVIEWED_SHA')])
+        self.assertEqual(len(results), 2 * 16 + 2)
+        for name, r in results:
+            key = name.split()[0]
+            with self.subTest(name):
+                self.assertEqual((r.returncode, r.stderr), (2, ''))
+                self.assertRegex(r.stdout, r'\Arefusing: [^\n]* \(%s\)\nnothing was started\n\Z' % named.get(key, key))
+
+    def test_each_missing_precondition_alone_is_named_by_the_probe(self):
+        system = os.path.join(os.environ.get('SystemRoot', '/none'), 'System32')
+        marked = Path(self.tmp) / 'marked'
+        (marked / 'arx-pktmon-probe').mkdir(parents=True)
+        (Path(self.tmp) / 'done' / 'arx-pktmon-probe.done').mkdir(parents=True)
+        run = 'sys.exit(P.main(["guard"], P.os.environ))'
+        cases = [('RUNNER_TEMP', self.PROBE, dict(RUNNER_TEMP=None)), ('RUNNER_TEMP', self.PROBE, dict(RUNNER_TEMP=os.path.join(self.tmp, 'none'))),
+                 ('trial folder', self.PROBE, dict(RUNNER_TEMP=str(marked))), ('trial folder', self.PROBE, dict(RUNNER_TEMP=str(Path(self.tmp) / 'done'))),
+                 ('owner data folder', self.stub('pktmon_probe as P', 'P.OWNER_DATA = %r; ' % self.tmp + run), {}),  # these two a hosted runner
+                 ('elevation', self.stub('pktmon_probe as P', 'P.elevated = lambda: False; ' + run), {})]  # cannot really be in
+        if os.name == 'nt':
+            cases += [('powershell.exe', self.PROBE, dict(PATH=system)), ('pktmon', self.PROBE, dict(PATH=os.path.join(system, 'WindowsPowerShell', 'v1.0')))]
+        for name, r in self.children([(n, args, self.env(Guards.ENV, **change)) for n, args, change in cases]):
+            with self.subTest(name):
+                refused = re.match(r'refusing: precondition \((.*)\)\n', r.stdout)
+                self.assertTrue(refused, (r.stdout, r.stderr))
+                got = set(refused[1].split(','))
+                self.assertEqual(got if HOSTED else got - (self.MACHINE - {name}), {name})
+                self.assertEqual(r.returncode, 1 if name == 'trial folder' else 2)  # there, something had begun
+
+    def test_the_cleanup_step_is_not_kept_from_trying(self):
+        folder = Path(self.tmp) / 'cleanup'
+        (folder / 'arx-pktmon-probe').mkdir(parents=True)
+        check = 'P.elevated = lambda: False; P.OWNER_DATA = %r; P.preconditions(P.os.environ, "leftovers"); print("may try")' % os.path.join(self.tmp, 'none')
+        (_, r), = self.children([('no tools, not elevated', self.stub('pktmon_probe as P', check), self.env(Guards.ENV, PATH=self.tmp, RUNNER_TEMP=str(folder)))])
+        self.assertEqual((r.stdout, r.stderr), ('may try\n', ''))
+
+    def test_the_experiment_reads_the_same_environment_through_its_own_main(self):
+        main = self.stub('fence', 'fence.experiment = None; fence.main()')
+        last = lambda r: r.stderr.strip().splitlines()[-1:]
+        refusal = 'fencelib.Refused: refusing: not the reviewed GitHub-hosted dispatch (%s)'
+        disposable = 'fencelib.Refused: refusing: this is not a disposable runner'
+        (_, ok), (_, temp), (_, owner), (_, guard) = self.children([
+            ('real', main, self.env(T.Guards.ENV)), ('no temp', main, self.env(T.Guards.ENV, RUNNER_TEMP=None)),
+            ('owner data', self.stub('fence, pathlib', 'fence.experiment = None; fence.Path = lambda p: pathlib.Path(%r); fence.main()' % self.tmp), self.env(T.Guards.ENV)),
+            ('guard', self.stub('fence', 'fence.F.guard(fence.os.environ); print("accepted")'), self.env(T.Guards.ENV))])
+        self.assertEqual((guard.returncode, guard.stdout, guard.stderr), (0, 'accepted\n', ''))
+        self.assertIn(last(ok), [['IndexError: list index out of range']] + ([] if HOSTED else [[disposable]]))  # past every check, before any step
+        self.assertEqual((last(temp), last(owner)), ([disposable],) * 2)
+        results = self.each_wrong(T.Guards.ENV, main)
+        self.assertEqual(len(results), 2 * 14)
+        for name, r in results:
+            key = name.split()[0]
+            with self.subTest(name):
+                self.assertEqual((r.returncode, r.stdout, last(r)), (1, '', [refusal % ('REVIEWED_SHA' if 'SHA' in key else key)]))
+
+    def test_a_copied_environment_loses_the_case_on_windows(self):
+        """Why main() gets os.environ itself: the mistake that ended run 51601429993 before it began."""
+        (_, r), = self.children([('copy', self.stub('pktmon_probe as P', 'sys.exit(P.main(["guard"], dict(P.os.environ)))'), self.env(Guards.ENV))])
+        self.assertEqual('(ImageOS)' in r.stdout, os.name == 'nt', r.stdout)
 
 
 if __name__ == '__main__':

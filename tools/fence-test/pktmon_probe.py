@@ -4,8 +4,8 @@ Answers one question: does fence.py read the real tool's output? It starts no QE
 and says nothing about the DNS rule. The steps and parsers are fence.py's and fencelib.py's own: a recorder stands in
 for fence.pktmon, passes every call to the real one and keeps the result.
 Only fixed strings, counts, exit codes and mask()ed text are printed, in the log and the job summary."""
-import contextlib, os, re, shutil, struct, sys, threading, time
-from collections import Counter
+import contextlib, ctypes, os, re, shutil, struct, sys, threading, time
+from collections import ChainMap, Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +18,9 @@ LABEL, ZONE = 'example', 'com'  # example.com is reserved for documentation (RFC
 RUN, RESERVE = 4 * 60, 3 * 60  # seconds for the trial, then for its cleanup; the workflow step ends after 8 minutes
 WORKFLOW = 'Dytschgo/arxcovo/.github/workflows/pktmon-probe.yml@refs/heads/main'
 MAX_LINES, MAX_CHUNKS = 40, 40
+OWNER_DATA = r'D:\ArxcovoData'  # only the owner's own machine has it
+NOTHING, CONFIRMED = 'nothing was started', 'the trial confirmed its cleanup'
+LEFT = 'a trial has begun; this step did not clean up after it'
 
 # Words mask() may print: pktmon's own messages and ordinary error text. Words that adapters are named with (network,
 # adapter, ethernet, virtual, vendors) are left out on purpose; the headings that need them are whole lines below.
@@ -128,15 +131,56 @@ def pcapng_shape(b):
     return ', '.join(n + (' x%d' % k if k > 1 else '') for n, k in runs) or 'empty file'
 
 
+def there(p):
+    """Whether p exists; an answer Windows refuses to give counts as yes."""
+    try:
+        os.stat(p)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def done(work):
+    return work.with_name(work.name + '.done')
+
+
 def guard(env):
     """fencelib's guard with this workflow's own marker and SHA, plus its own workflow file and first attempt. The names
-    differ from the experiment's on purpose: fencelib.guard refuses this job's environment as it stands."""
-    F.guard({**env, 'ARXCOVO_DNS_FENCE': 'reviewed-dispatch-v1' if env.get('ARXCOVO_PKTMON_PROBE') == 'reviewed-probe-v1' else '',
-             'REVIEWED_SHA': env.get('PKTMON_PROBE_SHA', '')})
-    if 'ARXCOVO_DNS_FENCE' in env or 'REVIEWED_SHA' in env:
-        raise F.Refused('refusing: this is the experiment\'s environment')
-    if env.get('GITHUB_WORKFLOW_REF') != WORKFLOW or env.get('GITHUB_RUN_ATTEMPT') != '1':
-        raise F.Refused('refusing: not the first attempt of the pktmon trial workflow')
+    differ from the experiment's on purpose: fencelib.guard refuses this job's environment as it stands.
+    env is os.environ itself, never a copy: Windows ignores the case of names (ImageOS), and a plain dict does not."""
+    marker = 'reviewed-dispatch-v1' if env.get('ARXCOVO_PKTMON_PROBE') == 'reviewed-probe-v1' else ''
+    try:
+        F.guard(ChainMap({'ARXCOVO_DNS_FENCE': marker, 'REVIEWED_SHA': env.get('PKTMON_PROBE_SHA', '')}, env))
+    except F.Refused as e:  # a fixed text; name this workflow's own two variables
+        raise F.Refused(str(e).replace('ARXCOVO_DNS_FENCE', 'ARXCOVO_PKTMON_PROBE').replace('REVIEWED_SHA', 'PKTMON_PROBE_SHA')) from None
+    bad = [k for k in ('ARXCOVO_DNS_FENCE', 'REVIEWED_SHA') if k in env]
+    bad += [k for k, v in (('GITHUB_WORKFLOW_REF', WORKFLOW), ('GITHUB_RUN_ATTEMPT', '1')) if env.get(k) != v]
+    if bad:
+        raise F.Refused('refusing: not the first attempt of the pktmon trial workflow (%s)' % ','.join(bad))
+
+
+def elevated():
+    return os.name == 'nt' and bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def preconditions(env, mode):
+    """What this process needs from the machine, read only. The cleanup step needs only the first two: a missing tool must
+    not keep it from trying."""
+    temp = env.get('RUNNER_TEMP')
+    bad = [] if temp and Path(temp).is_dir() else ['RUNNER_TEMP']
+    bad += ['owner data folder'] if Path(OWNER_DATA).exists() else []
+    if mode != 'leftovers':
+        bad += [t for t in ('pktmon', 'powershell.exe') if not shutil.which(t)] + ([] if elevated() else ['elevation'])
+        work = work_folder(env)
+        bad += ['trial folder'] if work and (there(work) or there(done(work))) else []
+    if bad:
+        raise F.Refused('refusing: precondition (%s)' % ','.join(bad))
+
+
+def work_folder(env):
+    return Path(env['RUNNER_TEMP']) / 'arx-pktmon-probe' if env.get('RUNNER_TEMP') else None
 
 
 @contextlib.contextmanager
@@ -225,7 +269,7 @@ def clean_result(r):
     with swapped(fence, pktmon=lambda *a: r):
         try:
             fence.pktmon_ok('')
-        except F.Refused:
+        except Exception:  # noqa: BLE001 - Refused, or output that Python could not decode and returned as None
             return False
     return True
 
@@ -263,10 +307,11 @@ class Trial:
             self.refusals += why is not None
             word = ('not judged by the harness' if free else 'REFUSED (%s)' % why if why else 'refused before, replaced by a clean result' if c.replaced
                     else 'ACCEPTED' + (', text judged below' if c.step in ('list', 'stop', 'etl2pcap') else ''))
-            text = [] if ok and why is None else ['stdout: ' + m for m in mask(c.result.stdout)] + ['stderr: ' + m for m in mask(c.result.stderr)]
+            stdout, stderr = c.result.stdout, c.result.stderr  # None: Python could not decode it
+            text = [] if ok and why is None else ['stdout: ' + m for m in mask(stdout)] + ['stderr: ' + m for m in mask(stderr)]
             self.say('pktmon %-19s exit %d; stderr %s; stdout %d lines; %s' % (
-                c.step, int(c.result.returncode), 'not empty' if (c.result.stderr or '').strip() else 'empty',
-                len([x for x in (c.result.stdout or '').splitlines() if x.strip()]), word), *text)
+                c.step, int(c.result.returncode), 'undecodable' if stderr is None else 'not empty' if stderr.strip() else 'empty',
+                len([x for x in (stdout or '').splitlines() if x.strip()]), word + ('; stdout undecodable' if stdout is None else '')), *text)
 
     def begin(self):
         """fence.Capture.start(), tried again past a step the harness refused, unless Recorder.usable() says pktmon's own
@@ -357,7 +402,8 @@ class Trial:
 
     def cleanup(self):
         """Stop the capture, remove the filter, delete the raw files; each isolated. True only when the recorder has proof of
-        all three. The outer folder is the marker that arms the next workflow step, so it goes last and only on that proof."""
+        all three. The outer folder is the marker that arms the next workflow step, so it goes
+        last and only on that proof."""
         fence.END[0] = time.monotonic() + RESERVE
         rec, raw = self.rec, self.work / 'nic'
         for _ in range(2):
@@ -376,10 +422,9 @@ class Trial:
         rec.look()
         self.delete(raw)
         ok = {'capture stopped': not rec.running, 'filter removed': rec.filter == 'none',
-              'raw files deleted': not rec.running and all(rec.raw.values()) and not raw.exists()}
+              'raw files deleted': not rec.running and all(rec.raw.values()) and not there(raw)}
         if all(ok.values()):
-            self.delete(self.work)
-            ok['raw files deleted'] = not self.work.exists()
+            ok['raw files deleted'] = self.disarm()
         self.say('cleanup')
         self.tell(judged=False)
         for name, good in ok.items():
@@ -391,9 +436,19 @@ class Trial:
     def delete(folder):
         for _ in range(fence.RETRIES):
             shutil.rmtree(folder, ignore_errors=True)
-            if not folder.exists():
+            if not there(folder):
                 break
             time.sleep(fence.RETRY_WAIT)
+
+    def disarm(self):
+        """Turn the marker folder, empty by now, into the record of a confirmed cleanup: one rename, so there is always
+        exactly one of the two once a trial has begun, and neither only if none did."""
+        for _ in range(fence.RETRIES):
+            with contextlib.suppress(OSError):
+                os.rename(self.work, done(self.work))
+                return True
+            time.sleep(fence.RETRY_WAIT)
+        return False
 
 
 def trial(work, out):
@@ -423,9 +478,10 @@ def leftovers(work, out):
     """The always() step. The folder is there exactly when the trial was killed or lacked proof of its cleanup; then nothing
     is taken as known: a capture runs, the filter is present and the raw files are unseen until shown otherwise."""
     t = Trial(work, out)
-    if not work.exists():
-        t.say('no trial folder: the trial never started, or it confirmed its cleanup')
-        return 0
+    if not there(work):
+        confirmed = there(done(work))
+        t.say('nothing left behind: ' + CONFIRMED if confirmed else NOTHING + ': there is no trial folder')
+        return 0 if confirmed else 2
     t.cap = fence.Capture(work / 'nic', [], F.Ledger())
     t.cap.active = t.rec.running = True
     t.rec.filter, t.rec.raw = 'present', {work / 'nic': False}
@@ -434,16 +490,25 @@ def leftovers(work, out):
 
 
 def main(argv, env):
+    """Exit code 0: accepted and confirmed. 1: something was refused or is unconfirmed. 2: nothing was started.
+    Mode `guard` runs every check of `trial` and stops there."""
     threading.excepthook = lambda a: None  # e.g. undecodable output inside subprocess: never a traceback in the log
-    out = []
+    out, mode = [], argv[0] if len(argv) == 1 else None
     try:
         guard(env)
-        if Path(r'D:\ArxcovoData').exists() or not env.get('RUNNER_TEMP') or argv not in (['trial'], ['leftovers']):
-            raise F.Refused('refusing: this is not a disposable runner')
-        code = {'trial': trial, 'leftovers': leftovers}[argv[0]](Path(env['RUNNER_TEMP']) / 'arx-pktmon-probe', out)
+        if mode not in ('guard', 'trial', 'leftovers'):
+            raise F.Refused('refusing: unknown mode')
+        preconditions(env, mode)
+        if mode == 'guard':
+            print('every guard and precondition passed; ' + NOTHING)
+            return 0
+        code = (trial if mode == 'trial' else leftovers)(work_folder(env), out)
     except BaseException as e:  # noqa: BLE001 - a cancelled run too: the cleanup has already run
         print(str(e) if isinstance(e, F.Refused) else 'error ' + type(e).__name__)
-        code = 1
+        work = work_folder(env)  # only looked at: a refused step touches nothing
+        left, confirmed = work is not None and there(work), work is not None and there(done(work))
+        print(LEFT if left else CONFIRMED if confirmed else NOTHING)
+        code = 1 if left or confirmed else 2
     if out and env.get('GITHUB_STEP_SUMMARY'):
         with contextlib.suppress(OSError), open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
             f.write('```text\n' + '\n'.join(out) + '\n```\n')
@@ -451,4 +516,4 @@ def main(argv, env):
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:], dict(os.environ)))
+    sys.exit(main(sys.argv[1:], os.environ))
