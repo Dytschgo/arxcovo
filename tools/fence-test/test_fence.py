@@ -379,6 +379,13 @@ class Wire(unittest.TestCase):
         self.assertEqual(img, F.guest_image(b'bb', mods, att))
         self.assertTrue(img.startswith(b'070701') and b'TRAILER!!!' in img and b'0 udp 10.0.2.3\n1 tcp 10.0.2.2\n' in img)
 
+    def test_the_guest_makes_dev_null_before_its_background_queries(self):
+        lines = F.guest_image(b'BB', {m: b'KO' for m in F.MODULES}, []).split(b'#!/bin/busybox sh\n')[1].split(b'\n')
+        self.assertIn(b'mknod /dev/null c 1 3', lines)  # the shell opens it as stdin of every `&` job; without it no query is sent
+        made = lines.index(b'mknod /dev/null c 1 3')
+        self.assertLess(lines.index(b'/bin/busybox --install -s /bin'), made)
+        self.assertLess(made, min(i for i, line in enumerate(lines) if line.endswith(b'&') or b'>/dev/null' in line))
+
     def test_guest_stages_and_the_kernel_module_closure(self):
         stages = ['ARX-STAGE-applets', 'ARX-STAGE-drivers', 'ARX-STAGE-network', 'ARX-DONE']
         self.assertTrue(all(('echo ' + m).encode() in F.guest_image(b'', {k: b'' for k in F.MODULES}, []) for m in stages))
