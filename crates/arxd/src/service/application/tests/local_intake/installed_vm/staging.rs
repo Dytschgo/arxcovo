@@ -4,6 +4,7 @@
 //! turnover cannot act. (A stage exchanged after `ACK` is covered in `control.rs`.)
 #![forbid(unsafe_code)]
 
+use super::r2_edges::read_framed_control_request;
 use super::*;
 use crate::service::{
     linux_test_installed::{Preparation, PublicPreimage},
@@ -14,7 +15,7 @@ use crate::service::{
 pub(super) async fn run_staged<F, Fut>(
     dir: &Path,
     staged: bool,
-    lazy: Option<Arc<ControlledEffects>>,
+    lazy: Option<Arc<dyn InstalledTestEffects>>,
     drive: F,
 ) -> ExitCode
 where
@@ -238,6 +239,93 @@ async fn tracked_qualification_without_a_stage_refuses_before_spend() {
     assert_eq!(qualified, Outcome::Qualified);
     assert_eq!(preparation_rows(dir.path()), (1, 2));
     assert_eq!(fx.counters.qualifies.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_preparation_that_differs_from_one_live_witness_is_refused_before_spend() {
+    let dir = private_temp();
+    let fx = Arc::new(ControlledEffects::new(0xa4));
+    fx.track();
+    let (_selection, runtime) = super::drain_edges::open_direct(dir.path(), &fx);
+    let peer = runtime
+        .authenticate_control_peer(UID, GID, PRINCIPAL)
+        .unwrap();
+    let edits: [Option<fn(&mut Preparation)>; 8] = [
+        Some(|p| p.transaction_id[0] ^= 1),
+        Some(|p| p.deployment_id[0] ^= 1),
+        Some(|p| p.candidate_digest[0] ^= 1),
+        Some(|p| p.invocation_id[0] ^= 1),
+        Some(|p| p.boot_id[0] ^= 1),
+        Some(|p| p.deadline_utc_ms = i64::try_from(START_UTC_MS).unwrap()),
+        Some(|p| p.deadline_monotonic_ms = i64::try_from(START_MONO_MS).unwrap()),
+        None,
+    ];
+    for (field, edit) in edits.into_iter().enumerate() {
+        fx.state.lock().unwrap().preparation_edit = edit;
+        let outcome = runtime
+            .execute_control(&peer, ControlRequest::Qualify)
+            .await;
+        let (expected, spent) = if edit.is_some() {
+            (Outcome::Refused, (0, 0))
+        } else {
+            (Outcome::Qualified, (1, 2))
+        };
+        assert_eq!(outcome, expected, "field {field}");
+        assert_eq!(preparation_rows(dir.path()), spent, "field {field}");
+        let qualifies = fx.counters.qualifies.load(Ordering::SeqCst);
+        assert_eq!(qualifies, u64::from(edit.is_none()), "field {field}");
+    }
+}
+
+/// The private V24 reservation is not the public activation's business, but while one is
+/// outstanding no release may activate over it.
+#[tokio::test]
+async fn an_outstanding_private_reservation_refuses_activation() {
+    let dir = private_temp();
+    let fx = Arc::new(ControlledEffects::new(0xa4));
+    fx.track();
+    let (_selection, runtime) = super::drain_edges::open_direct(dir.path(), &fx);
+    let peer = || {
+        runtime
+            .authenticate_control_peer(UID, GID, PRINCIPAL)
+            .unwrap()
+    };
+    let qualified = runtime
+        .execute_control(&peer(), ControlRequest::Qualify)
+        .await;
+    assert_eq!(qualified, Outcome::Qualified);
+    let store = runtime.controller.compose_store();
+    store
+        .transact(|db| {
+            Ok(db.execute_batch(
+                "INSERT INTO linux_test_writer_v1
+                    VALUES(1,randomblob(32),randomblob(16),randomblob(32),7);
+                 INSERT INTO linux_test_qualification_v1
+                    (preparation,nonce,stage_digest,deployment,release_digest,candidate_digest,
+                     invocation,boot,selection_incarnation,deadline_utc_ms,deadline_monotonic_ms,
+                     operation,vm,activity,generation,disk_key,vars_key,claim_bytes,journal,scope,
+                     gid,anchor,baseline_objects,baseline_bytes,phase)
+                 VALUES(randomblob(16),randomblob(32),randomblob(32),randomblob(16),randomblob(32),
+                     randomblob(32),randomblob(16),randomblob(16),1,1,1,randomblob(16),
+                     randomblob(16),1,randomblob(16),randomblob(16),randomblob(16),1,
+                     randomblob(32),randomblob(16),2500,randomblob(16),1,0,'reserved')",
+            )?)
+        })
+        .unwrap();
+    fx.counters
+        .require_writer_snapshot
+        .store(true, Ordering::SeqCst);
+    for (nonce, expected) in [(0xa1, Outcome::Refused), (0xa2, Outcome::Active)] {
+        let request = read_framed_control_request(&fx.sign_activate(nonce, 600_000).0).await;
+        assert_eq!(runtime.execute_control(&peer(), request).await, expected);
+        store
+            .transact(|db| {
+                Ok(db.execute_batch(
+                    "UPDATE linux_test_qualification_v1 SET phase='cancelled',trigger='reopen'",
+                )?)
+            })
+            .unwrap();
+    }
 }
 
 /// P2: the preparation is spent durably before the producers run. A qualify that dies after

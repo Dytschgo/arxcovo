@@ -155,17 +155,24 @@ fn qualification_charge_is_private_and_preplan_rows_survive_reopen() -> Result<(
     store.transact(|db| {
         assert_eq!(outstanding(db)?, Some(record));
         verify_admitted(db, record, &input(42))?;
-        assert!(
-            verify_admitted(
-                db,
-                record,
-                &PreparationPin {
-                    stage: [19; 32],
-                    ..input(42)
-                }
-            )
-            .is_err()
-        );
+        let changes: [fn(&mut PreparationPin); 11] = [
+            |pin| pin.id = [19; 16],
+            |pin| pin.nonce = [19; 32],
+            |pin| pin.stage = [19; 32],
+            |pin| pin.deployment = [19; 16],
+            |pin| pin.release = [19; 32],
+            |pin| pin.candidate = [19; 32],
+            |pin| pin.invocation = [19; 16],
+            |pin| pin.boot = [19; 16],
+            |pin| pin.selection += 1,
+            |pin| pin.deadline_utc_ms += 1,
+            |pin| pin.deadline_monotonic_ms += 1,
+        ];
+        for (field, change) in changes.into_iter().enumerate() {
+            let mut pin = input(42);
+            change(&mut pin);
+            assert!(verify_admitted(db, record, &pin).is_err(), "field {field}");
+        }
         assert_eq!(disk_bytes(db)?, Some(12288));
         assert_eq!(
             vm::count(db, "SELECT count(*) FROM vm_instances WHERE state=0", [])?,
