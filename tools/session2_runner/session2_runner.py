@@ -11,9 +11,9 @@ it directly as root with `--timer-expire` or `--boot-cleanup`.
 line-by-line comparison of the owner-issued card against its root-owned review
 copy, `bash -n` and an unprivileged `--check`. Any refusal, failure, timeout,
 expiry or reboot revokes the whole grant. Recovery cards are never in the plan.
-After the card has exited and all of that is recorded, `next` copies the card's
-log, capped at 1 MiB, to its own stdout in one frame (`output_frame`; proposed,
-not approved: see the README).
+Once `next` has finished with the card and released the lock, it copies the
+card's log, capped at 1 MiB, to its own stdout in one frame (`output_frame`;
+proposed, not approved: see the README).
 
 Everything here is **unverified on real hardware**.
 """
@@ -234,7 +234,7 @@ def output_frame(card_id, log_name, result, status, log_bytes, data):
 
     Content goes out with status `complete` (the whole log, at most
     MAX_CARD_OUTPUT bytes) and `truncated_tail` (whole lines from the end of a
-    longer log); every other status relays nothing. `copied` counts the bytes
+    longer log); `read_card_log` gives no data with any other status. `copied` counts the bytes
     before stuffing; `sha256` is their digest when they are the whole log
     (`complete`), otherwise `-`. The consumer side is `card_output.py`."""
     digest = sha256_hex(data) if status == "complete" else "-"
@@ -693,8 +693,8 @@ class PosixOps:
 
     def spawn_card(self, path, log_path):
         """Start the card in its own session; while it runs its output goes to a
-        root-owned log, never to the caller's terminal, so a dropped caller
-        cannot stop it. The returned handle keeps `log_fd`, a read-only
+        root-owned log, never directly to the caller's terminal, so a dropped
+        caller cannot stop it. The returned handle keeps `log_fd`, a read-only
         descriptor of that same new file (checked by inode), for the copy."""
         directory, name = log_path.rsplit("/", 1)
         parent, leaf = self._parent(directory, self.trusted)
@@ -1117,18 +1117,20 @@ class Runner:
         finally:
             ops.release_lock(lock)
             ran, self._ran_card = self._ran_card, None
-            # every path after a launch that returned a settled result; if
-            # `_next_locked` raised, nothing is copied and the log stays in custody
+            # each return path after a launch, once `next` has finished with the
+            # card and released the lock; if `_next_locked` raised, nothing is
+            # copied and the log stays in custody
             if ran is not None and code is not None:
                 self.copy_card_output(ran, code)
 
     def copy_card_output(self, ran, code):
         """Copy the log of the card this `next` just ran to stdout, framed.
 
-        It runs after the card has exited and after the state, the audit and
-        any revocation are written and the lock is released, so nothing it
-        does (a closed, slow or vanished reader, a read error) can change the
-        recorded result, the queue or the grant. It never raises; the copy and
+        It starts only after `next` has finished with the card and released
+        the lock, and nothing in it changes the outcome `next` reached: it reads
+        /proc and the log descriptor and writes stdout and stderr, so the
+        recorded result, the audit, the queue and the grant are as `next` left
+        them, whatever the exit code. It catches its own errors; the copy and
         its one stderr note are each bounded in time. The log goes out whole
         (`complete`) or as a labelled tail of whole lines (`truncated_tail`);
         while a member of the card's process group lives it is not read at

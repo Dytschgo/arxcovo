@@ -1659,6 +1659,68 @@ class ConsumerCliTests(unittest.TestCase):
         self.assertEqual(consumer.main([]), 64)
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["next.out"])
 
+    def cli(self, *args):
+        with mock.patch.object(consumer.sys, "stderr", new=io.StringIO()) as err:
+            rc = consumer.main([str(arg) for arg in args])
+        return rc, err.getvalue()
+
+    def test_an_out_that_cannot_be_removed_is_named_and_must_not_be_used(self):
+        stream = self.tmp / "next.out"
+        out = self.tmp / "card.out"
+        out.mkdir()  # cannot be unlinked as a file
+        (out / "inside").write_bytes(b"x")
+        for data, status in ((self.frame(b"envelope\n")[:-3], "0"),  # refused copy
+                             (self.frame(b"envelope\n"), "0")):  # complete, but OUT is in the way
+            with self.subTest(complete=status and data.endswith(b"\n")):
+                stream.write_bytes(data)
+                rc, err = self.cli(stream, status, out)
+                self.assertEqual(rc, 1)
+                self.assertIn(f"{out} could not be removed", err)
+                self.assertIn("must not be used", err)
+                self.assertTrue(out.is_dir())
+                self.assertEqual([p.name for p in self.tmp.iterdir() if ".partial." in p.name],
+                                 [], "its own temporary file was left")
+
+    def test_a_temporary_name_this_run_did_not_create_survives_unchanged(self):
+        stream = self.tmp / "next.out"
+        out = self.tmp / "card.out"
+        partial = Path(f"{out}.partial.{os.getpid()}")
+        partial.write_bytes(b"not made by this run\n")
+        for data in (self.frame(b"envelope\n"), b"garbage\n"):
+            with self.subTest(complete=data != b"garbage\n"):
+                stream.write_bytes(data)
+                rc, err = self.cli(stream, "0", out)
+                self.assertEqual(rc, 1)
+                self.assertIn("card_output: refuse", err)
+                self.assertEqual(partial.read_bytes(), b"not made by this run\n")
+                self.assertFalse(out.exists())
+
+    def test_the_exit_status_must_be_ascii_digits(self):
+        stream = self.tmp / "next.out"
+        stream.write_bytes(self.frame(b"envelope\n"))
+        out = self.tmp / "card.out"
+        for status in ("\u0660", "\u00b2", "\uff10", "0\n", " 0", "+0", "0000", "-0"):
+            with self.subTest(status=status):
+                out.write_bytes(b"stale\n")
+                rc, err = self.cli(stream, status, out)
+                self.assertEqual(rc, 1)
+                self.assertIn("refuse exit_status", err)
+                self.assertFalse(out.exists())
+        self.assertEqual(self.cli(stream, "0", out)[0], 0)
+
+    @unittest.skipUnless(hasattr(os, "fchmod") and os.name == "posix", "POSIX modes")
+    def test_out_is_0600_whatever_the_umask(self):
+        stream = self.tmp / "next.out"
+        stream.write_bytes(self.frame(b"envelope\n"))
+        out = self.tmp / "card.out"
+        old = os.umask(0o277)
+        try:
+            rc, err = self.cli(stream, "0", out)
+        finally:
+            os.umask(old)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+
 
 class BundleTests(unittest.TestCase):
     def test_bundle_inlines_the_schema_and_runs_isolated(self):

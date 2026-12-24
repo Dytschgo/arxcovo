@@ -177,9 +177,10 @@ The deployed policy, runtime status and native Linux-hosts paths remain
 Status: Accepted by Dylan on 2026-12-21, relayed by oversight, for Step 6 Session 2
 only. The `service status` grant above is unchanged and remains a separate
 decision. Everything in this amendment is **unverified on real hardware**.
-The 2026-12-24 change to the **Dropped caller** item below, which copies a card's
-log to `next`'s standard output after the card has exited, is proposed, not
-approved: it is the owner's decision and has not been made.
+The 2026-12-24 changes to the **Dropped caller** item and the **Threat model**
+below, which let `next` copy a card's log to its standard output after the card
+has exited, are proposed, not approved: they are the owner's decision and have
+not been made.
 
 ### Decision
 
@@ -268,15 +269,17 @@ interpreter line, executed by descriptor.
   `next`, the timer or `revoke` finds the stale in-flight record, removes the
   grant, lets the card run to its limit, stops its verified group, records
   `aborted_mid_card` with the failed and recovery cards, and revokes.
-  *During the copy:* the card's result, the audit and any revocation are already
-  recorded and the lock is free. If `next` dies or its reader closes or stalls,
-  the card keeps its recorded result: a completed card counts as completed, the
-  grant (if still installed) stays for the following card, and the following
-  `next` moves on. The card's output is lost to the caller but stays in the
-  root-only log. The copy is framed so that only a complete copy from an exit
-  status of `0` counts as a hand-off value. A one-use hand-off value lost this way
-  cannot be produced again in this plan: stop with `revoke` and recover through
-  Path A.
+  *During the copy:* the copy starts only after `next` has finished with the
+  card and released the lock, and nothing in it changes the outcome `next`
+  reached: the recorded result, the audit, the queue and the grant are as `next`
+  left them. That outcome is told by `next`'s exit status and, when it was
+  written, the owner-readable summary line in `/var/log/arxcovo-session2/cards.log`
+  (the root-only `state.json` and `audit.jsonl` are the record), not by the copy.
+  If `next` dies or its reader closes or stalls during the copy, the output is
+  lost to the caller and stays in the root-only log; a one-use value lost this
+  way cannot be produced again in this plan, so stop with `revoke` and recover
+  through Path A. A hand-off value is usable only when `card_output.py` accepts
+  the copy and exits `0`.
 - **Continuation.** After a stop, a new plan may carry a validated
   `continuation` block: the earlier plan's digest, its audit digest, its full
   card list and the completed cards, which must be an exact prefix of it. The
@@ -320,9 +323,9 @@ only run the next reviewed card, after that card's own non-root `--check`. The
 worst case for a hostile process under the login is starting the next card
 earlier than the coordinator intended, or aborting the session. With the proposed,
 not approved output copy, the process that calls `next` also receives that card's
-output, up to 1 MiB, including host data and signed one-use envelopes; a hostile
-process that calls `next` first takes such a value, and the plan cannot issue it
-again. It cannot choose
+output, up to 1 MiB, which can hold host data and signed one-use envelopes; a
+hostile process that calls `next` first takes such a value, and the plan cannot
+issue it again. It cannot choose
 a card, change a reviewed line, add arguments, reuse a nonce, run past the TTL or
 survive a reboot. The trusted base is the root-owned runner, plan, review copies,
 `/usr/bin/python3`, `/usr/bin/bash` and sudo itself. The install card verifies

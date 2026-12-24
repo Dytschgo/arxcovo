@@ -8,7 +8,7 @@ made. See README.md, "Card output copy".
 `next` (session2_runner.py, root) writes, after the card, one frame:
 
     session2-output-begin card=.. log=.. result=.. status=.. log_bytes=.. copied=.. sha256=..
-    <the copied bytes, every line stuffed: a line starting with
+    <the copied bytes, relayed line by line: a line starting with
      `session2-output-` or `\\` gets one more `\\` in front>
     session2-output-end <the same fields>
 
@@ -19,9 +19,11 @@ write, whatever the card printed.
 
     card_output.py NEXT_STDOUT EXIT_STATUS OUT
 
-writes the card's whole output to OUT (replaced, mode 0600) and exits 0 only
-when EXIT_STATUS is 0 and the copy is complete; otherwise it removes OUT,
-prints the reason on stderr and exits 1 (64 for a usage error).
+writes the card's whole output to OUT (replaced; mode 0600 set on the
+descriptor where the OS has `fchmod`) and exits 0 when EXIT_STATUS is 0 and
+the copy is complete. Otherwise it prints the reason on stderr, tries to
+remove OUT, says so on stderr if it cannot, and exits 1 (64 for a usage
+error). A value is usable only when this exits 0.
 
 Everything here is **unverified on real hardware**.
 """
@@ -129,32 +131,42 @@ def complete_card_output(stdout, exit_status):
     return content
 
 
-def _remove(path):
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
+def _exit_status(text):
+    """The exit status as given by the shell: one to three ASCII digits."""
+    if not 1 <= len(text) <= 3 or any(char not in "0123456789" for char in text):
+        raise ValueError("exit_status")
+    return int(text)
+
+
+def _say(text):
+    print(f"card_output: {text}", file=sys.stderr)
 
 
 def main(argv=None):
+    """Exit 0 after writing the whole output to OUT; otherwise exit 1 (64 for
+    a usage error), say why, and try to remove OUT. A value is usable only
+    when this exits 0: if OUT cannot be removed, stderr names it and says it
+    must not be used. The temporary file is removed only if this run made it."""
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 3:
-        print("usage: card_output.py NEXT_STDOUT EXIT_STATUS OUT", file=sys.stderr)
+        _say("usage: card_output.py NEXT_STDOUT EXIT_STATUS OUT")
         return 64
     stdout_path, status_text, out = argv
     partial = f"{out}.partial.{os.getpid()}"
+    created = False
     try:
-        if not status_text.isdigit():
-            raise ValueError("exit_status")
+        status = _exit_status(status_text)
         with open(stdout_path, "rb") as handle:
             data = handle.read(MAX_STREAM + 1)
         if len(data) > MAX_STREAM:
             raise ValueError("stream_too_large")
-        content = complete_card_output(data, int(status_text))
+        content = complete_card_output(data, status)
         fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                     | getattr(os, "O_BINARY", 0),
-                     0o600)
+                     | getattr(os, "O_BINARY", 0), 0o600)  # an existing name is not ours
+        created = True
         try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)  # whatever the umask
             view, done = memoryview(content), 0
             while done < len(content):
                 done += os.write(fd, view[done:])
@@ -162,14 +174,21 @@ def main(argv=None):
         finally:
             os.close(fd)
         os.replace(partial, out)
+        created = False
         return 0
     except (ValueError, OSError) as exc:
-        for path in (partial, out):
+        _say(f"refuse {exc}")
+        if created:
             try:
-                _remove(path)
-            except OSError:
-                pass
-        print(f"card_output: refuse {exc}", file=sys.stderr)
+                os.unlink(partial)
+            except OSError as err:
+                _say(f"the temporary file {partial} could not be removed ({err}); do not use it")
+        try:
+            os.unlink(out)
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            _say(f"{out} could not be removed ({err}): it is still there and must not be used")
         return 1
 
 
