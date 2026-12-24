@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::service::linux_test_installed::peer::{
-    AUTH_PAYLOAD, AUTH_REPLY, AUTH_REQUEST, IssuerView, Latch, Revocation, Sender, VERB_GRANT,
-    auth_reply,
+    AUTH_PAYLOAD, AUTH_REPLY, AUTH_REQUEST, IssuerView, Latch, Revocation, Sender, VERB_CHILD,
+    VERB_GRANT, auth_reply,
     generation::{GenerationReader, GenerationWriter, Revoked, link_revocation},
     registered::{ChannelLink, LinkFacts, install_test_link},
     wire,
@@ -446,6 +446,17 @@ fn grant() -> [u8; AUTH_PAYLOAD] {
     p
 }
 
+/// A complete child binding, as the installed producer would answer verb 2. Protocol
+/// evidence only: no child, KVM file or proof stands behind it.
+fn child_reply() -> [u8; AUTH_PAYLOAD] {
+    let mut p = [0; AUTH_PAYLOAD];
+    p[..16].fill(0x21);
+    p[16..20].copy_from_slice(&12_u32.to_le_bytes());
+    p[20..28].copy_from_slice(&7_u64.to_le_bytes());
+    p[28..60].fill(0x66);
+    p
+}
+
 /// Both ends stay live through the entire exchange, including the final refusal.
 pub(crate) struct Channel {
     link: ChannelLink,
@@ -477,15 +488,21 @@ impl Channel {
     /// Single small records fit in the socketpair. Run the responder synchronously so
     /// setup, queuing and the exact cut must succeed before any negative assertion.
     fn exchange(&self, cut: Cut<'_>) -> std::io::Result<bool> {
-        let pending = self
-            .link
-            .begin(VERB_GRANT, [0; 16])
-            .expect("entered issuer view");
+        self.exchange_for(VERB_GRANT, cut)
+    }
+
+    fn exchange_for(&self, verb: u8, cut: Cut<'_>) -> std::io::Result<bool> {
+        let (arg, answer) = match verb {
+            VERB_CHILD => (ATTEMPT, child_reply()),
+            _ => ([0; 16], grant()),
+        };
+        let pending = self.link.begin(verb, arg).expect("entered issuer view");
         let armed = pending.arm(&self.authority, &self.request.0).unwrap();
         let mut wire = armed.wire();
         let mut request = [0; AUTH_REQUEST];
-        request[0] = VERB_GRANT;
+        request[0] = verb;
         request[1..17].fill(0x3c);
+        request[17..].copy_from_slice(&arg);
         wire.write_all(&request).unwrap();
 
         let mut service = &self.service;
@@ -493,7 +510,7 @@ impl Channel {
         service.read_exact(&mut asked).unwrap();
         assert_eq!(asked, request);
         let challenge = asked[1..17].try_into().unwrap();
-        let reply = auth_reply(VERB_GRANT, challenge, &grant());
+        let reply = auth_reply(verb, challenge, &answer);
         let mut received = [0; AUTH_REPLY];
         let first = if matches!(cut, Cut::Fragmented(_)) {
             40
@@ -504,7 +521,7 @@ impl Channel {
             .write_all(&reply[..first])
             .expect("responder queued reply");
         match cut {
-            Cut::None => {}
+            Cut::None | Cut::Received(_) => {}
             Cut::Revoke(link) => {
                 assert_eq!(link.revoke(), Revoked::Acknowledged);
             }
@@ -527,6 +544,9 @@ impl Channel {
         let offset = if first < AUTH_REPLY { first } else { 0 };
         wire.read_exact(&mut received[offset..])?;
         assert_eq!(received, reply);
+        if let Cut::Received(link) = cut {
+            assert_eq!(link.revoke(), Revoked::Acknowledged);
+        }
         let payload = received[25..].try_into().unwrap();
         Ok(armed.complete(&self.request.0, &payload).is_ok())
     }
@@ -536,6 +556,8 @@ impl Channel {
 enum Cut<'a> {
     None,
     Revoke(&'a TestLink),
+    /// Revoked after the whole reply was received and before it is returned.
+    Received(&'a TestLink),
     Queued(Instant),
     Fragmented(Instant),
 }
@@ -563,4 +585,65 @@ fn a_reply_queued_or_fragmented_past_the_cutoff_is_refused() {
         let error = channel.exchange(cut(cutoff)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
+}
+
+/// The refused exchange retired its channel, so its reply can bind no child, and neither
+/// can a later request of the same operation.
+fn no_child_bound(channel: &Channel) {
+    assert!(channel.link.begin(VERB_CHILD, ATTEMPT).is_err());
+}
+
+#[test]
+fn a_child_reply_received_across_a_revocation_is_refused_with_both_peers_live() {
+    type Revoking = for<'a> fn(&'a TestLink) -> Cut<'a>;
+    let queued: Revoking = |link| Cut::Revoke(link);
+    let received: Revoking = |link| Cut::Received(link);
+    for cut in [queued, received] {
+        let link = TestLink::new();
+        let _registered = install_test_link(link.clone());
+        let channel = Channel::opened(&link);
+        let op = link.operation(ATTEMPT, soon());
+        let _entered = op.enter().unwrap();
+        // The same reply on the same channel binds while the generation is live.
+        assert!(channel.exchange_for(VERB_CHILD, Cut::None).unwrap());
+        assert!(!channel.exchange_for(VERB_CHILD, cut(&link)).unwrap());
+        no_child_bound(&channel);
+    }
+}
+
+#[test]
+fn a_child_reply_queued_or_fragmented_past_the_cutoff_is_refused() {
+    let link = TestLink::new();
+    let _registered = install_test_link(link.clone());
+    for cut in [Cut::Queued, Cut::Fragmented] {
+        let channel = Channel::opened(&link);
+        let cutoff = Instant::now() + Duration::from_millis(300);
+        let op = link.operation(ATTEMPT, cutoff);
+        let _entered = op.enter().unwrap();
+        assert!(channel.exchange_for(VERB_CHILD, Cut::None).unwrap());
+        let error = channel.exchange_for(VERB_CHILD, cut(cutoff)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        no_child_bound(&channel);
+    }
+}
+
+#[test]
+fn a_child_request_waiting_for_the_channel_mutex_ends_at_the_cutoff() {
+    let link = TestLink::new();
+    let _registered = install_test_link(link.clone());
+    let channel = Channel::opened(&link);
+    let cutoff = Instant::now() + Duration::from_millis(100);
+    let op = link.operation(ATTEMPT, cutoff);
+    let _entered = op.enter().unwrap();
+    let pending = channel.link.begin(VERB_CHILD, ATTEMPT).unwrap();
+    // Another holder keeps the mutex: each slice waits on, the last one refuses.
+    let mut slices = 0;
+    while pending.wait().is_ok() {
+        slices += 1;
+        assert!(slices < 10_000, "the wait outlives its cutoff");
+    }
+    assert!(Instant::now() >= cutoff);
+    assert!(slices > 0, "it waited while the operation was live");
+    drop(pending);
+    no_child_bound(&channel);
 }

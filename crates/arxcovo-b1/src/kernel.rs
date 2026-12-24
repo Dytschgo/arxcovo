@@ -830,6 +830,40 @@ mod tests {
         (bus, manager)
     }
 
+    #[test]
+    fn each_of_the_four_namespaces_must_be_this_process_s_own() {
+        let open = |name: &str| {
+            fs::open(
+                format!("/proc/self/ns/{name}"),
+                OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap()
+        };
+        let fds = || NAMESPACES.map(open);
+        let own = fds().map(|fd| dev_ino(&fd).unwrap());
+        assert!(Live::namespaces_match(&fds(), &own));
+        assert!(own_namespaces(&own));
+        for (at, name) in NAMESPACES.iter().enumerate() {
+            // The supervisor claims another namespace here.
+            for claimed in [(own[at].0 + 1, own[at].1), (own[at].0, own[at].1 + 1)] {
+                let mut other = own;
+                other[at] = claimed;
+                assert!(!Live::namespaces_match(&fds(), &other), "{name}");
+                assert!(!own_namespaces(&other), "{name}");
+            }
+            // It sent a real namespace of another kind, with or without its true identity.
+            let kind = (at + 1) % NAMESPACES.len();
+            let mut sent = fds();
+            sent[at] = open(NAMESPACES[kind]);
+            assert!(!Live::namespaces_match(&sent, &own), "{name}");
+            let mut other = own;
+            other[at] = own[kind];
+            assert!(!Live::namespaces_match(&sent, &other), "{name}");
+        }
+        assert!(!Live::namespaces_match(&fds()[..3], &own));
+    }
+
     fn ok() -> Vec<u8> {
         [b"OK ", &[b'a'; 32][..], b"\r\n"].concat()
     }

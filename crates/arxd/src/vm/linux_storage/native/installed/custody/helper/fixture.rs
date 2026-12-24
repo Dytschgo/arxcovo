@@ -242,6 +242,7 @@ mod tests {
         },
     };
     use anyhow::Context as _;
+    use rustix::event::{PollFd, PollFlags, poll};
     use rustix::fs::{self, MemfdFlags, SealFlags};
     use sha2::{Digest, Sha256};
     use std::{
@@ -668,6 +669,125 @@ mod tests {
         ];
         for change in stale {
             send_cleanup_request(change, Effect::SyncFlatAbsence, 2)?;
+        }
+        Ok(())
+    }
+
+    /// Offers one raw cleanup frame to the worker loop and reports whether it reached the
+    /// native dispatch. `lease` is the lifetime of the activation the worker holds.
+    fn worker_dispatches(
+        lease: Duration,
+        frame: impl FnOnce(&wire::Qualification, Activation, u64) -> Result<Vec<u8>>,
+    ) -> Result<bool> {
+        let by = Instant::now() + Duration::from_secs(4);
+        let expires = effect_wire::deadline(Instant::now() + lease)?;
+        let active = cleanup_activation([1; 16], expires);
+        std::thread::scope(|threads| {
+            let (link, writer) = pair(CLEANUP_SCOPE, active);
+            let child = threads.spawn(move || {
+                let mut dispatched = 0;
+                let outcome = writer.serve(by, |work, _, _| {
+                    assert_eq!(work.effect, Effect::SyncFlatAbsence);
+                    dispatched += 1;
+                    Ok(Reply::Complete)
+                });
+                (dispatched, outcome)
+            });
+            connect(&link, active, by)?;
+            let packet = frame(&link.request, active, expires)?;
+            wire::send_rights(&link.socket, &packet, &[], by)?;
+            // The worker answers a dispatched frame and hangs up on a refused one.
+            let mut answer = [PollFd::new(&link.socket, PollFlags::IN)];
+            let left = by.saturating_duration_since(Instant::now());
+            assert_eq!(poll(&mut answer, Some(&left.try_into()?))?, 1);
+            drop(link);
+            let (dispatched, outcome) = child.join().unwrap();
+            if let Err(error) = outcome {
+                assert_eq!(dispatched, 0, "{error:#}");
+                assert_eq!(
+                    error.downcast_ref::<Denied>().map(|denied| &denied.0),
+                    Some(&UNCONFIRMED.0)
+                );
+                return Ok(false);
+            }
+            assert_eq!(dispatched, 1);
+            Ok(true)
+        })
+    }
+
+    #[test]
+    fn worker_loop_refuses_a_cleanup_frame_of_another_epoch_or_past_its_lease() -> Result<()> {
+        const EPOCH: std::ops::Range<usize> = 116..124;
+        const DEADLINE: std::ops::Range<usize> = 148..156;
+        let encode = |request: &wire::Qualification, activation, deadline| {
+            let live = cleanup_activation([1; 16], deadline);
+            let context = Context {
+                qualification: request,
+                activation,
+            };
+            context.encode(
+                &Record {
+                    operation: Effect::SyncFlatAbsence.opcode(),
+                    sequence: 2,
+                    deadline,
+                    body: cleanup_work(live, Effect::SyncFlatAbsence),
+                },
+                false,
+            )
+        };
+        let long = Duration::from_secs(4);
+        assert!(worker_dispatches(long, encode)?, "the unchanged frame");
+
+        // The encoder cannot produce another epoch for this predecessor, so the frame
+        // carries it as a stale or misdirected sender would.
+        for epoch in [1_i64, 3] {
+            assert!(
+                !worker_dispatches(long, |request, active, deadline| {
+                    let mut packet = encode(request, active, deadline)?;
+                    assert_eq!(packet[EPOCH], 2_i64.to_le_bytes());
+                    packet[EPOCH].copy_from_slice(&epoch.to_le_bytes());
+                    Ok(packet)
+                })?,
+                "epoch {epoch}"
+            );
+        }
+
+        // The fenced writer of the same epoch still holds its own ordinary lease.
+        assert!(
+            !worker_dispatches(long, |request, active, deadline| {
+                let fenced = active.cleanup.unwrap().predecessor;
+                encode(
+                    request,
+                    Activation {
+                        lease: fenced.lease,
+                        generation: fenced.generation,
+                        cleanup: None,
+                        ..active
+                    },
+                    deadline,
+                )
+            })?,
+            "the fenced predecessor"
+        );
+
+        // A frame deadline that is itself current cannot outlive the cleanup lease,
+        // neither before that lease ends nor after it.
+        let lease = Duration::from_millis(1_500);
+        for expired in [false, true] {
+            assert!(
+                !worker_dispatches(lease, |request, active, deadline| {
+                    let mut packet = encode(request, active, deadline)?;
+                    while expired && let Ok(left) = effect_wire::remaining(deadline) {
+                        // The lease end is the event under test, not another thread.
+                        std::thread::sleep(left);
+                    }
+                    let late = effect_wire::deadline(Instant::now() + Duration::from_secs(3))?;
+                    assert!(late > deadline);
+                    packet[DEADLINE].copy_from_slice(&late.to_le_bytes());
+                    Ok(packet)
+                })?,
+                "expired: {expired}"
+            );
         }
         Ok(())
     }

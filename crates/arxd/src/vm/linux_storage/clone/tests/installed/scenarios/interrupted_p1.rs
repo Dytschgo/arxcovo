@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod unknown_member;
+
 use super::*;
 use crate::{
-    store::vm::linux_test::{require_disposal_release, settle_released},
+    store::vm::{
+        VmStore,
+        linux_test::{require_disposal_release, settle_released},
+    },
     vm::linux_storage::{
         clone::writer::{REFUSED, load_claim, receipt},
         native::{
@@ -60,34 +65,22 @@ fn run_interruption(phase: PreparationPhase, removed: bool) {
     let seed = slot.join(PreparationLeaf::Seed.name());
     assert!(seed.is_file());
 
-    for (interrupt, expected_epoch) in [(Some(removed), None), (None, Some(epoch + 1))] {
+    for (attempt, expected_epoch) in [
+        (Attempt::ReplyLost { removed }, None),
+        (Attempt::Settles, Some(epoch + 1)),
+    ] {
         let journal = Journal {
             phase,
             now,
             confirmed: Cell::new(0),
         };
-        let worker_fixture = Arc::clone(&fixture);
-        let worker_paths = paths.clone();
-        run_interrupted_recovery(
+        recover(
             store,
-            &current,
+            (&current, &paths),
             &journal,
             allocation,
-            Arc::new(move |worker, active, by| {
-                let fixture = worker_fixture.lock().unwrap();
-                let enrollment = Enrollment {
-                    golden_pins,
-                    ..fixture.enrollment(&worker_paths)
-                };
-                let backend = fixture.custody(&enrollment, Some(allocation));
-                let writer = NativeWriter::from_fixture(backend.authority.lock()?, backend.pin)?;
-                let pin = fixture.held_lease.get().unwrap();
-                assert_eq!(
-                    (active.lease, active.generation),
-                    (pin.lease, pin.generation)
-                );
-                worker.serve_native_recovery(writer, &pin, FACTS, by, interrupt)
-            }),
+            &fixture,
+            attempt,
             expected_epoch,
         );
         let settled = expected_epoch.is_some();
@@ -123,6 +116,59 @@ fn run_interruption(phase: PreparationPhase, removed: bool) {
     }
     let fixture = fixture.lock().unwrap();
     assert_eq!(fixture.usage().unwrap().live_objects, 1);
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Attempt {
+    ReplyLost { removed: bool },
+    Refuses,
+    Settles,
+}
+
+/// One prior-boot start against the native writer over the fixture's real files.
+fn recover(
+    store: &VmStore,
+    (current, paths): (&Enrollment<'_>, &[PathBuf; 3]),
+    journal: &Journal,
+    allocation: Allocation,
+    fixture: &Arc<Mutex<Fixture>>,
+    attempt: Attempt,
+    expected_epoch: Option<i64>,
+) {
+    let golden_pins = current.golden_pins;
+    let worker_fixture = Arc::clone(fixture);
+    let worker_paths = paths.clone();
+    run_interrupted_recovery(
+        store,
+        current,
+        journal,
+        allocation,
+        Arc::new(move |worker, active, by| {
+            let fixture = worker_fixture.lock().unwrap();
+            let enrollment = Enrollment {
+                golden_pins,
+                ..fixture.enrollment(&worker_paths)
+            };
+            let backend = fixture.custody(&enrollment, Some(allocation));
+            let writer = NativeWriter::from_fixture(backend.authority.lock()?, backend.pin)?;
+            let pin = fixture.held_lease.get().unwrap();
+            assert_eq!(
+                (active.lease, active.generation),
+                (pin.lease, pin.generation)
+            );
+            let interrupt = match attempt {
+                Attempt::ReplyLost { removed } => Some(removed),
+                Attempt::Refuses | Attempt::Settles => None,
+            };
+            let outcome = worker.serve_native_recovery(writer, &pin, FACTS, by, interrupt);
+            if attempt == Attempt::Refuses {
+                assert!(outcome.is_err(), "the native writer ran every effect");
+                return Ok(());
+            }
+            outcome
+        }),
+        expected_epoch,
+    );
 }
 
 fn stage(case: &Case<'_>, phase: PreparationPhase) -> (Allocation, i64, PathBuf, i64) {
