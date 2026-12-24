@@ -13,6 +13,9 @@ use crate::{
 use ledger::{Reservation, StartOutcome};
 use sha2::{Digest, Sha256};
 
+mod stale_authority;
+mod turnover;
+
 const OBJECT: Id = [55; 16];
 const REMOVE: Effect = Effect::RemoveFlat { object: OBJECT };
 const PUBLISH: Effect = Effect::PublishFlat { object: OBJECT };
@@ -61,6 +64,9 @@ impl Clock for OpenClock {
 enum Cut {
     Sql(&'static str),
     Wire(Disconnect),
+    Bind(BindFault),
+    /// The responder of the numbered tracked launch dies after submission.
+    Unanswered(usize),
     MissingCustody,
     NoFault,
 }
@@ -154,8 +160,17 @@ impl Case {
         let golden = CatalogBinding::read_back(&ctrl, &installed, "ubuntu-test")?;
         cut.arm(&store)?;
         let complete = matches!(cut, Cut::NoFault);
-        if let Cut::Wire(fault) = cut {
-            manager.media.lock().unwrap().disconnect = Some(fault);
+        let launches = match cut {
+            Cut::Unanswered(launch) => launch,
+            _ if sent == 1 => 0,
+            _ if sent < 7 => 1,
+            _ => 2,
+        };
+        match cut {
+            Cut::Wire(fault) => manager.media.lock().unwrap().disconnect = Some(fault),
+            Cut::Bind(fault) => manager.hooks.turnover.set(Some(fault)),
+            Cut::Unanswered(launch) => manager.hooks.unanswered.set(Some(launch)),
+            Cut::Sql(_) | Cut::MissingCustody | Cut::NoFault => {}
         }
         let result = live_probe(&fixture, &manager, &store, &installed, golden);
         assert_eq!(
@@ -174,17 +189,9 @@ impl Case {
                 media.staged = false;
             }
         }
-        let sweeps = manager.sweeps.take();
-        assert_eq!(
-            sweeps.len(),
-            if sent == 1 {
-                0
-            } else if sent < 8 {
-                1
-            } else {
-                2
-            }
-        );
+        assert!(manager.hooks.turnover.take().is_none());
+        assert_eq!(manager.hooks.unanswered.get(), None);
+        assert_eq!(manager.sweeps.take().len(), launches);
         let record = store.read_only(|db| Ok(ledger::reservation(db, PREPARATION)?.unwrap()))?;
         let mut case = Self {
             dir,
@@ -335,13 +342,19 @@ impl Case {
         let terminal = matches!(self.state, State::Cancelled | State::Disposed);
         let allowed = matches!(after, State::Cancelled | State::Disposed);
         let before = store.read_only(|db| ledger::start_attempt(db, PREPARATION))?;
-        let expected_sweep = if compatible && !terminal {
+        // Evidence of helpers only counts on the boot that ran them. A launch
+        // whose outcome is unknown bars every later one on its own boot.
+        let boot = self.fixture.enrollment.boot;
+        let ours = before.filter(|(attempt, _)| attempt.boot == boot);
+        let unanswered = matches!(ours, Some((_, StartOutcome::Pending)));
+        let expected_sweep = if compatible && !terminal && !unanswered {
             let predecessor = if matches!(self.state, State::Held(..)) {
                 Some(store.read_only(|db| ledger::writer_pin(db, self.record))?)
+                    .filter(|writer| writer.boot == boot)
             } else {
                 None
             };
-            let last_started = before.map(|(_, outcome)| {
+            let last_started = ours.map(|(_, outcome)| {
                 let StartOutcome::Started(helper) = outcome else {
                     panic!("unexpected {outcome:?}")
                 };
@@ -394,6 +407,10 @@ impl Case {
             if let Some((prior, _)) = before {
                 assert_ne!(attempt.challenge, prior.challenge);
             }
+            assert!(
+                manager.hooks.survivor.borrow().is_none(),
+                "a helper outlived the sweep"
+            );
         } else {
             assert_eq!(latest, before);
         }
@@ -407,6 +424,21 @@ impl Case {
             }
         }
         self.check(&store, after)
+    }
+
+    fn read<T>(&self, read: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+        let clock = PairedClock::open(Box::new(KernelClock))?;
+        VmStore::open(self.dir.path(), clock.sample()?.vm().utc_ms)?.read_only(|db| read(db))
+    }
+
+    /// The host restarts: no helper survives and every later session runs on a new boot.
+    fn reboot(&mut self) {
+        let enrollment = &mut self.fixture.enrollment;
+        enrollment.boot = [0x7b; 16];
+        let pin = &mut self.manager.assignment.enrollment;
+        pin.boot = enrollment.boot;
+        pin.binding = enrollment.binding();
+        self.manager.hooks.survivor.take();
     }
 
     fn assert_pinned(&self, expected: bool) -> Result<()> {
@@ -439,7 +471,7 @@ impl Case {
     }
 }
 
-use Cut::{MissingCustody, NoFault, Sql, Wire};
+use Cut::{Bind, MissingCustody, NoFault, Sql, Unanswered, Wire};
 use Disconnect::{After, AfterUnlink, Before, PartialWrite};
 use State::{Cancelled, Disposed, Held, Receipt, Reserved};
 

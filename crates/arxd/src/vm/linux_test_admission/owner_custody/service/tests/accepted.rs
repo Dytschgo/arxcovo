@@ -14,13 +14,22 @@ use crate::{
 };
 use rustix::process::{Pid, PidfdFlags, getpid, pidfd_open};
 use std::{
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::OwnedFd,
+        unix::{fs::MetadataExt, net::UnixStream},
+    },
     process::{Command, Stdio},
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
 
-fn session(base: &Path, socket: UnixStream, pidfd: OwnedFd) -> ActorSession<'static> {
+/// `enroll` changes what was registered and recorded before the service observes it.
+fn session(
+    base: &Path,
+    socket: UnixStream,
+    pidfd: OwnedFd,
+    enroll: impl FnOnce(&mut PairFacts, &mut EnrollmentRecord),
+) -> ActorSession<'static> {
     let own = Own::sample().unwrap();
     let mut f = facts();
     f.owner = me();
@@ -47,6 +56,7 @@ fn session(base: &Path, socket: UnixStream, pidfd: OwnedFd) -> ActorSession<'sta
     for (dest, ns) in r.namespaces[1..].iter_mut().zip(own.namespaces) {
         *dest = ino(ns.1);
     }
+    enroll(&mut f, &mut r);
     let (root, pin, _) = published(base, &r);
     ActorSession::witness_fixture(socket, pidfd, (root, pin), f, &r)
 }
@@ -150,6 +160,67 @@ fn check_samples(s: &mut ActorSession<'static>) {
     );
 }
 
+/// The service reads its own four namespaces from the kernel. A pair registered or recorded
+/// with another one in any single position opens no ledger and requests no writer grant.
+fn refuses_each_substituted_namespace(base: &Path, s: &ActorSession) {
+    type Enroll = fn(&mut PairFacts, &mut EnrollmentRecord, usize);
+    let own = ServiceScopeProbe::new(s).unwrap().enrollment().unwrap();
+    let recorded = [
+        own.pid_namespace,
+        own.user_namespace,
+        own.cgroup_namespace,
+        own.mount_namespace,
+    ];
+    let state = private_temp();
+    let store = Arc::new(VmStore::open(state.path(), NOW_MS).unwrap());
+    let custody = Arc::new(InstalledStorageCustody::ledger_fixture(
+        store.clone(),
+        Some(10),
+    ));
+    for (at, name) in NAMESPACES.iter().enumerate() {
+        let real = std::fs::metadata(format!("/proc/self/ns/{name}")).unwrap();
+        assert_eq!(recorded[at], ino(real.ino()), "{name}");
+        for (what, enroll) in [
+            (
+                "registered device",
+                (|f, _, at| f.namespaces[at].0 += 1) as Enroll,
+            ),
+            ("registered inode", |f, _, at| f.namespaces[at].1 += 1),
+            ("recorded", |_, r, at| r.namespaces[at + 1][0] ^= 1),
+            ("registered and recorded", |f, r, at| {
+                f.namespaces[at].1 += 1;
+                r.namespaces[at + 1] = ino(f.namespaces[at].1);
+            }),
+        ] {
+            let socket = UnixStream::from(s.peer_fd().unwrap().try_clone_to_owned().unwrap());
+            let pidfd = s.pidfd().try_clone_to_owned().unwrap();
+            let s = session(base, socket, pidfd, |f, r| enroll(f, r, at));
+            let result = ServiceLedger::attested(
+                &s,
+                store.clone(),
+                &custody,
+                Arc::new(NoEffects),
+                Arc::new(NoEffects),
+                GuestInputs::for_peer(&s, state.path()),
+            );
+            assert_eq!(
+                result.err().map(|refusal| refusal.to_string()).as_deref(),
+                Some("B2 service witness refused: Binding"),
+                "{what} {name}"
+            );
+            assert_eq!(custody.grant_requests.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+/// pidfs gives every pidfd its own identity since Linux 6.9, after `SO_PEERPIDFD` (6.5).
+fn kernel_has_pidfs() -> bool {
+    let release = text("/proc/sys/kernel/osrelease").unwrap();
+    let mut parts = release.split(|c: char| !c.is_ascii_digit());
+    let mut part = || parts.next().unwrap().parse::<u32>().unwrap();
+    (part(), part()) >= (6, 9)
+}
+
 #[test]
 fn accepted_peer_and_ledger() {
     const CHILD: &str = "ARX_B2_ACCEPTED_TEST";
@@ -175,12 +246,19 @@ fn accepted_peer_and_ledger() {
     let pidfd = pidfd_open(rustix::process::getppid().unwrap(), PidfdFlags::empty()).unwrap();
     let supported = net::pidfd_identity(&pidfd).is_ok() && net::peer_pidfd(&socket).is_ok();
     let tmp = private_temp();
-    let mut s = session(tmp.path(), socket, pidfd);
+    let mut s = session(tmp.path(), socket, pidfd, |_, _| {});
+    assert_eq!(
+        supported,
+        kernel_has_pidfs(),
+        "the pidfd checks may only be skipped on a kernel without pidfs"
+    );
     if !supported {
         assert_eq!(Live::sample(&s), Err(Refusal::Binding));
         return;
     }
     check_samples(&mut s);
+    let substituted = private_temp();
+    refuses_each_substituted_namespace(substituted.path(), &s);
     ledger_requires_matching_p1(&s);
     ServiceLedger::exercise_installed(&s);
     rustix::net::shutdown(s.peer_fd().unwrap(), rustix::net::Shutdown::Both).unwrap();
