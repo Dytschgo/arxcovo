@@ -108,7 +108,7 @@ def encode_state(state):
 def decode_state(data, plan, plan_sha256):
     try:
         state = json.loads(data.decode("ascii"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise Refusal(EXIT_REFUSED, "state_unreadable") from None
     if not isinstance(state, dict) or set(state) != set(initial_state("", "")):
         raise Refusal(EXIT_REFUSED, "state_keys")
@@ -189,13 +189,12 @@ def group_status(ops, inflight):
     or the leader is gone while members of its group remain (the kernel never
     reuses a PID that is still some group's ID). Live: non-zombie members.
     """
-    try:
-        pid, pgid, start = (inflight["child_pid"], inflight["child_pgid"],
-                            inflight["child_starttime_ticks"])
-    except (KeyError, TypeError):
-        return False, []
+    pid, pgid, start = (inflight.get(key) for key in
+                        ("child_pid", "child_pgid", "child_starttime_ticks"))
+    if pid is None:
+        return False, []  # not started, or not yet on record
     if not all(type(v) is int and v > 0 for v in (pid, pgid, start)):
-        return False, []
+        raise Refusal(EXIT_REVOKE_INCOMPLETE, "in_flight_record")
     st = ops.proc_stat(pid)
     if st is not None and (st[1] != pgid or st[2] != start):
         return False, []
@@ -205,7 +204,7 @@ def group_status(ops, inflight):
     return True, [member for member in members if member[1] != "Z"]
 
 
-def terminate_verified_group(ops, inflight, grace=KILL_GRACE_SECONDS):
+def terminate_verified_group(ops, inflight):
     """SIGTERM, the full grace period while any member lives, then SIGKILL.
 
     Signals go only to the verified group (see group_status), so a reused PID
@@ -218,7 +217,7 @@ def terminate_verified_group(ops, inflight, grace=KILL_GRACE_SECONDS):
     pgid = inflight["child_pgid"]
     ops.killpg(pgid, SIGTERM)
     started = ops.monotonic()
-    while ops.monotonic() - started < grace:
+    while ops.monotonic() - started < KILL_GRACE_SECONDS:
         verified, live = group_status(ops, inflight)
         if not verified or not live:
             break
@@ -228,6 +227,33 @@ def terminate_verified_group(ops, inflight, grace=KILL_GRACE_SECONDS):
         ops.killpg(pgid, SIGKILL)
         return "killed"
     return "terminated"
+
+
+def end_card(ops, inflight):
+    """Wait for the recorded card, stop its group once it is past its own limit, and
+    return how it ended. It returns only when nothing of the card is left running;
+    whatever cannot be read or does not die raises, so unknown never reads as gone."""
+    if inflight.get("child_pid") is None:
+        # its runner died between "about to launch" and "launched"
+        found = ops.find_card(inflight["exec_copy"])
+        if found is None:
+            return "already_exited"
+        inflight.update(child_pid=found[0], child_pgid=found[0], child_starttime_ticks=found[1])
+    started, limit = inflight.get("started_monotonic_s"), inflight.get("max_runtime_seconds")
+    timed = isinstance(started, (int, float)) and isinstance(limit, int)
+    while group_status(ops, inflight)[1]:
+        if not timed or ops.monotonic() - started > limit:
+            break
+        ops.sleep(1)
+    else:
+        return "already_exited"
+    result = terminate_verified_group(ops, inflight)
+    end = ops.monotonic() + KILL_GRACE_SECONDS
+    while group_status(ops, inflight)[1]:
+        if ops.monotonic() > end:
+            raise Refusal(EXIT_REVOKE_INCOMPLETE, "card_survives_kill")
+        ops.sleep(0.2)
+    return result
 
 
 def stuff_lines(data):
@@ -894,18 +920,32 @@ class PosixOps:
         signal.pthread_sigmask(signal.SIG_SETMASK, ())
 
     def find_card(self, path):
-        """The PID of the session leader running the exec copy at `path`, or None:
-        for a card whose runner died before it could record the PID."""
-        for entry in os.listdir("/proc"):
-            if entry.isdigit():
-                try:
-                    with open(f"/proc/{entry}/cmdline", "rb") as handle:
-                        argv = handle.read(4096).split(b"\0")
-                except OSError:
+        """(PID, start time) of the live card running the exec copy at `path`, or None:
+        for a card whose runner died before it could record the PID.
+
+        Any login can start a process with the same arguments, so only one that is
+        root in all its IDs and runs the real bash counts. The IDs come from `status`:
+        the owner of /proc/<pid> itself reads as root for any undumpable process. One
+        that ends meanwhile is not the card; one that cannot be read raises."""
+        bash = os.stat(BASH)
+        for entry in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{entry}/status", "rb") as handle:
+                    status = dict(line.split(b":", 1) for line in handle.read().splitlines()
+                                  if b":" in line)
+                if not (set(map(int, status[b"Uid"].split())) <= self.trusted
+                        and set(map(int, status[b"Gid"].split())) <= self.trusted_gids):
                     continue
-                st = self.proc_stat(int(entry))
-                if argv[:2] == [BASH.encode(), path.encode()] and st and st[1] == int(entry):
-                    return int(entry)
+                with open(f"/proc/{entry}/cmdline", "rb") as handle:
+                    if handle.read(4096).split(b"\0")[:2] != [BASH.encode(), path.encode()]:
+                        continue  # also a zombie, whose arguments are gone
+                exe = os.stat(f"/proc/{entry}/exe")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            st = self.proc_stat(int(entry))
+            if (st and st[0] != "Z" and st[1] == int(entry)
+                    and (exe.st_dev, exe.st_ino) == (bash.st_dev, bash.st_ino)):
+                return int(entry), st[2]
         return None
 
     def group_members(self, pgid):
@@ -919,17 +959,15 @@ class PosixOps:
         return members
 
     def proc_stat(self, pid):
-        """(state, pgid, starttime ticks) from /proc/<pid>/stat, or None."""
+        """(state, pgid, starttime ticks) from /proc/<pid>/stat, or None when there is
+        no such process. Any other error raises: unread is not gone."""
         try:
             with open(f"/proc/{int(pid)}/stat", "rb") as handle:
                 data = handle.read(4096)
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError):
             return None
-        try:
-            fields = data[data.rindex(b")") + 2:].split()
-            return fields[0].decode("ascii"), int(fields[2]), int(fields[19])
-        except (ValueError, IndexError):
-            return None
+        fields = data[data.rindex(b")") + 2:].split()
+        return fields[0].decode("ascii"), int(fields[2]), int(fields[19])
 
     def killpg(self, pgid, sig):
         try:
@@ -998,6 +1036,7 @@ class Runner:
         self._ran_card = None  # (handle, card id, log path) of the card this `next` launched
         self._state = None  # what this `next` loaded and changed, for `_next_failed`
         self._launching = None  # the card, once `next` is at or past its spawn
+        self._unspawned = False  # the in_flight record is this `next`'s own, before its spawn
 
     # state and logs
     def load_state(self):
@@ -1085,25 +1124,54 @@ class Runner:
              f"marker_error={record.get('marker_error')} persistence_error={error}")
         return error
 
-    def revoke(self, state, event, extra=None, prior_marker_error=None, failures=None):
+    def _unsettled(self, state):
+        """The card that may still run, as fields for the record, or None. Without the
+        lock `state` is None and the record is only read; no readable record counts as
+        a card, unless there is no state directory: then nothing was ever started."""
+        if state is None:
+            state = self._state_or_none()
+            if state is None:
+                absent = self.ops.dir_status(self.plan.state_dir) == "absent"
+                return None if absent else {"unsettled": "no_readable_record"}
+        if state["in_flight"] is None:
+            return None
+        return dict(self._card_fields(state["in_flight"]), unsettled="in_flight")
+
+    @staticmethod
+    def _card_fields(card):
+        return {"failed_card": card.get("card_id"), "recovery_card": card.get("recovery_card")}
+
+    def revoke(self, state, event, extra=None, prior_marker_error=None, failures=None,
+               after_reboot=False):
         """Remove the grant first, then every runner artifact. Idempotent.
 
-        Returns False (an incomplete revocation) when the drop-in or an
-        artifact remains, visudo fails, the revoke marker could not be
-        written now or earlier in this command (`prior_marker_error`), or a
-        caller reports another failure (`failures`: lock or persistence
+        This is the only way to the cleanup, and it holds one rule: while a card may
+        still run that nobody has settled, only the grant goes. The runner, both
+        cleanup units, the exec copy and the record stay, the status is not "revoked",
+        and the timer's service starts now, waits for the lock and settles the card.
+
+        Returns False (an incomplete revocation) in that case, and when the
+        drop-in or an artifact remains, visudo fails, the revoke marker could
+        not be written now or earlier in this command (`prior_marker_error`),
+        or a caller reports another failure (`failures`: lock or persistence
         errors, recorded as given)."""
         ops = self.ops
         failures = {key: value for key, value in (failures or {}).items() if value is not None}
         marker_err = self.mark_revoked() or prior_marker_error
         sudoers_absent = ops.unlink(self.plan.sudoers_path)
         visudo_rc = ops.visudo_check()
-        leftovers = self.cleanup_artifacts()
+        unsettled = None if after_reboot else self._unsettled(state)
+        if unsettled:
+            extra = dict(unsettled, **(extra or {}))
+            leftovers = [self.libexec_dir]
+        else:
+            leftovers = self.cleanup_artifacts()
         if state is not None:
             state["expired"] = True
-            if state["status"] in ("active", "complete"):
-                state["status"] = "revoked"
-            state["revoked_event"] = event
+            if not unsettled:
+                if state["status"] in ("active", "complete"):
+                    state["status"] = "revoked"
+                state["revoked_event"] = event
             state["history"].append({"card_id": schema.REVOKE_CARD, "event": event,
                                      "utc": ops.now()})
             try:
@@ -1120,8 +1188,10 @@ class Runner:
         if not ok:
             _say(f"revoke_incomplete marker_error={marker_err} sudoers_absent={sudoers_absent} "
                  + _fields(record, ("event", "lock_error", "persistence_error", "failed_card",
-                                    "recovery_card", "visudo_rc", "leftovers")))
+                                    "recovery_card", "unsettled", "visudo_rc", "leftovers")))
         self._audit_or_say(record)
+        if unsettled:
+            ops.systemctl("start", "--no-block", TIMER_SERVICE)
         return ok
 
     def _abort(self, state, status, record, code, failure=None):
@@ -1139,35 +1209,26 @@ class Runner:
     def settle_stale_in_flight(self, state, context):
         """A card recorded in flight whose runner is gone (or a timer/revoke that
         finds one). Remove the grant, let the card run to its own limit, then
-        stop its verified group and record aborted_mid_card. Returns the record;
-        its `persistence_error` (a failed state write or audit, also noted for
-        stderr with the failed and recovery cards) never stops the caller's
-        final revocation, which reports it as incomplete."""
+        stop its verified group and record aborted_mid_card. Returns the record.
+
+        Only a card that is certainly gone leaves in_flight. If that cannot be
+        established, `settle_error` says why, in_flight stays, and the caller's
+        `revoke` keeps what is needed to settle it later. `persistence_error` (a
+        failed state write or audit, also noted for stderr with the failed and
+        recovery cards) never stops that final revocation either; both make it
+        incomplete."""
         ops = self.ops
         inflight = state["in_flight"]
         marker_err = self.mark_revoked()
         ops.unlink(self.plan.sudoers_path)
-        if inflight.get("child_pid") is None and isinstance(inflight.get("exec_copy"), str):
-            # the runner died between "about to launch" and "launched": the card may live
-            pid = ops.find_card(inflight["exec_copy"])
-            st = ops.proc_stat(pid) if pid is not None else None
-            if st is not None:
-                inflight.update(child_pid=pid, child_pgid=pid, child_starttime_ticks=st[2])
-        result = "already_exited"
-        while True:
-            verified, live = group_status(ops, inflight)
-            if not verified or not live:
-                break
-            started = inflight.get("started_monotonic_s")
-            limit = inflight.get("max_runtime_seconds")
-            if (not isinstance(started, (int, float)) or not isinstance(limit, int)
-                    or ops.monotonic() - started > limit):
-                result = terminate_verified_group(ops, inflight)
-                break
-            ops.sleep(1)
-        record = {"card_id": inflight.get("card_id"), "failed_card": inflight.get("card_id"),
-                  "recovery_card": inflight.get("recovery_card"), "exit_code": None,
-                  "stale_from": context, "signal": result, "marker_error": marker_err}
+        record = dict(self._card_fields(inflight), card_id=inflight.get("card_id"),
+                      exit_code=None, stale_from=context, signal=None, marker_error=marker_err,
+                      persistence_error=None, settle_error=None)
+        try:
+            record["signal"] = end_card(ops, inflight)
+        except Exception as exc:
+            record["settle_error"] = error_name(exc)
+            return record
         state["in_flight"] = None
         state["status"] = "aborted_mid_card"
         state["history"].append({"card_id": record["card_id"], "event": "aborted_mid_card",
@@ -1205,8 +1266,11 @@ class Runner:
     # verbs
     def _flushed(self, verb):
         """Run one verb; only once it is through with grant and lock, say so."""
+        self._state = None
         try:
             return verb()
+        except Exception as exc:
+            return self._given_up(exc)
         finally:
             flush_notes(self.ops)
 
@@ -1221,6 +1285,7 @@ class Runner:
         the next `next`, the timer or the boot cleanup settles what it left."""
         ops, lock, code = self.ops, None, None
         self._ran_card, self._state, self._launching = None, None, None
+        self._unspawned = False
         try:
             ops.shield_signals()
             lock = ops.try_lock(self.lock_path)
@@ -1265,29 +1330,51 @@ class Runner:
                 extra.update(failed_card=self._launching.id,
                              recovery_card=self._launching.recovery_card)
                 code = EXIT_REVOKE_INCOMPLETE  # unless in_flight says the card is not settled
-            if state is not None and state["in_flight"] is not None:
-                if self._launching:
-                    code = EXIT_CARD_FAILED
-                    try:
-                        settled = self.settle_stale_in_flight(state, "next_error")
-                        marker_err = marker_err or settled["marker_error"]
-                        failures["persistence_error"] = settled["persistence_error"]
-                        extra["signal"] = settled["signal"]
-                    except Exception as again:  # in_flight stays recorded for the timer
-                        failures["settle_error"] = error_name(again)
-                else:  # nothing was launched
-                    extra["refused_card"] = state["in_flight"]["card_id"]
-                    state["in_flight"], state["status"] = None, "aborted"
+            stale = state is not None and state["in_flight"] is not None
+            if stale and self._unspawned:  # its own record, and nothing was launched
+                extra["refused_card"] = state["in_flight"]["card_id"]
+                state["in_flight"], state["status"] = None, "aborted"
+            elif stale:
+                code = EXIT_CARD_FAILED if self._launching else EXIT_REFUSED
+                settled = self.settle_stale_in_flight(state, "next_error")
+                marker_err = marker_err or settled["marker_error"]
+                failures.update(self._settle_failures(settled))
+                extra.update(self._card_fields(settled), signal=settled["signal"])
             self.revoke(state, "revoked_after_error", extra, prior_marker_error=marker_err,
                         failures=failures)
-            return code
+            return EXIT_REVOKE_INCOMPLETE if self._unsettled(state) else code
         except Exception as again:
-            try:
-                ops.unlink(self.plan.sudoers_path)
-            except Exception:
-                pass  # said below; the marker, the timer and the boot cleanup remain
-            _say(f"revoke_incomplete runner_error={error} then={error_name(again)}")
-            return EXIT_REVOKE_INCOMPLETE
+            return self._given_up(again, error)
+
+    @staticmethod
+    def _settle_failures(record):
+        return {key: record[key] for key in ("persistence_error", "settle_error")}
+
+    def _given_up(self, exc, first=None):
+        """The last resort of every verb, when even its revocation raised: the grant goes,
+        whatever else is left stays, and the timer's service takes over."""
+        ops, error = self.ops, error_name(exc)
+        marker_err = self.mark_revoked()
+        try:
+            sudoers_absent = ops.unlink(self.plan.sudoers_path)
+        except Exception:
+            sudoers_absent = False  # the timer's service and the boot cleanup remove it too
+        record = {"card_id": schema.REVOKE_CARD, "event": "revoke_failed", "runner_error": error,
+                  "first_error": first, "sudoers_absent": sudoers_absent,
+                  "marker_error": marker_err, "revocation": "incomplete"}
+        try:
+            record.update(self._unsettled(self._state) or {})
+        except Exception:
+            record["unsettled"] = "unknown"
+        self._audit_or_say(record)
+        _say("revoke_incomplete " + _fields(record, ("event", "runner_error", "first_error",
+                                                     "sudoers_absent", "failed_card",
+                                                     "recovery_card", "unsettled")))
+        try:
+            ops.systemctl("start", "--no-block", TIMER_SERVICE)
+        except Exception:
+            pass  # the timer still fires at expiry
+        return EXIT_REVOKE_INCOMPLETE
 
     def copy_card_output(self, ran, code):
         """Copy the log of the card this `next` just ran to stdout, framed.
@@ -1341,17 +1428,16 @@ class Runner:
     def _next_locked(self):
         ops, plan = self.ops, self.plan
         state = self._state = self.load_state()
+        if state["in_flight"] is not None:  # first: whatever the status says, a card may live
+            record = self.settle_stale_in_flight(state, "next")
+            self.revoke(state, "revoked_after_aborted_mid_card", self._card_fields(record),
+                        prior_marker_error=record["marker_error"],
+                        failures=self._settle_failures(record))
+            return EXIT_REVOKE_INCOMPLETE if self._unsettled(state) else EXIT_REFUSED
         if state["status"] != "active":
             # the grant of an ended plan should be gone; whatever left it, remove it
             _say(f"refuse status={state['status']}")
             self.revoke(state, "refused_status", {"refusal": f"status_{state['status']}"})
-            return EXIT_REFUSED
-        if state["in_flight"] is not None:
-            record = self.settle_stale_in_flight(state, "next")
-            self.revoke(state, "revoked_after_aborted_mid_card",
-                        {"failed_card": record["card_id"], "recovery_card": record["recovery_card"]},
-                        prior_marker_error=record["marker_error"],
-                        failures={"persistence_error": record["persistence_error"]})
             return EXIT_REFUSED
         if (state["expired"] or ops.marker_present(self.marker_path) or ops.boot_id() != plan.boot_id
                 or schema.clock_refusal(plan, ops.now(), ops.boottime())):
@@ -1407,6 +1493,7 @@ class Runner:
                     "max_runtime_seconds": card.max_runtime_seconds,
                     "recovery_card": card.recovery_card}
         state["used_nonces"].append(nonce)
+        self._unspawned = True
         state["in_flight"] = inflight
         try:
             self.save_state(state)
@@ -1423,7 +1510,7 @@ class Runner:
             return self._refuse_late(state, card, copy, late)
         started_utc = launch_utc  # the exact value the deadline check accepted
         log_path = f"{self.output_dir}/{card.id}.{nonce[:16]}.log"
-        self._launching = card
+        self._launching, self._unspawned = card, False
         try:
             handle = ops.spawn_card(copy, log_path)
         except (Refusal, OSError) as exc:
@@ -1513,15 +1600,13 @@ class Runner:
             _say("revoke_pending_inflight: the running card finishes, then cleanup runs")
             return EXIT_BUSY if marker_err is None else EXIT_REVOKE_INCOMPLETE
         try:
-            state = self._state_or_none()
-            extra = {}
+            state = self._state = self._state_or_none()
+            extra, failures = {}, None
             if state is not None and state["in_flight"] is not None:
                 record = self.settle_stale_in_flight(state, "revoke")
-                extra = {"failed_card": record["card_id"], "recovery_card": record["recovery_card"]}
+                extra = self._card_fields(record)
                 marker_err = marker_err or record["marker_error"]
-                failures = {"persistence_error": record["persistence_error"]}
-            else:
-                failures = None
+                failures = self._settle_failures(record)
             ok = self.revoke(state, "revoked_by_owner", extra, prior_marker_error=marker_err,
                              failures=failures)
             return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
@@ -1531,10 +1616,10 @@ class Runner:
     def _revoke_unlocked(self, event, marker_err, exc, extra=None):
         """The lock cannot be taken (a broken state directory, a planted lock
         file, or a holder that does not finish). The drop-in is already gone.
-        Without the lock the state is never read or written, but every other
-        artifact is still removed (exec copies only through a safe state
-        directory), and the result is an incomplete revocation, on the audit
-        log or, if that write fails too, on stderr."""
+        Without the lock the state is never written, only read: if no card can
+        be running, every other artifact is still removed (exec copies only
+        through a safe state directory). The result is an incomplete revocation,
+        on the audit log or, if that write fails too, on stderr."""
         lock_error = error_name(exc)
         _say(f"lock_failed error={lock_error}: revoking without the lock")
         self.revoke(None, event, extra, prior_marker_error=marker_err,
@@ -1586,7 +1671,7 @@ class Runner:
                     Refusal(EXIT_REFUSED, "lock_holder_stuck"), self._card_extra(card, killed))
             ops.sleep(1)
         try:
-            state = self._state_or_none()
+            state = self._state = self._state_or_none()
             failures = None
             if state is not None and state["in_flight"] is not None:
                 # its runner died: the card may still be live, so settle it first
@@ -1594,7 +1679,7 @@ class Runner:
                 settled = self.settle_stale_in_flight(state, "timer_expire")
                 killed = settled["signal"]
                 marker_err = marker_err or settled["marker_error"]
-                failures = {"persistence_error": settled["persistence_error"]}
+                failures = self._settle_failures(settled)
             if killed is not None:
                 event = "aborted_mid_card"
             elif waited:
@@ -1611,8 +1696,8 @@ class Runner:
     def _card_extra(card, killed):
         if card is None:
             return {}
-        return {"failed_card": card.get("card_id"), "recovery_card": card.get("recovery_card"),
-                "max_runtime_seconds": card.get("max_runtime_seconds"), "signal": killed}
+        return dict(Runner._card_fields(card), signal=killed,
+                    max_runtime_seconds=card.get("max_runtime_seconds"))
 
     def cmd_boot_cleanup(self):
         return self._flushed(self._boot_verb)
@@ -1630,11 +1715,11 @@ class Runner:
             extra = {}
             if state is not None and state["in_flight"]:
                 inflight = state["in_flight"]
-                extra = {"failed_card": inflight.get("card_id"),
-                         "recovery_card": inflight.get("recovery_card")}
+                extra = self._card_fields(inflight)
                 state["in_flight"] = None
                 state["status"] = "aborted_mid_card"
-            ok = self.revoke(state, "revoked_on_reboot", extra, prior_marker_error=marker_err)
+            ok = self.revoke(state, "revoked_on_reboot", extra, prior_marker_error=marker_err,
+                             after_reboot=True)  # no card outlives its boot
             return EXIT_OK if ok else EXIT_REVOKE_INCOMPLETE
         finally:
             if lock is not None:

@@ -66,6 +66,7 @@ class FakeHandle:
         self.rc = behavior.get("rc", 0)
         self.runtime = behavior.get("runtime", 1.0)
         self.ignore_term = behavior.get("ignore_term", False)
+        self.ignore_kill = behavior.get("ignore_kill", False)  # e.g. stuck in the kernel
         self.on_poll = behavior.get("on_poll")
         self.workers = [FakeWorker(ops, pid + 100 + i, delay)
                         for i, delay in enumerate(behavior.get("workers", ()))]
@@ -301,7 +302,8 @@ class FakeOps:
         return handle
 
     def find_card(self, path):
-        return next((pid for pid, copy in self.card_paths.items() if copy == path), None)
+        return next(((pid, 1000 + pid) for pid, copy in self.card_paths.items()
+                     if copy == path and self.handles[pid].alive()), None)
 
     def proc_stat(self, pid):
         if pid in self.stat_override:
@@ -321,7 +323,7 @@ class FakeOps:
     def killpg(self, pgid, sig):
         self.signals.append((pgid, sig, self.mono))
         handle = self.handles.get(pgid)
-        if handle and (sig == KILL or not handle.ignore_term):
+        if handle and not (handle.ignore_kill if sig == KILL else handle.ignore_term):
             handle.killed = sig
         for worker in handle.workers if handle else ():
             if sig == KILL:
@@ -874,7 +876,10 @@ class FakeRunnerTests(unittest.TestCase):
                 rc, written = self.capture(getattr(self.runner, f"cmd_{verb}"))
                 self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
                 self.assert_marked_then_unlinked()
-                self.assertFalse(self.artifacts & self.ops.paths, "artifacts left behind")
+                if verb == "boot_cleanup":  # no card outlives its boot
+                    self.assertFalse(self.artifacts & self.ops.paths, "artifacts left behind")
+                else:
+                    self.assert_kept_for_the_card("no_readable_record")
                 self.assertEqual(self.ops.state_bytes, before, "state touched without the lock")
                 self.assertNotIn(self.runner.audit_path, self.ops.lines)
                 self.assertIn("marker_failed error=ENOTDIR", written)
@@ -1233,7 +1238,8 @@ class FakeRunnerTests(unittest.TestCase):
 
     def test_stale_in_flight_from_a_crash_aborts(self):
         state = self.state()
-        state["in_flight"] = {"card_id": "S6-05", "recovery_card": "S6-05-rollback"}
+        state["in_flight"] = {"card_id": "S6-05", "recovery_card": "S6-05-rollback",
+                              "child_pid": None, "exec_copy": "/x/S6-05.sh"}
         self.ops.state_bytes = runner.encode_state(state)
         self.assert_aborted(runner.EXIT_REFUSED, "aborted_mid_card")
 
@@ -1500,7 +1506,11 @@ class FakeRunnerTests(unittest.TestCase):
                 rc, written = self.capture(self.runner.cmd_timer_expire)
                 self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
                 self.assertLess(self.ops.mono - started, runner.LOCK_WAIT_SECONDS + 30)
-                self.assertFalse(self.artifacts & self.ops.paths)
+                if state == "no_card":
+                    self.assertFalse(self.artifacts & self.ops.paths)
+                else:  # the holder's record is not ours to settle: the service tries again
+                    self.assert_kept_for_the_card(
+                        "in_flight" if state == "card_past_its_limit" else "no_readable_record")
                 self.assertIn("lock_failed error=lock_holder_stuck", written)
                 self.assertEqual(bool(self.ops.signals), state == "card_past_its_limit")
 
@@ -1602,12 +1612,16 @@ class FakeRunnerTests(unittest.TestCase):
             with self.subTest(state=name):
                 self.setUp()
                 self.ops.state_bytes = data
-                self.assertEqual(self.runner.cmd_next(), runner.EXIT_REFUSED)
+                code = self.runner.cmd_next()
                 self.assertEqual(self.ops.spawned, [])
-                self.assertFalse(self.artifacts & self.ops.paths)
                 self.assert_marked_then_unlinked()
-                if (name, data) in damaged:
+                if (name, data) in damaged:  # who can tell whether a card runs?
+                    self.assertEqual(code, runner.EXIT_REVOKE_INCOMPLETE)
+                    self.assert_kept_for_the_card("no_readable_record")
                     self.assertEqual(self.ops.state_bytes, data, "evidence was overwritten")
+                else:
+                    self.assertEqual(code, runner.EXIT_REFUSED)
+                    self.assertFalse(self.artifacts & self.ops.paths)
 
     def test_a_lock_that_cannot_be_taken_removes_the_grant(self):
         for fault in (OSError(errno.EIO, "x"), runner.Refusal(70, "path_walk_failed")):
@@ -1646,6 +1660,155 @@ class FakeRunnerTests(unittest.TestCase):
                                          if r.get("event") == "aborted_mid_card"
                                          and r["failed_card"] == "S6-05"
                                          and r["recovery_card"] == "S6-05-rollback"])
+
+    # one rule for the cleanup: never while a card may run that nobody has settled
+    def assert_kept_for_the_card(self, why):
+        grant = self.runner.plan.sudoers_path
+        self.assertNotIn(grant, self.ops.paths)
+        self.assertEqual(self.artifacts - {grant} - self.ops.paths, set(), "needed to settle it")
+        self.assertIn(("start", "--no-block", runner.TIMER_SERVICE), self.ops.systemctl_calls)
+        self.assertNotIn("stop", [call[0] for call in self.ops.systemctl_calls])
+        if self.audit():
+            last = self.audit()[-1]
+            self.assertEqual((last["revocation"], last["unsettled"]), ("incomplete", why))
+
+    def start_provisional(self):
+        """A card whose runner died before it could record the PID."""
+        handle = self.start_in_flight(elapsed=595)
+        self.ops.card_paths[5000] = "/x/S6-07.sh"
+        state = self.state()
+        state["in_flight"].update(child_pid=None, child_pgid=None, child_starttime_ticks=None,
+                                  exec_copy="/x/S6-07.sh")
+        self.ops.state_bytes = runner.encode_state(state)
+        return handle
+
+    def test_an_unsettled_card_keeps_its_record_and_all_that_can_settle_it(self):
+        def blind(*args):
+            raise OSError(errno.EMFILE, "injected")
+
+        def poll(handle):
+            self.ops.group_members = blind
+            raise RuntimeError("injected")
+        # (verb, does this `next` start the card itself?)
+        for verb, own in (("next", False), ("next", True), ("revoke", False),
+                          ("timer_expire", False)):
+            with self.subTest(verb=verb, own=own):
+                self.setUp()
+                card = "S6-05" if own else "S6-07"
+                if own:
+                    self.ops.behaviors[card] = {"on_poll": poll, "runtime": None}
+                else:
+                    self.start_in_flight(elapsed=10)
+                    self.ops.group_members = blind
+                self.assertEqual(getattr(self.runner, f"cmd_{verb}")(),
+                                 runner.EXIT_REVOKE_INCOMPLETE)
+                self.assert_kept_for_the_card("in_flight")
+                state, last = self.state(), self.audit()[-1]
+                self.assertEqual((state["in_flight"]["card_id"], state["status"],
+                                  state["expired"], state["revoked_event"]),
+                                 (card, "active", True, None))
+                self.assertEqual(last["failed_card"], card)
+                self.assertIn("rollback", last["recovery_card"])
+                self.assertEqual(last["settle_error"], "EMFILE")
+                self.assertNotIn("refused_card", last)
+                self.assertTrue(all(h.alive() for h in self.ops.handles.values()))
+                # the timer's service, once /proc can be read again
+                del self.ops.group_members
+                self.assertEqual(self.runner.cmd_timer_expire(), runner.EXIT_OK)
+                self.assertFalse(any(h.alive() for h in self.ops.handles.values()))
+                self.assert_revoked("aborted_mid_card")
+                self.assertEqual(self.state()["status"], "aborted_mid_card")
+
+    def test_a_card_that_survives_the_kill_or_a_damaged_record_is_not_settled(self):
+        for name in ("survivor", "record"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.start_in_flight(700, {"runtime": None, "ignore_term": True,
+                                           "ignore_kill": name == "survivor"})
+                if name == "record":
+                    state = self.state()
+                    state["in_flight"]["child_starttime_ticks"] = "6000"
+                    self.ops.state_bytes = runner.encode_state(state)
+                self.assertEqual(self.runner.cmd_revoke(), runner.EXIT_REVOKE_INCOMPLETE)
+                self.assert_kept_for_the_card("in_flight")
+                self.assertEqual(self.audit()[-1]["settle_error"], {
+                    "survivor": "card_survives_kill", "record": "in_flight_record"}[name])
+
+    def test_a_card_in_flight_is_settled_whatever_the_status_says(self):
+        for status in runner.STATUSES:
+            self.setUp()
+            handle = self.start_in_flight(elapsed=595)
+            self.ops.state_bytes = runner.encode_state(dict(self.state(), status=status))
+            self.assertEqual(self.runner.cmd_next(), runner.EXIT_REFUSED)
+            self.assertFalse(handle.alive())
+            self.assert_revoked("revoked_after_aborted_mid_card")
+            self.assertEqual(self.audit()[-1]["failed_card"], "S6-07")
+
+    def test_no_fault_at_any_step_abandons_a_live_card(self):
+        """Raise at every step of `next`, `revoke` and the timer, with a live card left by a
+        dead runner and with a live card of this `next`. While a card lives, its record, the
+        units and the runner stay; the timer's service then always settles it."""
+        def own():
+            self.set_runtime(0, 2)
+            self.ops.behaviors["S6-05"] = {"runtime": None}
+        cases = [(verb, prepare) for verb in ("next", "revoke", "timer_expire")
+                 for prepare in (lambda: self.start_in_flight(elapsed=595), self.start_provisional)]
+        abandoned = 0
+        for verb, prepare in (*cases, ("next", own)):
+            self.setUp()
+            prepare()
+            steps = self.fault_at(None, None)
+            getattr(self.runner, f"cmd_{verb}")()
+            for stays_broken in (False, True):
+                for exc in (OSError(errno.EMFILE, "x"), MemoryError()):
+                    for target in range(len(steps)):
+                        with self.subTest(verb=verb, card=prepare, target=target,
+                                          step=steps[target], exc=type(exc).__name__,
+                                          stays_broken=stays_broken):
+                            self.setUp()
+                            prepare()
+                            pristine = {name: getattr(self.ops, name)
+                                        for name in dir(runner.PosixOps) if not name.startswith("_")}
+                            self.fault_at(target, exc, stays_broken)
+                            code = getattr(self.runner, f"cmd_{verb}")()
+                            vars(self.ops).update(pristine)
+                            self.ops.locked = False
+                            abandoned += self.assert_not_abandoned(code)
+        self.assertGreater(abandoned, 100, "the faults never left a card alive")
+
+    def assert_not_abandoned(self, code):
+        grant, state = self.runner.plan.sudoers_path, self.state()
+        self.assertNotIn(grant, self.ops.paths)
+        self.assertNotEqual(code, runner.EXIT_OK if state["in_flight"] else None)
+        if state["in_flight"]:
+            self.assertEqual(code, runner.EXIT_REVOKE_INCOMPLETE)
+            self.assertNotEqual(state["status"], "revoked")
+        if not any(h.alive() for h in self.ops.handles.values()):
+            return False
+        self.assertIsNotNone(state["in_flight"], "nobody knows of the live card")
+        self.assertEqual(self.artifacts - {grant} - self.ops.paths, set())
+        self.runner.cmd_timer_expire()
+        self.assertFalse(any(h.alive() for h in self.ops.handles.values()))
+        self.assertIsNone(self.state()["in_flight"])
+        self.assertFalse(self.artifacts & self.ops.paths)
+        self.assertTrue([r for r in self.audit() if r["event"] == "aborted_mid_card"
+                         and r["failed_card"] == state["in_flight"]["card_id"]])
+        return True
+
+    def test_a_grant_that_ends_just_before_the_launch_starts_nothing(self):
+        """The last look comes after the card is on record and right before its start."""
+        write = self.ops.write_state
+
+        def write_state(path, data):
+            write(path, data)
+            if json.loads(data)["in_flight"]:
+                self.ops.paths.add(self.runner.marker_path)
+        self.ops.write_state = write_state
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_EXPIRED)
+        self.assertEqual(self.ops.spawned, [])
+        self.assertEqual(self.audit()[-1]["refusal"], "revoked_marker")
+        self.assertEqual((self.state()["in_flight"], self.state()["used_nonces"]), (None, []))
+        self.assert_revoked("refused_expired")
 
     def test_nothing_is_written_to_the_caller_before_the_grant_is_settled(self):
         """Every message is kept until the lock is free: in each scenario the first
@@ -2151,6 +2314,9 @@ class PosixRunnerTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.out_dir, ignore_errors=True)
         self.devnull = os.open(os.devnull, os.O_WRONLY | os.O_CLOEXEC)
         self.addCleanup(os.close, self.devnull)
+        poll = mock.patch.object(runner, "POLL_SECONDS", 0.02)
+        poll.start()
+        self.addCleanup(poll.stop)
         paths = {key: str(self.root) + value for key, value in schema.PRODUCTION_PATHS.items()}
         self.paths = paths
         self.plan_dict = make_plan(paths=paths, bundle_dir=str(self.root / "bundle"),
@@ -2294,6 +2460,7 @@ class PosixRunnerTests(unittest.TestCase):
         uptime = float(Path("/proc/uptime").read_text().split()[0])
         self.assertAlmostEqual(runner.PosixOps().boottime(), uptime, delta=3)
 
+    @mock.patch.object(runner, "KILL_GRACE_SECONDS", 1)
     def test_runtime_limit_kills_the_whole_group_even_if_term_is_ignored(self):
         pidfile = self.root / "bg.pid"
         bodies = {cid: "true" for cid in CARD_IDS}
@@ -2348,6 +2515,7 @@ class PosixRunnerTests(unittest.TestCase):
         self.assertTrue((self.root / "finished").exists())
         self.assertEqual(json.loads(Path(run.state_path).read_text())["next_index"], 1)
 
+    @mock.patch.object(runner, "KILL_GRACE_SECONDS", 1)
     def test_timer_stops_a_card_whose_runner_died_only_after_its_limit(self):
         bodies = {cid: "true" for cid in CARD_IDS}
         run = self.prepare(bodies, runtime=2)
@@ -2958,6 +3126,56 @@ class PosixRunnerTests(unittest.TestCase):
         self.assertNotEqual(handle.wait(10), 0)
         self.assertFalse(self.grant_present())
         self.assertIsNone(run.ops.find_card(str(script)))
+
+    def test_only_a_live_root_bash_is_the_card(self):
+        """root_test.py has the decoy of another login; here every process is `root`."""
+        ops, script = self.Ops(), self.root / "card.sh"
+        script.write_text("sleep 60\n:\n")
+        argv = [runner.BASH, str(script)]
+
+        def start(**kwargs):
+            proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            return proc
+
+        def shows(pid):
+            until = time.monotonic() + 10
+            while Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:2] != \
+                    [arg.encode() for arg in argv]:
+                self.assertLess(time.monotonic(), until)
+                time.sleep(0.01)
+        # another program with the arguments of the card, and the lower PID
+        decoy = subprocess.Popen([*argv, "-f"], executable=shutil.which("tail"),
+                                 start_new_session=True, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        self.addCleanup(decoy.wait)
+        self.addCleanup(decoy.kill)
+        shows(decoy.pid)
+        self.assertIsNone(ops.find_card(str(script)))
+        card = start()
+        shows(card.pid)
+        found = (card.pid, ops.proc_stat(card.pid)[2])
+        self.assertEqual(ops.find_card(str(script)), found)
+        with mock.patch.object(ops, "trusted", {os.getuid() + 1}):
+            self.assertIsNone(ops.find_card(str(script)), "not root")
+        with mock.patch.object(ops, "trusted_gids", {os.getgid() + 1}):
+            self.assertIsNone(ops.find_card(str(script)), "not the group of root")
+        # a process that ends during the look is not the card, one that cannot be read may be
+        with mock.patch.object(runner.os, "listdir", return_value=["4194999", str(card.pid)]):
+            self.assertEqual(ops.find_card(str(script)), found)
+        for code, raises in ((errno.ESRCH, False), (errno.EMFILE, True), (errno.EACCES, True),
+                             (errno.ENOMEM, True)):
+            with mock.patch.object(runner, "open", create=True, side_effect=OSError(code, "x")):
+                for look in (lambda: ops.find_card(str(script)), lambda: ops.proc_stat(card.pid)):
+                    if raises:
+                        self.assertRaises(OSError, look)
+                    else:
+                        self.assertIsNone(look())
+        card.kill()
+        while ops.proc_stat(card.pid)[0] != "Z":
+            time.sleep(0.01)
+        self.assertIsNone(ops.find_card(str(script)), "a zombie")
 
     def test_a_drop_in_that_vanishes_during_the_snapshot_gets_a_second_look(self):
         run = self.prepare({cid: "true" for cid in CARD_IDS})
