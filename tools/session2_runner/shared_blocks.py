@@ -1,16 +1,14 @@
-"""Shared card text: the blocks that root cards must carry byte for byte.
+"""Shared card text: blocks that root cards carry byte for byte (ADR 0093,
+amendment of 2026-12-24).
 
-PROPOSED, NOT APPROVED (ADR 0093, amendment of 2026-12-24).
-
-`lint_cards.py` refuses a card whose copy of a block differs from the text here,
-that defines one of these functions itself, or that carries a block and never
-calls it. `render_grant.py` puts the same texts into the grant's own cards. To
-print one for pasting: `python3 -I -B lint_cards.py --print-block NAME`.
-
-Everything here is **unverified on real hardware**.
+`render_grant.py` puts `take_owner_file` and `log_capacity` into the grant's own
+cards; `plan_schema.py` pins `detach_test_volume` by digest. To print one for
+pasting: `python3 -I -B shared_blocks.py NAME`.
 """
 
-# Rule 3: the one way a Path A card reads an owner file.
+import sys
+
+# The one way a Path A card reads an owner file.
 TAKE_OWNER_FILE = r"""take_owner_file() {
   # take_owner_file SRC DEST MAX_BYTES SHA256 MODE
   # Copies one owner file into root custody, hashes the copy and only then gives
@@ -87,85 +85,7 @@ finally:
 }
 """
 
-# Rule 6: the one way a card accepts a list of verdict lines (Python).
-REQUIRE_ALL = r'''def require_all(text, names):
-    """Accept only the exact text: one `pass NAME` line per name, in this order,
-    each ending in a newline, and nothing before, between or after. So empty,
-    cut-off, framed, reordered, repeated and unknown lines all refuse."""
-    names = list(names)
-    if not names or len(set(names)) != len(names):
-        raise SystemExit("refuse require_all:list")
-    if text != "".join("pass %s\n" % name for name in names):
-        raise SystemExit("refuse require_all:text")
-'''
-
-# Rule 9: measure and compare go over the same list with the same functions.
-MEASURED_FIELDS = r"""measure_all() {
-  # Prints NAME=VALUE for every name in MEASURED_FIELDS, from measure_NAME.
-  local name value
-  [ "${#MEASURED_FIELDS[@]}" -gt 0 ] || { echo 'refuse measure_all:empty'; return 70; }
-  for name in "${MEASURED_FIELDS[@]}"; do
-    value=$("measure_$name") || { echo "refuse measure_all:$name"; return 70; }
-    [[ $value =~ ^[A-Za-z0-9/._:=,+-]+$ ]] || { echo "refuse measure_all:value:$name"; return 70; }
-    printf '%s=%s\n' "$name" "$value"
-  done
-}
-compare_all() {
-  # Measures again and requires exactly the text in EXPECTED_FIELDS.
-  local now
-  now=$(measure_all) || { printf '%s\n' "$now"; return 70; }
-  [ "$now" = "$EXPECTED_FIELDS" ] || { printf '%s\nrefuse compare_all:changed\n' "$now"; return 70; }
-  echo "pass compare_all fields=${#MEASURED_FIELDS[@]}"
-}
-"""
-
-# Rule 11: same boot first, then both clocks.
-CHECK_CLOCK = r"""check_clock() {
-  # check_clock BOOT_UUID ISSUED_UTC ISSUED_BOOTTIME MAX_SECONDS
-  local boot wall up value
-  for value in "$2" "$3" "$4"; do
-    [[ $value =~ ^[1-9][0-9]{0,9}$ ]] || { echo 'refuse check_clock:usage'; return 70; }
-  done
-  boot=$(cat /proc/sys/kernel/random/boot_id) || boot=
-  [ -n "$1" ] && [ "$boot" = "$1" ] || { echo 'refuse check_clock:boot'; return 70; }
-  wall=$(date -u +%s) || wall=
-  up=$(cut -d. -f1 /proc/uptime) || up=
-  [[ $wall =~ ^[1-9][0-9]*$ && $up =~ ^[0-9]+$ ]] || { echo 'refuse check_clock:clock'; return 70; }
-  if (( wall < $2 || up < $3 )); then echo 'refuse check_clock:before_issue'; return 70; fi
-  if (( wall - $2 > $4 || up - $3 > $4 )); then echo 'refuse check_clock:deadline'; return 70; fi
-  echo 'pass check_clock'
-}
-"""
-
-# Rule 13: a card that starts services leaves them off at boot.
-REQUIRE_NOT_ENABLED = r"""require_not_enabled() {
-  # require_not_enabled UNIT...: none of these units starts at boot.
-  local unit state
-  [ "$#" -gt 0 ] || { echo 'refuse require_not_enabled:usage'; return 70; }
-  for unit in "$@"; do
-    state=$(systemctl show "$unit" -p UnitFileState --value) || state=unreadable
-    case $state in
-      disabled|static) echo "pass not_enabled:$unit" ;;
-      *) echo "refuse not_enabled:$unit:$state"; return 70 ;;
-    esac
-  done
-}
-"""
-
-# Rule 14: 250 GiB before the volumes exist, 100 GiB after.
-REQUIRE_FREE_GIB = r"""require_free_gib() {
-  # require_free_gib GIB: free space where /srv is.
-  local free
-  free=$(df -B1 --output=avail /srv | tail -n 1 | tr -d ' ') || free=
-  if ! [[ $free =~ ^[0-9]+$ ]] || (( free < $1 << 30 )); then
-    echo "refuse require_free_gib:$1"
-    return 70
-  fi
-  echo "pass require_free_gib:$1"
-}
-"""
-
-# Rule 15: stop, revoke, teardown and recovery cards log this and go on.
+# Stop, revoke, teardown and recovery cards log this and go on.
 LOG_CAPACITY = r"""log_capacity() {
   # Logs memory, space and link state. Never refuses, whatever it finds.
   {
@@ -177,34 +97,20 @@ LOG_CAPACITY = r"""log_capacity() {
 }
 """
 
-# Rule 16: one temporary-directory pattern that fits every card name.
-CARD_TEMP = r"""card_temp() {
-  # card_temp CARD_ID: makes a private directory and sets card_temp_dir.
-  [[ $1 =~ ^S6-[A-Za-z0-9-]{1,63}$ ]] || return 70
-  card_temp_dir=$(mktemp -d "/run/arx-$1.XXXXXXXXXX") || return 70
-  card_temp_id=$(stat -c '%d:%i:%u:%a' -- "$card_temp_dir")
-}
-card_temp_clean() {
-  # Removes only the directory card_temp made: same name shape, same inode.
-  [ -n "${card_temp_dir-}" ] || return 0
-  local name=${card_temp_dir#/run/}
-  [ "$name" != "$card_temp_dir" ] || return 74
-  [[ $name =~ ^arx-S6-[A-Za-z0-9-]{1,63}\.[A-Za-z0-9]{10}$ ]] || return 74
-  [ "$(stat -c '%d:%i:%u:%a' -- "$card_temp_dir")" = "$card_temp_id" ] || return 74
-  find "$card_temp_dir" -xdev -mindepth 1 -maxdepth 1 -type f -delete && rmdir -- "$card_temp_dir"
-}
-"""
-
-# Rule 2: the only way a card takes the test directory back from the owner login.
+# The only way a card takes the test directory back from the owner login.
 DETACH_TEST_VOLUME = r"""detach_test_volume() {
-  # detach_test_volume LOOP MAJOR:MINOR UUID VIEW_ID VOLUME_ID NAME=INODE:UID:GID:MODE...
+  # detach_test_volume MODE LOOP MAJOR:MINOR UUID VIEW_ID VOLUME_ID NAME=INODE:UID:GID:MODE...
   # Call it once nothing of ours runs. It unmounts the quota view and then the test
   # volume from the host, proves that no copy of the file system is alive, mounts it
   # where only this process sees it, makes its top directory root-only, compares its
   # content with NAME=..., and unmounts it. The loop device stays attached.
-  # Nothing is forced, detached lazily or deleted. A refusal before the audit is a
-  # hold: end what still uses the volume, then run S6-10-stop-recovery. It can run
-  # again from each state it leaves, and after a reboot.
+  # Nothing is forced, detached lazily or deleted. An ID of 0 says that this mount
+  # must not exist. The end states, and which card ends each, are in ADR 0093.
+  # MODE strict: succeeds only with a clean audit. For S6-10-close, and for
+  # S6-05-reattach before it mounts anything.
+  # MODE report: for S6-10-stop-recovery. Also succeeds, with a `done` line and
+  # never `pass`, when the volume is detached and root-only with findings, or is
+  # not attached at all and so was not audited.
   /usr/bin/python3 -I -B -c '
 import ctypes, errno, fcntl, os, re, stat, sys, time
 
@@ -212,9 +118,10 @@ TARGETS = ("/srv/quota-view", "/srv/test")
 AUDIT = ("/run/arxcovo-take-back", "/run/arxcovo-take-back/volume")
 NOFOLLOW, WAIT_SECONDS, ROOT_INODE = 8, 10, 2
 PLAIN_FLAGS = 0x81000  # extents and index, which ext4 sets by itself
-FORMS = ("[^.]*", "[0-9]{1,4}:[0-9]{1,7}",
-         "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "[1-9][0-9]{0,9}", "[1-9][0-9]{0,9}")
-ENTRY = "([a-z+-]{1,64})=([0-9]{1,10}:[0-9]{1,10}:[0-9]{1,10}:[0-7]{1,4})"
+FORMS = ("strict|report", "[^.]*", "[0-9]{1,4}:[0-9]{1,7}",
+         "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "0|[1-9][0-9]{0,9}", "0|[1-9][0-9]{0,9}")
+# The mode as `stat -c %a` prints it: no leading zero, which would never match.
+ENTRY = "([A-Za-z0-9_+-]{1,64})=([0-9]{1,10}:[0-9]{1,10}:[0-9]{1,10}:(?:0|[1-7][0-7]{0,3}))"
 
 def refuse(why):
     sys.exit("refuse detach_test_volume:" + why)
@@ -248,7 +155,8 @@ def survey(device, ids):
 
 def root_only(path, forbidden):
     st = os.lstat(path)
-    return stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & forbidden
+    return (stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and st.st_gid == 0
+            and not st.st_mode & forbidden)
 
 def check_device(loop, device, uuid):
     fd = os.open(loop, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -262,16 +170,22 @@ def check_device(loop, device, uuid):
     finally:
         os.close(fd)
 
+def link(path):
+    try:
+        return os.readlink(path)
+    except OSError:  # it ended or closed the file meanwhile
+        return ""
+
 def holders(device):
     # For the message only. It reads the text of links and follows none.
-    here, shown = os.readlink("/proc/self/ns/mnt"), 0
+    here, shown = link("/proc/self/ns/mnt"), 0
     for pid in filter(str.isdigit, os.listdir("/proc")):
         base = "/proc/" + pid
         try:
-            links = ["%s/cwd" % base, "%s/root" % base]
-            links += ["%s/fd/%s" % (base, name) for name in os.listdir("%s/fd" % base)]
-            held = any(on_target(os.readlink(link)) for link in links)
-            if not held and os.readlink("%s/ns/mnt" % base) != here:
+            names = os.listdir("%s/fd" % base)
+            held = any(on_target(link("%s/%s" % (base, name)))
+                       for name in ["cwd", "root"] + ["fd/" + name for name in names])
+            if not held and link("%s/ns/mnt" % base) != here:
                 with open("%s/mountinfo" % base, "rb") as table:
                     held = any(row.split(b" ")[2:3] == [device.encode()] for row in table)
         except OSError:
@@ -281,6 +195,20 @@ def holders(device):
             shown += 1
             if shown == 20:
                 return
+
+def unmount(target, device, ids):
+    # Looks before each attempt, so whatever appears on top is refused, not unmounted
+    # and mistaken for the volume. A short-lived user gets WAIT_SECONDS to go.
+    end = time.monotonic() + WAIT_SECONDS
+    while target in survey(device, ids):
+        code = call("umount2", target.encode(), NOFOLLOW)
+        if code and code != errno.EBUSY:
+            refuse("umount:%s:%s" % (target, errno.errorcode.get(code, code)))
+        if code and time.monotonic() >= end:
+            holders(device)
+            refuse("busy:%s is still in use; nothing was forced" % target)
+        if code:
+            time.sleep(0.2)
 
 def released(loop):
     # An exclusive open of the device fails while its file system is alive anywhere:
@@ -353,33 +281,29 @@ def audit(top, expected):
     return wrong
 
 def main(argv):
-    if len(argv) < 6 or not all(map(re.fullmatch, FORMS, argv)):
+    if len(argv) < 7 or not all(map(re.fullmatch, FORMS, argv)):
         refuse("usage")
-    loop, device, uuid, view, volume = argv[:5]
+    mode, loop, device, uuid, view, volume = argv[:6]
     if not loop.startswith("/dev/loop") or not re.fullmatch("[0-9]{1,4}", loop[9:]):
         refuse("usage")
-    pairs = [re.fullmatch(ENTRY, item) for item in argv[5:]]
+    pairs = [re.fullmatch(ENTRY, item) for item in argv[6:]]
     if not all(pairs) or len({pair[1] for pair in pairs}) != len(pairs):
         refuse("usage")
     expected = {pair[1]: pair[2] for pair in pairs}
     ids = dict(zip(TARGETS, (view, volume)))
     if os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt"):
         refuse("not_the_host_namespace")
-    if not all(root_only(path, 0o022) for path in ("/", "/srv")):
+    if not all(root_only(path, 0o022) for path in ("/", "/srv", "/run")):
         refuse("parent")
     found = survey(device, ids)
     if not found and not os.path.exists("/sys/dev/block/%s/loop/backing_file" % device):
-        print("pass detach_test_volume volume=not_attached audit=none")
+        if mode == "strict":
+            refuse("not_attached:nothing was audited; S6-05-reattach does that before it mounts")
+        print("done detach_test_volume volume=not_attached audit=none")
         return
     check_device(loop, device, uuid)
     for target in TARGETS:
-        if target in found:
-            code = call("umount2", target.encode(), NOFOLLOW)
-            if code == errno.EBUSY:
-                holders(device)
-                refuse("busy:%s is still in use; nothing was forced" % target)
-            if code:
-                refuse("umount:%s:%s" % (target, errno.errorcode.get(code, code)))
+        unmount(target, device, ids)
     if survey(device, ids):
         refuse("mounted_again")
     if not all(root_only(path, 0o077) for path in TARGETS):
@@ -411,8 +335,11 @@ def main(argv):
         refuse("still_in_use:after the audit")
     for what in wrong:
         log("found " + what)
-    if wrong:
+    if wrong and mode == "strict":
         refuse("audit:%d findings; the volume is detached and root-only" % len(wrong))
+    if wrong:
+        print("done detach_test_volume volume=detached audit=findings:%d" % len(wrong))
+        return
     print("pass detach_test_volume volume=detached audit=clean")
 
 if __name__ == "__main__":
@@ -427,16 +354,16 @@ if __name__ == "__main__":
 SHARED_BLOCKS = {
     "detach_test_volume": DETACH_TEST_VOLUME,
     "take_owner_file": TAKE_OWNER_FILE,
-    "require_all": REQUIRE_ALL,
-    "measured_fields": MEASURED_FIELDS,
-    "check_clock": CHECK_CLOCK,
-    "require_not_enabled": REQUIRE_NOT_ENABLED,
-    "require_free_gib": REQUIRE_FREE_GIB,
     "log_capacity": LOG_CAPACITY,
-    "card_temp": CARD_TEMP,
 }
 
 
 def framed(name):
     """The block between the marker lines a card must carry around it."""
     return f"# BEGIN shared:{name}\n{SHARED_BLOCKS[name]}# END shared:{name}\n"
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in SHARED_BLOCKS:
+        sys.exit(f"usage: shared_blocks.py {'|'.join(SHARED_BLOCKS)}")
+    sys.stdout.buffer.write(framed(sys.argv[1]).encode("ascii"))
