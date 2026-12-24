@@ -214,9 +214,10 @@ def output_frame(card_id, log_name, result, status, log_bytes, data):
     """The bytes `next` writes after a card: header line, `copied` bytes of log
     content, a newline, and a trailer line that repeats the header's fields.
 
-    Content goes out only with status `complete` (the whole log, at most
-    MAX_CARD_OUTPUT bytes); every other status copies nothing. `sha256` is the
-    digest of the copied bytes, which are then the whole log, or `-`."""
+    Content goes out with status `complete` (the whole log, at most
+    MAX_CARD_OUTPUT bytes) and `truncated_tail` (whole lines from the end of a
+    longer log); every other status copies nothing. `sha256` is the digest of
+    the copied bytes when they are the whole log (`complete`), otherwise `-`."""
     digest = sha256_hex(data) if status == "complete" else "-"
     fields = (f"card={card_id} log={log_name} result={result} status={status} "
               f"log_bytes={log_bytes} copied={len(data)} sha256={digest}").encode("ascii")
@@ -776,10 +777,12 @@ class PosixOps:
     def read_card_log(self, handle, log_path, cap):
         """Read the log this `next` created for its card, through the descriptor
         kept from its creation. Returns (status, data, log_bytes); data is
-        empty unless status is `complete`:
+        empty unless status is `complete` or `truncated_tail`:
 
         - `complete`: the whole log, at most `cap` bytes, unchanged while read;
-        - `over_cap`: the log holds more than `cap` bytes; nothing is copied;
+        - `truncated_tail`: the log holds more than `cap` bytes; data is the
+          whole lines within its last `cap` bytes (a failing card's refusal is
+          at its end), never usable as the whole output;
         - `custody`: the file is no longer one 0600 regular file with a trusted
           owner, or its name no longer leads, without following a link, to
           that same file (replaced, linked, moved or a symlink);
@@ -804,22 +807,25 @@ class PosixOps:
                 os.close(parent)
             if (named.st_dev, named.st_ino) != (before.st_dev, before.st_ino):
                 return "custody", b"", before.st_size
-            if before.st_size > cap:
-                return "over_cap", b"", before.st_size
+            start = max(0, before.st_size - cap)  # over the cap: only its last `cap` bytes
             chunks, total = [], 0
             while total <= cap:
-                chunk = os.pread(fd, min(65536, cap + 1 - total), total)
+                chunk = os.pread(fd, min(65536, cap + 1 - total), start + total)
                 if not chunk:
                     break
                 chunks.append(chunk)
                 total += len(chunk)
             after = os.fstat(fd)
-            if total > cap:
-                return "over_cap", b"", max(total, after.st_size)
-            if (after.st_size != total or before.st_size != total
+            if (after.st_size != start + total or before.st_size != after.st_size
                     or after.st_mtime_ns != before.st_mtime_ns or not self._log_ok(after)):
                 return "changed", b"", after.st_size
-            return "complete", b"".join(chunks), total
+            data = b"".join(chunks)
+            if start == 0:
+                return "complete", data, total
+            # the tail starts after the first newline in it, so it holds only
+            # whole lines: no cut-off line can look like a whole value
+            cut = data.find(b"\n")
+            return "truncated_tail", (data[cut + 1:] if cut >= 0 else b""), after.st_size
         except OSError:
             return "unreadable", b"", "-"
         finally:
@@ -1169,7 +1175,7 @@ class Runner:
             except OSError:
                 live = [None]  # unknown counts as alive
             status, data, size = ops.read_card_log(handle, log_path, MAX_CARD_OUTPUT)
-            if status == "complete" and live:
+            if live:  # whatever was read, a live writer may still change the log
                 status, data = "writers_live", b""
             result = "-" if code is None else code
             frame = output_frame(card_id, log_path.rsplit("/", 1)[1], result, status, size, data)

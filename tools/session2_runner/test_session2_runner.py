@@ -248,7 +248,9 @@ class FakeOps:
         if self.read_status is not None:
             return self.read_status, b"", len(data)
         if len(data) > cap:
-            return "over_cap", b"", len(data)
+            tail = data[-cap:]
+            cut = tail.find(b"\n")
+            return "truncated_tail", (tail[cut + 1:] if cut >= 0 else b""), len(data)
         return "complete", data, len(data)
 
     def write_out(self, data, seconds, stream="stdout"):
@@ -1444,7 +1446,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertIn("card_output_not_copied card=S6-05 status=writers_live", self.notes())
 
     def test_withheld_statuses_copy_nothing_and_say_so(self):
-        for status in ("over_cap", "custody", "changed", "unreadable"):
+        for status in ("custody", "changed", "unreadable"):
             with self.subTest(status=status):
                 self.setUp()
                 self.ops.read_status = status
@@ -1458,7 +1460,7 @@ class FakeRunnerTests(unittest.TestCase):
 
     def test_the_cap_is_exact(self):
         cap = runner.MAX_CARD_OUTPUT
-        for size, status in ((cap, "complete"), (cap + 1, "over_cap")):
+        for size, status in ((cap, "complete"), (cap + 1, "truncated_tail")):
             with self.subTest(size=size):
                 self.setUp()
                 self.ops.card_output["S6-05"] = b"a" * size
@@ -1466,6 +1468,24 @@ class FakeRunnerTests(unittest.TestCase):
                 fields, content = runner.parse_output_frame(self.frames()[0]["data"])
                 self.assertEqual((fields["status"], fields["log_bytes"], len(content)),
                                  (status, str(size), size if status == "complete" else 0))
+
+    def test_an_over_long_log_copies_a_labelled_tail_of_whole_lines(self):
+        log = b"".join(b"extent %07d\n" % i for i in range(80000)) + b"refuse extent_count\n"
+        self.assertGreater(len(log), runner.MAX_CARD_OUTPUT)
+        self.ops.card_output["S6-05"] = log
+        self.ops.behaviors["S6-05"] = {"rc": 8}
+        rc, _ = self.capture(self.runner.cmd_next)
+        self.assertEqual(rc, runner.EXIT_CARD_FAILED)
+        (out,) = self.frames()
+        fields, content = runner.parse_output_frame(out["data"])
+        self.assertEqual((fields["status"], fields["log_bytes"], fields["sha256"]),
+                         ("truncated_tail", str(len(log)), "-"))
+        self.assertTrue(content.endswith(b"refuse extent_count\n"))
+        self.assertTrue(log.endswith(content) and log[-len(content) - 1:-len(content)] == b"\n")
+        self.assertLessEqual(len(content), runner.MAX_CARD_OUTPUT)
+        with self.assertRaisesRegex(ValueError, "status_truncated_tail"):
+            runner.complete_card_output(out["data"], rc)
+        self.assertIn("card_output_not_copied card=S6-05 status=truncated_tail", self.notes())
 
 
 class OutputFrameTests(unittest.TestCase):
@@ -1510,11 +1530,35 @@ class OutputFrameTests(unittest.TestCase):
             runner.complete_card_output(good, 71)
         with self.assertRaisesRegex(ValueError, "result_mismatch"):
             runner.complete_card_output(self.frame(result="-"), 0)
-        with self.assertRaisesRegex(ValueError, "status_over_cap"):
-            runner.complete_card_output(self.frame(b"", status="over_cap", size=2 ** 20 + 1), 0)
+        with self.assertRaisesRegex(ValueError, "status_truncated_tail"):
+            runner.complete_card_output(
+                self.frame(b"tail\n", status="truncated_tail", size=2 ** 20 + 1), 0)
         forged_digest = good.replace(hashlib.sha256(b"abcdef\n").hexdigest().encode(), b"0" * 64)
         with self.assertRaisesRegex(ValueError, "digest_mismatch"):
             runner.complete_card_output(forged_digest, 0)
+
+    def test_the_readme_consumer_check_runs_as_written(self):
+        here = Path(__file__).resolve().parent
+        readme = (here / "README.md").read_text(encoding="utf-8")
+        code = readme.split("python3 -I -B -c '", 1)[1].split("' \\\n", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout = Path(tmp) / "next.out"
+            for stream, rc, expected in (
+                    (b"pass S6-12\n" + self.frame(b"envelope\n"), 0, b"envelope\n"),
+                    (self.frame(b"envelope\n"), 71, None),
+                    (self.frame(b"tail\n", status="truncated_tail", size=2 ** 20 + 1), 0, None),
+                    (self.frame(b"envelope\n")[:-3], 0, None)):
+                with self.subTest(rc=rc, end=stream[-12:]):
+                    stdout.write_bytes(stream)
+                    proc = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(here),
+                                           str(stdout), str(rc)], capture_output=True, timeout=60)
+                    if expected is None:
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertEqual(proc.stdout, b"")
+                        self.assertIn(b"ValueError", proc.stderr)
+                    else:
+                        self.assertEqual((proc.returncode, proc.stdout), (0, expected),
+                                         proc.stderr)
 
 
 class BundleTests(unittest.TestCase):
@@ -2081,7 +2125,7 @@ class PosixRunnerTests(unittest.TestCase):
                 state = json.loads(Path(run.state_path).read_text())
                 self.assertEqual((state["status"], state["next_index"]), (status, 0))
 
-    def test_exactly_the_cap_is_copied_and_one_byte_more_copies_nothing(self):
+    def test_exactly_the_cap_is_complete_and_one_byte_more_never_is(self):
         cap = runner.MAX_CARD_OUTPUT
         for size in (cap, cap + 1):
             with self.subTest(size=size):
@@ -2095,14 +2139,35 @@ class PosixRunnerTests(unittest.TestCase):
                 self.assertEqual(fields["log_bytes"], str(size))
                 if size == cap:
                     self.assertEqual(runner.complete_card_output(stream, rc), b"a" * cap)
-                else:
+                else:  # one line longer than the cap: no whole line fits in the tail
                     self.assertEqual((fields["status"], fields["copied"], fields["sha256"],
-                                      content), ("over_cap", "0", "-", b""))
+                                      content), ("truncated_tail", "0", "-", b""))
                     self.assertNotIn(b"aaaa", stream)
-                    with self.assertRaisesRegex(ValueError, "status_over_cap"):
+                    with self.assertRaisesRegex(ValueError, "status_truncated_tail"):
                         runner.complete_card_output(stream, rc)
                 self.assertTrue(self.grant_present())
                 self.assertEqual(json.loads(Path(run.state_path).read_text())["next_index"], 1)
+
+    def test_an_over_long_failing_log_copies_the_tail_with_its_refusal(self):
+        bodies = {cid: "true" for cid in CARD_IDS}
+        bodies["S6-05"] = "seq -f 'extent %07g' 1 90000; echo 'refuse extent_count'; exit 8"
+        run = self.prepare(bodies)
+        rc, stream = self.next_to_file(run)
+        self.assertEqual(rc, runner.EXIT_CARD_FAILED)
+        (log,) = Path(run.output_dir).iterdir()
+        full = log.read_bytes()
+        self.assertGreater(len(full), runner.MAX_CARD_OUTPUT)
+        fields, content = runner.parse_output_frame(stream)
+        self.assertEqual((fields["status"], fields["log_bytes"], fields["result"]),
+                         ("truncated_tail", str(len(full)), str(rc)))
+        self.assertTrue(content.endswith(b"refuse extent_count\n"))
+        self.assertTrue(content.startswith(b"extent "), "the tail starts with a whole line")
+        self.assertTrue(full.endswith(content) and full[-len(content) - 1:-len(content)] == b"\n")
+        self.assertLessEqual(len(content), runner.MAX_CARD_OUTPUT)
+        self.assertNotIn(b"extent 0000001\n", stream)
+        with self.assertRaisesRegex(ValueError, "status_truncated_tail"):
+            runner.complete_card_output(stream, rc)
+        self.assertFalse(self.grant_present())
 
     def closed_pipe(self):
         read_end, write_end = os.pipe()
@@ -2190,6 +2255,10 @@ class PosixRunnerTests(unittest.TestCase):
             "replaced": (f'f={logs}; printf FAKE > "$f.new"; chmod 600 "$f.new"; '
                          'mv "$f.new" "$f"; echo after'),
             "hardlink": f'f={logs}; ln "$f" "$f.second"; echo after',
+            # still one link, but the name now leads to another file: only the
+            # name check sees it
+            "moved": (f'f={logs}; mv "$f" "$f.moved"; printf FAKE > "$f"; chmod 600 "$f"; '
+                      'echo after'),
         }
         for kind, body in changes.items():
             with self.subTest(kind=kind):

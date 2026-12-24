@@ -142,11 +142,13 @@ A newline always separates the content from the trailer, which repeats the heade
 word for word. `result` is `next`'s own exit code. `status` is `complete` when the
 whole log (at most 1 MiB, exactly 1,048,576 bytes is still complete) was copied
 unchanged; then `copied` equals `log_bytes` and `sha256` is the digest of those bytes.
-Every other status copies **no** content (`copied=0`, `sha256=-`):
+A log over 1 MiB gives `truncated_tail`: the content is the whole lines within its last
+1 MiB, starting after the first newline there, so it never begins with a cut-off line;
+`copied` is less than `log_bytes` and `sha256` is `-`. Every other status copies **no**
+content (`copied=0`, `sha256=-`):
 
 | Status | Meaning |
 | --- | --- |
-| `over_cap` | The log holds more than 1 MiB |
 | `writers_live` | A member of the card's process group was still alive and could still write |
 | `custody` | The log is no longer one `0600` regular file with a trusted owner, or its name no longer leads to that file |
 | `changed` | Its size or modification time moved while it was read |
@@ -164,8 +166,28 @@ A copy is usable only when all of these hold; `complete_card_output(stdout, exit
 
 A cut copy (a closed or stalled reader, `next` killed) has no matching trailer at the
 end and is never usable; `next` also says `card_output_copy_failed` on standard error.
-An over-long log prints no prefix, so a cut-off value can never be taken as whole;
-the full log stays in root custody as evidence.
+
+Why a tail and not a prefix or nothing: the realistic over-long log is a failing
+`S6-05`, which prints a long `filefrag` listing before its refusal line, so the end is
+the part worth reading. The tail is only for reading: its status is never `complete`,
+`complete_card_output` refuses it, and a hand-off value is taken only from a complete
+copy. Cutting it at a line start means a one-line value is either whole or absent. The
+full log stays in root custody as evidence, and standard error says
+`card_output_not_copied ... status=truncated_tail`.
+
+A scripted consumer, for example a pipeline that must use a signed envelope within its
+55 s life, keeps `next`'s exit code and checks the copy without root, from a checkout
+of this directory (it exits non-zero, with the reason, unless the copy is complete):
+
+```sh
+sudo -n -- /usr/local/libexec/arxcovo-session2/session2-runner next > "$private/next.out"
+rc=$?
+python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import session2_runner as r
+sys.stdout.buffer.write(r.complete_card_output(open(sys.argv[2], "rb").read(), int(sys.argv[3])))' \
+  tools/session2_runner "$private/next.out" "$rc" > "$private/card.out" || exit 1
+```
+
+`$private` is an owner-only (`0700`) directory: the copy may hold private host data.
 
 The copy cannot change the recorded result or the grant: it runs after both are
 final and outside the lock, it never raises, and its exit code is the one already
