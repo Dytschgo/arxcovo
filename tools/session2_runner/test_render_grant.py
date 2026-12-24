@@ -464,6 +464,61 @@ class CheckModeTests(unittest.TestCase):
             self.assertRegex(line, r"^(pass|refuse|unknown) ")
         self.assertEqual(proc.returncode, 1 if any(l.startswith("refuse") for l in lines) else 0)
 
+    def run_as_root(self, name, *args, stop="\nsnap() {"):
+        """The card up to its first change, told that it is root: what root cannot read here is
+        what it could not read there. sudo gives no answer."""
+        text = self.files[name].decode().split(stop, 1)[0].replace("$(id -u)", "0")
+        text = text.replace("set -euo pipefail\n", "set -euo pipefail\nsudo() { return 1; }\n", 1)
+        return subprocess.run([BASH, "-c", text, "card", *args], capture_output=True, text=True, timeout=60,
+                              env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+
+    @unittest.skipIf(LINUX and os.getuid() == 0, "root can read everything")
+    def test_only_a_check_without_root_leaves_something_open(self):
+        closed, below = "/etc/shadow", "/root/example"
+        self.assertFalse(os.access(closed, os.R_OK) or os.access("/root", os.X_OK) or
+                         os.access("/etc/sudoers.d", os.X_OK), "this test needs them closed")
+        known = known_rules()
+        for name in (closed, below, "/etc/example-none"):
+            known["files"].append({"name": name, "path": name, "sha256": "d5" * 32})
+        self.render(known_sudo_rules=known)
+        install, revoke = "S6-session2-grant-install.sh", "S6-session2-grant-revoke.sh"
+        drop_in = f"absent:{schema.PRODUCTION_PATHS['sudoers_path']}"
+        out = self.run_check(install).stdout.splitlines()
+        with self.subTest("the login"):
+            for item in (f"known_file:{closed}", f"known_file:{below}", drop_in):
+                self.assertIn(f"unknown {item} (root only)", out)
+            self.assertIn("refuse known_file:/etc/example-none", out)
+            self.assertIn("unknown grant (root only)", self.run_check(revoke).stdout.splitlines())
+        for card, args, code, items in (
+                (install, (), 70, (f"known_file:{closed}", f"known_file:{below}", drop_in)),
+                (install, ("--check",), 1, (f"known_file:{closed}", drop_in, "sudo_rules")),
+                (revoke, ("--check",), 1, ("grant",))):
+            proc = self.run_as_root(card, *args)
+            for item in items:
+                with self.subTest("root", card=card, args=args, item=item):
+                    self.assertIn(f"refuse {item}", proc.stdout.splitlines(), proc.stdout + proc.stderr)
+            with self.subTest("root", card=card, args=args):
+                self.assertNotIn("(root only)", proc.stdout)
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+
+    def test_a_known_file_is_the_one_the_kernel_opens(self):
+        """`..` after a linked directory leads out of the directory behind the link."""
+        text = self.files["S6-session2-grant-install.sh"].decode()
+        block = "root_only() {" + text.split("\nroot_only() {", 1)[1].split("\npreconditions() {", 1)[0]
+        here, other = self.tmp / "here", self.tmp / "other"
+        (other / "sub").mkdir(parents=True), here.mkdir()
+        (here / "dir").symlink_to(other / "sub")
+        for place in (here, other):
+            (place / "script").write_text("same\n")
+        digest = hashlib.sha256(b"same\n").hexdigest()
+        for link, code in (("here/script", 0), ("here/dir/../script", 1)):
+            name = self.tmp / f"name{code}"
+            name.symlink_to(link)
+            script = (f"set -euo pipefail\n{block}\nroot_only() {{ :; }}\n"
+                      'sha_is() { [ "$(sha256sum -- "$2" | cut -c1-64)" = "$1" ]; }\n'
+                      f"if known_file {name} {here}/script {digest}; then exit 0; fi\nexit 1\n")
+            self.assertEqual(subprocess.run([BASH, "-c", script], timeout=60).returncode, code, link)
+
     def test_install_check_refuses_a_changed_review_card(self):
         (self.bundle / "review" / "S6-07.sh").write_bytes(b"tampered\n")
         proc = self.run_check("S6-session2-grant-install.sh")

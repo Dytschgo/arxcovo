@@ -401,6 +401,23 @@ def test_known_rules(work):
         refuses(grant, name, why)
         check(not RUNNER.parent.exists() and not SUDOERS.exists(), f"{name}: something is left")
 
+    # What the login may not read stays open in its --check. Root checks it or refuses, also a
+    # root that may not read everything, as on some network file systems.
+    weak = ("setpriv", "--bounding-set=-dac_override,-dac_read_search",
+            "--inh-caps=-dac_override,-dac_read_search", "bash", grant.install_card)
+    mine = f"known_file:{display}"
+    for path, mode, items in ((share / "display", 0o755, (mine,)), (share, 0o755, (mine, f"known_file:{dns}")),
+                              (SUDOERS.parent, 0o750, (f"absent:{SUDOERS}", f"absent:{STAGE}"))):
+        path.chmod(0)
+        out = grant.check()
+        weak_out = run(*weak, code=70)
+        path.chmod(mode)
+        for item in items:
+            check(f"unknown {item} (root only)\n" in out, f"--check, {path} closed", out)
+            check(f"refuse {item}\n" in weak_out, f"root, {path} closed", weak_out)
+        check("(root only)" not in weak_out and not RUNNER.parent.exists() and not SUDOERS.exists(),
+              f"root left something open, {path} closed", weak_out)
+
     for name, some in (("the denied command is gone", rules[:2] + rules[3:]),
                        ("the denied command comes first", [rules[0], rules[2], rules[1], *rules[3:]]),
                        ("a rule more", [*rules, allow + "/usr/bin/id"]), ("a rule less", rules[:-1]),
@@ -411,6 +428,11 @@ def test_known_rules(work):
     owner = pwd.getpwnam(LOGIN).pw_uid
     script, text = share / "display", (share / "display").read_text()
     (share / "copy").write_text(text), (share / "copy").chmod(0o755)
+
+    other = share.parent / "arx-root-test-other"
+    (other / "sub").mkdir(parents=True), other.chmod(0o755), (other / "sub").chmod(0o755)
+    (other / "display").write_text(text), (other / "display").chmod(0o755)
+    (share / "dir").symlink_to(other / "sub")
 
     def relink(target):
         display.unlink(), display.symlink_to(target)
@@ -423,6 +445,8 @@ def test_known_rules(work):
             ("a directory of the login", display, lambda: os.chown(share, owner, 0), lambda: os.chown(share, 0, 0)),
             ("a directory others may write", display, lambda: bin_dir.chmod(0o777), lambda: bin_dir.chmod(0o755)),
             ("the same text at another path", display, lambda: relink(share / "copy"),
+             lambda: relink("../lib/arx-root-test/display")),
+            ("a way back out of a linked directory", display, lambda: relink(f"{share}/dir/../display"),
              lambda: relink("../lib/arx-root-test/display")),
             ("a link to nothing", display, lambda: relink(share / "none"),
              lambda: relink("../lib/arx-root-test/display")),
