@@ -18,6 +18,10 @@ record after an independent review.**
   LH-07 and LH-08 path is **unverified on real hardware**.
 - The host stage does not exist yet, so `arxcovo-b1` was not compared with it. That check
   moves to Step 6, see [Conditions for Step 6](#conditions-for-step-6).
+- **The first start of this `arxd` changes the service database for good.** After it, the
+  legacy release cannot open its database again, even with TEST closed. No backup is planned
+  and the owner has not decided. See [One-way database changes](#one-way-database-changes).
+- Some acceptance rows were executed only in part. See [Open gaps](#open-gaps).
 - Step 5 authorizes no card and no root step. TEST stays closed.
 
 Prepared by: Claude `claude-opus-5-6`, a delegate that built none of the reviewed code.
@@ -26,16 +30,21 @@ Signed by: coordinator, on merge.
 
 ### Conditions for Step 6
 
-1. **B1 matches the host stage. Mandatory before the installer card may run.** The stage's
-   `assets.b1_attestor.verity_sha256` must equal the `arxcovo-b1` fs-verity digest
-   [below](#files-to-install). The draft cards of 2026-12-24 check only the SHA-256 there
-   (taken over). `arxd` compares the fs-verity value at launch and refuses a mismatch
+1. **B1 matches the host stage. Mandatory before the stage installer card, `S6-10`, may
+   run.** The stage's `assets.b1_attestor.verity_sha256` must equal the `arxcovo-b1` fs-verity
+   digest [below](#files-to-install). The earlier card `S6-04` installs B1 and compares its
+   measured fs-verity with the pinned digest, but no host stage exists then. The draft cards of
+   2026-12-24 check only the SHA-256 against the stage (taken over). `arxd` compares the
+   fs-verity value at launch and refuses a mismatch
    (`S/service/linux_test_installed/launch.rs:373`), but that is after the install.
-2. **The `hidepid` and `ProtectProc` check covers both quota observer units**, admission and
-   bound, not only `arxd.service`. See
+2. **The `hidepid` and `ProtectProc` check covers all four rendered quota observer units**,
+   not only `arxd.service`: admission and bound, each for the VM scope and the probe scope. See
    [Quota observers](#quota-observers-and-hidden-proc).
 3. **The bound observer has never run as a unit.** Its first run is the first real VM create.
    Treat its result as `unknown` until then.
+4. **Database decision before the first start of this `arxd`.** Either the owner accepts losing
+   the simple return to the legacy release, or a database backup is planned and made before
+   that start. See [One-way database changes](#one-way-database-changes).
 
 ### Two rows that were open
 
@@ -64,7 +73,7 @@ The first version of this record had the verdict `unknown` because of these two 
 | Security review, different family | `pass`. Gemini `gemini-4-neon`: PASS, no blockers, same tree. The code came from Claude and Codex builders. Verdict read by the preparer. No public link. |
 | Difference from the reviewed tree | `pass`. After `0f888f5c9`, [#1118](https://github.com/Dytschgo/arxcovo/pull/1118) changed only Proof 2 pins and their tests, and [#1119](https://github.com/Dytschgo/arxcovo/pull/1119) only this checklist and ADR 0101. |
 | Hosted checks, required | `pass`. [Main CI 51494657394](https://github.com/Dytschgo/arxcovo/actions/runs/51494657394): `verify (ubuntu-latest)` and `verify (windows-latest)` succeeded. |
-| `agent-review` | `pass`, on [#1119](https://github.com/Dytschgo/arxcovo/pull/1119#issuecomment-8016976587). The status is on the PR head `71b79f9a3`, carried from the reviewed head `c7bfe6d78`. That head has the same full tree as the frozen commit, which carries no status of its own. |
+| `agent-review` | `pass`, on [#1119](https://github.com/Dytschgo/arxcovo/pull/1119#issuecomment-8016976587). The status is on the PR head `71b79f9a3`, carried from the reviewed head `c7bfe6d78`. `71b79f9a3` has the same full tree as the frozen commit, which carries no status of its own. `c7bfe6d78` is older and lacks #1118. |
 | Advisory macOS | **No result.** [Run 51494657391](https://github.com/Dytschgo/arxcovo/actions/runs/51494657391) failed because its `rust` and `ui` jobs were cancelled. It is not a required check. |
 | Executed and skipped Linux tests | **4,944 run, 4,944 passed, 48 skipped** ([job 159138571835](https://github.com/Dytschgo/arxcovo/actions/runs/51494657394/job/159138571835)). Two of the passing tests skipped part of their work, see [Open gaps](#open-gaps). |
 | Linux authority-fence probes | `pass`. 22 tests, none skipped, including four compiler probes and the caller census ([job 159138572301](https://github.com/Dytschgo/arxcovo/actions/runs/51494657394/job/159138572301)) |
@@ -210,7 +219,7 @@ preparer read the current code and tests.
 | Row | Result | Evidence |
 | --- | --- | --- |
 | Authority-fence suite, Linux | `pass` | 22 tests, none skipped |
-| Windows compile-fail gate | `pass` | [Job 159138571089](https://github.com/Dytschgo/arxcovo/actions/runs/51494657394/job/159138571089) |
+| Windows compile-fail gate | `pass` | [Job 159138571695](https://github.com/Dytschgo/arxcovo/actions/runs/51494657394/job/159138571695): `check.py` ran 1 compile and 9 compile-fail cases |
 | 3c-2 probes and masked census | `pass` | Same Linux suite |
 | Frozen-set diff | `pass` | Above |
 | Reviews of B2 and 3c-1 | `pass`, taken over | B2: [#998](https://github.com/Dytschgo/arxcovo/pull/998). 3c-1: [#873](https://github.com/Dytschgo/arxcovo/pull/873) merged with A1, A2 and B1 accepted by the owner. #1101 fixed them and passed two reviews. |
@@ -229,7 +238,7 @@ preparer read the current code and tests.
 | `registration/` `0700`, `launch.sock` `0600` | `pass` | `S/service/linux_test_installed/filesystem.rs:573` and `:588`; `registration_listener_is_root_only_seqpacket_and_never_reclaims_a_leaf` |
 | No descriptor store, only `{0, 1, 2}` | `pass` | The entry code reads the loaded unit and refuses a nonzero value (`crates/arx-entry/src/ground.rs:817`). `descriptor_store_must_be_disabled` and `inherited_descriptors_refuse` passed. |
 | V23 and V24 | `pass` | `v23_upgrades_v22_and_reopens_with_existing_writer_history`, `v24_migrates_existing_v23_grants_and_retains_start_outcomes_across_reopen` |
-| Missing producers refuse | `pass` | `S/vm/linux_storage/native/installed/custody.rs:116`; `storage_without_stock_producers_refuses_without_searching_the_workspace` |
+| Missing producers refuse | `pass` | `S/vm/linux_storage/native/installed/custody.rs:116`; `storage_without_stock_producers_refuses_without_searching_the_workspace`. That this happens before any listener exists was read in source, not tested. |
 | Quota view limited to the pinned read-only view | `pass` | `writer_allows_only_the_pinned_read_only_quota_view`, `quota_view_must_be_a_separate_read_only_ext4_mount_before_any_readback` |
 | Btrfs `exclusive_operation` | `pass` | Eight allocator tests and `balance_even_when_paused_and_absent_or_torn_observations_refuse`. The real bind-mount case did not run. |
 | Ext4 group quota | `pass` | Three stock quota tests and four record tests |
@@ -239,10 +248,16 @@ preparer read the current code and tests.
 | Publishing off | `pass` | `S/service/linux_test_vm_enrollment.rs:112`; `enrollment_requires_standalone_and_forbids_publishing` |
 | Path A for every root step | `pass` | The row as reworded on 2026-12-24. Step 5 authorizes no root step and no card. Checked: both amendments of 2026-12-21 are marked as accepted by the owner. |
 | Offline collector tests | `pass` | 21 tests |
-| ADR 0101 acceptance rows | `pass` | Mapped [below](#adr-0101-acceptance-rows) |
+| ADR 0101 acceptance rows | `pass` | Mapped [below](#adr-0101-acceptance-rows). Several rows ran only in part; the rest is deferred. |
 | CI storage fixture absent from shipping bytes | `pass` | Test-only marker strings and the CI fixture domain are absent from both release files. Fixture records refuse. |
-| ADR 0100 steps and 3c-3 checks | `pass` | Mapped [below](#adr-0100-steps) |
+| ADR 0100 steps and 3c-3 checks | `pass` | Mapped [below](#adr-0100-steps) to a named test or an open gap. Many are only partly covered. |
 | `verify` jobs, `agent-review`, macOS link | `pass` | Sign-off table. The macOS run is linked and has no result. |
+
+Two limits of these tests:
+
+- The ACL and socket tests run as the test user. Ownership by `root:root` was read in source.
+- The upgrade and rollback test calls the production service entry, but models the installed
+  files and the unit in one process. No systemd is involved.
 
 ## Quota observers and hidden `/proc`
 
@@ -252,7 +267,8 @@ mount table?
 - **What the units set.** No packaged unit sets `ProtectProc=`, `ProcSubset=` or a `/proc`
   mount option. One template,
   [`arxcovo-linux-test-quota-observer.service`](../packaging/linux/arxcovo-linux-test-quota-observer.service),
-  renders both the admission and the bound observer (`stage/install/units.rs:43-62`).
+  renders four units: the admission and the bound observer, each for the VM scope and the
+  probe scope (`stage/install/units.rs:43-62`).
 - **What an observer needs.** Its own `/proc/self/status` and `/proc/thread-self/status`, and
   `/proc/<P0 pid>/mountinfo` (`custody/helper/stock.rs:70-75`,
   `provisioning/mounts/source.rs:24-58`). It opens no `exe`, `environ` or `ns` entry of P0.
@@ -263,8 +279,8 @@ mount table?
 - **Bound observer: `unknown` at run time.** It starts only when a VM is created, after P3. No
   trace or CI run has started it as a unit.
 - **Installed host: `unknown`.** The S6-07 pre-check settles `hidepid`. It reads `ProtectProc`
-  only for `arxd.service`. **It must also require `ProtectProc=default` for both observer
-  units.** The first real create settles the bound observer.
+  only for `arxd.service`. **It must also require `ProtectProc=default` for all four rendered
+  observer units.** The first real create settles the bound observer.
 
 This is not a checklist row. It is handed to Step 6 as conditions 2 and 3.
 
@@ -300,13 +316,17 @@ were reported to be byte for byte the release files above.
 ## Acceptance coverage
 
 "Deferred" means: **deferred to Linux hardware qualification, unverified on real hardware**.
+The preparer read the body of every test named in the two tables below. Where a test covers
+only part of a row, the table says so. "Not found" means: the preparer searched the executed
+tests by name and source and found none. Some of these parts could run in hosted CI, but no
+such test exists.
 
 ### ADR 0101 acceptance rows
 
 | Row | Executed in CI | Deferred |
 | --- | --- | --- |
-| Hosted boundary before Step 3e | Missing-producer refusal and in-process P1 to P3 tests | The Arch guest and its two builds |
-| Continuity and local writes | `hosted_original_pidfd_binds_both_held_execs_and_go_is_single_use`, queued-reply tests, 20 gate tests | Birth in a real delegated cgroup |
+| Hosted boundary before Step 3e | Missing-producer refusal and in-process P1 to P3 tests | The Arch guest and its two builds, including the order "refuse before any listener" |
+| Continuity and local writes | `hosted_original_pidfd_binds_both_held_execs_and_go_is_single_use`, `binding_errors_replay_and_wrong_credentials_close_the_stage`, queued grant replies, 20 gate tests | Birth in a real delegated cgroup, a fresh B2 observation after the child exec, the repeat with a lost monitor |
 | D2-2 entry proof | Proof 3 vectors, 117 `arx-entry` tests | Arch row on a real host |
 | D2-2 lifecycle | Six lifecycle cases in Proof 3 (Ubuntu row) | Full Arch lifecycle |
 | Ordinary bootstrap | `ordinary_work_waits_for_drop_and_explicit_main_thread_release`, `failed_credential_readback_runs_no_ordinary_work` | Installed start |
@@ -314,46 +334,53 @@ were reported to be byte for byte the release files above.
 | Credential history | Refusals in the trace checker's 182 tests | Trace: taken over, above |
 | Shipping history before deployment | Four record tests | Record not installed. Sentinel is Step 6. |
 | M1 stage and role ID | 22 stage tests, including mixed and legacy versions | Installed stage |
-| Cold start and successor | `cold_open_and_restart_preserve_p0_until_the_service_sampler_matures`, `a_restarted_service_refuses_the_old_actor` | Generated-unit journey |
+| Cold start and successor | **Parts only.** `cold_open_and_restart_preserve_p0_until_the_service_sampler_matures` tests one function with scripted readings. `a_restarted_service_refuses_the_old_actor` replays an old actor's hello. | The whole journey with generated units: crash, restart, restage, successor |
 | Actor readiness | 26 issuer-ready tests, `a_paused_actor_retires_at_the_bounded_cutoff` | Installed actor |
 | Listener ownership | Clean stop, crash before record 9 and foreign-leaf tests in `filesystem.rs` | PID 1 restart and reboot |
 | B1 launcher and final entry | 27 privileged cases, 39 refusal-harness tests | Real M1 boundary |
 | S1 predicates | Mask, roster, mixed-pair and interrupted-upgrade tests | Installed upgrade |
-| Four namespaces | `the_expected_scope_maps_every_record_field`, `any_moved_live_role_or_crossed_identity_refuses_the_observation` | Four real namespace pairs |
-| Queued authority reply | `a_reply_queued_across_a_revocation_is_refused_with_both_peers_live`, `a_reply_queued_or_fragmented_past_the_cutoff_is_refused` | Installed child producer |
-| Production child, revocation | `validity_lost_between_bind_and_return_rejects_the_completed_proof` | Real KVM |
-| Revocation at the local effect | `a_registered_go_needs_the_operation_and_a_withdrawal_at_the_cut_sends_nothing`, `withdrawal_at_status_or_each_cont_poll_is_refused_or_quarantined_never_resent` | Real QEMU |
-| Exec and namespace continuity | Seccomp and exec-monitor unit tests | Live perf and user-namespace parts were skipped |
-| Enrollment access, ACL shape, substitution | ACL, publication and record tests | Real second login |
+| Four namespaces | **Parts only, on fixture values.** `the_expected_scope_maps_every_record_field` checks the field mapping. `any_moved_live_role_or_crossed_identity_refuses_the_observation` changes only the cgroup namespace, and `stale_invocation_owner_shell_and_missing_fences_refuse_scope` only the PID namespace. | Four real equal pairs, a substitute for each namespace (user and mount: not found), a sibling in the right leaf |
+| Queued authority reply | **Grant reply only:** `a_reply_queued_across_a_revocation_is_refused_with_both_peers_live`, `a_reply_queued_or_fragmented_past_the_cutoff_is_refused` | The same cuts for a child reply (not found), the installed child producer |
+| Production child, revocation | **Does not meet the row.** `validity_lost_between_bind_and_return_rejects_the_completed_proof` tests only the guard object, without a child observation. | The whole row: both cuts through `InstalledIssuer::child` on real KVM |
+| Revocation at the local effect | `a_registered_go_needs_the_operation_and_a_withdrawal_at_the_cut_sends_nothing`, `withdrawal_at_status_or_each_cont_poll_is_refused_or_quarantined_never_resent`. Loss of the supervisor is modelled as a failed census. | Real QEMU, a really killed supervisor |
+| Exec and namespace continuity | Seccomp and exec-monitor unit tests: filter decisions and monitor state | Live perf and user-namespace parts were skipped. The actor's own child and a fresh witness after it. |
+| Enrollment access, ACL shape, substitution | ACL, publication and record tests | Real second login. A failed file or parent sync while the record is published: not found. |
 | Socket permissions | ACL, foreign-inode and handoff tests | Real second login |
 | Process and unit substitution | Wrong-peer, registration and unit-substitution tests | Real unit replacement |
 | Interrupted authentication and fences | Loss, stop and epoch tests; census and compiler probes | Installed interruption |
 
 ### ADR 0100 steps
 
-Tests were matched by name and purpose. The preparer read the source of only some of them and
-did not compare every sub-case.
+These tests use scripted storage helpers, a scripted manager or seeded rows. No test uses the
+real units. "**Partly open**" rows are repeated under [Open gaps](#open-gaps).
 
 | Step or check | Executed tests |
 | --- | --- |
-| 3c-1 | `probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment`, `prior_boot_matrix_drains_each_recovery_before_advancing_to_normal_p1`, `gated_acquire_preserves_epoch_for_every_open_phase_including_quarantine` |
-| 3c-2 | `accepted::accepted_peer_and_ledger`, `startup_pre_recovery_rejects_missing_or_mismatched_storage_epoch` |
-| 3c-3 | `tx1_rejects_epoch_lease_scope_capacity_and_late_revocation_without_rows`, `tx2_refuses_stale_authority_changed_checkpoints_and_unsealed_evidence` |
-| 3d | Actor, protocol and frame tests; `frames_carry_at_most_their_attached_descriptors_and_never_unseen_ones` |
-| 3e | Allocator, quota, observer and trim tests |
-| Normal entry | `live_qualification_creates_one_private_claim_then_reacquires_and_settles_it` |
-| Crash cuts | `v24_reservation_and_cancellation_survive_commit_cuts_and_lost_replies`, `v24_live_plan_and_publication_cuts_never_repeat_probe_dispatch` |
+| 3c-1 | `probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment`, `prior_boot_matrix_drains_each_recovery_before_advancing_to_normal_p1`, `gated_acquire_preserves_epoch_for_every_open_phase_including_quarantine`, `guarded_commit_completes_while_the_authenticated_helper_awaits_its_effect` |
+| 3c-2 | `accepted::accepted_peer_and_ledger`: a missing or wrong P1 epoch refuses before a ledger exists. `startup_pre_recovery_rejects_missing_or_mismatched_storage_epoch` tests something else, the stored boot epoch at recovery. |
+| 3c-3 | `tx1_rejects_epoch_lease_scope_capacity_and_late_revocation_without_rows`, `tx2_refuses_stale_authority_changed_checkpoints_and_unsealed_evidence`, `unlocked_setup_or_stage_failure_preserves_the_charge_and_confirmed_prefix` |
+| 3d | `every_record_and_media_role_round_trips_before_and_after_reservation`, `wrong_count_discards_every_right_before_interpreting_a_reply`, `frames_carry_at_most_their_attached_descriptors_and_never_unseen_ones` |
+| 3e | Allocator, quota, observer and trim tests. **Partly open:** they test the modules. The step asks for the production entry points. |
+| Normal entry | `live_qualification_creates_one_private_claim_then_reacquires_and_settles_it`. **Partly open:** it calls the custody function directly. The authenticated entry is tested apart, with scripted effects (`staged_qualify_opens_once_and_leaves_dispatch_closed`). No test joins both and yields both LH receipts. |
+| Crash cuts | `a_qualify_that_dies_after_reservation_can_never_replay_its_preparation` (release spend), `v24_reservation_and_cancellation_survive_commit_cuts_and_lost_replies`, `v24_live_plan_and_publication_cuts_never_repeat_probe_dispatch`, `v24_lost_removal_and_terminal_replies_do_not_repeat_unlink_or_discharge`, `qualification_publication_is_durably_fail_closed_and_always_turns_over` |
 | Terminal write interrupted | `settled_qualification_keeps_joined_evidence_through_pruning_and_reopen` |
-| P1 cleanup on reopen | `v24_reopens_each_cleanup_cut_with_the_same_owner_and_a_fresh_sweep` |
-| Start submission, sent but unanswered | `pending_start_refuses_resubmission_and_cancellation_on_the_same_boot`, `v24_pre_spawn_refusals_preserve_the_last_helper_for_the_next_sweep` |
-| Resolved start, unit drainage | `failed_writer_needs_the_exact_drained_readback_and_authenticated_invocation`, `only_a_drained_inactive_or_failed_unit_is_settled` |
-| P1 refusals and reopening | `v24_refused_writer_pin_rolls_back_its_epoch_and_grant_across_reopen`, `cleanup_owner_check_refuses_every_missing_or_changed_owner_field` |
-| Cleanup lease, ordinary verbs and stale authority | `cleanup_lease_refuses_ordinary_verbs_and_stale_authority_in_worker_loop` |
+| P1 cleanup on reopen | `v24_reopens_each_cleanup_cut_with_the_same_owner_and_a_fresh_sweep`, `v24_preplan_cancels_once_without_storage_even_after_lost_baseline_reply`, `reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstrap`. **Partly open:** the turnover cuts between the epoch commit and a lost bind reply, with the new helper alive or gone, were not found. |
+| Start submission, sent but unanswered | `pending_start_refuses_resubmission_and_cancellation_on_the_same_boot`, `v24_pre_spawn_refusals_preserve_the_last_helper_for_the_next_sweep`, `start_submitter_keeps_the_manifest_lock_across_exec`. **Partly open:** they test the ledger rows and the lock. A killed responder, and late, queued or cancelled jobs after a lost reply, were not found. |
+| Resolved start, unit drainage | `failed_writer_needs_the_exact_drained_readback_and_authenticated_invocation`, `only_a_drained_inactive_or_failed_unit_is_settled`, `a_unit_that_did_not_end_is_stopped_once_and_read_back`. **Partly open:** they test the decision on scripted readbacks, not a real unit, cgroup or the cleanup that follows. |
+| P1 refusals and reopening | `v24_refused_writer_pin_rolls_back_its_epoch_and_grant_across_reopen`, `cleanup_owner_check_refuses_every_missing_or_changed_owner_field`, `reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstrap`. **Partly open:** a bare fence flag, an incomplete resource reconciliation and a reopen on another boot after the first plan were not found for this private claim. |
+| Cleanup lease, ordinary verbs and stale authority | `cleanup_lease_refuses_ordinary_verbs_and_stale_authority_in_worker_loop`: all nine ordinary effects and five changed authorities. **Partly open:** a wrong epoch and an expired lease in that loop, the changed authority at activation, and the repeat at confirmation were not found. |
 | Admission authority | `qualification_capability_expires_with_either_clock_and_cannot_reload_a_spend`, `stage_rejects_mixed_host_pins`. **Partly open:** no single test was found that varies every listed value one at a time. |
-| Admission lock order | `real_grant_acquisition_holds_admission_and_leaves_store_available_to_both_peer_steps` |
+| Admission lock order | **Partly open.** `real_grant_acquisition_holds_admission_and_leaves_store_available_to_both_peer_steps` covers the P1 grant: both peer steps run outside a store transaction. `qualification_waits_for_held_public_commit` covers the final qualification commit against a create, in both orders. **No executed test covers the required case:** the reservation path waits for `VmStore` while the release database lock is taken independently. By source reading the order is obeyed, see below. |
 | Isolation | `qualification_charge_is_private_and_preplan_rows_survive_reopen`. **Partly open:** no test was found that checks every excluded consumer by name. |
-| Scope reuse | `historical_scope_and_both_independent_aliases_refuse_before_charge` |
-| Prior-boot rows | `flat_recovery_requires_each_crash_rows_identity_intent_and_usage`, `pending_recovery_only_syncs_absence_and_settles_after_confirmation`, `preparing_and_prepared_keep_clone_progress_durable_across_lost_replies` |
+| Scope reuse | `historical_scope_and_both_independent_aliases_refuse_before_charge`. **Partly open:** the historical scope is a seeded row, not the result of a cleanup, and its receipt is not read again. |
+| Prior-boot rows | `flat_recovery_requires_each_crash_rows_identity_intent_and_usage`, `pending_recovery_only_syncs_absence_and_settles_after_confirmation`, `preparing_and_prepared_keep_clone_progress_durable_across_lost_replies`, and the matrix test under 3c-1. **Partly open:** the case with unknown members was not found. |
+
+**Lock order by source reading.** `qualify_probe` (`S/vm/linux_storage/native/installed/custody/session/qualification.rs:316-433`)
+takes the release lock and drops it again before it waits for `VmStore`. The probe effect runs
+outside any store transaction. The reservation then locks `VmStore` first and takes the release
+lock only in the commit guard (`S/store/vm/connection.rs:473-485`,
+`S/service/linux_test_installed/release/journal.rs:73-97`). So this is a missing test, not a
+known fault.
 
 ## Open gaps
 
@@ -366,7 +393,16 @@ Compiled-only or skipped work does not count as executed.
 - **Marked `#[ignore]` in source, so compiled only in this job:** the real bind-mounted
   `exclusive_operation` leaf, guest birth in a delegated cgroup, and five paused-KVM tests that
   need a delegated cgroup and fs-verity.
-- The two "partly open" ADR 0100 checks above.
+- **ADR 0100, partly open:** admission lock order, admission authority, isolation, normal
+  entry, P1 cleanup on reopen, start submission, resolved start, P1 refusals, cleanup lease,
+  scope reuse, prior-boot rows and step 3e. The table above says what is missing in each.
+- **Admission lock order:** no executed test lets the reservation path wait for `VmStore`
+  while the release database lock is taken independently.
+- **ADR 0101, parts without any test:** a queued or late child reply, a substituted user or
+  mount namespace, and a failed sync while the enrollment record is published.
+- `accepted_peer_and_ledger` ends early, and still passes, on a kernel without pidfd
+  identities. The log does not show which branch ran. Other tests that need the same kernel
+  feature passed in the same job, so the full branch very likely ran.
 - The A1, A2 and B1 write failures that no test covers.
 - Every "deferred" entry above, the bound observer as a unit, and `MIN_EXCLOP_KERNEL` on
   Sentinel.
@@ -378,10 +414,23 @@ Compiled-only or skipped work does not count as executed.
 | #1114 leaves some refused Starts locked. No forced clearance exists. | Known limit | Accepted by Dylan, 2026-12-23. See [ADR 0096](adr/0096-linux-test-storage-custody.md). |
 | Three root-only faults in the Session 2 runner | P3 | Accepted by Dylan, 2026-12-22. See [ROADMAP](ROADMAP.md#known-issues--later-release). |
 | Stopping the service during a Start quarantines that boot until the next service start. | Fails closed | Review note. Do not stop the service during a Start in Step 6. |
-| An older `arxd` refuses the VM store after this build opens it (schema 26). | Rollback limit | Review note. Plan the rollback before the first start. |
+| Two one-way database changes. The legacy release cannot open its database after the first start of this `arxd`. | Rollback limit | **Open. The owner has not decided.** [Condition 4](#conditions-for-step-6), details [below](#one-way-database-changes). |
 | A panic inside the release observer's worker is raised again at `runtime.rs:745` and makes the shutdown drain fail. | Fails closed | Review note, not fixed |
-| `ProtectProc` is not checked for the two quota observer units. | Fails closed | [Condition 2](#conditions-for-step-6) |
+| `ProtectProc` is not checked for the four quota observer units. | Fails closed | [Condition 2](#conditions-for-step-6) |
 | The storage start and the event limit had little margin in the trace. | May refuse a future trace | Open. No limit was changed. |
 | Two dated statements in the operator documents are out of date: the publication gate is now built, and the resource provisioner is now in this repository (`custody/helper/provision/resources.rs:395-441`). | Documentation | Not corrected here: each is a longer paragraph, not a one-line fix. They are in `linux-test-operator-evidence.md:52-70` and `:79-95` and `sentinel-test-vm-readiness.md:398-420`. Correct them before Step 6 relies on them. |
+
+### One-way database changes
+
+| Database | Change | When | Who can no longer open it |
+| --- | --- | --- | --- |
+| `<state_dir>/activity.sqlite3` | Schema 5 to 6 (`S/store.rs:182`) | At the first ordinary start (`S/service/application.rs:274`), even with TEST closed | Every release that knows only schema 5 or lower. That includes the legacy release on the host (its schema is taken over from [PROGRESS](PROGRESS.md), Batch 85). |
+| `<state_dir>/linux-test/vm/activity.sqlite3` | To schema 26 (`S/store/vm.rs:82`) | When the TEST runtime first opens (`S/service/linux_test_installed/runtime/open.rs:46-67`), not at an ordinary start with TEST closed | Every build before [#1114](https://github.com/Dytschgo/arxcovo/pull/1114). Those stop at schema 25. |
+
+- There is no downgrade. The rows are carried over, but the older program refuses the file.
+- Going back would need a copy of the database made before the first start, with the service
+  stopped. Restoring it loses every row written since.
+- The runbook plans no such backup. Its card `S6-03b` backs up only the legacy unit, drop-ins
+  and binary, and it calls the legacy release's access to the later state "not established".
 
 The Session 2 cards are outside this record. This record does not approve them.
