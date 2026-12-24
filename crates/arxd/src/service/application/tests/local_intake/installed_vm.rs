@@ -47,6 +47,13 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant as TokioInstant};
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod composed;
 mod custody_edges;
 mod delivery;
 mod delivery_edges;
@@ -71,6 +78,8 @@ const RECIPE_ID: &str = "03030303030303030303030303030303";
 const RECIPE_DIGEST: [u8; 32] = [0x33; 32];
 type WriterWitness = Box<dyn Fn(&rusqlite::Connection) -> bool + Send + Sync>;
 type ArmedBarrier = (mpsc::Sender<()>, mpsc::Receiver<()>);
+/// Builds the live backend a composed test routes through, over each opened store.
+type Route = Box<dyn Fn(Arc<crate::store::vm::VmStore>) -> Arc<dyn LiveBackendPort> + Send + Sync>;
 
 fn hex16(byte: u8) -> NonzeroHex<16> {
     hex::encode([byte; 16]).parse().unwrap()
@@ -107,14 +116,28 @@ struct LiveCounters {
     private_cleanups: AtomicU64,
     barriers: Mutex<HashMap<&'static str, ArmedBarrier>>,
     exit_at: Mutex<Option<&'static str>>,
+    /// The opened store, so the fake guest settles a boot's Start permission as the real one.
+    permits: Mutex<std::sync::Weak<crate::store::vm::VmStore>>,
+    /// A composed test's real route: every backend call goes to it instead of the script.
+    route: Mutex<Option<Route>>,
+    routed: Mutex<Option<Arc<dyn LiveBackendPort>>>,
 }
 
 struct ControlledLiveBackend {
     counters: Arc<LiveCounters>,
 }
 
+impl ControlledLiveBackend {
+    fn routed(&self) -> Option<Arc<dyn LiveBackendPort>> {
+        self.counters.routed.lock().unwrap().clone()
+    }
+}
+
 impl LiveBackendPort for ControlledLiveBackend {
-    fn start(&self, boot: BootIdentity, _by: TokioInstant) -> BoxFuture<'_, Option<LiveBoot>> {
+    fn start(&self, boot: BootIdentity, by: TokioInstant) -> BoxFuture<'_, Option<LiveBoot>> {
+        if let Some(route) = self.routed() {
+            return Box::pin(async move { route.start(boot, by).await });
+        }
         let counters = self.counters.clone();
         Box::pin(async move { start_effect(&counters, boot) })
     }
@@ -125,6 +148,9 @@ impl LiveBackendPort for ControlledLiveBackend {
         by: TokioInstant,
         fence: DeliveryGuard,
     ) -> BoxFuture<'_, Guarded<Option<LiveBoot>>> {
+        if let Some(route) = self.routed() {
+            return Box::pin(async move { route.start_guarded(boot, by, fence).await });
+        }
         let counters = self.counters.clone();
         Box::pin(async move {
             counters.park_before_transfer().await;
@@ -144,8 +170,11 @@ impl LiveBackendPort for ControlledLiveBackend {
     fn readiness<'a>(
         &'a self,
         challenge: &'a ReadinessChallenge,
-        _by: TokioInstant,
+        by: TokioInstant,
     ) -> BoxFuture<'a, Option<ReadinessWitness>> {
+        if let Some(route) = self.routed() {
+            return Box::pin(async move { route.readiness(challenge, by).await });
+        }
         Box::pin(async move {
             let arx_guest::protocol::Request::Hello {
                 challenge: token, ..
@@ -167,7 +196,10 @@ impl LiveBackendPort for ControlledLiveBackend {
         })
     }
 
-    fn graceful_stop(&self, boot: BootIdentity, _by: TokioInstant) -> BoxFuture<'_, GracefulStop> {
+    fn graceful_stop(&self, boot: BootIdentity, by: TokioInstant) -> BoxFuture<'_, GracefulStop> {
+        if let Some(route) = self.routed() {
+            return Box::pin(async move { route.graceful_stop(boot, by).await });
+        }
         let counters = self.counters.clone();
         Box::pin(async move { stop_effect(&counters, boot) })
     }
@@ -178,6 +210,9 @@ impl LiveBackendPort for ControlledLiveBackend {
         by: TokioInstant,
         fence: DeliveryGuard,
     ) -> BoxFuture<'_, Guarded<GracefulStop>> {
+        if let Some(route) = self.routed() {
+            return Box::pin(async move { route.graceful_stop_guarded(boot, by, fence).await });
+        }
         let counters = self.counters.clone();
         Box::pin(async move {
             counters.park_before_transfer().await;
@@ -196,8 +231,11 @@ impl LiveBackendPort for ControlledLiveBackend {
     fn force_reap(
         &self,
         boot: BootIdentity,
-        _by: TokioInstant,
+        by: TokioInstant,
     ) -> BoxFuture<'_, Option<ReleaseEvidence>> {
+        if let Some(route) = self.routed() {
+            return Box::pin(async move { route.force_reap(boot, by).await });
+        }
         let counters = self.counters.clone();
         Box::pin(async move { private_release(&counters, boot) })
     }
@@ -205,8 +243,11 @@ impl LiveBackendPort for ControlledLiveBackend {
     fn recover(
         &self,
         boot: BootIdentity,
-        _by: TokioInstant,
+        by: TokioInstant,
     ) -> BoxFuture<'_, Option<ReleaseEvidence>> {
+        if let Some(route) = self.routed() {
+            return Box::pin(async move { route.recover(boot, by).await });
+        }
         let counters = self.counters.clone();
         Box::pin(async move { private_release(&counters, boot) })
     }
@@ -214,8 +255,11 @@ impl LiveBackendPort for ControlledLiveBackend {
     fn dispose(
         &self,
         offline: OfflineTestVm,
-        _by: TokioInstant,
+        by: TokioInstant,
     ) -> BoxFuture<'_, Option<StorageRelease>> {
+        if let Some(route) = self.routed() {
+            return Box::pin(async move { route.dispose(offline, by).await });
+        }
         let counters = self.counters.clone();
         Box::pin(async move {
             counters.disposes.fetch_add(1, Ordering::SeqCst);
@@ -235,6 +279,7 @@ fn private_release(counters: &LiveCounters, boot: BootIdentity) -> Option<Releas
         return None;
     }
     counters.boots.lock().unwrap().remove(&boot.vm.vm_id);
+    counters.settle_permit(boot, false);
     ReleaseEvidence::verified(boot, true, true)
 }
 
@@ -251,6 +296,7 @@ fn start_effect(counters: &LiveCounters, boot: BootIdentity) -> Option<LiveBoot>
         .unwrap()
         .push(media_ver);
     counters.boot_history.lock().unwrap().push(boot);
+    counters.settle_permit(boot, true);
     let (tx, rx) = watch::channel(());
     counters
         .boots
@@ -283,6 +329,23 @@ fn stop_effect(counters: &LiveCounters, boot: BootIdentity) -> GracefulStop {
 }
 
 impl LiveCounters {
+    /// The fake guest's own permission step: a launched boot reserves, a released unused one
+    /// cancels; anything already terminal is left as it is.
+    fn settle_permit(&self, boot: BootIdentity, launched: bool) {
+        let store = self.permits.lock().unwrap().upgrade();
+        if let Some(store) = store {
+            store
+                .transact(|db| {
+                    crate::store::vm::linux_test::start_permit::settle_for_fixture(
+                        db,
+                        boot.boot_id,
+                        launched,
+                    )
+                })
+                .unwrap();
+        }
+    }
+
     /// Exit at a configured crash cut, or park at an armed barrier until released.
     fn pass_barrier(&self, point: &'static str) {
         if *self.exit_at.lock().unwrap() == Some(point) {
@@ -856,6 +919,11 @@ impl InstalledTestEffects for ControlledEffects {
         controller: &VmController<crate::service::linux_test_installed::runtime::InstalledClock>,
         _scope: &InstalledScope,
     ) {
+        let store = controller.share_native_store();
+        *self.counters.permits.lock().unwrap() = Arc::downgrade(&store);
+        if let Some(route) = &*self.counters.route.lock().unwrap() {
+            *self.counters.routed.lock().unwrap() = Some(route(store));
+        }
         if self.seed_template {
             controller
                 .installed_seed_template(TEMPLATE_ID, GOLDEN_GEN, RECIPE_ID, RECIPE_DIGEST)

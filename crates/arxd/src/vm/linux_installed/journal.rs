@@ -23,7 +23,7 @@ use super::{
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::linux_test_installed::protocol::Scope,
-    store::vm::VmStore,
+    store::vm::{VmStore, linux_test::start_permit::CancelOutcome},
     vm::{
         Id,
         linux_storage::native::installed::InstalledStorageCustody,
@@ -355,6 +355,60 @@ impl WriterGrants for FixedGrant {
     }
 }
 
+/// A composed test's writer grant: the store's own current writer row, re-read at every use.
+#[cfg(test)]
+struct StoreGrant(Arc<VmStore>);
+
+#[cfg(test)]
+impl WriterGrants for StoreGrant {
+    fn current(&self) -> AdmitResult<StorageWriterGrant> {
+        self.0
+            .read_only(|db| {
+                Ok(db.query_row(
+                    "SELECT binding,epoch FROM linux_test_writer_v1 WHERE singleton=1",
+                    [],
+                    |r| {
+                        Ok(StorageWriterGrant {
+                            binding: r.get(0)?,
+                            epoch: r.get(1)?,
+                        })
+                    },
+                )?)
+            })
+            .map_err(|_| Refusal::Binding)
+    }
+}
+
+/// Composed route tests: the service's own journal server and ledger over `store`'s guest
+/// journal, for an attested owner with `(uid, gid)` and the store's current writer.
+#[cfg(test)]
+pub(crate) fn composed_server(
+    store: Arc<VmStore>,
+    (uid, gid): (u32, u32),
+) -> anyhow::Result<(Arc<dyn JournalServer>, Arc<dyn LedgerView>)> {
+    use crate::vm::linux_test_admission::{
+        native::tests::make_authority, owner_custody::fixtures::attest_scope,
+    };
+    let mut id = make_authority(1, [1; 32]).scope.identity();
+    (id.owner.uid, id.owner.primary_gid) = (uid, gid);
+    let scope = attest_scope(&id, &id).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let journal = LocalGuestJournal::new(store.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let ledger = ServiceLedger::with_grants(
+        Arc::new(journal),
+        &scope,
+        Arc::new(StoreGrant(store)),
+        Arc::new(AlwaysLive),
+    );
+    let leaves = Arc::new(LeafRegistry::new(std::process::id()));
+    let server = Arc::new(GuestJournalServer::new(
+        ledger,
+        leaves,
+        id.actor.id,
+        id.boot,
+    ));
+    Ok((server.clone(), server))
+}
+
 impl ServiceLedger {
     /// P3 (ADR 0100 Decision 2 and 3): the B2 service witness of the accepted `session`, then
     /// the matching nonzero P1 writer epoch, and only then the custody's writer grants and
@@ -453,6 +507,26 @@ pub(crate) trait LedgerView: Send + Sync {
     fn closed(&self, boot: &BootIdentity) -> bool;
     /// The record is confirmed running for exactly this boot.
     fn running(&self, boot: &BootIdentity) -> bool;
+    /// Cancels exactly this registered boot's unused reservation permission under the service's
+    /// own current authority, committing before `cutoff` (ADR 0096 addition, 2026-12-23).
+    fn cancel_unreserved(&self, boot: &BootIdentity, cutoff: Instant) -> LocalCancel;
+}
+
+/// What the service's own ledger established about a boot's unused reservation permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalCancel {
+    /// The exact boot's unused permission is cancelled: the boot is released.
+    Cancelled,
+    /// Nothing was cancelled and nothing contradicts the ordinary attempt route: no permission
+    /// (registered before V26, or its scope settled), a reserved one, or a transient failure
+    /// (no current writer grant, the store lock, the cutoff, a store error) that read nothing
+    /// conclusive. The unchanged actor route decides; its evidence still needs the actor's
+    /// `Released` and the ledger's own closed record.
+    NotCancelled,
+    /// The boot's pending or cancelled permission names another target, fails the shared
+    /// verifier, is named by an attempt, or its run is already released. No release evidence
+    /// follows and the actor is not asked.
+    Contradicted,
 }
 
 /// Service-side journal server for one authenticated actor session.
@@ -818,6 +892,25 @@ impl LedgerView for GuestJournalServer {
     fn running(&self, boot: &BootIdentity) -> bool {
         self.phase(boot) == Some(AttemptPhase::RunningConfirmed)
     }
+    fn cancel_unreserved(&self, boot: &BootIdentity, cutoff: Instant) -> LocalCancel {
+        let Ok(auth) = self.ledger.auth() else {
+            return LocalCancel::NotCancelled;
+        };
+        match self
+            .ledger
+            .journal
+            .ledger_before(cutoff)
+            .and_then(|ledger| ledger.cancel_before_reserve(boot, &auth))
+        {
+            Ok(CancelOutcome::Cancelled(c)) if c.boot.request.boot == boot.boot_id => {
+                LocalCancel::Cancelled
+            }
+            Ok(CancelOutcome::Cancelled(_) | CancelOutcome::Contradicted) => {
+                LocalCancel::Contradicted
+            }
+            Ok(CancelOutcome::NotCancelled) | Err(_) => LocalCancel::NotCancelled,
+        }
+    }
 }
 
 /// Answers every nested journal request `Refused` and confirms nothing (no service ledger
@@ -836,6 +929,9 @@ impl LedgerView for RefusedJournal {
     }
     fn running(&self, _: &BootIdentity) -> bool {
         false
+    }
+    fn cancel_unreserved(&self, _: &BootIdentity, _: Instant) -> LocalCancel {
+        LocalCancel::NotCancelled
     }
 }
 

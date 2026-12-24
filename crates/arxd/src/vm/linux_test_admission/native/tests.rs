@@ -169,6 +169,12 @@ pub(in crate::vm) fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt
                  VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
                 params![scope_id, req.run_epoch.epoch, req.run_epoch.request.operation, r_act, req.run_epoch.request.boot, req.run_epoch.request.worker, req.run_epoch.request.transport],
             )?;
+            // The singleton fixture replaces the previous origin: retire its permission, then
+            // issue this boot's exactly as boot registration does.
+            db.execute("DELETE FROM linux_test_start_permit_v1 WHERE scope_id=?1", [scope_id])?;
+            let mut registered = req.run_epoch;
+            registered.request.activity = r_act;
+            crate::store::vm::linux_test::start_permit::issue(db, req.prep_operation, scope_id, registered)?;
             Ok(r_act)
         })
         .unwrap();

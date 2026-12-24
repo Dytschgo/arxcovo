@@ -5,7 +5,7 @@ use super::require_held_scope;
 use crate::{
     store::vm::linux_test::{
         BootEpoch, ReleaseOwner, ReleaseRoute, current_boot_with_release, disposal_owner,
-        live_release_owner,
+        live_release_owner, start_permit,
     },
     vm::{
         Id,
@@ -28,8 +28,17 @@ pub(super) fn released(db: &Connection, pin: LeasePin) -> Result<Released> {
     let allocation = allocated(db, &pin)?;
     let scope = pin.assignment.scope;
     let run = current_boot_with_release(db, scope.id)?;
+    // The pin's enrollment names the current host boot. Prior-boot recovery reads the writer
+    // row before advancing it, so only this comparison refuses a permit cancelled before a
+    // reboot (ADR 0096 addition: no case is recovered after a reboot).
+    let host_boot = pin.assignment.enrollment.boot;
     let worker = match run {
         None => WorkerRelease::NeverLaunched,
+        Some((boot, _))
+            if start_permit::cancelled(db, scope.id, allocation.operation, boot, host_boot)? =>
+        {
+            WorkerRelease::CancelledBeforeReserve(boot)
+        }
         Some((boot, _)) => {
             closed_run(db, allocation.operation, boot)?;
             WorkerRelease::Reaped(boot)
@@ -50,6 +59,11 @@ fn recorded_owner(db: &Connection, activity: i64, boot: BootEpoch) -> Result<Rel
     let action: i64 = db.query_row("SELECT action FROM activity WHERE id=?1", [activity], |r| {
         r.get(0)
     })?;
+    // A failed Start (action 3) records its own activity as the run's release owner. That
+    // proves the boot released, but a Start is no cleanup route: storage settles such a run
+    // only through the designated Expiry disposal owner (which `released` reads first), or a
+    // later Recovery after restart. Never map it to another route.
+    ensure!(action != 3, UNCONFIRMED);
     let route = match action {
         4 => ReleaseRoute::Stop,
         10 => ReleaseRoute::Recovery,

@@ -33,6 +33,7 @@ use std::{
     time::Instant,
 };
 
+mod expiry_race;
 #[path = "tests/storage.rs"]
 mod storage;
 mod tx1_tx2;
@@ -691,6 +692,10 @@ fn first_and_restart_boot_intent_record_replay_undo_and_reopen() -> Result<()> {
         .ctrl
         .installed_reconcile_start_accepted(&s.scope, start2.operation.id, boot2)?;
     assert_eq!(acc2, intent2);
+    // The accepted Start reached the guest, whose reservation spends the permission.
+    s.ctrl.store.transact(|db| {
+        crate::store::vm::linux_test::start_permit::settle_for_fixture(db, boot2, true)
+    })?;
     let in_flight2 = Some(StartReconciliationStatus::AcceptedInFlight { intent: intent2 });
     assert_eq!(s.recon(start2.operation.id)?, in_flight2);
     assert!(

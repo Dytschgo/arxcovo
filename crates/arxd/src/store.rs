@@ -1472,3 +1472,6 @@ fn validate_columns(db: &Connection) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+pub(crate) mod perf;

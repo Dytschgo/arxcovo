@@ -6,7 +6,7 @@ use crate::{
     store::vm::{
         count, disk_bytes,
         installed_linux::EnrollmentInput,
-        linux_test::{DROP_V24, DROP_V25},
+        linux_test::{DROP_V24, DROP_V25, DROP_V26},
     },
     vm::{Clock, ClockReading, VmController, VmPolicy, linux_storage::clone::writer::receipt},
 };
@@ -125,6 +125,7 @@ impl Case {
         })?;
         let ctrl = if migrate {
             ctrl.share_native_store().transact(|db| {
+                db.execute_batch(DROP_V26)?;
                 db.execute_batch(DROP_V25)?;
                 db.execute_batch(DROP_V24)?;
                 db.pragma_update(None, "user_version", 23)?;

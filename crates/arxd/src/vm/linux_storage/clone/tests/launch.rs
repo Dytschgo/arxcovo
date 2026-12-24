@@ -641,6 +641,7 @@ fn v19_upgrade_preserves_a_prepared_hold_without_inventing_launch_origin() {
         );
         case.store()
             .transact(|db| {
+                db.execute_batch(crate::store::vm::linux_test::DROP_V26)?;
                 db.execute_batch(crate::store::vm::linux_test::DROP_V25)?;
                 db.execute_batch(crate::store::vm::linux_test::DROP_V24)?;
                 db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;

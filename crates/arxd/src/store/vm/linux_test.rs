@@ -11,6 +11,10 @@ pub(crate) mod qualifier_anchor;
 #[cfg(test)]
 pub(crate) use qualifier_anchor::DROP_V25;
 pub(super) use qualifier_anchor::MIGRATE_V25;
+pub(crate) mod start_permit;
+#[cfg(test)]
+pub(crate) use start_permit::DROP_V26;
+pub(super) use start_permit::MIGRATE_V26;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")]
