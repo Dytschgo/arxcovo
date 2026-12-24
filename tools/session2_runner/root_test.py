@@ -229,7 +229,7 @@ class Grant:
         for card, text in self.cards.items():
             (self.bundle / "review" / f"{card}.sh").write_bytes(text)
         (self.bundle / "inputs/example-input.json").write_bytes(INPUT)
-        self.issued.mkdir(exist_ok=True)
+        self.issued.mkdir(0o700, exist_ok=True)  # /home there ignores the umask
         run("chown", "-R", f"{LOGIN}:", str(self.home))
         self.install_card = str(self.out / "S6-session2-grant-install.sh")
 
@@ -267,7 +267,7 @@ def verb(word, code=0):
     proc = subprocess.run(as_owner("--", str(RUNNER), word), stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, timeout=180)
     check(proc.returncode == code, f"{word} gave {proc.returncode}",
-          proc.stdout + audit() + run("namei", "-l", f"/home/{LOGIN}/issued", str(STATE / "review")))
+          proc.stdout + audit())
     return proc.stdout
 
 
