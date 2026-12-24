@@ -367,6 +367,48 @@ async fn start_and_public_stop_recheck_at_backend_transfer() {
     d.close().await;
 }
 
+/// Lock order: VM store, then release gate. A replay that holds the store waits for a transfer
+/// that holds the gate, so nothing inside the transfer may wait for the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_waits_for_a_start_transfer_without_deadlock() {
+    // A broken order can never unwind: the runtime's teardown would join the stuck threads.
+    let step = |rx: &mpsc::Receiver<()>, what: &str| {
+        if rx.recv_timeout(WAIT).is_err() {
+            eprintln!("stuck step: {what}");
+            std::process::abort();
+        }
+    };
+    let dir = private_temp();
+    let fx = Arc::new(ControlledEffects::new(0xe6));
+    let d = Arc::new(Driver::open(dir.path(), fx.clone(), Some(0x87)).await);
+    let vm = d.create(1).await;
+    let (entered, finish) = fx.park("start_transfer");
+    let start = d.submit(Action::Start, vm, 2).unwrap();
+    step(&entered, "transfer holds the release gate");
+
+    let (replayed_tx, replayed) = mpsc::channel();
+    let (read_tx, read) = mpsc::channel();
+    let second = d.clone();
+    std::thread::spawn(move || {
+        assert_eq!(second.submit(Action::Start, vm, 2), Ok(start));
+        let _ = replayed_tx.send(());
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let reader = d.clone();
+    std::thread::spawn(move || {
+        reader.status(start);
+        let _ = read_tx.send(());
+    });
+    let blocked = read.recv_timeout(Duration::from_millis(300)).is_err();
+    assert!(blocked, "the replay holds the store while the gate is held");
+
+    finish.send(()).unwrap();
+    step(&replayed, "replay after the transfer");
+    step(&read, "store read after the replay");
+    assert_eq!(d.terminal(start).await.state, Status::Succeeded);
+    assert_eq!(fx.counters.starts.load(Ordering::SeqCst), 1);
+}
+
 /// Write one frame and read responses until `id` answers, skipping any other ids.
 async fn answer<S: AsyncRead + AsyncWrite + Unpin>(raw: &mut BufReader<S>, frame: Value) -> Value {
     raw.get_mut()

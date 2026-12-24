@@ -146,7 +146,11 @@ impl LiveBackendPort for ControlledLiveBackend {
             return Box::pin(async move { route.start(boot, by).await });
         }
         let counters = self.counters.clone();
-        Box::pin(async move { start_effect(&counters, boot) })
+        Box::pin(async move {
+            let link = start_effect(&counters, boot)?;
+            counters.settle_permit(boot, true);
+            Some(link)
+        })
     }
 
     fn start_guarded(
@@ -168,7 +172,14 @@ impl LiveBackendPort for ControlledLiveBackend {
                 Ok(())
             });
             match (delivered, link) {
-                (Ok(()), Some(link)) => Guarded::Delivered(link),
+                (Ok(()), Some(link)) => {
+                    // Lock order: VM store, then release gate. The transfer holds the gate, so
+                    // waiting for the store inside it can deadlock against an admission.
+                    if link.is_some() {
+                        counters.settle_permit(boot, true);
+                    }
+                    Guarded::Delivered(link)
+                }
                 _ => Guarded::Refused,
             }
         })
@@ -303,7 +314,6 @@ fn start_effect(counters: &LiveCounters, boot: BootIdentity) -> Option<LiveBoot>
         .unwrap()
         .push(media_ver);
     counters.boot_history.lock().unwrap().push(boot);
-    counters.settle_permit(boot, true);
     let (tx, rx) = watch::channel(());
     counters
         .boots
