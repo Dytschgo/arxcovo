@@ -360,6 +360,8 @@ session: the two grants `G1` and `G2` below. This accepts the design and the rul
   generated approval text.
 - **No later grant is approved here.** Installing the shipping record, opening TEST and the
   teardown each need a decision of their own.
+- **One exception, accepted the same day under a condition**:
+  [passwordless rules the host already has](#exception-passwordless-rules-the-host-already-has).
 - Everything here is **unverified on real hardware**.
 
 ### Decision
@@ -449,15 +451,73 @@ outside every grant, fail closed, full audit.
   whose deadline is later than its own line allows, and its review must check that it does.
 - **What the login may do without a password.** Before it publishes, the install card
   requires that the login has no passwordless sudo rule except, at most, the one for
-  `arxd service status`. Afterwards it requires exactly those rules plus the two of the grant,
-  compared as whole lines, and that no later rule overrides the two. A general rule that asks
-  for the password may exist; Path A needs one.
+  `arxd service status` and the reviewed ones of the
+  [exception below](#exception-passwordless-rules-the-host-already-has). Afterwards it
+  requires exactly those rules plus the two of the grant, compared as whole lines, and that no
+  later rule overrides the two. A general rule that asks for the password may exist; Path A
+  needs one.
 - **Revocation.** `revoke` writes the marker and removes the drop-in in the wrapper,
   before the runner starts.
 - **Continuation.** `G1` can continue after a stop. `G2` cannot; it is repeated from its
   first card, which measures again.
 - **Approval text.** The text and the counts the owner sees are generated from the plan
   and the card table.
+
+### Exception: passwordless rules the host already has
+
+Status: Accepted by Dylan on 2026-12-24, relayed by the coordinator, for `G1` and `G2` only.
+The host keeps its five rules. The install accepts exactly the reviewed lines and refuses
+anything else. **No card is approved by this.**
+
+**The condition.** A rule is covered only while its target and all parent directories of the
+target belong to root and the owner login cannot write them. If this check fails for a rule,
+that rule is not covered: stop and go back to Dylan. Nobody may widen the exception or skip the
+check to continue.
+
+**Why.** Desktop packages on the host give the administrators' group passwordless rules for a few
+helper commands. **They existed before, and Arxcovo neither creates nor changes them.** Any
+program under the owner login can already use them, with or without a grant. But they are
+passwordless routes to root, so the install card would refuse.
+
+**What changes.** The plan of a grant may name these rules. The list is empty by default.
+
+- **Exact lines.** The plan holds the lines as sudo prints them, taken from the reviewed output
+  of card `S6-04`, denied commands included. They are fixed text under the plan's digest, and the
+  approval text shows them word for word. The install card requires exactly these lines, in this
+  order, plus at most the status rule, and afterwards exactly those plus the two of the grant.
+  There are no patterns, no package names and nothing to ignore.
+- **Exact files.** A sudo rule names only a path. So the plan also names, for each allowed
+  command, the file behind it after all links, and its SHA-256, and in the same way the files
+  such a script sources. Before it publishes, the install card checks each path and digest, that
+  root owns the file and every directory on the way, and that nobody else may write them.
+- **Never allowed**, whatever a plan says: `ALL`, a pattern or a directory as the command, a shell
+  or an interpreter, a program that starts others such as `env`, `sudo` or `find`, Arxcovo's own
+  programs, `SETENV` and `!authenticate`.
+  This list is a safety net. The protection is that a person reviews the lines and the files.
+
+**What was checked on 2026-12-24.** A read-only check of the host, reported by the coordinator:
+
+- The targets of the rules match the digests of their packages.
+- About 3,100 paths belong to root, and neither the login nor its groups can write them.
+- For `asdcontrol`, its imports, its strings and the public source were read. The installed
+  binary was not rebuilt and compared with that source.
+
+This check does not replace the one of the install card.
+
+**Limits.**
+
+- The exception is only for `G1` and `G2`. Steps 2 and 5 of the deployment of the
+  `service status` rule stay as they are.
+- A package update that changes a rule or a named file refuses, in `--check` before the approval
+  or in the install card. It needs a new review and a new plan.
+- Rules and files are checked at the install, not again during the grant. Packages must not be
+  updated while a grant is open.
+- What these programs load beyond the named files, such as libraries and other commands, is not
+  pinned.
+- A mistake in one of these programs that gives root also gives control over the grant. The
+  exception accepts that risk for the time of a grant; without a grant the host has it too.
+- A DNS or language change through one of these rules that is interrupted can leave those
+  settings damaged. This can happen with or without a grant.
 
 ### What a hostile program under the owner login can still do
 
