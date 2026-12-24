@@ -9,7 +9,8 @@ permissions:
 jobs:
   guards:
     # CI's Windows jobs use a newer image. This runs the offline suite, with its real-environment guard tests, on the
-    # image the dispatch-only workflows use. It captures nothing and starts neither of them.
+    # image the dispatch-only workflows use. It then lists, adds and removes one packet filter to show what that
+    # list really looks like. It captures nothing and starts neither of them.
     name: fence guards (windows-2022)
     runs-on: windows-2022
     timeout-minutes: 5
@@ -20,3 +21,6 @@ jobs:
           fetch-depth: 1
       - name: Offline suite with the real runner environment
         run: python -I -B -m unittest discover -v -s tools/fence-test -p 'test_*.py'
+      - name: Read the packet filter list (adds our port 53 filter and removes it again; no capture)
+        timeout-minutes: 2
+        run: python -I -B tools/fence-test/filter_readback.py
