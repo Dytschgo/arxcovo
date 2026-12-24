@@ -84,19 +84,29 @@ never printed.
 harness read the real pktmon's output? It calls the harness's own `resolver_adapter()`, `Capture.start()`, `stop()` and
 `abort()`, `lookup()` and parsers, with a recorder around `fence.pktmon`. Between start and stop it looks up `example.com`
 at the runner's own resolver, once over UDP and once over TCP. When the harness refuses a step although pktmon exited 0,
-the trial shows the harness a clean result for that step and goes on, so one run can show several surprises. It never
-captures without the port 53 filter.
+the trial shows the harness a clean result for that step and goes on, so one run can show several surprises. It goes past a
+refused filter list only if that list still proves exactly this run's filter on port 53, and past a refused start only
+after a stop with exit 0.
 
 It starts no QEMU, changes no DNS or network setting, gives no verdict on the DNS rule, and does not test the parts of
-the experiment that are not pktmon. A clean trial shows that the output of that one run was read, not that every run's
-will be: other traffic on port 53 can still make a later capture unclean.
+the experiment that are not pktmon. A clean trial shows that the output of one capture was read. It can still miss what
+only the real run meets:
+
+- five captures in a row (the self-test and four boots) instead of one
+- `Capture.abort()`, which a clean trial never calls
+- captures of a minute or so instead of seconds, with more of the runner's own port 53 traffic: drops, lost events,
+  fragments or a second log file
+- a TCP port 53 connection of another program that was open before a capture and then sends data: it has no SYN in the
+  capture, so the run ends INCONCLUSIVE
 
 The log and the job summary hold fixed strings, counts, exit codes and, only for a refused or unclean step, masked tool
 text. `mask()` works by allowlist: pktmon's own message words, this run's constants and shapes such as `<mac>`,
 `<ipv4>`, `<n>` and `<file.etl>` are printed, everything else becomes `<word>`, and a row with an address keeps no word at
-all. Nothing is uploaded. Cleanup stops the capture, removes the filter and deletes the raw files in `finally`, checks
-each, and says `NOT CONFIRMED` when it cannot; an `always()` step tries again if the trial was killed. Exit code 0 means every
-step was accepted and the cleanup was confirmed.
+all. Nothing is uploaded. Cleanup runs in `finally`. A capture counts as running, and a filter as present, from the moment
+the command is tried; only a stop with exit 0, or a remove with exit 0 and a list without the filter, ends that. Raw files
+count as deleted only if each tried start had its `.etl` file in the trial's folder and that folder is gone. Anything else
+is `NOT CONFIRMED`, even when a start simply failed, and then the trial's folder stays, so that the `always()` step tries
+again and assumes nothing. Exit code 0 means every step was accepted and the cleanup was confirmed.
 
 It is started by hand only, for the commit in its own repository variable `PKTMON_PROBE_REVIEWED_SHA`, and only as a
 run's first attempt. Neither job's environment satisfies the other's guard. A second dispatch at the same commit is stopped

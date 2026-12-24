@@ -77,15 +77,16 @@ def mask_line(line):
     out, gaps = [], re.findall(r'\s+', line.strip())
     for i, chunk in enumerate(line.split()[:MAX_CHUNKS]):
         pre, s, post = CHUNK.fullmatch(chunk).groups()
-        if IPV6.fullmatch(s + post):  # an address may end in ':'
-            s, post = s + post, ''
+        colons = post[:len(post) - len(post.lstrip(':'))]
+        if IPV6.fullmatch(s + colons):  # an address may end in '::'
+            s, post = s + colons, post[len(colons):]
         m = core(s)
         if m == '<word>' and out and out[-1][1] == '<word>':
             continue  # how many words a name has stays hidden
         gap = '' if not out else '<tab>' if '\t' in gaps[i - 1] else ' ' * min(2, len(gaps[i - 1]))
         out.append((gap, m, pre, post))
-    if any(m in ADDRESSES for _, m, _, _ in out):  # an adapter or packet row: shapes only, no words at all
-        row = [(g, m if m.startswith('<') else '<word>', '', '') for g, m, _, _ in out]
+    if any(a in m for _, m, _, _ in out for a in ADDRESSES):  # an adapter or packet row: shapes only, no words at all
+        row = [(g, ' '.join(re.findall('<[^>]+>', m)) or '<word>', '', '') for g, m, _, _ in out]
         out = [x for i, x in enumerate(row) if not (i and x[1] == row[i - 1][1] == '<word>')]
     return ''.join(g + pre + m + post for g, m, pre, post in out)
 
@@ -150,32 +151,69 @@ def swapped(module, **names):
             setattr(module, k, v)
 
 
+HEADINGS = frozenset('packet filters # name protocol port ports mac ip address vlan id ethertype dscp encapsulation vxlan'.split())
+
+
+def only_ours(text):
+    """Proof, in a layout the harness does not know, that `filter list` shows this run's filter on port 53 and nothing
+    else: one row of an optional number 1, arxdns and 53; every other line only headings. Anything else is no proof."""
+    rows = []
+    for line in (text or '').splitlines():
+        words = [w for w in (w.strip('.:,;()[]').lower() for w in line.split()) if w.strip('-')]
+        if not set(words) <= HEADINGS:
+            rows.append([w for w in words if w != '#'])
+    return len(rows) == 1 and rows[0] in (['arxdns', '53'], ['1', 'arxdns', '53'], ['#1', 'arxdns', '53'])
+
+
 class Recorder:
-    """Stands in for fence.pktmon: every call reaches the real tool and is kept. `running` is True from the moment a
-    start is tried until pktmon refuses that start or confirms a stop. `instead` answers the harness for a step it already
-    refused, so one surprise does not hide the next; the real result is what is kept and reported. A failed command, or a
-    filter list without this run's filter, is never replaced: nothing is captured without the port 53 filter."""
+    """Stands in for fence.pktmon: every call reaches the real tool and is kept, and so is what is proven about its state.
+    A step that may change something counts as done from the moment it is tried, whatever it returns. Only proof undoes that:
+      running  True once a start is tried; False only after a later stop with exit 0
+      filter   'present' once an add is tried; 'removed' after a remove with exit 0; 'none' only when a list with exit 0
+               then shows no arxdns
+      raw      per tried start, its folder and whether an .etl file was seen in it; one never seen is somewhere else
+    `instead` answers the harness for a step it already refused, so one surprise does not hide the next; the real result is
+    what is kept and reported. It is used only while usable() holds for the real result."""
     def __init__(self, real):
-        self.real, self.calls, self.running, self.instead = real, [], False, {}
+        self.real, self.calls, self.instead = real, [], {}
+        self.running, self.filter, self.raw = False, 'none', {}
 
     def __call__(self, *args):
         step = ' '.join(args[:2] if args[0] == 'filter' else args[:1])
         call = SimpleNamespace(step=step, result=None, error=None, replaced=False)
         self.calls.append(call)
-        self.running = self.running or step == 'start'
+        if step == 'start':
+            self.running = True
+            self.raw[Path(args[args.index('--file-name') + 1]).parent] = False
+        elif step == 'filter add':
+            self.filter = 'present'
         try:
             call.result = r = self.real(*args)
-        except Exception as e:
+        except BaseException as e:
             call.error = str(e) if isinstance(e, F.Refused) else type(e).__name__
             raise
-        if step == 'start' and r.returncode or step == 'stop' and r.returncode == 0:
-            self.running = False
+        finally:
+            if step == 'stop':
+                self.look()  # before the harness deletes the folder
+        if r.returncode == 0:
+            if step == 'stop':
+                self.running = False
+            elif step == 'filter remove' and self.filter == 'present':
+                self.filter = 'removed'
+            elif step == 'filter list' and self.filter == 'removed' and isinstance(r.stdout, str) and 'arxdns' not in r.stdout:
+                self.filter = 'none'
         call.replaced = step in self.instead and self.usable(step, r)
         return self.instead[step] if call.replaced else r
 
+    def look(self):
+        for d, seen in self.raw.items():
+            with contextlib.suppress(OSError):
+                self.raw[d] = seen or any(d.rglob('*.etl'))
+
     @staticmethod
     def usable(step, r):
-        return r.returncode == 0 and (step != 'filter list' or 'arxdns' in r.stdout)
+        """Whether the trial may go on past this result: the command worked and, for the list, the filter is proven."""
+        return r.returncode == 0 and (step != 'filter list' or only_ours(r.stdout))
 
 
 CLEAN = SimpleNamespace(returncode=0, stdout='', stderr='')
@@ -195,7 +233,7 @@ def clean_result(r):
 class Trial:
     def __init__(self, work, out):
         self.work, self.out, self.rec = work, out, Recorder(fence.pktmon)
-        self.cap, self.started, self.etls, self.refusals, self.shown = None, False, 0, 0, 0
+        self.cap, self.refusals, self.shown = None, 0, 0
 
     def say(self, line, *masked):
         self.out.append(line)
@@ -236,7 +274,6 @@ class Trial:
         while True:
             try:
                 self.cap.start()
-                self.started = True
                 self.tell(setup=True)
                 return True
             except F.Refused as e:
@@ -247,9 +284,12 @@ class Trial:
                 return False
             self.say('trying the steps again; the harness is now shown a clean result for: ' + c.step)
             self.rec.instead[c.step] = STAND_IN[c.step]
-            if self.rec.running:  # the refused start did start
+            if self.rec.running:  # the refused start may have started
                 self.cap.abort()
                 self.tell(judged=False)
+                if self.rec.running:
+                    self.say('the trial cannot go on: the capture is not proven stopped')
+                    return False
 
     def one_file(self, d):
         """fence.listing for Capture.stop(): the harness converts only a lone .etl file, so of several it gets the largest."""
@@ -260,7 +300,6 @@ class Trial:
             return None
         files = [p for p, is_dir in entries if not is_dir]
         etls = [p for p in files if p.suffix == '.etl']
-        self.etls += len(etls)
         lone = len(files) == 1 and bool(etls)
         self.judge('capture folder', None if lone else 'stop: not one log file', '%d .etl files, %d others' % (len(etls), len(files) - len(etls)))
         if lone or not etls:
@@ -317,46 +356,53 @@ class Trial:
         self.judge('Capture.stop() as a whole', cat)
 
     def cleanup(self):
-        """Stop the capture, remove the filter, delete the raw files; each isolated, and True only when all are confirmed."""
+        """Stop the capture, remove the filter, delete the raw files; each isolated. True only when the recorder has proof of
+        all three. The outer folder is the marker that arms the next workflow step, so it goes last and only on that proof."""
         fence.END[0] = time.monotonic() + RESERVE
-        ok = {}
-        if self.cap is not None:
-            for _ in range(2):
-                if self.cap.active:
-                    with contextlib.suppress(Exception):
-                        self.cap.abort()
-            ok = {'capture stopped': not self.rec.running, 'filter removed': False}
-            for _ in range(2):  # a failed removal, or a filter still listed, gets one more try
+        rec, raw = self.rec, self.work / 'nic'
+        for _ in range(2):
+            if rec.running:
                 with contextlib.suppress(Exception):
-                    r = fence.pktmon('filter', 'list')
-                    ok['filter removed'] = r.returncode == 0 and 'arxdns' not in r.stdout
-                    if ok['filter removed']:
-                        break
+                    self.cap.abort()
+        for _ in range(2):
+            if rec.filter == 'present':
+                with contextlib.suppress(Exception):
                     fence.pktmon('filter', 'remove')
-        safe = all(ok.values())
-        raw = self.work / 'nic'
-        with contextlib.suppress(Exception):
-            self.etls += len(list(raw.rglob('*.etl')))
-        for _ in range(fence.RETRIES):  # the outer folder stays when anything is unconfirmed: the next workflow step sees it
-            shutil.rmtree(self.work if safe else raw, ignore_errors=True)
-            if not (self.work if safe else raw).exists():
-                break
-            time.sleep(fence.RETRY_WAIT)
-        ok['raw files deleted'] = not raw.exists() and (self.etls > 0 or not self.started)  # started, but no file seen: it is elsewhere
+            if rec.filter == 'removed':
+                with contextlib.suppress(Exception):
+                    fence.pktmon('filter', 'list')
+                if rec.filter == 'removed':  # still listed, or no answer: remove it again
+                    rec.filter = 'present'
+        rec.look()
+        self.delete(raw)
+        ok = {'capture stopped': not rec.running, 'filter removed': rec.filter == 'none',
+              'raw files deleted': not rec.running and all(rec.raw.values()) and not raw.exists()}
+        if all(ok.values()):
+            self.delete(self.work)
+            ok['raw files deleted'] = not self.work.exists()
         self.say('cleanup')
         self.tell(judged=False)
         for name, good in ok.items():
-            self.say('  %-26s %s' % (name, 'yes, checked' if good else 'NOT CONFIRMED'))
+            tried = rec.raw or name == 'filter removed' and any(c.step == 'filter add' for c in rec.calls)
+            self.say('  %-26s %s' % (name, 'NOT CONFIRMED' if not good else 'yes, checked' if tried else 'nothing to do'))
         return all(ok.values())
+
+    @staticmethod
+    def delete(folder):
+        for _ in range(fence.RETRIES):
+            shutil.rmtree(folder, ignore_errors=True)
+            if not folder.exists():
+                break
+            time.sleep(fence.RETRY_WAIT)
 
 
 def trial(work, out):
     """0 only when the harness accepted every step and the cleanup is confirmed."""
+    work.mkdir()  # a folder that is already there is not ours to clear: the next workflow step stays armed
     t, finished, clean = Trial(work, out), False, False
     fence.END[0] = time.monotonic() + RUN
     with swapped(fence, pktmon=t.rec):
         try:
-            work.mkdir()
             t.run()
             finished = True
         except Exception as e:  # noqa: BLE001 - fixed messages or the type name only: a traceback could hold host data
@@ -374,13 +420,15 @@ def trial(work, out):
 
 
 def leftovers(work, out):
-    """The always() step: the folder is still there only if the trial was killed or could not confirm its cleanup."""
+    """The always() step. The folder is there exactly when the trial was killed or lacked proof of its cleanup; then nothing
+    is taken as known: a capture runs, the filter is present and the raw files are unseen until shown otherwise."""
     t = Trial(work, out)
     if not work.exists():
-        t.say('nothing left behind')
+        t.say('no trial folder: the trial never started, or it confirmed its cleanup')
         return 0
     t.cap = fence.Capture(work / 'nic', [], F.Ledger())
     t.cap.active = t.rec.running = True
+    t.rec.filter, t.rec.raw = 'present', {work / 'nic': False}
     with swapped(fence, pktmon=t.rec):
         return 0 if t.cleanup() else 1
 

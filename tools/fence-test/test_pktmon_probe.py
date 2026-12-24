@@ -18,6 +18,7 @@ LIST = ('Network Adapters:\n   Id MAC Address       Name\n   -- -----------     
         '    7 %s Microsoft Hyper-V Network Adapter #2\n   12 %s Mellanox ConnectX-5 Virtual Adapter\n' % (MAC, MAC))
 START = ('\nLogger Parameters:\n    Logger name:        PktMon\n    Logging mode:       Multi-File\n    Log file:           C:\\Users\\runneradmin\\nic.etl\n'
          'Monitored Components:\n    Microsoft Hyper-V Network Adapter #2\n')
+WARNING = {'stderr': 'Warning: the driver on %s was loaded\n' % HOSTNAME}
 ALLOWED = P.WORDS | {'<%s>' % x for x in ('mac', 'ipv4', 'ipv6', 'n', 'hex', 'word', 'tab', 'file.etl', 'file.pcapng')} | {'0', '53', '#', '=', '--', ''}
 
 
@@ -27,42 +28,53 @@ def dns_frames(name='example', zone='com', sport=5001):
 
 
 class Tool:
-    """pktmon with state. change: {step: result fields}; fail: {call number: exception or exit code}, once each."""
-    def __init__(self, change=None, fail=None, etls=1, frames=None, stuck=False):
-        self.change, self.fail, self.etls, self.stuck = change or {}, dict(fail or {}), etls, stuck
+    """pktmon with true state: `rows` are the active filters, `running` the capture, `astray` a raw file outside the folder.
+    change: {step: result fields}, always. fail: {call number: kind}, once: 'exit 1', 'timeout' and 'cancel' happen before the
+    step takes effect, the same with ' late' after it; 'stderr' is exit 0 with a warning. stuck: stop never works.
+    stale: a filter that remove leaves behind; sticky: remove says yes and removes nothing. portless: add takes the name only. layout: how a filter row is printed."""
+    def __init__(self, change=None, fail=None, etls=1, frames=None, stuck=False, stale=(), sticky=False, portless=False, layout='     %d %s\n'):
+        self.change, self.fail, self.etls, self.stuck, self.stale = change or {}, dict(fail or {}), etls, stuck, list(stale)
         self.frames = dns_frames() + dns_frames('private-name', 'contoso.internal', 5009) if frames is None else frames
-        self.filters, self.running, self.calls, self.captured_unfiltered = [], False, [], False
+        self.port, self.layout, self.rows, self.running, self.astray = '' if portless else '    53', layout, list(stale), False, False
+        self.calls, self.captured_unfiltered, self.sticky = [], False, sticky
 
     def __call__(self, *args):
         n, step = len(self.calls), ' '.join(args[:2] if args[0] == 'filter' else args[:1])
         self.calls.append(step)
-        fail = self.fail.pop(n, None)
-        if isinstance(fail, BaseException) and step != 'start':
-            raise fail
-        if fail == 1 or self.stuck and step == 'stop' or self.running and step == 'start':  # a second start is refused
-            return SimpleNamespace(returncode=1, stdout='', stderr='Error: %s at %s\n' % (HOSTNAME, T.H))
-        code, out = 0, ''
+        kind, late, _ = self.fail.pop(n, '').partition(' late')
+        error = {'timeout': subprocess.TimeoutExpired('pktmon %s' % T.H, 1), 'cancel': KeyboardInterrupt(), 'refused': F.Refused('time budget exhausted')}.get(kind)
+        bad = SimpleNamespace(returncode=1, stdout='', stderr='Error: %s at %s\n' % (HOSTNAME, T.H))
+        if kind and kind != 'stderr' and not late:
+            if error:
+                raise error
+            return bad
+        if self.stuck and step == 'stop' or self.running and step == 'start' or not self.running and step == 'stop':
+            return bad
+        out = ''
         if step == 'list':
             out = LIST
         elif step == 'filter remove':
-            self.filters, out = [], 'Removed all filters.\n'
+            self.rows, out = self.rows if self.sticky else list(self.stale), 'Removed all filters.\n'
         elif step == 'filter add':
-            self.filters, out = self.filters + [args[2]], 'Filter added.\n'
+            self.rows, out = self.rows + [args[2] + self.port], 'Filter added.\n'
         elif step == 'filter list':
-            out = 'Packet Filters:\n     # Name    Port\n     - ----    ----\n     1 arxdns    53\n' if self.filters else 'Packet Filters:\n    None\n'
+            rows = ''.join(self.layout % (i + 1, row) for i, row in enumerate(self.rows))
+            out = 'Packet Filters:\n' + ('     # Name    Port\n     - ----    ----\n' + rows if rows else '    None\n')
         elif step == 'start':
-            self.running, self.captured_unfiltered, out = True, self.captured_unfiltered or self.filters != ['arxdns'], START
+            self.captured_unfiltered |= self.rows != ['arxdns    53']
+            self.running, self.astray, out = True, not self.etls, START
             for i in range(self.etls):
                 (Path(args[args.index('--file-name') + 1]).parent / ('nic%d.etl' % i)).write_bytes(b'\0etl' + b''.join(self.frames) + b'\0' * i)
         elif step == 'stop':
-            code, out = 0 if self.running else 1, 'Flushing logs...\nMerging metadata...\nLog file: C:\\Users\\runneradmin\\nic.etl (No events lost)\n'
-            self.running = False
+            self.running, out = False, 'Flushing logs...\nMerging metadata...\nLog file: C:\\Users\\runneradmin\\nic.etl (No events lost)\n'
         elif step == 'etl2pcap':
             Path(args[args.index('--out') + 1]).write_bytes(T.pcapng(self.frames))
             out = T.CONV % (len(self.frames), 0, len(self.frames))
-        if isinstance(fail, BaseException):
-            raise fail  # the start took effect, then the call failed
-        return SimpleNamespace(**{'returncode': code, 'stdout': out, 'stderr': '', **self.change.get(step, {})})
+        if error:
+            raise error
+        if kind == 'exit 1':
+            return bad
+        return SimpleNamespace(**{'returncode': 0, 'stdout': out, 'stderr': WARNING['stderr'] if kind == 'stderr' else '', **self.change.get(step, {})})
 
 
 def private(text):
@@ -108,6 +120,8 @@ class Masking(unittest.TestCase):
             got = P.mask(text)
             self.assertMasked(got)
             self.assertTrue(all(line.isascii() and line.isprintable() for line in got), got)
+        self.assertEqual([P.mask(x)[0] for x in ('(fe80::)', 'add::,', '(be:53::)', 'IP=10.1.2.3 active', 'MAC: 00-0D-3A-11-22-33 state=active')],
+                         ['<ipv6>'] * 3 + ['<ipv4> <word>', '<word> <mac> <word>'])
         self.assertEqual(len(P.mask('x\n' * 500)), P.MAX_LINES + 1)
 
     def test_pcapng_shape_never_shows_content(self):
@@ -139,9 +153,24 @@ class Run(unittest.TestCase):
         self.assertFalse(tool.captured_unfiltered)
         return code, self.log
 
+    def assertHonest(self, tool, log):
+        """The cleanup lines and the marker folder against the fake's true state: whatever is confirmed is true, and the next
+        step stays armed unless all of it is."""
+        said = {name: re.search(name + r' +(.*)', log)[1] for name in ('capture stopped', 'filter removed', 'raw files deleted')}
+        true = {'capture stopped': not tool.running, 'filter removed': not any('arxdns' in r for r in tool.rows),
+                'raw files deleted': not (self.work / 'nic').exists() and not tool.astray and not tool.running}
+        for name, ok in true.items():
+            self.assertTrue(ok or said[name] == 'NOT CONFIRMED', (name, log))
+        self.assertEqual(self.work.exists(), 'NOT CONFIRMED' in said.values(), log)
+
     def assertClean(self, tool, log):
-        self.assertEqual((tool.running, tool.filters, self.work.exists()), (False, [], False))
+        self.assertEqual((tool.running, tool.rows, self.work.exists()), (False, [], False))
         self.assertNotIn('NOT CONFIRMED', log)
+
+    def leftovers(self, tool):
+        out = []
+        with mock.patch.multiple(fence, pktmon=tool, RETRY_WAIT=0, END=[0.0]), contextlib.redirect_stdout(io.StringIO()):
+            return P.leftovers(self.work, out), '\n'.join(out)
 
     def test_the_known_output_is_accepted_through_the_harness_own_steps(self):
         tool = Tool()
@@ -156,9 +185,7 @@ class Run(unittest.TestCase):
             self.assertIn(line, log)
 
     def test_one_surprise_is_shown_masked_and_does_not_hide_the_next(self):
-        warn = {'stderr': 'Warning: the driver on %s was loaded\n' % HOSTNAME}
-        cases = {'filter add': (warn, 'stderr: Warning: the driver on <word> was loaded'), 'start': (warn, 'stderr: Warning: the driver on <word> was loaded'),
-                 'filter list': ({'stdout': 'Packet Filters:\n  #1: arxdns %s\n' % T.R0}, 'stdout: <word> <ipv4>'),
+        cases = {'filter add': (WARNING, 'stderr: Warning: the driver on <word> was loaded'), 'start': (WARNING, 'stderr: Warning: the driver on <word> was loaded'),
                  'stop': ({'stdout': 'Stopped data collection.\nLog file: C:\\x\\nic.etl (No events lost)\n'}, 'Stopped data collection.'),
                  'etl2pcap': ({'stdout': T.CONV % (9, 0, 9) + 'WPP events skipped:  3\n'}, 'WPP events skipped:  <n>')}
         for step, (change, shown) in cases.items():
@@ -170,21 +197,81 @@ class Run(unittest.TestCase):
                 self.assertIn('      | ' + shown, log)
                 self.assertIn('etl2pcap', tool.calls)
                 self.assertIn('udp query found, tcp query found', log)
-                if step != 'filter list':  # there the fake also hides the filter's removal
-                    self.assertClean(tool, log)
+                self.assertClean(tool, log)
+        tool = Tool(layout='  #%d: %s\n')  # a list the harness cannot read, but that still proves the filter
+        code, log = self.go(tool)
+        self.assertEqual(code, 1)
+        self.assertIn('REFUSED (pktmon filters are not exactly arxdns)', log)
+        self.assertIn('      | stdout: <word>: arxdns  53', log)
+        self.assertIn('udp query found, tcp query found', log)
+        self.assertClean(tool, log)
 
-    def test_nothing_is_captured_without_the_filter(self):
-        for step, change in (('filter add', {'returncode': 5}), ('filter list', {'stdout': 'Packet Filters:\n    None\n'}), ('filter list', {'returncode': 1})):
-            with self.subTest(step, **change):
-                tool = Tool(change={step: change})
+    def test_a_failed_second_start_does_not_count_as_a_stop(self):
+        tool = Tool(change={'start': WARNING}, stuck=True)  # the first start runs, is refused for its stderr, and cannot be stopped
+        code, log = self.go(tool)
+        self.assertEqual((code, tool.running, tool.calls.count('start'), self.work.exists()), (1, True, 1, True))
+        self.assertIn('the capture is not proven stopped', log)
+        self.assertIn('capture stopped            NOT CONFIRMED', log)
+        self.assertHonest(tool, log)
+        code, log = self.leftovers(tool)
+        self.assertEqual((code, self.work.exists()), (1, True))
+        tool.stuck = False
+        self.leftovers(tool)
+        self.assertFalse(tool.running)
+        r = P.Recorder(lambda *a: SimpleNamespace(returncode=1, stdout='', stderr=''))  # and on its own: any start, whatever it returns
+        for _ in range(2):
+            r('start', '--file-name', 'x/nic.etl')
+            self.assertTrue(r.running)
+
+    def test_nothing_is_captured_without_exactly_this_runs_filter(self):
+        for name, tool in {'add fails': Tool(change={'filter add': {'returncode': 5}}), 'list fails': Tool(change={'filter list': {'returncode': 1}}),
+                           'list is empty': Tool(change={'filter list': {'stdout': 'Packet Filters:\n    None\n'}}), 'no port': Tool(portless=True),
+                           'a second filter': Tool(stale=['catchall    *']), 'a second one without numbers': Tool(stale=['catchall    *'], layout='%.0s %s\n')}.items():
+            with self.subTest(name):
                 code, log = self.go(tool)
                 self.assertEqual((code, 'start' in tool.calls), (1, False))
                 self.assertIn('the trial cannot go on past this step', log)
-        # shown once but gone on the second look: the stand-in for a refused list does not hide that
-        tool, looks = Tool(), iter(('1: arxdns', 'None', 'None', 'None'))
-        real = tool.__call__
-        code, log = self.go(tool, pktmon=lambda *a: SimpleNamespace(**{**vars(real(*a)), **({'stdout': next(looks)} if a[:2] == ('filter', 'list') else {})}))
-        self.assertEqual((code, 'start' in tool.calls), (1, False))
+                self.assertHonest(tool, log)
+        # proven once but not on the second look: the clean result shown to the harness does not hide that
+        tool = Tool(layout='  #%d: %s\n')
+        real, seen = tool.__call__, []
+
+        def later(*a):
+            seen.append(a[:2])
+            tool.port = '' if seen.count(('filter', 'add')) > 1 else '    53'
+            return real(*a)
+        code, log = self.go(tool, pktmon=later)
+        self.assertEqual((code, tool.calls.count('filter list') > 1, 'start' in tool.calls), (1, True, False))
+
+    def test_a_filter_still_listed_after_its_removal_is_not_called_removed(self):
+        tool = Tool(sticky=True)
+        for code, log in (self.go(tool), self.leftovers(tool)):
+            self.assertEqual((code, tool.running, self.work.exists()), (1, False, True))
+            self.assertIn('filter removed             NOT CONFIRMED', log)
+        tool.sticky = False
+        self.assertIn('filter removed             yes, checked', self.leftovers(tool)[1])
+        self.assertEqual(tool.rows, [])
+
+    def test_what_proves_the_filter(self):
+        head = 'Packet Filters:\n    # Name   Protocol  Port\n    - ----   --------  ----\n'
+        for rows in ('1 arxdns 53', '#1: arxdns  53', '1. arxdns - 53', 'arxdns 53'):
+            self.assertTrue(P.only_ours(head + rows + '\n'), rows)
+        for rows in ('', 'None', '1 arxdns', 'arxdns 530', 'arxdns 1.2.3.53', '2 arxdns 53', '1 arxdns 53 80', '1 arxdns-53', '1 arxdns 53\n2 catchall *', 'arxdns 53\ncatchall *',
+                     'arxdns 53\narxdns 53', '1 arxdns 53\n(1 more)', '1 other 53', '53 arxdns'):
+            self.assertFalse(P.only_ours(head + rows + '\n'), rows)
+        self.assertFalse(P.only_ours(None))
+
+    def test_a_started_capture_without_its_file_is_never_called_deleted(self):
+        for name, tool in {'refused start': Tool(change={'start': WARNING}, etls=0), 'start timed out': Tool(fail={4: 'timeout late'}, etls=0),
+                           'start exits 1 but runs': Tool(fail={4: 'exit 1 late'}, etls=0), 'normal run': Tool(etls=0)}.items():
+            with self.subTest(name):
+                code, log = self.go(tool)
+                self.assertEqual((code, self.work.exists()), (1, True))
+                self.assertIn('raw files deleted          NOT CONFIRMED', log)
+                self.assertHonest(tool, log)
+                code, log = self.leftovers(tool)  # and the next step does not call it clean either
+                self.assertEqual((code, self.work.exists()), (1, True))
+                self.assertIn('raw files deleted          NOT CONFIRMED', log)
 
     def test_several_or_no_log_files(self):
         tool = Tool(etls=2)
@@ -193,9 +280,6 @@ class Run(unittest.TestCase):
         self.assertIn('capture folder             REFUSED (stop: not one log file); 2 .etl files, 0 others', log)
         self.assertIn('etl2pcap text              ACCEPTED', log)
         self.assertClean(tool, log)
-        code, log = self.go(Tool(etls=0))
-        self.assertEqual(code, 1)
-        self.assertIn('raw files deleted          NOT CONFIRMED', log)  # the capture ran, so its file is somewhere else
 
     def test_an_unknown_adapter_or_capture_is_reported_not_guessed(self):
         code, log = self.go(Tool(change={'list': {'stdout': LIST.replace(MAC, 'none')}}))
@@ -206,16 +290,46 @@ class Run(unittest.TestCase):
         code, log = self.go(Tool(frames=dns_frames() + [stray]))
         self.assertIn('1 other tcp: stream without one SYN, 1 own accepted', log)
 
-    def test_cleanup_after_a_failure_at_every_call(self):
-        total = len(Tool().calls) + 9
-        for n in range(total):
-            for fail in (1, subprocess.TimeoutExpired('pktmon %s' % T.H, 1), OSError(FOREIGN), F.Refused('time budget exhausted')):
-                with self.subTest(call=n, fail=type(fail).__name__):
-                    tool = Tool(fail={n: fail})
-                    code, log = self.go(tool)
-                    self.assertEqual(tool.fail, {})
-                    self.assertClean(tool, log)
-                    self.assertTrue(code == 1 or n == 8 or (n, fail) == (1, 1))  # 8: the cleanup's own check, retried; 1: a result the harness ignores
+    def test_every_failure_at_every_call_leaves_an_honest_report(self):
+        kinds = ('exit 1', 'exit 1 late', 'stderr', 'timeout', 'timeout late', 'refused', 'cancel', 'cancel late')
+        paths = {'plain': {}, 'refused start': {'change': {'start': WARNING}}, 'refused list': {'layout': '  #%d: %s\n'}}
+        reached = 0
+        for path, extra in paths.items():
+            for stuck in (False, True):
+                for etls in (1, 0):
+                    for n in range(40):
+                        if n and tool.fail:  # the last run ended before call n - 1: nothing left to fail
+                            break
+                        for kind in kinds:
+                            tool = Tool(fail={n: kind}, stuck=stuck, etls=etls, **extra)
+                            with self.subTest(path=path, stuck=stuck, etls=etls, call=n, kind=kind):
+                                code = 1
+                                with contextlib.suppress(KeyboardInterrupt):
+                                    code, _ = self.go(tool)
+                                if not tool.fail and 'capture stopped' in self.log:
+                                    reached += 1
+                                    self.assertHonest(tool, self.log)
+                                    self.assertNotIn('(None)', self.log)  # every call without a result names its error
+                                    self.assertEqual(private(self.log), [])
+                                    self.assertFalse(tool.captured_unfiltered)
+                                    if self.work.exists():
+                                        self.assertEqual(code, 1)
+                                        tool.stuck, astray = False, tool.astray
+                                        code, log = self.leftovers(tool)
+                                        self.assertHonest(tool, log)
+                                        self.assertFalse(tool.running or tool.rows or (self.work / 'nic').exists())
+                                        self.assertTrue(code == 1 or not astray)
+                                self.tmp.cleanup()
+        self.assertGreater(reached, 900)
+
+    def test_a_stop_that_worked_only_after_an_error_is_confirmed(self):
+        tool = Tool(fail={5: 'timeout'})  # the harness's own stop times out; the cleanup's succeeds
+        code, log = self.go(tool)
+        self.assertEqual(code, 1)
+        self.assertClean(tool, log)
+        tool = Tool(fail={7: 'timeout'})  # conversion only
+        self.assertEqual(self.go(tool)[0], 1)
+        self.assertClean(tool, self.log)
 
     def test_cleanup_after_a_failure_between_the_calls(self):
         def boom(*a, **k):
@@ -224,7 +338,7 @@ class Run(unittest.TestCase):
             with self.subTest(name):
                 tool = Tool()
                 code, log = self.go(tool, **patch)
-                self.assertEqual((code, tool.running, tool.filters, self.work.exists()), (1, False, [], False))
+                self.assertEqual((code, tool.running, tool.rows, self.work.exists()), (1, False, [], False))
         for name in ('stop_category', 'converted', 'packets', 'tcp_streams', 'nic_evidence'):
             with self.subTest(name), mock.patch.object(F, name, boom):
                 tool = Tool()
@@ -244,19 +358,27 @@ class Run(unittest.TestCase):
         self.assertEqual((code, self.work.exists()), (1, True))
         self.assertIn('capture stopped            NOT CONFIRMED', log)
         self.assertIn('cleanup NOT CONFIRMED', log)
-        for stuck in (True, False):
-            tool.stuck = stuck
-            with mock.patch.multiple(fence, pktmon=tool, RETRY_WAIT=0, END=[0.0]), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(P.leftovers(self.work, []), int(stuck))
-        self.assertClean(tool, '')
-        with mock.patch.multiple(fence, pktmon=None), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(P.leftovers(self.work, []), 0)
+        self.assertEqual(self.leftovers(tool)[0], 1)
+        self.assertFalse((self.work / 'nic').exists())  # the raw files went; the capture is still unproven
+        self.work.joinpath('nic').mkdir()
+        (self.work / 'nic' / 'late.etl').write_bytes(b'')
+        tool.stuck = False
+        code, log = self.leftovers(tool)
+        self.assertEqual(code, 0)
+        self.assertClean(tool, log)
+        self.assertEqual(self.leftovers(None), (0, 'no trial folder: the trial never started, or it confirmed its cleanup'))
+
+    def test_a_folder_that_is_already_there_stays_armed(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(fence, pktmon=None):
+            self.assertRaises(FileExistsError, P.trial, Path(tmp), [])
+            self.assertTrue(Path(tmp).exists())
 
     def test_a_locked_raw_file_is_not_called_deleted(self):
         with mock.patch.object(P.shutil, 'rmtree', lambda *a, **k: None):
             code, log = self.go(Tool())
         self.assertEqual(code, 1)
         self.assertIn('raw files deleted          NOT CONFIRMED', log)
+        self.assertTrue(self.work.exists())
 
 
 class Guards(unittest.TestCase):
@@ -309,7 +431,9 @@ class Guards(unittest.TestCase):
             self.assertIn(needle, w)
         self.assertEqual(re.findall(r'runs-on: (.*)', w), re.findall(r'runs-on: (.*)', real))
         self.assertEqual(re.findall(r'^    timeout-minutes: (\d+)', w, re.M), ['15'])
+        self.assertEqual(re.findall(r'^        timeout-minutes: (\d+)', w, re.M), ['2', '8', '4'])  # together less than the job's
         self.assertLess(P.RUN + P.RESERVE, 8 * 60)
+        self.assertLess(P.RESERVE, 4 * 60)
         self.assertEqual(set(re.findall(r'uses: (\S+)', w)), {'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683'})
         self.assertNotRegex(w, r'secrets\.|github\.token|GITHUB_TOKEN|GH_TOKEN|\bgh |curl|pull_request|push:|schedule:|workflow_call|workflow_run|self-hosted|inputs:|artifact')
         self.assertNotRegex(w, r'QEMU_DNS_FENCE|ARXCOVO_DNS_FENCE|(?<!PROBE_)REVIEWED_SHA: |fence\.py|qemu')
