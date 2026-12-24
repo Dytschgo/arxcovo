@@ -177,6 +177,9 @@ The deployed policy, runtime status and native Linux-hosts paths remain
 Status: Accepted by Dylan on 2026-12-21, relayed by oversight, for Step 6 Session 2
 only. The `service status` grant above is unchanged and remains a separate
 decision. Everything in this amendment is **unverified on real hardware**.
+The 2026-12-24 change to the **Dropped caller** item below, which copies a card's
+log to `next`'s standard output after the card has exited, is proposed, not
+approved: it is the owner's decision and has not been made.
 
 ### Decision
 
@@ -257,8 +260,10 @@ interpreter line, executed by descriptor.
   successfully after the removal still counts as completed (`sudoers_d_status`
   `session2_grant_revoked`). Then it cleans up.
 - **Dropped caller.** `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM` while a
-  card runs, and the card's output goes to a root-only log under the state
-  directory, never to the caller's terminal. If `next` dies anyway, the next
+  card runs. While it runs, the card's output goes to a root-only log under the
+  state directory, never directly to the caller's terminal; after the card has
+  exited, `next` copies that log, capped at 1 MiB, to its own standard output.
+  If `next` dies anyway, the next
   `next`, the timer or `revoke` finds the stale in-flight record, removes the
   grant, lets the card run to its limit, stops its verified group, records
   `aborted_mid_card` with the failed and recovery cards, and revokes.

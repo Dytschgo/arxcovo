@@ -11,6 +11,9 @@ it directly as root with `--timer-expire` or `--boot-cleanup`.
 line-by-line comparison of the owner-issued card against its root-owned review
 copy, `bash -n` and an unprivileged `--check`. Any refusal, failure, timeout,
 expiry or reboot revokes the whole grant. Recovery cards are never in the plan.
+After the card has exited and all of that is recorded, `next` copies the card's
+log, capped at 1 MiB, to its own stdout in one frame (`output_frame`; proposed,
+not approved: see the README).
 
 Everything here is **unverified on real hardware**.
 """
@@ -51,6 +54,11 @@ CARD_ENV = {"LC_ALL": "C", "PATH": "/usr/bin"}
 CHECK_TIMEOUT_SECONDS = 120
 SYNTAX_TIMEOUT_SECONDS = 60
 MAX_CHECK_OUTPUT = 1024 * 1024
+MAX_CARD_OUTPUT = 1024 * 1024  # the most of a card log `next` copies to its stdout
+COPY_SECONDS = 10  # the whole copy, once the lock is released: a stalled reader loses it
+NOTE_SECONDS = 2  # one stderr note about the copy
+FRAME_BEGIN = b"session2-output-begin"
+FRAME_END = b"session2-output-end"
 KILL_GRACE_SECONDS = 5
 POLL_SECONDS = 0.5
 TIMER_UNIT = "step6-session2-revoke.timer"
@@ -202,6 +210,72 @@ def terminate_verified_group(ops, inflight, grace=KILL_GRACE_SECONDS):
     return "terminated"
 
 
+def output_frame(card_id, log_name, result, status, log_bytes, data):
+    """The bytes `next` writes after a card: header line, `copied` bytes of log
+    content, a newline, and a trailer line that repeats the header's fields.
+
+    Content goes out only with status `complete` (the whole log, at most
+    MAX_CARD_OUTPUT bytes); every other status copies nothing. `sha256` is the
+    digest of the copied bytes, which are then the whole log, or `-`."""
+    digest = sha256_hex(data) if status == "complete" else "-"
+    fields = (f"card={card_id} log={log_name} result={result} status={status} "
+              f"log_bytes={log_bytes} copied={len(data)} sha256={digest}").encode("ascii")
+    return FRAME_BEGIN + b" " + fields + b"\n" + data + b"\n" + FRAME_END + b" " + fields + b"\n"
+
+
+FRAME_KEYS = ("card", "log", "result", "status", "log_bytes", "copied", "sha256")
+
+
+def parse_output_frame(stdout):
+    """Parse the frame that ends `next`'s complete standard output.
+
+    It is found from the end, by byte count, never by searching: the last line
+    is the trailer; `copied` bytes and one newline before it is the content;
+    the line directly before the content must repeat the trailer's fields. Card
+    content therefore cannot end, extend or reframe the copy. Returns
+    (fields, content) or raises ValueError naming what is wrong."""
+    if not stdout.endswith(b"\n"):
+        raise ValueError("no_trailer")
+    cut = stdout.rfind(b"\n", 0, len(stdout) - 1)
+    trailer = stdout[cut + 1:-1]
+    if cut < 0 or not trailer.startswith(FRAME_END + b" "):
+        raise ValueError("no_trailer")
+    raw = trailer[len(FRAME_END) + 1:]
+    try:
+        pairs = [item.split(b"=", 1) for item in raw.split(b" ")]
+        fields = {key.decode("ascii"): value.decode("ascii") for key, value in pairs}
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("trailer_fields") from None
+    if tuple(fields) != FRAME_KEYS or not fields["copied"].isdigit():
+        raise ValueError("trailer_fields")
+    copied = int(fields["copied"])
+    header = FRAME_BEGIN + b" " + raw + b"\n"
+    start = cut - copied - len(header)
+    if (start < 0 or stdout[start:start + len(header)] != header
+            or (start and stdout[start - 1] != 0x0a)):  # the header starts a line
+        raise ValueError("header_mismatch")
+    return fields, stdout[start + len(header):cut]
+
+
+def complete_card_output(stdout, exit_status):
+    """The card's whole output, or ValueError: usable only when the frame
+    parses, `result` is the exit status `next` actually returned, the status is
+    `complete`, every byte of the log was copied and its SHA-256 matches."""
+    fields, content = parse_output_frame(stdout)
+    if fields["result"] != str(exit_status):
+        raise ValueError("result_mismatch")
+    if fields["status"] != "complete":
+        raise ValueError(f"status_{fields['status']}")
+    if (fields["log_bytes"] != str(len(content)) or fields["copied"] != str(len(content))
+            or fields["sha256"] != sha256_hex(content)):
+        raise ValueError("digest_mismatch")
+    return content
+
+
+class _CopyTimeout(Exception):
+    pass
+
+
 def _say(text, stream=None):
     """Best-effort output; a vanished caller terminal must not stop the runner."""
     try:
@@ -265,6 +339,7 @@ class PosixOps:
             raise Refusal(EXIT_REFUSED, "posix_required")
         self.trusted = {0, os.geteuid()}
         self.trusted_gids = {0, os.getegid()}
+        self.stdout_fd, self.stderr_fd = 1, 2
 
     # time and identity
     def now(self):
@@ -645,8 +720,10 @@ class PosixOps:
                 os.close(fd)
 
     def spawn_card(self, path, log_path):
-        """Start the card in its own session; its output goes to a root-owned log,
-        never to the caller's terminal, so a dropped caller cannot stop it."""
+        """Start the card in its own session; while it runs its output goes to a
+        root-owned log, never to the caller's terminal, so a dropped caller
+        cannot stop it. The returned handle keeps `log_fd`, a read-only
+        descriptor of that same new file (checked by inode), for the copy."""
         directory, name = log_path.rsplit("/", 1)
         parent, leaf = self._parent(directory, self.trusted)
         try:
@@ -658,20 +735,131 @@ class PosixOps:
                           dir_fd=parent)
         finally:
             os.close(parent)
+        reader = None
         try:
             st = os.fstat(dfd)  # same custody rule as the exec directory
             if st.st_uid not in self.trusted or stat.S_IMODE(st.st_mode) != 0o700:
                 raise Refusal(EXIT_REFUSED, "output_dir_custody")
             log = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                           0o600, dir_fd=dfd)
+            try:
+                os.fchmod(log, 0o600)  # a restrictive umask must not leave it 0400
+                reader = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY,
+                                 dir_fd=dfd)
+                made, seen = os.fstat(log), os.fstat(reader)
+                if (made.st_dev, made.st_ino) != (seen.st_dev, seen.st_ino):
+                    raise Refusal(EXIT_REFUSED, "output_log_identity")
+            except BaseException:
+                os.close(log)
+                if reader is not None:
+                    os.close(reader)
+                raise
         finally:
             os.close(dfd)
         try:
-            return subprocess.Popen([BASH, path], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            proc = subprocess.Popen([BASH, path], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                     env=dict(CARD_ENV), cwd="/", start_new_session=True,
                                     umask=0o077, close_fds=True)
+        except BaseException:
+            os.close(reader)
+            raise
         finally:
             os.close(log)
+        proc.log_fd = reader
+        return proc
+
+    def _log_ok(self, st):
+        """The card log: one regular file, trusted owner, mode 0600."""
+        return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid in self.trusted
+                and stat.S_IMODE(st.st_mode) == 0o600)
+
+    def read_card_log(self, handle, log_path, cap):
+        """Read the log this `next` created for its card, through the descriptor
+        kept from its creation. Returns (status, data, log_bytes); data is
+        empty unless status is `complete`:
+
+        - `complete`: the whole log, at most `cap` bytes, unchanged while read;
+        - `over_cap`: the log holds more than `cap` bytes; nothing is copied;
+        - `custody`: the file is no longer one 0600 regular file with a trusted
+          owner, or its name no longer leads, without following a link, to
+          that same file (replaced, linked, moved or a symlink);
+        - `changed`: its size or mtime moved while it was read;
+        - `unreadable`: no descriptor, or a read error."""
+        fd, handle.log_fd = getattr(handle, "log_fd", None), None
+        if fd is None:
+            return "unreadable", b"", "-"
+        try:
+            before = os.fstat(fd)
+            if not self._log_ok(before):
+                return "custody", b"", before.st_size
+            try:
+                parent, name = self._parent(log_path, self.trusted)
+            except Refusal:
+                return "custody", b"", before.st_size
+            try:
+                named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError:
+                return "custody", b"", before.st_size
+            finally:
+                os.close(parent)
+            if (named.st_dev, named.st_ino) != (before.st_dev, before.st_ino):
+                return "custody", b"", before.st_size
+            if before.st_size > cap:
+                return "over_cap", b"", before.st_size
+            chunks, total = [], 0
+            while total <= cap:
+                chunk = os.pread(fd, min(65536, cap + 1 - total), total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            after = os.fstat(fd)
+            if total > cap:
+                return "over_cap", b"", max(total, after.st_size)
+            if (after.st_size != total or before.st_size != total
+                    or after.st_mtime_ns != before.st_mtime_ns or not self._log_ok(after)):
+                return "changed", b"", after.st_size
+            return "complete", b"".join(chunks), total
+        except OSError:
+            return "unreadable", b"", "-"
+        finally:
+            os.close(fd)
+
+    def write_out(self, data, seconds, stream="stdout"):
+        """Write `data` to this process's stdout (or stderr) within `seconds`.
+
+        A closed reader gives EPIPE (Python ignores SIGPIPE); a reader that
+        never drains is cut off by SIGALRM at the deadline. The descriptor's
+        own flags are never changed: it is shared with sudo or the caller.
+        Returns None, or an error name such as `EPIPE` or `timeout`."""
+        fd = self.stdout_fd if stream == "stdout" else self.stderr_fd
+        armed = [True]
+
+        def on_alarm(signum, frame):
+            if armed[0]:  # a late alarm, once disarmed, is a no-op
+                armed[0] = False
+                raise _CopyTimeout()
+        try:
+            old = signal.signal(signal.SIGALRM, on_alarm)
+        except (ValueError, OSError):  # not the main thread: no bounded write
+            return "no_deadline"
+        error = None
+        try:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, seconds)
+                view, done = memoryview(data), 0
+                while done < len(data):
+                    done += os.write(fd, view[done:done + 65536])
+            finally:
+                armed[0] = False
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        except _CopyTimeout:
+            error = "timeout"
+        except OSError as exc:
+            error = error_name(exc)
+        finally:
+            signal.signal(signal.SIGALRM, old)
+        return error
 
     def shield_signals(self):
         for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -748,6 +936,7 @@ class Runner:
         self.sudoers_dir = os.path.dirname(self.plan.sudoers_path)
         self.grant_owner = "0:0"  # uid:gid of the drop-in in sudoers_snapshot
         self.libexec_dir = os.path.dirname(self.plan.runner_path)
+        self._ran_card = None  # (handle, card id, log path) of the card this `next` launched
 
     # state and logs
     def load_state(self):
@@ -952,10 +1141,54 @@ class Runner:
         if lock is None:
             _say("refuse runner_busy")
             return EXIT_BUSY
+        self._ran_card, code = None, None
         try:
-            return self._next_locked()
+            code = self._next_locked()
+            return code
         finally:
             ops.release_lock(lock)
+            ran, self._ran_card = self._ran_card, None
+            if ran is not None:  # every path after a launch, once all is settled
+                self.copy_card_output(ran, code)
+
+    def copy_card_output(self, ran, code):
+        """Copy the log of the card this `next` just ran to stdout, framed.
+
+        It runs after the card has exited and after the state, the audit and
+        any revocation are written and the lock is released, so nothing it
+        does (a closed, slow or vanished reader, a read error) can change the
+        recorded result, the queue or the grant. It never raises; the copy and
+        its one stderr note are each bounded in time. Content is withheld
+        unless the whole log is copied: see `PosixOps.read_card_log`."""
+        handle, card_id, log_path = ran
+        ops = self.ops
+        try:
+            # a member of the card's process group still alive could still write
+            try:
+                live = [m for m in ops.group_members(handle.pid) if m[1] != "Z"]
+            except OSError:
+                live = [None]  # unknown counts as alive
+            status, data, size = ops.read_card_log(handle, log_path, MAX_CARD_OUTPUT)
+            if status == "complete" and live:
+                status, data = "writers_live", b""
+            result = "-" if code is None else code
+            frame = output_frame(card_id, log_path.rsplit("/", 1)[1], result, status, size, data)
+            error = ops.write_out(frame, COPY_SECONDS)
+        except Exception as exc:  # pragma: no cover - defensive: the result stands
+            status, size, error = "unreadable", "-", type(exc).__name__
+        notes = []
+        if status != "complete":
+            notes.append(f"card_output_not_copied card={card_id} status={status} "
+                         f"log_bytes={size}: the log stays in root custody")
+        if error is not None:
+            notes.append(f"card_output_copy_failed card={card_id} error={error}: "
+                         "the stdout copy is incomplete")
+        if notes:
+            try:
+                ops.write_out(("\n".join(notes) + "\n").encode("ascii", "replace"), NOTE_SECONDS,
+                              "stderr")
+            except Exception:  # pragma: no cover - defensive
+                pass
 
     def _next_locked(self):
         ops, plan = self.ops, self.plan
@@ -1020,6 +1253,7 @@ class Runner:
             _say(f"refuse {card.id}: {exc}")
             ops.remove_tree(copy)
             return self._abort(state, "aborted", dict(base, refusal=f"spawn: {exc}"), EXIT_REFUSED)
+        self._ran_card = (handle, card.id, log_path)  # cmd_next copies its log at the end
         st = ops.proc_stat(handle.pid)
         inflight = {"card_id": card.id, "child_pid": handle.pid, "child_pgid": handle.pid,
                     "child_starttime_ticks": st[2] if st else -1,

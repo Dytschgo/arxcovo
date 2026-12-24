@@ -85,9 +85,11 @@ repository and of agent output.
   exists (`sudoers_d_status` `session2_grant_revoked`). An overrun sends
   `SIGTERM` to the verified process group, waits the full 5 s while any
   non-zombie member lives, then sends `SIGKILL`.
-- `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM`, and each card writes to
-  `<state-dir>/output/<card-id>.<nonce-prefix>.log` (`0600`), not to the
-  caller. A stale in-flight card left by a dead `next` is settled by the next
+- `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM`. While it runs, each card
+  writes to `<state-dir>/output/<card-id>.<nonce-prefix>.log` (`0600`), never
+  directly to the caller; after the card has exited, `next` copies that log,
+  capped at 1 MiB, to its own standard output (see
+  [Card output copy](#card-output-copy); proposed, not approved). A stale in-flight card left by a dead `next` is settled by the next
   `next`, the timer or `revoke`: grant removed, card allowed to its limit,
   group stopped, `aborted_mid_card` recorded, grant revoked.
 - The `--check` output is read incrementally and capped at 1 MiB; a longer or
@@ -113,3 +115,68 @@ repository and of agent output.
   verifies, publishes with one rename and only then removes the originals.
 - The units are named `step6-session2-*`, so they never match `arxcovo-*` or
   `arxd` unit checks.
+
+## Card output copy
+
+**Proposed, not approved.** The ADR 0093 amendment change that allows this copy is the
+owner's decision and has not been made.
+
+After a card has exited, `next` first records its result, appends the audit lines and
+finishes any revocation, then releases the lock, and only then copies the card's log
+to its standard output. This happens on every path after a launch: completion, a
+failed card, a runtime overrun, expiry or revocation during the card, and a failed
+state or audit write. Nothing is copied when no card was launched, and the log of a
+stale card left by an earlier `next` is never copied. The copy reads the log through a
+read-only descriptor opened when the log was created (same inode, checked), so a later
+link, rename or symlink at that name is never followed.
+
+The copy is one frame:
+
+```text
+session2-output-begin card=<id> log=<file> result=<exit> status=<status> log_bytes=<n> copied=<m> sha256=<hex or ->
+<exactly m bytes of the log>
+session2-output-end card=<id> log=<file> result=<exit> status=<status> log_bytes=<n> copied=<m> sha256=<hex or ->
+```
+
+A newline always separates the content from the trailer, which repeats the header
+word for word. `result` is `next`'s own exit code. `status` is `complete` when the
+whole log (at most 1 MiB, exactly 1,048,576 bytes is still complete) was copied
+unchanged; then `copied` equals `log_bytes` and `sha256` is the digest of those bytes.
+Every other status copies **no** content (`copied=0`, `sha256=-`):
+
+| Status | Meaning |
+| --- | --- |
+| `over_cap` | The log holds more than 1 MiB |
+| `writers_live` | A member of the card's process group was still alive and could still write |
+| `custody` | The log is no longer one `0600` regular file with a trusted owner, or its name no longer leads to that file |
+| `changed` | Its size or modification time moved while it was read |
+| `unreadable` | It could not be read |
+
+A copy is usable only when all of these hold; `complete_card_output(stdout, exit)` in
+`session2_runner.py` checks them:
+
+1. The frame ends `next`'s standard output. It is parsed from the end by byte count:
+   the last line is the trailer, the `copied` bytes and one newline before it are the
+   content, and the line just before them must equal the trailer with `begin` for
+   `end`. Card content cannot end, extend or reframe the copy.
+2. `result` equals the exit status the caller observed from `sudo`.
+3. `status` is `complete` and the content's SHA-256 is `sha256`.
+
+A cut copy (a closed or stalled reader, `next` killed) has no matching trailer at the
+end and is never usable; `next` also says `card_output_copy_failed` on standard error.
+An over-long log prints no prefix, so a cut-off value can never be taken as whole;
+the full log stays in root custody as evidence.
+
+The copy cannot change the recorded result or the grant: it runs after both are
+final and outside the lock, it never raises, and its exit code is the one already
+decided. A closed reader gives `EPIPE` at once. A reader that never drains is cut off
+after 10 s (`SIGALRM`; the descriptor's flags are left alone because they are shared
+with sudo), and one stderr note is bounded to 2 s. The copy adds the time to read at
+most 1 MiB and write it: the Linux test measures the time from the card's last action
+to the complete frame at the reader, which is dominated by the runner's existing 0.5 s
+exit poll and the state and audit `fsync`s.
+
+Limits: a process the card started in a new session or process group is not seen as a
+live writer, and may write to the log after the copy; the copy is then a complete copy
+of the log as it stood. The `--check` output that `next` prints before the card is
+not framed and is written without a deadline, as before this change.
