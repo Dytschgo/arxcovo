@@ -121,7 +121,11 @@ _CUSTODY_CHANGE_RE = re.compile(
     r"\b(?:chown|chgrp|chmod|setfacl|umount|mount|mv|rm|losetup)\b.*/(?:srv|var/lib/arxcovo)\b")
 _ENABLE_RE = re.compile(r"\bsystemctl\b.*\b(?:enable|reenable|preset|preset-all|add-wants|add-requires)\b")
 _ENABLE_OK_RE = re.compile(
-    r"^systemctl enable(?: --)?(?: '?(?:[A-Za-z0-9-]+\.mount|snapper-cleanup\.timer)'?)+$")
+    r"^systemctl enable(?: --)?(?: '?(?:(?:[A-Za-z0-9-]|\\x2d)+\.mount|snapper-cleanup\.timer)'?)+$")
+# A failing command inside `value=$(measure_x) || ...` does not stop measure_x: bash
+# ignores `set -e` there, and `inherit_errexit` or `set -e` inside changes nothing.
+_MEASURE_LINE_RE = re.compile(r"^local(?: [a-z_]+)+$|^.* \|\| return(?: [0-9]+)?$")
+_ASSIGNED_OUTPUT_RE = re.compile(r"^[a-z_]+=[\"']?\$\(")
 _RECORD_RE = re.compile(r"shipping-credential-history")
 _RECORD_OK_RE = re.compile(r"^absent ['\"]?/etc/arxcovo/shipping-credential-history\.v1['\"]?$")
 _CHECK_MODE_BEGIN = ('# BEGIN check-mode', 'if [[ $# == 1 && $1 == --check ]]; then',
@@ -592,6 +596,18 @@ class CardSet:
             if functions != bodies[MEASURING_CARDS[0]]:
                 self.fail("9", f"{card}: the measure_ functions differ from {MEASURING_CARDS[0]}")
         self._policy_values()
+        for card, functions in bodies.items():
+            for name, lines in functions.items():
+                self._failing_commands_count(card, name, [
+                    line.strip() for line in lines[1:]
+                    if line.strip() not in ("", "}") and not line.strip().startswith("#")])
+
+    def _failing_commands_count(self, card, name, body):
+        for last, line in ((line is body[-1], line) for line in body):
+            hidden = "$(" in line and not _ASSIGNED_OUTPUT_RE.match(line) or "`" in line
+            if hidden or not last and not _MEASURE_LINE_RE.match(line):
+                self.fail("9", f"{card}: measure_{name}: a failure of `{line}` would go unnoticed; end "
+                          "each line but the last with `|| return` and assign command output first")
 
     def _policy_values(self):
         seen = {}

@@ -379,6 +379,20 @@ class RuleTests(LintCase):
         self.assert_fails("9", "is no measuring card", self.add(
             "S6-05", "measure_mounts() {\n  true\n}\nmeasure_mounts\n"))
 
+    def test_rule_9_a_failing_command_inside_a_measure_function_counts(self):
+        name, old = MEASURED[0], f"  stat -c %i /srv/{MEASURED[0]}\n"
+
+        def cards(body):
+            def change(cards):
+                for card in ("S6-08", "S6-08-handover", "S6-05-reattach"):
+                    self.swap(card, old, body)(cards)
+            return change
+        for body in ("  cat /srv/x\n  echo y\n", "  local v=$(cat /srv/x)\n  echo $v\n",
+                     "  printf 'disk:%s' \"$(cat /srv/x)\"\n", "  v=$(cat /srv/x)\n  echo $v\n",
+                     "  echo `cat /srv/x`\n"):
+            self.assert_fails("9", f"measure_{name}: a failure of", cards(body))
+        self.assert_clean(cards("  local v\n  v=$(cat /srv/x) || return\n  echo \"$v\"\n"))
+
     def test_rule_10_a_policy_field_never_comes_from_the_host(self):
         self.assert_fails("10", "policy field quotas is measured on the host", self.add(
             "S6-08", "measure_quotas() {\n  true\n}\nmeasure_quotas\n"))
@@ -423,7 +437,8 @@ class RuleTests(LintCase):
                         "ln -s /usr/lib/systemd/system/arxd.service "
                         "/etc/systemd/system/multi-user.target.wants/arxd.service"):
             self.assert_fails("13", "may be enabled", self.add("S6-10", command + "\n"))
-        self.assert_clean(self.add("S6-05", "systemctl enable -- srv-test.mount\n"))
+        self.assert_clean(self.add("S6-05", "systemctl enable -- srv-test.mount "
+                                   "'srv-arxcovo\\x2dguest\\x2dobserve-outer.mount'\n"))
         for card in lint.SERVICE_CARDS:
             self.assert_fails("13", "require_not_enabled", self.swap(
                 card, "\nrequire_not_enabled arxd.service\n", "\nrequire_not_enabled other.service\n"))
@@ -602,6 +617,12 @@ class MeasuredFieldTests(unittest.TestCase):
                 rc, out = self.compare(expected)
                 self.assertEqual(rc, 70)
                 self.assertNotIn("reached", out)
+
+    def test_only_the_form_the_lint_asks_for_notices_a_failure(self):
+        for beta, noticed in (("cat /nonexistent; echo 2", False), ("set -e; false; echo 2", False),
+                              ("local v; v=$(cat /nonexistent) || return; echo 2", True)):
+            rc, _ = self.compare("alpha=1\nbeta=2", beta=beta)
+            self.assertEqual(rc, 70 if noticed else 0, beta)
 
     def test_an_empty_list_a_failed_or_an_odd_measurement_refuses(self):
         for kwargs in ({"fields": ()}, {"beta": "return 1"}, {"beta": "true"}, {"beta": "echo 'a b'"},
