@@ -2155,11 +2155,12 @@ new VMs. **Stop the run**, even if the service stays open. Record the Start oper
 the VM's state and whether the VM tools still answer, keep the store and all remaining
 rows, and get a separately reviewed recovery plan.
 
-**Store busy during the refusal (known limit, accepted 2026-12-23).** If the store is
-busy for more than 250 ms while a Start is being refused, or a Start runs into its
-30-second limit with its actor call still outstanding, the service fences: every VM tool
-answers `unknown tool or arguments`, no new VM is accepted, and the disk probably stays
-charged. **Stop the run: Step 6 ends here.** Keep the store and all remaining rows. Do
+**Store busy during the refusal (known limit, accepted 2026-12-23).** The local
+cancellation has at most 250 ms from when it starts. If the store stays busy until that
+time is up and the Start is left without a release proof, the service fences. A Start that
+runs into its 30-second limit with its actor call still outstanding can end the same way.
+Once fenced, every VM tool answers `unknown tool or arguments`, no new VM is accepted, and the disk probably stays
+charged. **If it fences, stop the run: Step 6 ends here.** Keep the store and all remaining rows. Do
 not restart the service to clear it. Get a separately reviewed recovery plan.
 
 Every other case stays locked, and no case is recovered after a reboot. There is

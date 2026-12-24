@@ -186,7 +186,8 @@ release under its designated cleanup activity.
 >    cleanup-linked ones first and then the newest, and outbox and tombstone
 >    retention can also remove the rows. A projection delayed past that fences.
 > 4. *The store is busy while a Start is refused.* Local cancellation has at
->    most 250 ms. If the store stays busy past that, the Start completes with no
+>    most 250 ms from when it starts. If the store stays busy until that slice
+>    ends and the actor route gives no proof, the Start completes with no
 >    release proof, so its completion does not match the stored boot intent. The
 >    service then fences until it stops: every VM tool refuses and no new VM is
 >    accepted. The Start stays `pending`. A test that held the store for 700 ms
@@ -209,9 +210,11 @@ release under its designated cleanup activity.
 > - a withdrawn release or a lost actor before disposal completes;
 > - a Start transfer that stays stuck.
 >
-> A Start that completes without a release proof fences the service as in known
-> limit 4. That includes a Start whose actor call is still outstanding when its
-> 30-second budget ends.
+> Any Start of a registered boot that completes without a release proof can
+> fence the service as in known limit 4. A Start whose actor call is still
+> outstanding when its 30-second budget ends can end that way. If the actor
+> refuses before release begins and local cancellation succeeds, it has a proof
+> and ends `failed` without this fence.
 >
 > It also proves nothing about a reserved attempt. A reservation whose reply
 > was lost goes only through ordinary attempt reconciliation, and cancellation

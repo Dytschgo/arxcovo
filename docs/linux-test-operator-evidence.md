@@ -231,8 +231,9 @@ store and all remaining rows. Get a separately reviewed recovery plan. The
 [ADR](adr/0096-linux-test-storage-custody.md) lists this limit and two related
 gaps in its proof checks.
 
-**Store busy during the refusal (known limit, accepted 2026-12-23).** If the
-store is busy for more than 250 ms while the Start is being refused, the service
+**Store busy during the refusal (known limit, accepted 2026-12-23).** The local
+cancellation has at most 250 ms from when it starts. If the store stays busy until
+that time is up and the Start is left without a release proof, the service
 fences: every VM tool then answers `unknown tool or arguments` and no new VM is
 accepted. The Start stays `pending` in the store, but `vm_operation` can no longer
 report it. The disk probably stays charged, also after the VM's lifetime ends. The
