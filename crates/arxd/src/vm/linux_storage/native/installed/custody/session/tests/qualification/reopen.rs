@@ -67,6 +67,8 @@ enum Cut {
     Bind(BindFault),
     /// The responder of the numbered tracked launch dies after submission.
     Unanswered(usize),
+    /// The root side refuses the launch before it starts a helper.
+    Unswept,
     MissingCustody,
     NoFault,
 }
@@ -170,7 +172,7 @@ impl Case {
             Cut::Wire(fault) => manager.media.lock().unwrap().disconnect = Some(fault),
             Cut::Bind(fault) => manager.hooks.turnover.set(Some(fault)),
             Cut::Unanswered(launch) => manager.hooks.unanswered.set(Some(launch)),
-            Cut::Sql(_) | Cut::MissingCustody | Cut::NoFault => {}
+            Cut::Sql(_) | Cut::Unswept | Cut::MissingCustody | Cut::NoFault => {}
         }
         let result = live_probe(&fixture, &manager, &store, &installed, golden);
         assert_eq!(
@@ -355,10 +357,14 @@ impl Case {
                 None
             };
             let last_started = ours.map(|(_, outcome)| {
-                let StartOutcome::Started(helper) = outcome else {
-                    panic!("unexpected {outcome:?}")
-                };
-                helper
+                match outcome {
+                    StartOutcome::Started(helper) => helper,
+                    // An unstarted launch still names the last helper that did start.
+                    StartOutcome::NotSubmitted => [80 + self.manager.starts.get(); 16],
+                    StartOutcome::Pending | StartOutcome::PriorBoot => {
+                        panic!("unexpected {outcome:?}")
+                    }
+                }
             });
             Some(Sweep {
                 predecessor,
@@ -369,9 +375,11 @@ impl Case {
         };
         cut.arm(&store)?;
         let manager = &self.manager;
+        let unswept = matches!(cut, Cut::Unswept);
         if let Cut::Wire(fault) = cut {
             manager.media.lock().unwrap().disconnect = Some(fault);
         }
+        manager.hooks.unswept.set(unswept);
         let starts = manager.starts.get();
         let published = PublishedWriter::default();
         let mut service = Custody {
@@ -397,13 +405,18 @@ impl Case {
         service.slot.retire(|link| manager.drain(link, by))?;
         assert_eq!(
             manager.starts.get() - starts,
-            u8::from(expected_sweep.is_some()) + u8::from(allowed)
+            u8::from(expected_sweep.is_some() && !unswept) + u8::from(allowed)
         );
         assert_eq!(manager.sweeps.take(), expected_sweep.as_slice());
         let latest = store.read_only(|db| ledger::start_attempt(db, PREPARATION))?;
         if expected_sweep.is_some() {
             let (attempt, outcome) = latest.unwrap();
-            assert_eq!(outcome, StartOutcome::Started([81 + starts; 16]));
+            let expected = if unswept {
+                StartOutcome::NotSubmitted
+            } else {
+                StartOutcome::Started([81 + starts; 16])
+            };
+            assert_eq!(outcome, expected);
             if let Some((prior, _)) = before {
                 assert_ne!(attempt.challenge, prior.challenge);
             }
@@ -471,7 +484,7 @@ impl Case {
     }
 }
 
-use Cut::{Bind, MissingCustody, NoFault, Sql, Unanswered, Wire};
+use Cut::{Bind, MissingCustody, NoFault, Sql, Unanswered, Unswept, Wire};
 use Disconnect::{After, AfterUnlink, Before, PartialWrite};
 use State::{Cancelled, Disposed, Held, Receipt, Reserved};
 

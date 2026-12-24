@@ -119,6 +119,9 @@ struct Hooks {
     on_effect: Option<OnEffect>,
     /// Runs between a completed sweep and its reply, and may change the proof.
     after_sweep: Option<AfterSweep>,
+    /// The next tracked launch is answered `NotSubmitted`, as the root side answers one
+    /// whose resource reconciliation is incomplete.
+    unswept: Cell<bool>,
     turnover: Cell<Option<BindFault>>,
     /// The responder of this tracked launch dies after submission, unanswered.
     unanswered: Cell<Option<usize>>,
@@ -208,6 +211,9 @@ impl SessionManager for ProbeManager {
         by: Instant,
     ) -> Result<Option<(WriterLink, Option<FenceProof>)>> {
         self.sweeps.borrow_mut().push(sweep);
+        if self.hooks.unswept.take() {
+            return Ok(None);
+        }
         // A sweep ends the helpers its evidence names, and no other one.
         let named = [
             sweep.last_started,
