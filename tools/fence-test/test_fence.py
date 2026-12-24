@@ -290,7 +290,9 @@ class Pins(unittest.TestCase):
 
     def test_shipped_pins_parse(self):
         pins = F.parse_pins(self.TEXT)
-        self.assertEqual(len(pins), 89)
+        self.assertEqual(len(pins), 90)
+        names = ' '.join(n for _, n, _ in pins)  # SDL2.dll loads SDL3.dll at run time, so no import table shows it
+        self.assertTrue('-sdl2-compat-' in names and '-sdl3-' in names)
         self.assertIn(F.QEMU_PKG, [(n, s) for s, n, _ in pins])
 
     def test_bad_pins_refused(self):
@@ -376,6 +378,13 @@ class Wire(unittest.TestCase):
         img = F.guest_image(b'bb', mods, att)
         self.assertEqual(img, F.guest_image(b'bb', mods, att))
         self.assertTrue(img.startswith(b'070701') and b'TRAILER!!!' in img and b'0 udp 10.0.2.3\n1 tcp 10.0.2.2\n' in img)
+
+    def test_the_guest_makes_dev_null_before_its_background_queries(self):
+        lines = F.guest_image(b'BB', {m: b'KO' for m in F.MODULES}, []).split(b'#!/bin/busybox sh\n')[1].split(b'\n')
+        self.assertIn(b'mknod /dev/null c 1 3', lines)  # the shell opens it as stdin of every `&` job; without it no query is sent
+        made = lines.index(b'mknod /dev/null c 1 3')
+        self.assertLess(lines.index(b'/bin/busybox --install -s /bin'), made)
+        self.assertLess(made, min(i for i, line in enumerate(lines) if line.endswith(b'&') or b'>/dev/null' in line))
 
     def test_guest_stages_and_the_kernel_module_closure(self):
         stages = ['ARX-STAGE-applets', 'ARX-STAGE-drivers', 'ARX-STAGE-network', 'ARX-DONE']
@@ -838,7 +847,7 @@ class RunAndCleanup(unittest.TestCase):
             self.assertRaises(F.Refused, fence.run, {'h': H, 'r0': R0}, {'s0_gate': 'not reached'}, records, None, F.Ledger())
             self.assertEqual(records, [])
         with mock.patch.multiple(fence, END=[time.monotonic() + 60]):
-            self.assertLessEqual(fence.left(300), 60)
+            self.assertLessEqual(fence.left(300), 60 + 1e-6)  # float rounding of a large monotonic clock
 
     def test_whole_download_and_exchange_are_bounded(self):
         slow = fake(read=lambda self, n: time.sleep(3) or b'')  # data keeps coming, so no single blocking read times out

@@ -63,6 +63,17 @@ fn an_unanswered_launch_bars_its_boot_and_a_new_boot_settles_once() -> Result<()
 }
 
 #[test]
+fn a_launch_refused_by_an_incomplete_sweep_dispatches_nothing_and_stays_retryable() -> Result<()> {
+    let pending = Held("pending", false);
+    let mut case = Case::start(false, Wire(After(Effect::StageFlat)), 3, pending)?;
+    for _ in 0..2 {
+        case.reopen(Unswept, &[], pending)?;
+    }
+    case.reopen(NoFault, &[INSPECT, SYNC], Disposed)?;
+    case.replay(0, 1)
+}
+
+#[test]
 fn a_held_plan_from_another_boot_uses_only_the_prior_boot_recovery() -> Result<()> {
     let mut case = Case::start(false, Wire(PartialWrite), 6, ACTIVE)?;
     case.reboot();
@@ -151,7 +162,7 @@ fn a_cleaned_up_scope_and_each_of_its_aliases_refuse_a_fresh_preparation() -> Re
             &store,
             &case.installed,
             (golden, probe_request(next)),
-            |_, _| {},
+            |_, _, _| {},
         );
         assert_eq!(result.is_err(), refused, "{scope:?}: {:?}", result.err());
         let admitted = store.read_only(|db| ledger::reservation(db, next))?;

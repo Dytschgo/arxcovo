@@ -231,3 +231,58 @@ fn vm_bundle_serializes_one_scope_and_refuses_a_probe_manifest() {
     manifest["designated_probe"] = serde_json::json!(([31; 16], 2002, [32; 16]));
     assert!(serde_json::from_value::<ScopedProfile>(manifest).is_err());
 }
+
+#[test]
+fn a_reconciliation_missing_any_part_of_its_proof_refuses() {
+    type Change = fn(&mut Reconciled);
+    let parts: [(&str, Change); 6] = [
+        ("complete", |_| {}),
+        ("supervisor", |proof| proof.supervisor = [9; 16]),
+        ("challenge", |proof| proof.challenge = [9; 16]),
+        ("leases", |proof| proof.previous_leases_revoked = false),
+        ("observers", |proof| proof.observers_drained = false),
+        ("references", |proof| proof.references_closed = false),
+    ];
+    for (part, change) in parts {
+        let flags = net::SocketFlags::CLOEXEC;
+        let (near, far) =
+            net::socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None).unwrap();
+        let live = [&near, &far].map(|socket| {
+            sockopt::set_socket_passcred(socket, true).unwrap();
+            LivePeer::pin(sockopt::socket_peercred(socket).unwrap()).unwrap()
+        });
+        let [peer, manager] = live;
+        // `from_activation` accepts only a root peer, which the runner's own socket is not.
+        let port = ResourcePort {
+            socket: near.as_fd(),
+            peer,
+        };
+        let by = Instant::now() + std::time::Duration::from_secs(5);
+        let swept = std::thread::scope(|scope| {
+            let provisioner = scope.spawn(|| {
+                let (command, []): (ResourceCommand, _) =
+                    manager::receive(&far, &manager, by).unwrap();
+                let ResourceCommand::Reconcile {
+                    supervisor,
+                    challenge,
+                } = command
+                else {
+                    panic!("one reconciliation")
+                };
+                let mut proof = Reconciled {
+                    supervisor,
+                    challenge,
+                    previous_leases_revoked: true,
+                    observers_drained: true,
+                    references_closed: true,
+                };
+                change(&mut proof);
+                manager::send_record(&far, &proof, &[], by).unwrap();
+            });
+            let swept = port.reconcile([5; 16], by);
+            provisioner.join().unwrap();
+            swept
+        });
+        assert_eq!(swept.is_ok(), part == "complete", "{part}: {swept:?}");
+    }
+}

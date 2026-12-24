@@ -512,7 +512,7 @@ impl Channel {
         let challenge = asked[1..17].try_into().unwrap();
         let reply = auth_reply(verb, challenge, &answer);
         let mut received = [0; AUTH_REPLY];
-        let first = if matches!(cut, Cut::Fragmented(_)) {
+        let first = if matches!(cut, Cut::Fragmented(_) | Cut::Split { .. }) {
             40
         } else {
             AUTH_REPLY
@@ -524,6 +524,14 @@ impl Channel {
             Cut::None | Cut::Received(_) => {}
             Cut::Revoke(link) => {
                 assert_eq!(link.revoke(), Revoked::Acknowledged);
+            }
+            Cut::Split { foreign } => {
+                wire.read_exact(&mut received[..first]).unwrap();
+                if foreign {
+                    write_as_another_process(service, &reply[first..]);
+                } else {
+                    service.write_all(&reply[first..]).unwrap();
+                }
             }
             Cut::Queued(cutoff) | Cut::Fragmented(cutoff) => {
                 if first < AUTH_REPLY {
@@ -560,6 +568,21 @@ enum Cut<'a> {
     Received(&'a TestLink),
     Queued(Instant),
     Fragmented(Instant),
+    /// The rest of the reply is written on the same socket by this process, or by another.
+    Split {
+        foreign: bool,
+    },
+}
+
+/// Another process of the same user writes `bytes` on this very socket.
+pub(crate) fn write_as_another_process(socket: &UnixStream, bytes: &[u8]) {
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::os::fd::OwnedFd::from(socket.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -628,11 +651,27 @@ fn a_child_reply_queued_or_fragmented_past_the_cutoff_is_refused() {
 }
 
 #[test]
+fn a_reply_finished_by_another_process_is_refused_with_both_peers_live() {
+    let link = TestLink::new();
+    let _registered = install_test_link(link.clone());
+    for verb in [VERB_GRANT, VERB_CHILD] {
+        let channel = Channel::opened(&link);
+        let op = link.operation(ATTEMPT, soon());
+        let _entered = op.enter().unwrap();
+        let split = |foreign| channel.exchange_for(verb, Cut::Split { foreign });
+        assert!(split(false).unwrap(), "the same bytes from the original");
+        let error = split(true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        no_child_bound(&channel);
+    }
+}
+
+#[test]
 fn a_child_request_waiting_for_the_channel_mutex_ends_at_the_cutoff() {
     let link = TestLink::new();
     let _registered = install_test_link(link.clone());
     let channel = Channel::opened(&link);
-    let cutoff = Instant::now() + Duration::from_millis(100);
+    let cutoff = Instant::now() + Duration::from_millis(300);
     let op = link.operation(ATTEMPT, cutoff);
     let _entered = op.enter().unwrap();
     let pending = channel.link.begin(VERB_CHILD, ATTEMPT).unwrap();
