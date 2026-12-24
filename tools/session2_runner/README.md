@@ -18,19 +18,20 @@ Session 1 and every recovery card stay per-card Path A. The workflow is in the
 python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py' -v
 ```
 
-On Linux with `gcc` the wrapper tests compile and run the real C source.
+On Linux with `gcc` the wrapper tests compile and run the real C source. `root_test.py` runs
+real mounts, sudo and systemd as root, only on a disposable CI runner
+(`.github/workflows/session2-root-test.yml`). Never run it on a machine you keep.
 
 ## Pieces
 
 | File | Role |
 | --- | --- |
 | `plan_schema.py` | `session2-plan.v2.json` schema; the table of plan shapes; literal checks for `<owner-login>` and `<sudo-host>`; the issued-versus-review line diff; the check of what a card's text names |
-| `shared_blocks.py` | Text that cards carry byte for byte, such as `take_owner_file` and `require_all` |
-| `lint_cards.py` | Checks the whole card set before any review (see [Card-set lint](#card-set-lint)) |
+| `shared_blocks.py` | Text that cards carry byte for byte, such as `take_owner_file` and `detach_test_volume`; `shared_blocks.py NAME` prints one to paste |
 | `session2_runner.py` | Root state machine: `next`, `revoke`, `--timer-expire`, `--boot-cleanup` |
 | `runner_wrapper.c` | ELF that sudo executes by descriptor; checks root, verb, boot, expiry and the SHA-256 of the runner and plan on open descriptors, then executes `python3 -I -B /proc/self/fd/<n> <verb>` |
 | `build_runner.py` | Bundles `plan_schema.py` into the runner, writes `runner_pins.h`, compiles the hardened ELF and writes `runner-pins.v1.json` |
-| `card_output.py` | Non-root consumer of `next`'s output copy: parses the frame and writes the card's output only when it is complete and `next` exited `0` (proposed, not approved) |
+| `card_output.py` | Non-root consumer of `next`'s output copy: parses the frame and writes the card's output only when it is complete and `next` exited `0` |
 | `render_grant.py` | Renders the sudoers drop-in, the `S6-session2-grant-install.sh` Path A card, the `S6-session2-grant-revoke.sh` fallback and `approval.txt`; `audit-cards` scans review cards for sudoers checks |
 
 ## Plan shapes
@@ -50,19 +51,12 @@ names for cards that do not exist yet.
 
 **The test directory.** `S6-08-handover` gives `/srv/test` to the owner login. From then on
 no card may name it, or its second name `/srv/quota-view`, outside the shared block
-`detach_test_volume`. Only `S6-10-close` and `S6-10-stop-recovery` may carry that block, and
-`plan_schema.py` pins its digest. The block ends with the volume detached, checked and
-root-only; its steps and its hold states are in the
+`detach_test_volume`, whose digest `plan_schema.py` pins. The states that block can leave, the
+card that ends each and what it may claim are in one table in the
 [proposed amendment](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#taking-the-test-directory-back).
-
-| It prints | State |
-| --- | --- |
-| `pass … volume=detached audit=clean` | Detached; the content is as expected |
-| `pass … volume=not_attached audit=none` | Nothing was attached, as after a reboot; nothing was checked |
-| `refuse …:audit:N findings` | Detached and root-only; a person looks at the findings |
-| `refuse …:busy` or `…:still_in_use` | Hold: a process still uses the volume. End it, then run `S6-10-stop-recovery` |
-| `refuse …:mounts` or `…:mounted_again` | Hold: an unexpected mount. Remove it, then run `S6-10-stop-recovery` |
-| Any other `refuse` | Hold: read the reason before anything else |
+`S6-10-close` and `S6-05-reattach` call the block with `strict`, `S6-10-stop-recovery` with
+`report`. A recovery card holds fixed mount IDs too: after an ID has changed it needs new
+values. After a reboot, run `S6-05-reattach` before a `G1` plan that continues.
 
 ## Inputs, open values and clocks
 
@@ -74,22 +68,28 @@ root-only; its steps and its hold states are in the
 - **Open values.** Only `CARD_NONCE_HEX`, `CURRENT_BOOT_UUID` and `ISSUED_UTC_SECONDS`
   may differ between a review copy and its issued card. Anything else, an audit note
   included, is fixed text in the reviewed card or the plan.
-- **What a card may name.** `check_card_text` refuses a card that names a path the owner
-  login can write, an undeclared input, a path outside a short list of system
-  directories, or `sign-activation`. The renderer runs it before the approval, and the
-  runner runs it again on the root-owned review copy before each start.
+- **What a card may name.** Cards run in `/`. `check_card_text` accepts only absolute,
+  normalized paths below a short list of system directories. It refuses a path the owner
+  login can write, an undeclared input, the shipping record and `sign-activation`. The
+  renderer runs it before the approval, and the runner runs it again on the root-owned review
+  copy before each start. It finds mistakes and is not a security boundary; the card review
+  is. It also refuses some harmless text, comments included: `\./` in a pattern (write
+  `[.]/`), `/proc/self/fd/N`, `/dev/stdin`, and `mktemp` without a literal directory.
 - **The issued card** is the one owner file read after the install. It is opened without
   following links and without blocking, and must be one regular file with one link,
   mode `0600` and at most 1 MiB.
 - **Clocks.** The plan holds the start as UTC and as seconds since boot. The wrapper,
   the runner and the install card first confirm the boot and then check both. Setting
   the wall clock back gains no time. A grant lasts at most 4 h and a card at most 4 h,
-  whatever the plan says. If a card sets a deadline of its own, `next` starts it only while
-  its `max_runtime_seconds` plus that deadline still fit into the grant.
+  whatever the plan says.
+- **Deadlines in a card.** A line `NAME=seconds` whose name says that it is a deadline
+  (`PREPARATION_LIFETIME_SECONDS`) must end within the grant even if this card and all before
+  it take their full `max_runtime_seconds`; otherwise nothing is rendered and the first card
+  does not start. A deadline that is computed or stands in an input is not seen. Compare
+  the one in the preparation file when you review `S6-10`.
 
 ## Build, pin and render
 
-0. Run the [card-set lint](#card-set-lint) until it passes.
 1. Write the private plan: the shape, the current `boot_id`, `issued_utc_epoch`,
    `issued_boottime_s` (whole seconds from `CLOCK_BOOTTIME`, read at the same moment),
    `expires_utc_epoch` (at most 4 h later), the owner login, UID and GID, the sudo host,
@@ -131,6 +131,16 @@ repository and of agent output.
 - The sudoers drop-in holds two `sha256:`-pinned rules, `next` and `revoke`, with
   no free arguments. `Defaults!` sets `env_reset`, `!setenv`, `secure_path` and
   `fdexec=always`. `sudo -n -k -- /usr/bin/true` must still refuse.
+- **`next` either runs exactly the reviewed card or removes the grant**, whatever goes wrong
+  in between; the tests inject a fault at each step. A killed `next` cannot act, so the card is
+  recorded before it starts, and the following `next`, `revoke`, timer or boot cleanup settles
+  it. Only `runner_busy` keeps the grant without running a card.
+- Nothing is written to the caller before the grant is settled and the lock is free, and each
+  write is cut off after 10 s (standard output) or 2 s. The timer waits at most 10 minutes for a
+  lock whose holder shows no card within its limit; then it cleans up without the lock.
+- If the install card fails after it published the drop-in, it withdraws the grant, keeps the
+  state and logs, and starts the timer's service, which settles a card that may be running.
+  Its output then says `session2_grant=install_interrupted_after_publish`.
 - The wrapper fails closed. If `next` runs on the wrong boot, after expiry or
   with any integrity failure, it unlinks the drop-in before exiting.
 - `revoke` removes the grant in the wrapper, in C, before Python starts. So a full disk,
@@ -148,13 +158,12 @@ repository and of agent output.
   exists (`sudoers_d_status` `session2_grant_revoked`). An overrun sends
   `SIGTERM` to the verified process group, waits the full 5 s while any
   non-zombie member lives, then sends `SIGKILL`.
-- `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM`. While it runs, each card
-  writes to `<state-dir>/output/<card-id>.<nonce-prefix>.log` (`0600`), never
-  directly to the caller; after the card has exited, `next` copies that log,
-  capped at 1 MiB, to its own standard output (see
-  [Card output copy](#card-output-copy); proposed, not approved). A stale in-flight card left by a dead `next` is settled by the next
-  `next`, the timer or `revoke`: grant removed, card allowed to its limit,
-  group stopped, `aborted_mid_card` recorded, grant revoked.
+- `next` and `revoke` absorb the signals a terminal can send, stop signals included. While
+  it runs, each card writes to `<state-dir>/output/<card-id>.<nonce-prefix>.log` (`0600`),
+  never directly to the caller. Afterwards `next` prints a [copy](#card-output-copy). A
+  stale in-flight card left by a dead `next` is settled by the next `next`, the timer or
+  `revoke`: grant removed, card allowed to its limit, group stopped, `aborted_mid_card`
+  recorded, grant revoked.
 - The `--check` output is read incrementally and capped at 1 MiB; a longer or
   slower check is killed and refused. Every line must be `pass NAME` or
   `unknown NAME`, at least one must be a `pass`, and the last must be whole. Empty,
@@ -183,76 +192,27 @@ repository and of agent output.
 
 ## Card output copy
 
-**Proposed, not approved.** The ADR 0093 amendment change that allows this copy is the
-owner's decision and has not been made.
-
-The copy starts only after `next` has finished with the card and released the lock
-(`cmd_next`'s `finally`), on each return path after a launch, whatever the exit code.
-Nothing is copied when no card was launched, when `next` raised instead of returning,
-or for a stale card left by an earlier `next`. The copy reads the log through the
-read-only descriptor that `spawn_card` opened when it created the log (`O_EXCL`,
-`O_NOFOLLOW`, inside the `0700` output directory it holds open) and checked against
-that new inode; the copy does not look the name up again. A log that was renamed and
-still has one link is therefore accepted and read; one that was unlinked, replaced at
-its name or hard-linked is refused (`custody`).
-
-### Frame
+After `next` has finished with a card it started and has released the lock, it writes the
+card's log to its standard output, whatever the exit code. It reads the log through the
+descriptor opened when the log was created.
 
 ```text
 session2-output-begin card=<id> log=<file> result=<exit> status=<status> log_bytes=<n or -> copied=<m> sha256=<hex or ->
-<the m copied bytes, relayed line by line>
-session2-output-end card=<id> log=<file> result=<exit> status=<status> log_bytes=<n or -> copied=<m> sha256=<hex or ->
+<the copied bytes>
+session2-output-end card=<id> … the same fields again
 ```
 
-**No relayed byte can form a frame line.** `next` writes to its standard output only
-two things: the `--check` output before the card and the frame after it. Both pass
-through `stuff_lines`: a line that starts with `session2-output-` or `\` gets one more
-`\` in front, and each relayed line ends with a newline. So the two frame lines are
-the only lines of that stream that start with `session2-output-`, and a stream cut at
-any byte ends in a trailer only if the runner wrote that whole trailer. `copied` and
-`sha256` describe the bytes before stuffing; `card_output.py` restores them and checks
-both.
-
-`result` is `next`'s exit code, one of `0`, `71`, `72`, `73` or `76`. `status` is one of:
-
-| Status | Content |
-| --- | --- |
-| `complete` | The whole log, at most 1 MiB (1,048,576 bytes is still complete), unchanged while read; `copied` equals `log_bytes` and `sha256` is its digest |
-| `truncated_tail` | The log holds more than 1 MiB: the whole lines within its last 1 MiB, starting after the first newline there; `sha256` is `-` |
-| `writers_live` | None: a member of the card's process group was still alive, so the log was not read |
-| `custody` | None: the descriptor no longer shows one `0600` regular file with a trusted owner (unlinked, replaced at its name, or hard-linked) |
-| `changed` | None: its size, modification time or custody changed while it was read |
-| `unreadable` | None: it could not be read (`log_bytes` may then be `-`) |
-
-Why a tail rather than a prefix or nothing: the realistic over-long log is a failing
-`S6-05`, which prints a long `filefrag` listing before its refusal line, so the end is
-the part worth reading. The tail is for reading, not a hand-off value. Because it
-starts at a line boundary, a one-line value in it is whole or absent.
+A relayed line that starts with `session2-output-` or `\` gets one more `\` in front, the
+`--check` output before the frame included. So only the runner writes a frame line, and no
+card output can forge one. `result` is `next`'s exit code. `status` is `complete` (the whole
+log, at most 1 MiB) or `truncated_tail` (whole lines from the end of a longer log, for
+reading only). With `writers_live`, `custody`, `changed` or `unreadable` nothing is copied.
 
 ### Using a hand-off value
 
-A value is usable only when `card_output.py` exits `0`. It runs without root, from a
-checkout of this directory, and imports no part of the root runner. It exits `0` when:
-
-1. the stream ends with a newline, its last line is the trailer, and one other line,
-   the header, starts with `session2-output-`; the header repeats the trailer;
-2. the fields are the seven above, in order, each once, with valid values; `result`
-   is a code `next` can return after a launch, and `copied` is at most 1 MiB;
-3. the relayed lines decode, without a stray escape, to `copied` bytes;
-4. the exit status given is `0` (ASCII digits), `result` is `0`, `status` is
-   `complete`, `log_bytes` equals `copied`, and the content's SHA-256 is `sha256`.
-
-Then it writes the content to `OUT` through a new temporary file (mode `0600` set on
-its descriptor) and renames it into place. Otherwise it first tries to remove its
-temporary file, if it created it, and `OUT`, and then exits `1`. A usage error touches
-no file and exits `64`. What it says on standard error (the reason, and a file it could
-not remove) is best effort: a closed standard error changes neither the cleanup nor the
-exit status. The one rule for the consumer is the exit status: a value is usable only
-when it is `0`. An interrupted run (a signal, a kill) does not exit `0`, but it can leave
-the temporary file `OUT.partial.<pid>` and an `OUT`, old or new, behind.
-
-The pipeline for a short-lived value (for example a signed envelope that must be used
-within 55 s) keeps `next`'s exit code and stops under `set -e` on a refusal:
+A value is usable only when `card_output.py` exits `0`: a whole frame, `complete`, the right
+digest, and exit status `0` from `next`. It runs without root and writes `OUT` as `0600`. On a
+refusal it removes `OUT`. This pipeline stops under `set -e` on a refusal:
 
 ```sh
 set -eu
@@ -263,99 +223,19 @@ sudo -n -- /usr/local/libexec/arxcovo-session2/session2-runner next > "$d/next.o
 python3 -I -B tools/session2_runner/card_output.py "$d/next.out" "$rc" "$d/card.out"
 ```
 
-Past the last line, `"$d/card.out"` holds the card's whole output. Capture only standard
-output: standard error is not stuffed. The copy may hold private host data, so `$d`
-stays owner-only.
+Capture only standard output. The copy may hold private host data, so `$d` stays owner-only.
 
-### Failure, delay and exposure
+### Limits
 
-The copy starts only after `next` has finished with the card and released the lock,
-and it changes nothing `next` recorded. It is not evidence of the outcome (`result` in
-the frame is only the exit code `next` is about to return). The root-only `state.json`
-and `audit.jsonl` are the record, as far as they could be written. The exit status and
-the `cards.log` line are advisory: neither alone shows that the grant was removed.
-If `next` dies or its reader closes or stalls during the copy, the output is lost to the
-caller and stays in the root-only log; a one-use value lost this way cannot be produced
-again in this plan, so stop with `revoke` and recover through Path A.
-
-A closed reader gives `EPIPE` at once. A reader that does not drain is cut off after
-10 s (`SIGALRM`; the descriptor's flags, shared with sudo, are left alone). In both
-cases `next` then tries, within 2 s, to write `card_output_copy_failed` on standard
-error; a killed `next` writes nothing more. The copy is not retried.
-
-The copy is one read pass of at most 1 MiB and one delivery attempt, written in chunks,
-after the runner's existing 0.5 s exit poll and the state and audit `fsync`s. The Linux
-test measures the time from the card's last action to the complete frame at a reader,
-with a log just under 1 MiB.
-
-Any process under the authorized login can call `next`, and the process that calls it
-also receives that card's output, up to 1 MiB of log content, which can hold host data
-and signed one-use envelopes. A hostile process under the login that calls `next` first
-starts the card early and takes its output; a one-use value taken that way cannot be
-issued again in the plan.
-
-Limits: a process the card started in a new session or process group is not seen as a
-live writer and may write to the log after the copy; the copy is then complete for the
-log as it stood. The `--check` output that `next` prints before the card is written
-without a deadline while the lock is held, so a reader that does not drain can hold
-`next` and its lock there, before the card starts.
-
-## Card-set lint
-
-```sh
-python3 -I -B tools/session2_runner/lint_cards.py CARDSET_DIR
-```
-
-`CARDSET_DIR` holds `cards/<card-id>.sh` for every card of every shape and every recovery
-card, `cardset.v1.json` (fields, placeholders and relations; the format is at the top of
-`lint_cards.py`) and `approvals.txt`, which must be the output of `--print-approvals`.
-`--print-block NAME` prints a shared block to paste. After the placeholders are filled
-in, run it again with `--rendered --plan PLAN`.
-
-The lint reads text. It finds a forgotten or altered piece. It does not show that a card
-does the right thing, and an author who hides a path or a command from it can. The card
-review stays.
-
-For plan cards it also looks at paths built at run time. A path may start with a variable
-only if that variable is set once, at the top level, to a fixed path; the lint then checks
-the result. It refuses `eval`, `source`, `/dev/tcp`, `/dev/fd`, `${!name}`, `printf -v`,
-escapes in `$'..'`, a path split by quotes, a path that starts with command output, and `cd`
-to anything but `/` or a safe fixed path. **It does not see** Python code, values joined
-without a slash (`$a$b`) or a whole path read from a command's output. Each pass prints that.
-
-Each rule has failing examples in the tests. "Runtime" means the runner, wrapper or
-install card enforces it on the host as well.
-
-| # | Rule | Enforced by | Test |
-| --- | --- | --- | --- |
-| 1 | Only nonce, boot and issue time are open | Schema, runtime, lint | `test_rule_1_…`, `test_next_refuses_a_card_text_the_plan_rules_forbid` |
-| 2 | No plan card names an owner-writable path; the test directory only inside `detach_test_volume` | Schema and runtime for paths written out in the text; lint also for the shell forms above | `test_rule_2_…`, `test_plan_schema.py`, `DetachTestVolumeTests` |
-| 3 | Owner files only through `take_owner_file` | Lint for recovery cards; the install card is rendered with it | `test_rule_3_…`, `TakeOwnerFileTests` |
-| 4 | No owner file before `begin` | Lint for recovery cards | `test_rule_4_…` |
-| 5 | One placeholder, one value | Lint, for the relations the manifest declares | `test_rule_5_…` |
-| 6 | "All passed" needs an item and refuses unknown lines | Runtime for `--check`; lint sends list checks to `require_all` | `test_rule_6_…`, `RequireAllTests`, `test_check_verdict_…` |
-| 7 | No shipping record moves while the daemon runs | Lint, stricter: no card of `G1`, `G2` or recovery moves it at all | `test_rule_7_…` |
-| 8 | A defined check is called; custody and timer cards check for live workloads | Lint; what the check itself does is for review | `test_rule_8_…` |
-| 9 | Measured and compared fields are the same | Lint and the `measured_fields` block | `test_rule_9_…`, `MeasuredFieldTests` |
-| 10 | A policy field never comes from the host | Lint, by the field's group | `test_rule_10_…` |
-| 11 | Both clocks after the boot; every deadline capped; none in a grant ends after it | Schema, runtime, lint | `test_rule_11_…`, `test_next_starts_no_card_whose_deadline_…`, `test_a_wall_clock_set_back_gains_no_time`, `test_the_boot_clock_alone_expires_the_grant` |
-| 12 | No activation signing card | Shape table, runtime, lint | `test_rule_12_…`, `test_the_shape_table` |
-| 13 | Services are not enabled at boot | Lint and the `require_not_enabled` block | `test_rule_13_…`, `HostBlockTests` |
-| 14 | 100 GiB free after `S6-05`, not 250 | Lint and the `require_free_gib` block | `test_rule_14_…`, `HostBlockTests` |
-| 15 | Stop and recovery cards never refuse on memory or network | Lint and the `log_capacity` block; the revoke card is rendered with it | `test_rule_15_…`, `RevokeCardRunTests` |
-| 16 | The cleanup pattern matches every card name | Lint and the `card_temp` block | `test_rule_16_…`, `HostBlockTests` |
-| 17 | Approval text and counts come from the card list | Renderer, lint | `test_rule_17_…`, `test_approval_…` |
-
-The lint also refuses `losetup -f`: stored device numbers depend on fixed loop devices.
-
-**Left to the card review:** whether a card does what its line in the approval says;
-the paths and commands assembled at run time that the lint does not see; whether a measuring function reads the right
-thing; whether `require_no_workload` really finds every live workload; the order of
-steps inside a card, beyond rules 4 and 8; and whether the evidence behind
-`reviewed_evidence_sha256` was read at all.
-
-**Limits:** the owner login controls the issued card's directory, so a file system it
-mounts there can stall the read before a card starts, with the lock held. `revoke` still
-removes the grant then. The expiry timer runs on a clock that stops while the host
-sleeps; the check before each start does not, so no card starts late, but the drop-in can
-stay in place longer after a suspend.
+- The copy is not evidence of the outcome. The record is the root-only `state.json` and
+  `audit.jsonl`; the exit status and `cards.log` alone do not show that the grant is gone.
+- It is tried once. A reader that closes or does not drain for 10 s loses it, and the output
+  stays in the root-only log. A one-use value lost this way cannot be produced again in this
+  plan: stop with `revoke` and recover through Path A.
+- Any process under the login can call `next` first and take that card's output.
+- A process that a card started in a new session is not seen as a live writer.
+- The owner login controls the issued card's directory. A file system it mounts there can
+  stall the read before a card starts, with the lock held. `revoke` and the timer still remove
+  the grant.
+- The expiry timer runs on a clock that stops while the host sleeps. The check before each
+  start does not, so no card starts late, but the drop-in can stay in place longer.

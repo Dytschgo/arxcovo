@@ -384,19 +384,36 @@ recovery cards outside every grant, fail closed, full audit.
   the reviewed and the issued card. Every other value, the audit note included, is fixed
   in the reviewed text or the plan.
 - **Inputs.** The approved install card copies every plan input into root custody and
-  checks the copy against the plan. Plan cards read only those copies. The schema, and
-  the runner again before each start, refuse a card whose text names a path the owner
-  login can write. That check reads literal text. The card-set lint, before the review, also
-  refuses the common shell ways to build a path at run time. It does not find every one:
-  Python code, values joined without a slash and command output are left to the card review.
+  checks the copy against the plan. Plan cards read only those copies.
+- **Text checks are not a security boundary.** The renderer, and the runner again before
+  each start, refuse a card whose text names a relative path, a path the owner login can
+  write, an undeclared input, the shipping record or `sign-activation`. This finds
+  mistakes. It does not stop an author who hides a path, for example by building it at run
+  time. The boundary is that each card is reviewed, pinned by its SHA-256 and approved, and
+  that its inputs are root-owned copies.
+- **One rule for `next`.** It either runs exactly the reviewed card or removes the grant. A
+  damaged or missing state, a lock that cannot be opened, an ended plan and any unexpected
+  error all remove it. The card is on record before it starts. If `next` itself is killed,
+  the following `next`, `revoke`, the timer or the boot cleanup settles what it left. The one
+  answer that keeps the grant without running a card is `runner_busy`: another `next` or
+  `revoke` holds the lock and is bound by the same rule.
+- **First revoke, then speak.** Nothing is written to the caller before the grant is settled
+  and the lock is free, and each write has a time limit.
+- **A failed install.** Once the install card has published the drop-in, a card may have
+  run. If the install card then fails or a signal ends it, it writes the expiry marker,
+  removes the drop-in and deletes no state, log, timer or boot cleanup. The timer's service settles a running card.
 - **The one owner file still read** after the install is the issued card, compared with
   the review copy. It is opened without following links or blocking and must be one
   regular file with one link and at most 1 MiB.
 - **Two clocks.** The wrapper, the runner and the install card confirm the boot and then
-  check both the wall clock and the time since boot. The 4-hour limits are constants. A
-  deadline that a card itself sets cannot end after the grant: the runner refuses to start
-  the card unless its whole runtime and that deadline still fit. The fixed cap of 8 hours
-  matters only for cards outside a grant and for later grants, which need their own change.
+  check both the wall clock and the time since boot. The 4-hour limits are constants.
+- **Deadlines in a card.** The runner sees a deadline only as a line `NAME=seconds` whose
+  name says so, such as `PREPARATION_LIFETIME_SECONDS=7200`. It starts a card only if that
+  deadline, set as late as the card's limit allows, still ends within the grant. The first
+  card already needs the time for every later one, so a lack of time shows before `G2` hands
+  over the test directory. **The runner does not see** a deadline that is computed or that
+  stands in an input, such as `deadline_utc_ms` in the preparation file. Such a deadline can
+  end after the grant. The review of `S6-10` has to compare it.
 - **Revocation.** `revoke` writes the marker and removes the drop-in in the wrapper,
   before the runner starts.
 - **Continuation.** `G1` can continue after a stop. `G2` cannot; it is repeated from its
@@ -436,7 +453,8 @@ it after the card has stopped everything, the writer socket and slice included:
    `G1` measured, and the UUID on the device. A mount on top of the directory, inside it, or
    of the same device elsewhere refuses. The owner login can make such a mount through FUSE.
 2. It unmounts the quota view and then the volume, without force, without a lazy unmount
-   and without following a link. If either is busy, the card stops.
+   and without following a link. It looks at the mount table again before each attempt and
+   gives a short-lived user 10 seconds. If the volume is still busy then, the card stops.
 3. It opens the loop device exclusively. That fails while the file system is alive
    anywhere, also as a private copy in another mount namespace or behind an open file,
    where step 2 sees nothing.
@@ -447,18 +465,38 @@ it after the card has stopped everything, the writer socket and slice included:
 5. It unmounts the volume and repeats step 3. The loop devices, the golden volume and the
    network namespace stay as they were.
 
-A stop in steps 1 to 3 is a hold. Nothing of ours runs, but the owner login may be able to
-write to the volume still. The grant ends as after any failed card. Once the cause has
-been removed, `S6-10-stop-recovery`, which carries the same block, finishes the work with its own
-approval. A hostile program can keep up this hold for as long as it runs. A finding in step 4
-also fails the card, with the volume already detached.
+**The end states.** This table is the only definition. `pass` always means audited and clean.
+A volume that was never audited, or that has findings, is never reported as `pass`.
+
+| State of the test volume | Which card ends it | What that card may claim |
+| --- | --- | --- |
+| Attached | `S6-10-close`; after a failure `S6-10-stop-recovery` | `pass … volume=detached audit=clean`, or one of the states below |
+| Detached and clean | None needed. `S6-05-reattach`, when a later step needs the volume | That it audited the volume again, clean, before it mounted anything |
+| Detached with findings: root-only, the content is not as expected | `S6-10-close` fails here. `S6-10-stop-recovery` finishes the stop, each time it runs | `done … audit=findings:N` and each finding; never `pass` |
+| Not attached, after a reboot: on disk the directory may still belong to the owner login | `S6-10-stop-recovery` finishes the stop. `S6-05-reattach` ends the state | Recovery: `done … volume=not_attached audit=none`, so nothing was checked. Re-attach: its own audit |
+| Busy: something still uses the volume | End the process, then `S6-10-stop-recovery` | Nothing: the block refuses and forces nothing |
+| Unknown: an unexpected mount, another device or mount ID, any other refusal | A person finds the cause, then `S6-10-stop-recovery`, with new fixed values if a mount ID changed | Nothing: the block refuses |
+
+- **`S6-05-reattach` audits first.** It attaches the loop device, runs the same block, which
+  takes the top directory back and audits it privately, and only then mounts the volume on
+  the host. With findings or without an audit it stops before that mount.
+- **Findings do not go away by themselves.** `S6-05-reattach` refuses until they are
+  resolved: by `S6-05-rollback` and a new `G1`, or by a reviewed card of its own. No prepared
+  card deletes or accepts one.
+- **Busy and unknown are holds.** The grant has ended and nothing of ours runs, but the owner
+  login may still be able to write to the volume. A hostile program can keep up a hold for as
+  long as it runs, or until a reboot, which leads to "not attached". A volume that was
+  detached but not yet audited is audited by the next run of the block.
+- **The disk cleanup timer stays held** after a failed `G2`, because `S6-14-restore-timer` did
+  not run. `S6-14-restore-timer-prestage` restores it.
 
 **After `G2` the test volume and its quota view are detached.** Mount IDs change when they
 are mounted again. So a later grant that pins them needs `S6-05-reattach`, with its own
 approval, before that grant's plan is reviewed: one more approval than the options memo
 counts.
 
-The block may name the directory only because the schema pins the block's SHA-256 and the two
-cards that may carry it. The runner checks this again. No test mounts anything: that the
-exclusive open sees a hidden copy follows from how Linux documents it and is **unverified on
-real hardware**. It should be shown once in a throwaway VM before `G2` is approved.
+The block may name the directory only because the schema pins the block's SHA-256 and the
+cards that may carry it: `S6-10-close`, `S6-10-stop-recovery` and `S6-05-reattach`. The runner
+checks this again for `S6-10-close`. A CI job runs the block with real mounts on a disposable
+Ubuntu machine, including a hidden copy and a simulated reboot. That is not the target
+system: it stays **unverified on real hardware**.
