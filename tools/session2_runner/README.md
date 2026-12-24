@@ -131,10 +131,14 @@ repository and of agent output.
 
 ### Known passwordless sudo rules
 
-**Waits for Dylan's decision** (ADR 0093, "Proposed exception"). A desktop package may already
-give the login passwordless rules. Without `known_sudo_rules` the install card refuses them.
-With it, the login must have exactly these rules, in this order, plus at most the
-`arxd service status` rule. One line more, less or different refuses.
+Dylan accepted this exception on 2026-12-24 for `G1` and `G2` only (ADR 0093, "Exception:
+passwordless rules the host already has"). It covers a rule only while its target and all parent
+directories belong to root and the login cannot write them. If that fails for a rule, stop and go
+back to Dylan. It approves no card.
+
+A desktop package may already give the login passwordless rules. Without `known_sudo_rules`
+the install card refuses them. With it, the login must have exactly these rules, in this order,
+plus at most the `arxd service status` rule. One line more, less or different refuses.
 
 ```json
 "known_sudo_rules": {
@@ -161,6 +165,8 @@ With it, the login must have exactly these rules, in this order, plus at most th
   loads or starts. Not seen: access lists that are not POSIX ones (NFSv4), and a directory on
   the way that root mounted from a file system whose content can change by itself, such as FUSE
   or a network share. The reviewer looks for these.
+- **An interrupted DNS or language change** through such a rule can leave those settings damaged,
+  with or without a grant.
 - **Not checked again during the grant.** Do not update packages while a grant is open. After an
   update, review the lines and files again and write a new plan.
 - **A person reviews the lines and the files.** `plan_schema.py` refuses a few things whatever the

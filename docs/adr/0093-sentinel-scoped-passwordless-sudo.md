@@ -358,8 +358,8 @@ session: the two grants `G1` and `G2` below. This accepts the design and the rul
   generated approval text.
 - **No later grant is approved here.** Installing the shipping record, opening TEST and the
   teardown each need a decision of their own.
-- **One part is only proposed**: the exception for
-  [passwordless rules the host already has](#proposed-exception-passwordless-rules-the-host-already-has).
+- **One exception, accepted the same day under a condition**:
+  [passwordless rules the host already has](#exception-passwordless-rules-the-host-already-has).
 - Everything here is **unverified on real hardware**.
 
 ### Decision
@@ -449,9 +449,11 @@ outside every grant, fail closed, full audit.
   whose deadline is later than its own line allows, and its review must check that it does.
 - **What the login may do without a password.** Before it publishes, the install card
   requires that the login has no passwordless sudo rule except, at most, the one for
-  `arxd service status`. Afterwards it requires exactly those rules plus the two of the grant,
-  compared as whole lines, and that no later rule overrides the two. A general rule that asks
-  for the password may exist; Path A needs one.
+  `arxd service status` and the reviewed ones of the
+  [exception below](#exception-passwordless-rules-the-host-already-has). Afterwards it
+  requires exactly those rules plus the two of the grant, compared as whole lines, and that no
+  later rule overrides the two. A general rule that asks for the password may exist; Path A
+  needs one.
 - **Revocation.** `revoke` writes the marker and removes the drop-in in the wrapper,
   before the runner starts.
 - **Continuation.** `G1` can continue after a stop. `G2` cannot; it is repeated from its
@@ -459,10 +461,16 @@ outside every grant, fail closed, full audit.
 - **Approval text.** The text and the counts the owner sees are generated from the plan
   and the card table.
 
-### Proposed exception: passwordless rules the host already has
+### Exception: passwordless rules the host already has
 
-Status: **PROPOSED, waits for Dylan's decision.** Until then the rule above stands without an
-exception: any passwordless rule other than the one for `arxd service status` stops `G1` and `G2`.
+Status: Accepted by Dylan on 2026-12-24, relayed by the coordinator, for `G1` and `G2` only.
+The host keeps its five rules. The install accepts exactly the reviewed lines and refuses
+anything else. **No card is approved by this.**
+
+**The condition.** A rule is covered only while its target and all parent directories of the
+target belong to root and the owner login cannot write them. If this check fails for a rule,
+that rule is not covered: stop and go back to Dylan. Nobody may widen the exception or skip the
+check to continue.
 
 **Why.** Desktop packages on the host give the administrators' group passwordless rules for a few
 helper commands. **They existed before, and Arxcovo neither creates nor changes them.** Any
@@ -485,6 +493,15 @@ passwordless routes to root, so the install card would refuse.
   programs, `SETENV` and `!authenticate`.
   This list is a safety net. The protection is that a person reviews the lines and the files.
 
+**What was checked on 2026-12-24.** A read-only check of the host, reported by the coordinator:
+
+- The targets of the rules match the digests of their packages.
+- About 3,100 paths belong to root, and neither the login nor its groups can write them.
+- For `asdcontrol`, its imports, its strings and the public source were read. The installed
+  binary was not rebuilt and compared with that source.
+
+This check does not replace the one of the install card.
+
 **Limits.**
 
 - The exception is only for `G1` and `G2`. Steps 2 and 5 of the deployment of the
@@ -497,6 +514,8 @@ passwordless routes to root, so the install card would refuse.
   pinned.
 - A mistake in one of these programs that gives root also gives control over the grant. The
   exception accepts that risk for the time of a grant; without a grant the host has it too.
+- A DNS or language change through one of these rules that is interrupted can leave those
+  settings damaged. This can happen with or without a grant.
 
 ### What a hostile program under the owner login can still do
 
