@@ -1,0 +1,41 @@
+name: Disposable pktmon output trial
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    # Captures port 53 on this runner's NIC for a few seconds (admin) and prints only masked text.
+    # It has its own variable and markers, so it can neither start nor satisfy the DNS fence experiment.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Dytschgo/arxcovo' &&
+      github.actor == 'Dytschgo' && github.triggering_actor == 'Dytschgo' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      vars.PKTMON_PROBE_REVIEWED_SHA != '' &&
+      github.sha == vars.PKTMON_PROBE_REVIEWED_SHA &&
+      github.workflow_sha == vars.PKTMON_PROBE_REVIEWED_SHA
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ARXCOVO_PKTMON_PROBE: reviewed-probe-v1
+      PKTMON_PROBE_SHA: ${{ vars.PKTMON_PROBE_REVIEWED_SHA }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Offline masking, cleanup and guard checks
+        timeout-minutes: 3
+        run: python -I -B -m unittest discover -s tools/fence-test -p 'test_*.py'
+      - name: Trial (stops the capture and deletes raw files in finally)
+        timeout-minutes: 8
+        run: python -I -B tools/fence-test/pktmon_probe.py trial
+      - name: Check nothing was left behind
+        if: always()
+        timeout-minutes: 3
+        run: python -I -B tools/fence-test/pktmon_probe.py leftovers

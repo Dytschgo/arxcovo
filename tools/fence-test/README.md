@@ -78,6 +78,30 @@ searched makes the run not ok. Cleanup then deletes all raw files. One that stay
 the run is then not ok, and the file is left to the disposal of the runner. Unrecognized output is published only as a fixed category. Serial output and QEMU stderr are
 never printed.
 
+## pktmon trial run
+
+`.github/workflows/pktmon-probe.yml` runs `pktmon_probe.py` on the same kind of runner to answer one question: does this
+harness read the real pktmon's output? It calls the harness's own `resolver_adapter()`, `Capture.start()`, `stop()` and
+`abort()`, `lookup()` and parsers, with a recorder around `fence.pktmon`. Between start and stop it looks up `example.com`
+at the runner's own resolver, once over UDP and once over TCP. When the harness refuses a step although pktmon exited 0,
+the trial shows the harness a clean result for that step and goes on, so one run can show several surprises. It never
+captures without the port 53 filter.
+
+It starts no QEMU, changes no DNS or network setting, gives no verdict on the DNS rule, and does not test the parts of
+the experiment that are not pktmon. A clean trial shows that the output of that one run was read, not that every run's
+will be: other traffic on port 53 can still make a later capture unclean.
+
+The log and the job summary hold fixed strings, counts, exit codes and, only for a refused or unclean step, masked tool
+text. `mask()` works by allowlist: pktmon's own message words, this run's constants and shapes such as `<mac>`,
+`<ipv4>`, `<n>` and `<file.etl>` are printed, everything else becomes `<word>`, and a row with an address keeps no word at
+all. Nothing is uploaded. Cleanup stops the capture, removes the filter and deletes the raw files in `finally`, checks
+each, and says `NOT CONFIRMED` when it cannot; an `always()` step tries again if the trial was killed. Exit code 0 means every
+step was accepted and the cleanup was confirmed.
+
+It is started by hand only, for the commit in its own repository variable `PKTMON_PROBE_REVIEWED_SHA`, and only as a
+run's first attempt. Neither job's environment satisfies the other's guard. A second dispatch at the same commit is stopped
+only by clearing that variable.
+
 ## What a PASS does not prove
 
 It does not test the installed product's own exe or full DLL set, so the relaxed rule must stay tied to each
