@@ -2,6 +2,8 @@ use super::*;
 use crate::service::application::tests::private_temp;
 use crate::store::vm::{VmStore, disk_bytes, operation_status, vm_status_rows};
 
+mod isolation;
+
 const NOW: i64 = 1_000;
 const TEMPLATE: Id = [5; 16];
 const JOURNAL: [u8; 32] = [6; 32];
