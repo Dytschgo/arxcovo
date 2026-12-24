@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::vm::linux_test_admission::owner_custody::InstalledOwnerScope;
 use crate::{
     service::application::tests::private_temp,
     store::vm::VmStore,
@@ -162,25 +161,25 @@ fn check_samples(s: &mut ActorSession<'static>) {
 }
 
 /// The service reads its own four namespaces from the kernel. A pair registered or recorded
-/// with another one in any single position is never attested.
+/// with another one in any single position opens no ledger and requests no writer grant.
 fn refuses_each_substituted_namespace(base: &Path, s: &ActorSession) {
     type Enroll = fn(&mut PairFacts, &mut EnrollmentRecord, usize);
-    let attest = |enroll: Enroll, at: usize| {
-        let socket = UnixStream::from(s.peer_fd().unwrap().try_clone_to_owned().unwrap());
-        let pidfd = s.pidfd().try_clone_to_owned().unwrap();
-        let s = session(base, socket, pidfd, |f, r| enroll(f, r, at));
-        InstalledOwnerScope::attest_accepted(&s).map(InstalledOwnerScope::identity)
-    };
+    let own = ServiceScopeProbe::new(s).unwrap().enrollment().unwrap();
+    let recorded = [
+        own.pid_namespace,
+        own.user_namespace,
+        own.cgroup_namespace,
+        own.mount_namespace,
+    ];
+    let state = private_temp();
+    let store = Arc::new(VmStore::open(state.path(), NOW_MS).unwrap());
+    let custody = Arc::new(InstalledStorageCustody::ledger_fixture(
+        store.clone(),
+        Some(10),
+    ));
     for (at, name) in NAMESPACES.iter().enumerate() {
-        let original = attest(|_, _, _| {}, at).unwrap();
         let real = std::fs::metadata(format!("/proc/self/ns/{name}")).unwrap();
-        let seen = [
-            original.pid_namespace,
-            original.user_namespace,
-            original.cgroup_namespace,
-            original.mount_namespace,
-        ];
-        assert_eq!(seen[at], ino(real.ino()), "{name}");
+        assert_eq!(recorded[at], ino(real.ino()), "{name}");
         for (what, enroll) in [
             (
                 "registered device",
@@ -193,7 +192,23 @@ fn refuses_each_substituted_namespace(base: &Path, s: &ActorSession) {
                 r.namespaces[at + 1] = ino(f.namespaces[at].1);
             }),
         ] {
-            assert_eq!(attest(enroll, at), Err(Refusal::Binding), "{what} {name}");
+            let socket = UnixStream::from(s.peer_fd().unwrap().try_clone_to_owned().unwrap());
+            let pidfd = s.pidfd().try_clone_to_owned().unwrap();
+            let s = session(base, socket, pidfd, |f, r| enroll(f, r, at));
+            let result = ServiceLedger::attested(
+                &s,
+                store.clone(),
+                &custody,
+                Arc::new(NoEffects),
+                Arc::new(NoEffects),
+                GuestInputs::for_peer(&s, state.path()),
+            );
+            assert_eq!(
+                result.err().map(|refusal| refusal.to_string()).as_deref(),
+                Some("B2 service witness refused: Binding"),
+                "{what} {name}"
+            );
+            assert_eq!(custody.grant_requests.load(Ordering::SeqCst), 0);
         }
     }
 }

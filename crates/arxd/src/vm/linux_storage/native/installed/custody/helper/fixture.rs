@@ -700,8 +700,13 @@ mod tests {
             let mut answer = [PollFd::new(&link.socket, PollFlags::IN)];
             let left = by.saturating_duration_since(Instant::now());
             assert_eq!(poll(&mut answer, Some(&left.try_into()?))?, 1);
+            // Closing over an unread answer would reset the worker's side.
+            let mut reply = [0; 8192];
+            let (answered, _) =
+                rustix::net::recv(&link.socket, &mut reply, rustix::net::RecvFlags::DONTWAIT)?;
             drop(link);
             let (dispatched, outcome) = child.join().unwrap();
+            assert_eq!(answered > 0, dispatched == 1);
             if let Err(error) = outcome {
                 assert_eq!(dispatched, 0, "{error:#}");
                 assert_eq!(
