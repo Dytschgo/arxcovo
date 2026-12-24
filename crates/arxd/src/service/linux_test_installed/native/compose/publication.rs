@@ -1,6 +1,8 @@
 //! Real joined-session publication, including the last fallible journal bind.
 #![forbid(unsafe_code)]
 
+mod qualify_entry;
+
 use super::*;
 use crate::service::{
     application::tests::private_temp,

@@ -30,6 +30,8 @@ fn peer(socket: &OwnedFd) -> Result<LivePeer> {
 struct Fixture {
     threads: Mutex<Vec<JoinHandle<Result<()>>>>,
     drained: Mutex<Vec<String>>,
+    /// A writer or observer unit that is still populated.
+    unsettled: std::cell::Cell<bool>,
 }
 
 fn observer_client(socket: OwnedFd, invocation: Id) -> Result<()> {
@@ -80,6 +82,7 @@ fn observer_client(socket: OwnedFd, invocation: Id) -> Result<()> {
 
 impl resources::Host for Fixture {
     fn reconcile(&self, _: Instant) -> Result<()> {
+        ensure!(!self.unsettled.get(), UNCONFIRMED);
         Ok(())
     }
     fn roles(&self, _: Id) -> Result<Vec<OwnedFd>> {
@@ -289,6 +292,37 @@ fn extra_rights_or_a_foreign_supervisor_never_reconcile() -> Result<()> {
         Some(2)
     );
     assert_eq!(p0_entry(&["linux-test-writer-manager".into()]), None);
+    Ok(())
+}
+
+#[test]
+fn an_unsettled_unit_yields_neither_a_reconciliation_nor_scope_roles() -> Result<()> {
+    let host = Fixture::default();
+    let (client, server) = activation::pair()?;
+    let writer = peer(&server)?;
+    let (supervisor, scope, challenge) = ([42; 16], [43; 16], [44; 16]);
+    let mut session = resources::Session::new(supervisor);
+    for unsettled in [true, false] {
+        host.unsettled.set(unsettled);
+        for command in [
+            ResourceCommand::Reconcile {
+                supervisor,
+                challenge,
+            },
+            ResourceCommand::ScopeRoles {
+                supervisor,
+                scope,
+                challenge,
+            },
+        ] {
+            manager::send_record(&client, &command, &[], by())?;
+            let served = session.command(&host, &server, &writer, by());
+            assert_eq!(served.is_err(), unsettled);
+            let answered =
+                rustix::net::recv(&client, &mut [0; 1024], rustix::net::RecvFlags::DONTWAIT);
+            assert_eq!(answered.is_err(), unsettled, "{answered:?}");
+        }
+    }
     Ok(())
 }
 

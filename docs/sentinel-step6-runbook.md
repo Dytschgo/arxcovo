@@ -963,6 +963,15 @@ Session 2 arrives remotely. A reboot or a returning desktop session voids the id
 
 ### Session 2 single-approval workflow
 
+> **Do not run Session 2 from this section yet.** On 2026-12-24 Dylan accepted the
+> [ADR 0093 amendment](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one)
+> that splits this session into several grants, for the first two of them, `G1` and `G2`.
+> From [PR #1125](https://github.com/Dytschgo/arxcovo/pull/1125) on, the runner builds only
+> these, not the single grant below. The steps, card order and recovery table in this section
+> are for the single grant and have not been rewritten. After `G2` the test volume and its
+> quota view are detached, not mounted. No card is approved: each grant needs Dylan's own
+> typed approval.
+
 Dylan decided on 2026-12-21 that Session 2 uses **one** Path A approval under the
 [ADR 0093 amendment](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner).
 Session 1 (`S6-03a` to `S6-03c-verify`, `S6-04`) stays one card per step. The runner,
@@ -993,11 +1002,20 @@ its grant and this whole workflow are **unverified on real hardware**.
    a fresh `CARD_NONCE_HEX`. Then it runs
    `sudo -n -- /usr/local/libexec/arxcovo-session2/session2-runner next`. The runner
    runs only the next card in the plan, after the line diff, `bash -n` and `--check`.
+   After `next` has finished with the card and released the lock, it copies the
+   card's log to its standard output as one framed copy (accepted on 2026-12-24).
+   Take a value a later step needs (a signed envelope, a digest, a receipt) only when
+   `card_output.py` accepts the copy and exits `0`, as in the
+   [runner README](../tools/session2_runner/README.md#using-a-hand-off-value) pipeline.
+   Otherwise do not use the value. The copy reaches the agent session and its
+   transcript, as per-card Path A output does, and reaches whichever process under the login called `next`.
 4. **Non-root steps.** `N-closed`, `N-LH-07` and `N-LH-08` run between the `next`
    calls exactly as written below, with their cold-idle waits. They use no root.
 5. **The end.** After the separate `S6-14-restore-timer` card succeeds, the runner revokes the grant
    itself, audited as `S6-session2-grant-revoke`, and exits `0`. Confirm with
-   `sudo -n -k -l -- <runner-path> next` (must refuse) and the usual `sudo -n true`.
+   `sudo -n -k -l` (must refuse, or list no rule that names `<runner-path>`) and the usual
+   `sudo -n true`. Do not ask `sudo -l -- <command>`: for a login with a general sudo rule it
+   can say yes to a command that still needs the password.
 6. **Any stop.** A refusal, a failed card, a runtime overrun, expiry or a reboot
    revokes the grant on its own. The audit names the `recovery_card`. Recovery
    cards are never in the plan: each one needs its own Path A card and its own
@@ -1020,14 +1038,24 @@ still counts as completed: the runner excuses exactly the removal of the pinned
 `recovery_card`. A reboot gives `revoked_on_reboot`.
 
 **A dropped caller does not orphan a card.** `next` ignores `SIGHUP`, `SIGINT` and
-`SIGTERM` while a card runs, and the card's output goes to a root-only log,
-`<state-dir>/output/<card-id>.<nonce-prefix>.log`, never to the caller's terminal. If
-`next` dies anyway (for example `SIGKILL`), the next `next`, the expiry timer or
-`revoke` finds the stale `in_flight` record. It removes the grant, lets the card run
-to its own limit, stops its verified process group, records `aborted_mid_card` with
-`failed_card` and `recovery_card`, and revokes. A stop of the whole cgroup, such as a
-restart of the T3 user service, bypasses that signal shielding; it lands in the same
-fail-closed settle and recovery path. Each start is also rechecked under the lock right
+`SIGTERM` while a card runs. While it runs, the card's output goes to a root-only log,
+`<state-dir>/output/<card-id>.<nonce-prefix>.log`, never directly to the caller's
+terminal; after the card has exited, `next` copies that log, capped at 1 MiB, to its
+own standard output (accepted on 2026-12-24 with the
+[ADR 0093 amendment](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one)). There are two phases. *While the card runs:* if `next` dies anyway (for example
+`SIGKILL`), the next `next`, the expiry timer or `revoke` finds the stale `in_flight`
+record. It removes the grant, lets the card run to its own limit, stops its verified
+process group, records `aborted_mid_card` with `failed_card` and `recovery_card`, and
+revokes. A stop of the whole cgroup, such as a restart of the T3 user service, bypasses
+that signal shielding; it lands in the same fail-closed settle and recovery path.
+*During the copy:* the copy starts only after `next` has finished with the card and
+released the lock, and it changes nothing `next` recorded. It is not evidence of the
+outcome (`result` in the frame is only the exit code `next` is about to return). The
+root-only `state.json` and `audit.jsonl` are the record, as far as they could be written.
+The exit status and the `cards.log` line are advisory: neither alone shows that the grant
+was removed. If `next` dies or its reader closes or stalls during the copy, the output is
+lost to the caller and stays in the root-only log; a one-use value lost this way cannot be
+produced again in this plan, so stop with `revoke` and recover through Path A. Each start is also rechecked under the lock right
 before the card is launched: expiry marker absent, state not expired, same boot, the
 pinned drop-in present as `root:root` `0440`, and last the deadline, whose checked time
 becomes the recorded start. Otherwise the card never starts, its nonce is not used and the

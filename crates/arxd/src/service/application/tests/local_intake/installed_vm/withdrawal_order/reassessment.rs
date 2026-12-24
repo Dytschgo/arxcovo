@@ -393,6 +393,109 @@ async fn fix8_a2_observer_retries_failed_witness_inverse_write() {
     assert_closed(dir.path(), &d);
 }
 
+/// Refuse every durable inverse row for `reason` until the returned connection drops the trigger.
+fn fail_inverse_writes(dir: &Path, reason: &str) -> Connection {
+    let db = release_db(dir);
+    db.execute_batch(&format!(
+        "CREATE TRIGGER fail_inverse BEFORE INSERT ON release_pending_inverse
+         WHEN NEW.reason='{reason}' BEGIN SELECT RAISE(ABORT, 'injected loss'); END;"
+    ))
+    .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn witness_inverse_retries_stop_at_their_bound_and_shutdown_records_the_loss() {
+    // The first write and two retries fail, or all three retries fail as well.
+    for (failures, exhausted) in [(3, false), (4, true)] {
+        let dir = private_temp();
+        let (d, check_edges) = active(dir.path(), ControlledEffects::new(ORIGINAL)).await;
+        let rt = &d.runtime;
+        let db = fail_inverse_writes(dir.path(), "witness_loss");
+        d.fx.state.lock().unwrap().witnesses.custody_intact = false;
+        for _ in 0..failures {
+            rt.poll_release_health().await;
+            assert_journal(dir.path(), d.digest, "active", None, "published");
+        }
+        db.execute_batch("DROP TRIGGER fail_inverse").unwrap();
+        drop(db);
+        d.fx.state.lock().unwrap().witnesses.custody_intact = true;
+        rt.poll_release_health().await;
+        let restores = d.fx.counters.restores.load(Ordering::SeqCst);
+        assert_eq!(restores, u64::from(!exhausted));
+        if exhausted {
+            let lost = Some("witness_loss");
+            shutdown_and_reopen(dir.path(), d, check_edges, None, lost).await;
+        } else {
+            check_edges(&d);
+            assert_closed(dir.path(), &d);
+            assert_journal(dir.path(), d.digest, "revoked", None, "restored");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_revoke_without_its_durable_inverse_is_never_reported_revoked() {
+    let dir = private_temp();
+    let (d, check_edges) = active(dir.path(), ControlledEffects::new(ORIGINAL)).await;
+    let rt = &d.runtime;
+    let db = fail_inverse_writes(dir.path(), "revoke");
+    let peer = rt.authenticate_control_peer(UID, GID, PRINCIPAL).unwrap();
+    let request = read_framed_control_request(&d.fx.sign_revoke(d.digest, 0xa3)).await;
+    assert_eq!(
+        rt.execute_control(&peer, request).await,
+        Outcome::Unconfirmed
+    );
+    db.execute_batch("DROP TRIGGER fail_inverse").unwrap();
+    drop(db);
+    rt.poll_release_health().await;
+    shutdown_and_reopen(dir.path(), d, check_edges, None, None).await;
+}
+
+#[tokio::test]
+async fn an_activation_that_cannot_record_its_rollback_stays_closed_until_recovery() {
+    let dir = private_temp();
+    let fx = ControlledEffects::new(ORIGINAL);
+    fx.track();
+    let mut d = Driver::open(dir.path(), Arc::new(fx), None).await;
+    let rt = d.runtime.clone();
+    let peer = || rt.authenticate_control_peer(UID, GID, PRINCIPAL).unwrap();
+    let qualified = rt.execute_control(&peer(), Request::Qualify).await;
+    assert_eq!(qualified, Outcome::Qualified);
+    let db = fail_inverse_writes(dir.path(), "activate_rollback");
+    db.execute_batch(
+        "CREATE TRIGGER fail_published BEFORE UPDATE OF phase ON release_activation_intent_v2
+         WHEN NEW.phase='published' BEGIN SELECT RAISE(ABORT, 'injected loss'); END;",
+    )
+    .unwrap();
+    let (bytes, digest) = d.fx.sign_activate(0xa1, 600_000);
+    let request = read_framed_control_request(&bytes).await;
+    assert_eq!(
+        rt.execute_control(&peer(), request).await,
+        Outcome::Unconfirmed
+    );
+    d.digest = digest;
+    d.binding = rt
+        .selection
+        .read()
+        .authenticate(Some((UID, GID)), PRINCIPAL)
+        .unwrap();
+    db.execute_batch("DROP TRIGGER fail_inverse; DROP TRIGGER fail_published")
+        .unwrap();
+    drop(db);
+    rt.poll_release_health().await;
+    assert!(!rt.selection.read().permits_public(&d.binding));
+    assert_closed(dir.path(), &d);
+    assert!(reserve_fresh(&d).is_err());
+    assert_journal(dir.path(), digest, "active", None, "committed");
+    rt.drain_within(TokioInstant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    drop((rt, d));
+    assert_journal(dir.path(), digest, "active", None, "committed");
+    startup_recovery(dir.path(), digest, "startup_recovery").await;
+}
+
 #[tokio::test]
 async fn fix8_b1_poison_withdraws_visibility_and_fences_dispatch() {
     for writer_only in [false, true] {
