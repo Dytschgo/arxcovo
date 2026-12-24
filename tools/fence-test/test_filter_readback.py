@@ -12,8 +12,7 @@ import test_fence as T
 import test_pktmon_probe as TP
 
 ENV = {**R.WANT, 'GITHUB_WORKFLOW_REF': R.WORKFLOW + 'refs/pull/1/merge'}
-NONE = 'Packet Filters:\n    None\n'
-ROWS = 'Packet Filters:\n     # Name    Port\n     - ----    ----\n%s'
+HEAD = R.OURS[:R.OURS.index('     1')]
 ALLOWED = {('pktmon', 'filter', 'list'), ('pktmon', 'filter', 'add', 'arxdns', '-p', '53'), ('pktmon', 'filter', 'remove')}
 
 
@@ -32,25 +31,78 @@ class Tool:
             return SimpleNamespace(returncode=1, stdout='', stderr='Error: %s\n' % T.H)
         out = ''
         if argv[2] == 'add':
-            self.rows.append('arxdns 53')
+            self.rows.append('arxdns   53')
         elif argv[2] == 'remove':
             self.rows = self.rows if self.sticky else []
         else:
-            out = self.text or (ROWS % ''.join('     %d %s\n' % (i + 1, r) for i, r in enumerate(self.rows)) if self.rows else NONE)
+            out = self.text or (HEAD + ''.join('     %d %s \n' % (i + 1, r) for i, r in enumerate(self.rows)) if self.rows else R.EMPTY)
         if error:
             raise error
         return SimpleNamespace(returncode=int(bool(kind)), stdout=out, stderr=self.stderr)
 
 
+class Other(Tool):
+    """Shows another text for our filter."""
+    def __init__(self, shown):
+        super().__init__()
+        self.shown = shown
+
+    def __call__(self, argv, **kw):
+        self.text = self.shown if self.rows else None
+        return super().__call__(argv, **kw)
+
+
+class RealText(unittest.TestCase):
+    """The parsers against the texts the real tool printed."""
+    def start(self, text):
+        """fence.Capture.start() with `text` as its filter list: the pktmon calls it made."""
+        fake = T.FakePktmon()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                fence, 'pktmon', lambda *a: SimpleNamespace(returncode=0, stdout=text, stderr='') if fake(*a) and a == ('filter', 'list') else fake(*a)):
+            try:
+                fence.Capture(Path(tmp) / 'nic', [1], F.Ledger()).start()
+            except F.Refused as e:
+                return str(e)
+        return [c for c in fake.calls if c[0] == 'start'] != []
+
+    def test_the_trial_and_the_experiment_accept_our_filter_and_nothing_else(self):
+        self.assertTrue(P.only_ours(R.OURS))
+        self.assertIs(self.start(R.OURS), True)
+        for name, text in {'empty': R.EMPTY, 'no row': HEAD, 'another name': R.OURS.replace('arxdns', 'others'), 'another port': R.OURS.replace(' 53 ', ' 443 '),
+                           'a second one': R.OURS + '     2 others   53 \n', 'ours twice': R.OURS + '     2 arxdns   53 \n'}.items():
+            with self.subTest(name):
+                self.assertFalse(P.only_ours(text))
+                self.assertEqual(self.start(text), 'pktmon filters are not exactly arxdns')
+
+    def test_the_trial_s_proof_of_removal_reads_the_empty_text(self):
+        answers = iter(('Filter added.\n', R.OURS, 'Removed all filters.\n', R.OURS, R.EMPTY))
+        rec, seen = P.Recorder(lambda *a: SimpleNamespace(returncode=0, stdout=next(answers), stderr='')), []
+        for step in ('add', 'list', 'remove', 'list', 'list'):
+            rec(*R.STEPS[step])
+            seen.append(rec.filter)
+        self.assertEqual(seen, ['present', 'present', 'removed', 'removed', 'none'])
+
+    def test_both_fakes_print_the_real_texts(self):
+        for fake in (T.FakePktmon(), TP.Tool()):
+            texts = [fake(*R.STEPS[s]).stdout for s in ('list', 'add', 'list', 'remove', 'list')]
+            self.assertEqual((texts[0], texts[2], texts[4]), (R.EMPTY, R.OURS, R.EMPTY))
+
+    def test_the_experiment_adds_the_same_filter(self):
+        fake = T.FakePktmon()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(fence, 'pktmon', fake):
+            fence.Capture(Path(tmp) / 'nic', [1], F.Ledger()).start()
+        self.assertEqual(fake.calls[:3], [R.STEPS['remove'], R.STEPS['add'], R.STEPS['list']])
+
+
 class Readback(unittest.TestCase):
-    def go(self, tool, env=ENV, **patches):
+    def go(self, tool, env=ENV, which=lambda t: t, **patches):
         def never(*a, **k):
             self.fail('reached a capture, a lookup, DNS or QEMU')
         out = io.StringIO()
         others = {n: never for n in ('ps', 'lookup', 'resolver_adapter', 'Capture', 'experiment', 'install', 'preflight', 'main', 'socket', 'pause')}
         with mock.patch.multiple(fence, END=[0.0], **others), mock.patch.multiple(P, **{'elevated': lambda: True, 'OWNER_DATA': T.HERE / 'none', 'main': never, 'trial': never,
                                  'leftovers': never, 'Trial': never, **patches}), mock.patch.object(subprocess, 'run', tool), \
-                mock.patch.object(subprocess, 'Popen', never), mock.patch.object(R.shutil, 'which', lambda t: t), contextlib.redirect_stdout(out):
+                mock.patch.object(subprocess, 'Popen', never), mock.patch.object(R.shutil, 'which', which), contextlib.redirect_stdout(out):
             code = R.main(env)
         self.assertLessEqual(set(tool.calls), ALLOWED)
         self.assertEqual((TP.private(out.getvalue()), out.getvalue().isascii()), ([], True))
@@ -60,12 +112,12 @@ class Readback(unittest.TestCase):
         tool = Tool()
         code, log = self.go(tool)
         self.assertEqual((code, tool.rows, [c[2] for c in tool.calls]), (0, [], ['list', 'add', 'list', 'remove', 'list']), log)
-        self.assertIn(repr('     1 arxdns 53\n'), log)
-        self.assertIn('RESULT our filter alone: read; removed again: yes, checked', log)
+        self.assertIn(repr('     1 arxdns   53 \n'), log)
+        self.assertIn('RESULT our filter alone: as known; removed again: yes, checked', log)
 
-    def test_a_first_list_that_is_not_known_to_be_empty_changes_nothing(self):
-        for name, tool in {'a filter': Tool(rows=['catchall 443']), 'ours already': Tool(rows=['arxdns 53']), 'unknown text': Tool(text='nothing\n'), 'no text': Tool(text='\n'),
-                           'warning': Tool(stderr='x'), 'more after it': Tool(text=NONE + ' 1 a 53\n'), **{k: Tool(fail={0: k}) for k in ('exit 1', 'timeout', 'cancel', 'refused')}}.items():
+    def test_a_first_list_that_is_not_the_known_empty_one_changes_nothing(self):
+        for name, tool in {'a filter': Tool(rows=['catchall 443']), 'ours already': Tool(rows=['arxdns   53']), 'unknown text': Tool(text='nothing\n'), 'no text': Tool(text='\n'),
+                           'warning': Tool(stderr='x'), 'more after it': Tool(text=R.EMPTY + ' 1 a 53\n'), 'another empty text': Tool(text='No packet filters specified.\n'), **{k: Tool(fail={0: k}) for k in ('exit 1', 'timeout', 'cancel', 'refused')}}.items():
             with self.subTest(name):
                 code, log = self.go(tool)
                 self.assertEqual((code, len(tool.calls)), (1, 1), log)
@@ -81,10 +133,22 @@ class Readback(unittest.TestCase):
                         self.assertEqual(tool.rows, [], log)
                     self.assertTrue(n > 2 or code == 1)
                     self.assertFalse('removed again: yes' in log and tool.rows)
+        class Slow(Tool):  # the add uses up the time: the removal has its own
+            def __call__(self, argv, **kw):
+                fence.END[0] = 0.0 if argv[2] == 'add' else fence.END[0]
+                return super().__call__(argv, **kw)
+        tool = Slow()
+        self.assertEqual((self.go(tool)[0], [c[2] for c in tool.calls]), (1, ['list', 'add', 'remove', 'list']))
         tool = Tool(sticky=True)
         code, log = self.go(tool)
         self.assertEqual((code, [c[2] for c in tool.calls].count('remove')), (1, 2))
         self.assertIn('removed again: NOT CONFIRMED', log)
+
+    def test_another_text_for_our_filter_fails_the_step(self):
+        for text in (R.OURS.replace(' \n', '\n'), R.OURS + '     2 arxdns   53 \n'):
+            code, log = self.go(Other(text))
+            self.assertEqual(code, 1, log)
+            self.assertIn('our filter alone: NOT AS KNOWN; removed again: yes, checked', log)
 
     def test_foreign_text_is_masked_and_ours_is_shown_exactly(self):
         for line in ('     1 arxdns  53\n', ' - ----    ----\n', 'Packet Filters:\n', '\n', '    None\n', '  #1: arxdns 53'):
@@ -103,6 +167,7 @@ class Readback(unittest.TestCase):
                 tool = Tool()
                 self.assertEqual(self.go(tool, env, **patches), (2, 'refusing: not the hosted guard job (%s)\n' % name))
                 self.assertEqual(tool.calls, [])
+        self.assertEqual(self.go(Tool(), which=lambda t: None), (2, 'refusing: not the hosted guard job (pktmon)\n'))
         with mock.patch.object(R.Path, 'exists', side_effect=PermissionError):  # no answer is not a no
             self.assertEqual(self.go(Tool()), (2, 'error PermissionError\n'))
 
@@ -129,7 +194,7 @@ class Readback(unittest.TestCase):
         text = (T.HERE / 'filter_readback.py').read_text()
         self.assertEqual({('pktmon', *s) for s in R.STEPS.values()}, ALLOWED)
         self.assertEqual(set(re.findall(r'\bfence\.(\w+)', text)), {'pktmon', 'END'})
-        self.assertEqual(set(re.findall(r'\bP\.(\w+)', text)), {'OWNER_DATA', 'elevated', 'WORDS', 'HEADINGS', 'MAX_LINES', 'mask_line', 'only_ours'})
+        self.assertEqual(set(re.findall(r'\bP\.(\w+)', text)), {'OWNER_DATA', 'elevated', 'WORDS', 'HEADINGS', 'MAX_LINES', 'mask_line'})
         self.assertEqual(set(re.findall(r'\bF\.(\w+)', text)), {'Refused'})
         self.assertEqual(re.findall(r'^\s*(?:import|from) (.*)', text, re.M), ['contextlib, os, re, shutil, sys, time', 'pathlib import Path', 'fence  # noqa: E402',
                                                                               'fencelib as F  # noqa: E402', 'pktmon_probe as P  # noqa: E402'])

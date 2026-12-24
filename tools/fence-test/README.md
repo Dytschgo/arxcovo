@@ -121,7 +121,17 @@ runner only the event, actor, ref, SHA, attempt, workflow file and marker are se
 folder, the tools and the elevation are the runner's own. CI does this on `windows-latest`, and
 `.github/workflows/fence-guards.yml` on `windows-2022`, the image both workflows use.
 
-It is started by hand only, for the commit in its own repository variable `PKTMON_PROBE_REVIEWED_SHA`, and only as a
+## Filter list readback
+
+`filter_readback.py` is the last step of `.github/workflows/fence-guards.yml`, on a disposable `windows-2022` runner. It
+lists the packet filters, adds this harness's port 53 filter, lists, removes it and lists again. It refuses anywhere but
+in that job, and if the first list is not the known empty one it changes nothing. It has no capture, lookup, DNS change or
+QEMU, and is neither a trial nor part of the experiment. The step fails if the real tool ever prints another text than
+the two in the file, which are the fixtures for the trial's and the experiment's reading of that list.
+
+## Starting the trial
+
+The trial is started by hand only, for the commit in its own repository variable `PKTMON_PROBE_REVIEWED_SHA`, and only as a
 run's first attempt. Neither job's environment satisfies the other's guard. A second dispatch at the same commit is stopped
 only by clearing that variable.
 
@@ -146,6 +156,6 @@ The first dispatch ([51501863338](https://github.com/Dytschgo/arxcovo/actions/ru
 QEMU launch because SDL3 was not pinned. SDL3 is now pinned and the guest creates `/dev/null`, which its shell needs to
 send any query; in a local test the pinned QEMU booted and every captured restricted query left the guest.
 
-Everything that needs the runner: downloads and QEMU boots, pktmon's real output, including `filter list` and whether
-normal commands write to stderr (the fixtures come from published samples), the route and adapter commands, the DNS change and restore, and the time budget. The preflight
+Everything that needs the runner: downloads and QEMU boots, pktmon's real output, except the filter commands (see the
+readback above; the other fixtures come from published samples), the route and adapter commands, the DNS change and restore, and the time budget. The preflight
 and the S0 gate exist so that surprises fail early, before any DNS change.

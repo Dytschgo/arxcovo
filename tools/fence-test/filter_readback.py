@@ -12,7 +12,9 @@ import pktmon_probe as P  # noqa: E402
 
 RUN, RESERVE = 45, 45  # seconds for the readback, then for the removal; the workflow step ends after 2 minutes
 STEPS = {'list': ('filter', 'list'), 'add': ('filter', 'add', 'arxdns', '-p', '53'), 'remove': ('filter', 'remove')}  # all it can run
-EMPTY = ('Packet Filters: None', 'No packet filters specified.')
+# The real texts, first read on windows-2022 in run 51603750609. Any other text fails the step, so the fixtures stay true.
+EMPTY = 'Packet Filters:\n    None\n'
+OURS = 'Packet Filters:\n     # Name   Port \n     - ----   ---- \n     1 arxdns   53 \n'
 WANT = {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted', 'RUNNER_OS': 'Windows', 'ImageOS': 'win22', 'USERNAME': 'runneradmin',
         'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REPOSITORY': 'Dytschgo/arxcovo'}
 WORKFLOW = 'Dytschgo/arxcovo/.github/workflows/fence-guards.yml@'
@@ -32,7 +34,7 @@ def guard(env):
 def plain(line):
     """Whether a line holds only known words, our filter's name, port and number, and dashes, so its spacing may show too."""
     words = [re.fullmatch(r'[#(]?(.*?)[.:,)]?', w)[1] for w in line.split()]
-    return line.isascii() and not re.search(r'[^\x20-\x7e\t\r\n]', line) and all(
+    return not re.search(r'[^\x20-\x7e\t\r\n]', line) and all(
         w.lower() in P.WORDS | P.HEADINGS or w in ('', '1', '53') or not w.strip('-') for w in words)
 
 
@@ -55,13 +57,13 @@ def run(step):
     return r.stdout if r.returncode == 0 and r.stderr == '' else None
 
 
-def removed(first):
-    """Remove our filter until the list reads as it did at first."""
+def removed():
+    """Remove our filter until the list is empty again."""
     fence.END[0] = time.monotonic() + RESERVE
     for _ in range(2):
         with contextlib.suppress(Exception):
             run('remove')
-            if run('list') == first:
+            if run('list') == EMPTY:
                 return True
     return False
 
@@ -69,8 +71,8 @@ def removed(first):
 def readback():
     fence.END[0] = time.monotonic() + RUN
     first, ours, gone = run('list'), None, False
-    if first is None or ' '.join(first.split()) not in EMPTY:
-        print('RESULT the first list is not known to be empty: nothing was changed')
+    if first != EMPTY:
+        print('RESULT the first list is not the known empty one: nothing was changed')
         return 1
     try:
         if run('add') is not None:
@@ -78,13 +80,13 @@ def readback():
     except Exception:  # noqa: BLE001 - run() has named it
         pass
     finally:  # also when cancelled
-        gone = removed(first)
-        print('RESULT our filter alone: %s; removed again: %s' % ('read' if P.only_ours(ours) else 'NOT READ', 'yes, checked' if gone else 'NOT CONFIRMED'))
-    return 0 if gone and P.only_ours(ours) else 1
+        gone = removed()
+        print('RESULT our filter alone: %s; removed again: %s' % ('as known' if ours == OURS else 'NOT AS KNOWN', 'yes, checked' if gone else 'NOT CONFIRMED'))
+    return 0 if gone and ours == OURS else 1
 
 
 def main(env):
-    """0: every list was read and the filter is gone. 1: not so. 2: refused, and nothing was run."""
+    """0: every list read as known and the filter is gone. 1: not so. 2: refused, and nothing was run."""
     try:
         guard(env)
     except Exception as e:  # noqa: BLE001

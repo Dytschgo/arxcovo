@@ -33,10 +33,10 @@ class Tool:
     change: {step: result fields}, always. fail: {call number: kind}, once: 'exit 1', 'timeout' and 'cancel' happen before the
     step takes effect, the same with ' late' after it; 'stderr' is exit 0 with a warning. stuck: stop never works.
     stale: a filter that remove leaves behind; sticky: remove says yes and removes nothing. portless: add takes the name only. layout: how a filter row is printed."""
-    def __init__(self, change=None, fail=None, etls=1, frames=None, stuck=False, stale=(), sticky=False, portless=False, layout='     %d %s\n'):
+    def __init__(self, change=None, fail=None, etls=1, frames=None, stuck=False, stale=(), sticky=False, portless=False, layout='     %d %s \n'):
         self.change, self.fail, self.etls, self.stuck, self.stale = change or {}, dict(fail or {}), etls, stuck, list(stale)
         self.frames = dns_frames() + dns_frames('private-name', 'contoso.internal', 5009) if frames is None else frames
-        self.port, self.layout, self.rows, self.running, self.astray = '' if portless else '    53', layout, list(stale), False, False
+        self.port, self.layout, self.rows, self.running, self.astray = '' if portless else '   53', layout, list(stale), False, False
         self.calls, self.captured_unfiltered, self.sticky = [], False, sticky
 
     def __call__(self, *args):
@@ -60,9 +60,9 @@ class Tool:
             self.rows, out = self.rows + [args[2] + self.port], 'Filter added.\n'
         elif step == 'filter list':
             rows = ''.join(self.layout % (i + 1, row) for i, row in enumerate(self.rows))
-            out = 'Packet Filters:\n' + ('     # Name    Port\n     - ----    ----\n' + rows if rows else '    None\n')
+            out = 'Packet Filters:\n' + ('     # Name   Port \n     - ----   ---- \n' + rows if rows else '    None\n')
         elif step == 'start':
-            self.captured_unfiltered |= self.rows != ['arxdns    53']
+            self.captured_unfiltered |= self.rows != ['arxdns   53']
             self.running, self.astray, out = True, not self.etls, START
             for i in range(self.etls):
                 (Path(args[args.index('--file-name') + 1]).parent / ('nic%d.etl' % i)).write_bytes(b'\0etl' + b''.join(self.frames) + b'\0' * i)
@@ -239,7 +239,7 @@ class Run(unittest.TestCase):
 
         def later(*a):
             seen.append(a[:2])
-            tool.port = '' if seen.count(('filter', 'add')) > 1 else '    53'
+            tool.port = '' if seen.count(('filter', 'add')) > 1 else '   53'
             return real(*a)
         code, log = self.go(tool, pktmon=later)
         self.assertEqual((code, tool.calls.count('filter list') > 1, 'start' in tool.calls), (1, True, False))

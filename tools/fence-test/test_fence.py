@@ -573,7 +573,7 @@ class GuestEvidence(unittest.TestCase):
 
 
 class FakePktmon:
-    """Filters add up until `filter remove`; `filter list` prints majornetwork.net 2023/05's shape."""
+    """Filters add up until `filter remove`; `filter list` prints the real tool's text (filter_readback.py)."""
     def __init__(self, stop=STOP_OK, conv=None, frames=(), etls=1, raise_on=None, stderr='', filters=()):
         self.stop, self.frames, self.etls, self.raise_on, self.calls, self.stderr = stop, list(frames), etls, raise_on, [], stderr
         self.conv, self.filters = CONV % (len(self.frames), 0, len(self.frames)) if conv is None else conv, list(filters)
@@ -588,8 +588,8 @@ class FakePktmon:
         elif args[:2] == ('filter', 'add'):
             self.filters.append((args[2], args[-1]))
         elif args[:2] == ('filter', 'list'):
-            rows = ''.join('     %d %s %s\n' % (i + 1, *f) for i, f in enumerate(self.filters))
-            out = 'Packet Filters:\n' + ('     # Name    Port\n     - ----    ----\n' + rows if rows else '    None\n')
+            rows = ''.join('     %d %s   %s \n' % (i + 1, *f) for i, f in enumerate(self.filters))
+            out = 'Packet Filters:\n' + ('     # Name   Port \n     - ----   ---- \n' + rows if rows else '    None\n')
         elif args[0] == 'start':
             for i in range(self.etls):
                 (Path(args[args.index('--file-name') + 1]).parent / ('nic%d.etl' % i)).write_bytes(b'etl' + b''.join(self.frames))
