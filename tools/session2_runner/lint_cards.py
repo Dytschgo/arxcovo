@@ -25,7 +25,10 @@ plan's real directories and inputs.
 
 WHAT THIS IS NOT: the lint reads text. It finds a forgotten or altered piece; it
 does not prove that a card does what it should, and an author who hides a path
-or a command from it can. The card review stays. The rule numbers are those of
+or a command from it can. Rule 2 follows only fixed `NAME='/path'` variables and
+refuses the common shell ways to build a path at run time; Python code, values
+joined without a slash and command output are left to the card review. A pass
+prints that (`REVIEW_NOTE`). The rule numbers are those of
 section 10 of the options memo; README.md has the table. Everything here is
 **unverified on real hardware**.
 """
@@ -61,18 +64,36 @@ COMPARING_CARDS = ("S6-08-handover",)  # measure again and compare
 # Rule 8. Cards that move custody or touch the cleanup timer, whatever their text.
 WORKLOAD_CARDS = ("S6-08-handover", "S6-09", "S6-10-close", "S6-14-restore-timer",
                   "S6-05-rollback", "S6-05-reattach", "S6-rollback-legacy",
-                  "S6-14-restore-timer-prestage")
+                  "S6-14-restore-timer-prestage", "S6-10-stop-recovery")
+# Rule 2. Recovery cards that can run while the owner login can write the test
+# directory; those not in `schema.TAKE_BACK_CARDS` may not name it at all.
+OPEN_RECOVERY_CARDS = ("S6-10-stop-recovery", "S6-14-restore-timer-prestage")
+# What must be stopped and named by a card before it takes the directory back.
+TAKE_BACK_STOPS = ("arxcovo-writer-provision.socket", "arxcovo.slice", "populated 0")
 # Rule 13. Cards that start or stop the services.
 SERVICE_CARDS = ("S6-10", "S6-10-close", "S6-10-stop-recovery")
 # Rule 14. The only card that runs before the volumes exist, and the two floors.
 FIRST_STORAGE_CARD, FREE_GIB_FIRST, FREE_GIB_LATER = "S6-05", 250, 100
 # Rule 15. Stop, teardown and recovery cards.
 NEVER_REFUSE_ON_CAPACITY = ("S6-10-close", "S6-14-restore-timer") + tuple(schema.RECOVERY_CARDS)
-# Rule 11. Every deadline a card may set, with its fixed upper limit in seconds.
-DEADLINE_LIMITS = {"PREPARATION_LIFETIME_SECONDS": 8 * 3600}
+REVIEW_NOTE = ("note paths built at run time are not all found: Python code, values joined without "
+               "a slash and command output are left to the card review")
 
-_DEADLINE_RE = re.compile(
-    r"^\s*(?:readonly\s+)?([A-Z0-9_]*(?:DEADLINE|EXPIR|LIFETIME|TTL|TIMEOUT|VALID_FOR)[A-Z0-9_]*)=(.*)$")
+# Rule 2, paths built at run time. `$NAME/` and `$(..)/`, also with a quote between.
+_VARIABLE_PATH_RE = re.compile(
+    r"""\$(?:\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?!-]))["']*(/+[^\s'"`;|&<>(),]*)""")
+_FIXED_PATH_RE = re.compile(
+    r"""^(?:readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(['"]?)(/[A-Za-z0-9_.@:/+-]*)\2$""")
+_CD_RE = re.compile(r"(?:^|[;&|({]|\b(?:then|do|else)\s)\s*(?:cd|pushd)(?:\s+--)?(?:\s+([^\s;&|)]+)|\s*$)")
+_RUNTIME_PATH_RES = (
+    ("eval", re.compile(r"(?:^|[;&|({]|\b(?:then|do|else)\s)\s*eval\b")),
+    ("source", re.compile(r"(?:^|[;&|({]|\b(?:then|do|else)\s)\s*(?:source|\.)\s")),
+    ("a network or descriptor path", re.compile(r"/dev/(?:tcp|udp|fd|stdin)\b")),
+    ("an escape inside $'..'", re.compile(r"\$'[^']*\\(?:[xuUc]|[0-7])")),
+    ("a variable named by another one", re.compile(r"\$\{![A-Za-z_][A-Za-z0-9_]*\}")),
+    ("printf -v", re.compile(r"\bprintf\s+-v\b")),
+    ("command output as the start of a path", re.compile(r"""(?:\$\([^()]*\)|`[^`]*`)["']*/[\w.]""")),
+)
 _PLACEHOLDER_RE = re.compile(r"@@([A-Z][A-Z0-9_]*)@@")
 _ANY_MARK_RE = re.compile(r"@@")
 _BLOCK_RE = re.compile(r"^# (BEGIN|END) shared:(.*)$")
@@ -332,6 +353,95 @@ class CardSet:
             if b"sign-activation" in self.raw[card]:
                 self.fail("12", f"{card}: must not sign an activation")
 
+    def rule_2_runtime_paths(self, plans=()):
+        """The common shell ways to name a path that is not written out."""
+        by_shape = {plan.shape: plan for plan in plans}
+        for name, shape in schema.SHAPES.items():
+            for card in shape.cards:
+                text = self.text[card.id]
+                plan = by_shape.get(name) or _stand_in_plan(name, self.raw[card.id])
+                entry = schema.Card(card.id, "", 1, card.recovery_card, card.test_dir_open)
+                self._runtime_paths(text, entry, plan)
+
+    @staticmethod
+    def _runtime_paths(text, card, plan):
+        fixed = {}
+        whole = "\n".join(text.code)
+        for index, line in enumerate(text.code):
+            match = _FIXED_PATH_RE.match(line)
+            if match and text.owner[index] is None:
+                name = re.escape(match.group(1))
+                writes = re.findall(rf"(?<![\w$-]){name}(?:\[[^\]]*\])?\+?=(?!=)"
+                                    rf"|\bfor\s+{name}\b"
+                                    rf"|\b(?:read|mapfile|readarray|local|declare|typeset|unset)\s"
+                                    rf"(?:[^\n;]*\s)?{name}\b", whole)
+                if len(writes) == 1:
+                    fixed[match.group(1)] = match.group(3)
+        writable = schema.OWNER_WRITABLE + (plan.bundle_dir, plan.issued_dir)
+        writable += schema.TEST_DIRS if card.test_dir_open else ()
+        for index, line in enumerate(text.code):
+            if text.block[index] is not None or not line or line == render.SESSION2_TRAP:
+                continue
+            for what, pattern in _RUNTIME_PATH_RES:
+                if pattern.search(line):
+                    text.fail("2", index, f"uses {what}: write the path out")
+            for match in _VARIABLE_PATH_RE.finditer(re.sub(r"\(\(.*?\)\)", " ", line)):
+                name = match.group(1) or match.group(2) or ""
+                if "/" in re.search(r"[^\s'\"`;|&<>(),=:]*$", match.string[:match.start()]).group():
+                    continue  # inside a path that is already written out up to here
+                if name == "card_temp_dir" and "card_temp" in text.blocks:
+                    continue
+                if name not in fixed:
+                    text.fail("2", index, f"a path starts with ${name}, which is no variable set once "
+                              "to a fixed path")
+                    continue
+                path = fixed[name] + match.group(3)
+                why = schema.path_refusal(path, card, plan)
+                if why:
+                    text.fail("2", index, f"names {path}, which {why}")
+            bare = re.sub(r"[\"'\\]", "", line)  # '/srv/'x and /s\rv/x are /srv/x
+            for path in set(schema.PATH_TOKEN_RE.findall(bare)) - set(schema.PATH_TOKEN_RE.findall(line)):
+                if any(schema.under(path, root) for root in writable):
+                    text.fail("2", index, f"names {path} in pieces")
+            for root in writable:  # after `cd /`, srv/test is /srv/test
+                if re.search(rf"(?<![\w/.$}}-]){re.escape(root[1:])}(?:/|\s|$)", bare) and "/" in root[1:]:
+                    text.fail("2", index, f"names {root} without its first slash")
+            for match in _CD_RE.finditer(bare):
+                target = match.group(1) or ""
+                target = fixed.get(target.strip("${}"), target).rstrip("/")
+                if match.group(1) != "/" and (not target.startswith("/") or any(
+                        schema.under(root, target) for root in writable)):
+                    text.fail("2", index, "cd only to / or a fixed path with nothing owner-writable below")
+
+    def rule_2_take_back(self):
+        """The test directory is taken back by one shared block, and by nothing else."""
+        block = schema.TAKE_BACK_BLOCK
+        for card, text in self.text.items():
+            if block in text.blocks and card not in schema.TAKE_BACK_CARDS:
+                text.fail("2", None, f"only {' and '.join(schema.TAKE_BACK_CARDS)} may carry {block}")
+        for card in OPEN_RECOVERY_CARDS:
+            text = self.text[card]
+            for index, line in enumerate(text.code):
+                if text.block[index] is None and any(path in line for path in schema.TEST_DIRS):
+                    text.fail("2", index, f"only the {block} block may name the test directory")
+        for card in schema.TAKE_BACK_CARDS:
+            text = self.text[card]
+            calls = [i for i, line in enumerate(text.code)
+                     if text.block[i] is None and block in line]
+            checks = text.top_level_calls("require_no_workload")
+            if (block not in text.blocks or len(calls) != 1 or calls != text.top_level_calls(block)
+                    or not re.fullmatch(re.escape(block) + r"(?: '[^' ]+'| \"\$[A-Za-z_]\w*\")+",
+                                        text.code[calls[0]])):
+                text.fail("2", None, f"must call {block} once, at the top level, on a line of its own")
+            elif not checks or checks[0] > calls[0]:
+                text.fail("8", calls[0], "takes the test directory back before require_no_workload")
+            reached = text.reached()
+            seen = "\n".join(line for i, line in enumerate(text.code) if text.block[i] is None
+                             and (text.owner[i] is None or text.owner[i] in reached))
+            for stop in TAKE_BACK_STOPS:
+                if stop not in seen:
+                    text.fail("8", None, f"does not mention {stop!r}, which must be stopped and checked")
+
     def rule_3_4(self):
         """Path A cards: owner files only through take_owner_file, after begin."""
         for card in schema.RECOVERY_CARDS:
@@ -508,19 +618,22 @@ class CardSet:
                 self.fail("10", f"policy field {name} needs one fixed POLICY_{name.upper()} value, "
                           f"the same in every card; found {len(seen.get(name, ()))}")
 
-    def rule_11(self):
-        """Deadlines are listed, literal, capped, and checked on both clocks."""
-        for text in self.text.values():
+    def rule_11(self, plans=()):
+        """Deadlines are listed, literal, checked on both clocks and capped: by the
+        whole grant for a plan card (the runner also refuses to start one whose
+        deadline could end after the grant), by the fixed cap for a recovery card."""
+        by_card = {card.id: plan for plan in plans for card in plan.cards}
+        for card, text in self.text.items():
+            plan = by_card.get(card) or _stand_in_plan("", b"")
+            if card in schema.RECOVERY_CARDS:
+                plan.expires_utc_epoch = max(schema.DEADLINE_LIMITS.values())
+            try:
+                schema.deadline_reserve(self.raw[card], schema.Card(card, "", 1, None), plan)
+            except schema.PlanError as exc:
+                self.fail("11", str(exc))
             for index, line in enumerate(text.code):
-                match = _DEADLINE_RE.match(line)
-                if not match or text.block[index] is not None:
+                if not schema.DEADLINE_RE.match(line) or text.block[index] is not None:
                     continue
-                name, value = match.groups()
-                limit = DEADLINE_LIMITS.get(name)
-                if limit is None:
-                    text.fail("11", index, f"deadline {name} has no fixed upper limit in the lint")
-                elif not re.fullmatch(r"[1-9][0-9]{0,8}", value) or int(value) > limit:
-                    text.fail("11", index, f"{name} must be a plain number of at most {limit}")
                 if "check_clock" not in text.blocks or not text.top_level_calls("check_clock"):
                     text.fail("11", index, "sets a deadline without calling check_clock")
 
@@ -604,13 +717,15 @@ class CardSet:
     def lint(self, plans=()):
         self.rule_shared()
         self.rule_1_2_12(plans)
+        self.rule_2_runtime_paths(plans)
+        self.rule_2_take_back()
         self.rule_3_4()
         self.rule_5()
         self.rule_6()
         self.rule_7()
         self.rule_8()
         self.rule_9_10()
-        self.rule_11()
+        self.rule_11(plans)
         self.rule_13()
         self.rule_14_15()
         self.rule_16()
@@ -626,6 +741,7 @@ def _stand_in_plan(shape, data):
     plan.shape = shape
     plan.paths = dict(schema.PRODUCTION_PATHS)
     plan.bundle_dir = plan.issued_dir = "/home"
+    plan.issued_utc_epoch, plan.expires_utc_epoch = 0, schema.MAX_TTL_SECONDS
     found = re.findall(r"(?:%s|%s)/([A-Za-z0-9][A-Za-z0-9._-]*)" % (
         re.escape(plan.inputs_dir), re.escape(plan.large_dir)), data.decode("ascii"))
     plan.inputs = tuple(schema.Input(name, "", 1, large, f"{root}/{name}") for name in found
@@ -678,6 +794,7 @@ def main(argv=None):
     if report:
         return 1
     print(f"pass cards={len(ALL_CARDS)}")
+    print(REVIEW_NOTE)
     return 0
 
 

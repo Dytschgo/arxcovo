@@ -6,6 +6,7 @@ import json
 import unittest
 
 import plan_schema as schema
+import shared_blocks as shared
 
 NOW = 1_800_000_000
 BOOT_ID = "0a0b0c0d-0000-4000-8000-00000000000e"
@@ -437,12 +438,50 @@ class CardTextTests(unittest.TestCase):
             self.refused("stat /srv/test/claims", card, "writable by the owner login")
             self.check("ls /srv/test-assets", card)
 
-    def test_open_design_question_the_close_card_cannot_take_the_test_directory_back(self):
-        """Memo 6.1 gives S6-10-close the job of making /srv/test root-only, and
-        rule 2 forbids naming a path the owner login can write, without an
-        exception. Both cannot hold. The rule is enforced as written until the
-        design says how that card may touch the directory."""
-        self.refused("chown root:root /srv/test", "S6-10-close", "writable by the owner login")
+    def test_the_quota_view_is_the_same_directory(self):
+        self.refused("ls /srv/quota-view/x", "S6-10", "writable by the owner login")
+        self.check("ls /srv/quota-view", "S6-08-handover")
+
+    def test_only_the_exact_block_in_the_close_card_names_the_test_directory(self):
+        block = shared.framed(schema.TAKE_BACK_BLOCK)
+        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), schema.TAKE_BACK_BLOCK_SHA256)
+        self.check(block, "S6-10-close")
+        why = "writable by the owner login"
+        for line in ("umount /srv/test", "chown root:root /srv/test", "ls /srv/quota-view"):
+            self.refused(line, "S6-10-close", why)
+            self.refused(block + line, "S6-10-close", why)
+            self.refused(line + "\n" + block, "S6-10-close", why)
+        for changed in (block.replace("NOFOLLOW, WAIT", "NOFOLLOW,  WAIT"), block + block,
+                        block.replace("# END", "ls /srv/test\n# END"),
+                        block.split("\n", 1)[1], block.rsplit("# END", 1)[0]):
+            self.refused(changed, "S6-10-close", why)
+        for card in ("S6-09", "S6-10", "S6-10-n1"):
+            self.refused(block, card, why)
+
+    def test_a_card_deadline_must_fit_into_the_grant(self):
+        def reserve(value, card="S6-10", name="PREPARATION_LIFETIME_SECONDS", **times):
+            plan = schema.load_plan(encode(make_plan(shape="G2", **times)))
+            entry = next(c for c in plan.cards if c.id == card)
+            return schema.deadline_reserve(review_bytes(card) + f"{name}={value}\n".encode(), entry, plan)
+        self.assertEqual(reserve(3600), 3600 + 600)  # the card may set it as late as it ends
+        self.assertEqual(reserve(14400), 14400 + 600)
+        plan = self.plans["G2"]
+        self.assertEqual(schema.deadline_reserve(review_bytes("S6-10"), plan.cards[2], plan), 0)
+        for value in (14401, 28800, 0, "$1", "'60'", "$((60 * 60))", ""):
+            with self.assertRaises(schema.PlanError, msg=value):
+                reserve(value)
+        with self.assertRaises(schema.PlanError):  # a shorter grant lowers the limit
+            reserve(3601, expires_utc_epoch=NOW - 60 + 3600)
+        with self.assertRaises(schema.PlanError):
+            reserve(60, name="MY_TIMEOUT")
+
+    def test_the_reserve_is_checked_on_both_clocks(self):
+        plan = self.plans["G2"]
+        left, late = plan.expires_utc_epoch - NOW, "card_deadline_after_grant"
+        self.assertIsNone(schema.clock_refusal(plan, NOW, BOOTTIME, left))
+        self.assertEqual(schema.clock_refusal(plan, NOW, BOOTTIME, left + 1), late)
+        self.assertEqual(schema.clock_refusal(plan, NOW + 1, BOOTTIME, left), late)
+        self.assertEqual(schema.clock_refusal(plan, NOW, BOOTTIME + 1, left), late)
 
     def test_no_other_open_value(self):
         for line in ("REVIEWED_EVIDENCE_SHA256=", "readonly HOST_SHA256=", "  export X=  ",

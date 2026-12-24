@@ -7,6 +7,7 @@ real card, host name, login or path is in here.
 """
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -16,15 +17,17 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import lint_cards as lint
 import plan_schema as schema
 import render_grant as render
 import session2_runner as runner
 import shared_blocks as shared
-from test_plan_schema import encode, make_plan, plan_input
+from test_plan_schema import NOW, encode, make_plan, plan_input
 from test_render_grant import BASH, LINUX, SESSION2_ENVELOPE
 
 FIELDS = [{"name": group, "group": group} for group in lint.FIELD_GROUPS]
@@ -39,6 +42,10 @@ CHECK_MODE = ("# BEGIN check-mode\n"
               "# END check-mode\n")
 TAKE = "take_owner_file /home/owner/step6/example.json /run/example/example.json 4096 '@@EXAMPLE_SHA@@' 0400\n"
 WORKLOAD = "require_no_workload() {\n  systemctl list-units --state=running example.slice\n}\n"
+STOPS = ("systemctl stop arxcovo-writer-provision.socket arxcovo.slice\n"
+         "grep -Fxq 'populated 0' /sys/fs/cgroup/arxcovo.slice/cgroup.events\n")
+DETACH = ("detach_test_volume '/dev/loop41' '7:41' '0a0b0c0d-0000-4000-8000-0000000000aa' '501' '500' "
+          "'claims=12:0:2001:2770' 'lost+found=11:0:0:700'\n")
 
 
 def measure_functions():
@@ -59,7 +66,9 @@ def toy_card(card):
     if card in lint.NEVER_REFUSE_ON_CAPACITY:
         parts += [shared.framed("log_capacity"), "log_capacity\n"]
     if card in lint.WORKLOAD_CARDS:
-        parts += [WORKLOAD, "require_no_workload\n"]
+        parts += [STOPS if card in schema.TAKE_BACK_CARDS else "", WORKLOAD, "require_no_workload\n"]
+    if card in schema.TAKE_BACK_CARDS:
+        parts += [shared.framed("detach_test_volume"), DETACH]
     if card in lint.SERVICE_CARDS:
         parts += [shared.framed("require_not_enabled"), "systemctl stop arxd.service\n",
                   "require_not_enabled arxd.service\n"]
@@ -80,8 +89,8 @@ def toy_card(card):
                   "/usr/bin/python3 -I -B - <<'PY'\n" + shared.framed("require_all")
                   + "require_all(open('/run/example').read(), ['one', 'two'])\nPY\n"]
     if card == "S6-07":
-        parts += [shared.framed("check_clock"), "PREPARATION_LIFETIME_SECONDS=28800\n",
-                  'check_clock "$CURRENT_BOOT_UUID" "$ISSUED_UTC_SECONDS" 5000 28800\n']
+        parts += [shared.framed("check_clock"), "PREPARATION_LIFETIME_SECONDS=7200\n",
+                  'check_clock "$CURRENT_BOOT_UUID" "$ISSUED_UTC_SECONDS" 5000 7200\n']
     if card in ("S6-08", "S6-10"):
         parts += [f"POLICY_{name.upper()}='@@{name.upper()}@@'\n" for name in POLICY]
     parts.append('echo "done $card_id"\n')
@@ -218,6 +227,71 @@ class RuleTests(LintCase):
         self.assert_fails("1/2/12", "writable by the owner login", self.add("S6-09", "ls /srv/test/x\n"))
         self.assert_clean(self.add("S6-07", "ls /srv/test/x\n"))
 
+    def test_rule_2_paths_built_at_run_time(self):
+        for line, why in (
+                ("d=/srv\ncat $d/test/x", "names /srv/test/x, which is writable"),
+                ('d=/srv\ncat "$d"/quota-view/x', "names /srv/quota-view/x, which is writable"),
+                ('cat "${1}/x"', "starts with $1"), ('cat "$unset/x"', "starts with $unset"),
+                ("d=/usr\nd=/srv\ncat $d/x", "starts with $d"), ('d=/usr\nd+=x\ncat "$d/x"', "starts with $d"),
+                ("d=/usr\nfor d in a b; do cat $d/x; done", "starts with $d"),
+                ("d=/usr\nread -r d\ncat $d/x", "starts with $d"),
+                ('cat "${x%/*}/y"', "starts with $x%/*"),
+                ("d=/ho\ncat $d/../home/x", "is not normalized"),
+                ("cat '/srv/'test/x", "names /srv/test/x in pieces"),
+                ('cat /s"rv"/test/x', "names /srv/test/x in pieces"),
+                ("cat /srv/te\\st/x", "names /srv/test/x in pieces"),
+                ("cat $'\\x2fhome/x'", "an escape inside"), ("cat $'\\057home/x'", "an escape inside"),
+                ("cat $(echo /srv)/test/x", "command output"), ("cat `echo /srv`/test/x", "command output"),
+                ("cd /srv && cat test/x", "cd only to / or a fixed path"), ("cd /\nls srv/test/x", "names /srv/test without"), ("cd /; ls run/user/1", "names /run/user without"),
+                ("(cd /srv; ls)", "cd only to / or a fixed path"), ("cd srv", "cd only to / or a fixed path"),
+                ('cd "$1"', "cd only to / or a fixed path"), ("cd", "cd only to / or a fixed path"),
+                ("if true; then pushd /srv; fi", "cd only to / or a fixed path"),
+                ("eval ls", "uses eval"), ("true && eval ls", "uses eval"), ("source x", "uses source"),
+                (". x", "uses source"), ("cat < /dev/tcp/192.0.2.1/80", "network or descriptor"),
+                ("bash /dev/fd/3", "network or descriptor"), ('ls "${!name}"', "named by another"),
+                ("printf -v name x", "uses printf -v")):
+            with self.subTest(line=line):
+                self.assert_fails("2", why, self.add("S6-10", line + "\n"))
+
+    def test_rule_2_ordinary_card_lines_stay_allowed(self):
+        self.assert_clean(self.add("S6-10", "units='/etc/systemd/system'\nreadonly root=/usr/lib/arxcovo\n"
+                                   'install -m0644 "$root/x.unit" "$units/$name"\n'
+                                   '(cd "$root"; sha256sum -c --strict release.sha256)\n'
+                                   "cd /\nfor p in $root; do ls $p; done\nfree=$((bytes/1024))\ncat /proc/$pid/mountinfo\n"
+                                   'for i in "${!names[@]}"; do echo "$i"; done\n'
+                                   "acl=$'user::rwx\\ngroup::---'\nls ./x\necho \"a. b\"\n"))
+        self.assert_clean(self.add("S6-06", 'ls "$card_temp_dir/x"\n', before="card_temp_clean\n"))
+
+    def test_rule_2_what_is_left_to_the_review_is_said(self):
+        """These pass the lint. The note a pass prints and the ADR text say so."""
+        for line in ("a=/srv\nb=$(printf '%s%s' / test)\ncat \"$a$b\"", "python3 -c 'open(\"-srv-test\".replace(\"-\", chr(47)))'",
+                     "p=$(cat /usr/lib/arxcovo/where)\ncat \"$p\""):
+            self.assert_clean(self.add("S6-10", line + "\n"))
+        self.assertIn("left to the card review", lint.REVIEW_NOTE)
+
+    def test_rule_2_only_the_block_takes_the_test_directory_back(self):
+        for card in schema.TAKE_BACK_CARDS:
+            with self.subTest(card=card):
+                for new in ("", DETACH + DETACH, DETACH.replace("\n", " || true\n"), "if true; then\n  "
+                            + DETACH + "fi\n", "x=1; " + DETACH, "take() {\n  " + DETACH + "}\ntake\n",
+                            "detach_test_volume\n", DETACH.replace("\n", " &\n")):
+                    self.assert_fails("2", "must call detach_test_volume once", self.swap(card, DETACH, new))
+                self.assert_fails("8", "before require_no_workload", self.swap(
+                    card, "\nrequire_no_workload\n", "\nrequire_no_workload_later\n"))
+                for stop in lint.TAKE_BACK_STOPS:
+                    self.assert_fails("8", "does not mention", lambda cards: cards.update(
+                        {card: cards[card].replace(stop, "other")}))
+        for card in ("S6-10", "S6-05-rollback"):
+            self.assert_fails("2", "may carry detach_test_volume",
+                              self.add(card, shared.framed("detach_test_volume") + DETACH))
+        for card in lint.OPEN_RECOVERY_CARDS:
+            for line in ("umount /srv/test", "ls /srv/quota-view", 'x="/srv/test"'):
+                self.assert_fails("2", "may name the test directory", self.add(card, line + "\n"))
+        self.assert_fails("1/2/12", "writable by the owner login",
+                          self.add("S6-10-close", "umount /srv/test\n"))
+        self.assert_fails("shared", "differs from shared_blocks.py", self.swap(
+            "S6-10-stop-recovery", "NOFOLLOW, WAIT_SECONDS, ROOT_INODE = 8", "NOFOLLOW, WAIT_SECONDS, ROOT_INODE = 0"))
+
     def test_rule_3_owner_files_only_through_the_shared_helper(self):
         for line in ("cat /home/owner/step6/x", "sha256sum /tmp/x", 'cp "$HOME/x" /run/x', "cat ~owner/x"):
             self.assert_fails("3", "outside take_owner_file", self.add("S6-05-rollback", line + "\n"))
@@ -323,9 +397,16 @@ class RuleTests(LintCase):
         self.assert_fails("10", "no field is declared for the group network_namespace", manifest=manifest)
 
     def test_rule_11_deadlines_are_fixed_capped_and_checked_on_both_clocks(self):
-        for value in ("28801", "999999999", "$1", "$((8 * 3600))", "0"):
-            self.assert_fails("11", "plain number of at most 28800", self.swap(
-                "S6-07", "PREPARATION_LIFETIME_SECONDS=28800", f"PREPARATION_LIFETIME_SECONDS={value}"))
+        old = "PREPARATION_LIFETIME_SECONDS=7200"
+        for value in ("14401", "28800", "$1", "$((2 * 3600))", "0"):  # the longest grant is 4 h
+            self.assert_fails("11", "plain number of at most 14400", self.swap(
+                "S6-07", old, f"PREPARATION_LIFETIME_SECONDS={value}"))
+        short = schema.load_plan(encode(make_plan(expires_utc_epoch=NOW - 60 + 7199)))
+        self.assert_fails("11", "plain number of at most 7199", plans=[short])
+        # 8 h is only the cap for cards outside a grant and for later shapes
+        clock = shared.framed("check_clock") + "check_clock a 1 1 1\nPREPARATION_LIFETIME_SECONDS="
+        self.assert_clean(self.add("S6-05-reattach", clock + "28800\n"))
+        self.assert_fails("11", "at most 28800", self.add("S6-05-reattach", clock + "28801\n"))
         self.assert_fails("11", "no fixed upper limit", self.add("S6-07", "MY_DEADLINE=5\n"))
         self.assert_fails("11", "without calling check_clock",
                           self.add("S6-05", "PREPARATION_LIFETIME_SECONDS=60\n"))
@@ -419,7 +500,7 @@ class CliTests(unittest.TestCase):
         return code, out.getvalue() + err.getvalue()
 
     def test_pass_and_refusals(self):
-        self.assertEqual(self.main(self.root), (0, f"pass cards={len(lint.ALL_CARDS)}\n"))
+        self.assertEqual(self.main(self.root), (0, f"pass cards={len(lint.ALL_CARDS)}\n{lint.REVIEW_NOTE}\n"))
         with open(self.root / "cards" / "S6-07.sh", "ab") as handle:
             handle.write(b"cat /home/owner/x\n")
         code, text = self.main(self.root)
@@ -444,7 +525,7 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as elsewhere:
             proc = subprocess.run([sys.executable, "-I", "-B", lint.__file__, str(self.root)],
                                   capture_output=True, text=True, timeout=60, cwd=elsewhere)
-        self.assertEqual((proc.returncode, proc.stdout), (0, f"pass cards={len(lint.ALL_CARDS)}\n"),
+        self.assertEqual((proc.returncode, proc.stdout), (0, f"pass cards={len(lint.ALL_CARDS)}\n{lint.REVIEW_NOTE}\n"),
                          proc.stderr)
 
 
@@ -608,6 +689,260 @@ class TakeOwnerFileTests(unittest.TestCase):
         proc = self.take()
         self.assertIn("refuse take_owner_file:FileExistsError", proc.stderr)
         self.assertEqual(self.dest.read_bytes(), b"already here\n")
+
+
+class DetachTestVolumeTests(unittest.TestCase):
+    """The block that takes the test directory back, with a made-up mount table and
+    fake system calls. No test mounts anything: the kernel's own part, above all that
+    the exclusive open sees a hidden copy, is unverified on real hardware."""
+
+    ARGS = ("/dev/loop41", "7:41", "0a0b0c0d-0000-4000-8000-0000000000aa", "501", "500",
+            "claims=12:0:2001:2770", "lost+found=11:0:0:700")
+    HOST = ("22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/example rw",
+            "23 22 0:5 / /proc rw - proc proc rw")
+    VOLUME = "500 22 7:41 / /srv/test rw,nosuid shared:9 - ext4 /dev/loop41 rw,grpquota"
+    VIEW = "501 22 7:41 / /srv/quota-view ro,nosuid shared:9 - ext4 /dev/loop41 rw,grpquota"
+
+    def setUp(self):
+        source = shared.DETACH_TEST_VOLUME.split("-B -c '\n", 1)[1].rsplit("' \"$@\"", 1)[0]
+        self.assertNotIn("'", source)
+        self.block = {"__name__": "block"}
+        with mock.patch.dict(sys.modules, {"fcntl": sys.modules.get("fcntl") or types.ModuleType("fcntl")}):
+            exec(compile(source, "detach_test_volume", "exec"), self.block)
+        self.rows = [*self.HOST, self.VOLUME, self.VIEW]
+        self.steps, self.codes, self.copies = [], {}, []
+        self.attached, self.wrong, self.after_umount = True, [], lambda path: None
+        self.links = {"/proc/self/ns/mnt": "mnt:[1]", "/proc/1/ns/mnt": "mnt:[1]"}
+        self.block.update(
+            open=lambda path, mode: io.BytesIO("".join(row + "\n" for row in self.rows).encode()),
+            call=self.call, root_only=lambda path, forbidden: path not in self.codes,
+            check_device=lambda *args: self.steps.append("device"),
+            released=lambda loop: self.steps.append("released") or not self.copies,
+            holders=lambda device: self.steps.append("holders"),
+            audit=lambda top, expected: self.steps.append("audit") or self.wrong)
+
+    def call(self, name, *args):
+        path = next((a.decode() for a in args if isinstance(a, bytes)), "")
+        self.steps.append(f"{name} {path}".strip())
+        code = self.codes.get(f"{name} {path}".strip(), 0)
+        if name == "umount2":
+            self.assertEqual(args[1:], (8,), "only UMOUNT_NOFOLLOW: never force, never detach")
+            tops = [row for row in self.rows if row.split()[4] == path]
+            if not code and tops:
+                self.rows.remove(tops[-1])
+                self.after_umount(path)
+        return code
+
+    def run_block(self, *args):
+        out = io.StringIO()
+        real = self.block["os"]
+        with mock.patch.object(real, "readlink", self.links.__getitem__), \
+                mock.patch.object(real.path, "exists", lambda path: self.attached), \
+                mock.patch.object(real, "mkdir"), mock.patch.object(real, "rmdir"), \
+                contextlib.redirect_stdout(out):
+            try:
+                self.block["main"](list(args or self.ARGS))
+            except SystemExit as exc:
+                return out.getvalue() + str(exc)
+        return out.getvalue().strip()
+
+    def assert_refuses(self, why, *args):
+        text = self.run_block(*args)
+        self.assertIn(f"refuse detach_test_volume:{why}", text)
+        self.assertNotIn("pass", text)
+
+    UMOUNTS = ["umount2 /srv/quota-view", "umount2 /srv/test"]
+    AUDITED = ["unshare", "mount /", "mount /dev/loop41", "audit",
+               "umount2 /run/arxcovo-take-back/volume", "released"]
+
+    def test_the_view_goes_first_and_the_audit_is_private(self):
+        self.assertEqual(self.run_block(), "pass detach_test_volume volume=detached audit=clean")
+        self.assertEqual(self.steps, ["device", *self.UMOUNTS, "released", *self.AUDITED])
+        self.assertEqual(self.rows, list(self.HOST))
+
+    def test_it_runs_again_from_each_state_it_leaves(self):
+        for rows, umounts in (([self.VOLUME], self.UMOUNTS[1:]), ([self.VIEW], self.UMOUNTS[:1]), ([], [])):
+            self.rows, self.steps = [*self.HOST, *rows], []
+            self.assertIn("audit=clean", self.run_block())
+            self.assertEqual(self.steps, ["device", *umounts, "released", *self.AUDITED])
+        self.attached, self.steps = False, []  # after a reboot
+        self.assertEqual(self.run_block(), "pass detach_test_volume volume=not_attached audit=none")
+        self.assertEqual(self.steps, [])
+
+    def test_a_busy_volume_is_a_hold_and_nothing_is_forced(self):
+        for index, path in enumerate(("/srv/quota-view", "/srv/test")):
+            self.setUp()
+            self.codes["umount2 " + path] = errno.EBUSY
+            self.assert_refuses(f"busy:{path} is still in use; nothing was forced")
+            self.assertEqual(self.steps, ["device", *self.UMOUNTS[:index + 1], "holders"])
+        self.setUp()
+        self.codes["umount2 /srv/test"] = errno.EPERM
+        self.assert_refuses("umount:/srv/test:EPERM")
+
+    def test_a_hidden_copy_in_another_namespace_is_a_hold(self):
+        self.copies.append("a private copy")  # both unmounts worked, the device stays claimed
+        self.assert_refuses("still_in_use")
+        self.assertEqual(self.steps[-2:], ["released", "holders"])
+        self.assertNotIn("unshare", self.steps)
+
+    def test_stacked_nested_and_foreign_mounts_refuse_before_anything_changes(self):
+        fuse = "- fuse.example example rw,user_id=1234"
+        for row in (f"600 500 0:77 / /srv/test rw {fuse}", f"600 500 0:77 / /srv/test/claims rw {fuse}",
+                    f"600 501 0:77 / /srv/quota-view/x rw {fuse}",
+                    f"600 500 0:77 / /srv/test/a\rb\x0b7:41 rw {fuse}",
+                    f"600 500 0:77 / /srv/test/a\\040b rw {fuse}",
+                    "600 22 7:41 / /mnt rw - ext4 /dev/loop41 rw", self.VOLUME):
+            with self.subTest(row=row):
+                self.setUp()
+                self.rows.append(row)
+                self.assert_refuses("mounts:unexpected mount")
+                self.assertEqual(self.steps, [])
+        self.setUp()
+        self.rows.append(f"600 22 0:77 / /srv/test-assets rw {fuse}")
+        self.assertIn("audit=clean", self.run_block())
+
+    def test_a_wrong_mount_id_device_type_or_root_refuses(self):
+        for old, new in (("500 22", "499 22"), ("7:41", "7:42"), ("- ext4", "- btrfs"), ("7:41 / ", "7:41 /x ")):
+            self.setUp()
+            self.rows[2] = self.VOLUME.replace(old, new)
+            self.assert_refuses("mounts:unexpected mount")
+            self.assertEqual(self.steps, [])
+
+    def test_a_mount_slipped_in_between_is_found_afterwards(self):
+        def slip(path):
+            if path == "/srv/quota-view":  # now the next unmount takes this one off instead
+                self.rows.append("600 500 0:77 / /srv/test rw - fuse.example example rw")
+        self.after_umount = slip
+        self.assert_refuses("mounted_again")
+        self.assertIn(self.VOLUME, self.rows)
+        self.assertNotIn("unshare", self.steps)
+
+    def test_other_refusals(self):
+        self.links["/proc/self/ns/mnt"] = "mnt:[2]"
+        self.assert_refuses("not_the_host_namespace")
+        for path, why in (("/srv", "parent"), ("/srv/test", "mount_point"),
+                          ("/run/arxcovo-take-back", "audit_directory"), ("unshare", "namespace"),
+                          ("mount /", "namespace"), ("mount /dev/loop41", "audit_mount"),
+                          ("umount2 /run/arxcovo-take-back/volume", "audit_umount")):
+            self.setUp()
+            self.codes[path] = errno.EINVAL
+            self.assert_refuses(why)
+        self.setUp()
+        for args in ((), self.ARGS[:5], ("/dev/sda", *self.ARGS[1:]), ("/dev/loop41/../x", *self.ARGS[1:]),
+                     (*self.ARGS, "claims=1:0:0:700"), (*self.ARGS[:5], "../x=1:0:0:700"),
+                     (*self.ARGS[:5], "claims=1:0:0")):
+            self.assert_refuses("usage", *(args or ("",)))
+        self.assertEqual(self.steps, [])
+
+    def test_findings_are_reported_after_the_volume_is_detached(self):
+        self.wrong = ["planted 'x\\npass y'", "claims: not empty"]
+        text = self.run_block()
+        self.assertEqual(text.splitlines()[:2], ["log detach_test_volume:found " + w for w in self.wrong])
+        self.assertIn("refuse detach_test_volume:audit:2 findings; the volume is detached", text)
+        self.assertEqual(self.steps[-2:], self.AUDITED[-2:])
+        self.assertEqual(self.rows, list(self.HOST))
+
+    def test_the_exclusive_open_is_retried_and_other_errors_are_not_a_pass(self):
+        fresh = {"__name__": "block", "fcntl": None}
+        source = shared.DETACH_TEST_VOLUME.split("-B -c '\n", 1)[1].rsplit("' \"$@\"", 1)[0]
+        with mock.patch.dict(sys.modules, {"fcntl": types.ModuleType("fcntl")}):
+            exec(compile(source, "detach_test_volume", "exec"), fresh)
+        flags = types.SimpleNamespace(O_RDONLY=0, O_EXCL=1, O_NOFOLLOW=2, O_CLOEXEC=4)
+        opened = []
+
+        def fake(results, clock):
+            def open_(path, how):
+                opened.append(how)
+                result = results.pop(0) if len(results) > 1 else results[0]
+                if result:
+                    raise OSError(result, "x")
+                return 9
+            flags.open, flags.close = open_, lambda fd: None
+            fresh.update(os=flags, time=types.SimpleNamespace(monotonic=lambda: clock.pop(0), sleep=lambda s: None))
+            return fresh["released"]("/dev/loop41")
+        self.assertTrue(fake([0], [0]))
+        self.assertTrue(fake([errno.EBUSY, errno.EBUSY, 0], [0, 1, 2]))
+        self.assertFalse(fake([errno.EBUSY], [0, 1, 10]))
+        with self.assertRaises(OSError):
+            fake([errno.ENXIO], [0])
+        self.assertEqual(set(opened), {7}, "each open is exclusive")
+
+    @unittest.skipUnless(LINUX, "needs directory descriptors")
+    def test_the_audit_on_real_directories(self):
+        source = shared.DETACH_TEST_VOLUME.split("-B -c '\n", 1)[1].rsplit("' \"$@\"", 1)[0]
+        space = {"__name__": "block"}
+        exec(compile(source, "detach_test_volume", "exec"), space)
+        extras = {}
+        space["extras"] = lambda fd: extras.get(os.path.basename(os.readlink(f"/proc/self/fd/{fd}")), [])
+
+        def audit(change=None):
+            with tempfile.TemporaryDirectory() as root:
+                top = Path(root) / "top"
+                top.mkdir()
+                expected = {}
+                for name in ("claims", "probe"):
+                    (top / name).mkdir()
+                    os.chmod(top / name, 0o2770)
+                    st = os.lstat(top / name)
+                    expected[name] = f"{st.st_ino}:{st.st_uid}:{st.st_gid}:2770"
+                space["ROOT_INODE"] = os.lstat(top).st_ino
+                if change:
+                    change(top)
+                with mock.patch.object(os, "fchown") as chown:
+                    wrong = space["audit"](str(top), expected)
+                self.assertEqual(chown.call_args.args[1:], (0, 0))
+                self.assertEqual(top.stat().st_mode & 0o7777, 0o700)
+                return sorted(wrong)
+
+        self.assertEqual(audit(), [])
+        self.assertEqual(audit(lambda top: (top / "claims" / "x").write_text("")), ["claims: not empty"])
+        self.assertEqual(audit(lambda top: (top / "claims").rmdir()), ["claims: missing"])
+
+        def replaced(make):
+            def change(top):
+                (top / "claims").rename(top / "moved")
+                make(top / "claims")
+            return change
+        for make in (lambda p: p.symlink_to("/etc"), os.mkfifo, lambda p: p.write_text("x")):
+            self.assertEqual(audit(replaced(make)), ["claims: not a directory", "planted 'moved'"])
+        self.assertRegex(audit(replaced(Path.mkdir))[0], r"^claims: is \d+:\d+:\d+:\d+, not \d+:")
+        self.assertRegex(audit(lambda top: os.chmod(top / "probe", 0o777))[0], "^probe: is .*:777, not .*:2770$")
+        # a planted name cannot forge a line or flood the log
+        self.assertEqual(audit(lambda top: (top / "a\npass b\x1b[2K").symlink_to("/dev/zero")),
+                         ["planted 'a\\npass b\\x1b[2K'"])
+        many = audit(lambda top: [(top / f"n{i}").touch() for i in range(1200)])
+        self.assertEqual((len(many), many[-1]), (21, "planted 1000 names or more"))
+        extras.update(top=["attribute 'system.posix_acl_default'"], probe=["flags 0x10"])
+        self.assertEqual(audit(), ["probe: flags 0x10", "top: attribute 'system.posix_acl_default'"])
+
+    @unittest.skipUnless(LINUX, "needs extended attributes")
+    def test_attributes_and_flags_that_chmod_leaves_are_found(self):
+        source = shared.DETACH_TEST_VOLUME.split("-B -c '\n", 1)[1].rsplit("' \"$@\"", 1)[0]
+        space = {"__name__": "block"}
+        exec(compile(source, "detach_test_volume", "exec"), space)
+
+        def ioctl(flags):
+            def fill(fd, request, buffer):
+                self.assertEqual(request, 0x80086601)
+                buffer[:4] = flags.to_bytes(4, "little")
+            return types.SimpleNamespace(ioctl=fill)
+        with mock.patch.object(os, "listxattr", return_value=["user.x\n"]):
+            space["fcntl"] = ioctl(0x81010)
+            self.assertEqual(space["extras"](0), ["attribute 'user.x\\n'", "flags 0x10"])
+        with mock.patch.object(os, "listxattr", return_value=[]):
+            space["fcntl"] = ioctl(0x80000)
+            self.assertEqual(space["extras"](0), [])
+
+    @unittest.skipUnless(LINUX and os.path.exists("/usr/bin/python3"), "needs Linux and /usr/bin/python3")
+    def test_the_block_runs_from_bash_and_stops_the_card(self):
+        def run(*args):
+            script = "set -euo pipefail\n" + shared.DETACH_TEST_VOLUME + 'detach_test_volume "$@"\necho reached\n'
+            return bash(script, *args)
+        for args, why in (((), "usage"), (self.ARGS, "")):  # without root the second one stops as well
+            proc = run(*args)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "")
+            self.assertRegex(proc.stderr, rf"^refuse detach_test_volume:{why}[^\n]*\n$")
 
 
 @unittest.skipUnless(LINUX, "needs Linux /proc and GNU coreutils")

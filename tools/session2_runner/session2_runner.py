@@ -1118,13 +1118,14 @@ class Runner:
         record["persistence_error"] = self._persist(state, dict(record, event="aborted_mid_card"))
         return record
 
-    def start_refusal(self, state, snapshot):
+    def start_refusal(self, state, snapshot, reserve):
         """The final launch decision, under the lock, after every other check.
 
         Returns (refusal or None, launch_utc). The clock is read last, after the
         boot ID, the marker, the in-memory and persisted state and the
         /etc/sudoers.d snapshot, and that one checked value is the start time.
         The monotonic clock is checked with it, on the boot just confirmed.
+        `reserve` seconds must be left in the grant, for a deadline the card sets.
         """
         ops, plan = self.ops, self.plan
         if ops.marker_present(self.marker_path):
@@ -1142,7 +1143,7 @@ class Runner:
         if ops.marker_present(self.marker_path):
             return "revoked_marker", None
         boottime, launch_utc = ops.boottime(), ops.now()
-        return schema.clock_refusal(plan, launch_utc, boottime), launch_utc
+        return schema.clock_refusal(plan, launch_utc, boottime, reserve), launch_utc
 
     # verbs
     def cmd_next(self):
@@ -1236,6 +1237,7 @@ class Runner:
             if sha256_hex(review) != card.review_sha256:
                 raise Refusal(EXIT_REFUSED, "review_digest_mismatch")
             self.check_card_text(review, card, plan)
+            reserve = schema.deadline_reserve(review, card, plan)
             issued = ops.read_owner_file(f"{plan.issued_dir}/{card.id}-issued.sh", plan.owner_uid,
                                          schema.MAX_CARD_BYTES)
             values = schema.check_issued_card(review, issued, card, ops.now(),
@@ -1258,7 +1260,7 @@ class Runner:
             return self._abort(state, "aborted", dict(base, refusal=str(exc)), EXIT_REFUSED)
 
         before = ops.sudoers_snapshot(self.sudoers_dir)
-        late, launch_utc = self.start_refusal(state, before)
+        late, launch_utc = self.start_refusal(state, before, reserve)
         if late:  # expiry, revocation or a lost grant while the checks ran
             ops.remove_tree(copy)
             _say(f"refuse {card.id}: {late}")

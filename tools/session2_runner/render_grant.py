@@ -753,6 +753,7 @@ def check_cards(plan, cards):
         if sha256_hex(cards[card.id]) != card.review_sha256:
             raise RenderError(f"{card.id}: review copy differs from the plan")
         schema.check_card_text(cards[card.id], card, plan)
+        schema.deadline_reserve(cards[card.id], card, plan)
     text = b"\n".join(cards.values()).decode("ascii")
     for entry in plan.inputs:
         if not re.search(re.escape(entry.path) + r"(?![A-Za-z0-9._-])", text):

@@ -48,10 +48,21 @@ The table also fixes each card's recovery card. `S6-08-handover`, `S6-10-n1`,
 `S6-10-close`, `S6-05-rollback`, `S6-06-rollback` and `S6-05-reattach` are proposed
 names for cards that do not exist yet.
 
-**G2 cannot be completed yet.** `S6-10-close` has to take the test directory back from
-the owner login, but the owner login can write that directory when the card starts, and
-no plan card may name an owner-writable path. The design has to settle this. The code
-keeps the rule, and a test records the conflict.
+**The test directory.** `S6-08-handover` gives `/srv/test` to the owner login. From then on
+no card may name it, or its second name `/srv/quota-view`, outside the shared block
+`detach_test_volume`. Only `S6-10-close` and `S6-10-stop-recovery` may carry that block, and
+`plan_schema.py` pins its digest. The block ends with the volume detached, checked and
+root-only; its steps and its hold states are in the
+[proposed amendment](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#taking-the-test-directory-back).
+
+| It prints | State |
+| --- | --- |
+| `pass … volume=detached audit=clean` | Detached; the content is as expected |
+| `pass … volume=not_attached audit=none` | Nothing was attached, as after a reboot; nothing was checked |
+| `refuse …:audit:N findings` | Detached and root-only; a person looks at the findings |
+| `refuse …:busy` or `…:still_in_use` | Hold: a process still uses the volume. End it, then run `S6-10-stop-recovery` |
+| `refuse …:mounts` or `…:mounted_again` | Hold: an unexpected mount. Remove it, then run `S6-10-stop-recovery` |
+| Any other `refuse` | Hold: read the reason before anything else |
 
 ## Inputs, open values and clocks
 
@@ -73,7 +84,8 @@ keeps the rule, and a test records the conflict.
 - **Clocks.** The plan holds the start as UTC and as seconds since boot. The wrapper,
   the runner and the install card first confirm the boot and then check both. Setting
   the wall clock back gains no time. A grant lasts at most 4 h and a card at most 4 h,
-  whatever the plan says.
+  whatever the plan says. If a card sets a deadline of its own, `next` starts it only while
+  its `max_runtime_seconds` plus that deadline still fit into the grant.
 
 ## Build, pin and render
 
@@ -304,13 +316,20 @@ The lint reads text. It finds a forgotten or altered piece. It does not show tha
 does the right thing, and an author who hides a path or a command from it can. The card
 review stays.
 
+For plan cards it also looks at paths built at run time. A path may start with a variable
+only if that variable is set once, at the top level, to a fixed path; the lint then checks
+the result. It refuses `eval`, `source`, `/dev/tcp`, `/dev/fd`, `${!name}`, `printf -v`,
+escapes in `$'..'`, a path split by quotes, a path that starts with command output, and `cd`
+to anything but `/` or a safe fixed path. **It does not see** Python code, values joined
+without a slash (`$a$b`) or a whole path read from a command's output. Each pass prints that.
+
 Each rule has failing examples in the tests. "Runtime" means the runner, wrapper or
 install card enforces it on the host as well.
 
 | # | Rule | Enforced by | Test |
 | --- | --- | --- | --- |
 | 1 | Only nonce, boot and issue time are open | Schema, runtime, lint | `test_rule_1_…`, `test_next_refuses_a_card_text_the_plan_rules_forbid` |
-| 2 | No plan card names an owner-writable path | Schema, runtime, lint, for paths written out in the text | `test_rule_2_…`, `test_plan_schema.py` |
+| 2 | No plan card names an owner-writable path; the test directory only inside `detach_test_volume` | Schema and runtime for paths written out in the text; lint also for the shell forms above | `test_rule_2_…`, `test_plan_schema.py`, `DetachTestVolumeTests` |
 | 3 | Owner files only through `take_owner_file` | Lint for recovery cards; the install card is rendered with it | `test_rule_3_…`, `TakeOwnerFileTests` |
 | 4 | No owner file before `begin` | Lint for recovery cards | `test_rule_4_…` |
 | 5 | One placeholder, one value | Lint, for the relations the manifest declares | `test_rule_5_…` |
@@ -319,7 +338,7 @@ install card enforces it on the host as well.
 | 8 | A defined check is called; custody and timer cards check for live workloads | Lint; what the check itself does is for review | `test_rule_8_…` |
 | 9 | Measured and compared fields are the same | Lint and the `measured_fields` block | `test_rule_9_…`, `MeasuredFieldTests` |
 | 10 | A policy field never comes from the host | Lint, by the field's group | `test_rule_10_…` |
-| 11 | Both clocks after the boot; every deadline capped | Schema, runtime; lint for deadlines inside cards | `test_rule_11_…`, `test_a_wall_clock_set_back_gains_no_time`, `test_the_boot_clock_alone_expires_the_grant` |
+| 11 | Both clocks after the boot; every deadline capped; none in a grant ends after it | Schema, runtime, lint | `test_rule_11_…`, `test_next_starts_no_card_whose_deadline_…`, `test_a_wall_clock_set_back_gains_no_time`, `test_the_boot_clock_alone_expires_the_grant` |
 | 12 | No activation signing card | Shape table, runtime, lint | `test_rule_12_…`, `test_the_shape_table` |
 | 13 | Services are not enabled at boot | Lint and the `require_not_enabled` block | `test_rule_13_…`, `HostBlockTests` |
 | 14 | 100 GiB free after `S6-05`, not 250 | Lint and the `require_free_gib` block | `test_rule_14_…`, `HostBlockTests` |
@@ -330,7 +349,7 @@ install card enforces it on the host as well.
 The lint also refuses `losetup -f`: stored device numbers depend on fixed loop devices.
 
 **Left to the card review:** whether a card does what its line in the approval says;
-paths and commands assembled at run time; whether a measuring function reads the right
+the paths and commands assembled at run time that the lint does not see; whether a measuring function reads the right
 thing; whether `require_no_workload` really finds every live workload; the order of
 steps inside a card, beyond rules 4 and 8; and whether the evidence behind
 `reviewed_evidence_sha256` was read at all.

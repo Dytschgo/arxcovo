@@ -1283,6 +1283,24 @@ class FakeRunnerTests(unittest.TestCase):
                 failed = self.assert_aborted(runner.EXIT_REFUSED)
                 self.assertIn(why, failed["refusal"])
 
+    def test_next_starts_no_card_whose_deadline_could_end_after_the_grant(self):
+        ttl = 4 * 3600 - 60  # what is left at NOW; the card itself may run 600 s
+        for seconds, starts in ((ttl - 600, True), (ttl - 599, False)):
+            with self.subTest(seconds=seconds):
+                review = review_bytes("S6-05") + b"PREPARATION_LIFETIME_SECONDS=%d\n" % seconds
+                plan_dict = make_plan()
+                plan_dict["cards"][0]["review_sha256"] = hashlib.sha256(review).hexdigest()
+                self.setUp(plan_dict)
+                plan = self.runner.plan
+                self.ops.files[f"{plan.review_dir}/S6-05.sh"] = review
+                self.ops.owner_files[f"{plan.issued_dir}/S6-05-issued.sh"] = issue(review, nonce(1))
+                code = self.runner.cmd_next()
+                self.assertEqual(self.ops.spawned, ["S6-05"] if starts else [])
+                self.assertEqual(code, runner.EXIT_OK if starts else runner.EXIT_EXPIRED)
+                if not starts:
+                    self.assert_revoked("refused_expired")
+                    self.assertEqual(self.audit()[-1]["refusal"], "card_deadline_after_grant")
+
     def test_the_real_card_check_is_the_one_next_calls(self):
         self.assertIs(self.runner.check_card_text, schema.check_card_text)
 
