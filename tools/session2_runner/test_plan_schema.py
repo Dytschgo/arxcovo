@@ -112,6 +112,8 @@ class PlanTests(unittest.TestCase):
         # test directory only after it
         self.assertFalse(schema.SHAPES["G2"].cards[0].test_dir_open)
         self.assertFalse(any(card.test_dir_open for card in schema.SHAPES["G1"].cards))
+        # the cards of the end-state table in ADR 0093
+        self.assertEqual(schema.TAKE_BACK_CARDS, ("S6-10-close", "S6-10-stop-recovery", "S6-05-reattach"))
         self.assertEqual([c.id for c in schema.SHAPES["G2"].cards if c.test_dir_open],
                          ["S6-09", "S6-10", "S6-10-n1", "S6-10-close"])
 
