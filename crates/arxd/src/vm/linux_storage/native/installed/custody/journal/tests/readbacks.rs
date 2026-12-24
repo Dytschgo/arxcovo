@@ -4,11 +4,11 @@ use crate::{
         activity,
         linux_test::{
             self, ReleaseOwner, ReleaseRoute,
-            start_permit::{CancelOutcome, CancelledStart},
+            start_permit::{self, CancelOutcome, CancelledStart},
         },
     },
     vm::{
-        Action,
+        Action, Completion, Status,
         linux_storage::{
             clone::writer::{CloneLayout, ObjectIdentity},
             native::{
@@ -392,6 +392,116 @@ fn cancelled_boot_expiry_disposes_once() -> Result<()> {
         Ok(())
     })?;
     assert!(read().is_err());
+    Ok(())
+}
+
+/// ADR 0096 addition (2026-12-24): a refused Start whose local cancellation missed a busy store
+/// settles cleanup unconfirmed and records no release, so its run stays unreleased. The real
+/// readback refuses while the permission is still `Pending`, also once Expiry owns the disposal,
+/// and returns `CancelledBeforeReserve` with the Expiry owner only after the expiry-time local
+/// cancellation. Real: the boot registration's `start_permit::issue` (inside `seed_origin`), the
+/// settlement's own permission check (`start_permit::require_unspent`) and activity settlement
+/// (`settle_with_script` with `CleanupUnconfirmed`), the expiry claim (`expiry_claims`), the
+/// ledger's local cancellation (`cancel_before_reserve`, which `cancel_unreserved` runs) and the
+/// readback. Seeded by hand: the fixture origin (`seed_origin`'s allocation, claim, run row and
+/// pending Start activity) and the lease grant. The settlement's outbox projection and the
+/// storage discharge are not run here.
+#[test]
+fn unreleased_refused_start_proves_release_only_after_expiry_cancels() -> Result<()> {
+    let now = crate::vm::linux_test_admission::native::tests::NOW_MS + 1_000;
+    let expires = crate::vm::linux_test_admission::native::tests::NOW_MS + 600_000;
+    let dir = private_temp();
+    let store = VmStore::open(dir.path(), now)?;
+    let guest = GuestLedger::open_private(&store).unwrap();
+    let auth = make_authority(1, WRITER_BINDING_1);
+    seed_writer(&store, 1, WRITER_BINDING_1);
+    let mut req = sample_reserve(14, &auth);
+    seed_origin(&store, &mut req, 14);
+    let (vm, boot) = (req.query.boot.vm.vm_id, req.run_epoch);
+    let a = seeded_assignment(&store)?;
+    let journal = SupervisorJournal(&store);
+    let lease = [80; 16];
+    journal.grant(StorageTx::open(), &a, candidate(a, lease[0], 1))?;
+    let read = || journal.released(StorageTx::open(), lease);
+    // (permit state, unreleased runs, Start status:cleanup, VM state, guest attempts)
+    let facts = || -> Result<(i64, i64, String, i64, i64)> {
+        store.read_only(|db| {
+            Ok(db.query_row(
+                "SELECT (SELECT state FROM linux_test_start_permit_v1),
+                        (SELECT count(*) FROM linux_test_run_v1 WHERE release_owner IS NULL),
+                        (SELECT status||':'||coalesce(cleanup_confirmed,'-')
+                         FROM activity WHERE id=?1),
+                        (SELECT state FROM vm_instances WHERE id=?2),
+                        (SELECT count(*) FROM linux_test_guest_attempt_v1)",
+                params![boot.request.activity, vm],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?)
+        })
+    };
+
+    // The refused Start settles cleanup unconfirmed: no release is recorded.
+    store.transact(|db| {
+        start_permit::require_unspent(db, a.scope.id, req.prep_operation, boot)?;
+        let status = crate::store::vm::settle_with_script(
+            db,
+            boot.request.activity,
+            now,
+            Completion::CleanupUnconfirmed,
+            None,
+            None,
+        )?;
+        assert_eq!(status, Status::Interrupted);
+        Ok(())
+    })?;
+    assert_eq!(
+        facts()?,
+        (1, 1, "3:0".into(), 3, 0),
+        "recovering, unreleased"
+    );
+    assert!(read().is_err(), "a pending permit proves nothing");
+
+    // Expiry claims the recovering VM and becomes its disposal owner.
+    let expiry = store.transact(|db| {
+        let claims = crate::store::vm::expiry_claims(db, expires)?;
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].vm, vm);
+        Ok(claims[0].activity_id)
+    })?;
+    let owner = Some(ReleaseOwner {
+        activity: expiry,
+        route: ReleaseRoute::Expiry,
+        boot: Some(boot),
+    });
+    assert_eq!(facts()?, (1, 1, "3:0".into(), 4, 0));
+    for _ in 0..2 {
+        assert!(
+            read().is_err(),
+            "a pending permit proves nothing, even with the Expiry owner"
+        );
+    }
+
+    // Expiry's release cancels the unused permission through the ledger's local cancellation.
+    let proof = cancelled_start(guest.cancel_before_reserve(&req.query.boot, &auth));
+    assert_eq!(proof.boot, boot);
+    for _ in 0..2 {
+        let released = read()?;
+        assert!(matches!(
+            released.worker,
+            WorkerRelease::CancelledBeforeReserve(found) if found == boot
+        ));
+        assert_eq!(released.owner, owner);
+    }
+    assert_eq!(
+        facts()?,
+        (3, 1, "3:0".into(), 4, 0),
+        "the run is still unreleased"
+    );
+    assert!(
+        guest.reserve(&req, &auth).is_err(),
+        "the delayed reservation loses"
+    );
+    assert_eq!(read()?.owner, owner);
+    assert_eq!(facts()?, (3, 1, "3:0".into(), 4, 0));
     Ok(())
 }
 
