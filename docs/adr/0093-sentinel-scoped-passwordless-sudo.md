@@ -447,9 +447,9 @@ it after the card has stopped everything, the writer socket and slice included:
 5. It unmounts the volume and repeats step 3. The loop devices, the golden volume and the
    network namespace stay as they were.
 
-A stop in steps 2 or 3 is a hold. Nothing of ours runs, but a process of the owner login can
-still write to the volume. The grant ends as after any failed card. Once that process has
-ended, `S6-10-stop-recovery`, which carries the same block, finishes the work with its own
+A stop in steps 1 to 3 is a hold. Nothing of ours runs, but the owner login may be able to
+write to the volume still. The grant ends as after any failed card. Once the cause has
+been removed, `S6-10-stop-recovery`, which carries the same block, finishes the work with its own
 approval. A hostile program can keep up this hold for as long as it runs. A finding in step 4
 also fails the card, with the volume already detached.
 
