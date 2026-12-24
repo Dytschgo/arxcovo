@@ -2158,8 +2158,8 @@ time is up, the Start can be left without a release proof and the service can fe
 **If it fences, stop the run: Step 6 ends here.**
 
 **In both limits, and if they overlap:** a fenced service accepts no new VM. VM tools
-that answer `unknown tool or arguments` are a sign of the fence. The
-Start's recorded state and the disk can be either way, so do not rely on them. Record
+that answer `unknown tool or arguments` are a sign of the fence. Do not assume how the
+Start was recorded or whether the disk was freed. Record
 the Start operation and the VM's state if the tools still report them, and whether the
 tools still answer. Keep the store and all remaining rows. Do not restart the service to
 clear the fence. Get a separately reviewed recovery plan.

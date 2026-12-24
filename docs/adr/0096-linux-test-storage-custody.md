@@ -167,9 +167,9 @@ release under its designated cleanup activity.
 > fix was tried, failed both independent reviews because it accepted more than a
 > refused Start, and was dropped.
 >
-> These limits can overlap, and one can hide another. In each of them the
-> Start's recorded state and the disk can end up either way, so neither may be
-> relied on. If one shows, the operator stops the run and keeps the evidence.
+> These limits can overlap, and one can hide another. The operator must not
+> assume how the Start was recorded or whether the disk was freed. If one shows,
+> the operator stops the run and keeps the evidence.
 >
 > 1. *The VM's lifetime ends while its refused Start is still being processed or
 >    recorded.* The service can fence and stop accepting new VMs. The projector

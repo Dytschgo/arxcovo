@@ -233,7 +233,7 @@ fence. If it fences, stop the run.
 
 - A fenced service accepts no new VM. VM tools that answer
   `unknown tool or arguments` are a sign of the fence.
-- The Start's recorded state and the disk can be either way. Do not rely on them.
+- Do not assume how the Start was recorded or whether the disk was freed.
 - Record the Start operation and the VM's state if the tools still report them,
   and whether the tools still answer.
 - Keep the store and all remaining rows. Do not restart the service to clear the
