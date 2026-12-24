@@ -248,9 +248,20 @@ fn any_moved_live_role_or_crossed_identity_refuses_the_observation() {
         grant
     ));
     assert!(refuses(Own { boot: [3; 16], ..o }, f, l, grant));
-    let mut moved = o;
-    moved.namespaces[2].1 += 1;
-    assert!(refuses(moved, f, l, grant));
+    // Each namespace on its own, by device and by inode, on either side.
+    for (at, name) in NAMESPACES.iter().enumerate() {
+        for substitute in [
+            |ns: &mut (u64, u64)| ns.0 += 1,
+            |ns: &mut (u64, u64)| ns.1 += 100,
+        ] {
+            let mut moved = o;
+            substitute(&mut moved.namespaces[at]);
+            assert!(refuses(moved, f, l, grant), "service {name}");
+            let mut registered = f;
+            substitute(&mut registered.namespaces[at]);
+            assert!(refuses(o, registered, l, grant), "registered {name}");
+        }
+    }
     assert!(
         matches!(
             observed_scope(&o, &f, (1_000, 1_000), (1, 1), l, &grant),

@@ -58,6 +58,13 @@ mod custody_edges;
 mod delivery;
 mod delivery_edges;
 mod drain_edges;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) mod joined;
 mod r2_edges;
 mod r3_edges;
 mod receipt_edges;
@@ -383,6 +390,8 @@ struct ControlledState {
     /// preimage (`staging::tracked_preparation`).
     tracked: bool,
     qualification_stage: Option<[u8; 32]>,
+    /// Applied to the staged preparation, which then disagrees with the live witnesses.
+    preparation_edit: Option<fn(&mut Preparation)>,
 }
 
 #[derive(Clone)]
@@ -442,6 +451,7 @@ impl ControlledEffects {
                 enrollment_binding_salt: 1,
                 tracked: false,
                 qualification_stage: None,
+                preparation_edit: None,
             })),
             counters: Arc::new(LiveCounters {
                 writable_media_version: AtomicU64::new(1),
@@ -821,9 +831,13 @@ impl InstalledTestEffects for ControlledEffects {
 
     fn preparation(&self) -> anyhow::Result<Option<Preparation>> {
         let st = self.state.lock().unwrap();
-        Ok(st
-            .tracked
-            .then(|| staging::tracked_preparation(&st.witnesses)))
+        Ok(st.tracked.then(|| {
+            let mut preparation = staging::tracked_preparation(&st.witnesses);
+            if let Some(edit) = st.preparation_edit {
+                edit(&mut preparation);
+            }
+            preparation
+        }))
     }
 
     fn qualification_stage(&self) -> Option<[u8; 32]> {
