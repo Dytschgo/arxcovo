@@ -13,7 +13,9 @@ use crate::service::{
     linux_test_installed::{
         clock::KernelClock,
         grants::RevokeAck,
-        peer::{AUTH_REPLY, Sender, registered::PhaseTwo},
+        peer::{
+            AUTH_REPLY, Sender, registered::PhaseTwo, use_time::tests::write_as_another_process,
+        },
         protocol::Scope,
         session::ActorSession,
     },
@@ -75,6 +77,8 @@ struct Fixture {
     registration: Arc<Mutex<Option<OwnedFd>>>,
     /// Runs inside each manager check with its count and cutoff, before it answers.
     on_revalidate: Option<OnRevalidate>,
+    /// The actor's grant read arrives in two fragments, the later one from another process.
+    split_request: Option<bool>,
 }
 
 struct FixturePair<'c>(std::borrow::Cow<'c, Fixture>);
@@ -350,7 +354,7 @@ type AfterGrant = Box<dyn FnOnce([&UnixStream; 3]) + Send>;
 /// then everything until the service closes the request lane.
 fn full_actor(
     socket: &Path,
-    auth_request: [u8; 33],
+    auth_request: ([u8; 33], Option<bool>),
     go: &mpsc::Receiver<()>,
     got: &mpsc::Sender<()>,
 ) -> Seen {
@@ -360,7 +364,7 @@ fn full_actor(
 /// As [`full_actor`], running `after` on its three lanes once the grant read is answered.
 fn actor_then(
     socket: &Path,
-    auth_request: [u8; 33],
+    (auth_request, split): ([u8; 33], Option<bool>),
     go: &mpsc::Receiver<()>,
     got: &mpsc::Sender<()>,
     after: AfterGrant,
@@ -379,7 +383,13 @@ fn actor_then(
     );
     go.recv().unwrap();
     // A closed channel may refuse the write; the actor then reads nothing.
-    let _ = authority.write_all(&auth_request);
+    let (first, rest) = auth_request.split_at(split.map_or(33, |_| 17));
+    let _ = authority.write_all(first);
+    if split == Some(true) {
+        write_as_another_process(&authority, rest);
+    } else {
+        let _ = authority.write_all(rest);
+    }
     let mut auth = Vec::new();
     let _ = (&authority)
         .take(u64::try_from(AUTH_REPLY).unwrap())
@@ -435,6 +445,7 @@ fn provisional_with(
     let path = socket(base);
     let (tx, rx) = mpsc::channel();
     let (go, wait) = mpsc::channel();
+    let auth_request = (auth_request, fixture.split_request);
     let actor = thread::spawn(move || full_actor(&path, auth_request, &wait, &tx));
     let refused = thread::scope(|scope| {
         route.accept_registered(
@@ -519,6 +530,33 @@ fn the_responder_serves_only_exact_grant_reads() {
         assert!(
             refused.contains("grant responder") && refused.contains("not an exact grant read"),
             "the worker's refusal is returned: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_grant_read_finished_by_another_process_gets_no_grant() {
+    if getuid().is_root() {
+        return;
+    }
+    for foreign in [false, true] {
+        let tmp = crate::service::application::tests::private_temp();
+        let fixture = Fixture {
+            split_request: Some(foreign),
+            ..Fixture::default()
+        };
+        let (seen, _, refused) = provisional_with(
+            tmp.path(),
+            grant_request(1),
+            &fixture,
+            &Arc::default(),
+            || {},
+        );
+        assert_eq!(seen.auth.len(), if foreign { 0 } else { AUTH_REPLY });
+        assert_eq!(
+            refused.contains("grant responder") && refused.contains("span sender"),
+            foreign,
+            "{refused}"
         );
     }
 }
@@ -930,7 +968,8 @@ fn open_pair<'c>(
     let path = socket(base);
     let (tx, rx) = mpsc::channel();
     let (go, wait) = mpsc::channel();
-    let lanes = thread::spawn(move || actor_then(&path, grant_request(1), &wait, &tx, after));
+    let lanes =
+        thread::spawn(move || actor_then(&path, (grant_request(1), None), &wait, &tx, after));
     let session = route
         .accept_registered(scope, Box::new(pair), &|| Ok(LIVE), &Arc::default(), Ok)
         .unwrap();

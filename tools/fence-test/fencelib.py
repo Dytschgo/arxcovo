@@ -156,6 +156,7 @@ INIT = '''#!/bin/busybox sh
 export PATH=/bin
 /bin/busybox mount -t proc p /proc
 /bin/busybox --install -s /bin
+mknod /dev/null c 1 3
 ok=1; for a in insmod ip nslookup nc sleep cat poweroff; do [ -x /bin/$a ] || ok=; done; [ "$ok" ] && echo ARX-STAGE-applets
 insmod /m/failover.ko && insmod /m/net_failover.ko && insmod /m/virtio_net.ko && echo ARX-STAGE-drivers
 ip link set lo up && ip link set eth0 up && ip addr add 10.0.2.15/24 dev eth0 && ip route add default via 10.0.2.2 && echo ARX-STAGE-network

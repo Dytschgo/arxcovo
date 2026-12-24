@@ -28,6 +28,9 @@ use std::{
     thread,
 };
 
+mod admission;
+mod lock_order;
+mod normal_entry;
 mod reopen;
 mod writer_pin;
 
@@ -94,6 +97,38 @@ impl Media {
     }
 }
 
+/// Where the second tracked launch of one run, the turnover, loses its bind.
+enum BindFault {
+    /// After the epoch commit and before delivery, with the new helper alive or gone.
+    Undelivered {
+        alive: bool,
+    },
+    ReplyLost,
+}
+
+type OnEffect = Arc<dyn Fn(&Effect) + Send + Sync>;
+type AfterSweep = Box<dyn Fn(&mut Option<FenceProof>) -> Result<()>>;
+
+#[derive(Default)]
+struct Hooks {
+    /// Set to require that no manager call and no helper effect runs inside one
+    /// of this store's transactions.
+    outside: Option<Arc<VmStore>>,
+    on_admission: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Sees every helper effect before it runs.
+    on_effect: Option<OnEffect>,
+    /// Runs between a completed sweep and its reply, and may change the proof.
+    after_sweep: Option<AfterSweep>,
+    /// The next tracked launch is answered `NotSubmitted`, as the root side answers one
+    /// whose resource reconciliation is incomplete.
+    unswept: Cell<bool>,
+    turnover: Cell<Option<BindFault>>,
+    /// The responder of this tracked launch dies after submission, unanswered.
+    unanswered: Cell<Option<usize>>,
+    /// A started helper that no custody session drained.
+    survivor: RefCell<Option<(Id, fixture::Writer)>>,
+}
+
 struct ProbeManager {
     assignment: Assignment,
     pins: ProbePins,
@@ -102,8 +137,30 @@ struct ProbeManager {
     media: Arc<Mutex<Media>>,
     before_confirmation: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     before_unassigned_start: Option<Box<dyn Fn() -> Result<()>>>,
+    hooks: Hooks,
     starts: Cell<u8>,
     sweeps: RefCell<Vec<Sweep>>,
+}
+
+fn require_outside(store: Option<&Arc<VmStore>>, step: &str) {
+    if let Some(store) = store {
+        assert!(
+            store.try_live_connection().is_ok(),
+            "{step} runs inside a store transaction"
+        );
+    }
+}
+
+impl ProbeManager {
+    fn leave_running(&self, helper: Id) {
+        let writer = self.pending.take().unwrap();
+        assert!(
+            self.hooks
+                .survivor
+                .replace(Some((helper, writer)))
+                .is_none()
+        );
+    }
 }
 
 impl SessionManager for ProbeManager {
@@ -121,6 +178,7 @@ impl SessionManager for ProbeManager {
         activation: Option<Activation>,
         _: Instant,
     ) -> Result<WriterLink> {
+        require_outside(self.hooks.outside.as_ref(), "helper launch");
         ensure!(self.worker.borrow().is_none(), UNCONFIRMED);
         if target.allocation.is_none()
             && let Some(check) = &self.before_unassigned_start
@@ -153,13 +211,33 @@ impl SessionManager for ProbeManager {
         by: Instant,
     ) -> Result<Option<(WriterLink, Option<FenceProof>)>> {
         self.sweeps.borrow_mut().push(sweep);
+        if self.hooks.unswept.take() {
+            return Ok(None);
+        }
+        // A sweep ends the helpers its evidence names, and no other one.
+        let named = [
+            sweep.last_started,
+            sweep.predecessor.map(|writer| writer.helper),
+        ];
+        self.hooks
+            .survivor
+            .borrow_mut()
+            .take_if(|(helper, _)| named.contains(&Some(*helper)));
         let link = self.start(target, activation, by)?;
-        let proof = sweep.predecessor.map(|predecessor| FenceProof {
+        if self.hooks.unanswered.get() == Some(self.sweeps.borrow().len()) {
+            self.hooks.unanswered.take();
+            self.leave_running(link.invocation());
+            return Err(UNCONFIRMED.into());
+        }
+        let mut proof = sweep.predecessor.map(|predecessor| FenceProof {
             predecessor,
             challenge: start.challenge,
             supervisor: start.supervisor,
             helper: link.invocation(),
         });
+        if let Some(change) = &self.hooks.after_sweep {
+            change(&mut proof)?;
+        }
         Ok(Some((link, proof)))
     }
 
@@ -170,6 +248,7 @@ impl SessionManager for ProbeManager {
         active: Activation,
         _: Instant,
     ) -> Result<Option<GrantCandidate>> {
+        require_outside(self.hooks.outside.as_ref(), "grant observation");
         let mut assignment = self.assignment;
         assignment.allocation = target.allocation;
         let mut grant = candidate(assignment, 92, active.generation);
@@ -180,6 +259,17 @@ impl SessionManager for ProbeManager {
     }
 
     fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()> {
+        require_outside(self.hooks.outside.as_ref(), "helper activation");
+        let turnover = self.sweeps.borrow().len() == 2;
+        let fault = turnover.then(|| self.hooks.turnover.take()).flatten();
+        if let Some(BindFault::Undelivered { alive }) = fault {
+            if alive {
+                self.leave_running(link.invocation());
+            } else {
+                self.pending.take();
+            }
+            return Err(UNCONFIRMED.into());
+        }
         let writer = self.pending.take().unwrap().with_activation(active);
         let authority = active.cleanup.map(|cleanup| cleanup.owner);
         if let Some(owner) = authority {
@@ -187,9 +277,15 @@ impl SessionManager for ProbeManager {
         }
         let media = self.media.clone();
         let before_confirmation = self.before_confirmation.clone();
+        let (outside, on_admission) = (self.hooks.outside.clone(), self.hooks.on_admission.clone());
+        let on_effect = self.hooks.on_effect.clone();
         self.worker.replace(Some(thread::spawn(move || {
             let mut disconnected = false;
             let result = writer.serve_interruptible(by, |work, _, _| {
+                require_outside(outside.as_ref(), "helper effect");
+                if let Some(seen) = &on_effect {
+                    seen(&work.effect);
+                }
                 let mut media = media.lock().unwrap();
                 assert_eq!(
                     media.check_owner(&work.effect, work.owner, authority),
@@ -209,7 +305,12 @@ impl SessionManager for ProbeManager {
                 let reply = match work.effect {
                     Effect::InspectProbe {
                         check: ProbeCheck::Admission { .. },
-                    } => Reply::Complete,
+                    } => {
+                        if let Some(admission) = &on_admission {
+                            admission();
+                        }
+                        Reply::Complete
+                    }
                     Effect::InspectProbe { .. } | Effect::InspectFlat => Reply::Flat {
                         object: media.named.then_some(object),
                         live_objects: u64::from(media.staged || media.named),
@@ -276,10 +377,13 @@ impl SessionManager for ProbeManager {
                 result
             }
         })));
-        fixture::connect(link, active, by)
+        fixture::connect(link, active, by)?;
+        ensure!(fault.is_none(), UNCONFIRMED);
+        Ok(())
     }
 
     fn drain(&self, link: WriterLink, _: Instant) -> Result<()> {
+        require_outside(self.hooks.outside.as_ref(), "helper drain");
         drop(link);
         self.pending.take();
         if let Some(thread) = self.worker.take() {
@@ -319,12 +423,27 @@ fn probe_manager(fixture: &Fixture) -> ProbeManager {
         media: Arc::default(),
         before_confirmation: None,
         before_unassigned_start: None,
+        hooks: Hooks::default(),
         starts: Cell::default(),
         sweeps: RefCell::default(),
     }
 }
 
 const PREPARATION: Id = [62; 16];
+
+fn probe_request(id: Id) -> Preparation {
+    Preparation {
+        nonce: [id[0] - 1; 32],
+        transaction_id: id,
+        deployment_id: [63; 16],
+        release_digest: [64; 32],
+        candidate_digest: [65; 32],
+        invocation_id: [0; 16],
+        boot_id: [0; 16],
+        deadline_utc_ms: 0,
+        deadline_monotonic_ms: 0,
+    }
+}
 
 /// The complete owner every cleanup request must carry: the pinned staging
 /// cleanup activity recorded on this qualification's VM.
@@ -357,6 +476,27 @@ fn live_probe(
     installed: &InstalledScope,
     golden: CatalogBinding,
 ) -> Result<Session> {
+    let request = probe_request(PREPARATION);
+    live_probe_with(
+        fixture,
+        manager,
+        store,
+        installed,
+        (golden, request),
+        |_, _, _| {},
+    )
+}
+
+/// `reserved` sees the release gate and selection the live reservation uses, and may change
+/// the request before the custody takes it.
+fn live_probe_with(
+    fixture: &Fixture,
+    manager: &ProbeManager,
+    store: &VmStore,
+    installed: &InstalledScope,
+    (golden, request): (CatalogBinding, Preparation),
+    reserved: impl FnOnce(&Arc<ReleaseGate>, &Arc<InstalledLinuxSelection>, &mut QualificationRequest),
+) -> Result<Session> {
     let assignment = manager.assignment;
     let clock = PairedClock::open(Box::new(KernelClock))?;
     GuestLedger::open_private(store).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
@@ -379,42 +519,36 @@ fn live_probe(
     let selection = Arc::new(InstalledLinuxSelection::default());
     let now = clock.sample()?.release();
     let p = Preparation {
-        nonce: [61; 32],
-        transaction_id: PREPARATION,
-        deployment_id: [63; 16],
-        release_digest: [64; 32],
-        candidate_digest: [65; 32],
         invocation_id: assignment.enrollment.invocation,
         boot_id: assignment.enrollment.boot,
         deadline_utc_ms: i64::try_from(now.utc_ms + 20_000)?,
         deadline_monotonic_ms: i64::try_from(now.monotonic_ms + 20_000)?,
+        ..request
     };
     let intake = selection.read().authenticate(None, "")?;
     let run = gate.reserve_preparation(&selection, p, [66; 32], intake.incarnation(), now)?;
     let _lifetime = run.lifetime();
-    let result = custody.qualify_probe(
-        &mut session,
-        QualificationRequest {
-            run,
-            golden,
-            recipe: [0x33; 32],
-            resources: Resources {
-                vcpus: 2,
-                guest_ram: 2 << 30,
-                overhead_ram: 1 << 30,
-            },
-            host: HostObservation {
-                owner_idle: Some(true),
-                logical_cpus: Some(16),
-                available_ram: Some(64 << 30),
-                capacity: Some(Capacity {
-                    free_bytes: 100 << 30,
-                    managed_bytes: 64 << 30,
-                }),
-            },
+    let mut request = QualificationRequest {
+        run,
+        golden,
+        recipe: [0x33; 32],
+        resources: Resources {
+            vcpus: 2,
+            guest_ram: 2 << 30,
+            overhead_ram: 1 << 30,
         },
-        by,
-    );
+        host: HostObservation {
+            owner_idle: Some(true),
+            logical_cpus: Some(16),
+            available_ram: Some(64 << 30),
+            capacity: Some(Capacity {
+                free_bytes: 100 << 30,
+                managed_bytes: 64 << 30,
+            }),
+        },
+    };
+    reserved(&gate, &selection, &mut request);
+    let result = custody.qualify_probe(&mut session, request, by);
     custody.slot.retire(|link| manager.drain(link, by))?;
     result?;
     Ok(session)
@@ -626,6 +760,7 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
                     })
                 }
             })),
+            hooks: Hooks::default(),
             starts: Cell::default(),
             sweeps: RefCell::default(),
         };

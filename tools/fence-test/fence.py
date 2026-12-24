@@ -543,11 +543,13 @@ def launch_checks(q, c, ctx):
     c['module_pre'] = slirp_ok(q.p.pid, ctx) is True
 
 
-def preflight(ctx, res, ledger):
-    """Everything the run depends on, before any DNS change. Each failure has one fixed reason."""
-    def need(ok, why):
-        if not ok:
-            raise F.Refused('preflight: ' + why)
+def need(ok, why):
+    if not ok:
+        raise F.Refused('preflight: ' + why)
+
+
+def resolver_adapter():
+    """(DNS servers, R0, this runner's address towards R0, pktmon ids of the adapter that route leaves by)."""
     orig, own = dns_servers(), set(ps('(Get-NetIPAddress -AddressFamily IPv4).IPAddress').split())
     need(orig and F.remote_resolver(orig[0], own), 'the first resolver is not a remote IPv4 address')
     r0 = str(ipaddress.IPv4Address(orig[0]))
@@ -560,6 +562,12 @@ def preflight(ctx, res, ledger):
     need(mac, 'the resolver route does not leave an up adapter from its source address')
     comps = F.pktmon_adapters(pktmon_ok('preflight: pktmon list failed', 'list'), mac)
     need(comps, 'pktmon does not list the route adapter')
+    return orig, r0, h, comps
+
+
+def preflight(ctx, res, ledger):
+    """Everything the run depends on, before any DNS change. Each failure has one fixed reason."""
+    orig, r0, h, comps = resolver_adapter()
     for ip, port, kind in [(x, 53, k) for x in (h, '127.0.0.53', '127.0.0.54') for k in (socket.SOCK_DGRAM, socket.SOCK_STREAM)] + [
             ('127.0.0.1', F.LEASE, socket.SOCK_STREAM)]:
         with socket.socket(socket.AF_INET, kind) as s:

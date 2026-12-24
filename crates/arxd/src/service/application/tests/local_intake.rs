@@ -59,7 +59,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(raw: &mut BufReader<S>, id: 
     result
 }
 
-mod installed_vm;
+pub(crate) mod installed_vm;
 mod linux_owner;
 #[cfg(target_os = "linux")]
 mod linux_test_selection;

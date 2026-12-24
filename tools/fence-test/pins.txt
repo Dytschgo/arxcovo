@@ -1,5 +1,6 @@
 # SHA-256, file name, optional URL (default https://repo.msys2.org/mingw/ucrt64/<name>). Generated 2026-12-23
-# from the ucrt64 sync DB: the DLL import closure of qemu-system-x86_64.exe 11.1.3-2, with libslirp and glib2 at the shipped pins.
+# from the ucrt64 sync DB: the DLL import closure of qemu-system-x86_64.exe 11.1.3-2, with libslirp and glib2 at the shipped pins,
+# plus sdl3 (added 2026-12-24), which SDL2.dll from sdl2-compat loads at run time and no import table shows.
 f8aa8ee0ca76747e84168a4a90edd8ff5d0e8051ea978d60468914c340986772 mingw-w64-ucrt-x86_64-qemu-11.1.3-2-any.pkg.tar.zst
 0fcdc93058a9b937e4f4faa0d6b03aa901c2ef568f5bb68ed88bd9c05a7a33f7 mingw-w64-ucrt-x86_64-aom-3.15.3-1-any.pkg.tar.zst
 8f4ff29e1289e50c39a3bc68e4419634ab67f96d17d45a8870b86c4e6e69a3df mingw-w64-ucrt-x86_64-atk-2.62.2-1-any.pkg.tar.zst
@@ -79,6 +80,7 @@ f333a8207fbec0178e34d6293e412015c7450e3e73dfa1627279cd922f5d622f mingw-w64-ucrt-
 00a03a734f96f66405ad79bae2ffb1c5cf2b050ef90a4ffa508ddbfdb64c0fb1 mingw-w64-ucrt-x86_64-rav1e-0.8.1-1-any.pkg.tar.zst
 680a43d259d4415856ea6798104d3da511038d34ff52dfafb09119882a4927f0 mingw-w64-ucrt-x86_64-sdl2-compat-2.32.76-1-any.pkg.tar.zst
 a1f0fef885b8b30c45796e1cfcfe77ba6778e33b32cbf082bcc41378977c11b1 mingw-w64-ucrt-x86_64-sdl2-image-2.8.12-3-any.pkg.tar.zst
+88f52d2cee6fd5aaa91a3389ba974e0fe089005d5f8bd36867997ca59f1cfa81 mingw-w64-ucrt-x86_64-sdl3-3.4.22-1-any.pkg.tar.zst
 a4037212ff1e8a4c12af0b7b5443d3abb46ca7e30849a45160db90add74b54c8 mingw-w64-ucrt-x86_64-snappy-1.3.1-1-any.pkg.tar.zst
 35aa202c5862c24fbbbcfe6b824b2fe68790f0b730397189fea2eddcbf11cb0e mingw-w64-ucrt-x86_64-spice-0.16.0-7-any.pkg.tar.zst
 ee06ad6b0d5bd4539ed7404fb2adb307e8323e50cb2387d33bb394268945335d mingw-w64-ucrt-x86_64-svt-av1-4.3.1-1-any.pkg.tar.zst
