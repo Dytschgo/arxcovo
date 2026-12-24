@@ -290,7 +290,9 @@ class Pins(unittest.TestCase):
 
     def test_shipped_pins_parse(self):
         pins = F.parse_pins(self.TEXT)
-        self.assertEqual(len(pins), 89)
+        self.assertEqual(len(pins), 90)
+        names = ' '.join(n for _, n, _ in pins)  # SDL2.dll loads SDL3.dll at run time, so no import table shows it
+        self.assertTrue('-sdl2-compat-' in names and '-sdl3-' in names)
         self.assertIn(F.QEMU_PKG, [(n, s) for s, n, _ in pins])
 
     def test_bad_pins_refused(self):
