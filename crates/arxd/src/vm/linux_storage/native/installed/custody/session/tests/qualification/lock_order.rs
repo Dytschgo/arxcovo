@@ -106,7 +106,7 @@ fn reservation_waits_for_the_store_while_the_release_lock_stays_free() -> Result
             &store,
             &setup.scope,
             (golden, probe_request(PREPARATION)),
-            |gate, selection| {
+            |gate, selection, _| {
                 share.send((gate.clone(), selection.clone())).unwrap();
             },
         );
