@@ -357,6 +357,12 @@ class RenderTests(unittest.TestCase):
             self.assertLess(remove, root.index(later), later)
         self.assertEqual(self.revoke.count(shared.framed("log_capacity")), 1)
 
+    def test_nothing_is_archived_while_the_runner_of_an_earlier_grant_is_there(self):
+        text = self.install
+        self.assertIn('for path in "$LIBEXEC" ', text)
+        self.assertLess(text.index('echo "refuse preconditions=$refusals"; exit 70'),
+                        text.index('\narchive_prior_evidence "$STATE"'))
+
     def test_approval_text_is_generated_from_the_plan(self):
         for shape in schema.SHAPES:
             plan_bytes = encode(make_plan(shape=shape))
@@ -1117,17 +1123,25 @@ class ArchivePriorEvidenceTests(unittest.TestCase):
         self.assertEqual(len(self.published()), 2)
         self.assertEqual((dest / "state/state.json").read_bytes(), originals["state/state.json"])
 
-    def test_refuses_while_a_grant_or_card_is_live(self):
-        self.retained()
+    def test_refuses_while_a_grant_is_there(self):
+        originals = self.retained()
         self.grant.write_text("grant\n")
         self.assertEqual(self.archive_once()[0], 70)
-        self.grant.unlink()
-        (self.state / "state.json").write_text('{"in_flight":{"card_id":"S6-07"}}\n')
-        rc, out = self.archive_once()
-        self.assertEqual(rc, 70)
-        self.assertIn("refuse prior_card_in_flight", out)
-        self.assertTrue((self.state / "state.json").exists())
-        self.assertFalse(self.archive.exists())
+        self.assert_untouched(originals)
+
+    def test_a_damaged_or_stale_record_is_archived_as_it_is(self):
+        """That no card can run is known from absent:$LIBEXEC, see the runner's
+        test_the_runner_stays_until_no_card_can_run."""
+        for record in (b"", b"{", b'{"in_flight":{"card_id":"S6-07"}}\n'):
+            with self.subTest(record=record):
+                self.tearDown()
+                self.setUp()
+                self.retained()
+                (self.state / "state.json").write_bytes(record)
+                rc, out = self.archive_once()
+                self.assertEqual(rc, 0, out)
+                (dest,) = self.published()
+                self.assertEqual((dest / "state/state.json").read_bytes(), record)
 
     def test_refuses_nested_symlinks_and_special_files(self):
         for name, plant in (("nested_link", lambda: os.symlink("/etc/passwd", self.state / "output" / "x")),

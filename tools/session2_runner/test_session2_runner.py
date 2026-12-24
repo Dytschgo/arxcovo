@@ -1734,6 +1734,28 @@ class FakeRunnerTests(unittest.TestCase):
                 self.assertEqual(self.audit()[-1]["settle_error"], {
                     "survivor": "card_survives_kill", "record": "in_flight_record"}[name])
 
+    def test_the_runner_stays_until_no_card_can_run(self):
+        """The next install archives any record, readable or not. It relies on this alone:
+        the runner's directory is gone only when no card can run any more."""
+        for alive in (True, False):
+            for damage in (False, True):
+                for verb in ("next", "revoke", "timer_expire", "boot_cleanup"):
+                    with self.subTest(alive=alive, damage=damage, verb=verb):
+                        self.setUp()
+                        handle = self.start_in_flight(700, {
+                            "runtime": None if alive else 0, "ignore_term": True, "ignore_kill": True})
+                        if damage:
+                            self.ops.state_bytes = b"{"
+                        if verb == "boot_cleanup":  # the kernel took the card with it
+                            self.ops.handles.clear()
+                        getattr(self.runner, f"cmd_{verb}")()
+                        known_dead = verb == "boot_cleanup" or not (alive or damage)
+                        self.assertEqual(handle.alive(), alive)
+                        self.assertEqual(self.runner.libexec_dir in self.ops.paths, not known_dead)
+                        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+                        if damage:
+                            self.assertEqual(self.ops.state_bytes, b"{", "the record is evidence")
+
     def test_a_card_in_flight_is_settled_whatever_the_status_says(self):
         for status in runner.STATUSES:
             self.setUp()

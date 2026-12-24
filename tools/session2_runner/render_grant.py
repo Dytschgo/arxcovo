@@ -263,7 +263,7 @@ preconditions() {
     if absent "$path"; then
       echo "pass absent:$path"
     else
-      echo "unknown prior_evidence:$path (archived at install when no grant and no card in flight)"
+      echo "unknown prior_evidence:$path (archived at install)"
     fi
   done
   if [ -r /etc/sudoers.d ] && [ -x /etc/sudoers.d ]; then
@@ -321,9 +321,12 @@ applies() {
 # directory, verify the copy, publish it with one rename, and only then remove
 # the originals. An interruption before the rename leaves the originals intact
 # and only a hidden .staging-* directory, which is never treated as an archive.
-# Never overwrites. Refuses while a grant or card is live, and on any symlink
+# Never overwrites. Refuses while a grant is there, and on any symlink
 # or unexpected file type anywhere in either tree. Every STATE entry must be
 # UID:GID; LOGDIR entries may instead carry LOG_GID (the cards log group).
+# What the record says does not matter: it may be damaged. That no card can run is
+# known from the precondition absent:$LIBEXEC. The runner's directory stays until
+# every card is settled or the host has restarted.
 #   archive_prior_evidence STATE LOGDIR ARCHIVE_ROOT GRANT UID GID LOG_GID
 archive_prior_evidence() {
   local state=$1 logdir=$2 root=$3 grant=$4 uid=$5 gid=$6 loggid=$7 src bad stage dest tree group
@@ -343,10 +346,6 @@ archive_prior_evidence() {
       -o \( ! -gid "$gid" ! -gid "$group" \) \) -print -quit) || bad=unreadable
     if [ -n "$bad" ]; then echo "refuse prior_evidence_custody:$src"; return 70; fi
   done
-  if [ -e "$state/state.json" ] && ! grep -q -F '"in_flight":null' "$state/state.json"; then
-    echo "refuse prior_card_in_flight"
-    return 70
-  fi
   if absent "$root"; then mkdir -m 0700 -- "$root" || { echo "refuse archive_root_create"; return 70; }; fi
   if [ ! -d "$root" ] || [ -L "$root" ] || [ "$(stat -c '%u:%g %a' -- "$root")" != "$uid:$gid 700" ]; then
     echo "refuse archive_root_custody"
