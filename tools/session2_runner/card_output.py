@@ -1,10 +1,6 @@
 #!/usr/bin/python3
 """Consumer side of the Session 2 card output copy. Runs without root.
 
-PROPOSED, NOT APPROVED: the ADR 0093 amendment change that lets `next` copy a
-card's log to its standard output is the owner's decision and has not been
-made. See README.md, "Card output copy".
-
 `next` (session2_runner.py, root) writes, after the card, one frame:
 
     session2-output-begin card=.. log=.. result=.. status=.. log_bytes=.. copied=.. sha256=..
@@ -27,8 +23,6 @@ effort: a closed stderr changes neither the cleanup nor the exit status. The
 one rule for the consumer is the exit status: a value is usable only when it
 is 0. An interrupted run (a signal, a kill) does not exit 0, but it can leave
 its temporary file `OUT.partial.<pid>` and an OUT, old or new, behind.
-
-Everything here is **unverified on real hardware**.
 """
 
 import hashlib
