@@ -1,3 +1,83 @@
+## Docs Batch 85 — main `76b0464fb` (2026-12-24)
+
+**The Step 6 build is frozen again, and its four planned hosted runs passed. The guest trace did not pass, so Step 5 is unsigned and `S6-04` stays on hold.** The freeze commit is `aa3f69ebaa19139bed0c127d379b6861a4f2d732`, with `HEAD:crates` `a2dadf8efd3072f38a513b4f8ef1b8dcd3d0b136`. The last merged PR is [#1116](https://github.com/Dytschgo/arxcovo/pull/1116), `76b0464fbd72b2cef7c85fd89e4dc2ba8cadbc13`; it leaves the freeze commit in force. `main` CI [51501827740](https://github.com/Dytschgo/arxcovo/actions/runs/51501827740) and Ratchet [51501827730](https://github.com/Dytschgo/arxcovo/actions/runs/51501827730) are green.
+
+### Owner decisions (Dylan)
+
+- **2026-12-23, Step 6:** freeze a new build. ADR 0096 is extended for one narrow case only: a Start refused before reservation. Broader recovery is approved in principle for after Step 6, with its own ADR change and security review.
+- **2026-12-23, #1114 and #1116:** accept the named known limits, and nothing beyond them. 2026-12-24: simplify the #1114 text.
+- **2026-12-23, Windows DNS (Gap 2):** a change of host DNS alone may stop voiding a finished qualification, in a later Windows build. A source review and a controlled fence test must pass first.
+- **2026-12-24, routing:** new delegates use Claude `claude-opus-5-6`. Where another model family is needed, use Gemini `gemini-4-neon` or Grok. No new Codex delegates.
+- **2026-12-24:** keep working and ask only when needed. This approves no root step.
+
+Babysitter decision, under delegation: a separate allowance of one planned run each of Proof 1, 2, 3 and the release package on the new freeze commit. All four are used.
+
+### Merged
+
+| PR | Merge | Content | Builder | Review |
+| --- | --- | --- | --- | --- |
+| [#1109](https://github.com/Dytschgo/arxcovo/pull/1109) | `cecd7bd18` | Clock-origin resampling | Claude `claude-opus-5-5` | Codex `gpt-6.2-sol`: PASS |
+| [#1115](https://github.com/Dytschgo/arxcovo/pull/1115) | `a7f6760ba` | Real time limit for probe children that must succeed | Coordinator | Codex `gpt-6.2-sol`: FAIL on the description, then PASS |
+| [#1101](https://github.com/Dytschgo/arxcovo/pull/1101) | `91640ce06` | Persist Linux TEST release withdrawals | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5`: PASS; Codex `gpt-6.3-astra` delta: PASS |
+| [#1111](https://github.com/Dytschgo/arxcovo/pull/1111) | `c5235045d` | Prompt retry of a contended script receipt | Claude `claude-opus-5-5` | Codex `gpt-6.3-astra`: PASS |
+| [#1108](https://github.com/Dytschgo/arxcovo/pull/1108) | `578e453bd` | R6 store-only shutdown fixture race | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5`: PASS |
+| [#1110](https://github.com/Dytschgo/arxcovo/pull/1110) | `4cc59c048` | C11 founder admission order in a test | Claude `claude-opus-5-5` | Codex `gpt-6.3-astra`: PASS |
+| [#1102](https://github.com/Dytschgo/arxcovo/pull/1102) | `52fa74c22` | Two test modules split out | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5`: PASS |
+| [#1105](https://github.com/Dytschgo/arxcovo/pull/1105) | `f6f9a1487` | Fewer `unsafe` blocks in Windows fixtures | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5`: PASS |
+| [#1106](https://github.com/Dytschgo/arxcovo/pull/1106) | `b577bf042` | Fewer `unsafe` blocks in Unix fixtures | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5`: PASS |
+| [#1107](https://github.com/Dytschgo/arxcovo/pull/1107) | `7dbfe7c41` | Unix backup custody tests | Claude `claude-opus-5-5` | Codex `gpt-6.2-sol`: PASS |
+| [#1103](https://github.com/Dytschgo/arxcovo/pull/1103) | `e82aa0b63` | `arxd` benchmark harness | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5`: FAIL, then PASS |
+| [#1114](https://github.com/Dytschgo/arxcovo/pull/1114) | `0f888f5c9` | Local cancellation of an unused Start permit | Claude Opus | Several FAIL rounds; final head: code PASS (Claude `claude-opus-5-6`), security PASS (Gemini `gemini-4-neon`). Four accepted limits |
+| [#1118](https://github.com/Dytschgo/arxcovo/pull/1118) | `8fc493d1c` | Proof 2 pins after #1114 | Coordinator | Claude `claude-opus-5-6`: PASS |
+| [#1119](https://github.com/Dytschgo/arxcovo/pull/1119) | `aa3f69eba` | Record of unconfirmed frozen-file changes | Coordinator | Gemini `gemini-4-neon`: FAIL, then PASS |
+| [#1116](https://github.com/Dytschgo/arxcovo/pull/1116) | `76b0464fb` | QEMU DNS fence experiment | Claude Opus | Codex `gpt-6.3-astra`: FAIL on one point, which the owner accepted; Gemini `gemini-4-neon` full review: PASS |
+
+### Step 5 on `aa3f69eba`
+
+| Run | Result |
+| --- | --- |
+| Proof 1 | **PASS** [51496547274](https://github.com/Dytschgo/arxcovo/actions/runs/51496547274) |
+| Proof 2 | **PASS** [51496539028](https://github.com/Dytschgo/arxcovo/actions/runs/51496539028), 661 s of the 780 s limit |
+| Proof 3 | **PASS** [51496542806](https://github.com/Dytschgo/arxcovo/actions/runs/51496542806) |
+| Release package | **PASS** [51496551620](https://github.com/Dytschgo/arxcovo/actions/runs/51496551620) |
+
+| Release file | SHA-256 |
+| --- | --- |
+| `arxd` | `db6b2c54b5e3dec29e187915fabd08c6ca274514017174d88580721dfaa55fd5` |
+| `arxcovo-b1` | `10fb26f7188f751de6365ba16c31e73bac0abf2cd35213c1de292455e2253bf9` |
+| `arx-lookup` | `11edd60ea89f8bb97f820b89f4ee418f48ef72979aca634e66a43e3145d28c8f` |
+| `release.sha256` | `1b457566cc1139b9d0a6f8ff9e65c87db5d550e86aacb212466ccaad83f99d29` |
+
+- **Proof 3 did not test the shipped files.** It built its own: `arxd` `c4941593…`, `arxcovo-b1` `be4cb5b4…`, `arx-lookup` `1f459fd0…`. Builds are not byte-reproducible. Two release builds of `arxd`, from `8fc493d1c` and `aa3f69eba`, differed only in `.symtab` and `.strtab`.
+- **The first freeze candidate, `8fc493d1c`, failed and stays on record.** Proof 2 [51489524614](https://github.com/Dytschgo/arxcovo/actions/runs/51489524614) hit `B transport deadline`; the reason for the slow run is unproven. The rerun [51491724350](https://github.com/Dytschgo/arxcovo/actions/runs/51491724350) was refused at admission, because the plan allows one dispatch per commit. That used the third of three auto-continue runs. The pin measurement for the next candidate is run `51492462482` ([#1120](https://github.com/Dytschgo/arxcovo/pull/1120), closed unmerged).
+- **Reviews of `crates` `a2dadf8e`:** whole path PASS (Claude `claude-opus-5-6`) and security PASS (Gemini `gemini-4-neon`). The difference from `8fc493d1c` also passed a separate check (Claude `claude-opus-5-6`).
+- **Guest trace, 2026-12-24 03:57Z to 04:08Z: REFUSED** with `unapproved capset`, on the approved manifest `460541db150ec5191a84d477c41c7fe1f09adab5185a947310eda6c77aa744b7`. The storage start inside the guest missed its 5 s deadline by 3 ms, so B1 never started. The host was heavily loaded by unrelated work, which is the likely cause but is not proven. The run recorded 670,074 events before it ended, so it gives no margin to `EVENT_LIMIT` (1,048,576, unchanged). No record was published. `N-record` and the negatives did not run.
+
+### Session 2 cards
+
+Two independent audits (Claude `claude-opus-5-6`) of the drafts **failed**: first with seven blockers, then with five. The author is on fix round 2 of 3. No card has run. Two findings matter beyond the cards:
+
+- After the new `arxd` first starts at `S6-10`, the legacy release cannot open its database again: the schema moves from 5 to 6. The rows are carried over. The runbook still says this is "not established" and plans no backup.
+- The plan is estimated at 114 to 214 of the 240 minutes, unmeasured, with no planned pause.
+
+[#1117](https://github.com/Dytschgo/arxcovo/pull/1117), which copies each card's log to the owner, is a reviewed draft. Its ADR 0093 change waits for Dylan.
+
+### Windows DNS fence experiment
+
+The one approved run, [51501863338](https://github.com/Dytschgo/arxcovo/actions/runs/51501863338), was **INCONCLUSIVE**. It stopped before the first of 21 boots and changed no DNS setting. It is no evidence about a leak. Cause, reproduced locally: the pinned package list lacks SDL3, which QEMU's `SDL2.dll` loads at run time. The repository variable that enables the workflow is removed. Another run needs a new owner decision.
+
+### Benchmark and Ratchet
+
+- The `arxd` benchmark is still **invalid**: the host was too busy. There is no performance baseline.
+- Two [ROADMAP](ROADMAP.md#known-issues--later-release) entries, the slow clock sample and the late script receipt, are now closed.
+
+### Blockers and next steps
+
+- **Waiting for an answer:** a second guest-trace attempt, on a quiet host.
+- **Waiting for Dylan, in one bundle once the cards pass:** the frozen-file confirmation in [ADR 0101](adr/0101-limited-root-service-handshake.md), #1117, the root approvals, no return to the legacy release after `S6-10`, and the DNS fence rerun.
+- Then: trace, Step 5 record, final card audit and a cross-model card review. Everything past `S6-03c` is **unverified on real hardware**.
+- Check the weekly mutation run on 2026-12-28.
+
 ## Docs Batch 84 — main `58d20a4fc` (2026-12-23)
 
 **Ratchet round 7 ran while Sentinel waited for its disk passphrase. Step 6 now has an open owner decision before `S6-04`.** The last merged PR is [#1112](https://github.com/Dytschgo/arxcovo/pull/1112), `58d20a4fccf5b23ef434e878bfca4bab8c84d592`. `HEAD:crates` is still `acad53de1ac3430740f0e07bc72bed073991bf77`, the Round 6 frozen tree.
