@@ -376,7 +376,7 @@ def test_grant(work):
     # What else the login may do. The first is the one passwordless rule the target may have.
     status = f"(root:root) CWD=/ NOPASSWD: NOSETENV: sha256:{'d4' * 32} {render.ARXD_STATUS_COMMAND}"
     more = Path("/etc/sudoers.d/20-arx-root-test")
-    grant = Grant(work, "other rules")
+    grant = Grant(work, "rules")
     for rule in ("ALL=(root) NOPASSWD: /usr/bin/id",
                  f"ALL={status.replace('sha256', '/usr/bin/id, sha256')}"):
         more.write_text(f"{LOGIN} {rule}\n")
