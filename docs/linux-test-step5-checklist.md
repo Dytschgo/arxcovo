@@ -224,22 +224,24 @@ in-process fixtures, so the real helpers, KVM and Sentinel paths remain
   | `provisioning.rs` | 34, 82–91, before 383 | [Step 3e quota view exception](adr/0101-limited-root-service-handshake.md#step-3e-quota-view-exception-2026-12-12): `pub(super) mod mounts`, the single mount-info read with the pinned quota view, and the extracted `pub(super) fn mountinfo()`. Blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7`, the required post-3e blob. |
 
   At `0f888f5c9` (2026-12-24) the frozen set differs from the base in 5 files (+218/−29).
-  The rows above still hold, except for `provisioning.rs`. Unchanged
-  from the base: `fixtures.rs`, `owner_authority.rs` and, under `native/`, `child.rs`,
+  The rows above still hold, except for the `provisioning.rs` row, which this table
+  replaces. Unchanged from the base: `fixtures.rs`, `owner_authority.rs` and, under `native/`, `child.rs`,
   `endpoints.rs`, `tests.rs`, `transfer.rs`, `transfer/tests.rs` and
-  `transfer/tests/fixture.rs`. Added since `cb138b26b`:
+  `transfer/tests/fixture.rs`. Changed or added since
+  `cb138b26b`:
 
   | Changed file | Hunks (base line) | ADR 0101 exception row |
   | --- | --- | --- |
   | `native/installed.rs` | 208, 294 | [`O_PATH` exception, #1032](adr/0101-limited-root-service-handshake.md#pre-freeze-owner_custody-o_path-exception-pr-1032-2026-12-16), approved by the babysitter. **Owner confirmation is pending.** |
-  | `native/installed/tests.rs` | 232 | The regression test of the same exception. |
-  | `provisioning.rs` | 82–91, 109–113, 390 | **No approved row.** [#1047](adr/0101-limited-root-service-handshake.md#unrecorded-provisioningrs-change-pr-1047-2026-12-17-owner-confirmation-pending) changed the file to blob `48b836429e261f6eb85895bd5b8088cbc60ed434` and removed the Step 3e `mountinfo()` helper. **Owner confirmation is pending, so this check is not a pass.** |
+  | `native/installed/tests.rs` | 232 | The regression test for #1032, in a second frozen file. **Owner confirmation is pending.** |
+  | `provisioning.rs` | 34; after 91 | Step 3e quota view exception, still as approved. |
+  | `provisioning.rs` | 82–87, 109–113, 390 | **No approved row.** [#1047](adr/0101-limited-root-service-handshake.md#unrecorded-provisioningrs-change-pr-1047-2026-12-17-owner-confirmation-pending) changed the file to blob `48b836429e261f6eb85895bd5b8088cbc60ed434` and removed the Step 3e `mountinfo()` helper. **Owner confirmation is pending, so this check is not a pass.** |
 
   Step 5 still has to verify, at its own commit, that no hunk falls outside these rows
   and that the stop-rule lines (for example `native/installed.rs:239–269` and the
-  credential checks at `provisioning.rs` base lines 354–366) are byte-identical; the
-  last hunks above touch base lines 211 in `scope.rs`, 109 in `installed.rs` and 160 in
-  `native.rs`. `owner_custody.rs` and the new `owner_custody/service.rs` are not frozen.
+  credential checks at `provisioning.rs` base lines 354–366) are byte-identical. At
+  `0f888f5c9` both are: the nearest hunks are at base lines 208 and 294 in `installed.rs`,
+  and at 109–113 and 390 in `provisioning.rs`. `owner_custody.rs` and the new `owner_custody/service.rs` are not frozen.
   Review them with B2.
 - [ ] Independent product/code review and a separate cross-family security review of
   B2, and the recorded helper and IPC security review of 3c-1.

@@ -2288,8 +2288,18 @@ The babysitter approved one narrow fix to a frozen file before the Step 5 freeze
   **unverified on real hardware**.
 
 This is not a standing exception. Any further frozen change needs a new approval.
-The babysitter's approval is not the owner's: the stop rule sends frozen changes to the
-owner. **Owner confirmation of this exception is pending** (noted 2026-12-24).
+
+**Status, noted 2026-12-24.** #1032 changed **two** frozen files, not one:
+
+| File | Base lines | Change |
+| --- | --- | --- |
+| `native/installed.rs` | 208 (now 235) | The `leaf` walk calls `open_path_dir`. |
+| `native/installed.rs` | After 294 | Adds the helper `open_path_dir`. |
+| `native/installed/tests.rs` | After 232 | Adds the regression test, 58 lines. |
+
+The scope text above does not name the test file. The babysitter's approval is also not the
+owner's: the stop rule sends frozen changes to the owner. **Owner confirmation of all three
+changes is pending.**
 
 ### Unrecorded `provisioning.rs` change (PR #1047, 2026-12-17): owner confirmation pending
 
@@ -2309,10 +2319,13 @@ Line numbers refer to base blob `206961108b46af81e1d81c41bc8b7d8d6016c62b`.
 
 | Base lines | Change made by #1047 |
 | --- | --- |
-| 82–91 | The mount table comes from the trim policy's pinned source, which reads P0's mount namespace, not from `/proc/thread-self/mountinfo`. A missing trim policy refuses. |
+| 82–87 | The mount table comes from the trim policy's pinned source, which reads P0's mount namespace, not from `/proc/thread-self/mountinfo`. A missing trim policy refuses. |
 | 109–113 | The trim observation uses the same required policy. |
 | Before 383 | The `mountinfo()` helper that Step 3e added is removed. |
 | After 390 | The bounded read inside `kernel_bytes` becomes the separate function `bounded_bytes`. |
+
+The Step 3e changes at base line 34 (`pub(super) mod mounts`) and after base line 91 (`None`
+for the golden image check) are still as approved.
 
 **Limits set for `R2-02A`.** #1047 adds no grant, socket, privilege, wire message or
 descriptor, and changes no file under `packaging/`. One point differs from the approved
