@@ -1124,7 +1124,7 @@ custody, keep the timer held and stop for Dylan.
 | `S6-14` record-move card | Withdrawal receipt kept; record in `/etc/arxcovo` or already in `<backup-dir>`; service stopped or started with TEST closed | Stage withdrawn | Held | A fresh `S6-14` record-move card for whatever it did not finish (move the record unless Dylan keeps TEST enabled, start with TEST closed, restore the prior boot-enable state); then `S6-14-restore-timer-prestage` |
 | After `S6-14`, before `S6-14-restore-timer` | Teardown complete; READY with TEST closed | Services running, TEST closed | Held | `S6-14-restore-timer-prestage` |
 | `S6-14-restore-timer` in flight | Teardown complete | Services running, TEST closed | Restored if the card finished; unknown if it was killed | Finished: none. Killed or failed: `S6-14-restore-timer-prestage` |
-| Return to the legacy release, only until `S6-10` has begun | Per the row where it stopped | Per the row where it stopped | Held until restored | `S6-10-stop-recovery` first if `G2` stopped after the handover; then the [combined undo card](#combined-undo-card). Once `S6-10` has begun there is no prepared way back |
+| Return to the legacy release, only while the new `arxd` has never been started, so only until `S6-10` has begun | Per the row where it stopped | Per the row where it stopped | Held until restored | `S6-10-stop-recovery` first if `G2` stopped after the handover; then the [combined undo card](#combined-undo-card), which proves "never started" itself from evidence on the host and refuses if that is missing or unclear. Once `S6-10` has begun there is no prepared way back |
 
 ### Decision memo: package path and guest memory
 
@@ -1256,7 +1256,8 @@ A narrow, one-time exception to ADR 0101
 [upgrade step 2](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14),
 approved by Dylan on 2026-12-16 for **this one legacy pre-D2-2 install only**. It
 is not a general bypass: every other upgrade and rollback keeps the
-matched-generation rule. The ADR 0101 amendment merged in
+matched-generation rule, except the [undo of a generation that was never
+started](#combined-undo-card) (2026-12-24). The ADR 0101 amendment merged in
 [#1023](https://github.com/Dytschgo/arxcovo/pull/1023). If this text and
 [ADR 0101](adr/0101-limited-root-service-handshake.md#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16)
 differ, no card opens until this text is changed.
@@ -1407,13 +1408,10 @@ nothing. That refusal is intended
 ([ADR 0014](adr/0014-unix-owner-lifecycle-corrections.md)). That the installer can leave such
 a file is a small product defect that fails closed ([roadmap](ROADMAP.md)).
 `S6-04-rollback` handles this case. It touches only files it can identify by digest, or as an
-exact beginning of our own file, and sets them aside. It is valid only before the first
-`arxd` start.
-
-**Open.** [ADR 0101](adr/0101-limited-root-service-handshake.md#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16)
-still requires an uninstall with the outgoing binary for every removal of a D2-2 generation.
-`S6-04-rollback` differs from that rule, and no exception is recorded. Settle this before the
-card is issued.
+exact beginning of our own file, and sets them aside. It is valid only while the new `arxd`
+has never been started. For that case alone,
+[ADR 0101](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14)
+allows this card instead of the uninstall (accepted by Dylan on 2026-12-24).
 
 #### Combined undo card
 
@@ -1429,8 +1427,10 @@ No card is approved, and it does not exist yet. It is **unverified on real hardw
 - **New files** are set aside, never deleted.
 - **After an interruption** the same card can be run again. Each repeat is a new typed
   approval.
-- **Limit:** it works only until the new program's setup has begun (card `S6-10`). After that
-  there is no prepared way back to the old release.
+- **Limit:** it works only while the new `arxd` has never been started, so only until the new
+  program's setup has begun (card `S6-10`). After that there is no prepared way back to the
+  old release. The card proves "never started" itself from evidence on the host. It refuses
+  if that evidence is missing or unclear. The order of the cards alone is not enough.
 - **Approvals:** 1 in most cases. 2 when the session stops in grant `G2` after the handover:
   `S6-10-stop-recovery` stays a separate card, and a person reads its findings first.
 - **Before S6-04 is issued,** this card must pass its own tests, with an interruption after

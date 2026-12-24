@@ -1532,7 +1532,9 @@ single existing legacy pre-D2-2 `arxd.service` installation on Sentinel. That un
 `ExecStopPost`, so it cannot produce the activation-bound post-stop completion evidence
 that the [matched-generation upgrade](#matched-generation-upgrade-and-release-pins-2026-12-14)
 requires. This is **not** a general bypass: every other upgrade and rollback, including
-every stop or removal of a D2-2 generation, follows that rule unchanged.
+every stop or removal of a D2-2 generation, follows that rule unchanged. *2026-12-24:* a
+second, separate exception for a D2-2 generation that was never started is recorded
+[at that rule](#matched-generation-upgrade-and-release-pins-2026-12-14).
 
 For this one retirement, run in order:
 
@@ -1617,9 +1619,17 @@ conflict with the pinned Role 1 and Role 2 `argv[0]`.
 
 Upgrade in this order. For rollback, repeat steps 1–5 with source and target swapped,
 so the new binary is the outgoing generation and the old binary the incoming one. The
-safety checks keep the same order. The sole exception (2026-12-16) is the
+safety checks keep the same order. One exception (2026-12-16) is the
 [one-time E10 retirement](#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16) of the
 single legacy pre-D2-2 installation on Sentinel, with its own sequence and rollback.
+
+**Second exception, accepted by Dylan on 2026-12-24 (relayed by the coordinator):** a new
+generation that was never started may be taken back by the reviewed
+[combined undo card](0088-homelab-agent-sudo-via-secret-cards.md#amendment-2026-12-24-one-combined-undo-card)
+instead of `service uninstall`; once it has been started, this rule stands unchanged. The
+card proves "never started" itself from evidence on the host and refuses if that evidence is
+missing or unclear; the order of the cards alone is not enough. No card is approved, and this
+is **unverified on real hardware**.
 
 1. Stop the service with the outgoing binary.
 2. Verify a successful post-stop. The owner status query must require

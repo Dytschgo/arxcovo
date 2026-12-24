@@ -95,8 +95,10 @@ exception, **one combined undo card, "back to the old service"**, runs these ste
   and starts nothing.
 - It sets new files aside and never deletes them.
 - After an interruption the same card can be run again. Each repeat is a new typed approval.
-- It works only until the new program's setup has begun (card `S6-10`). After that there is
-  no prepared way back to the old release.
+- It works only while the new `arxd` has never been started, so only until the new program's
+  setup has begun (card `S6-10`). After that there is no prepared way back to the old
+  release. The card proves "never started" itself from evidence on the host. It refuses if
+  that evidence is missing or unclear. The order of the cards alone is not enough.
 - It takes 1 approval in most cases. It takes 2 when the session stops in grant `G2` after
   the handover: the emergency stop `S6-10-stop-recovery` stays a separate card, and a person
   reads its findings first.
