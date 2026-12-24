@@ -54,3 +54,26 @@ Everything else in this ADR is unchanged. Session 1 (`S6-03a` to `S6-03c-verify`
 fallback revoke cards, and every other root step remain one Path A card each, under
 the rules above. The Session 2 grant is the only sudoers entry a Path A card may
 create. It is **unverified on real hardware**.
+
+## Amendment 2026-12-24: several Session 2 grants
+
+Status: Accepted by Dylan on 2026-12-24, relayed by the coordinator, for the smaller first
+session: the grants `G1` and `G2`. No card is approved here, and no later grant (the
+shipping record, opening TEST, the teardown): each needs its own decision.
+
+Step 6 Session 2 uses one Path A approval per grant instead of one for the whole
+session. Two grants are defined, `G1` (4 cards) and `G2` (6 cards), so 2 approvals when
+nothing goes wrong and 3 when the host restarts in between. Each is Dylan's own typed
+approval. Their terms, what was accepted with them, and what a hostile program under the
+owner login can still do, are in the
+[ADR 0093 amendment](0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one).
+That includes falsifying what reviewers read and so misleading a later approval. It cannot
+make a card of a grant run with a value that is not in the approved plan, apart from its
+nonce, boot ID and issue time.
+
+At most one grant exists at a time, and none between two. Each grant ends after its last
+card, on any failure or refusal, after at most 4 hours and after a reboot. The Session 2
+grants, one at a time, are the only sudoers entry a Path A card may create. Every
+recovery card, including the new `S6-05-rollback`, `S6-06-rollback` and `S6-05-reattach`,
+and each grant's install and fallback revoke cards remain one Path A card each. All of it
+is **unverified on real hardware**.

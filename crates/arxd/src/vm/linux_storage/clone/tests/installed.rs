@@ -52,6 +52,8 @@ struct Fixture {
     catalog_reader: RefCell<Option<Connection>>,
     claim_headroom: Cell<Option<(u64, u64)>>,
     hidden_bytes: Cell<u64>,
+    /// A name this scope's quota does not account for, as for a file of another group.
+    uncharged: RefCell<Option<PathBuf>>,
     interrupt_unlink: Cell<bool>,
     prior_boot: Cell<Id>,
     stopped: Cell<Option<ReleaseOwner>>,
@@ -84,6 +86,7 @@ impl Fixture {
             catalog_reader: RefCell::new(None),
             claim_headroom: Cell::new(None),
             hidden_bytes: Cell::new(0),
+            uncharged: RefCell::new(None),
             interrupt_unlink: Cell::new(false),
             prior_boot: Cell::new(BOOT_A),
             stopped: Cell::new(None),
@@ -120,8 +123,12 @@ impl Fixture {
             blocks += metadata.blocks();
             if metadata.is_dir() {
                 for member in fs::read_dir(entry.path())? {
+                    let member = member?;
+                    if self.uncharged.borrow().as_ref() == Some(&member.path()) {
+                        continue;
+                    }
                     live_objects += 1;
-                    blocks += member?.metadata()?.blocks();
+                    blocks += member.metadata()?.blocks();
                 }
             }
         }
