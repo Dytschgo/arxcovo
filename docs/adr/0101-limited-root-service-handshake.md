@@ -2298,22 +2298,28 @@ This is not a standing exception. Any further frozen change needs a new approval
 | `native/installed/tests.rs` | After 232 | Adds the regression test, 58 lines. |
 
 The scope text above does not name the test file. The babysitter's approval is also not the
-owner's: the stop rule sends frozen changes to the owner. **Owner confirmation of all three
-changes is pending.**
+owner's: the stop rule sends frozen changes to the owner.
 
-### Unrecorded `provisioning.rs` change (PR #1047, 2026-12-17): owner confirmation pending
+**Owner confirmation, 2026-12-24, after the fact.** Dylan accepted the #1032 change to
+`native/installed.rs` and to its test file. The change had been merged since 2026-12-16 and
+was already in the frozen build. The confirmation covers the three changes in the table above
+and nothing else.
+
+### `provisioning.rs` change (PR #1047, 2026-12-17): confirmed by the owner after the fact
 
 [#1047](https://github.com/Dytschgo/arxcovo/pull/1047) (`803513456`) changed frozen
 `crates/arxd/src/vm/linux_storage/native/provisioning.rs` from the approved Step 3e blob
 `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7` to
-`48b836429e261f6eb85895bd5b8088cbc60ed434`. No exception above covers it. The gap was
-found on 2026-12-24. The file has not changed since, up to `0f888f5c9`, and the Round 6
-frozen commit `e7e042f1f` contains it.
+`48b836429e261f6eb85895bd5b8088cbc60ed434`. No exception above covers it, and it was merged
+without one. The gap was found on 2026-12-24. The file has not changed since, up to
+`0f888f5c9`, and the Round 6 frozen commit `e7e042f1f` contains it.
 
 **Approval status.** On 2026-12-17 the owner approved fix `R2-02A`, which this PR
 implements. Neither the option text nor the relayed decision said that the file is frozen,
-so that approval is not recorded here as a freeze exception. **The owner has not yet
-confirmed this exception.** Step 5 must not be signed before they do.
+so that approval was not a freeze exception. **On 2026-12-24 Dylan confirmed this change after
+the fact.** It was already merged and in the frozen build by then. The confirmation covers the
+four changes in the table below and the different source of the mount table described under the
+limits. It covers nothing else.
 
 Line numbers refer to base blob `206961108b46af81e1d81c41bc8b7d8d6016c62b`.
 
@@ -2332,8 +2338,9 @@ descriptor, and changes no file under `packaging/`. One point differs from the a
 option text, which had the P0 manager supply its mount table over the existing P0 channel.
 Here that channel provides only P0's authenticated process ID. `arxd` and the quota
 observer then read `/proc/<P0 PID>/mountinfo` from the kernel, through a directory
-descriptor opened between two liveness checks of that process. The owner's confirmation
-must cover this point too. The installed path is **unverified on real hardware**.
+descriptor opened between two liveness checks of that process. This adds no new rights. The
+owner's confirmation of 2026-12-24 covers this point too. The installed path is
+**unverified on real hardware**.
 
 ### Read-only `MeasureSeed` on the writer link — B08-B (2026-12-17)
 
