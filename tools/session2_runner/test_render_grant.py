@@ -357,9 +357,10 @@ class RenderTests(unittest.TestCase):
             self.assertLess(remove, root.index(later), later)
         self.assertEqual(self.revoke.count(shared.framed("log_capacity")), 1)
 
-    def test_an_earlier_service_is_stopped_before_the_new_one_is_written(self):
-        """root_test.py lets a real systemd wait for its next try."""
-        stop = self.install.index("\nsystemctl stop -- step6-session2-revoke.service ")
+    def test_an_earlier_timer_and_service_are_stopped_before_the_new_ones_are_written(self):
+        """root_test.py leaves both of them to a real systemd."""
+        stop = self.install.index("\nfor unit in step6-session2-revoke.timer step6-session2-revoke.service; do\n"
+                                  '  systemctl stop -- "$unit" ')
         self.assertLess(stop, self.install.index('\narchive_prior_evidence "$STATE"'))
         self.assertLess(stop, self.install.index('write_new "$TIMER_SERVICE"'))
 

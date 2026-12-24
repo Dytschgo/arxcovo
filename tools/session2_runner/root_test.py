@@ -363,6 +363,13 @@ def waiting():
     return run("systemctl", "show", "-P", "SubState", runner.TIMER_SERVICE).strip() == "auto-restart"
 
 
+def timer_start():
+    """When the timer became active, 0 if it is not."""
+    if run("systemctl", "is-active", runner.TIMER_UNIT, code=None).strip() != "active":
+        return "0"
+    return run("systemctl", "show", "-P", "ActiveEnterTimestampMonotonic", runner.TIMER_UNIT).strip()
+
+
 def test_grant(work):
     # What the target system has and this runner lacks: merged /usr/sbin and plain modes.
     for tool in ("visudo", "runuser"):
@@ -483,23 +490,30 @@ def test_grant(work):
     print("pass grant: the fallback revoke card")
 
     # systemd forgets a waiting try when the fallback card has removed the unit and reloads. The
-    # try lives on only if that reload fails, so this fallback card has none.
+    # try lives on only if that reload fails, and the timer only if its stop fails too, so this
+    # fallback card has neither.
     grant, record = abandon(work, "waiting")
     second_try = time.monotonic() + 60  # RestartSec
     until(ENDED.exists, "end of the card")
     (STATE / "state.json").write_text(json.dumps(dict(json.loads(record), in_flight=None),
                                                  separators=(",", ":")))
     text = (grant.out / "S6-session2-grant-revoke.sh").read_text()
-    check(text.count("  step systemctl daemon-reload\n") == 1, "the reload in the fallback card")
-    out = run("bash", "-s", input=text.replace("  step systemctl daemon-reload\n", ""))
+    for line in ("  step systemctl daemon-reload\n",
+                 f"  systemctl stop -- {runner.TIMER_UNIT} >/dev/null 2>&1 || true\n"):
+        check(text.count(line) == 1, "a line of the fallback card", line)
+        text = text.replace(line, "")
+    out = run("bash", "-s", input=text)
     check(out.rstrip().endswith("session2_grant=revoked"), "fallback card without a reload", out)
     check(not RUNNER.parent.exists() and not SUDOERS.exists(), "it left something", out)
     check(waiting(), "systemd no longer waits: this proves nothing about the next grant")
+    old_timer = timer_start()
+    check(old_timer != "0", "the old timer is gone: this proves nothing about the next grant")
     (STATE / "state.json").write_bytes(b"{")  # and the record left behind is damaged
     grant = Grant(work, "after")
     grant.install()
     kept = [path.read_bytes() for path in Path(f"{STATE}-archive").glob("*/state/state.json")]
     check(b"{" in kept, "the damaged record is in the archive")
+    check(timer_start() not in ("0", old_timer), "the old timer still runs for the new grant")
     time.sleep(max(0, second_try + 20 - time.monotonic()))
     check(SUDOERS.exists() and not (STATE / "expired").exists(),
           "the old service's next try ended the new grant", audit())
@@ -507,8 +521,8 @@ def test_grant(work):
     verb("next")
     verb("revoke")
     grant.gone("the grant after a damaged record")
-    print("pass grant: a damaged record is archived, and the old service's pending try does not "
-          "touch the new grant")
+    print("pass grant: a damaged record is archived, and neither the old timer nor the old "
+          "service's pending try touches the new grant")
 
 
 if __name__ == "__main__":

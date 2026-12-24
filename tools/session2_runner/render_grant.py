@@ -464,9 +464,11 @@ fi
 echo "pass baseline sudoers_d_sha256=$(printf '%s\n' "$before" | sha256sum | cut -c1-64)"
 
 echo "step prior_evidence"
-# The service of an earlier grant has the same name. If systemd still waits to start it
-# again, that try would end this grant. 5: there is no such unit.
-systemctl stop -- @@TIMER_SERVICE@@ 2>/dev/null || [ "$?" -eq 5 ]
+# The timer and the service of an earlier grant have the same names. If systemd still holds
+# them, the old time or a waiting try would end this grant. 5: there is no such unit.
+for unit in @@TIMER_UNIT@@ @@TIMER_SERVICE@@; do
+  systemctl stop -- "$unit" 2>/dev/null || [ "$?" -eq 5 ]
+done
 archived_to=''
 archive_manifest_sha256=''
 archive_prior_evidence "$STATE" "$LOGDIR" '@@ARCHIVE_ROOT@@' "$SUDOERS" 0 0 "$OWNER_GID"
