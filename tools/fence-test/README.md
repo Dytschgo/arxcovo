@@ -24,8 +24,7 @@ leftover of the first connection could reach that capture without its start, and
 capture. Before the first DNS change, each listener must also forward an ordinary lookup, over UDP and over TCP (a TCP
 client is forwarded over TCP), and get an untruncated answer with an address. Every pktmon setup command must exit 0
 with no stderr and readable output, and `pktmon filter list` must show only this run's filter. The result of the first
-`pktmon filter remove` is not judged, because no published source shows what it returns with no filters present; the
-filter list proves the state instead.
+`pktmon filter remove` is not judged; the filter list proves the state instead.
 
 Then 21 boots (`fencelib.plan_boots`), 126 planned attempts: six per boot, UDP and TCP to 10.0.2.3, 10.0.2.2 and
 the direct target. The guest prints fixed markers once its applets, drivers and network are up; a missing one is a
@@ -178,6 +177,11 @@ The first dispatch ([51501863338](https://github.com/Dytschgo/arxcovo/actions/ru
 QEMU launch because SDL3 was not pinned. SDL3 is now pinned and the guest creates `/dev/null`, which its shell needs to
 send any query; in a local test the pinned QEMU booted and every captured restricted query left the guest.
 
-Everything that needs the runner: downloads and QEMU boots, pktmon's real output, except the filter commands (see the
-readback above; the other fixtures come from published samples), the route and adapter commands, the DNS change and restore, and the time budget. The preflight
-and the S0 gate exist so that surprises fail early, before any DNS change.
+The pktmon trial ([51607077135](https://github.com/Dytschgo/arxcovo/actions/runs/51607077135), 2026-12-24) passed: every pktmon
+step of one capture exited 0 with nothing on stderr, also the first `filter remove` on a fresh runner, and the harness
+read all of its real output. Two components have the adapter's MAC address. The capture held 17 frames, an odd number, so not
+every packet came twice; the parsers accept repeated frames either way.
+
+Still untested on the runner: a second and later capture, a capture that does not stop, QEMU and its guest, the listeners, the
+DNS change and restore, and the time budget. The preflight and the S0 gate exist so that surprises fail early, before
+any DNS change.

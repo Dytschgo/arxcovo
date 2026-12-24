@@ -520,7 +520,9 @@ class CaptureInput(unittest.TestCase):
         self.assertEqual(ev(flow), ({self.N: {'seen': True, 'udp': False, 'tcp': True}}, None))  # the nonce straddles two segments
         self.assertEqual(ev(flow[::-1] + flow[1:2]), ({self.N: {'seen': True, 'udp': False, 'tcp': True}}, None))  # reordered, retransmitted
         both = [f for x in flow + [self.F1] for f in (x, x)]  # the hosted runner lists two components with the adapter's MAC: each frame may come twice
-        self.assertEqual(ev(both), ({self.N: {'seen': True, 'udp': True, 'tcp': True}}, None))
+        some = [x for i, f in enumerate(flow + [self.F1]) for x in [f] * (1 + i % 2)]  # or only some of them: the trial's capture had an odd count
+        for frames in (both, some, both + flow):
+            self.assertEqual(ev(frames), ({self.N: {'seen': True, 'udp': True, 'tcp': True}}, None))
         cases = {'gap': flow[:2] + [frame(H, R0, 6, 5001, 53, q[30:], 0x18, 130)],
                  'conflicting overlap': flow[:1] + [frame(H, R0, 6, 5001, 53, b'x' * 10, 0x18, 100)] + flow[1:],
                  'data without its SYN': flow[1:], 'two SYNs': flow + [frame(H, R0, 6, 5001, 53, flags=0x02, seq=7)]}

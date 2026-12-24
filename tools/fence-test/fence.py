@@ -543,7 +543,7 @@ class Capture:
         self.n += 1
         self.dir = self.root / ('cap%d' % self.n)
         self.dir.mkdir(parents=True)
-        pktmon('filter', 'remove')  # no published result for an empty filter set: the list below proves what is active
+        pktmon('filter', 'remove')  # not judged: the list below proves what is active
         self.filtered = True
         pktmon_ok('pktmon filter add failed', 'filter', 'add', 'arxdns', '-p', '53')
         rows = [line.split() for line in pktmon_ok('pktmon filter list failed', 'filter', 'list').splitlines() if re.match(r'\s*\d+\s', line)]
