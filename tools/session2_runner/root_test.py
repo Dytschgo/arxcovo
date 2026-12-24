@@ -230,6 +230,8 @@ class Grant:
             (self.bundle / "review" / f"{card}.sh").write_bytes(text)
         (self.bundle / "inputs/example-input.json").write_bytes(INPUT)
         self.issued.mkdir(0o700, exist_ok=True)  # /home there ignores the umask
+        for left in self.issued.iterdir():  # of an earlier grant
+            left.unlink()
         run("chown", "-R", f"{LOGIN}:", str(self.home))
         self.install_card = str(self.out / "S6-session2-grant-install.sh")
 
