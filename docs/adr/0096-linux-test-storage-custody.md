@@ -167,15 +167,17 @@ release under its designated cleanup activity.
 > fix was tried, failed both independent reviews because it accepted more than a
 > refused Start, and was dropped.
 >
+> These limits can overlap, and one can hide another. In each of them the
+> Start's recorded state and the disk can end up either way, so neither may be
+> relied on. If one shows, the operator stops the run and keeps the evidence.
+>
 > 1. *The VM's lifetime ends while its refused Start is still being processed or
->    recorded.* The service may fence and stop accepting new VMs. The projector
+>    recorded.* The service can fence and stop accepting new VMs. The projector
 >    tolerates two orders: an Expiry owner already pinned on the preparation and
 >    the run, or a scoped expiry tombstone with a confirmed disposal receipt
->    that interrupted this Start in the same settlement. Then the Start ends
->    `interrupted`, not `failed`. Other orders can still fence, for example expiry
->    reaching the VM before the Start is marked accepted, or a Start call still
->    outstanding when the lifetime ends. The disk may already be freed when the
->    service fences. No unsafe launch or release follows.
+>    that interrupted this Start in the same settlement. Other orders can fence,
+>    for example expiry reaching the VM before the Start is marked accepted, or
+>    a Start call still outstanding when the lifetime ends.
 > 2. *The second of those orders does not check the boot ID.* Expiry has already
 >    cleared the stored boot intent, so a completion naming another boot is not
 >    detected there. That needs an inconsistent journal. The branch writes
@@ -184,37 +186,36 @@ release under its designated cleanup activity.
 >    prunes expired operation receipts, and the disposal receipt goes with them.
 >    Activity retention keeps at most 128 terminal receipts (`MAX_RECEIPTS`),
 >    cleanup-linked ones first and then the newest, and outbox and tombstone
->    retention can also remove the rows. A projection delayed past that fences.
+>    retention can also remove the rows. A projection delayed past that can
+>    fence.
 > 4. *The store is busy while a Start is refused.* Local cancellation has at
 >    most 250 ms from when it starts. If the store stays busy until that slice
->    ends and the actor route gives no proof, the Start completes with no
->    release proof, so its completion does not match the stored boot intent. The
->    service then fences until it stops: every VM tool refuses and no new VM is
->    accepted. The Start stays `pending`. A test that held the store for 700 ms
->    fenced every time. The disk probably stays charged, because the fence
->    closes the release authorization that disposal needs; that part is source
->    reading, not a test result. How often a store is busy that long has not
->    been measured. No unsafe launch or release was found.
+>    ends, the Start can complete with no release proof, and the service can
+>    then fence. A fenced service accepts no new VM. How often a store is busy
+>    that long has not been measured. Test result, for one order only: a
+>    test that held the store for 700 ms fenced every time, and the Start still
+>    read `pending` before the VM's lifetime ended.
 >
-> Any other terminal state also refuses and fences.
+> No review found an unsafe launch or release in any of the four. The projector
+> refuses any other terminal state, which can also fence the service.
 >
-> **What stays locked (quarantined).** This addition does not recover:
+> **What stays locked (quarantined).** This addition promises no recovery for
+> these cases, and the operator treats each as locked:
 >
 > - a daemon crash after the Start receipt;
 > - a host reboot with a `Pending` permission (no reboot cancellation exists),
 >   or with a `Cancelled` one whose disposal has not finished;
 > - a failed worker session: a transport error, a lane timeout or a journal
->   answer after its cutoff ends the session for every later call. The boot may
->   still be released by its cancelled permission, but disposal is refused, so
->   the disk stays charged and Create stays refused;
+>   answer after its cutoff ends the session for every later call. The cancelled
+>   permission can still release the boot, but that session can no longer
+>   dispose of the disk;
 > - a withdrawn release or a lost actor before disposal completes;
 > - a Start transfer that stays stuck.
 >
-> Any Start of a registered boot that completes without a release proof can
-> fence the service as in known limit 4. A Start whose actor call is still
-> outstanding when its 30-second budget ends can end that way. If the actor
-> refuses before release begins and local cancellation succeeds, it has a proof
-> and ends `failed` without this fence.
+> Separately from the four limits, and already so before this addition: a Start
+> of a registered boot that completes without a release proof can fence the
+> service. A Start whose actor call is still outstanding when its 30-second
+> budget ends can end that way.
 >
 > It also proves nothing about a reserved attempt. A reservation whose reply
 > was lost goes only through ordinary attempt reconciliation, and cancellation
@@ -223,12 +224,13 @@ release under its designated cleanup activity.
 > or an empty cgroup. A boot registered before v26 has no permission, so
 > cancellation never proves it, but its valid ordinary closure (a closed
 > attempt) still releases it. Unregistered boots keep the existing no-launch
-> receipt (`NeverLaunched`). In each case listed under what stays locked, the
-> service releases no storage: nothing is disposed, discharged or settled, and
-> the permission, run, allocation and charge stay as evidence. Some writes can still happen first: a
-> local cancellation may already have committed, and expiry can still record
-> its claim (the VM's lease cleanup route and Expiry activity, and the disposal
-> owner pinned on the run and preparation).
+> receipt (`NeverLaunched`).
+> The storage of a VM with a registered boot is released only with a release
+> proof for that boot. In a locked case, do not rely on the disk
+> being freed or staying charged, or on a new Create being admitted. Some writes
+> can happen in a locked case: a local cancellation may already have committed,
+> and expiry can still record its claim (the VM's lease cleanup route and Expiry
+> activity, and the disposal owner pinned on the run and preparation).
 > There is no supported forced clearance. The operator stops the run, keeps the
 > evidence and gets a separately reviewed recovery plan
 > ([operator evidence](../linux-test-operator-evidence.md#cancelled-start-and-locked-cases)).

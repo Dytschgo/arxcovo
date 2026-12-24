@@ -2149,25 +2149,31 @@ the disk cap refuses first. At expiry, record one confirmed cleanup, one disposa
 one discharge. Then a fresh Create with a new request key must be admitted.
 
 **Lifetime ended first (known limit, accepted 2026-12-23).** If the VM's lifetime ends
-while its refused Start is still being processed or recorded, the Start can end
-`interrupted`, the disk may or may not be freed, and the service may fence and accept no
-new VMs. **Stop the run**, even if the service stays open. Record the Start operation,
-the VM's state and whether the VM tools still answer, keep the store and all remaining
-rows, and get a separately reviewed recovery plan.
+while its refused Start is still being processed or recorded, the service can fence.
+**Stop the run**, even if the service stays open.
 
 **Store busy during the refusal (known limit, accepted 2026-12-23).** The local
 cancellation has at most 250 ms from when it starts. If the store stays busy until that
-time is up and the Start is left without a release proof, the service fences. A Start that
-runs into its 30-second limit with its actor call still outstanding can end the same way.
-Once fenced, every VM tool answers `unknown tool or arguments`, no new VM is accepted, and the disk probably stays
-charged. **If it fences, stop the run: Step 6 ends here.** Keep the store and all remaining rows. Do
-not restart the service to clear it. Get a separately reviewed recovery plan.
+time is up, the Start can be left without a release proof and the service can fence.
+**If it fences, stop the run: Step 6 ends here.**
 
-Every other case stays locked, and no case is recovered after a reboot. There is
-no supported forced clearance. In each case: **stop the run, keep the evidence and
-get a separately reviewed recovery plan.** No agent retry, and no root card clears it.
-The locked cases in this table release no storage, but a local cancellation may
-already have committed and expiry may still record its claim.
+**In both limits, and if they overlap:** a fenced service accepts no new VM. VM tools
+that answer `unknown tool or arguments` are a sign of the fence. The
+Start's recorded state and the disk can be either way, so do not rely on them. Record
+the Start operation and the VM's state if the tools still report them, and whether the
+tools still answer. Keep the store and all remaining rows. Do not restart the service to
+clear the fence. Get a separately reviewed recovery plan.
+
+**Start at its 30-second limit.** This is existing behaviour, not one of the known limits.
+A Start whose actor call is still outstanding when its 30-second budget ends can also
+complete without a release proof and fence the service. If it fences, **stop the run** and
+follow the same steps.
+
+Treat every other case as locked. There is no supported forced clearance, and a reboot is
+not a recovery step. In each case: **stop the run, keep the evidence and
+get a separately reviewed recovery plan.** No agent retry, and no root card clears it. Do
+not rely on the disk being freed or staying charged, or on a new Create being admitted. A
+local cancellation may already have committed and expiry may still record its claim.
 
 | Locked case | Evidence to keep |
 | --- | --- |
@@ -2175,7 +2181,7 @@ already have committed and expiry may still record its claim.
 | Host reboot (S6-03c or any other) with a Pending permission, or a Cancelled one whose disposal did not finish | The same; do not edit the writer row or the permission |
 | Failed worker session (transport error, lane timeout, journal answer after its cutoff) | Permission, run row, allocation, charge, expiry claim state |
 | Release withdrawn or actor lost before disposal | Charge, claim and tombstone state |
-| A Start transfer that stays stuck | The boot, which is never released through the stuck transfer |
+| A Start transfer that stays stuck | Store, permission, run row, allocation, charge |
 
 A reserved attempt, including one whose reservation reply was lost, goes only
 through ordinary attempt reconciliation. See the
