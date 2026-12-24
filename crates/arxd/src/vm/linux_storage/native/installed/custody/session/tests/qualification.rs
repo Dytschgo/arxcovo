@@ -28,7 +28,9 @@ use std::{
     thread,
 };
 
+mod admission;
 mod lock_order;
+mod normal_entry;
 mod reopen;
 mod writer_pin;
 
@@ -104,6 +106,7 @@ enum BindFault {
     ReplyLost,
 }
 
+type OnEffect = Arc<dyn Fn(&Effect) + Send + Sync>;
 type AfterSweep = Box<dyn Fn(&mut Option<FenceProof>) -> Result<()>>;
 
 #[derive(Default)]
@@ -112,8 +115,13 @@ struct Hooks {
     /// of this store's transactions.
     outside: Option<Arc<VmStore>>,
     on_admission: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Sees every helper effect before it runs.
+    on_effect: Option<OnEffect>,
     /// Runs between a completed sweep and its reply, and may change the proof.
     after_sweep: Option<AfterSweep>,
+    /// The next tracked launch is answered `NotSubmitted`, as the root side answers one
+    /// whose resource reconciliation is incomplete.
+    unswept: Cell<bool>,
     turnover: Cell<Option<BindFault>>,
     /// The responder of this tracked launch dies after submission, unanswered.
     unanswered: Cell<Option<usize>>,
@@ -203,6 +211,9 @@ impl SessionManager for ProbeManager {
         by: Instant,
     ) -> Result<Option<(WriterLink, Option<FenceProof>)>> {
         self.sweeps.borrow_mut().push(sweep);
+        if self.hooks.unswept.take() {
+            return Ok(None);
+        }
         // A sweep ends the helpers its evidence names, and no other one.
         let named = [
             sweep.last_started,
@@ -267,10 +278,14 @@ impl SessionManager for ProbeManager {
         let media = self.media.clone();
         let before_confirmation = self.before_confirmation.clone();
         let (outside, on_admission) = (self.hooks.outside.clone(), self.hooks.on_admission.clone());
+        let on_effect = self.hooks.on_effect.clone();
         self.worker.replace(Some(thread::spawn(move || {
             let mut disconnected = false;
             let result = writer.serve_interruptible(by, |work, _, _| {
                 require_outside(outside.as_ref(), "helper effect");
+                if let Some(seen) = &on_effect {
+                    seen(&work.effect);
+                }
                 let mut media = media.lock().unwrap();
                 assert_eq!(
                     media.check_owner(&work.effect, work.owner, authority),
@@ -468,18 +483,19 @@ fn live_probe(
         store,
         installed,
         (golden, request),
-        |_, _| {},
+        |_, _, _| {},
     )
 }
 
-/// `reserved` sees the release gate and selection the live reservation uses.
+/// `reserved` sees the release gate and selection the live reservation uses, and may change
+/// the request before the custody takes it.
 fn live_probe_with(
     fixture: &Fixture,
     manager: &ProbeManager,
     store: &VmStore,
     installed: &InstalledScope,
     (golden, request): (CatalogBinding, Preparation),
-    reserved: impl FnOnce(&Arc<ReleaseGate>, &Arc<InstalledLinuxSelection>),
+    reserved: impl FnOnce(&Arc<ReleaseGate>, &Arc<InstalledLinuxSelection>, &mut QualificationRequest),
 ) -> Result<Session> {
     let assignment = manager.assignment;
     let clock = PairedClock::open(Box::new(KernelClock))?;
@@ -512,30 +528,27 @@ fn live_probe_with(
     let intake = selection.read().authenticate(None, "")?;
     let run = gate.reserve_preparation(&selection, p, [66; 32], intake.incarnation(), now)?;
     let _lifetime = run.lifetime();
-    reserved(&gate, &selection);
-    let result = custody.qualify_probe(
-        &mut session,
-        QualificationRequest {
-            run,
-            golden,
-            recipe: [0x33; 32],
-            resources: Resources {
-                vcpus: 2,
-                guest_ram: 2 << 30,
-                overhead_ram: 1 << 30,
-            },
-            host: HostObservation {
-                owner_idle: Some(true),
-                logical_cpus: Some(16),
-                available_ram: Some(64 << 30),
-                capacity: Some(Capacity {
-                    free_bytes: 100 << 30,
-                    managed_bytes: 64 << 30,
-                }),
-            },
+    let mut request = QualificationRequest {
+        run,
+        golden,
+        recipe: [0x33; 32],
+        resources: Resources {
+            vcpus: 2,
+            guest_ram: 2 << 30,
+            overhead_ram: 1 << 30,
         },
-        by,
-    );
+        host: HostObservation {
+            owner_idle: Some(true),
+            logical_cpus: Some(16),
+            available_ram: Some(64 << 30),
+            capacity: Some(Capacity {
+                free_bytes: 100 << 30,
+                managed_bytes: 64 << 30,
+            }),
+        },
+    };
+    reserved(&gate, &selection, &mut request);
+    let result = custody.qualify_probe(&mut session, request, by);
     custody.slot.retire(|link| manager.drain(link, by))?;
     result?;
     Ok(session)

@@ -129,6 +129,10 @@ pinned kernel deb (checked offline the same day) builds in virtio, virtio_ring a
 
 ## Untested until the first dispatch
 
+The first dispatch ([51501863338](https://github.com/Dytschgo/arxcovo/actions/runs/51501863338)) stopped at the paused
+QEMU launch because SDL3 was not pinned. SDL3 is now pinned and the guest creates `/dev/null`, which its shell needs to
+send any query; in a local test the pinned QEMU booted and every captured restricted query left the guest.
+
 Everything that needs the runner: downloads and QEMU boots, pktmon's real output, including `filter list` and whether
 normal commands write to stderr (the fixtures come from published samples), the route and adapter commands, the DNS change and restore, and the time budget. The preflight
 and the S0 gate exist so that surprises fail early, before any DNS change.
