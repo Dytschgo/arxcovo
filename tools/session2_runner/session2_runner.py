@@ -685,38 +685,49 @@ class PosixOps:
         raise Refusal(EXIT_REFUSED, "cannot_drop_privilege")
 
     def run(self, argv, timeout, stdin_path=None, owner=None):
-        """Run one bounded command; returns (exit code, captured stdout)."""
+        """Run one bounded command; returns (exit code, captured stdout). Its stderr
+        never reaches the caller directly: a caller that does not read would hold the
+        command up, and with it the lock. The first 4 KiB go to `_say`."""
         stdin = subprocess.DEVNULL
         fd = None
         if stdin_path is not None:
             fd = os.open(stdin_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             stdin = fd
         try:
-            proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, env=dict(CARD_ENV),
+            proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, env=dict(CARD_ENV),
                                     cwd="/", start_new_session=True, umask=0o077, close_fds=True,
                                     **self._drop(owner))
-            chunks, total, rc = [], 0, None
+            chunks, total, rc, notes = [], 0, None, b""
             deadline = time.monotonic() + timeout
-            pipe = proc.stdout.fileno()
-            while True:
+            errors = proc.stderr.fileno()
+            pipes = [proc.stdout.fileno(), errors]
+            while pipes:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     rc = 124
                     break
-                ready, _, _ = select.select([pipe], [], [], min(left, 1.0))
+                ready, _, _ = select.select(pipes, [], [], min(left, 1.0))
                 if not ready:
                     continue
-                chunk = os.read(pipe, 65536)
+                chunk = os.read(ready[0], 65536)
                 if not chunk:
-                    break
+                    pipes.remove(ready[0])
+                    continue
+                if ready[0] == errors:
+                    notes = (notes + chunk)[:4096]
+                    continue
                 total += len(chunk)
                 chunks.append(chunk[:MAX_CHECK_OUTPUT + 1 - (total - len(chunk))])
                 if total > MAX_CHECK_OUTPUT:  # hard cap: stop reading, stop the command
                     rc = 125
                     break
             proc.stdout.close()
+            proc.stderr.close()
+            if notes:
+                _say(notes)
             code = None
-            if rc is None:  # stdout closed: the deadline still bounds the exit
+            if rc is None:  # both closed: the deadline still bounds the exit
                 try:
                     code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
@@ -1669,6 +1680,12 @@ def fail_closed(ops, paths=schema.PRODUCTION_PATHS):
     return marker_err
 
 
+def _end(text, code):
+    _say(text)
+    flush_notes(PosixOps())
+    return code
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
@@ -1705,14 +1722,11 @@ def main(argv=None):
         print(USAGE, file=sys.stderr)
         return EXIT_USAGE
     except Refusal as exc:
-        print(f"refuse {exc.reason}", file=sys.stderr)
-        return exc.code
+        return _end(f"refuse {exc.reason}", exc.code)
     except schema.PlanError as exc:
-        print(f"refuse plan: {exc}", file=sys.stderr)
-        return EXIT_REFUSED
+        return _end(f"refuse plan: {exc}", EXIT_REFUSED)
     except Exception as exc:  # the grant is already removed
-        print(f"refuse internal: {error_name(exc)}", file=sys.stderr)
-        return EXIT_REFUSED
+        return _end(f"refuse internal: {error_name(exc)}", EXIT_REFUSED)
 
 
 if __name__ == "__main__":

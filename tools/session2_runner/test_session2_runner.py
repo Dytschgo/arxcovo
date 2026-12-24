@@ -2863,7 +2863,8 @@ class PosixRunnerTests(unittest.TestCase):
                 if not chunk:
                     break
                 received += chunk
-        self.assertTrue(received.startswith(runner.FRAME_BEGIN))
+        # the output of `--check` first, then the frame
+        self.assertRegex(received, rb"\A(pass [^\n]*\n)+" + runner.FRAME_BEGIN + b" ")
         self.assertIn(b"\n\\session2-output-end card=S6-05", received)  # forged, but stuffed
         for cut in range(len(received) - 4096, len(received) + 1):
             with self.assertRaises(ValueError, msg=f"cut at {cut}"):
@@ -2910,6 +2911,22 @@ class PosixRunnerTests(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, 20)
                 self.assertTrue(seen)
                 self.assertEqual(set(seen), {(True, False)})
+
+    def test_a_tool_never_writes_to_the_caller_itself(self):
+        """`systemctl disable` says on stderr what it removed. With the caller's full
+        pipe as its stderr it hung under the lock (found by root_test.py)."""
+        run = self.prepare({cid: "true" for cid in CARD_IDS})
+        runner._unsaid.clear()
+        saved = os.dup(2)
+        os.dup2(self.full_pipe(), 2)
+        try:
+            got = run.ops.run([runner.BASH, "-c", "head -c 300000 /dev/zero >&2; echo ok"], timeout=20)
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+        self.assertEqual(got, (0, b"ok\n"))
+        self.assertEqual(runner._unsaid, [("stderr", bytes(4096) + b"\n")])
+        runner._unsaid.clear()
 
     def test_a_failed_card_is_seen_although_the_caller_ignores_sigchld(self):
         bodies = {cid: "true" for cid in CARD_IDS}
