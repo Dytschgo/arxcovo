@@ -711,6 +711,31 @@ impl InstalledStorageCustody {
 }
 
 impl InstalledStorageCustody {
+    /// Counts and refuses every probe that reaches the custody's request queue.
+    pub(crate) fn counting_probe_fixture(probes: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let state = private_temp();
+        let store = Arc::new(VmStore::open(state.path(), NOW_MS).unwrap());
+        let custody = unbound();
+        let writer = PublishedWriter::bootstrapped(binding(1, 1), live()).unwrap();
+        let (requests, queue) = mpsc::sync_channel::<Call>(1);
+        let bound = Bound {
+            writer,
+            store,
+            requests,
+        };
+        assert!(custody.bound.set(bound).is_ok());
+        std::thread::spawn(move || {
+            let _state = state;
+            while let Ok(call) = queue.recv() {
+                if let super::super::Request::Qualify(_, done) = call.request {
+                    probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = done.send(Err(UNCONFIRMED.into()));
+                }
+            }
+        });
+        custody
+    }
+
     /// The `guest_fixture` writer's stand-in measurement: a digest of exactly the
     /// identifiers that crossed the link, so a caller can prove what it sent.
     pub(in crate::vm) fn fixture_seed_measurement(

@@ -9,7 +9,7 @@ use super::super::{
 use super::*;
 use std::{path::PathBuf, sync::Mutex};
 
-mod local_intake;
+pub(crate) mod local_intake;
 
 pub(crate) fn private_temp() -> tempfile::TempDir {
     #[cfg(target_os = "macos")]

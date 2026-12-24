@@ -151,7 +151,7 @@ fn a_cleaned_up_scope_and_each_of_its_aliases_refuse_a_fresh_preparation() -> Re
             &store,
             &case.installed,
             (golden, probe_request(next)),
-            |_, _| {},
+            |_, _, _| {},
         );
         assert_eq!(result.is_err(), refused, "{scope:?}: {:?}", result.err());
         let admitted = store.read_only(|db| ledger::reservation(db, next))?;
