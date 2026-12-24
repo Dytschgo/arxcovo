@@ -152,8 +152,7 @@ class RenderTests(unittest.TestCase):
         for required in ('visudo -c -q -f "$STAGE"', 'visudo -c -q -f "$mirror/sudoers"',
                          'ln -T -- "$STAGE" "$SUDOERS"', 'visudo -c -q -f "$SUDOERS"',
                          "trap finish EXIT", "( set -C; cat > \"$STAGE\" )",
-                         'must_deny -- /usr/bin/true', 'must_allow -l -- "$RUNNER" next',
-                         'must_deny -l -- "$RUNNER" next extra', 'must_deny -l -u nobody -- "$RUNNER" next',
+                         '/usr/bin/sudo -n -k -- /usr/bin/true', 'only_session2_added "$base_routes" ||',
                          "systemctl enable -- step6-session2-boot-cleanup.service",
                          "systemctl start -- step6-session2-revoke.timer",
                          "OnActiveSec=${remaining}s", 'if [ "${1-}" = --check ]; then'):
@@ -161,6 +160,9 @@ class RenderTests(unittest.TestCase):
         # the expiry timer and boot cleanup exist before the grant is published
         self.assertLess(self.install.index("systemctl start -- step6-session2-revoke.timer"),
                         self.install.index('ln -T -- "$STAGE" "$SUDOERS"'))
+        # a failure from the link on is one after publication
+        self.assertLess(self.install.index("\npublished=1"), self.install.index("\nln -T"))
+        self.assertEqual(self.install.count("published="), 2)
 
     def test_units(self):
         plan_sha = hashlib.sha256(self.plan_bytes).hexdigest()
@@ -179,7 +181,13 @@ class RenderTests(unittest.TestCase):
                       self.install)
         self.assertIn(f"--boot-cleanup --plan {schema.PRODUCTION_PATHS['plan_path']} --plan-sha256 {plan_sha}",
                       self.install)
-        self.assertIn(f"TimeoutStartSec={600 + render.TIMER_EXTRA_SECONDS}", self.install)
+        self.assertIn(f"TimeoutStartSec={600 + render.TIMER_EXTRA_SECONDS}\n", self.install)
+        # the card's limit, a stuck holder, then the kill grace and five tools of a minute each
+        self.assertGreaterEqual(render.TIMER_EXTRA_SECONDS, runner.LOCK_WAIT_SECONDS
+                                + 2 * runner.KILL_GRACE_SECONDS + 5 * 60)
+        # a card that is not settled yet is tried again, without end
+        self.assertIn("StartLimitIntervalSec=0\n", self.install)
+        self.assertIn("Restart=on-failure\nRestartSec=60\n", self.install)
         self.assertIn("/run/systemd/system/@@".replace("@@", runner.TIMER_UNIT), self.install)
         for name in render.UNIT_NAMES:
             self.assertFalse(name.startswith(("arxcovo-", "arxd")))
@@ -228,7 +236,7 @@ class RenderTests(unittest.TestCase):
     def test_revoke_card(self):
         self.assertNotRegex(self.revoke, r"@@[A-Z0-9_]+@@")
         for required in ('rm -f -- "$SUDOERS" "$STAGE"', "visudo -c -q", "systemctl daemon-reload",
-                         'sudo -n -k -l -- "$RUNNER" next', "sudo -n -k -- /usr/bin/true",
+                         'sudo -l -U "$OWNER_LOGIN"', "sudo -n -k -- /usr/bin/true",
                          'if [ "${1-}" = --check ]; then'):
             self.assertIn(required, self.revoke)
 
@@ -293,6 +301,13 @@ class RenderTests(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(render.RenderError, "more than the grant"):
                     render_plan(encode(plan), cards)
+
+    def test_a_g2_plan_whose_s6_10_names_no_deadline_is_not_rendered(self):
+        plan = make_plan(shape="G2")
+        text = review_bytes("S6-10").replace(b"PREPARATION_LIFETIME_SECONDS=60\n", b"")
+        plan["cards"][2]["review_sha256"] = hashlib.sha256(text).hexdigest()
+        with self.assertRaisesRegex(schema.PlanError, "needs a line PREPARATION_LIFETIME_SECONDS"):
+            render_plan(encode(plan), dict(cards_for(encode(plan)), **{"S6-10": text}))
 
     def test_every_input_is_taken_into_root_custody_and_read_by_a_card(self):
         plan_bytes, cards = plan_with_inputs()
@@ -482,11 +497,14 @@ class RevokeCardRunTests(unittest.TestCase):
         self.sudoers.write_text("grant\n")
         self.other.write_text("other\n")
         self.marker = self.root / "var/lib/arxcovo-session2/expired"
+        self.record = self.marker.with_name("state.json")
+        self.record.write_bytes(runner.encode_state(runner.initial_state("1" * 64, "2" * 64)))
 
     def run_card(self, stubs=""):
         moved = re.sub(r"(?<![A-Za-z0-9_.])/(etc|var|run|usr/local)/", rf"{self.root}/\1/", self.text)
-        # the last check asks sudo whether the owner may still run the runner: no
-        stubs = ("id() { echo 0; }\nsystemctl() { :; }\nvisudo() { :; }\nrunuser() { return 1; }\n"
+        stubs = ("id() { echo 0; }\nvisudo() { :; }\nrunuser() { return 1; }\n"
+                 f'systemctl() {{ echo "$*" >> {self.root}/systemctl; }}\n'
+                 "sudo() { echo '    (ALL : ALL) ALL'; }\n"
                  + stubs + "\n")
         card = self.root / "card.sh"
         card.write_text(moved.replace("umask 077\n", "umask 077\n" + stubs, 1))
@@ -535,10 +553,36 @@ class RevokeCardRunTests(unittest.TestCase):
                               proc.stdout)
 
     def test_it_refuses_when_the_owner_may_still_run_the_runner(self):
-        proc = self.run_card("runuser() { return 0; }")
-        self.assertEqual(proc.returncode, 71)
-        self.assertIn("refuse runner_still_allowed\n", proc.stdout)
-        self.assert_gone()
+        rule = "/usr/local/libexec/arxcovo-session2/session2-runner next"
+        for stub, why in ((f"sudo() {{ echo '    (root) {rule}'; }}", "runner_still_allowed"),
+                          ("runuser() { return 0; }", "true_allowed")):
+            self.setUp()
+            proc = self.run_card(stub)
+            self.assertEqual(proc.returncode, 71)
+            self.assertIn(f"refuse {why}\n", proc.stdout)
+            self.assert_gone()
+
+    def test_a_card_in_flight_keeps_what_settles_it(self):
+        state = runner.initial_state("1" * 64, "2" * 64)
+        busy = runner.encode_state(dict(state, in_flight={"card_id": "S6-05"}))
+        for name, record in (("in flight", busy), ("cut", b'{"in_fl'), ("missing", None)):
+            with self.subTest(record=name):
+                self.setUp()
+                self.record.unlink()
+                if record:
+                    self.record.write_bytes(record)
+                proc = self.run_card()
+                self.assertEqual(proc.returncode, 71, proc.stdout + proc.stderr)
+                self.assertIn("incomplete card_in_flight", proc.stdout)
+                self.assertIn("session2_grant=revoke_incomplete\n", proc.stdout)
+                self.assertNotIn("refuse leftover", proc.stdout)
+                self.assert_gone()
+                self.assertTrue(self.marker.is_file())
+                for kept in ("usr/local/libexec/arxcovo-session2", "var/lib/arxcovo-session2/review",
+                             "var/lib/arxcovo-session2-inputs"):
+                    self.assertTrue((self.root / kept).exists(), kept)
+                self.assertEqual((self.root / "systemctl").read_text(),
+                                 "start --no-block -- step6-session2-revoke.service\n")
 
 
 ENVELOPE = """#!/usr/bin/bash
@@ -601,13 +645,13 @@ class InstallRollbackTests(unittest.TestCase):
         self.assertIn("stop -- step6-session2-revoke.timer", calls)
         self.assertNotIn("after_publish", out)
 
-    def test_after_publication_the_evidence_and_the_cleanup_stay(self):
+    def test_from_publication_on_the_evidence_and_the_cleanup_stay(self):
         """Also when the owner has run `next` and then `revoke` meanwhile, so the
         drop-in is already gone (the race of security finding B-1)."""
-        for published, drop_in in ((1, "linked"), (2, "linked"), (2, "none")):
-            with self.subTest(published=published, drop_in=drop_in):
+        for drop_in in ("linked", "none"):
+            with self.subTest(drop_in=drop_in):
                 self.setUp()
-                out, calls = self.fail(published, drop_in=drop_in)
+                out, calls = self.fail(1, drop_in=drop_in)
                 self.assertEqual([p for p in self.kept if not p.exists()], [])
                 self.assertEqual((self.root / "state/output/S6-05.log").read_text(), "evidence\n")
                 self.assertTrue((self.root / "state/expired").is_file())
@@ -617,19 +661,89 @@ class InstallRollbackTests(unittest.TestCase):
 
     def test_a_signal_is_a_failure_too(self):
         """bash enters the EXIT trap with `$?` 0 when a signal ends the card."""
-        out, _ = self.fail(2, end="true; kill -TERM $$; sleep 5", code=-15)
+        out, _ = self.fail(1, end="true; kill -TERM $$; sleep 5", code=-15)
         self.assertIn("session2_grant=install_interrupted_after_publish\n", out)
         self.assertFalse((self.root / "arxcovo-session2").exists())
         self.assertTrue((self.root / "state/expired").is_file())
 
     def test_the_marker_is_there_before_the_drop_in_goes(self):
         spy = ('rm() { [ -f "$STATE/expired" ] || echo "UNMARKED $*"; command rm "$@"; }')
-        out, _ = self.fail(2, extra=spy)
+        out, _ = self.fail(1, extra=spy)
         self.assertNotIn("UNMARKED", out)
 
-    def test_a_link_that_failed_on_a_foreign_file_leaves_that_file(self):
-        self.fail(1, drop_in="foreign")
-        self.assertEqual((self.root / "arxcovo-session2").read_text(), "someone else's\n")
+
+@unittest.skipIf(BASH is None, "no working bash")
+class RoutesTests(unittest.TestCase):
+    """The install card's comparison of what the owner login may do without a password,
+    with a `sudo` that prints what sudo 1.9.15 and 1.9.17 print. root_test.py asks a real one."""
+
+    HEAD = ("Matching Defaults entries for owner on example-host:\n    env_reset, mail_badpass\n\n"
+            "User owner may run the following commands on example-host:\n")
+    GENERAL = "    (ALL : ALL) ALL\n"
+    RULE = "    (root : root) CWD=/ NOSETENV: NOPASSWD: sha256:{} {}\n"
+    RUNNER = schema.PRODUCTION_PATHS["runner_path"]
+    STATUS = RULE.format("d4" * 32, render.ARXD_STATUS_COMMAND)
+    NEXT, REVOKE = RULE.format(RUNNER_SHA, RUNNER + " next"), RULE.format(RUNNER_SHA, RUNNER + " revoke")
+
+    def setUp(self):
+        install = render_plan(encode(make_plan()))["S6-session2-grant-install.sh"].decode()
+        self.block = install.split("# BEGIN routes\n", 1)[1].split("# END routes\n", 1)[0]
+
+    def card(self, before, after, long=None):
+        """The baseline check, then the check after publication, as the card calls them."""
+        long = f"Sudoers entry: {schema.PRODUCTION_PATHS['sudoers_path']}" if long is None else long
+        script = (
+            "set -euo pipefail\nexport LC_ALL=C\nOWNER_LOGIN=owner\n"
+            f"RUNNER={self.RUNNER}\nRUNNER_SHA256={RUNNER_SHA}\n"
+            f"SUDOERS={schema.PRODUCTION_PATHS['sudoers_path']}\n"
+            f"sudo() {{ if [ \"$1\" = -ll ]; then printf '%s\\n' '{long}' '    Commands:'; "
+            "else printf '%s' \"$list\"; fi; }\n"
+            f"{self.block}\nlist='{self.HEAD}{before}'\nbase=$(routes)\n"
+            "baseline_routes_ok \"$base\" || { echo baseline; exit 0; }\n"
+            f"list='{self.HEAD}{after}'\n"
+            "only_session2_added \"$base\" || { echo effective; exit 0; }\n"
+            "applies next || { echo overridden; exit 0; }\necho installed\n")
+        proc = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        return proc.stdout.strip()
+
+    def test_exactly_the_two_rules_and_the_status_rule_pass(self):
+        both = self.NEXT + self.REVOKE
+        for before in ("", self.GENERAL, self.STATUS, self.GENERAL + self.STATUS):
+            self.assertEqual(self.card(before, before + both), "installed")
+            self.assertEqual(self.card(before, both + before), "installed")
+
+    def test_any_other_passwordless_rule_before_the_install_refuses(self):
+        status = render.ARXD_STATUS_COMMAND
+        for line in ("    (ALL : ALL) NOPASSWD: ALL\n", f"    (root) NOPASSWD: {status}\n",
+                     self.STATUS.replace("sha256:", "/usr/bin/id, sha256:"),
+                     self.STATUS.replace("\n", " --all\n"), self.STATUS.replace("d4d4", "D4d4", 1),
+                     self.STATUS.replace("NOSETENV", "SETENV"), self.STATUS + self.STATUS, self.NEXT,
+                     "    env_reset, !authenticate\n", self.STATUS.replace("(root : root)", "(ALL)")):
+            self.assertEqual(self.card(line, line + self.NEXT + self.REVOKE), "baseline", line)
+
+    def test_any_difference_after_the_install_refuses(self):
+        both = self.NEXT + self.REVOKE
+        cases = {
+            "one missing": self.NEXT, "none": self.GENERAL, "twice": both + self.NEXT,
+            "a rule more": both + "    (ALL) NOPASSWD: ALL\n",
+            "a status rule more": both + self.STATUS,
+            "more behind the runner": both + self.RULE.format(RUNNER_SHA, self.RUNNER + " next extra"),
+            "any argument": both.replace(" revoke", ""),
+            "a second command in the line": both.replace("next", "next, /usr/bin/bash"),
+            "another digest": both.replace(RUNNER_SHA, "0" * 64),
+            "no digest": both.replace(f"sha256:{RUNNER_SHA} ", ""),
+            "any target user": both.replace("(root : root)", "(ALL : ALL)"),
+            "the environment kept": both.replace("NOSETENV", "SETENV"),
+            "a default": both + "    !authenticate\n",
+        }
+        for name, after in cases.items():
+            self.assertEqual(self.card(self.GENERAL, self.GENERAL + after), "effective", name)
+        self.assertEqual(self.card(self.STATUS, both), "effective", "the status rule is gone")
+
+    def test_a_later_rule_that_asks_for_a_password_refuses(self):
+        for long in ("Sudoers entry: /etc/sudoers.d/zz-admin", "Sudoers entry: /etc/sudoers", ""):
+            self.assertEqual(self.card("", self.NEXT + self.REVOKE, long=long), "overridden")
 
 
 @unittest.skipUnless(LINUX, "needs GNU coreutils stat on Linux")

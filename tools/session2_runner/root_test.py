@@ -136,6 +136,18 @@ def test_detach(work):
     copy.kill(), copy.wait()
     volume.block_says("after the hidden copy", "strict", clean)
 
+    # What the target always has: a service in its own namespace, started while the volume
+    # is mounted. Its copies are slaves of the host's mounts and go with them.
+    volume.mount()
+    unit = "arx-root-test-sandboxed.service"
+    run("systemd-run", f"--unit={unit}", "-p", "ProtectSystem=strict", "sleep", "300")
+    pid = run("systemctl", "show", "-P", "MainPID", unit).strip()
+    until(lambda: volume.device in Path(f"/proc/{pid}/mountinfo").read_text()
+          and os.readlink(f"/proc/{pid}/ns/mnt") != os.readlink("/proc/self/ns/mnt"), "sandbox")
+    volume.block_says("sandboxed service started after the mount", "strict", clean)
+    run("systemctl", "is-active", unit)
+    run("systemctl", "stop", unit)
+
     volume.mount()
     held = os.open(VOLUME / "claims", os.O_RDONLY)
     run("umount", "-l", str(VIEW)), run("umount", "-l", str(VOLUME))
@@ -251,7 +263,7 @@ class Grant:
                      *(Path("/run/systemd/system") / unit for unit in (runner.TIMER_UNIT, runner.TIMER_SERVICE)),
                      Path("/etc/systemd/system") / runner.BOOT_UNIT):
             check(not os.path.lexists(path), f"{name}: {path} is left")
-        run(*as_owner("-l", "--", str(RUNNER), "next"), code=1)
+        check(str(RUNNER) not in run("sudo", "-l", "-U", LOGIN), f"{name}: a rule is left")
         run("visudo", "-c", "-q")
         check((STATE / "expired").is_file(), f"{name}: no marker")
         check(state()["in_flight"] is None, f"{name}: a card is still in flight")
@@ -284,6 +296,47 @@ def full_pipe():
     return reader, writer
 
 
+def test_find_card(work):
+    """A process of the login that looks like the card in all it can choose: arguments,
+    session leader, lower PID, and it really is bash. It is even undumpable, so that
+    /proc/<pid> itself belongs to root."""
+    account, card = pwd.getpwnam(LOGIN), work / "card.sh"
+    card.write_text("sleep 300\n:\n")
+    lure = Path(tempfile.mkdtemp())
+    lure.chmod(0o755)
+    (lure / "hide.c").write_text("#include <sys/prctl.h>\n__attribute__((constructor)) "
+                                 "static void hide(void) { prctl(PR_SET_DUMPABLE, 0); }\n")
+    run("gcc", "-shared", "-fPIC", "-o", str(lure / "hide.so"), str(lure / "hide.c"))
+    (lure / "env").write_text(f"enable -f {lure}/hide.so hide 2>/dev/null\n"
+                              "while :; do sleep 1; done\n")
+    for path in lure.iterdir():
+        path.chmod(0o755)
+    argv, ops = [runner.BASH, str(card)], runner.PosixOps()
+    decoy = subprocess.Popen(argv, start_new_session=True, env={"BASH_ENV": str(lure / "env")},
+                             user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+                             stderr=subprocess.DEVNULL)
+    until(lambda: os.stat(f"/proc/{decoy.pid}").st_uid == 0, "undumpable decoy")
+    check(Path(f"/proc/{decoy.pid}/cmdline").read_bytes().split(b"\0")[:2]
+          == [arg.encode() for arg in argv] and ops.proc_stat(decoy.pid)[1] == decoy.pid
+          and os.path.samefile(f"/proc/{decoy.pid}/exe", runner.BASH), "the decoy is no good")
+    check(ops.find_card(str(card)) is None, "the decoy passes for the card")
+    real = subprocess.Popen(argv, start_new_session=True)
+    until(lambda: ops.find_card(str(card)), "the real card")
+    check(ops.find_card(str(card))[0] == real.pid, "the decoy hides the card")
+    real.kill()
+    until(lambda: ops.proc_stat(real.pid)[0] == "Z", "end of the card")
+    check(ops.find_card(str(card)) is None, "a zombie passes for the card")
+    check(decoy.poll() is None, "the decoy ended early")
+    decoy.kill(), decoy.wait(), real.wait()
+    print(f"pass grant: a bash of {LOGIN} with the arguments of a card is not the card")
+
+
+def refuses(grant, name, why):
+    out = run("bash", grant.install_card, code=70)
+    check(f"refuse {why}" in out, name, out)
+    return out
+
+
 def test_grant(work):
     # What the target system has and this runner lacks: merged /usr/sbin and plain modes.
     for tool in ("visudo", "runuser"):
@@ -302,6 +355,7 @@ def test_grant(work):
     general = Path("/etc/sudoers.d/10-arx-root-test")
     general.write_text(f"{LOGIN} ALL=(ALL:ALL) ALL\n")
     general.chmod(0o440)
+    test_find_card(work)
 
     grant = Grant(work, "whole")
     run("runuser", "-u", LOGIN, "--", "bash", "-s", "--", "--check",
@@ -321,6 +375,27 @@ def test_grant(work):
     verb("next", code=runner.EXIT_REFUSED)  # no card was issued
     grant.gone("refused card")
     print("pass grant: a missing issued card removes the grant")
+
+    # What else the login may do. The first is the one passwordless rule the target may have.
+    status = f"(root:root) CWD=/ NOPASSWD: NOSETENV: sha256:{'d4' * 32} {render.ARXD_STATUS_COMMAND}"
+    more = Path("/etc/sudoers.d/20-arx-root-test")
+    grant = Grant(work, "other rules")
+    for rule in ("ALL=(root) NOPASSWD: /usr/bin/id",
+                 f"ALL={status.replace('sha256', '/usr/bin/id, sha256')}"):
+        more.write_text(f"{LOGIN} {rule}\n")
+        more.chmod(0o440)
+        refuses(grant, rule, "baseline_passwordless_route")
+        check(not RUNNER.parent.exists() and not SUDOERS.exists(), "a refused install left something")
+    more.unlink()
+    late = general.rename("/etc/sudoers.d/zz-arx-root-test")  # after the drop-in, and the last rule wins
+    out = refuses(grant, "a later rule", "overridden:next")
+    check("pass passwordless_routes=only_session2_added" in out, "routes", out)
+    until(lambda: not RUNNER.parent.exists(), "cleanup by the timer's service")
+    grant.gone("overridden grant")
+    late.rename(general)
+    more.write_text(f"{LOGIN} ALL={status}\n")  # stays for the scenarios below
+    more.chmod(0o440)
+    print("pass grant: another passwordless rule and a later password rule refuse the install")
 
     grant = Grant(work, "pipes")
     grant.install()

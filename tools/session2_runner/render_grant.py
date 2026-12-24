@@ -38,10 +38,12 @@ import shared_blocks as shared
 PINS_SCHEMA = "arxcovo.session2-runner-pins.v1"
 MANIFEST_SCHEMA = "arxcovo.session2-render.v1"
 STAGE_NAME = ".arxcovo-session2-stage"
-TIMER_EXTRA_SECONDS = 600
+# After the longest card the timer may still wait LOCK_WAIT_SECONDS for its holder. The rest
+# is for the kill grace, one more look at the card and the cleanup's bounded tools.
+TIMER_EXTRA_SECONDS = runner.LOCK_WAIT_SECONDS + 600
 MAX_BUNDLE_FILE_BYTES = 4 * 1024 * 1024  # the wrapper's own limit for the runner
 UNIT_NAMES = (runner.TIMER_UNIT, runner.TIMER_SERVICE, runner.BOOT_UNIT)
-ARXD_STATUS_TAIL = " /usr/local/libexec/arxcovo/arxd service status"
+ARXD_STATUS_COMMAND = "/usr/local/libexec/arxcovo/arxd service status"
 
 SUDOERS_TEMPLATE = """\
 # /etc/sudoers.d/arxcovo-session2: ADR 0093 amendments 2026-12-21 and 2026-12-24, one grant.
@@ -109,6 +111,7 @@ def _unit_texts(plan, plan_sha256, timer_wait):
 [Unit]
 Description=Arxcovo Step 6 Session 2 grant expiry (ADR 0093 amendment)
 DefaultDependencies=no
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -116,6 +119,11 @@ ExecStartPre=-/usr/bin/python3 -I -B -c "{mark}"
 ExecStartPre=-/usr/bin/rm -f -- {plan.sudoers_path}
 ExecStart=/usr/bin/python3 -I -B {plan.python_path} --timer-expire --plan {plan.plan_path} --plan-sha256 {plan_sha256}
 TimeoutStartSec={timer_wait}
+# It fails while a card is not settled. Then it tries again, in the end once an hour.
+Restart=on-failure
+RestartSec=60
+RestartSteps=5
+RestartMaxDelaySec=3600
 """
     boot = f"""\
 [Unit]
@@ -285,6 +293,29 @@ snap() {
   find /etc/sudoers.d -type f -exec sha256sum {} + | sort
 }
 without() { grep -v -x -F -e "$1" -e "$2" || true; }
+# BEGIN routes
+# Every rule and default that spares OWNER_LOGIN its password, a line each, as
+# `sudo -l -U` prints them into a pipe. Whole lines are compared, so anything more,
+# less or different refuses. A general rule that asks for a password is not listed.
+readonly PASSWORDLESS='    (root : root) CWD=/ NOSETENV: NOPASSWD: sha256:'
+routes() { { sudo -l -U "$OWNER_LOGIN" 2>&1 || true; } | { grep -E 'NOPASSWD|!authenticate' || true; } | sort; }
+baseline_routes_ok() {
+  local status='@@ARXD_STATUS_COMMAND@@'
+  [ -z "$1" ] && return 0
+  [ "${1#"$PASSWORDLESS"}" != "$1" ] && [[ "${1#"$PASSWORDLESS"}" =~ ^[0-9a-f]{64}\ (.*)$ ]] &&
+    [ "${BASH_REMATCH[1]}" = "$status" ]
+}
+only_session2_added() {
+  [ "$(routes)" = "$({ if [ -n "$1" ]; then printf '%s\n' "$1"; fi
+    printf '%s\n' "$PASSWORDLESS$RUNNER_SHA256 $RUNNER next" "$PASSWORDLESS$RUNNER_SHA256 $RUNNER revoke"; } | sort)" ]
+}
+# sudo applies the last rule that matches: one that asks for a password must not follow.
+applies() {
+  local rule
+  rule=$(sudo -ll -U "$OWNER_LOGIN" -- "$RUNNER" "$1" 2>/dev/null) || return 1
+  [ "${rule%%$'\n'*}" = "Sudoers entry: $SUDOERS" ]
+}
+# END routes
 # BEGIN archive_prior_evidence
 # Copy retained evidence of an earlier, revoked grant into a hidden staging
 # directory, verify the copy, publish it with one rename, and only then remove
@@ -368,9 +399,8 @@ published=0
 mirror=''
 before=''
 # BEGIN finish
-# published: 0 the grant was never in force; 1 its link was being made; 2 it was made.
-# From 1 on a card may have run, whatever is left of the drop-in now:
-# then only the grant is withdrawn, marker first. The state, the logs, the timer and the
+# published: from the moment before the link is made. A card may have run then, whatever is
+# left of the drop-in now, so only the grant goes, marker first. The state, the logs, the timer and the
 # boot cleanup stay, and the timer's service settles a running card and cleans up.
 finish() {
   local rc=$? i
@@ -381,7 +411,7 @@ finish() {
     # nothing is printed before the grant is gone: nobody may be reading
     if [ "$published" != 0 ]; then
       if [ -d "$STATE" ] && [ ! -L "$STATE" ] && [ ! -L "$STATE/expired" ]; then ( : >> "$STATE/expired" ); fi
-      if [ "$published" = 2 ] || [ "$SUDOERS" -ef "$STAGE" ]; then rm -f -- "$SUDOERS"; fi
+      rm -f -- "$SUDOERS"
     fi
     if [ "$staged" = 1 ]; then rm -f -- "$STAGE"; fi
     echo "rollback rc=$rc"
@@ -415,9 +445,8 @@ visudo -c -q
 [ $((8#$(stat -c '%a' /etc/sudoers.d) & 8#022)) -eq 0 ]
 [ "$(grep -c -E '^[[:space:]]*[@#]include' /etc/sudoers)" = 1 ]
 grep -q -x -E '[@#]includedir /etc/sudoers[.]d' /etc/sudoers
-base_list=$(sudo -l -U "$OWNER_LOGIN" 2>&1 || true)
-extra=$(printf '%s\n' "$base_list" | grep -E 'NOPASSWD|!authenticate' | grep -v -E '@@ARXD_STATUS_RE@@$' || true)
-[ -z "$extra" ] || { echo "refuse baseline_passwordless_route"; exit 70; }
+base_routes=$(routes)
+baseline_routes_ok "$base_routes" || { echo "refuse baseline_passwordless_route"; exit 70; }
 if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -- /usr/bin/true >/dev/null 2>&1; then
   echo "refuse baseline_true_allowed"
   exit 70
@@ -530,7 +559,6 @@ mirror=''
 echo "step publish"
 published=1  # before the link: from here on nothing the grant may have written is deleted
 ln -T -- "$STAGE" "$SUDOERS"
-published=2
 rm -- "$STAGE"
 staged=0
 [ "$(stat -c '%u:%g %a %h %F' -- "$SUDOERS")" = "0:0 440 1 regular file" ]
@@ -539,24 +567,17 @@ visudo -c -q -f "$SUDOERS"
 visudo -c -q
 
 echo "step effective"
-as_owner() { runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k "$@" >/dev/null 2>&1; }
-must_allow() { if as_owner "$@"; then echo "pass allowed: $*"; else echo "refuse missing: $*"; exit 70; fi; }
-must_deny() { if as_owner "$@"; then echo "refuse allows: $*"; exit 70; fi; echo "pass denied: $*"; }
-must_allow -l -- "$RUNNER" next
-must_allow -l -- "$RUNNER" revoke
-must_deny -- /usr/bin/true
-must_deny -l -- "$RUNNER"
-must_deny -l -- "$RUNNER" next extra
-must_deny -l -- "$RUNNER" NEXT
-must_deny -l -- "$RUNNER" --timer-expire
-must_deny -l -- "$RUNNER" --boot-cleanup
-must_deny -l -u nobody -- "$RUNNER" next
-must_deny -l -- /usr/bin/python3
-must_deny -l -- /usr/bin/bash
-must_deny -l -- /usr/bin/visudo
-after_list=$(sudo -l -U "$OWNER_LOGIN" 2>&1 || true)
-extra=$(printf '%s\n' "$after_list" | grep -E 'NOPASSWD|!authenticate' | grep -v -F -e "$RUNNER next" -e "$RUNNER revoke" | grep -v -E '@@ARXD_STATUS_RE@@$' || true)
-[ -z "$extra" ] || { echo "refuse effective_extra_passwordless_route"; exit 70; }
+only_session2_added "$base_routes" || { echo "refuse effective_passwordless_routes"; exit 70; }
+echo "pass passwordless_routes=only_session2_added"
+for word in next revoke; do
+  applies "$word" || { echo "refuse overridden:$word (a later sudo rule applies)"; exit 70; }
+  echo "pass applies:$word"
+done
+if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -- /usr/bin/true >/dev/null 2>&1; then
+  echo "refuse true_allowed"
+  exit 70
+fi
+echo "pass denied:/usr/bin/true"
 
 echo "step sudoers_d"
 if [ "$before" != "$(snap | without "${SUDOERS##*/} f 0:0 440 $SUDOERS_SIZE" "$SUDOERS_SHA256  $SUDOERS")" ]; then
@@ -639,21 +660,37 @@ fi
 step rm -f -- "$SUDOERS" "$STAGE"
 if [ "$marker" = failed ]; then echo "incomplete revoke_marker"; incomplete=1; fi
 log_capacity
-systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1 || true
-systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1 || true
-step rm -f -- "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"
-step systemctl daemon-reload
-step rm -rf -- "$LIBEXEC" "$INPUTS_DIR" "$LARGE_DIR"
-# never through a symlink or file in place of the state directory
-if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then step rm -rf -- "$REVIEW" "$STATE/exec"; fi
+# As the runner does: while a card may still run that nobody has settled, only the grant
+# goes. No readable record counts as a card; no state directory means none was started.
+settled=1
+if present "$STATE"; then
+  settled=0
+  if [ ! -L "$STATE" ]; then
+    case "$(cat -- "$STATE/state.json" 2>/dev/null)" in *'"in_flight":null'*) settled=1 ;; esac
+  fi
+fi
+if [ "$settled" = 1 ]; then
+  systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1 || true
+  systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1 || true
+  step rm -f -- "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"
+  step systemctl daemon-reload
+  step rm -rf -- "$LIBEXEC" "$INPUTS_DIR" "$LARGE_DIR"
+  if [ -d "$STATE" ]; then step rm -rf -- "$REVIEW" "$STATE/exec"; fi
+else
+  echo "incomplete card_in_flight: the timer's service settles it and cleans up; a reboot does too"
+  incomplete=1
+  systemctl start --no-block -- @@TIMER_SERVICE@@ >/dev/null 2>&1 || true
+fi
 step visudo -c -q
 for path in "$SUDOERS" "$STAGE" "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS" "$LIBEXEC" "$INPUTS_DIR" "$LARGE_DIR"; do
-  if present "$path"; then echo "refuse leftover:$path"; incomplete=1; fi
+  if present "$path"; then
+    if [ "$settled" = 1 ] || [ "$path" = "$SUDOERS" ] || [ "$path" = "$STAGE" ]; then echo "refuse leftover:$path"; fi
+    incomplete=1
+  fi
 done
-if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -l -- "$RUNNER" next >/dev/null 2>&1; then
-  echo "refuse runner_still_allowed"
-  exit 71
-fi
+case "$(sudo -l -U "$OWNER_LOGIN" 2>&1 || true)" in
+  *"$RUNNER"*) echo "refuse runner_still_allowed"; exit 71 ;;
+esac
 if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -- /usr/bin/true >/dev/null 2>&1; then
   echo "refuse true_allowed"
   exit 71
@@ -758,7 +795,7 @@ def render_install_card(plan, plan_bytes, pins, sudoers):
         "TIMER_SERVICE_TEXT": service,
         "BOOT_UNIT_TEXT": boot,
         "SUDOERS_TEXT": sudoers.decode("ascii"),
-        "ARXD_STATUS_RE": re.escape(ARXD_STATUS_TAIL).replace("\\ ", " "),
+        "ARXD_STATUS_COMMAND": ARXD_STATUS_COMMAND,
     })
     return _fill(INSTALL_TEMPLATE, values)
 
