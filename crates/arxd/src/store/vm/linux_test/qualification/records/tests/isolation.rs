@@ -219,3 +219,32 @@ fn the_controller_neither_finds_a_private_vm_nor_reuses_its_identity() -> Result
     assert_eq!(admit(used.vm, 6, clone())?, None);
     Ok(())
 }
+
+/// Ordinary recovery runs right after the open, so a private marker whose public half is
+/// missing or differs must stop the open first.
+#[test]
+fn a_reservation_without_its_exact_operation_stops_the_open_before_recovery() -> Result<()> {
+    for damage in [
+        "",
+        "DELETE FROM vm_operations",
+        "UPDATE vm_operations SET vm=randomblob(16)",
+        "UPDATE vm_operations SET activity_id=activity_id+1",
+        "UPDATE vm_operations SET binding_kind='vm'",
+        "UPDATE vm_operations SET action=2",
+    ] {
+        let dir = private_temp();
+        let store = VmStore::open(dir.path(), NOW)?;
+        seed(&store)?;
+        reserve_at(&store, 50, SCOPE)?;
+        store.transact(|db| {
+            db.execute_batch("PRAGMA ignore_check_constraints=ON")?;
+            Ok(db.execute_batch(damage)?)
+        })?;
+        drop(store);
+        let refused = VmStore::open(dir.path(), FAR).err().map(|e| e.to_string());
+        let expected =
+            (!damage.is_empty()).then_some("qualification reservation ledger is incomplete");
+        assert_eq!(refused.as_deref(), expected, "{damage}");
+    }
+    Ok(())
+}
