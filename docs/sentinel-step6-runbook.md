@@ -998,9 +998,8 @@ its grant and this whole workflow are **unverified on real hardware**.
    Take a value a later step needs (a signed envelope, a digest, a receipt) only when
    `card_output.py` accepts the copy and exits `0`, as in the
    [runner README](../tools/session2_runner/README.md#using-a-hand-off-value) pipeline.
-   Otherwise the value is not available to the caller; the log stays in root custody.
-   The copy reaches the agent session and its transcript, as per-card Path A output
-   does, and reaches whichever process under the login called `next`.
+   Otherwise do not use the value. The copy reaches the agent session and its
+   transcript, as per-card Path A output does, and reaches whichever process under the login called `next`.
 4. **Non-root steps.** `N-closed`, `N-LH-07` and `N-LH-08` run between the `next`
    calls exactly as written below, with their cold-idle waits. They use no root.
 5. **The end.** After the separate `S6-14-restore-timer` card succeeds, the runner revokes the grant
@@ -1040,14 +1039,13 @@ process group, records `aborted_mid_card` with `failed_card` and `recovery_card`
 revokes. A stop of the whole cgroup, such as a restart of the T3 user service, bypasses
 that signal shielding; it lands in the same fail-closed settle and recovery path.
 *During the copy:* the copy starts only after `next` has finished with the card and
-released the lock, and nothing in it changes the outcome `next` reached: the recorded
-result, the audit, the queue and the grant are as `next` left them. That outcome is told
-by `next`'s exit status and, when it was written, the owner-readable summary line in
-`/var/log/arxcovo-session2/cards.log` (the root-only `state.json` and `audit.jsonl` are
-the record), not by the copy. If `next` dies or its reader closes or stalls during the
-copy, the output is lost to the caller and stays in the root-only log; a one-use value
-lost this way cannot be produced again in this plan, so stop with `revoke` and recover
-through Path A. Each start is also rechecked under the lock right
+released the lock, and it changes nothing `next` recorded. It is not evidence of the
+outcome (`result` in the frame is only the exit code `next` is about to return). The
+root-only `state.json` and `audit.jsonl` are the record, as far as they could be written.
+The exit status and the `cards.log` line are advisory: neither alone shows that the grant
+was removed. If `next` dies or its reader closes or stalls during the copy, the output is
+lost to the caller and stays in the root-only log; a one-use value lost this way cannot be
+produced again in this plan, so stop with `revoke` and recover through Path A. Each start is also rechecked under the lock right
 before the card is launched: expiry marker absent, state not expired, same boot, the
 pinned drop-in present as `root:root` `0440`, and last the deadline, whose checked time
 becomes the recorded start. Otherwise the card never starts, its nonce is not used and the

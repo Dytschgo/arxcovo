@@ -21,9 +21,12 @@ write, whatever the card printed.
 
 writes the card's whole output to OUT (replaced; mode 0600 set on the
 descriptor where the OS has `fchmod`) and exits 0 when EXIT_STATUS is 0 and
-the copy is complete. Otherwise it prints the reason on stderr, tries to
-remove OUT, says so on stderr if it cannot, and exits 1 (64 for a usage
-error). A value is usable only when this exits 0.
+the copy is complete. A refusal first tries to remove OUT and then exits 1; a
+usage error touches no file and exits 64. What it says on stderr is best
+effort: a closed stderr changes neither the cleanup nor the exit status. The
+one rule for the consumer is the exit status: a value is usable only when it
+is 0. An interrupted run (a signal, a kill) does not exit 0, but it can leave
+its temporary file `OUT.partial.<pid>` and an OUT, old or new, behind.
 
 Everything here is **unverified on real hardware**.
 """
@@ -139,14 +142,31 @@ def _exit_status(text):
 
 
 def _say(text):
-    print(f"card_output: {text}", file=sys.stderr)
+    """Best effort: a closed or missing stderr changes nothing else."""
+    try:
+        if sys.stderr is not None:  # print(file=None) would write to stdout
+            print(f"card_output: {text}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _remove(path):
+    """Try to remove `path`: None when it is gone, otherwise the error."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return exc
+    return None
 
 
 def main(argv=None):
     """Exit 0 after writing the whole output to OUT; otherwise exit 1 (64 for
-    a usage error), say why, and try to remove OUT. A value is usable only
-    when this exits 0: if OUT cannot be removed, stderr names it and says it
-    must not be used. The temporary file is removed only if this run made it."""
+    a usage error, which touches no file). A refusal cleans up first and
+    reports after: it tries to remove the temporary file, if this run made it,
+    and OUT, then says on stderr, best effort, why it refused and what it could
+    not remove. A value is usable only when this exits 0."""
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 3:
         _say("usage: card_output.py NEXT_STDOUT EXIT_STATUS OUT")
@@ -176,21 +196,20 @@ def main(argv=None):
         os.replace(partial, out)
         created = False
         return 0
-    except (ValueError, OSError) as exc:
+    except Exception as exc:
+        # every cleanup step comes before the first message
+        partial_error = _remove(partial) if created else None
+        out_error = _remove(out)
         _say(f"refuse {exc}")
-        if created:
-            try:
-                os.unlink(partial)
-            except OSError as err:
-                _say(f"the temporary file {partial} could not be removed ({err}); do not use it")
-        try:
-            os.unlink(out)
-        except FileNotFoundError:
-            pass
-        except OSError as err:
-            _say(f"{out} could not be removed ({err}): it is still there and must not be used")
+        if partial_error is not None:
+            _say(f"the temporary file {partial} could not be removed ({partial_error}); "
+                 "do not use it")
+        if out_error is not None:
+            _say(f"{out} could not be removed ({out_error}): it is still there and must not be used")
         return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # not sys.exit: Python's flush at exit turns the status into 120 when stderr
+    # is closed. `_say` has flushed, and nothing is written to stdout.
+    os._exit(main())

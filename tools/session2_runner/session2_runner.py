@@ -1127,12 +1127,15 @@ class Runner:
         """Copy the log of the card this `next` just ran to stdout, framed.
 
         It starts only after `next` has finished with the card and released
-        the lock, and nothing in it changes the outcome `next` reached: it reads
-        /proc and the log descriptor and writes stdout and stderr, so the
-        recorded result, the audit, the queue and the grant are as `next` left
-        them, whatever the exit code. It catches its own errors; the copy and
-        its one stderr note are each bounded in time. The log goes out whole
-        (`complete`) or as a labelled tail of whole lines (`truncated_tail`);
+        the lock, and it changes nothing `next` recorded: it reads /proc and
+        the log descriptor and writes stdout and stderr. It is not evidence of
+        the outcome (`result` in the frame is only the exit code `next` is
+        about to return). The root-only state.json and audit.jsonl are the
+        record, as far as they could be written. The exit status and the
+        cards.log line are advisory: neither alone shows that the grant was
+        removed. It catches its own errors; its write to stdout and its
+        best-effort note on stderr are each bounded in time. The log goes out
+        whole (`complete`) or as a labelled tail of whole lines (`truncated_tail`);
         while a member of the card's process group lives it is not read at
         all (`writers_live`). See `PosixOps.read_card_log`."""
         handle, card_id, log_path = ran

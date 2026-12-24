@@ -270,16 +270,16 @@ interpreter line, executed by descriptor.
   grant, lets the card run to its limit, stops its verified group, records
   `aborted_mid_card` with the failed and recovery cards, and revokes.
   *During the copy:* the copy starts only after `next` has finished with the
-  card and released the lock, and nothing in it changes the outcome `next`
-  reached: the recorded result, the audit, the queue and the grant are as `next`
-  left them. That outcome is told by `next`'s exit status and, when it was
-  written, the owner-readable summary line in `/var/log/arxcovo-session2/cards.log`
-  (the root-only `state.json` and `audit.jsonl` are the record), not by the copy.
-  If `next` dies or its reader closes or stalls during the copy, the output is
-  lost to the caller and stays in the root-only log; a one-use value lost this
-  way cannot be produced again in this plan, so stop with `revoke` and recover
-  through Path A. A hand-off value is usable only when `card_output.py` accepts
-  the copy and exits `0`.
+  card and released the lock, and it changes nothing `next` recorded. It is not
+  evidence of the outcome (`result` in the frame is only the exit code `next` is
+  about to return). The root-only `state.json` and `audit.jsonl` are the record,
+  as far as they could be written. The exit status and the `cards.log` line are
+  advisory: neither alone shows that the grant was removed. If `next` dies or its
+  reader closes or stalls during the copy, the output is lost to the caller and
+  stays in the root-only log; a one-use value lost this way cannot be produced
+  again in this plan, so stop with `revoke` and recover through Path A. A
+  hand-off value is usable only when `card_output.py` accepts the copy and exits
+  `0`.
 - **Continuation.** After a stop, a new plan may carry a validated
   `continuation` block: the earlier plan's digest, its audit digest, its full
   card list and the completed cards, which must be an exact prefix of it. The

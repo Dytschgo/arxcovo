@@ -179,11 +179,16 @@ checkout of this directory, and imports no part of the root runner. It exits `0`
    `complete`, `log_bytes` equals `copied`, and the content's SHA-256 is `sha256`.
 
 Then it writes the content to `OUT` through a new temporary file (mode `0600` set on
-its descriptor) and renames it into place. Otherwise it prints the reason, tries to
-remove `OUT` and says so on standard error if it cannot (that file must not be used),
-and exits `1`. It removes its temporary file only if it created it. The pipeline for a
-short-lived value (for example a signed envelope that must be used within 55 s) keeps
-`next`'s exit code and stops under `set -e` on a refusal:
+its descriptor) and renames it into place. Otherwise it first tries to remove its
+temporary file, if it created it, and `OUT`, and then exits `1`. A usage error touches
+no file and exits `64`. What it says on standard error (the reason, and a file it could
+not remove) is best effort: a closed standard error changes neither the cleanup nor the
+exit status. The one rule for the consumer is the exit status: a value is usable only
+when it is `0`. An interrupted run (a signal, a kill) does not exit `0`, but it can leave
+the temporary file `OUT.partial.<pid>` and an `OUT`, old or new, behind.
+
+The pipeline for a short-lived value (for example a signed envelope that must be used
+within 55 s) keeps `next`'s exit code and stops under `set -e` on a refusal:
 
 ```sh
 set -eu
@@ -201,14 +206,13 @@ stays owner-only.
 ### Failure, delay and exposure
 
 The copy starts only after `next` has finished with the card and released the lock,
-and nothing in it changes the outcome `next` reached: the recorded result, the audit,
-the queue and the grant are as `next` left them. That outcome is told by `next`'s exit
-status and, when it was written, the owner-readable summary line in
-`/var/log/arxcovo-session2/cards.log` (the root-only `state.json` and `audit.jsonl` are
-the record), not by the copy. If `next` dies or its reader closes or stalls during the
-copy, the output is lost to the caller and stays in the root-only log; a one-use value
-lost this way cannot be produced again in this plan, so stop with `revoke` and recover
-through Path A.
+and it changes nothing `next` recorded. It is not evidence of the outcome (`result` in
+the frame is only the exit code `next` is about to return). The root-only `state.json`
+and `audit.jsonl` are the record, as far as they could be written. The exit status and
+the `cards.log` line are advisory: neither alone shows that the grant was removed.
+If `next` dies or its reader closes or stalls during the copy, the output is lost to the
+caller and stays in the root-only log; a one-use value lost this way cannot be produced
+again in this plan, so stop with `revoke` and recover through Path A.
 
 A closed reader gives `EPIPE` at once. A reader that does not drain is cut off after
 10 s (`SIGALRM`; the descriptor's flags, shared with sudo, are left alone). In both

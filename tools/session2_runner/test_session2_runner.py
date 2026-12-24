@@ -1708,6 +1708,57 @@ class ConsumerCliTests(unittest.TestCase):
                 self.assertFalse(out.exists())
         self.assertEqual(self.cli(stream, "0", out)[0], 0)
 
+    def real_cli(self, *args, no_descriptor=False):
+        """Run the real process with a standard error that cannot be written: its
+        reader is closed or, with `no_descriptor`, descriptor 2 is not open."""
+        command = [sys.executable, "-I", "-B", consumer.__file__, *map(str, args)]
+        if no_descriptor:
+            command = ["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", *command]
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=writer, timeout=60)
+        finally:
+            os.close(writer)
+        self.assertEqual(proc.stdout, b"")
+        return proc.returncode
+
+    def test_a_closed_stderr_does_not_keep_an_old_out_after_a_refusal(self):
+        stream, out = self.tmp / "next.out", self.tmp / "card.out"
+        stream.write_bytes(self.frame(b"envelope\n")[:-3])
+        out.write_bytes(b"stale value from an earlier card\n")
+        self.assertEqual(self.real_cli(stream, "0", out), 1)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["next.out"])
+
+    def test_a_closed_stderr_with_an_out_that_cannot_be_removed_exits_1(self):
+        stream, out = self.tmp / "next.out", self.tmp / "card.out"
+        out.mkdir()  # cannot be unlinked as a file, nor replaced by one
+        for cut in (-3, None):  # refused before, and after, the temporary file exists
+            with self.subTest(cut=cut):
+                stream.write_bytes(self.frame(b"envelope\n")[:cut])
+                self.assertEqual(self.real_cli(stream, "0", out), 1)
+                self.assertEqual(sorted(p.name for p in self.tmp.iterdir()),
+                                 ["card.out", "next.out"], "its temporary file was left")
+
+    def test_a_closed_stderr_with_a_usage_error_exits_64_and_touches_no_file(self):
+        out = self.tmp / "card.out"
+        out.write_bytes(b"kept\n")
+        self.assertEqual(self.real_cli("next.out", out), 64)
+        self.assertEqual(out.read_bytes(), b"kept\n")
+
+    @unittest.skipUnless(os.name == "posix", "needs a shell that closes descriptor 2")
+    def test_a_missing_stderr_descriptor_changes_no_cleanup_or_status(self):
+        stream, out = self.tmp / "next.out", self.tmp / "card.out"
+        stream.write_bytes(self.frame(b"envelope\n")[:-3])
+        out.write_bytes(b"stale value from an earlier card\n")
+        self.assertEqual(self.real_cli(stream, "0", out, no_descriptor=True), 1)
+        self.assertFalse(out.exists())
+        self.assertEqual(self.real_cli(no_descriptor=True), 64)
+        stream.write_bytes(self.frame(b"envelope\n"))
+        self.assertEqual(self.real_cli(stream, "0", out, no_descriptor=True), 0)
+        self.assertEqual(out.read_bytes(), b"envelope\n")
+
     @unittest.skipUnless(hasattr(os, "fchmod") and os.name == "posix", "POSIX modes")
     def test_out_is_0600_whatever_the_umask(self):
         stream = self.tmp / "next.out"
