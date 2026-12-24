@@ -348,3 +348,82 @@ the custody of all of them before it publishes.
 - Host state left by an aborted or expired card is recovered only by the named
   Path A recovery card, never through this grant. The per-card table is in the
   [runbook](../sentinel-step6-runbook.md#mid-segment-expiry-recovery).
+
+## Amendment 2026-12-24: several grants instead of one (proposed)
+
+Status: **PROPOSED, needs the owner's decision.** Nothing in this section is approved,
+merged into the operation or deployed. Until the owner decides, the amendment of
+2026-12-21 above stands as written. Everything here is **unverified on real hardware**.
+
+### Proposed decision
+
+**PROPOSED, needs the owner's decision.** Session 2 uses several grants, one after the
+other, instead of one grant for `S6-05` through `S6-14-restore-timer`. Each grant has its
+own fixed card list, its own reviewed plan, its own install card and its own Path A
+approval. Between two grants nothing is granted, and people review what the first one
+printed before the next is approved. The implementation knows two grants:
+
+| Grant | Cards | What it does |
+| --- | --- | --- |
+| `G1` | `S6-05`, `S6-06`, `S6-07`, `S6-08` | Installs on disk and measures. Starts and enables no Arxcovo service |
+| `G2` | `S6-08-handover`, `S6-09`, `S6-10`, `S6-10-n1`, `S6-10-close`, `S6-14-restore-timer` | Compares the measured values, tests the closed state, stops everything again |
+
+No card in either grant signs an activation or installs the shipping record. A further
+grant needs its own reviewed change to the table and its own decision here.
+
+If accepted, this section replaces owner constraint 1 (Scope) of the 2026-12-21
+amendment, and the allowlisted issuance assignments and the continuation rule in its
+Mechanism. The other constraints stay: at most 4 hours, one boot, two pinned commands,
+recovery cards outside every grant, fail closed, full audit.
+
+### Proposed changes to the mechanism
+
+**PROPOSED, needs the owner's decision.**
+
+- **Fixed values.** Only a card's nonce, the boot ID and the issue time may differ between
+  the reviewed and the issued card. Every other value, the audit note included, is fixed
+  in the reviewed text or the plan.
+- **Inputs.** The approved install card copies every plan input into root custody and
+  checks the copy against the plan. Plan cards read only those copies. The schema, and
+  the runner again before each start, refuse a card whose text names a path the owner
+  login can write. This reads literal text: a path assembled at run time is for the card
+  review to find.
+- **The one owner file still read** after the install is the issued card, compared with
+  the review copy. It is opened without following links or blocking and must be one
+  regular file with one link and at most 1 MiB.
+- **Two clocks.** The wrapper, the runner and the install card confirm the boot and then
+  check both the wall clock and the time since boot. The 4-hour limits are constants.
+- **Revocation.** `revoke` writes the marker and removes the drop-in in the wrapper,
+  before the runner starts.
+- **Continuation.** `G1` can continue after a stop. `G2` cannot; it is repeated from its
+  first card, which measures again.
+- **Approval text.** The text and the counts the owner sees are generated from the plan
+  and the card table.
+
+### What a hostile program under the owner login can still do
+
+**PROPOSED, needs the owner's decision.** This belongs to the approval. Such a program can:
+
+- start the next card earlier than intended, take that card's output, or end the grant;
+- write the issued card and choose its nonce and, within the allowed window, its issue
+  time;
+- write wherever the owner login can, including the test directory once `G2` has handed
+  it over, and so make a later card refuse;
+- **falsify what reviewers read.** Every card output passes through the owner login on its
+  way to the reviewers. The digest in the output frame finds damage, not an attacker. A
+  falsified report can make a failed test look passed and so mislead reviewers and the
+  owner into approving a later grant. `G2` measures the host record values again as root
+  and compares them with the approved ones. A test result has no such second check.
+
+It cannot make a card of the grant run with a value nobody approved: the runner starts
+only the text pinned in the approved plan, apart from the three open values, and the
+inputs in root custody are the ones pinned there. This holds for values fixed in the card
+or the plan. It says nothing about whether the approved text is right, and a card that
+reads host state sees whatever that state is.
+
+### Open conflict
+
+**PROPOSED, needs the owner's decision.** `S6-10-close` has to take the test directory back
+from the owner login. That login can write the directory at that moment, and no plan card
+may name an owner-writable path. The code keeps the rule, so `G2` cannot be completed until
+the design settles this.

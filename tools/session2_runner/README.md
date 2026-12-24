@@ -3,9 +3,14 @@
 **Unverified on real hardware.** Nothing here has run on Sentinel. The tests use
 fakes, temporary trees and an unprivileged test build of the wrapper.
 
-This tool implements the single Path A approval for Step 6 Session 2
-(`S6-05` to `S6-14-restore-timer`) under the
-[ADR 0093 amendment of 2026-12-21](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner).
+**Proposed, not approved.** This version splits Step 6 Session 2 into several grants.
+That needs the owner's decision
+([ADR 0093, proposed amendment of 2026-12-24](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one-proposed)).
+Do not build or install it before then. The approved design is one grant for
+`S6-05` to `S6-14-restore-timer`
+([amendment of 2026-12-21](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner));
+this version can no longer build that one.
+
 Session 1 and every recovery card stay per-card Path A. The workflow is in the
 [Step 6 runbook](../../docs/sentinel-step6-runbook.md#session-2-single-approval-workflow).
 
@@ -19,34 +24,77 @@ On Linux with `gcc` the wrapper tests compile and run the real C source.
 
 | File | Role |
 | --- | --- |
-| `plan_schema.py` | `session2-plan.v1.json` schema; literal checks for `<owner-login>` and `<sudo-host>`; the issued-versus-review line diff; refuses recovery, Session 1 and reserved card IDs |
+| `plan_schema.py` | `session2-plan.v2.json` schema; the table of plan shapes; literal checks for `<owner-login>` and `<sudo-host>`; the issued-versus-review line diff; the check of what a card's text names |
+| `shared_blocks.py` | Text that cards carry byte for byte, such as `take_owner_file` and `require_all` |
+| `lint_cards.py` | Checks the whole card set before any review (see [Card-set lint](#card-set-lint)) |
 | `session2_runner.py` | Root state machine: `next`, `revoke`, `--timer-expire`, `--boot-cleanup` |
 | `runner_wrapper.c` | ELF that sudo executes by descriptor; checks root, verb, boot, expiry and the SHA-256 of the runner and plan on open descriptors, then executes `python3 -I -B /proc/self/fd/<n> <verb>` |
 | `build_runner.py` | Bundles `plan_schema.py` into the runner, writes `runner_pins.h`, compiles the hardened ELF and writes `runner-pins.v1.json` |
 | `card_output.py` | Non-root consumer of `next`'s output copy: parses the frame and writes the card's output only when it is complete and `next` exited `0` (proposed, not approved) |
-| `render_grant.py` | Renders the sudoers drop-in, the `S6-session2-grant-install.sh` Path A card and the `S6-session2-grant-revoke.sh` fallback; `audit-cards` scans review cards for sudoers checks |
+| `render_grant.py` | Renders the sudoers drop-in, the `S6-session2-grant-install.sh` Path A card, the `S6-session2-grant-revoke.sh` fallback and `approval.txt`; `audit-cards` scans review cards for sudoers checks |
+
+## Plan shapes
+
+A plan names one shape and lists exactly its cards, in order. `plan_schema.SHAPES` is
+the only table of shapes. A further grant is a new entry there, in its own reviewed
+change.
+
+| Shape | Cards | Continue after a stop |
+| --- | --- | --- |
+| `G1`, install and measure | `S6-05`, `S6-06`, `S6-07`, `S6-08` | Yes, from the first card that did not complete |
+| `G2`, closed-state test | `S6-08-handover`, `S6-09`, `S6-10`, `S6-10-n1`, `S6-10-close`, `S6-14-restore-timer` | No: the rest would skip the card that measures again |
+
+The table also fixes each card's recovery card. `S6-08-handover`, `S6-10-n1`,
+`S6-10-close`, `S6-05-rollback`, `S6-06-rollback` and `S6-05-reattach` are proposed
+names for cards that do not exist yet.
+
+**G2 cannot be completed yet.** `S6-10-close` has to take the test directory back from
+the owner login, but the owner login can write that directory when the card starts, and
+no plan card may name an owner-writable path. The design has to settle this. The code
+keeps the rule, and a test records the conflict.
+
+## Inputs, open values and clocks
+
+- **Inputs.** The plan lists every file its cards need: name, SHA-256 and size. The
+  install card copies each one from `<bundle-dir>/inputs/` into
+  `/var/lib/arxcovo-session2-inputs` (large images into `/var/lib/arxcovo-session2-large`)
+  and checks the copy. A plan card may read only those copies, by their full path. They
+  are removed when the grant ends.
+- **Open values.** Only `CARD_NONCE_HEX`, `CURRENT_BOOT_UUID` and `ISSUED_UTC_SECONDS`
+  may differ between a review copy and its issued card. Anything else, an audit note
+  included, is fixed text in the reviewed card or the plan.
+- **What a card may name.** `check_card_text` refuses a card that names a path the owner
+  login can write, an undeclared input, a path outside a short list of system
+  directories, or `sign-activation`. The renderer runs it before the approval, and the
+  runner runs it again on the root-owned review copy before each start.
+- **The issued card** is the one owner file read after the install. It is opened without
+  following links and without blocking, and must be one regular file with one link,
+  mode `0600` and at most 1 MiB.
+- **Clocks.** The plan holds the start as UTC and as seconds since boot. The wrapper,
+  the runner and the install card first confirm the boot and then check both. Setting
+  the wall clock back gains no time. A grant lasts at most 4 h and a card at most 4 h,
+  whatever the plan says.
 
 ## Build, pin and render
 
-1. Write the private plan: the current `boot_id`, `issued_utc_epoch`,
-   `expires_utc_epoch` (at most 4 h later), the owner login, UID and GID, the
-   sudo host, the machine-id digest, the bundle and issued directories, the
-   fixed paths, and one entry per Session 2 card in order. Each card names its
-   review digest, `max_runtime_seconds`, its `recovery_card` and the
-   `allowed_substitutions` (always `CARD_NONCE_HEX` as `hex64`). Substitution
-   kind `utc_ts` must fall in the same issuance window as `utc_epoch`
-   (`[now - 900, now + 60]`); use `historical_utc_ts` for a past timestamp that
-   is only calendar-checked. The TTL starts at plan time, so review promptly.
-   A plan that continues after a stop adds a `continuation` block
-   (`prior_plan_sha256`, `prior_audit_sha256`, `prior_plan_cards`,
-   `completed_cards`). The completed cards must be an exact prefix of the prior
-   cards, and `cards` must be exactly the remaining suffix (one card is allowed,
-   for example a lone `S6-14-restore-timer`).
+0. Run the [card-set lint](#card-set-lint) until it passes.
+1. Write the private plan: the shape, the current `boot_id`, `issued_utc_epoch`,
+   `issued_boottime_s` (whole seconds from `CLOCK_BOOTTIME`, read at the same moment),
+   `expires_utc_epoch` (at most 4 h later), the owner login, UID and GID, the sudo host,
+   the machine-id digest, the bundle and issued directories, the fixed paths,
+   `reviewed_evidence_sha256`, the inputs, and one entry per card in the shape's order.
+   A card entry holds only its ID, its review digest and `max_runtime_seconds`. The TTL
+   starts at plan time, so review promptly. A `G1` plan that continues after a stop adds
+   a `continuation` block (`prior_plan_sha256`, `prior_audit_sha256`,
+   `prior_plan_cards`, `completed_cards`). The completed cards must be an exact prefix
+   of the shape, and `cards` must be exactly the rest.
 2. On a reviewed Linux build host, run
    `python3 -I -B build_runner.py --plan PLAN --out DIR`. The production build
    never defines `ARXCOVO_TEST_ALLOW_NONROOT` and refuses an ELF carrying the
    test marker.
-3. Run `python3 -I -B render_grant.py render --plan PLAN --pins DIR/runner-pins.v1.json --out OUT`.
+3. Run `python3 -I -B render_grant.py render --plan PLAN --pins DIR/runner-pins.v1.json --cards CARDS --out OUT`.
+   `CARDS` holds the review copies as `<card-id>.sh`. `OUT/approval.txt` is the text the
+   owner approves; do not write one by hand.
 4. Run `python3 -I -B render_grant.py audit-cards <review cards>`. Fix only the
    flagged lines during the Sentinel card re-audit. The standard
    `/etc/sudoers.d` before/after trap is always flagged with
@@ -59,8 +107,8 @@ On Linux with `gcc` the wrapper tests compile and run the real C source.
    digest file refuses. The line carries no digest, so the build order is
    acyclic: adjust the review cards, write the plan, build the runner, then
    render the drop-in and install card.
-5. Copy `session2-runner`, `session2_runner.py`, `session2-plan.v1.json` and
-   `review/<card-id>.sh` into the owner bundle directory. Independently review
+5. Copy `session2-runner`, `session2_runner.py`, `session2-plan.v2.json`,
+   `review/<card-id>.sh` and `inputs/<name>` into the owner bundle directory. Independently review
    the rendered install card and pin its digest. Run its `--check` without root.
 
 Rendered files, plan values and pins are owner-private. Keep them out of the
@@ -73,11 +121,13 @@ repository and of agent output.
   `fdexec=always`. `sudo -n -k -- /usr/bin/true` must still refuse.
 - The wrapper fails closed. If `next` runs on the wrong boot, after expiry or
   with any integrity failure, it unlinks the drop-in before exiting.
+- `revoke` removes the grant in the wrapper, in C, before Python starts. So a full disk,
+  a full `/run`, too little memory, a missing runner or a card that hangs cannot keep
+  the grant alive. The cleanup after it may then be incomplete and says so.
 - The runner takes `flock` on `runner.lock` and keeps `state.json` (`0600`,
   atomic write and fsync), `audit.jsonl` and a card log. It runs only
   `plan.cards[next_index]`. The issued card must match the root review copy
-  line for line, except for allowlisted `NAME=` assignments with anchored values
-  and a fresh nonce. Then come `bash -n` and the card's `--check` as the owner
+  line for line, except for the three open values, with a fresh nonce. Then come `bash -n` and the card's `--check` as the owner
   (fed on stdin, so the copy stays `0600 root:root`). The card itself runs in
   its own session with `LC_ALL=C PATH=/usr/bin` and `umask 077`.
 - A refusal, a non-zero exit, a change to `/etc/sudoers.d` or a runtime overrun
@@ -94,14 +144,16 @@ repository and of agent output.
   `next`, the timer or `revoke`: grant removed, card allowed to its limit,
   group stopped, `aborted_mid_card` recorded, grant revoked.
 - The `--check` output is read incrementally and capped at 1 MiB; a longer or
-  slower check is killed and refused.
+  slower check is killed and refused. Every line must be `pass NAME` or
+  `unknown NAME`, at least one must be a `pass`, and the last must be whole. Empty,
+  cut-off or framed output and any other line refuse.
 - At expiry the timer unit marks expiry, then removes the grant immediately, but
   never kills a card inside its own `max_runtime_seconds`. The boot cleanup unit
   removes the grant and any leftover runner files after any reboot.
 - Each card start is rechecked under the lock immediately before launch:
   no revoke marker, state not expired, same boot, the
   pinned drop-in present in `/etc/sudoers.d` as `root:root` `0440`, and last
-  the clock against the deadline; that checked time is the recorded start.
+  both clocks against the deadline; the checked UTC time is the recorded start.
   Every path that removes the grant writes `<state-dir>/expired` first: the
   runner (including boot cleanup and the plan-error fail-closed path), the
   first `ExecStartPre=` of the timer and boot-cleanup units, the wrapper on
@@ -235,3 +287,56 @@ live writer and may write to the log after the copy; the copy is then complete f
 log as it stood. The `--check` output that `next` prints before the card is written
 without a deadline while the lock is held, so a reader that does not drain can hold
 `next` and its lock there, before the card starts.
+
+## Card-set lint
+
+```sh
+python3 -I -B tools/session2_runner/lint_cards.py CARDSET_DIR
+```
+
+`CARDSET_DIR` holds `cards/<card-id>.sh` for every card of every shape and every recovery
+card, `cardset.v1.json` (fields, placeholders and relations; the format is at the top of
+`lint_cards.py`) and `approvals.txt`, which must be the output of `--print-approvals`.
+`--print-block NAME` prints a shared block to paste. After the placeholders are filled
+in, run it again with `--rendered --plan PLAN`.
+
+The lint reads text. It finds a forgotten or altered piece. It does not show that a card
+does the right thing, and an author who hides a path or a command from it can. The card
+review stays.
+
+Each rule has failing examples in the tests. "Runtime" means the runner, wrapper or
+install card enforces it on the host as well.
+
+| # | Rule | Enforced by | Test |
+| --- | --- | --- | --- |
+| 1 | Only nonce, boot and issue time are open | Schema, runtime, lint | `test_rule_1_…`, `test_next_refuses_a_card_text_the_plan_rules_forbid` |
+| 2 | No plan card names an owner-writable path | Schema, runtime, lint, for paths written out in the text | `test_rule_2_…`, `test_plan_schema.py` |
+| 3 | Owner files only through `take_owner_file` | Lint for recovery cards; the install card is rendered with it | `test_rule_3_…`, `TakeOwnerFileTests` |
+| 4 | No owner file before `begin` | Lint for recovery cards | `test_rule_4_…` |
+| 5 | One placeholder, one value | Lint, for the relations the manifest declares | `test_rule_5_…` |
+| 6 | "All passed" needs an item and refuses unknown lines | Runtime for `--check`; lint sends list checks to `require_all` | `test_rule_6_…`, `RequireAllTests`, `test_check_verdict_…` |
+| 7 | No shipping record moves while the daemon runs | Lint, stricter: no card of `G1`, `G2` or recovery moves it at all | `test_rule_7_…` |
+| 8 | A defined check is called; custody and timer cards check for live workloads | Lint; what the check itself does is for review | `test_rule_8_…` |
+| 9 | Measured and compared fields are the same | Lint and the `measured_fields` block | `test_rule_9_…`, `MeasuredFieldTests` |
+| 10 | A policy field never comes from the host | Lint, by the field's group | `test_rule_10_…` |
+| 11 | Both clocks after the boot; every deadline capped | Schema, runtime; lint for deadlines inside cards | `test_rule_11_…`, `test_a_wall_clock_set_back_gains_no_time`, `test_the_boot_clock_alone_expires_the_grant` |
+| 12 | No activation signing card | Shape table, runtime, lint | `test_rule_12_…`, `test_the_shape_table` |
+| 13 | Services are not enabled at boot | Lint and the `require_not_enabled` block | `test_rule_13_…`, `HostBlockTests` |
+| 14 | 100 GiB free after `S6-05`, not 250 | Lint and the `require_free_gib` block | `test_rule_14_…`, `HostBlockTests` |
+| 15 | Stop and recovery cards never refuse on memory or network | Lint and the `log_capacity` block; the revoke card is rendered with it | `test_rule_15_…`, `RevokeCardRunTests` |
+| 16 | The cleanup pattern matches every card name | Lint and the `card_temp` block | `test_rule_16_…`, `HostBlockTests` |
+| 17 | Approval text and counts come from the card list | Renderer, lint | `test_rule_17_…`, `test_approval_…` |
+
+The lint also refuses `losetup -f`: stored device numbers depend on fixed loop devices.
+
+**Left to the card review:** whether a card does what its line in the approval says;
+paths and commands assembled at run time; whether a measuring function reads the right
+thing; whether `require_no_workload` really finds every live workload; the order of
+steps inside a card, beyond rules 4 and 8; and whether the evidence behind
+`reviewed_evidence_sha256` was read at all.
+
+**Limits:** the owner login controls the issued card's directory, so a file system it
+mounts there can stall the read before a card starts, with the lock held. `revoke` still
+removes the grant then. The expiry timer runs on a clock that stops while the host
+sleeps; the check before each start does not, so no card starts late, but the drop-in can
+stay in place longer after a suspend.
