@@ -1632,7 +1632,7 @@ instead of `service uninstall`; once it has been started, this rule stands uncha
 started" means that the new `arxd` service has never been started. `S6-04` runs the `arxd`
 program for `service install`; that is no start of the service. The card also works only until
 the stage installer in `S6-10` has made its first change. The card proves
-"never started" itself from evidence on the host and refuses if that evidence is missing or
+both parts itself from evidence on the host and refuses if that evidence is missing or
 unclear; the order of the cards alone is not enough. No card is approved, and this is
 **unverified on real hardware**.
 

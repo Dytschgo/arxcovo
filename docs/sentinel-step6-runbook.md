@@ -1436,7 +1436,7 @@ No card is approved, and it does not exist yet. It is **unverified on real hardw
   approval.
 - **Limit:** it works only while the new `arxd` service has never been started, and only until
   the stage installer in `S6-10` has made its first change. After that there is no prepared
-  way back to the old release. The card proves "never started" itself from evidence on the host. It
+  way back to the old release. The card proves both parts itself from evidence on the host. It
   refuses if that evidence is missing or unclear. The order of the cards alone is not enough.
   `S6-04` runs the `arxd` program for `service install`; that is no start of the service.
 - **A stop inside `S6-10`:** `S6-10` first copies its input files and then starts the stage

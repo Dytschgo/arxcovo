@@ -97,7 +97,7 @@ exception, **one combined undo card, "back to the old service"**, runs these ste
 - After an interruption the same card can be run again. Each repeat is a new typed approval.
 - It works only while the new `arxd` service has never been started, and only until the stage
   installer in `S6-10` has made its first change. After that there is no prepared way back to
-  the old release. The card proves "never started" itself from evidence on the host. It refuses
+  the old release. The card proves both parts itself from evidence on the host. It refuses
   if that evidence is missing or unclear. The order of the cards alone is not enough.
   `S6-04` runs the `arxd` program for `service install`; that is no start of the service.
   *Dylan was told "until the new program's setup has begun". The babysitter made that point

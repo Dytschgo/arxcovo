@@ -74,7 +74,7 @@ The one approved run, [51501863338](https://github.com/Dytschgo/arxcovo/actions/
 ### Blockers and next steps
 
 - **Waiting for an answer:** a second guest-trace attempt, on a quiet host.
-- **Waiting for Dylan, in one bundle once the cards pass:** the frozen-file confirmation in [ADR 0101](adr/0101-limited-root-service-handshake.md), #1117, the root approvals, no return to the legacy release after `S6-10`, and the DNS fence rerun.
+- **Waiting for Dylan, in one bundle once the cards pass:** the frozen-file confirmation in [ADR 0101](adr/0101-limited-root-service-handshake.md), #1117, the root approvals, no return to the legacy release once the new `arxd` service has been started or the stage installer in `S6-10` has made its first change, and the DNS fence rerun.
 - Then: trace, Step 5 record, final card audit and a cross-model card review. Everything past `S6-03c` is **unverified on real hardware**.
 - Check the weekly mutation run on 2026-12-28.
 
