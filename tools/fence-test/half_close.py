@@ -3,7 +3,7 @@
 In the experiment's guest, `nc` closes that side right after the query. This asks the server the same way, with plain
 sockets: no QEMU, no capture, no DNS change, and no name of the experiment. The result is only printed and never fails the job.
 Only fixed strings and numbers are printed."""
-import os, socket, struct, sys, threading, time
+import errno, os, socket, struct, sys, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -14,6 +14,7 @@ import filter_readback as R  # noqa: E402
 
 PORT, LIMIT, TRIES, PAUSE = 53, 3, 10, 0.01  # seconds for a whole try; the pause is about the guest's own, 6 to 8 ms
 VARIANTS = {'A': 'sending side stays open', 'B': 'closed right after the query', 'C': 'closed %d ms after the query' % (PAUSE * 1000)}
+GONE = {errno.ENOTCONN, 10057}  # closing a side of a connection that was already reset; the number is Windows'
 # Public names of domain registries, one for each try: a name asked for twice would be answered faster the second time.
 NAMES = ['nic.' + tld for tld in 'at be br ch cl co cr cz de dk es eu fi fr gr hu io is it jp kr lu lv mx nl pl pt se si sk'.split()]
 MOSTLY = 8  # of 10
@@ -52,8 +53,8 @@ def attempt(server, name, variant):
         how = 'timeout'
     except ConnectionError:
         how = 'reset'
-    except OSError:
-        how = 'error'
+    except OSError as e:
+        how = 'reset' if e.errno in GONE else 'error'
     if not connected:
         how = 'no connection (%s)' % how
     elif data and 'answer' not in how:

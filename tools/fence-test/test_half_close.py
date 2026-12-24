@@ -1,5 +1,5 @@
 """Offline tests of the half-close check, against a small DNS server on the loopback address."""
-import contextlib, io, re, socket, struct, threading, unittest
+import contextlib, errno, io, re, socket, struct, threading, unittest
 from unittest import mock
 
 import fence
@@ -99,6 +99,14 @@ class HalfClose(unittest.TestCase):
             port = s.getsockname()[1]
         with mock.patch.multiple(C, PORT=port, LIMIT=2):  # nothing listens there now; Windows takes its time to say so
             self.assertRegex(C.attempt('127.0.0.1', 'nic.at', 'A')[0], r'\Ano connection \((?:reset|timeout)\)\Z')
+
+    def test_each_system_s_answer_to_closing_a_connection_that_was_reset(self):
+        for error, want in ((OSError(errno.ENOTCONN, 'x'), 'reset'), (OSError(10057, 'x'), 'reset'), (ConnectionResetError(10054, 'x'), 'reset'), (OSError(errno.EINVAL, 'x'), 'error')):
+            def shutdown(self, how):
+                raise error
+            nop = lambda self, *a: None
+            with mock.patch.object(C.socket, 'create_connection', lambda *a: T.fake(sendall=nop, settimeout=nop, shutdown=shutdown)()):
+                self.assertEqual([C.attempt('x', 'nic.at', v)[0] for v in 'BC'], [want] * 2)
 
     def test_the_rule(self):
         for a, b, want in ((10, 0, True), (8, 2, True), (7, 0, False), (10, 3, False), (10, 10, False), (0, 0, False), (0, 10, False)):
