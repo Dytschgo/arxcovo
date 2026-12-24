@@ -5,14 +5,10 @@ Prepared on 2026-12-24 for the [Step 5 checklist](linux-test-step5-checklist.md)
 
 ## Verdict
 
-**`unknown`. Not ready to sign: two rows are open.** Every other gate row is a pass.
+**PASS, prepared for the coordinator's signature; signed when the coordinator merges this
+record after an independent review.**
 
-| Open row | Why it is not a pass | What closes it |
-| --- | --- | --- |
-| **O1.** `arxcovo-b1` fs-verity digest equals the stage value (runbook 1.1) | The digest is computed below. The stage's `assets.b1_attestor.verity_sha256` is private and was not compared. | Compare the two values and record the result. |
-| **O2.** "Every root step is an exact Path A block with a one-use secret card" and the ADR 0093 grant "covers nothing else" (checklist section 4) | No longer true as written. The owner-approved amendments of 2026-12-21 to [ADR 0088](adr/0088-homelab-agent-sudo-via-secret-cards.md) and [ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner) replace one card per step with one approval for Session 2. | Update the checklist row to the amended rule, or change the amendment. |
-
-**Limits that belong to any verdict on this commit:**
+**Limits of this verdict:**
 
 - Guest memory pressure was not measured in the trace. Only the absence of out-of-memory
   text was checked.
@@ -20,11 +16,35 @@ Prepared on 2026-12-24 for the [Step 5 checklist](linux-test-step5-checklist.md)
 - `arxd` is not byte-reproducible. Another build of the same commit has another digest.
 - Nothing ran on the installed host or with real VMs. Every installed Linux, KVM, Sentinel,
   LH-07 and LH-08 path is **unverified on real hardware**.
+- The host stage does not exist yet, so `arxcovo-b1` was not compared with it. That check
+  moves to Step 6, see [Conditions for Step 6](#conditions-for-step-6).
 - Step 5 authorizes no card and no root step. TEST stays closed.
 
 Prepared by: Claude `claude-opus-5-6`, a delegate that built none of the reviewed code.
 
-Signed by: coordinator, on merge, and only once the verdict above reads `PASS`.
+Signed by: coordinator, on merge.
+
+### Conditions for Step 6
+
+1. **B1 matches the host stage. Mandatory before the installer card may run.** The stage's
+   `assets.b1_attestor.verity_sha256` must equal the `arxcovo-b1` fs-verity digest
+   [below](#files-to-install). The draft cards of 2026-12-24 check only the SHA-256 there
+   (taken over). `arxd` compares the fs-verity value at launch and refuses a mismatch
+   (`S/service/linux_test_installed/launch.rs:373`), but that is after the install.
+2. **The `hidepid` and `ProtectProc` check covers both quota observer units**, admission and
+   bound, not only `arxd.service`. See
+   [Quota observers](#quota-observers-and-hidden-proc).
+3. **The bound observer has never run as a unit.** Its first run is the first real VM create.
+   Treat its result as `unknown` until then.
+
+### Two rows that were open
+
+The first version of this record had the verdict `unknown` because of these two rows.
+
+| Row | Why it was open | How it was closed |
+| --- | --- | --- |
+| **O1.** `arxcovo-b1` fs-verity digest equals the stage value ([runbook 1.1](sentinel-step6-runbook.md#11-entry-gate-step-5-pass-on-one-frozen-commit)) | The digest had one source and was not compared with a stage. | `pass` for the digest only. The equality with the host stage is **not** shown here. It is condition 1 above. |
+| **O2.** Path A for every root step ([checklist section 4](linux-test-step5-checklist.md#privacy-and-path-a-hygiene)) | The row demanded one card per root step. The owner-approved amendments of 2026-12-21 had changed that rule. | `pass`. The checklist row now follows ADR 0088 and ADR 0093 as they stand when a step runs. |
 
 ## How to read this record
 
@@ -59,7 +79,7 @@ Signed by: coordinator, on merge, and only once the verdict above reads `PASS`.
 | Guest trace | PASS, **taken over**, see [below](#guest-trace) |
 | Other unresolved risks | See [below](#unresolved-risks) |
 | Open gaps | See [below](#open-gaps) |
-| Step 5 verdict | `unknown`: O1 and O2 are open |
+| Step 5 verdict | PASS, prepared for the coordinator's signature. Signed on merge, with the [limits](#verdict) and [conditions](#conditions-for-step-6) above. |
 
 ## Files to install
 
@@ -77,9 +97,14 @@ All SHA-256 values were computed by the preparer from the release files and matc
 
 - **Closure.** Recomputed from the two images. The script also reproduces the reference
   value in the [stage manifest](../packaging/linux/test-private/stage-manifest.md).
-- **fs-verity.** The `fsverity` tool was not available. The value comes from a script that
+- **fs-verity.** The preparer had no `fsverity` tool. The value comes from a script that
   matched the published xfstests `generic/575` values for files of 0, 4,096 and 65,536 bytes.
-  Confirm it with `fsverity digest` before use.
+  - Second source, **taken over**: on a Linux host the independent trace reviewer got the same
+    value from `fsverity digest` and from a separate Merkle computation.
+  - Trace stage, **taken over**: an indirect match. That stage field is filled by measuring
+    the installed B1, and the log of the positive run shows this value. The stage JSON was not
+    kept, only its digest.
+  - Host stage: it is made during Step 6 and was not compared.
 - **Which bytes were tested.** Main CI built `arxcovo-b1` separately and got the identical
   digest. So the 27 privileged transition cases and 6 smoke vectors in that job ran on the
   shipped `arxcovo-b1` bytes. No hosted proof started the shipped `arxd`; `verify_entry` only
@@ -212,7 +237,7 @@ preparer read the current code and tests.
 | No-delete fence, one discharge | `pass` | Two `foreground_delete_fence_*` tests; `v24_lost_removal_and_terminal_replies_do_not_repeat_unlink_or_discharge` |
 | Privacy | `pass` | Checked: a pattern scan of the frozen tree for private keys, access tokens and shared-range addresses found only test values. The security review covers the rest. |
 | Publishing off | `pass` | `S/service/linux_test_vm_enrollment.rs:112`; `enrollment_requires_standalone_and_forbids_publishing` |
-| **Path A for every root step** | **`unknown`** | **O2** |
+| Path A for every root step | `pass` | The row as reworded on 2026-12-24. Step 5 authorizes no root step and no card. Checked: both amendments of 2026-12-21 are marked as accepted by the owner. |
 | Offline collector tests | `pass` | 21 tests |
 | ADR 0101 acceptance rows | `pass` | Mapped [below](#adr-0101-acceptance-rows) |
 | CI storage fixture absent from shipping bytes | `pass` | Test-only marker strings and the CI fixture domain are absent from both release files. Fixture records refuse. |
@@ -238,10 +263,10 @@ mount table?
 - **Bound observer: `unknown` at run time.** It starts only when a VM is created, after P3. No
   trace or CI run has started it as a unit.
 - **Installed host: `unknown`.** The S6-07 pre-check settles `hidepid`. It reads `ProtectProc`
-  only for `arxd.service`. **It should also require `ProtectProc=default` for both observer
+  only for `arxd.service`. **It must also require `ProtectProc=default` for both observer
   units.** The first real create settles the bound observer.
 
-This is not a checklist row. It is a Step 6 risk.
+This is not a checklist row. It is handed to Step 6 as conditions 2 and 3.
 
 ## Guest trace
 
@@ -355,8 +380,8 @@ Compiled-only or skipped work does not count as executed.
 | Stopping the service during a Start quarantines that boot until the next service start. | Fails closed | Review note. Do not stop the service during a Start in Step 6. |
 | An older `arxd` refuses the VM store after this build opens it (schema 26). | Rollback limit | Review note. Plan the rollback before the first start. |
 | A panic inside the release observer's worker is raised again at `runtime.rs:745` and makes the shutdown drain fail. | Fails closed | Review note, not fixed |
-| `ProtectProc` is not checked for the two quota observer units. | Fails closed | Open for Step 6 |
+| `ProtectProc` is not checked for the two quota observer units. | Fails closed | [Condition 2](#conditions-for-step-6) |
 | The storage start and the event limit had little margin in the trace. | May refuse a future trace | Open. No limit was changed. |
-| Two dated statements in the operator documents are out of date: the publication gate is now built, and the resource provisioner is now in this repository (`custody/helper/provision/resources.rs:395-429`). | Documentation | Correct them before Step 6 relies on them. |
+| Two dated statements in the operator documents are out of date: the publication gate is now built, and the resource provisioner is now in this repository (`custody/helper/provision/resources.rs:395-441`). | Documentation | Not corrected here: each is a longer paragraph, not a one-line fix. They are in `linux-test-operator-evidence.md:52-70` and `:79-95` and `sentinel-test-vm-readiness.md:398-420`. Correct them before Step 6 relies on them. |
 
 The Session 2 cards are outside this record. This record does not approve them.

@@ -345,9 +345,13 @@ and [(b)](adr/0101-limited-root-service-handshake.md#b-service-listener-and-priv
 - [ ] Public publishing stays off.
   [TEST enrollment](../crates/arxd/src/service/linux_test_vm_enrollment.rs#L112)
   refuses `allow_publishing`.
-- [ ] Every root step is an exact Path A block with a one-use secret card under
-  [ADR 0088](adr/0088-homelab-agent-sudo-via-secret-cards.md). The status-only grant in
-  [ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md) covers nothing else.
+- [ ] Every root step follows the owner-approved path in
+  [ADR 0088](adr/0088-homelab-agent-sudo-via-secret-cards.md) and
+  [ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md) as they stand when the step
+  runs. Step 5 authorizes no root step and no card. Present state: the
+  [amendment of 2026-12-21](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner).
+  The Session 2 design is being revised with the owner. (Reworded on 2026-12-24. The row
+  used to demand one secret card for every root step.)
 - [ ] Offline collector tests pass:
   `python3 -I -B -m unittest discover -s scripts -p 'test_sentinel_installed_paths.py'`.
   Step 5 does not run the collector on Sentinel.
