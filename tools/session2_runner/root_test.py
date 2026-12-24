@@ -298,6 +298,10 @@ def test_grant(work):
         path.chmod(0o440)
     run("visudo", "-c")
     run("useradd", "--create-home", "--shell", "/usr/bin/bash", LOGIN)
+    # An administrator, as on the target: Path A itself is sudo with a password.
+    general = Path("/etc/sudoers.d/10-arx-root-test")
+    general.write_text(f"{LOGIN} ALL=(ALL:ALL) ALL\n")
+    general.chmod(0o440)
 
     grant = Grant(work, "whole")
     run("runuser", "-u", LOGIN, "--", "bash", "-s", "--", "--check",
