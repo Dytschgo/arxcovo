@@ -1,6 +1,6 @@
 ## Docs Batch 85 — main `76b0464fb` (2026-12-24)
 
-**The Step 6 build is frozen again, and its four planned hosted runs passed. The guest trace did not pass, so Step 5 is unsigned and `S6-04` stays on hold.** The freeze commit is `aa3f69ebaa19139bed0c127d379b6861a4f2d732`, with `HEAD:crates` `a2dadf8efd3072f38a513b4f8ef1b8dcd3d0b136`. The last merged PR is [#1116](https://github.com/Dytschgo/arxcovo/pull/1116), `76b0464fbd72b2cef7c85fd89e4dc2ba8cadbc13`; it leaves the freeze commit in force. `main` CI [51501827740](https://github.com/Dytschgo/arxcovo/actions/runs/51501827740) and Ratchet [51501827730](https://github.com/Dytschgo/arxcovo/actions/runs/51501827730) are green.
+**The Step 6 build is frozen again, and its four planned hosted runs passed. Step 5 is unsigned: the guest trace did not pass, and the frozen-file confirmation in [ADR 0101](adr/0101-limited-root-service-handshake.md) is pending. `S6-04` stays on hold.** The freeze commit is `aa3f69ebaa19139bed0c127d379b6861a4f2d732`, with `HEAD:crates` `a2dadf8efd3072f38a513b4f8ef1b8dcd3d0b136`. The last merged PR is [#1116](https://github.com/Dytschgo/arxcovo/pull/1116), `76b0464fbd72b2cef7c85fd89e4dc2ba8cadbc13`. It changes `HEAD:crates` on `main` to `9e639da1212476b9ae706f2cc00915a38bc19998`, by test code in `vm/qemu_args.rs` only; the freeze commit stays in force. `main` CI [51501827740](https://github.com/Dytschgo/arxcovo/actions/runs/51501827740) and Ratchet [51501827730](https://github.com/Dytschgo/arxcovo/actions/runs/51501827730) are green. The advisory macOS run `51501827758` is red because its Rust job was cancelled.
 
 ### Owner decisions (Dylan)
 
@@ -57,7 +57,7 @@ Babysitter decision, under delegation: a separate allowance of one planned run e
 
 Two independent audits (Claude `claude-opus-5-6`) of the drafts **failed**: first with seven blockers, then with five. The author is on fix round 2 of 3. No card has run. Two findings matter beyond the cards:
 
-- After the new `arxd` first starts at `S6-10`, the legacy release cannot open its database again: the schema moves from 5 to 6. The rows are carried over. The runbook still says this is "not established" and plans no backup.
+- After the new `arxd` first starts at `S6-10`, the legacy release cannot open its database again: the schema moves from 5 to 6. The rows are carried over. The runbook still says this is "not established" and plans no database backup.
 - The plan is estimated at 114 to 214 of the 240 minutes, unmeasured, with no planned pause.
 
 [#1117](https://github.com/Dytschgo/arxcovo/pull/1117), which copies each card's log to the owner, is a reviewed draft. Its ADR 0093 change waits for Dylan.
