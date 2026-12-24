@@ -996,10 +996,12 @@ its grant and this whole workflow are **unverified on real hardware**.
    After the card has exited and its result, the audit and any revocation are
    written, `next` copies the card's log to its standard output as one framed copy
    (proposed, not approved). Take a value a later step needs (a signed envelope, a
-   digest, a receipt) only from a copy that is complete under the
-   [runner README](../tools/session2_runner/README.md#card-output-copy) rule; any
-   other copy means the value is not available, and the log stays in root custody.
-   The copy reaches the agent session and its transcript, as per-card Path A output does.
+   digest, a receipt) only when `next` exited `0` and `card_output.py` accepts its copy
+   as complete, as in the
+   [runner README](../tools/session2_runner/README.md#using-a-hand-off-value) pipeline.
+   Any other copy means the value is not available, and the log stays in root custody.
+   The copy reaches the agent session and its transcript, as per-card Path A output
+   does, and reaches any process under the login that calls `next`.
 4. **Non-root steps.** `N-closed`, `N-LH-07` and `N-LH-08` run between the `next`
    calls exactly as written below, with their cold-idle waits. They use no root.
 5. **The end.** After the separate `S6-14-restore-timer` card succeeds, the runner revokes the grant
@@ -1032,12 +1034,19 @@ still counts as completed: the runner excuses exactly the removal of the pinned
 terminal; after the card has exited, `next` copies that log, capped at 1 MiB, to its
 own standard output (proposed, not approved: see the
 [ADR 0093 amendment](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner)
-status). If `next` dies anyway (for example `SIGKILL`), the next `next`, the expiry timer or
-`revoke` finds the stale `in_flight` record. It removes the grant, lets the card run
-to its own limit, stops its verified process group, records `aborted_mid_card` with
-`failed_card` and `recovery_card`, and revokes. A stop of the whole cgroup, such as a
-restart of the T3 user service, bypasses that signal shielding; it lands in the same
-fail-closed settle and recovery path. Each start is also rechecked under the lock right
+status). There are two phases. *While the card runs:* if `next` dies anyway (for example
+`SIGKILL`), the next `next`, the expiry timer or `revoke` finds the stale `in_flight`
+record. It removes the grant, lets the card run to its own limit, stops its verified
+process group, records `aborted_mid_card` with `failed_card` and `recovery_card`, and
+revokes. A stop of the whole cgroup, such as a restart of the T3 user service, bypasses
+that signal shielding; it lands in the same fail-closed settle and recovery path.
+*During the copy:* the card's result, the audit and any revocation are already recorded
+and the lock is free. If `next` dies, or its reader closes or stalls, the card keeps its
+recorded result. A completed card counts as completed, the grant (if still installed)
+stays for the following card, and the following `next` moves on. The card's output is
+lost to the caller but stays in the root-only log. A one-use hand-off value lost this way
+(for example a signed envelope) cannot be produced again in this plan: stop with
+`revoke` and recover through Path A. Each start is also rechecked under the lock right
 before the card is launched: expiry marker absent, state not expired, same boot, the
 pinned drop-in present as `root:root` `0440`, and last the deadline, whose checked time
 becomes the recorded start. Otherwise the card never starts, its nonce is not used and the

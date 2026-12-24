@@ -8,6 +8,7 @@ groups and signals (systemctl and visudo are stubbed).
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -29,6 +30,7 @@ except ImportError:  # pragma: no cover - the Linux-only tests are skipped there
     fcntl = termios = None
 
 import build_runner
+import card_output as consumer
 import plan_schema as schema
 import session2_runner as runner
 from test_plan_schema import CARD_IDS, NOW, BOOT_ID, encode, issue, make_plan, nonce, review_bytes
@@ -133,6 +135,7 @@ class FakeOps:
         self.read_status = None  # force read_card_log's status (e.g. "custody")
         self.write_error = None  # what write_out to stdout returns (e.g. "EPIPE")
         self.out = []  # every write_out, with what was settled at that moment
+        self.reads = []  # each read_card_log: was the log withheld unread?
 
     def _under_state_dir(self, path):
         return self.state_dir is not None and path.startswith(self.state_dir + "/")
@@ -242,9 +245,12 @@ class FakeOps:
     def release_lock(self, token):
         self.locked = False
 
-    def read_card_log(self, handle, log_path, cap):
+    def read_card_log(self, handle, cap, withhold=False):
         card = self.handle_cards[handle.pid]
         data = self.card_output.get(card, f"out-{card}\n".encode())
+        self.reads.append(withhold)
+        if withhold:
+            return "writers_live", b"", len(data)
         if self.read_status is not None:
             return self.read_status, b"", len(data)
         if len(data) > cap:
@@ -1324,21 +1330,27 @@ class FakeRunnerTests(unittest.TestCase):
 
     def assert_copied_after_settling(self, code, card="S6-05"):
         """One frame, written once the lock is released and the state, audit
-        and drop-in are final; its `result` is the exit code `next` returned."""
+        and drop-in are final; its `result` is the exit code `next` returned,
+        and only an exit code of 0 gives a usable hand-off value."""
         (out,) = self.frames()
         self.assertFalse(out["locked"], "copied while holding the lock")
         self.assertEqual(out["state"], self.ops.state_bytes, "state written after the copy")
         self.assertEqual(out["lines"], self.ops.lines, "audit written after the copy")
         self.assertEqual(out["paths"], self.ops.paths, "revocation finished after the copy")
         self.assertEqual(out["seconds"], runner.COPY_SECONDS)
-        self.assertEqual(runner.complete_card_output(out["data"], code), f"out-{card}\n".encode())
-        fields, _ = runner.parse_output_frame(out["data"])
-        self.assertEqual(fields["card"], card)
+        fields, content = consumer.parse_output_frame(out["data"])
+        self.assertEqual((fields["card"], fields["result"], fields["status"], content),
+                         (card, str(code), "complete", f"out-{card}\n".encode()))
         self.assertEqual(fields["log"], self.ops.logs[-1].rsplit("/", 1)[1])
+        if code == runner.EXIT_OK:
+            self.assertEqual(consumer.complete_card_output(out["data"], code), content)
+        else:
+            with self.assertRaisesRegex(ValueError, f"exit_status_{code}"):
+                consumer.complete_card_output(out["data"], code)
         return fields
 
     def output_scenarios(self):
-        """(name, setup, exit code, grant kept) for every return path after a launch."""
+        """(name, setup, exit code, grant kept, card) for every return path after a launch."""
         def last_card():
             for _ in range(2):
                 self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
@@ -1384,6 +1396,7 @@ class FakeRunnerTests(unittest.TestCase):
                 self.assert_copied_after_settling(code, card)
                 self.assertEqual(self.runner.plan.sudoers_path in self.ops.paths, grant_kept)
                 self.assertFalse(self.ops.locked)
+                self.assertIn(code, consumer.LAUNCHED_EXIT_CODES)
 
     def test_a_failed_copy_changes_no_result_state_audit_or_revocation(self):
         for name, setup, code, grant_kept, card in self.output_scenarios():
@@ -1414,35 +1427,53 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
         self.assertEqual(self.ops.spawned, ["S6-05", "S6-07"])
         self.assertEqual(self.state()["next_index"], 2)
-        self.assertEqual(runner.complete_card_output(self.frames()[1]["data"], runner.EXIT_OK),
+        self.assertEqual(consumer.complete_card_output(self.frames()[1]["data"], runner.EXIT_OK),
                          b"out-S6-07\n")
 
-    def test_nothing_is_copied_when_no_card_was_launched(self):
+    def test_nothing_is_copied_without_a_launch_or_a_settled_result(self):
+        def raise_after_the_card():  # `_next_locked` raises once the card has run
+            calls = []
+
+            def snapshot(directory):
+                calls.append(directory)
+                if len(calls) == 2:
+                    raise OSError(errno.EIO, "injected")
+                return self.ops.snap
+            self.ops.sudoers_snapshot = snapshot
         cases = (("check_refused", lambda: setattr(self.ops, "check", (0, b"refuse b\n"))),
                  ("late_marker", lambda: self.ops.paths.add(self.runner.marker_path)),
                  ("spawn_refused", lambda: setattr(self.ops, "spawn_card", lambda p, l: (
                      _ for _ in ()).throw(runner.Refusal(runner.EXIT_REFUSED, "x")))),
                  ("stale_in_flight", lambda: self.start_in_flight(elapsed=700, behavior={
                      "runtime": 0})),
-                 ("busy", lambda: setattr(self.ops, "lock_busy", 1)))
+                 ("busy", lambda: setattr(self.ops, "lock_busy", 1)),
+                 ("raised", raise_after_the_card))
         for name, setup in cases:
             with self.subTest(case=name):
                 self.setUp()
                 setup()
-                self.capture(self.runner.cmd_next)
+                if name == "raised":
+                    with self.assertRaises(OSError):
+                        self.capture(self.runner.cmd_next)
+                    self.assertEqual(self.ops.spawned, ["S6-05"])
+                    self.assertFalse(self.ops.locked)
+                else:
+                    self.capture(self.runner.cmd_next)
                 self.assertEqual(self.ops.out, [])
+                self.assertEqual(self.ops.reads, [])
 
-    def test_a_live_member_of_the_card_group_withholds_the_content(self):
+    def test_a_live_member_of_the_card_group_withholds_the_log_unread(self):
         self.ops.behaviors["S6-05"] = {"workers": (None,)}  # the leader exits, a child lives on
         rc, _ = self.capture(self.runner.cmd_next)
         self.assertEqual(rc, runner.EXIT_OK)
         self.assertEqual(self.state()["next_index"], 1)
+        self.assertEqual(self.ops.reads, [True], "the log was read although withheld")
         (out,) = self.frames()
-        fields, content = runner.parse_output_frame(out["data"])
+        fields, content = consumer.parse_output_frame(out["data"])
         self.assertEqual((fields["status"], fields["copied"], fields["sha256"], content),
                          ("writers_live", "0", "-", b""))
         with self.assertRaisesRegex(ValueError, "status_writers_live"):
-            runner.complete_card_output(out["data"], rc)
+            consumer.complete_card_output(out["data"], rc)
         self.assertIn("card_output_not_copied card=S6-05 status=writers_live", self.notes())
 
     def test_withheld_statuses_copy_nothing_and_say_so(self):
@@ -1453,7 +1484,7 @@ class FakeRunnerTests(unittest.TestCase):
                 rc, _ = self.capture(self.runner.cmd_next)
                 self.assertEqual(rc, runner.EXIT_OK)
                 (out,) = self.frames()
-                fields, content = runner.parse_output_frame(out["data"])
+                fields, content = consumer.parse_output_frame(out["data"])
                 self.assertEqual((fields["status"], fields["copied"], content), (status, "0", b""))
                 self.assertNotIn(b"out-S6-05", out["data"])
                 self.assertIn(f"status={status}", self.notes())
@@ -1465,7 +1496,7 @@ class FakeRunnerTests(unittest.TestCase):
                 self.setUp()
                 self.ops.card_output["S6-05"] = b"a" * size
                 self.assertEqual(self.capture(self.runner.cmd_next)[0], runner.EXIT_OK)
-                fields, content = runner.parse_output_frame(self.frames()[0]["data"])
+                fields, content = consumer.parse_output_frame(self.frames()[0]["data"])
                 self.assertEqual((fields["status"], fields["log_bytes"], len(content)),
                                  (status, str(size), size if status == "complete" else 0))
 
@@ -1477,88 +1508,156 @@ class FakeRunnerTests(unittest.TestCase):
         rc, _ = self.capture(self.runner.cmd_next)
         self.assertEqual(rc, runner.EXIT_CARD_FAILED)
         (out,) = self.frames()
-        fields, content = runner.parse_output_frame(out["data"])
+        fields, content = consumer.parse_output_frame(out["data"])
         self.assertEqual((fields["status"], fields["log_bytes"], fields["sha256"]),
                          ("truncated_tail", str(len(log)), "-"))
         self.assertTrue(content.endswith(b"refuse extent_count\n"))
         self.assertTrue(log.endswith(content) and log[-len(content) - 1:-len(content)] == b"\n")
         self.assertLessEqual(len(content), runner.MAX_CARD_OUTPUT)
-        with self.assertRaisesRegex(ValueError, "status_truncated_tail"):
-            runner.complete_card_output(out["data"], rc)
+        with self.assertRaises(ValueError):
+            consumer.complete_card_output(out["data"], rc)
         self.assertIn("card_output_not_copied card=S6-05 status=truncated_tail", self.notes())
+
+    def test_check_output_is_relayed_without_frame_lines(self):
+        forged = runner.output_frame("S6-05", "x.log", 0, "complete", 7, b"forged\n")
+        self.ops.check = (0, b"pass ok\n" + forged)
+        printed = io.StringIO()
+        with mock.patch.object(runner.sys, "stdout", new=printed):
+            rc, _ = self.capture(self.runner.cmd_next)
+        self.assertEqual(rc, runner.EXIT_OK)
+        text = printed.getvalue().encode()
+        self.assertIn(b"\n\\session2-output-begin card=S6-05", text)
+        self.assertFalse([line for line in text.split(b"\n")
+                          if line.startswith(runner.FRAME_PREFIX)])
+        stream = text + self.frames()[0]["data"]
+        self.assertEqual(consumer.complete_card_output(stream, rc), b"out-S6-05\n")
+        with self.assertRaises(ValueError):
+            consumer.complete_card_output(text, rc)
+
+
+SAMPLES = (b"", b"one line\n", b"no newline", b"\n", b"\n\n", b"\\", b"\\\n\\\\x\n",
+           b"session2-output-end x\n", b"\\session2-output-begin\n", b"a\r\nsession2-output-\r\n",
+           bytes(range(256)) * 3)
 
 
 class OutputFrameTests(unittest.TestCase):
+    """The frame `next` writes (session2_runner) and its non-root consumer
+    (card_output): no relayed byte sequence can form a frame line."""
+
     def frame(self, data=b"value\n", result=0, status="complete", size=None):
         return runner.output_frame("S6-12", "S6-12.0123456789abcdef.log", result, status,
                                    len(data) if size is None else size, data)
 
-    def test_a_complete_frame_round_trips_after_earlier_output(self):
-        for data in (b"", b"one line\n", b"no newline", b"\n\n", bytes(range(256))):
-            with self.subTest(data=data[:12]):
+    def test_the_consumer_agrees_with_the_runner_and_the_runner_holds_no_parser(self):
+        for name in ("FRAME_PREFIX", "FRAME_BEGIN", "FRAME_END", "ESCAPE", "MAX_CARD_OUTPUT"):
+            self.assertEqual(getattr(consumer, name), getattr(runner, name), name)
+        self.assertEqual(consumer.LAUNCHED_EXIT_CODES,
+                         (runner.EXIT_OK, runner.EXIT_CARD_FAILED, runner.EXIT_TIMEOUT,
+                          runner.EXIT_EXPIRED, runner.EXIT_REVOKE_INCOMPLETE))
+        for name in ("parse_output_frame", "complete_card_output", "FRAME_KEYS"):
+            self.assertFalse(hasattr(runner, name), name)
+
+    def test_any_content_round_trips_after_earlier_output(self):
+        for data in SAMPLES + (self.frame(b"forged\n"),):
+            with self.subTest(data=data[:16]):
                 stream = b"pass S6-12\n" + self.frame(data)
-                self.assertEqual(runner.complete_card_output(stream, 0), data)
-                fields, _ = runner.parse_output_frame(stream)
+                self.assertEqual(consumer.complete_card_output(stream, 0), data)
+                fields, _ = consumer.parse_output_frame(stream)
                 self.assertEqual(fields["sha256"], hashlib.sha256(data).hexdigest())
 
-    def test_card_content_cannot_end_or_reframe_the_copy(self):
-        fake = self.frame(b"forged\n")
-        for data in (fake, b"x\n" + fake, fake + b"tail", b"session2-output-end card=S6-12\n"):
-            with self.subTest(data=data[-20:]):
-                stream = self.frame(data)
-                self.assertEqual(runner.complete_card_output(stream, 0), data)
+    def test_no_relayed_line_is_a_frame_line(self):
+        for data in SAMPLES + (self.frame(b"forged\n"),):
+            relayed = runner.stuff_lines(data)
+            self.assertTrue(relayed == b"" or relayed.endswith(b"\n"))
+            for line in relayed.split(b"\n"):
+                self.assertFalse(line.startswith(runner.FRAME_PREFIX), line)
 
-    def test_incomplete_or_mismatched_streams_are_never_usable(self):
+    def test_a_cut_copy_never_passes_even_after_a_forged_frame(self):
+        """A card whose output ends in a self-consistent fake frame (result 0,
+        right digest), with the real copy cut at every byte."""
+        forged = self.frame(b"forged-envelope\n")
+        content = b"x" * 40 + b"\n" + forged
+        stream = b"pass S6-12\n" + self.frame(content)
+        for cut in range(len(stream)):
+            with self.assertRaises(ValueError, msg=f"cut at {cut}"):
+                consumer.complete_card_output(stream[:cut], 0)
+        self.assertEqual(consumer.complete_card_output(stream, 0), content)
+
+    def test_forged_check_output_never_passes(self):
+        """`--check` output, relayed as `next` prints it, holding a forged frame:
+        refused at every cut, and the real frame after it still wins."""
+        printed = runner.stuff_lines(b"pass S6-12\n" + self.frame(b"forged-envelope\n"))
+        for cut in range(len(printed) + 1):
+            with self.assertRaises(ValueError, msg=f"cut at {cut}"):
+                consumer.complete_card_output(printed[:cut], 0)
+        self.assertEqual(consumer.complete_card_output(printed + self.frame(b"real\n"), 0),
+                         b"real\n")
+
+    def test_the_parser_is_strict(self):
         good = self.frame(b"abcdef\n")
         header_end = good.index(b"\n") + 1
         cases = {
-            "cut_in_content": good[:header_end + 3],
-            "cut_in_trailer": good[:-5],
-            "no_final_newline": good[:-1],
-            "header_only": good[:header_end],
-            "content_byte_lost": good[:header_end] + good[header_end + 1:],
-            "content_byte_added": good[:header_end] + b"Z" + good[header_end:],
-            "header_differs": good.replace(b"session2-output-begin card=S6-12",
-                                           b"session2-output-begin card=S6-13", 1),
-            "trailer_fields": good[:-1] + b" extra=1\n",
+            "no_trailer": (good[:-1], good[:header_end + 3], good[:header_end], good[:-5]),
+            "frame_lines": (good + good, good[:header_end] + good),
+            "frame_fields": (good.replace(b" log=", b" card=", 2),
+                             good.replace(b" copied=7 ", b" copied=7 copied=7 ", 2),
+                             good.replace(b" status=complete", b" status=complete extra=1", 2),
+                             good.replace(b"card=S6-12", b"card=S6;12", 2)),
+            "header_mismatch": (good.replace(b"card=S6-12", b"card=S6-13", 1),),
+            "length_mismatch": (good[:header_end] + b"ZZ" + good[header_end:],
+                                good[:header_end] + good[header_end + 1:]),
+            "bad_escape": (good[:header_end] + b"\\x\n" + good[header_end:],),
+            "over_cap": (self.frame(b"a" * (runner.MAX_CARD_OUTPUT + 1)),),
+            "result_not_from_a_card": (self.frame(result=70), self.frame(result=1),
+                                       self.frame(result="-"), self.frame(result=256)),
+            "exit_status_71": (self.frame(result=71),),
+            "status_truncated_tail": (self.frame(b"tail\n", status="truncated_tail",
+                                                 size=2 ** 20 + 1),),
+            "digest_mismatch": (good.replace(hashlib.sha256(b"abcdef\n").hexdigest().encode(),
+                                             b"0" * 64),),
         }
-        for name, stream in cases.items():
-            with self.subTest(case=name):
-                with self.assertRaises(ValueError):
-                    runner.complete_card_output(stream, 0)
+        for reason, streams in cases.items():
+            for index, stream in enumerate(streams):
+                with self.subTest(reason=reason, index=index):
+                    status = 71 if reason == "exit_status_71" else 0
+                    with self.assertRaisesRegex(ValueError, reason):
+                        consumer.complete_card_output(stream, status)
         with self.assertRaisesRegex(ValueError, "result_mismatch"):
-            runner.complete_card_output(good, 71)
-        with self.assertRaisesRegex(ValueError, "result_mismatch"):
-            runner.complete_card_output(self.frame(result="-"), 0)
-        with self.assertRaisesRegex(ValueError, "status_truncated_tail"):
-            runner.complete_card_output(
-                self.frame(b"tail\n", status="truncated_tail", size=2 ** 20 + 1), 0)
-        forged_digest = good.replace(hashlib.sha256(b"abcdef\n").hexdigest().encode(), b"0" * 64)
-        with self.assertRaisesRegex(ValueError, "digest_mismatch"):
-            runner.complete_card_output(forged_digest, 0)
+            consumer.complete_card_output(self.frame(result=71), 0)
 
-    def test_the_readme_consumer_check_runs_as_written(self):
-        here = Path(__file__).resolve().parent
-        readme = (here / "README.md").read_text(encoding="utf-8")
-        code = readme.split("python3 -I -B -c '", 1)[1].split("' \\\n", 1)[0]
-        with tempfile.TemporaryDirectory() as tmp:
-            stdout = Path(tmp) / "next.out"
-            for stream, rc, expected in (
-                    (b"pass S6-12\n" + self.frame(b"envelope\n"), 0, b"envelope\n"),
-                    (self.frame(b"envelope\n"), 71, None),
-                    (self.frame(b"tail\n", status="truncated_tail", size=2 ** 20 + 1), 0, None),
-                    (self.frame(b"envelope\n")[:-3], 0, None)):
-                with self.subTest(rc=rc, end=stream[-12:]):
-                    stdout.write_bytes(stream)
-                    proc = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(here),
-                                           str(stdout), str(rc)], capture_output=True, timeout=60)
-                    if expected is None:
-                        self.assertNotEqual(proc.returncode, 0)
-                        self.assertEqual(proc.stdout, b"")
-                        self.assertIn(b"ValueError", proc.stderr)
-                    else:
-                        self.assertEqual((proc.returncode, proc.stdout), (0, expected),
-                                         proc.stderr)
+
+class ConsumerCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="s2cli"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def run_cli(self, stream, status, keep_old=True):
+        (self.tmp / "next.out").write_bytes(stream)
+        out = self.tmp / "card.out"
+        if keep_old:
+            out.write_bytes(b"stale value from an earlier card\n")
+        with mock.patch.object(consumer.sys, "stderr", new=io.StringIO()) as err:
+            rc = consumer.main([str(self.tmp / "next.out"), status, str(out)])
+        return rc, (out.read_bytes() if out.exists() else None), err.getvalue()
+
+    def frame(self, data, result=0):
+        return runner.output_frame("S6-12", "S6-12.0123456789abcdef.log", result, "complete",
+                                   len(data), data)
+
+    def test_only_a_complete_copy_from_exit_zero_leaves_a_file(self):
+        rc, out, _ = self.run_cli(self.frame(b"envelope\n"), "0")
+        self.assertEqual((rc, out), (0, b"envelope\n"))
+        for stream, status in ((self.frame(b"envelope\n", 71), "71"),
+                               (self.frame(b"envelope\n"), "71"),
+                               (self.frame(b"envelope\n")[:-3], "0"),
+                               (self.frame(b"envelope\n"), ""),
+                               (self.frame(b"envelope\n"), "x")):
+            with self.subTest(status=status, end=stream[-8:]):
+                rc, out, err = self.run_cli(stream, status)
+                self.assertEqual((rc, out), (1, None), "a usable file was left")
+                self.assertIn("card_output: refuse", err)
+        self.assertEqual(consumer.main([]), 64)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["next.out"])
 
 
 class BundleTests(unittest.TestCase):
@@ -1616,13 +1715,16 @@ class PosixRunnerTests(unittest.TestCase):
         path.write_bytes(data)
         os.chmod(path, mode)
 
-    def review(self, card_id, body):
+    def review(self, card_id, body, check=None):
+        check = check or f'echo "pass {card_id}"'
         return (f"#!/usr/bin/bash\nset -euo pipefail\nCARD_NONCE_HEX=\nISSUED_AT=\n"
-                f'if [ "${{1-}}" = --check ]; then echo "pass {card_id}"; exit 0; fi\n{body}\n').encode()
+                f'if [ "${{1-}}" = --check ]; then {check}; exit 0; fi\n{body}\n').encode()
 
-    def prepare(self, bodies, runtime=600):
+    def prepare(self, bodies, runtime=600, checks=None):
+        checks = checks or {}
         for card in self.plan_dict["cards"]:
-            card["review_sha256"] = hashlib.sha256(self.review(card["id"], bodies[card["id"]])).hexdigest()
+            card["review_sha256"] = hashlib.sha256(
+                self.review(card["id"], bodies[card["id"]], checks.get(card["id"]))).hexdigest()
             card["max_runtime_seconds"] = runtime
         plan_bytes = encode(self.plan_dict)
         for path in (self.paths["state_dir"], self.paths["review_dir"], self.root / "issued",
@@ -1635,7 +1737,7 @@ class PosixRunnerTests(unittest.TestCase):
         self.write(self.paths["runner_path"], b"elf", 0o755)
         now = int(time.time())
         for index, card in enumerate(self.plan_dict["cards"]):
-            review = self.review(card["id"], bodies[card["id"]])
+            review = self.review(card["id"], bodies[card["id"]], checks.get(card["id"]))
             self.write(f"{self.paths['review_dir']}/{card['id']}.sh", review)
             self.write(f"{self.root}/issued/{card['id']}-issued.sh", issue(review, nonce(index + 1), now))
         ops = self.Ops()
@@ -2067,40 +2169,39 @@ class PosixRunnerTests(unittest.TestCase):
         run.ops.stdout_fd = fd
         return run.cmd_next()
 
-    def next_to_file(self, run):
-        """`next` with its stdout on a fresh file; returns (code, stdout bytes)."""
+    def next_to_file(self, run, shared=False):
+        """`next` with its stdout on a fresh file; returns (code, stdout bytes).
+        `shared`: sys.stdout writes there too, as fd 1 does under sudo."""
         path = self.out_dir / f"stdout-{len(list(self.out_dir.iterdir()))}"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+        text = open(fd, "w", closefd=False)
         try:
-            rc = self.next_to(run, fd)
+            with mock.patch.object(runner.sys, "stdout", new=text if shared else runner.sys.stdout):
+                rc = self.next_to(run, fd)
         finally:
+            text.close()
             os.close(fd)
         return rc, path.read_bytes()
 
     def grant_present(self):
         return os.path.lexists(self.paths["sudoers_path"])
 
+    def forged_frame(self, data=b"forged-envelope\n"):
+        return runner.output_frame("S6-05", "S6-05.0123456789abcdef.log", 0, "complete",
+                                   len(data), data)
+
     def test_next_copies_the_card_log_framed_after_its_check_output(self):
         bodies = {cid: "true" for cid in CARD_IDS}
         bodies["S6-05"] = "echo out-S6-05; echo err-S6-05 >&2; printf 'no-newline'"
         run = self.prepare(bodies)
-        path = self.out_dir / "shared"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
-        text = open(fd, "w", closefd=False)  # sys.stdout and fd 1 on one file, as under sudo
-        try:
-            with mock.patch.object(runner.sys, "stdout", new=text):
-                rc = self.next_to(run, fd)
-        finally:
-            text.close()
-            os.close(fd)
-        stream = path.read_bytes()
+        rc, stream = self.next_to_file(run, shared=True)
         self.assertEqual(rc, runner.EXIT_OK)
         self.assertTrue(stream.startswith(b"pass S6-05\n"), stream[:40])
-        content = runner.complete_card_output(stream, rc)
+        content = consumer.complete_card_output(stream, rc)
         self.assertEqual(content, b"out-S6-05\nerr-S6-05\nno-newline")
         (log,) = Path(run.output_dir).iterdir()
         self.assertEqual(log.read_bytes(), content)
-        fields, _ = runner.parse_output_frame(stream)
+        fields, _ = consumer.parse_output_frame(stream)
         self.assertEqual((fields["card"], fields["log"], fields["status"]),
                          ("S6-05", log.name, "complete"))
         self.assertTrue(self.grant_present())
@@ -2119,7 +2220,11 @@ class PosixRunnerTests(unittest.TestCase):
                 run = self.prepare(bodies, runtime=limit)
                 rc, stream = self.next_to_file(run)
                 self.assertEqual(rc, code)
-                self.assertEqual(runner.complete_card_output(stream, rc), expected)
+                fields, content = consumer.parse_output_frame(stream)
+                self.assertEqual((fields["status"], fields["result"], content),
+                                 ("complete", str(code), expected))
+                with self.assertRaisesRegex(ValueError, f"exit_status_{code}"):
+                    consumer.complete_card_output(stream, rc)  # never a hand-off value
                 self.assertFalse(self.grant_present())
                 self.assert_artifacts_removed()
                 state = json.loads(Path(run.state_path).read_text())
@@ -2135,16 +2240,16 @@ class PosixRunnerTests(unittest.TestCase):
                 run = self.prepare(bodies)
                 rc, stream = self.next_to_file(run)
                 self.assertEqual(rc, runner.EXIT_OK)
-                fields, content = runner.parse_output_frame(stream)
+                fields, content = consumer.parse_output_frame(stream)
                 self.assertEqual(fields["log_bytes"], str(size))
                 if size == cap:
-                    self.assertEqual(runner.complete_card_output(stream, rc), b"a" * cap)
+                    self.assertEqual(consumer.complete_card_output(stream, rc), b"a" * cap)
                 else:  # one line longer than the cap: no whole line fits in the tail
                     self.assertEqual((fields["status"], fields["copied"], fields["sha256"],
                                       content), ("truncated_tail", "0", "-", b""))
                     self.assertNotIn(b"aaaa", stream)
                     with self.assertRaisesRegex(ValueError, "status_truncated_tail"):
-                        runner.complete_card_output(stream, rc)
+                        consumer.complete_card_output(stream, rc)
                 self.assertTrue(self.grant_present())
                 self.assertEqual(json.loads(Path(run.state_path).read_text())["next_index"], 1)
 
@@ -2157,7 +2262,7 @@ class PosixRunnerTests(unittest.TestCase):
         (log,) = Path(run.output_dir).iterdir()
         full = log.read_bytes()
         self.assertGreater(len(full), runner.MAX_CARD_OUTPUT)
-        fields, content = runner.parse_output_frame(stream)
+        fields, content = consumer.parse_output_frame(stream)
         self.assertEqual((fields["status"], fields["log_bytes"], fields["result"]),
                          ("truncated_tail", str(len(full)), str(rc)))
         self.assertTrue(content.endswith(b"refuse extent_count\n"))
@@ -2165,8 +2270,8 @@ class PosixRunnerTests(unittest.TestCase):
         self.assertTrue(full.endswith(content) and full[-len(content) - 1:-len(content)] == b"\n")
         self.assertLessEqual(len(content), runner.MAX_CARD_OUTPUT)
         self.assertNotIn(b"extent 0000001\n", stream)
-        with self.assertRaisesRegex(ValueError, "status_truncated_tail"):
-            runner.complete_card_output(stream, rc)
+        with self.assertRaises(ValueError):
+            consumer.complete_card_output(stream, rc)
         self.assertFalse(self.grant_present())
 
     def closed_pipe(self):
@@ -2198,9 +2303,16 @@ class PosixRunnerTests(unittest.TestCase):
         self.assertFalse(self.grant_present())
         self.assertEqual(json.loads(Path(run.state_path).read_text())["status"], "aborted")
 
-    def test_a_reader_that_never_drains_holds_neither_next_nor_its_lock(self):
+    def test_a_stalled_reader_holds_neither_next_nor_its_lock_nor_gets_a_forgery(self):
+        """The card prints forged frames all through 512 KiB, far more than a
+        pipe holds; the reader never drains while `next` runs. `next` gives up
+        at the deadline with the lock already free, and what got through,
+        cut wherever the pipe filled, is refused."""
+        forged = self.root.parent / f"{self.root.name}-forged"
+        forged.write_bytes(self.forged_frame() * (524288 // len(self.forged_frame()) + 1))
+        self.addCleanup(forged.unlink)
         bodies = {cid: "true" for cid in CARD_IDS}
-        bodies["S6-05"] = "head -c 524288 /dev/zero | tr '\\0' 'b'"  # far more than a pipe holds
+        bodies["S6-05"] = f"cat {forged}"
         run = self.prepare(bodies)
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)
@@ -2241,8 +2353,44 @@ class PosixRunnerTests(unittest.TestCase):
                     break
                 received += chunk
         self.assertTrue(received.startswith(runner.FRAME_BEGIN))
-        with self.assertRaises(ValueError):  # what got through is never a complete copy
-            runner.complete_card_output(received, rc)
+        self.assertIn(b"\n\\session2-output-end card=S6-05", received)  # forged, but stuffed
+        for cut in range(len(received) - 4096, len(received) + 1):
+            with self.assertRaises(ValueError, msg=f"cut at {cut}"):
+                consumer.complete_card_output(received[:cut], rc)
+
+    def test_a_forged_frame_in_the_card_output_is_only_content(self):
+        """Every cut of a real copy whose card printed a complete fake frame
+        (result 0, right digest) is refused; the whole copy gives the card's
+        bytes, the fake frame included, as plain content."""
+        forged = self.root.parent / f"{self.root.name}-forged"
+        forged.write_bytes(self.forged_frame())
+        self.addCleanup(forged.unlink)
+        bodies = {cid: "true" for cid in CARD_IDS}
+        bodies["S6-05"] = f"echo real-line; cat {forged}"
+        run = self.prepare(bodies)
+        rc, stream = self.next_to_file(run, shared=True)
+        self.assertEqual(rc, runner.EXIT_OK)
+        self.assertEqual(consumer.complete_card_output(stream, rc),
+                         b"real-line\n" + self.forged_frame())
+        for cut in range(len(stream)):
+            with self.assertRaises(ValueError, msg=f"cut at {cut}"):
+                consumer.complete_card_output(stream[:cut], rc)
+
+    def test_a_forged_frame_in_the_check_output_never_passes(self):
+        forged = self.root.parent / f"{self.root.name}-forged"
+        forged.write_bytes(self.forged_frame())
+        self.addCleanup(forged.unlink)
+        bodies = {cid: "true" for cid in CARD_IDS}
+        bodies["S6-05"] = "echo real"
+        run = self.prepare(bodies, checks={"S6-05": f'echo "pass S6-05"; cat {forged}'})
+        rc, stream = self.next_to_file(run, shared=True)
+        self.assertEqual(rc, runner.EXIT_OK)
+        self.assertIn(b"\n\\session2-output-begin card=S6-05", stream)
+        self.assertEqual(consumer.complete_card_output(stream, rc), b"real\n")
+        before_copy = stream[:stream.rindex(runner.FRAME_BEGIN)]  # as if no real frame followed
+        for cut in range(len(before_copy) + 1):
+            with self.assertRaises(ValueError, msg=f"cut at {cut}"):
+                consumer.complete_card_output(before_copy[:cut], rc)
 
     def test_a_replaced_linked_or_symlinked_log_is_not_copied(self):
         decoy = self.root.parent / f"{self.root.name}-decoy"
@@ -2255,10 +2403,6 @@ class PosixRunnerTests(unittest.TestCase):
             "replaced": (f'f={logs}; printf FAKE > "$f.new"; chmod 600 "$f.new"; '
                          'mv "$f.new" "$f"; echo after'),
             "hardlink": f'f={logs}; ln "$f" "$f.second"; echo after',
-            # still one link, but the name now leads to another file: only the
-            # name check sees it
-            "moved": (f'f={logs}; mv "$f" "$f.moved"; printf FAKE > "$f"; chmod 600 "$f"; '
-                      'echo after'),
         }
         for kind, body in changes.items():
             with self.subTest(kind=kind):
@@ -2268,12 +2412,62 @@ class PosixRunnerTests(unittest.TestCase):
                 run = self.prepare(bodies)
                 rc, stream = self.next_to_file(run)
                 self.assertEqual(rc, runner.EXIT_OK, "the card result is not the copy's")
-                fields, content = runner.parse_output_frame(stream)
+                fields, content = consumer.parse_output_frame(stream)
                 self.assertEqual((fields["status"], fields["copied"], content), ("custody", "0", b""))
                 for text in (b"DECOY", b"FAKE", b"first", b"after"):
                     self.assertNotIn(text, stream)
                 self.assertTrue(self.grant_present())
                 self.assertEqual(json.loads(Path(run.state_path).read_text())["next_index"], 1)
+
+    def test_a_moved_log_is_still_read_from_the_file_next_created(self):
+        """The name is never looked up again: after the card moves its log
+        and plants another file at the name, the copy is the card's own bytes."""
+        out = f"{self.paths['state_dir']}/output"
+        bodies = {cid: "true" for cid in CARD_IDS}
+        bodies["S6-05"] = (f'echo first; f=$(ls {out}/S6-05.*.log); mv "$f" "$f.moved"; '
+                           'printf FAKE > "$f"; chmod 600 "$f"; echo after')
+        run = self.prepare(bodies)
+        rc, stream = self.next_to_file(run)
+        self.assertEqual(rc, runner.EXIT_OK)
+        self.assertEqual(consumer.complete_card_output(stream, rc), b"first\nafter\n")
+        self.assertNotIn(b"FAKE", stream)
+
+    def test_a_log_that_changes_or_cannot_be_read_while_copied_copies_nothing(self):
+        real_pread = os.pread
+        for kind in ("changed", "unreadable"):
+            with self.subTest(kind=kind):
+                self.reset_root()
+                bodies = {cid: "true" for cid in CARD_IDS}
+                bodies["S6-05"] = "echo private-line"
+                run = self.prepare(bodies)
+
+                def pread(fd, size, offset, kind=kind, run=run):
+                    if kind == "unreadable":
+                        raise OSError(errno.EIO, "injected")
+                    (log,) = Path(run.output_dir).iterdir()  # a writer outside the group
+                    with open(log, "ab") as handle:
+                        handle.write(b"late write\n")
+                    return real_pread(fd, size, offset)
+                with mock.patch.object(runner.os, "pread", side_effect=pread):
+                    rc, stream = self.next_to_file(run)
+                self.assertEqual(rc, runner.EXIT_OK)
+                fields, content = consumer.parse_output_frame(stream)
+                self.assertEqual((fields["status"], fields["copied"], content), (kind, "0", b""))
+                self.assertNotIn(b"private-line", stream)
+                self.assertEqual(json.loads(Path(run.state_path).read_text())["next_index"], 1)
+
+    def test_a_surviving_child_in_the_card_group_withholds_the_log_unread(self):
+        bodies = {cid: "true" for cid in CARD_IDS}
+        bodies["S6-05"] = "sleep 2 & echo started"  # same process group, still alive
+        run = self.prepare(bodies)
+        with mock.patch.object(runner.os, "pread", wraps=os.pread) as pread:
+            rc, stream = self.next_to_file(run)
+        self.assertEqual(rc, runner.EXIT_OK)
+        pread.assert_not_called()
+        fields, content = consumer.parse_output_frame(stream)
+        self.assertEqual((fields["status"], fields["copied"], content), ("writers_live", "0", b""))
+        self.assertNotIn(b"started", stream)
+        self.assertEqual(json.loads(Path(run.state_path).read_text())["next_index"], 1)
 
     def test_each_next_copies_only_the_log_of_the_card_it_ran(self):
         bodies = {cid: f"echo out-{cid}; ls {self.paths['state_dir']}/output | wc -l"
@@ -2282,18 +2476,20 @@ class PosixRunnerTests(unittest.TestCase):
         for index, cid in enumerate(CARD_IDS):
             rc, stream = self.next_to_file(run)
             self.assertEqual(rc, runner.EXIT_OK)
-            self.assertEqual(runner.complete_card_output(stream, rc),
+            self.assertEqual(consumer.complete_card_output(stream, rc),
                              f"out-{cid}\n{index + 1}\n".encode())
             for other in CARD_IDS:
                 if other != cid:
                     self.assertNotIn(f"out-{other}".encode(), stream)
         self.assertFalse(self.grant_present())
 
-    def test_the_copy_reaches_the_reader_soon_after_the_card_exits(self):
+    def test_a_near_cap_copy_reaches_the_reader_soon_after_the_card_exits(self):
         """What the copy adds to a short-lived hand-off value (for example a
-        sign-readback envelope valid for 55 s) after the card has exited."""
+        sign-readback envelope valid for 55 s) after the card has exited, with
+        a log just under 1 MiB."""
         bodies = {cid: "true" for cid in CARD_IDS}
-        bodies["S6-05"] = 'echo "$EPOCHREALTIME"'  # the card's last act: its exit time
+        bodies["S6-05"] = ("head -c 1040000 /dev/zero | tr '\\0' 'c'; echo; "
+                           'echo "$EPOCHREALTIME"')  # the card's last act: its exit time
         run = self.prepare(bodies)
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)
@@ -2306,7 +2502,7 @@ class PosixRunnerTests(unittest.TestCase):
                 if not chunk:
                     break
                 data += chunk
-                if data.endswith(b"\n") and runner.FRAME_END in data:
+                if data.endswith(b"\n") and (b"\n" + runner.FRAME_END) in data[-400:]:
                     arrived.append(time.time())
             received.append(data)
         thread = threading.Thread(target=reader)
@@ -2317,10 +2513,49 @@ class PosixRunnerTests(unittest.TestCase):
             os.close(write_end)
             thread.join(30)
         self.assertEqual(rc, runner.EXIT_OK)
-        exited = float(runner.complete_card_output(received[0], rc).decode().replace(",", "."))
+        content = consumer.complete_card_output(received[0], rc)
+        self.assertGreater(len(content), 1040000)
+        exited = float(content.rstrip(b"\n").rsplit(b"\n", 1)[1].decode().replace(",", "."))
         delay = arrived[-1] - exited
-        sys.stderr.write(f"\ncard exit to complete copy at the reader: {delay:.3f} s\n")
+        sys.stderr.write(f"\ncard exit to complete {len(content)}-byte copy at the reader: "
+                         f"{delay:.3f} s\n")
         self.assertLess(delay, 2.0)
+
+    def test_the_readme_script_runs_under_set_e(self):
+        here = Path(__file__).resolve().parent
+        readme = (here / "README.md").read_text(encoding="utf-8")
+        script = readme.split("```sh\nset -eu\n", 1)[1].split("```", 1)[0]
+        command = "sudo -n -- /usr/local/libexec/arxcovo-session2/session2-runner next"
+        self.assertEqual(script.count(command), 1)
+        stub = self.out_dir / "stub.sh"
+        stub.write_text('cat "$STUB_STREAM"; exit "$STUB_RC"\n')
+        good = runner.output_frame("S6-12", "S6-12.0123456789abcdef.log", 0, "complete", 9,
+                                   b"envelope\n")
+        cases = ((good, 0, True), (good, 71, False),
+                 (runner.output_frame("S6-12", "x.log", 71, "complete", 9, b"envelope\n"), 71,
+                  False), (good[:-3], 0, False), (b"", 0, False))
+        for index, (stream, status, usable) in enumerate(cases):
+            with self.subTest(index=index, status=status):
+                tmpdir = self.out_dir / f"run-{index}"
+                tmpdir.mkdir(mode=0o700)
+                (self.out_dir / f"stream-{index}").write_bytes(stream)
+                body = ("set -eu\n" + script.replace(command, f"/usr/bin/bash {stub}")
+                        + 'printf reached > "$d/reached"\n')
+                proc = subprocess.run(
+                    ["/usr/bin/bash", "-c", body], cwd=here.parents[1], capture_output=True,
+                    timeout=60, env={"PATH": "/usr/bin:/bin", "TMPDIR": str(tmpdir),
+                                     "STUB_STREAM": str(self.out_dir / f"stream-{index}"),
+                                     "STUB_RC": str(status)})
+                (made,) = tmpdir.iterdir()
+                files = {p.name: p.read_bytes() for p in made.iterdir()}
+                if usable:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(files["card.out"], b"envelope\n")
+                    self.assertIn("reached", files)
+                else:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn("card.out", files, "a usable output file was left")
+                    self.assertNotIn("reached", files, "the script went on after a refusal")
 
     def test_proc_stat_reads_this_process(self):
         st = runner.PosixOps().proc_stat(os.getpid())

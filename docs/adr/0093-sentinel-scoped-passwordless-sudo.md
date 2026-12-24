@@ -263,10 +263,20 @@ interpreter line, executed by descriptor.
   card runs. While it runs, the card's output goes to a root-only log under the
   state directory, never directly to the caller's terminal; after the card has
   exited, `next` copies that log, capped at 1 MiB, to its own standard output.
-  If `next` dies anyway, the next
+  (This copy is proposed, not approved.) A dropped caller has two phases.
+  *While the card runs:* if `next` dies anyway, the next
   `next`, the timer or `revoke` finds the stale in-flight record, removes the
   grant, lets the card run to its limit, stops its verified group, records
   `aborted_mid_card` with the failed and recovery cards, and revokes.
+  *During the copy:* the card's result, the audit and any revocation are already
+  recorded and the lock is free. If `next` dies or its reader closes or stalls,
+  the card keeps its recorded result: a completed card counts as completed, the
+  grant (if still installed) stays for the following card, and the following
+  `next` moves on. The card's output is lost to the caller but stays in the
+  root-only log. The copy is framed so that only a complete copy from an exit
+  status of `0` counts as a hand-off value. A one-use hand-off value lost this way
+  cannot be produced again in this plan: stop with `revoke` and recover through
+  Path A.
 - **Continuation.** After a stop, a new plan may carry a validated
   `continuation` block: the earlier plan's digest, its audit digest, its full
   card list and the completed cards, which must be an exact prefix of it. The
@@ -308,7 +318,11 @@ The grant belongs to the login, as with the status grant, so any process under
 that login can call `next` or `revoke`. `revoke` only removes access. `next` can
 only run the next reviewed card, after that card's own non-root `--check`. The
 worst case for a hostile process under the login is starting the next card
-earlier than the coordinator intended, or aborting the session. It cannot choose
+earlier than the coordinator intended, or aborting the session. With the proposed,
+not approved output copy, the process that calls `next` also receives that card's
+output, up to 1 MiB, including host data and signed one-use envelopes; a hostile
+process that calls `next` first takes such a value, and the plan cannot issue it
+again. It cannot choose
 a card, change a reviewed line, add arguments, reuse a nonce, run past the TTL or
 survive a reboot. The trusted base is the root-owned runner, plan, review copies,
 `/usr/bin/python3`, `/usr/bin/bash` and sudo itself. The install card verifies

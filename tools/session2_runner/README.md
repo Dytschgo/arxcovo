@@ -23,6 +23,7 @@ On Linux with `gcc` the wrapper tests compile and run the real C source.
 | `session2_runner.py` | Root state machine: `next`, `revoke`, `--timer-expire`, `--boot-cleanup` |
 | `runner_wrapper.c` | ELF that sudo executes by descriptor; checks root, verb, boot, expiry and the SHA-256 of the runner and plan on open descriptors, then executes `python3 -I -B /proc/self/fd/<n> <verb>` |
 | `build_runner.py` | Bundles `plan_schema.py` into the runner, writes `runner_pins.h`, compiles the hardened ELF and writes `runner-pins.v1.json` |
+| `card_output.py` | Non-root consumer of `next`'s output copy: parses the frame and writes the card's output only when it is complete and `next` exited `0` (proposed, not approved) |
 | `render_grant.py` | Renders the sudoers drop-in, the `S6-session2-grant-install.sh` Path A card and the `S6-session2-grant-revoke.sh` fallback; `audit-cards` scans review cards for sudoers checks |
 
 ## Build, pin and render
@@ -123,82 +124,107 @@ owner's decision and has not been made.
 
 After a card has exited, `next` first records its result, appends the audit lines and
 finishes any revocation, then releases the lock, and only then copies the card's log
-to its standard output. This happens on every path after a launch: completion, a
-failed card, a runtime overrun, expiry or revocation during the card, and a failed
-state or audit write. Nothing is copied when no card was launched, and the log of a
-stale card left by an earlier `next` is never copied. The copy reads the log through a
-read-only descriptor opened when the log was created (same inode, checked), so a later
-link, rename or symlink at that name is never followed.
+to its standard output. It does so on every path after a launch that returns a result:
+completion, a failed card, a runtime overrun, expiry or revocation during the card, and
+a failed state or audit write. Nothing is copied when no card was launched, when
+`next` raised instead of returning a result, or for a stale card left by an earlier
+`next`. The copy reads the log only through a read-only descriptor that `spawn_card`
+opened when it created the log (`O_EXCL`, `O_NOFOLLOW`, inside the `0700` output
+directory it holds open) and bound to that new inode. The name is never looked up
+again, so a later rename, link or symlink at that name cannot redirect the read.
 
-The copy is one frame:
+### Frame
 
 ```text
 session2-output-begin card=<id> log=<file> result=<exit> status=<status> log_bytes=<n> copied=<m> sha256=<hex or ->
-<exactly m bytes of the log>
+<the m copied bytes, relayed line by line>
 session2-output-end card=<id> log=<file> result=<exit> status=<status> log_bytes=<n> copied=<m> sha256=<hex or ->
 ```
 
-A newline always separates the content from the trailer, which repeats the header
-word for word. `result` is `next`'s own exit code. `status` is `complete` when the
-whole log (at most 1 MiB, exactly 1,048,576 bytes is still complete) was copied
-unchanged; then `copied` equals `log_bytes` and `sha256` is the digest of those bytes.
-A log over 1 MiB gives `truncated_tail`: the content is the whole lines within its last
-1 MiB, starting after the first newline there, so it never begins with a cut-off line;
-`copied` is less than `log_bytes` and `sha256` is `-`. Every other status copies **no**
-content (`copied=0`, `sha256=-`):
+**No relayed byte can form a frame line.** Every line `next` relays, from the copied log
+and from the `--check` output it prints before the card, is stuffed: a line that starts
+with `session2-output-` or `\` gets one more `\` in front, and every relayed line ends
+with a newline. The only lines of `next`'s stdout that start with `session2-output-`
+are therefore the two the runner writes after the card. Whatever the card or its
+`--check` prints, a stream cut at any byte ends in a frame trailer only if the runner
+wrote that whole trailer. `copied` and `sha256` describe the original bytes before
+stuffing, and the consumer restores them exactly.
 
-| Status | Meaning |
+`result` is `next`'s exit code, one of `0`, `71`, `72`, `73` or `76`. `status` is one of:
+
+| Status | Content |
 | --- | --- |
-| `writers_live` | A member of the card's process group was still alive and could still write |
-| `custody` | The log is no longer one `0600` regular file with a trusted owner, or its name no longer leads to that file |
-| `changed` | Its size or modification time moved while it was read |
-| `unreadable` | It could not be read |
+| `complete` | The whole log, at most 1 MiB (exactly 1,048,576 bytes is still complete), unchanged while read; `copied` equals `log_bytes` and `sha256` is its digest |
+| `truncated_tail` | The log holds more than 1 MiB: the whole lines within its last 1 MiB, starting after the first newline there; `sha256` is `-` |
+| `writers_live` | None: a member of the card's process group was still alive, so the log was not read |
+| `custody` | None: the log is no longer one `0600` regular file with a trusted owner (unlinked, replaced at its name, or hard-linked) |
+| `changed` | None: its size or modification time moved while it was read |
+| `unreadable` | None: it could not be read |
 
-A copy is usable only when all of these hold; `complete_card_output(stdout, exit)` in
-`session2_runner.py` checks them:
-
-1. The frame ends `next`'s standard output. It is parsed from the end by byte count:
-   the last line is the trailer, the `copied` bytes and one newline before it are the
-   content, and the line just before them must equal the trailer with `begin` for
-   `end`. Card content cannot end, extend or reframe the copy.
-2. `result` equals the exit status the caller observed from `sudo`.
-3. `status` is `complete` and the content's SHA-256 is `sha256`.
-
-A cut copy (a closed or stalled reader, `next` killed) has no matching trailer at the
-end and is never usable; `next` also says `card_output_copy_failed` on standard error.
-
-Why a tail and not a prefix or nothing: the realistic over-long log is a failing
+Why a tail rather than a prefix or nothing: the realistic over-long log is a failing
 `S6-05`, which prints a long `filefrag` listing before its refusal line, so the end is
-the part worth reading. The tail is only for reading: its status is never `complete`,
-`complete_card_output` refuses it, and a hand-off value is taken only from a complete
-copy. Cutting it at a line start means a one-line value is either whole or absent. The
-full log stays in root custody as evidence, and standard error says
-`card_output_not_copied ... status=truncated_tail`.
+the part worth reading. The tail is for reading only, never a hand-off value. Starting
+at a line boundary means a one-line value is either whole or absent.
 
-A scripted consumer, for example a pipeline that must use a signed envelope within its
-55 s life, keeps `next`'s exit code and checks the copy without root, from a checkout
-of this directory (it exits non-zero, with the reason, unless the copy is complete):
+### Using a hand-off value
+
+A value a later step needs is usable only when **`next` exited `0`** and its copy is
+complete. `card_output.py` checks this without root, from a checkout of this
+directory, and needs no part of the root runner:
+
+1. the stream ends with a newline, its last line is the trailer, and exactly one other
+   line, the header, starts with `session2-output-`; the header repeats the trailer;
+2. the fields are exactly the seven above, in order, each once, with valid values;
+   `result` is a code `next` can return after a launch, and `copied` is at most 1 MiB;
+3. the relayed lines decode, without a stray escape, to exactly `copied` bytes;
+4. the exit status is `0`, `result` is `0`, `status` is `complete`, `log_bytes` equals
+   `copied`, and the content's SHA-256 is `sha256`.
+
+A cut copy, an over-long log, a failed card or any mismatch is refused. The pipeline
+for a short-lived value (for example a signed envelope that must be used within 55 s)
+works under `set -e`, keeps `next`'s exit code and leaves no output file unless the
+value is usable:
 
 ```sh
-sudo -n -- /usr/local/libexec/arxcovo-session2/session2-runner next > "$private/next.out"
-rc=$?
-python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import session2_runner as r
-sys.stdout.buffer.write(r.complete_card_output(open(sys.argv[2], "rb").read(), int(sys.argv[3])))' \
-  tools/session2_runner "$private/next.out" "$rc" > "$private/card.out" || exit 1
+set -eu
+umask 077
+d=$(mktemp -d)
+rc=0
+sudo -n -- /usr/local/libexec/arxcovo-session2/session2-runner next > "$d/next.out" || rc=$?
+python3 -I -B tools/session2_runner/card_output.py "$d/next.out" "$rc" "$d/card.out"
 ```
 
-`$private` is an owner-only (`0700`) directory: the copy may hold private host data.
+Past the last line, `"$d/card.out"` holds the card's whole output; on any refusal the
+script stops there, with the reason on standard error, and `card.out` does not exist
+(`card_output.py` removes it, even if an earlier run left one). Capture only standard
+output: standard error is not stuffed. The copy may hold private host data, so `$d`
+stays owner-only.
 
-The copy cannot change the recorded result or the grant: it runs after both are
-final and outside the lock, it never raises, and its exit code is the one already
-decided. A closed reader gives `EPIPE` at once. A reader that never drains is cut off
-after 10 s (`SIGALRM`; the descriptor's flags are left alone because they are shared
-with sudo), and one stderr note is bounded to 2 s. The copy adds the time to read at
-most 1 MiB and write it: the Linux test measures the time from the card's last action
-to the complete frame at the reader, which is dominated by the runner's existing 0.5 s
-exit poll and the state and audit `fsync`s.
+### Failure, delay and exposure
+
+The copy cannot change the recorded result or the grant: it runs after both are final
+and outside the lock, it never raises, and the exit code is the one already decided. A
+closed reader gives `EPIPE` at once. A reader that never drains is cut off after 10 s
+(`SIGALRM`, because the descriptor's flags are shared with sudo and are left alone).
+Either way `next` then tries, bounded to 2 s, to write `card_output_copy_failed` on
+standard error. If `next` is killed during the copy it writes nothing more. In every
+such case the card stays recorded with its result, a completed card counts as completed
+and the grant stays for the following card, and the copy never retries. The output is
+lost to the caller but kept in the root-only log. A one-use value lost this way cannot
+be produced again in this plan: stop with `revoke`, and recover through Path A.
+
+The copy adds one read of at most 1 MiB and one write after the runner's existing 0.5 s
+exit poll and the state and audit `fsync`s. The Linux test measures the time from the
+card's last action to the complete frame at a reader with a log just under 1 MiB.
+
+Any process under the authorized login can call `next`, and the process that calls it
+now also receives that card's output, up to 1 MiB, including host data and signed
+one-use envelopes. A hostile process under the login that calls `next` first starts the
+card early and takes its output; a one-use value taken that way cannot be issued again
+in the plan.
 
 Limits: a process the card started in a new session or process group is not seen as a
-live writer, and may write to the log after the copy; the copy is then a complete copy
-of the log as it stood. The `--check` output that `next` prints before the card is
-not framed and is written without a deadline, as before this change.
+live writer, and may write to the log after the copy. The copy is then complete for the
+log as it stood. The `--check` output that `next` prints before the card is still written
+without a deadline while the lock is held (only its lines are now stuffed); see the PR
+follow-ups.
