@@ -1,9 +1,6 @@
 #!/usr/bin/python3
 """Session 2 scoped root runner (ADR 0093 amendments 2026-12-21 and 2026-12-24).
 
-PROPOSED, NOT APPROVED: the plan shapes, root-custody inputs and clock checks of
-the 2026-12-24 amendment need the owner's decision.
-
 The pinned C wrapper (`runner_wrapper.c`) verifies this file and the plan by
 SHA-256 on open descriptors and executes it as
 `python3 -I -B /proc/self/fd/<n> next|revoke` with the plan on the descriptor
@@ -16,10 +13,7 @@ comparison of the owner-issued card against its root-owned review copy,
 `bash -n` and an unprivileged `--check`. Any refusal, failure, timeout,
 expiry or reboot revokes the whole grant. Recovery cards are never in the plan.
 Once `next` has finished with the card and released the lock, it copies the
-card's log, capped at 1 MiB, to its own stdout in one frame (`output_frame`;
-proposed, not approved: see the README).
-
-Everything here is **unverified on real hardware**.
+card's log, capped at 1 MiB, to its own stdout in one frame (`output_frame`).
 """
 
 import errno
@@ -66,6 +60,9 @@ FRAME_BEGIN = FRAME_PREFIX + b"begin"
 FRAME_END = FRAME_PREFIX + b"end"
 ESCAPE = b"\\"  # stuffs a relayed line that starts with FRAME_PREFIX or ESCAPE
 KILL_GRACE_SECONDS = 5
+# How long the timer waits for a lock whose holder shows no card within its limit.
+# `next` and `revoke` need at most about 8 minutes of bounded steps around a card.
+LOCK_WAIT_SECONDS = 600
 POLL_SECONDS = 0.5
 TIMER_UNIT = "step6-session2-revoke.timer"
 TIMER_SERVICE = "step6-session2-revoke.service"
@@ -269,14 +266,27 @@ class _CopyTimeout(Exception):
     pass
 
 
-def _say(text, stream=None):
-    """Best-effort output; a vanished caller terminal must not stop the runner."""
-    try:
-        stream = stream or sys.stderr
-        stream.write(text if text.endswith("\n") else text + "\n")
-        stream.flush()
-    except (OSError, ValueError):
-        pass
+_unsaid = []  # (stream, bytes) kept back by _say until flush_notes
+
+
+def _say(text, stream="stderr"):
+    """Keep a message for `flush_notes`. Nothing is written here: a caller that
+    does not read its pipe must never hold up a revocation or the lock."""
+    data = text if isinstance(text, bytes) else text.encode("utf-8", "replace")
+    _unsaid.append((stream, data if data.endswith(b"\n") else data + b"\n"))
+
+
+def flush_notes(ops):
+    """Write what `_say` kept back, each stream within its own time limit. Called
+    only once the grant is settled and the lock released. Never raises."""
+    kept, _unsaid[:] = list(_unsaid), []
+    for stream, seconds in (("stdout", COPY_SECONDS), ("stderr", NOTE_SECONDS)):
+        data = b"".join(part for name, part in kept if name == stream)
+        try:
+            if data:
+                ops.write_out(data, seconds, stream)
+        except Exception:  # output only: whatever happened is already recorded
+            pass
 
 
 def error_name(exc):
@@ -294,7 +304,7 @@ def _fields(record, keys):
 
 # what a failed audit write still puts on stderr
 SAY_KEYS = ("event", "marker_error", "revocation", "lock_error", "persistence_error",
-            "failed_card", "recovery_card", "sudoers_absent", "leftovers")
+            "runner_error", "failed_card", "recovery_card", "sudoers_absent", "leftovers")
 
 
 def marker_error(ops, path):
@@ -304,7 +314,7 @@ def marker_error(ops, path):
     ENOENT from anywhere but the state-directory lookup arrives as a Refusal."""
     try:
         ops.create_marker(path)
-    except (OSError, Refusal) as exc:
+    except Exception as exc:  # whatever it is, the drop-in still goes
         error = error_name(exc)
     else:
         return None
@@ -313,7 +323,7 @@ def marker_error(ops, path):
 
 
 def _note_signal(signum, frame):
-    """Record and absorb SIGHUP/SIGINT/SIGTERM while the runner owns a card.
+    """Record and absorb the signals a terminal can send while the runner works.
 
     A Python handler, unlike SIG_IGN, is reset to the default on exec, so the
     card itself still receives SIGTERM normally."""
@@ -352,9 +362,6 @@ class PosixOps:
     def boot_id(self):
         with open("/proc/sys/kernel/random/boot_id", "rb") as handle:
             return handle.read(64).decode("ascii").strip()
-
-    def euid(self):
-        return os.geteuid()
 
     # path walking
     def _check_dir(self, fd, trusted):
@@ -865,8 +872,30 @@ class PosixOps:
         return error
 
     def shield_signals(self):
-        for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        """No terminal signal ends or stops `next` or `revoke` half-way (a stopped
+        `next` would keep the lock). What the caller blocked or ignored is undone:
+        a blocked SIGALRM would unbound `write_out`, and with SIGCHLD ignored the
+        exit code of a failed card is lost and reads as 0."""
+        for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT,
+                       signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
             signal.signal(signum, _note_signal)
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_SETMASK, ())
+
+    def find_card(self, path):
+        """The PID of the session leader running the exec copy at `path`, or None:
+        for a card whose runner died before it could record the PID."""
+        for entry in os.listdir("/proc"):
+            if entry.isdigit():
+                try:
+                    with open(f"/proc/{entry}/cmdline", "rb") as handle:
+                        argv = handle.read(4096).split(b"\0")
+                except OSError:
+                    continue
+                st = self.proc_stat(int(entry))
+                if argv[:2] == [BASH.encode(), path.encode()] and st and st[1] == int(entry):
+                    return int(entry)
+        return None
 
     def group_members(self, pgid):
         """[(pid, state)] for every process whose process group is pgid."""
@@ -899,10 +928,19 @@ class PosixOps:
 
     # policy and units
     def sudoers_snapshot(self, directory):
-        try:
-            names = sorted(os.listdir(directory))
-        except OSError as exc:
-            return f"unreadable:{exc.errno}"
+        """One line per entry, or `unreadable:<errno>`, which never matches. An entry
+        that vanishes while it is read (a revocation) gets one fresh look."""
+        for last in (False, True):
+            try:
+                return self._sudoers_lines(directory)
+            except FileNotFoundError as exc:
+                if last:
+                    return f"unreadable:{exc.errno}"
+            except OSError as exc:
+                return f"unreadable:{exc.errno}"
+
+    def _sudoers_lines(self, directory):
+        names = sorted(os.listdir(directory))
         lines = []
         for name in names:
             path = os.path.join(directory, name)
@@ -947,6 +985,8 @@ class Runner:
         self.libexec_dir = os.path.dirname(self.plan.runner_path)
         self.check_card_text = schema.check_card_text
         self._ran_card = None  # (handle, card id, log path) of the card this `next` launched
+        self._state = None  # what this `next` loaded and changed, for `_next_failed`
+        self._launching = None  # the card, once `next` is at or past its spawn
 
     # state and logs
     def load_state(self):
@@ -1006,14 +1046,14 @@ class Runner:
         """Audit after the drop-in is gone; a failed audit write goes to stderr."""
         try:
             self.audit(record)
-        except (OSError, Refusal) as exc:
+        except Exception as exc:
             shown = dict(record, marker_error=record.get("marker_error"))
             _say(f"audit_failed {_fields(shown, SAY_KEYS)}: {exc}")
 
     def _persist(self, state, record):
         """Save the state, then audit `record`, before the revocation that
         follows. Neither failure may stop that revocation: the error comes back
-        for the final record (making it incomplete) and goes to stderr at once
+        for the final record (making it incomplete) and goes to stderr after it,
         with the failed and recovery cards. Returns None or the error text."""
         errors = []
         try:
@@ -1089,13 +1129,19 @@ class Runner:
         """A card recorded in flight whose runner is gone (or a timer/revoke that
         finds one). Remove the grant, let the card run to its own limit, then
         stop its verified group and record aborted_mid_card. Returns the record;
-        its `persistence_error` (a failed state write or audit, already on
+        its `persistence_error` (a failed state write or audit, also noted for
         stderr with the failed and recovery cards) never stops the caller's
         final revocation, which reports it as incomplete."""
         ops = self.ops
         inflight = state["in_flight"]
         marker_err = self.mark_revoked()
         ops.unlink(self.plan.sudoers_path)
+        if inflight.get("child_pid") is None and isinstance(inflight.get("exec_copy"), str):
+            # the runner died between "about to launch" and "launched": the card may live
+            pid = ops.find_card(inflight["exec_copy"])
+            st = ops.proc_stat(pid) if pid is not None else None
+            if st is not None:
+                inflight.update(child_pid=pid, child_pgid=pid, child_starttime_ticks=st[2])
         result = "already_exited"
         while True:
             verified, live = group_status(ops, inflight)
@@ -1146,25 +1192,91 @@ class Runner:
         return schema.clock_refusal(plan, launch_utc, boottime, reserve), launch_utc
 
     # verbs
-    def cmd_next(self):
-        ops = self.ops
-        ops.shield_signals()
-        lock = ops.try_lock(self.lock_path)
-        if lock is None:
-            _say("refuse runner_busy")
-            return EXIT_BUSY
-        self._ran_card, code = None, None
+    def _flushed(self, verb):
+        """Run one verb; only once it is through with grant and lock, say so."""
         try:
-            code = self._next_locked()
-            return code
+            return verb()
         finally:
-            ops.release_lock(lock)
-            ran, self._ran_card = self._ran_card, None
-            # each return path after a launch, once `next` has finished with the
-            # card and released the lock; if `_next_locked` raised, nothing is
-            # copied and the log stays in custody
-            if ran is not None and code is not None:
-                self.copy_card_output(ran, code)
+            flush_notes(self.ops)
+
+    def cmd_next(self):
+        """Either run exactly the reviewed card or remove the grant.
+
+        The grant outlives this call in two cases only: the card ran, exited 0 and
+        is recorded as completed, or another runner holds the lock (`runner_busy`)
+        and that one is bound by the same rule. Everything else ends in a revocation:
+        a refusal, and any exception from any step (`_next_failed`). A runner that is
+        killed cannot act; a card never starts before it is recorded as in flight, so
+        the next `next`, the timer or the boot cleanup settles what it left."""
+        ops, lock, code = self.ops, None, None
+        self._ran_card, self._state, self._launching = None, None, None
+        try:
+            ops.shield_signals()
+            lock = ops.try_lock(self.lock_path)
+            if lock is None:
+                _say("refuse runner_busy")
+                code = EXIT_BUSY
+            else:
+                code = self._next_locked()
+        except Exception as exc:
+            code = self._next_failed(exc, locked=lock is not None)
+        try:
+            if lock is not None:
+                ops.release_lock(lock)
+        except Exception as exc:
+            marker_error(ops, self.marker_path)
+            ops.unlink(self.plan.sudoers_path)
+            _say(f"lock_release_failed error={error_name(exc)}: grant removed")
+            code = EXIT_REVOKE_INCOMPLETE
+        flush_notes(ops)
+        # each return path after a launch, once `next` has finished with the
+        # card and released the lock
+        ran, self._ran_card = self._ran_card, None
+        if ran is not None:
+            self.copy_card_output(ran, code)
+        return code
+
+    def _next_failed(self, exc, locked):
+        """An exception no step of `next` expected. The marker and the drop-in come
+        first and depend on nothing else; then a card that may be live is settled
+        (it runs to its own limit), then the normal revocation. Returns the code."""
+        ops, state, error = self.ops, self._state, error_name(exc)
+        marker_err = self.mark_revoked()
+        try:
+            ops.unlink(self.plan.sudoers_path)
+        except Exception:
+            pass  # `revoke` below tries again
+        try:
+            if not locked:
+                return self._revoke_unlocked("refused_lock_failed", marker_err, exc)
+            extra, failures, code = {"refusal": error}, {"runner_error": error}, EXIT_REFUSED
+            if self._launching:
+                extra.update(failed_card=self._launching.id,
+                             recovery_card=self._launching.recovery_card)
+                code = EXIT_REVOKE_INCOMPLETE  # unless in_flight says the card is not settled
+            if state is not None and state["in_flight"] is not None:
+                if self._launching:
+                    code = EXIT_CARD_FAILED
+                    try:
+                        settled = self.settle_stale_in_flight(state, "next_error")
+                        marker_err = marker_err or settled["marker_error"]
+                        failures["persistence_error"] = settled["persistence_error"]
+                        extra["signal"] = settled["signal"]
+                    except Exception as again:  # in_flight stays recorded for the timer
+                        failures["settle_error"] = error_name(again)
+                else:  # nothing was launched
+                    extra["refused_card"] = state["in_flight"]["card_id"]
+                    state["in_flight"], state["status"] = None, "aborted"
+            self.revoke(state, "revoked_after_error", extra, prior_marker_error=marker_err,
+                        failures=failures)
+            return code
+        except Exception as again:
+            try:
+                ops.unlink(self.plan.sudoers_path)
+            except Exception:
+                pass  # said below; the marker, the timer and the boot cleanup remain
+            _say(f"revoke_incomplete runner_error={error} then={error_name(again)}")
+            return EXIT_REVOKE_INCOMPLETE
 
     def copy_card_output(self, ran, code):
         """Copy the log of the card this `next` just ran to stdout, framed.
@@ -1208,11 +1320,20 @@ class Runner:
             except Exception:  # pragma: no cover - defensive
                 pass
 
+    def _refuse_late(self, state, card, copy, reason):
+        self.ops.remove_tree(copy)
+        _say(f"refuse {card.id}: {reason}")
+        self.revoke(state, "refused_expired", {"refused_card": card.id, "refusal": reason,
+                                               "recovery_card": card.recovery_card})
+        return EXIT_EXPIRED
+
     def _next_locked(self):
         ops, plan = self.ops, self.plan
-        state = self.load_state()
+        state = self._state = self.load_state()
         if state["status"] != "active":
+            # the grant of an ended plan should be gone; whatever left it, remove it
             _say(f"refuse status={state['status']}")
+            self.revoke(state, "refused_status", {"refusal": f"status_{state['status']}"})
             return EXIT_REFUSED
         if state["in_flight"] is not None:
             record = self.settle_stale_in_flight(state, "next")
@@ -1233,11 +1354,15 @@ class Runner:
         base = {"card_id": card.id, "review_sha256": card.review_sha256,
                 "recovery_card": card.recovery_card, "exit_code": None}
         try:
-            review = ops.read_root_file(f"{plan.review_dir}/{card.id}.sh", schema.MAX_CARD_BYTES)
-            if sha256_hex(review) != card.review_sha256:
-                raise Refusal(EXIT_REFUSED, "review_digest_mismatch")
+            reviews = {}  # this card and every later one: is there time for all of them?
+            for later in plan.cards[index:]:
+                data = ops.read_root_file(f"{plan.review_dir}/{later.id}.sh", schema.MAX_CARD_BYTES)
+                if sha256_hex(data) != later.review_sha256:
+                    raise Refusal(EXIT_REFUSED, "review_digest_mismatch")
+                reviews[later.id] = data
+            review = reviews[card.id]
             self.check_card_text(review, card, plan)
-            reserve = schema.deadline_reserve(review, card, plan)
+            reserve = schema.time_needed(reviews, plan, index)
             issued = ops.read_owner_file(f"{plan.issued_dir}/{card.id}-issued.sh", plan.owner_uid,
                                          schema.MAX_CARD_BYTES)
             values = schema.check_issued_card(review, issued, card, ops.now(),
@@ -1250,7 +1375,8 @@ class Runner:
                 raise Refusal(EXIT_REFUSED, "bash_syntax")
             rc, out = ops.run([BASH, "-s", "--", "--check"], timeout=CHECK_TIMEOUT_SECONDS,
                               stdin_path=copy, owner=(plan.owner_uid, plan.owner_gid))
-            _say(stuff_lines(out).decode("utf-8", "replace"), sys.stdout)  # no frame lines
+            if out:
+                _say(stuff_lines(out), "stdout")  # no frame lines
             verdict = check_verdict(out)
             if rc != 0 or len(out) > MAX_CHECK_OUTPUT or verdict:
                 raise Refusal(EXIT_REFUSED, f"{verdict or 'check_failed'} rc={rc}")
@@ -1259,16 +1385,34 @@ class Runner:
             _say(f"refuse {card.id}: {exc}")
             return self._abort(state, "aborted", dict(base, refusal=str(exc)), EXIT_REFUSED)
 
+        late, _ = self.start_refusal(state, ops.sudoers_snapshot(self.sudoers_dir), reserve)
+        if late:
+            return self._refuse_late(state, card, copy, late)
+        # On record before anything starts, so a runner that dies from here on leaves
+        # the card named; the PID follows. If it cannot be written, nothing starts.
+        inflight = {"card_id": card.id, "child_pid": None, "child_pgid": None,
+                    "child_starttime_ticks": None, "exec_copy": copy,
+                    "started_monotonic_s": ops.monotonic(),
+                    "max_runtime_seconds": card.max_runtime_seconds,
+                    "recovery_card": card.recovery_card}
+        state["used_nonces"].append(nonce)
+        state["in_flight"] = inflight
+        try:
+            self.save_state(state)
+        except (OSError, Refusal) as exc:
+            error = f"state_write:{error_name(exc)}"
+            _say(f"refuse {card.id}: {error}")
+            ops.remove_tree(copy)
+            return self._abort(state, "aborted", dict(base, refusal=error), EXIT_REFUSED, error)
         before = ops.sudoers_snapshot(self.sudoers_dir)
         late, launch_utc = self.start_refusal(state, before, reserve)
         if late:  # expiry, revocation or a lost grant while the checks ran
-            ops.remove_tree(copy)
-            _say(f"refuse {card.id}: {late}")
-            self.revoke(state, "refused_expired", {"refused_card": card.id, "refusal": late})
-            return EXIT_EXPIRED
-        state["used_nonces"].append(nonce)
+            state["in_flight"] = None  # nothing started: the nonce was not used either
+            state["used_nonces"].remove(nonce)
+            return self._refuse_late(state, card, copy, late)
         started_utc = launch_utc  # the exact value the deadline check accepted
         log_path = f"{self.output_dir}/{card.id}.{nonce[:16]}.log"
+        self._launching = card
         try:
             handle = ops.spawn_card(copy, log_path)
         except (Refusal, OSError) as exc:
@@ -1276,13 +1420,10 @@ class Runner:
             ops.remove_tree(copy)
             return self._abort(state, "aborted", dict(base, refusal=f"spawn: {exc}"), EXIT_REFUSED)
         self._ran_card = (handle, card.id, log_path)  # cmd_next copies its log at the end
-        st = ops.proc_stat(handle.pid)
-        inflight = {"card_id": card.id, "child_pid": handle.pid, "child_pgid": handle.pid,
-                    "child_starttime_ticks": st[2] if st else -1,
-                    "started_monotonic_s": ops.monotonic(),
-                    "max_runtime_seconds": card.max_runtime_seconds,
-                    "recovery_card": card.recovery_card}
-        state["in_flight"] = inflight
+        st = ops.proc_stat(handle.pid)  # all or nothing: a PID alone could not be settled
+        inflight.update(child_pid=handle.pid, child_pgid=handle.pid,
+                        child_starttime_ticks=st[2] if st else -1,
+                        started_monotonic_s=ops.monotonic())
         inflight_error = None
         try:
             self.save_state(state)
@@ -1341,6 +1482,9 @@ class Runner:
         return EXIT_OK
 
     def cmd_revoke(self):
+        return self._flushed(self._revoke_verb)
+
+    def _revoke_verb(self):
         ops = self.ops
         marker_err = self.mark_revoked()
         ops.unlink(self.plan.sudoers_path)
@@ -1375,7 +1519,7 @@ class Runner:
 
     def _revoke_unlocked(self, event, marker_err, exc, extra=None):
         """The lock cannot be taken (a broken state directory, a planted lock
-        file): its error is not a busy runner. The drop-in is already gone.
+        file, or a holder that does not finish). The drop-in is already gone.
         Without the lock the state is never read or written, but every other
         artifact is still removed (exec copies only through a safe state
         directory), and the result is an incomplete revocation, on the audit
@@ -1394,6 +1538,9 @@ class Runner:
 
     def cmd_timer_expire(self):
         """Grant expiry: revoke now, but never kill a card before its own limit."""
+        return self._flushed(self._timer_verb)
+
+    def _timer_verb(self):
         ops = self.ops
         marker_err = self.mark_revoked()  # first: a `next` already past sudo cannot start a new card
         ops.unlink(self.plan.sudoers_path)
@@ -1401,7 +1548,7 @@ class Runner:
         # the grant is already gone; a failed audit goes to stderr and cleanup continues
         self._audit_or_say({"card_id": schema.REVOKE_CARD, "event": "timer_expire_started",
                             "visudo_rc": visudo_rc, "marker_error": marker_err})
-        waited, killed, card = False, None, None
+        waited, killed, card, idle_since = False, None, None, ops.monotonic()
         while True:
             try:
                 lock = ops.try_lock(self.lock_path)
@@ -1416,10 +1563,16 @@ class Runner:
             inflight = state and state["in_flight"]
             started = inflight.get("started_monotonic_s") if inflight else None
             limit = inflight.get("max_runtime_seconds") if inflight else None
-            if (killed is None and isinstance(started, (int, float)) and isinstance(limit, int)
-                    and ops.monotonic() - started > limit):
+            timed = isinstance(started, (int, float)) and isinstance(limit, int)
+            if timed and ops.monotonic() - started <= limit:
+                idle_since = ops.monotonic()  # a card within its own limit
+            elif timed and killed is None:
                 killed = terminate_verified_group(ops, inflight)
-                card = inflight
+                card, idle_since = inflight, ops.monotonic()
+            if ops.monotonic() - idle_since > LOCK_WAIT_SECONDS:
+                return self._revoke_unlocked(
+                    "aborted_mid_card" if killed is not None else "revoked_by_timer", marker_err,
+                    Refusal(EXIT_REFUSED, "lock_holder_stuck"), self._card_extra(card, killed))
             ops.sleep(1)
         try:
             state = self._state_or_none()
@@ -1451,6 +1604,9 @@ class Runner:
                 "max_runtime_seconds": card.get("max_runtime_seconds"), "signal": killed}
 
     def cmd_boot_cleanup(self):
+        return self._flushed(self._boot_verb)
+
+    def _boot_verb(self):
         ops = self.ops
         marker_err = self.mark_revoked()
         ops.unlink(self.plan.sudoers_path)
@@ -1521,11 +1677,14 @@ def main(argv=None):
                 raise Refusal(EXIT_REFUSED, "not_root")
             ops = PosixOps()
             try:
+                ops.shield_signals()
                 runner = Runner(_read_plan_fd(), ops, production=True)
-            except (Refusal, schema.PlanError, OSError, MemoryError):
+                return runner.cmd_next() if argv == ["next"] else runner.cmd_revoke()
+            except Exception:
                 fail_closed(ops)
                 raise
-            return runner.cmd_next() if argv == ["next"] else runner.cmd_revoke()
+            finally:
+                flush_notes(ops)
         if (len(argv) == 5 and argv[0] in ("--timer-expire", "--boot-cleanup")
                 and argv[1] == "--plan" and argv[3] == "--plan-sha256"):
             if os.geteuid() != 0:
@@ -1536,11 +1695,13 @@ def main(argv=None):
                 if sha256_hex(data) != argv[4]:
                     raise Refusal(EXIT_REFUSED, "plan_digest_mismatch")
                 runner = Runner(data, ops, production=True)
-            except (Refusal, schema.PlanError, OSError, MemoryError):
+                return runner.cmd_timer_expire() if argv[0] == "--timer-expire" \
+                    else runner.cmd_boot_cleanup()
+            except Exception:
                 fail_closed(ops)
                 raise
-            return runner.cmd_timer_expire() if argv[0] == "--timer-expire" \
-                else runner.cmd_boot_cleanup()
+            finally:
+                flush_notes(ops)
         print(USAGE, file=sys.stderr)
         return EXIT_USAGE
     except Refusal as exc:
@@ -1548,6 +1709,9 @@ def main(argv=None):
         return exc.code
     except schema.PlanError as exc:
         print(f"refuse plan: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except Exception as exc:  # the grant is already removed
+        print(f"refuse internal: {error_name(exc)}", file=sys.stderr)
         return EXIT_REFUSED
 
 

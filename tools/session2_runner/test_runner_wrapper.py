@@ -6,10 +6,12 @@ production build (no define) is checked separately: it refuses non-root and
 carries no test marker.
 """
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -218,6 +220,41 @@ class WrapperTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, "the runner started after all")
         self.assertFalse(self.sudoers.exists(), proc.stderr)
 
+    def test_a_caller_that_reads_nothing_cannot_hold_up_a_revocation(self):
+        """stderr is a full pipe, SIGALRM blocked: the grant goes at once and the
+        wrapper still ends. The marker failure has the most to say."""
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        os.set_blocking(write_end, False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(write_end, b"x" * 65536)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(write_end, b"x")
+        os.set_blocking(write_end, True)
+        self.marker.symlink_to(self.root / "elsewhere")
+        for elf, verb, code in ((self.build(expires=int(time.time()) - 5), "next", 67),
+                                (self.build(), "revoke", 0)):
+            with self.subTest(verb=verb):
+                self.sudoers.write_bytes(b"grant\n")
+                signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])
+                try:
+                    proc = subprocess.Popen([str(elf), verb], stdout=subprocess.DEVNULL,
+                                            stderr=write_end)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+                self.addCleanup(proc.kill)
+                started = time.monotonic()
+                while self.sudoers.exists() and time.monotonic() - started < 20:
+                    time.sleep(0.02)
+                gone_after = time.monotonic() - started
+                self.assertEqual(proc.wait(30), code)
+                self.assertFalse(self.sudoers.exists())
+                # only the test build's own banner may come before the unlink
+                self.assertLess(gone_after, 2 + 1.5)
+
     def test_expired_wrapper_marks_before_the_grant_goes(self):
         import session2_runner as runner
         elf = self.build(expires=int(time.time()) - 5)
@@ -344,6 +381,7 @@ class HeaderTests(unittest.TestCase):
         body = source[source.index("static void revoke_grant(void)"):]
         body = body[:body.index("\n}\n")]
         self.assertLess(body.index("mark_revoked()"), body.index("unlink(SUDOERS_PATH)"))
+        self.assertLess(body.index("unlink(SUDOERS_PATH)"), body.index("say("))
         body = source[source.index("int main("):]
         self.assertLess(body.index("if (revoke)\n        revoke_grant();"), body.index("boot_matches()"))
         self.assertLess(body.index("boot_matches()"), body.index("unexpired()"))

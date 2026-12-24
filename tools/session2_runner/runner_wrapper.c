@@ -21,12 +21,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -173,11 +175,23 @@ static void sha256_final(sha256_ctx *ctx, uint8_t out[32])
 
 /* ---- helpers ---- */
 
+static void on_alarm(int signum) { (void)signum; }
+
+/* One message, at most two seconds: a caller that does not read its pipe must
+ * not hold up the wrapper. The timer repeats, so one that fires just before
+ * write() starts cannot leave it waiting. */
 static void say(const char *msg)
 {
-    size_t len = strlen(msg);
-    ssize_t rc = write(STDERR_FILENO, msg, len);
+    const struct itimerval on = {{0, 100000}, {2, 0}}, off = {{0, 0}, {0, 0}};
+    struct sigaction action;
+    ssize_t rc;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_alarm; /* no SA_RESTART: write() returns EINTR */
+    if (sigaction(SIGALRM, &action, NULL) != 0 || setitimer(ITIMER_REAL, &on, NULL) != 0)
+        return;
+    rc = write(STDERR_FILENO, msg, strlen(msg));
     (void)rc;
+    (void)setitimer(ITIMER_REAL, &off, NULL);
 }
 
 static int hex_nibble(char c)
@@ -222,12 +236,15 @@ static int equal32_ct(const uint8_t *a, const uint8_t *b)
 static int mark_revoked(void)
 {
     int dfd, fd, ok = 1;
+    struct stat st;
     dfd = open(STATE_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0)
         return errno == ENOENT;
     fd = openat(dfd, MARKER_NAME,
                 O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0600);
-    if (fd < 0 || fsync(fd) != 0)
+    /* what Runner.marker_valid accepts: an entry someone else left does not count */
+    if (fd < 0 || fsync(fd) != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 07777) != 0600)
         ok = 0;
     if (fd >= 0)
         (void)close(fd);
@@ -237,12 +254,14 @@ static int mark_revoked(void)
     return ok;
 }
 
-/* Mark, then remove the sudoers drop-in. ENOENT counts as success. */
+/* Mark, then remove the sudoers drop-in, then speak. ENOENT counts as success. */
 static void revoke_grant(void)
 {
-    if (!mark_revoked())
+    int marked = mark_revoked();
+    int kept = unlink(SUDOERS_PATH) != 0 && errno != ENOENT;
+    if (!marked)
         say("session2-runner: could not write the revoke marker\n");
-    if (unlink(SUDOERS_PATH) != 0 && errno != ENOENT)
+    if (kept)
         say("session2-runner: could not unlink the sudoers drop-in\n");
     else
         say("session2-runner: sudoers drop-in removed\n");
@@ -265,6 +284,8 @@ static void close_other_fds(void)
     struct rlimit rl;
     long limit = 1024;
     long fd;
+    if (close_range(3, ~0U, 0) == 0)
+        return;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
         limit = (long)rl.rlim_cur;
     if (limit > 65536)
@@ -397,11 +418,14 @@ static int open_pinned(const char *path, const char *pinned_hex, long max_bytes)
 
 int main(int argc, char **argv)
 {
+    sigset_t none;
     char script[64], plan_env[64];
     char *child_argv[6];
     char *child_envp[4];
     int revoke, py_fd, plan_fd;
 
+    (void)sigemptyset(&none); /* a caller's blocked SIGALRM would unbound say() */
+    (void)sigprocmask(SIG_SETMASK, &none, NULL);
 #if ARXCOVO_TEST_ALLOW_NONROOT
     say("ARXCOVO_TEST_ALLOW_NONROOT_ENABLED: test build, never install\n");
 #else

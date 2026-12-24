@@ -134,6 +134,7 @@ class FakeOps:
         self.lock_fault = None  # the lock file itself cannot be opened
         self.card_output = {}  # card id -> its log bytes (default out-<card id>)
         self.handle_cards = {}
+        self.card_paths = {}  # pid -> the exec copy it runs
         self.read_status = None  # force read_card_log's status (e.g. "custody")
         self.write_error = None  # what write_out to stdout returns (e.g. "EPIPE")
         self.out = []  # every write_out, with what was settled at that moment
@@ -295,8 +296,12 @@ class FakeOps:
         handle = FakeHandle(self, self.next_pid, self.behaviors.get(card, {}))
         self.handles[handle.pid] = handle
         self.handle_cards[handle.pid] = card
+        self.card_paths[handle.pid] = path
         self.spawned.append(card)
         return handle
+
+    def find_card(self, path):
+        return next((pid for pid, copy in self.card_paths.items() if copy == path), None)
 
     def proc_stat(self, pid):
         if pid in self.stat_override:
@@ -656,17 +661,15 @@ class FakeRunnerTests(unittest.TestCase):
             raise OSError(errno.EIO, "audit injected")
         self.ops.append_line = broken_append
         self.ops.marker_fault = OSError(errno.EIO, "injected")
-        err = mock.MagicMock()
-        with mock.patch.object(runner.sys, "stderr", new=err):
-            for action in (self.runner.cmd_boot_cleanup, self.runner.cmd_timer_expire,
-                           self.runner.cmd_revoke):
-                self.ops.paths.add(self.runner.plan.sudoers_path)
-                self.assertEqual(action(), runner.EXIT_REVOKE_INCOMPLETE)
-                self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
-            self.ops.paths.add(schema.PRODUCTION_PATHS["sudoers_path"])
-            self.assertEqual(runner.fail_closed(self.ops), "EIO")
-            self.assertNotIn(schema.PRODUCTION_PATHS["sudoers_path"], self.ops.paths)
-        written = "".join(call.args[0] for call in err.write.call_args_list)
+        for action in (self.runner.cmd_boot_cleanup, self.runner.cmd_timer_expire,
+                       self.runner.cmd_revoke):
+            self.ops.paths.add(self.runner.plan.sudoers_path)
+            self.assertEqual(action(), runner.EXIT_REVOKE_INCOMPLETE)
+            self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+        self.ops.paths.add(schema.PRODUCTION_PATHS["sudoers_path"])
+        self.assertEqual(runner.fail_closed(self.ops), "EIO")
+        self.assertNotIn(schema.PRODUCTION_PATHS["sudoers_path"], self.ops.paths)
+        written = self.said()
         self.assertIn("revoke_incomplete marker_error=EIO", written)
         self.assertIn("audit_failed event=fail_closed marker_error=EIO", written)
 
@@ -775,10 +778,14 @@ class FakeRunnerTests(unittest.TestCase):
                        ("foreign_owner", "marker_custody"), ("hardlink", "marker_custody"))
 
     def capture(self, action):
-        err = mock.MagicMock()
-        with mock.patch.object(runner.sys, "stderr", new=err):
-            rc = action()
-        return rc, "".join(call.args[0] for call in err.write.call_args_list)
+        """(exit code, what the runner said on stderr)"""
+        self.ops.out.clear()
+        rc = action()
+        return rc, self.said()
+
+    def said(self, stream="stderr"):
+        runner.flush_notes(self.ops)  # helpers called without a verb leave it to main()
+        return b"".join(o["data"] for o in self.ops.out if o["stream"] == stream).decode()
 
     def assert_marked_then_unlinked(self):
         sudoers, marker = self.runner.plan.sudoers_path, self.runner.marker_path
@@ -971,8 +978,26 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual((last["event"], last["revocation"], last["persistence_error"]),
                          ("revoked_after_aborted", "incomplete", "state_write:EIO"))
 
-    def test_an_unrecorded_in_flight_card_is_supervised_then_failed_closed(self):
+    def fail_writes_with_a_live_card(self):
+        write = self.ops.write_state
+
+        def write_state(path, data):
+            if self.ops.spawned:
+                raise OSError(errno.EIO, "state injected")
+            write(path, data)
+        self.ops.write_state = write_state
+
+    def test_a_card_that_cannot_be_recorded_first_never_starts(self):
         self.inject_persistence_fault("state_write")
+        rc, written = self.capture(self.runner.cmd_next)
+        self.assertEqual((rc, self.ops.spawned), (runner.EXIT_REFUSED, []))
+        self.assertFalse(self.artifacts & self.ops.paths)
+        self.assertIn("refuse S6-05: state_write:EIO", written)
+        last = self.audit()[-1]
+        self.assertEqual((last["event"], last["revocation"]), ("revoked_after_aborted", "incomplete"))
+
+    def test_a_card_whose_pid_cannot_be_recorded_is_supervised_then_failed_closed(self):
+        self.fail_writes_with_a_live_card()
         rc, written = self.capture(self.runner.cmd_next)
         self.assertEqual(rc, runner.EXIT_CARD_FAILED)
         self.assertEqual(self.ops.spawned, ["S6-05"])
@@ -1301,6 +1326,28 @@ class FakeRunnerTests(unittest.TestCase):
                     self.assert_revoked("refused_expired")
                     self.assertEqual(self.audit()[-1]["refusal"], "card_deadline_after_grant")
 
+    def test_too_little_time_for_a_later_deadline_stops_the_first_card(self):
+        """Before the test directory is handed over, not two cards later."""
+        for seconds, starts in ((4 * 3600 - 60 - 1800, True), (4 * 3600 - 60 - 1799, False)):
+            with self.subTest(seconds=seconds):
+                review = review_bytes("S6-10") + b"PREPARATION_LIFETIME_SECONDS=%d\n" % seconds
+                plan_dict = make_plan(shape="G2")
+                plan_dict["cards"][2]["review_sha256"] = hashlib.sha256(review).hexdigest()
+                self.setUp(plan_dict)
+                self.ops.files[f"{self.runner.plan.review_dir}/S6-10.sh"] = review
+                self.assertEqual(self.runner.cmd_next(),
+                                 runner.EXIT_OK if starts else runner.EXIT_EXPIRED)
+                self.assertEqual(self.ops.spawned, ["S6-08-handover"] if starts else [])
+                if not starts:
+                    last = self.audit()[-1]
+                    self.assertEqual((last["refused_card"], last["refusal"], last["recovery_card"]),
+                                     ("S6-08-handover", "card_deadline_after_grant",
+                                      "S6-10-stop-recovery"))
+
+    def test_a_changed_later_review_copy_stops_the_first_card(self):
+        self.ops.files[f"{self.runner.plan.review_dir}/S6-08.sh"] += b"#\n"
+        self.assertEqual(self.assert_aborted(runner.EXIT_REFUSED)["refusal"], "review_digest_mismatch")
+
     def test_the_real_card_check_is_the_one_next_calls(self):
         self.assertIs(self.runner.check_card_text, schema.check_card_text)
 
@@ -1440,6 +1487,185 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(runner.terminate_verified_group(self.ops, inflight), "gone")
         self.assertEqual(self.ops.signals, [])
 
+    def test_timer_does_not_wait_forever_for_a_holder_without_a_card(self):
+        for state in ("no_card", "unreadable", "card_past_its_limit"):
+            with self.subTest(state=state):
+                self.setUp()
+                self.ops.lock_busy = 10 ** 9
+                if state == "unreadable":
+                    self.ops.state_bytes = b"{"
+                elif state == "card_past_its_limit":
+                    self.start_in_flight(elapsed=700)
+                started = self.ops.mono
+                rc, written = self.capture(self.runner.cmd_timer_expire)
+                self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
+                self.assertLess(self.ops.mono - started, runner.LOCK_WAIT_SECONDS + 30)
+                self.assertFalse(self.artifacts & self.ops.paths)
+                self.assertIn("lock_failed error=lock_holder_stuck", written)
+                self.assertEqual(bool(self.ops.signals), state == "card_past_its_limit")
+
+    # one rule: `next` either runs exactly the reviewed card or removes the grant
+    def fault_at(self, target, exc, stays_broken=False):
+        """Count every host operation `next` asks for; the `target`-th raises. With
+        `stays_broken` every later one raises too, except those that remove the
+        grant and pass the time. Returns the list of operations seen."""
+        seen = []
+
+        def wrap(name, original):
+            def operation(*args, **kwargs):
+                seen.append(name)
+                broken = len(seen) - 1 == target or (
+                    stays_broken and len(seen) - 1 > target
+                    and name not in ("unlink", "sleep", "monotonic"))
+                if broken:
+                    raise exc
+                return original(*args, **kwargs)
+            return operation
+        for name in dir(runner.PosixOps):
+            if not name.startswith("_"):
+                setattr(self.ops, name, wrap(name, getattr(self.ops, name)))
+        return seen
+
+    def assert_the_rule(self, code, index):
+        """After one `next` for card `index`, whatever happened inside it."""
+        spawned = self.ops.spawned
+        self.assertLessEqual(len(spawned), index + 1, "a card started twice")
+        if self.runner.plan.sudoers_path in self.ops.paths:
+            state = self.state()
+            self.assertEqual((code, len(spawned), state["next_index"], state["status"],
+                              state["in_flight"]), (runner.EXIT_OK, index + 1, index + 1, "active",
+                                                    None), "the grant outlived a failure")
+        elif index < len(CARD_IDS) - 1:
+            self.assertNotEqual(code, runner.EXIT_OK)
+        if len(spawned) == index + 1:
+            handle = self.ops.handles[max(self.ops.handles)]
+            named = [r for r in self.audit() if r.get("failed_card") == spawned[-1]
+                     or (r.get("card_id") == spawned[-1])]
+            self.assertTrue(not handle.alive() or self.state()["in_flight"],
+                            "a live card nobody will settle")
+            return bool(named)
+        return True
+
+    def test_a_fault_at_any_step_runs_the_card_or_removes_the_grant(self):
+        for index in (0, len(CARD_IDS) - 1):
+            def prepare(index=index):
+                self.setUp()
+                for _ in range(index):
+                    self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
+                self.ops.behaviors[CARD_IDS[index]] = {"runtime": 2}
+            prepare()
+            steps = self.fault_at(None, None)
+            self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
+            total = len(steps)
+            self.assertGreater(total, 35)
+            for stays_broken in (False, True):
+                for exc in (OSError(errno.EIO, "x"), FileNotFoundError(errno.ENOENT, "x"),
+                            MemoryError(), RuntimeError("x"), runner.Refusal(70, "x")):
+                    for target in range(total):
+                        with self.subTest(card=index, target=target, step=steps[target],
+                                          exc=type(exc).__name__, stays_broken=stays_broken):
+                            prepare()
+                            self.fault_at(target, exc, stays_broken)
+                            code = self.runner.cmd_next()
+                            named = self.assert_the_rule(code, index)
+                            if not stays_broken:
+                                self.assertTrue(named, "no record names the card")
+
+    def test_a_card_that_cannot_be_supervised_is_settled(self):
+        """An error while the card runs: the grant goes at once, the card runs on to
+        its end or its own limit, and the record names it with its recovery card."""
+        for runtime in (30, None):
+            with self.subTest(runtime=runtime):
+                self.setUp()
+
+                def on_poll(handle):
+                    raise RuntimeError("injected")
+                self.ops.behaviors["S6-05"] = {"on_poll": on_poll, "runtime": runtime}
+                self.assertEqual(self.runner.cmd_next(), runner.EXIT_CARD_FAILED)
+                self.assert_marked_then_unlinked()
+                self.assertEqual(bool(self.ops.signals), runtime is None)
+                last = self.audit()[-1]
+                self.assertEqual((last["failed_card"], last["recovery_card"],
+                                  last["runner_error"]),
+                                 ("S6-05", "S6-05-rollback", "RuntimeError"))
+                self.assertEqual(self.state()["status"], "aborted_mid_card")
+
+    def test_an_unusable_or_ended_state_removes_the_grant(self):
+        good = self.state()
+        ended = [(status, runner.encode_state(dict(good, status=status)))
+                 for status in runner.STATUSES if status != "active"]
+        damaged = (("missing", None), ("empty", b""), ("cut", self.ops.state_bytes[:40]),
+                   ("not_an_object", b"[]\n"), ("nested", b"[" * 200000),
+                   ("other_plan", runner.encode_state(dict(good, plan_sha256="0" * 64))),
+                   ("bad_index", runner.encode_state(dict(good, next_index=99))))
+        for name, data in (*damaged, *ended):
+            with self.subTest(state=name):
+                self.setUp()
+                self.ops.state_bytes = data
+                self.assertEqual(self.runner.cmd_next(), runner.EXIT_REFUSED)
+                self.assertEqual(self.ops.spawned, [])
+                self.assertFalse(self.artifacts & self.ops.paths)
+                self.assert_marked_then_unlinked()
+                if (name, data) in damaged:
+                    self.assertEqual(self.ops.state_bytes, data, "evidence was overwritten")
+
+    def test_a_lock_that_cannot_be_taken_removes_the_grant(self):
+        for fault in (OSError(errno.EIO, "x"), runner.Refusal(70, "path_walk_failed")):
+            self.setUp()
+            self.ops.lock_fault = fault
+            self.assertEqual(self.runner.cmd_next(), runner.EXIT_REVOKE_INCOMPLETE)
+            self.assertFalse(self.artifacts & self.ops.paths)
+            self.assertEqual(self.ops.spawned, [])
+
+    def test_a_runner_killed_at_any_step_never_leaves_a_card_unnamed_or_run_twice(self):
+        class Killed(BaseException):
+            pass
+        steps = self.fault_at(None, None)
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
+        for verb in ("next", "timer_expire", "revoke"):
+            for target in range(len(steps)):
+                with self.subTest(verb=verb, target=target, step=steps[target]):
+                    self.setUp()
+                    pristine = {name: getattr(self.ops, name) for name in dir(runner.PosixOps)
+                                if not name.startswith("_")}
+                    self.fault_at(target, Killed())
+                    self.ops.behaviors["S6-05"] = {"runtime": 20}
+                    try:
+                        self.runner.cmd_next()
+                    except Killed:
+                        pass
+                    vars(self.ops).update(pristine)
+                    self.ops.locked = False  # the kernel drops a dead process's lock
+                    ran, done = list(self.ops.spawned), self.state()["next_index"]
+                    getattr(self.runner, f"cmd_{verb}")()
+                    self.assertLessEqual(self.ops.spawned.count("S6-05"), 1)
+                    if ran and not done:
+                        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+                        self.assertFalse(self.ops.handles[max(self.ops.handles)].alive())
+                        self.assertTrue([r for r in self.audit()
+                                         if r.get("event") == "aborted_mid_card"
+                                         and r["failed_card"] == "S6-05"
+                                         and r["recovery_card"] == "S6-05-rollback"])
+
+    def test_nothing_is_written_to_the_caller_before_the_grant_is_settled(self):
+        """Every message is kept until the lock is free: in each scenario the first
+        write finds the lock released and the drop-in in its final place."""
+        cases = {"refused": lambda: setattr(self.ops, "check", (0, b"refuse x\n")),
+                 "expired": lambda: setattr(self.ops, "boot", "0" * 36),
+                 "failed": lambda: self.ops.behaviors.update({"S6-05": {"rc": 3}}),
+                 "marker": lambda: setattr(self.ops, "marker_fault", OSError(errno.EIO, "x")),
+                 "state": lambda: setattr(self.ops, "state_bytes", b"{")}
+        for name, setup in cases.items():
+            for verb in ("next", "revoke", "timer_expire", "boot_cleanup"):
+                with self.subTest(case=name, verb=verb):
+                    self.setUp()
+                    setup()
+                    getattr(self.runner, f"cmd_{verb}")()
+                    for out in self.ops.out:
+                        self.assertFalse(out["locked"])
+                        self.assertEqual(out["paths"], self.ops.paths)
+                        self.assertEqual(out["state"], self.ops.state_bytes)
+
     # reboot
     def test_boot_cleanup_revokes_and_names_the_interrupted_card(self):
         self.start_in_flight(elapsed=5)
@@ -1452,7 +1678,8 @@ class FakeRunnerTests(unittest.TestCase):
 
     # card output: after the card, `next` copies its log to stdout, framed
     def frames(self):
-        return [o for o in self.ops.out if o["stream"] == "stdout"]
+        return [o for o in self.ops.out if o["stream"] == "stdout"
+                and o["data"].startswith(runner.FRAME_BEGIN)]
 
     def notes(self):
         return b"".join(o["data"] for o in self.ops.out if o["stream"] == "stderr").decode()
@@ -1511,7 +1738,7 @@ class FakeRunnerTests(unittest.TestCase):
              runner.EXIT_EXPIRED, False, "S6-05"),
             ("unrecorded_completion", unrecorded_completion, runner.EXIT_REVOKE_INCOMPLETE, False,
              "S6-05"),
-            ("unrecorded_in_flight", lambda: self.inject_persistence_fault("state_write"),
+            ("unrecorded_pid", self.fail_writes_with_a_live_card,
              runner.EXIT_CARD_FAILED, False, "S6-05"),
         )
 
@@ -1546,8 +1773,8 @@ class FakeRunnerTests(unittest.TestCase):
                     self.assertIn(f"card_output_copy_failed card={card} error={error}",
                                   self.notes())
                     self.assertEqual(
-                        [o["seconds"] for o in self.ops.out if o["stream"] == "stderr"],
-                        [runner.NOTE_SECONDS])
+                        {o["seconds"] for o in self.ops.out if o["stream"] == "stderr"},
+                        {runner.NOTE_SECONDS})
 
     def test_after_a_failed_copy_the_queue_moves_on_without_a_rerun(self):
         self.ops.write_error = "EPIPE"
@@ -1559,36 +1786,20 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(consumer.complete_card_output(self.frames()[1]["data"], runner.EXIT_OK),
                          b"out-S6-06\n")
 
-    def test_nothing_is_copied_without_a_launch_or_a_settled_result(self):
-        def raise_after_the_card():  # `_next_locked` raises once the card has run
-            calls = []
-
-            def snapshot(directory):
-                calls.append(directory)
-                if len(calls) == 2:
-                    raise OSError(errno.EIO, "injected")
-                return self.ops.snap
-            self.ops.sudoers_snapshot = snapshot
+    def test_nothing_is_copied_without_a_launch(self):
         cases = (("check_refused", lambda: setattr(self.ops, "check", (0, b"refuse b\n"))),
                  ("late_marker", lambda: self.ops.paths.add(self.runner.marker_path)),
                  ("spawn_refused", lambda: setattr(self.ops, "spawn_card", lambda p, l: (
                      _ for _ in ()).throw(runner.Refusal(runner.EXIT_REFUSED, "x")))),
                  ("stale_in_flight", lambda: self.start_in_flight(elapsed=700, behavior={
                      "runtime": 0})),
-                 ("busy", lambda: setattr(self.ops, "lock_busy", 1)),
-                 ("raised", raise_after_the_card))
+                 ("busy", lambda: setattr(self.ops, "lock_busy", 1)))
         for name, setup in cases:
             with self.subTest(case=name):
                 self.setUp()
                 setup()
-                if name == "raised":
-                    with self.assertRaises(OSError):
-                        self.capture(self.runner.cmd_next)
-                    self.assertEqual(self.ops.spawned, ["S6-05"])
-                    self.assertFalse(self.ops.locked)
-                else:
-                    self.capture(self.runner.cmd_next)
-                self.assertEqual(self.ops.out, [])
+                self.capture(self.runner.cmd_next)
+                self.assertEqual(self.frames(), [])
                 self.assertEqual(self.ops.reads, [])
 
     def test_a_live_member_of_the_card_group_withholds_the_log_unread(self):
@@ -1650,12 +1861,10 @@ class FakeRunnerTests(unittest.TestCase):
     def test_check_output_is_relayed_without_frame_lines(self):
         forged = runner.output_frame("S6-05", "x.log", 0, "complete", 7, b"forged\n")
         self.ops.check = (0, b"pass ok\n" + forged)
-        printed = io.StringIO()
-        with mock.patch.object(runner.sys, "stdout", new=printed):
-            rc, _ = self.capture(self.runner.cmd_next)
+        rc, _ = self.capture(self.runner.cmd_next)
         self.assertEqual(rc, runner.EXIT_REFUSED, "a line that is no verdict passed")
         self.assertEqual((self.ops.spawned, self.frames()), ([], []))
-        text = printed.getvalue().encode()
+        text = self.said("stdout").encode()
         self.assertIn(b"\n" + b"\\" + b"session2-output-begin card=S6-05", text)
         self.assertFalse([line for line in text.split(b"\n")
                           if line.startswith(runner.FRAME_PREFIX)])
@@ -2119,7 +2328,7 @@ class PosixRunnerTests(unittest.TestCase):
         bodies = {cid: "true" for cid in CARD_IDS}
         bodies["S6-05"] = f"sleep 2; touch {self.root}/finished"
         run = self.prepare(bodies)
-        signums = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        signums = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT, signal.SIGTSTP)
         saved = {sig: signal.getsignal(sig) for sig in signums}
 
         def send():
@@ -2254,9 +2463,17 @@ class PosixRunnerTests(unittest.TestCase):
         os.chmod(self.root, 0o700)
 
     def run_quietly(self, action):
-        with mock.patch.object(runner.sys, "stderr", new=mock.MagicMock()) as err:
+        written, original = [], runner.PosixOps.write_out
+
+        def write_out(ops, data, seconds, stream="stdout"):
+            if stream == "stderr":
+                written.append(data)
+                return None
+            return original(ops, data, seconds, stream)
+        with mock.patch.object(runner.PosixOps, "write_out", write_out):
             rc = action()
-        return rc, "".join(call.args[0] for call in err.write.call_args_list)
+            runner.flush_notes(runner.PosixOps())
+        return rc, b"".join(written).decode()
 
     def assert_artifacts_removed(self):
         for key in ("sudoers_path", "review_dir"):
@@ -2393,7 +2610,8 @@ class PosixRunnerTests(unittest.TestCase):
                     deadline = time.monotonic() + 20
                     while time.monotonic() < deadline:
                         try:
-                            if json.loads(Path(run.state_path).read_text())["in_flight"]:
+                            card = json.loads(Path(run.state_path).read_text())["in_flight"]
+                            if card and card["child_pid"]:
                                 break
                         except (OSError, ValueError):
                             pass
@@ -2401,12 +2619,11 @@ class PosixRunnerTests(unittest.TestCase):
                     self.plant_marker(run.marker_path, kind)
                     codes.append(run.cmd_revoke())  # `next` holds the lock: the pending path
                 revoker = threading.Thread(target=revoke_mid_card)
-                with mock.patch.object(runner.sys, "stderr", new=mock.MagicMock()):
-                    revoker.start()
-                    try:
-                        rc = run.cmd_next()
-                    finally:
-                        revoker.join(30)
+                revoker.start()
+                try:
+                    rc = run.cmd_next()
+                finally:
+                    revoker.join(30)
                 self.assertEqual(rc, runner.EXIT_CARD_FAILED)
                 self.assertEqual(codes, [runner.EXIT_REVOKE_INCOMPLETE])
                 self.assert_artifacts_removed()
@@ -2466,17 +2683,14 @@ class PosixRunnerTests(unittest.TestCase):
         run.ops.stdout_fd = fd
         return run.cmd_next()
 
-    def next_to_file(self, run, shared=False):
+    def next_to_file(self, run):
         """`next` with its stdout on a fresh file; returns (code, stdout bytes).
-        `shared`: sys.stdout writes there too, as fd 1 does under sudo."""
+        The check output comes first, then the frame."""
         path = self.out_dir / f"stdout-{len(list(self.out_dir.iterdir()))}"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
-        text = open(fd, "w", closefd=False)
         try:
-            with mock.patch.object(runner.sys, "stdout", new=text if shared else runner.sys.stdout):
-                rc = self.next_to(run, fd)
+            rc = self.next_to(run, fd)
         finally:
-            text.close()
             os.close(fd)
         return rc, path.read_bytes()
 
@@ -2491,7 +2705,7 @@ class PosixRunnerTests(unittest.TestCase):
         bodies = {cid: "true" for cid in CARD_IDS}
         bodies["S6-05"] = "echo out-S6-05; echo err-S6-05 >&2; printf 'no-newline'"
         run = self.prepare(bodies)
-        rc, stream = self.next_to_file(run, shared=True)
+        rc, stream = self.next_to_file(run)
         self.assertEqual(rc, runner.EXIT_OK)
         self.assertTrue(stream.startswith(b"pass S6-05\n"), stream[:40])
         content = consumer.complete_card_output(stream, rc)
@@ -2655,6 +2869,88 @@ class PosixRunnerTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"cut at {cut}"):
                 consumer.complete_card_output(received[:cut], rc)
 
+    def full_pipe(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        os.set_blocking(write_end, False)
+        for size in (65536, 1):
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(write_end, b"x" * size)
+        os.set_blocking(write_end, True)
+        return write_end
+
+    def test_a_full_pipe_never_delays_a_revocation_or_keeps_the_lock(self):
+        """stdout and stderr are full pipes nobody reads. When the first write
+        starts, the drop-in is gone and the lock is free, on every verb."""
+        for verb, code in (("next", runner.EXIT_REFUSED), ("revoke", runner.EXIT_REVOKE_INCOMPLETE),
+                           ("timer_expire", runner.EXIT_REVOKE_INCOMPLETE),
+                           ("boot_cleanup", runner.EXIT_REVOKE_INCOMPLETE)):
+            with self.subTest(verb=verb):
+                self.reset_root()
+                run = self.prepare({cid: "true" for cid in CARD_IDS},
+                                   checks={"S6-05": "echo 'refuse x'"})
+                if verb != "next":
+                    Path(run.marker_path).mkdir()  # every verb has something to report
+                run.ops.stdout_fd = run.ops.stderr_fd = self.full_pipe()
+                seen, original = [], run.ops.write_out
+
+                def write_out(data, seconds, stream="stdout"):
+                    token = run.ops.try_lock(run.lock_path)
+                    seen.append((token is not None, self.grant_present()))
+                    if token is not None:
+                        run.ops.release_lock(token)
+                    return original(data, seconds, stream)
+                run.ops.write_out = write_out
+                started = time.monotonic()
+                with mock.patch.object(runner, "COPY_SECONDS", 1), \
+                        mock.patch.object(runner, "NOTE_SECONDS", 1):
+                    self.assertEqual(getattr(run, f"cmd_{verb}")(), code)
+                self.assertLess(time.monotonic() - started, 20)
+                self.assertTrue(seen)
+                self.assertEqual(set(seen), {(True, False)})
+
+    def test_a_failed_card_is_seen_although_the_caller_ignores_sigchld(self):
+        bodies = {cid: "true" for cid in CARD_IDS}
+        bodies["S6-05"] = "exit 3"
+        run = self.prepare(bodies)
+        old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        try:
+            self.assertEqual(run.cmd_next(), runner.EXIT_CARD_FAILED)
+        finally:
+            signal.signal(signal.SIGCHLD, old)
+        self.assertFalse(self.grant_present())
+
+    def test_a_card_whose_runner_died_before_recording_its_pid_is_found(self):
+        run = self.prepare({cid: "true" for cid in CARD_IDS}, runtime=2)
+        script = self.root / "orphan.sh"
+        script.write_text("sleep 60\n")
+        handle = run.ops.spawn_card(str(script), f"{run.output_dir}/orphan.log")
+        self.addCleanup(os.close, handle.log_fd)
+        deadline = time.monotonic() + 10
+        while run.ops.find_card(str(script)) is None and time.monotonic() < deadline:
+            time.sleep(0.02)  # until the exec
+        state = json.loads(Path(run.state_path).read_text())
+        state["in_flight"] = {"card_id": "S6-05", "child_pid": None, "child_pgid": None,
+                              "child_starttime_ticks": None, "exec_copy": str(script),
+                              "started_monotonic_s": time.monotonic(),
+                              "max_runtime_seconds": 2, "recovery_card": "S6-05-rollback"}
+        run.ops.write_state(run.state_path, runner.encode_state(state))
+        self.assertEqual(run.cmd_next(), runner.EXIT_REFUSED)
+        self.assertNotEqual(handle.wait(10), 0)
+        self.assertFalse(self.grant_present())
+        self.assertIsNone(run.ops.find_card(str(script)))
+
+    def test_a_drop_in_that_vanishes_during_the_snapshot_gets_a_second_look(self):
+        run = self.prepare({cid: "true" for cid in CARD_IDS})
+        real = os.listdir(run.sudoers_dir)
+        for listings, unreadable in ((iter([[*real, "gone"], real]), False),
+                                     (iter([[*real, "gone"]] * 2), True)):
+            with mock.patch.object(runner.os, "listdir", side_effect=listings):
+                snapshot = run.ops.sudoers_snapshot(run.sudoers_dir)
+            self.assertEqual(snapshot == f"unreadable:{errno.ENOENT}", unreadable, snapshot)
+
     def test_a_forged_frame_in_the_card_output_is_only_content(self):
         """Every cut of a real copy whose card printed a complete fake frame
         (result 0, right digest) is refused; the whole copy gives the card's
@@ -2665,7 +2961,7 @@ class PosixRunnerTests(unittest.TestCase):
         bodies = {cid: "true" for cid in CARD_IDS}
         bodies["S6-05"] = f"echo real-line; cat {forged}"
         run = self.prepare(bodies)
-        rc, stream = self.next_to_file(run, shared=True)
+        rc, stream = self.next_to_file(run)
         self.assertEqual(rc, runner.EXIT_OK)
         self.assertEqual(consumer.complete_card_output(stream, rc),
                          b"real-line\n" + self.forged_frame())
@@ -2680,7 +2976,7 @@ class PosixRunnerTests(unittest.TestCase):
         bodies = {cid: "true" for cid in CARD_IDS}
         bodies["S6-05"] = "echo real"
         run = self.prepare(bodies, checks={"S6-05": f'echo "pass S6-05"; cat {forged}'})
-        rc, stream = self.next_to_file(run, shared=True)
+        rc, stream = self.next_to_file(run)
         self.assertEqual(rc, runner.EXIT_REFUSED)
         self.assertIn(b"\n" + b"\\" + b"session2-output-begin card=S6-05", stream)
         self.assertFalse(os.path.lexists(run.output_dir), "the card started")
