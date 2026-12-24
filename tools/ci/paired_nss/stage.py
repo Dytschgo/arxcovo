@@ -30,6 +30,7 @@ else:
     import readback
 
 
+# Round 7 freeze measurement target: 0f888f5c95c7dbc0565ad5404f1cd7896fd8b748 (post-#1114).
 # Hosted measurement 50752121560, job 156611198125 (base 9ecebfba403dda5a7d53d49b272cf9b34dd85d9b, crates/ tree acad53de1ac3430740f0e07bc72bed073991bf77). These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
 # The three .service pins are the reviewed RuntimeMaxSec=160s unit text.
