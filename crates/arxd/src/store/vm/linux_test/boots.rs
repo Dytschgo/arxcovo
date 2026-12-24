@@ -122,10 +122,12 @@ fn write_boot(
         ],
         |row| row.get(0),
     )?;
-    Ok(BootEpoch {
+    let registered = BootEpoch {
         epoch,
         request: boot,
-    })
+    };
+    super::start_permit::issue(db, preparation, scope, registered)?;
+    Ok(registered)
 }
 
 pub(crate) fn current_boot(db: &Connection, scope: Id) -> Result<Option<BootEpoch>> {
@@ -221,6 +223,7 @@ pub(crate) fn rollback_unstarted_boot(
             "Linux TEST unstarted initial boot epoch rollback mismatch"
         );
     }
+    super::start_permit::withdraw_unstarted(db, scope, recorded)?;
     Ok(())
 }
 

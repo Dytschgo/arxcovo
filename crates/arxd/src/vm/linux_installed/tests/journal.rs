@@ -828,3 +828,6 @@ fn the_ledger_reads_the_current_writer_grant_at_every_use() {
         "withdrawn writer"
     );
 }
+
+#[path = "recovery.rs"]
+mod recovery;

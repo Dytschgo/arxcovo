@@ -69,6 +69,7 @@ fn v24_reservation_and_cancellation_survive_commit_cuts_and_lost_replies() -> Re
         seed(&store)?;
         if migrate {
             store.transact(|db| {
+                db.execute_batch(vm::linux_test::DROP_V26)?;
                 db.execute_batch(vm::linux_test::DROP_V25)?;
                 db.execute_batch(vm::linux_test::DROP_V24)?;
                 db.pragma_update(None, "user_version", 23)?;
@@ -360,6 +361,7 @@ fn v24_migrates_existing_v23_grants_and_retains_start_outcomes_across_reopen() -
     let store = VmStore::open(dir.path(), NOW)?;
     seed(&store)?;
     store.transact(|db| {
+        db.execute_batch(vm::linux_test::DROP_V26)?;
         db.execute_batch(vm::linux_test::DROP_V25)?;
         db.execute_batch(vm::linux_test::DROP_V24)?;
         db.pragma_update(None, "user_version", 23)?;

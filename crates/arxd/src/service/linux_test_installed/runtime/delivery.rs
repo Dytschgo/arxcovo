@@ -507,6 +507,15 @@ impl InstalledTestRuntime {
                     Ok(Some((receipt, Some(done)))) => {
                         let (completion, cause, boot) =
                             extract_verified_completion(run.kind, receipt, done);
+                        #[cfg(test)]
+                        {
+                            // A blocking test barrier must not stall the runtime's other tasks.
+                            let effects = runtime.effects.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                effects.barrier("before_run_projection");
+                            })
+                            .await;
+                        }
                         let settled = runtime
                             .controller
                             .installed_settle_run(run.settlement(boot, completion, cause));

@@ -714,6 +714,19 @@ fn check_seed(files: &BootFiles, seed: &PreparedArtifact) -> Result<()> {
     Ok(())
 }
 
+/// The real launch reserves the registered boot's permission; this fixture never launches.
+fn spend_start_permit(case: &Case<'_>, boot: BootEpoch) {
+    case.store()
+        .transact(|db| {
+            crate::store::vm::linux_test::start_permit::settle_for_fixture(
+                db,
+                boot.request.boot,
+                true,
+            )
+        })
+        .unwrap();
+}
+
 fn boot_restart_and_dispose(
     case: &Case<'_>,
     allocation: Allocation,
@@ -743,6 +756,7 @@ fn boot_restart_and_dispose(
     let first = session
         .register_boot(fixture_boot_request(&case.controller, &running, 2))
         .unwrap();
+    spend_start_permit(case, first);
     assert_eq!(
         case.controller
             .finish(&running, Completion::Succeeded)
@@ -774,6 +788,7 @@ fn boot_restart_and_dispose(
     fs::set_permissions(&seed.path, fs::Permissions::from_mode(0o400)).unwrap();
     let (second, ()) = restart().unwrap();
     assert_eq!(second.epoch, first.epoch + 1);
+    spend_start_permit(case, second);
     assert_eq!(
         case.controller
             .finish(&running, Completion::Succeeded)

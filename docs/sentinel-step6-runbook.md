@@ -2095,6 +2095,27 @@ Then **N-LH-07** (no root), following the
 5. From Claude Code on the installed local MCP route, compare the TEST tool set and
    create a fresh Ubuntu TEST VM of 4 vCPU and 4 GiB
    ([E11-A](adr/0101-limited-root-service-handshake.md#sentinel-test-vm-capacity--option-e11-a-2026-12-16)).
+   Set its lifetime explicitly, as below.
+
+**VM lifetime (`ttl_s`).** Pass `ttl_s` on `vm_create`: 60 seconds to 30 days,
+default 7 days. The installed route has no extend or delete tool, so this value is
+final, and expiry is the only way this route disposes of the VM. Do not use the
+default: it would outlast the activation, and `N-LH-08` could not finish. Fix the value
+on the run sheet before Create, so that both hold:
+
+- **Long enough.** It covers the first boot, S6-13, the stop, the restart and every
+  check on the restarted VM. At **every** `vm_start`, at least **10 minutes** of
+  lifetime must remain. If less remains, do not start the VM: stop and report. Every
+  Start must be fully recorded (`vm_operation` no longer reads `pending`) before the
+  lifetime ends.
+- **Short enough.** It ends, with time left for disposal, before the activation, both
+  receipts and the preparation deadline expire ([lifetimes](#activation-and-revocation-bindings)).
+  Disposal needs an active release. The VM must also expire **and** be disposed before
+  the 4-hour Session 2 grant ends ([mid-segment expiry](#mid-segment-expiry-recovery)),
+  with room left to **start** every remaining card before that: the signing and
+  teardown cards, `S6-14`, and the last one, `S6-14-restore-timer`.
+
+If no value satisfies both, do not create the VM. Report it instead.
 
 Pass: the QEMU process for that create operation uses the pinned executable and
 KVM, with a guest-readiness response tied to this VM and first boot. A QMP handshake
@@ -2121,13 +2142,68 @@ observed, and keep storage and producers in place.
   is retired after record 9, so record it `unknown` unless observed in that window.
 - **Rollback:** none; the card changes nothing.
 
-Then **N-LH-08** (no root), same route: observe the VM stopped; restart the **same**
-VM; require the same VM, a distinct boot and fresh readiness (the first boot's
+Then **N-LH-08** (no root), same route: observe the VM stopped; then, before the
+restart, check the remaining lifetime under the
+[VM lifetime rule](#s6-12--restart-and-restage); only then restart the **same** VM.
+Require the same VM, a distinct boot and fresh readiness (the first boot's
 response refuses). The new selection discards the old boot's facts: the first
 record bound to the new boot follows selection and precedes admission, none bound
-to the old boot follows it, and refresh stays continuous while the boot runs. Then dispose of the TEST VM and record child release, allocation
-disposition and claims closed or retained. Keep the cleanup receipt separate. Keep
+to the old boot follows it, and refresh stays continuous while the boot runs. Then let the TEST VM expire, which
+disposes of it, and record child release, allocation disposition and claims closed or
+retained. Keep the cleanup receipt separate. Keep
 the publisher running while the boot needs live evidence.
+
+#### Refused Start and locked cases
+
+Under the [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md),
+one case recovers without a card: a Start is refused before reservation, with the
+worker session still alive, on the same host boot, with the service running and its
+release active, with the store free enough for the local cancellation (at most
+250 ms), and fully recorded before the VM's lifetime ends. An actor call that
+errors is a locked case below. Record `vm_start` `failed`, no guest attempt, no media
+and no child. Do not restart that VM. A second
+Create is refused until expiry: `state_unavailable` on the native route, or `disk` if
+the disk cap refuses first. At expiry, record one confirmed cleanup, one disposal and
+one discharge. Then a fresh Create with a new request key must be admitted.
+
+**Lifetime ended first (known limit, accepted 2026-12-23).** If the VM's lifetime ends
+while its refused Start is still being processed or recorded, the service can fence.
+**Stop the run**, even if the service stays open.
+
+**Store busy during the refusal (known limit, accepted 2026-12-23).** The local
+cancellation has at most 250 ms from when it starts. If the store stays busy until that
+time is up, the Start can be left without a release proof and the service can fence.
+**If it fences, stop the run: Step 6 ends here.**
+
+**In both limits, and if they overlap:** a fenced service accepts no new VM. VM tools
+that answer `unknown tool or arguments` are a sign of the fence. Do not assume how the
+Start was recorded or whether the disk was freed. Record
+the Start operation and the VM's state if the tools still report them, and whether the
+tools still answer. Keep the store and all remaining rows. Do not restart the service to
+clear the fence. Get a separately reviewed recovery plan.
+
+**Start at its 30-second limit.** This is existing behaviour, not one of the known limits.
+A Start whose actor call is still outstanding when its 30-second budget ends can also
+complete without a release proof and fence the service. If it fences, **stop the run** and
+follow the same steps.
+
+Treat every other case as locked. There is no supported forced clearance, and a reboot is
+not a recovery step. In each case: **stop the run, keep the evidence and
+get a separately reviewed recovery plan.** No agent retry, and no root card clears it. Do
+not rely on the disk being freed or staying charged, or on a new Create being admitted. A
+local cancellation may already have committed and expiry may still record its claim.
+
+| Locked case | Evidence to keep |
+| --- | --- |
+| Daemon crash after the Start receipt | Store, permission, run row, allocation, charge |
+| Host reboot (S6-03c or any other) with a Pending permission, or a Cancelled one whose disposal did not finish | The same; do not edit the writer row or the permission |
+| Failed worker session (transport error, lane timeout, journal answer after its cutoff) | Permission, run row, allocation, charge, expiry claim state |
+| Release withdrawn or actor lost before disposal | Charge, claim and tombstone state |
+| A Start transfer that stays stuck | Store, permission, run row, allocation, charge |
+
+A reserved attempt, including one whose reservation reply was lost, goes only
+through ordinary attempt reconciliation. See the
+[operator route](linux-test-operator-evidence.md#cancelled-start-and-locked-cases).
 
 ### S6-14 — Teardown and retained custody
 

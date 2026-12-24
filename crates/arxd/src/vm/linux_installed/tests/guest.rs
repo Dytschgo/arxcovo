@@ -128,6 +128,9 @@ impl LedgerView for Ledger {
     fn running(&self, b: &BootIdentity) -> bool {
         self.running && *b == boot()
     }
+    fn cancel_unreserved(&self, _: &BootIdentity, _: std::time::Instant) -> LocalCancel {
+        LocalCancel::NotCancelled
+    }
 }
 
 struct PassFence;
@@ -319,4 +322,124 @@ fn guest_calls_bind_their_verb_and_carry_no_instant() {
     let json = serde_json::to_string(&call).unwrap();
     assert!(!json.contains("Instant") && json.contains("budget_ms"));
     assert!(serde_json::from_str::<GuestCall>("{\"Dispose\":{\"offline\":null}}").is_err());
+}
+
+/// A service ledger whose own permit for exactly `boot()` is cancellable; counts every attempt.
+struct Cancellable(AtomicUsize);
+
+impl LedgerView for Cancellable {
+    fn closed(&self, _: &BootIdentity) -> bool {
+        false
+    }
+    fn running(&self, _: &BootIdentity) -> bool {
+        false
+    }
+    fn cancel_unreserved(&self, b: &BootIdentity, _: std::time::Instant) -> LocalCancel {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        if *b == boot() {
+            LocalCancel::Cancelled
+        } else {
+            LocalCancel::NotCancelled
+        }
+    }
+}
+
+struct AnyGrant;
+
+impl GrantIssuer for AnyGrant {
+    fn issue(&self, _: &BootIdentity, _: u8, _: u64) -> Option<[u8; 101]> {
+        Some([0x5a; 101])
+    }
+}
+
+/// The actor holds the Start request until the test lets it answer (a refusal); every other
+/// guest call fails like a lost session.
+struct HeldStart {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ActorRpc for HeldStart {
+    fn call(
+        &self,
+        verb: Verb,
+        _: Scope,
+        _: Vec<u8>,
+        _: Duration,
+        _: Option<&dyn JournalServer>,
+    ) -> Result<(Verb, Vec<u8>)> {
+        anyhow::ensure!(verb == Verb::GuestStart, "actor session lost");
+        self.entered.send(())?;
+        self.release.lock().unwrap().recv()?;
+        Ok((Verb::Refused, Vec::new()))
+    }
+    fn control(&self, _: Verb, _: Scope, _: Vec<u8>, _: Duration) -> Result<(Verb, Vec<u8>)> {
+        anyhow::bail!("no control lane in this fixture")
+    }
+    fn alive(&self) -> bool {
+        true
+    }
+}
+
+/// Recovery seals the boot and never cancels its reservation permit while its Start transfer
+/// is still outstanding at the actor, even after the caller gave up; a late Start of the sealed
+/// boot refuses before any grant. Once the actor answered, cancellation is the release, and
+/// only for the exact boot.
+#[test]
+fn start_rpc_held_then_drains() {
+    let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release) = std::sync::mpsc::channel();
+    let rpc = Arc::new(HeldStart {
+        entered,
+        release: Mutex::new(release),
+    });
+    let ledger = Arc::new(Cancellable(AtomicUsize::new(0)));
+    let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+    let p = ActorBackendProxy::new(
+        rpc,
+        Arc::new(AnyGrant),
+        (Arc::new(NoJournal), ledger.clone()),
+        Arc::new(UnsettledStorage),
+        clock,
+    );
+    let by = TokioInstant::now() + Duration::from_secs(10);
+    std::thread::scope(|s| {
+        let start = s.spawn(|| {
+            let fence: DeliveryGuard = Arc::new(PassFence);
+            runtime().block_on(p.start_guarded(boot(), by, fence))
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the Start reached the actor");
+        let rt = runtime();
+        assert!(
+            rt.block_on(p.recover(boot(), by)).is_none(),
+            "Start outstanding"
+        );
+        assert!(rt.block_on(p.force_reap(boot(), by)).is_none());
+        assert_eq!(
+            ledger.0.load(Ordering::SeqCst),
+            0,
+            "no cancellation attempted"
+        );
+        let late: DeliveryGuard = Arc::new(PassFence);
+        assert!(
+            matches!(
+                rt.block_on(p.start_guarded(boot(), by, late)),
+                Guarded::Refused
+            ),
+            "a sealed boot takes no new Start transfer"
+        );
+        release_tx.send(()).unwrap();
+        assert!(matches!(start.join().unwrap(), Guarded::Delivered(None)));
+    });
+    let rt = runtime();
+    let mut other = boot();
+    other.boot_id = [9; 16];
+    assert!(rt.block_on(p.recover(other, by)).is_none(), "another boot");
+    let ev = rt
+        .block_on(p.recover(boot(), by))
+        .expect("cancelled permit");
+    assert_eq!(ev.boot(), boot());
+    assert_eq!(ledger.0.load(Ordering::SeqCst), 2);
 }

@@ -53,6 +53,7 @@ use sweep::SweepSchedule;
 pub(crate) use sweep::{VaultSweepPriority, VaultTestCleanup};
 
 #[cfg(any(
+    test,
     all(windows, target_arch = "x86_64"),
     all(
         target_os = "linux",

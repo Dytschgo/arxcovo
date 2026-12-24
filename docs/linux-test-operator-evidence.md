@@ -199,6 +199,71 @@ A lost acknowledgment cannot undo a committed spend or justify replay.
 no registered boot for it and release of any prior run. The VM stays stopped
 with the prior release receipt and media charge intact. A registered boot
 requires independent worker and transport release under its cleanup activity.
+That release is either the closed attempt or the cancelled, unused
+reservation permission below. A missing permission is not a proof: without a
+valid closed attempt the boot stays quarantined.
+
+## Cancelled Start and locked cases
+
+The [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md)
+recovers one case only: a Start refused before its reservation, with the
+worker session still alive, on the same host boot, with the service still
+running and its release still active, with the store free enough for the local
+cancellation (at most 250 ms), and fully recorded before the VM's
+lifetime ends. Fully recorded means `vm_operation` for that Start no longer
+reads `pending`. An ordinary refusal keeps the session; an actor call that
+errors is a locked case below. Expect `vm_start` to end
+`failed`, no guest attempt, no media and no child. The VM is disposal-only: do
+not restart it. A second Create is refused until expiry; on the native route
+it answers `state_unavailable` (custody refuses the held clone), or `disk` if
+the disk cap already refuses a second charge. At expiry, require one confirmed
+cleanup, one disposal, one discharge and a settled allocation. Then a fresh
+Create with a new request key is admitted.
+
+**Lifetime ended first (known limit, accepted 2026-12-23).** If the VM's
+lifetime ends while its refused Start is still being processed or recorded, the
+service can fence. Stop the run even if the service stays open.
+
+**Store busy during the refusal (known limit, accepted 2026-12-23).** The local
+cancellation has at most 250 ms from when it starts. If the store stays busy until
+that time is up, the Start can be left without a release proof and the service can
+fence. If it fences, stop the run.
+
+**In both limits, and if they overlap:**
+
+- A fenced service accepts no new VM. VM tools that answer
+  `unknown tool or arguments` are a sign of the fence.
+- Do not assume how the Start was recorded or whether the disk was freed.
+- Record the Start operation and the VM's state if the tools still report them,
+  and whether the tools still answer.
+- Keep the store and all remaining rows. Do not restart the service to clear the
+  fence. Get a separately reviewed recovery plan.
+
+The [ADR](adr/0096-linux-test-storage-custody.md) lists these limits and two related
+gaps in the proof checks.
+
+**Start at its 30-second limit.** This is existing behaviour, not one of the known
+limits. A Start whose actor call is still outstanding when its 30-second budget ends
+can also complete without a release proof and fence the service. If it fences, stop
+the run and follow the same steps.
+
+Treat every other case as locked. No supported forced clearance exists, and a reboot
+is not a recovery step. In a locked case, do not rely on the disk being freed or
+staying charged, or on a new Create being admitted. Some rows can still change: a
+local cancellation may already have committed, and expiry may still record its claim
+on the VM and run.
+
+| Locked case | What the operator does |
+| --- | --- |
+| Daemon crash after the Start receipt | Stop the run. Keep the store, permission, run row, allocation and charge as evidence. Get a separately reviewed recovery plan. |
+| Host reboot with a Pending permission, or a Cancelled one whose disposal did not finish | Stop the run. Keep the same evidence. Do not edit the writer row or the permission. Get a separately reviewed recovery plan. |
+| Failed worker session (transport error, lane timeout, journal answer after its cutoff) | Stop the run, even if the boot is recorded as released. Keep the permission, run row, allocation, charge and expiry claim state as evidence. Get a separately reviewed recovery plan. |
+| Release withdrawn or actor lost before disposal | Stop the run. Keep the charge, claim and tombstone state as evidence. Get a separately reviewed recovery plan. |
+| A Start transfer that stays stuck | Stop the run. Keep the same evidence as after a daemon crash. Get a separately reviewed recovery plan. |
+| A reserved attempt (including a lost reservation reply) | Ordinary attempt reconciliation only; the permission is not a proof for it. |
+
+A boot registered before v26 has no permission: cancellation never proves it,
+but its ordinary closed attempt still does.
 
 ## Is the receipt still current?
 
