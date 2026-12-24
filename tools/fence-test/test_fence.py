@@ -347,6 +347,8 @@ class Guards(unittest.TestCase):
         def denied(p, *a, **k):
             if str(p).endswith('owner-data'):
                 raise PermissionError(13, 'denied')
+            if str(p).startswith(__file__) and str(p) != __file__:  # below a file: as Linux answers; Windows says not found
+                raise NotADirectoryError(20, 'not a directory')
             return real(p, *a, **k)
         cases = {'GITHUB_RUN_ATTEMPT': [dict(change={'GITHUB_RUN_ATTEMPT': v}) for v in ('2', None)], 'elevation': [dict(elevated=lambda: False)],
                  'GITHUB_WORKFLOW_REF': [dict(change={'GITHUB_WORKFLOW_REF': v}) for v in (None, self.MAIN['GITHUB_WORKFLOW_REF'].replace('qemu-dns-fence', 'pktmon-probe'))],
@@ -858,7 +860,6 @@ class Listener(unittest.TestCase):
         up, tp = res.serve('127.0.0.1', 'L', port=0)
         slow = mock.patch.object(fence, 'left', lambda cap: 60)  # a busy machine may take longer than a lookup's 3 s
         slow.start()
-        self.addCleanup(slow.stop)
         try:
             self.assertTrue(fence.ask('127.0.0.1', n, 'udp', up))
             self.assertEqual(ledger.reasons(), ())
@@ -877,6 +878,7 @@ class Listener(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(res.errors, 1)
         finally:
+            slow.stop()  # Linux does not report a closed port, so the probe below waits for its whole limit
             self.assertTrue(res.stop_intake())
         self.assertFalse(res.probe('L')[0])  # a stopped listener fails its probe
         before = len(res.workers)

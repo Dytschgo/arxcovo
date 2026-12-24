@@ -932,12 +932,13 @@ def publish(out, ledger, records, res, setup, ctx):
 def preconditions(env):
     """What the run needs from its dispatch and its machine, read only and before the first download. Each that is wrong is named."""
     temp = env.get('RUNNER_TEMP')
+    usable = bool(temp) and Path(temp).is_dir()
     bad = [k for k, v in (('GITHUB_WORKFLOW_REF', WORKFLOW), ('GITHUB_RUN_ATTEMPT', '1')) if env.get(k) != v]
-    bad += [] if temp and Path(temp).is_dir() else ['RUNNER_TEMP']
+    bad += [] if usable else ['RUNNER_TEMP']
     bad += ['owner data folder'] if there(OWNER_DATA) else []
     bad += [t for t in ('pktmon', 'powershell.exe') if not shutil.which(t)] + ([] if Path(zstd()).is_file() else ['zstd'])
     bad += [] if elevated() else ['elevation']
-    bad += ['work folder'] if temp and there(Path(temp) / 'arx-dns-fence') else []
+    bad += ['work folder'] if usable and there(Path(temp) / 'arx-dns-fence') else []
     if bad:
         raise F.Refused('refusing: precondition (%s)' % ','.join(bad))
 
