@@ -1168,6 +1168,12 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual((failed["exit_code"], [s[1] for s in self.ops.signals]), (1, [TERM, KILL]))
         self.assertFalse(self.ops.handles[max(self.ops.handles)].workers[0].alive())
 
+    def test_a_card_that_succeeds_as_its_limit_passes_is_completed(self):
+        self.set_runtime(0, 5)
+        self.ops.behaviors["S6-05"] = {"runtime": 5.01}
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
+        self.assertEqual((self.state()["next_index"], self.ops.signals), (1, []))
+
     def test_grace_ends_without_sigkill_when_the_last_worker_exits(self):
         self.set_runtime(0, 5)
         self.ops.behaviors["S6-05"] = {"runtime": None, "workers": (3.0,)}
