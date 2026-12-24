@@ -357,6 +357,12 @@ class RenderTests(unittest.TestCase):
             self.assertLess(remove, root.index(later), later)
         self.assertEqual(self.revoke.count(shared.framed("log_capacity")), 1)
 
+    def test_an_earlier_service_is_stopped_before_the_new_one_is_written(self):
+        """root_test.py lets a real systemd wait for its next try."""
+        stop = self.install.index("\nsystemctl stop -- step6-session2-revoke.service ")
+        self.assertLess(stop, self.install.index('\narchive_prior_evidence "$STATE"'))
+        self.assertLess(stop, self.install.index('write_new "$TIMER_SERVICE"'))
+
     def test_nothing_is_archived_while_the_runner_of_an_earlier_grant_is_there(self):
         text = self.install
         self.assertIn('for path in "$LIBEXEC" ', text)
