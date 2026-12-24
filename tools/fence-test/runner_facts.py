@@ -50,7 +50,7 @@ def dns():
     print('interfaces with IPv4 DNS servers: %d' % len(saved))
     for s in shown[1:]:
         print('  ' + s)
-    return bool(saved)
+    return len(saved) == 1 and saved[0][1] == params  # as S1 to S3 assume: what is set on the one interface is what is read back
 
 
 def main(env):

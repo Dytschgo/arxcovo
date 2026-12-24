@@ -385,11 +385,8 @@ class Run(unittest.TestCase):
                 with self.subTest(step=step, field=field):
                     tool = Tool(change={step: {field: None}})
                     code, log = self.go(tool)
-                    if (step, field) in (('filter add', 'stdout'), ('start', 'stdout')):  # the harness does not read these
-                        self.assertEqual(code, 0)
-                    else:
-                        self.assertIn('undecodable', log)
-                        self.assertEqual(code, 1)
+                    self.assertIn('undecodable', log)
+                    self.assertEqual(code, 1)
                     self.assertHonest(tool, log)
 
     def test_a_folder_that_is_already_there_stays_armed(self):
@@ -493,12 +490,12 @@ RUNNERS_OWN = ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'RUNNER_OS', 'USERNAME', 
 class RealEntry(unittest.TestCase):
     """The guards of both programs as child processes with the machine's own environment. Only what an ordinary CI run lacks is
     set: event, actor, ref, SHA, attempt, workflow file and marker. The probe runs in its `guard` mode, which stops after
-    the checks. fence.main() gets no output argument, so once its checks pass it ends on sys.argv[1], before its first
-    mkdir, and its experiment() is taken out as well. Elsewhere than on a hosted runner the runner's own values are set too."""
+    the checks. fence.py gets no output argument, so once its checks pass it refuses for that, before its first mkdir.
+    Elsewhere than on a hosted runner the runner's own values are set too."""
     PROBE = [str(T.HERE / 'pktmon_probe.py'), 'guard']
     STUBBED = "import sys; sys.path.insert(0, %r); import %s; %s"
     PASSED = 'every guard and precondition passed; nothing was started\n'
-    MACHINE = {'owner data folder', 'pktmon', 'powershell.exe', 'elevation'}  # what a machine that is no hosted runner may lack
+    MACHINE = {'owner data folder', 'pktmon', 'powershell.exe', 'zstd', 'elevation'}  # what a machine that is no hosted runner may lack
 
     @classmethod
     def setUpClass(cls):
@@ -572,24 +569,40 @@ class RealEntry(unittest.TestCase):
         (_, r), = self.children([('no tools, not elevated', self.stub('pktmon_probe as P', check), self.env(Guards.ENV, PATH=self.tmp, RUNNER_TEMP=str(folder)))])
         self.assertEqual((r.stdout, r.stderr), ('may try\n', ''))
 
-    def test_the_experiment_reads_the_same_environment_through_its_own_main(self):
-        main = self.stub('fence', 'fence.experiment = None; fence.main()')
-        last = lambda r: r.stderr.strip().splitlines()[-1:]
-        refusal = 'fencelib.Refused: refusing: not the reviewed GitHub-hosted dispatch (%s)'
-        disposable = 'fencelib.Refused: refusing: this is not a disposable runner'
-        (_, ok), (_, temp), (_, owner), (_, guard) = self.children([
-            ('real', main, self.env(T.Guards.ENV)), ('no temp', main, self.env(T.Guards.ENV, RUNNER_TEMP=None)),
-            ('owner data', self.stub('fence, pathlib', 'fence.experiment = None; fence.Path = lambda p: pathlib.Path(%r); fence.main()' % self.tmp), self.env(T.Guards.ENV)),
-            ('guard', self.stub('fence', 'fence.F.guard(fence.os.environ); print("accepted")'), self.env(T.Guards.ENV))])
-        self.assertEqual((guard.returncode, guard.stdout, guard.stderr), (0, 'accepted\n', ''))
-        self.assertIn(last(ok), [['IndexError: list index out of range']] + ([] if HOSTED else [[disposable]]))  # past every check, before any step
-        self.assertEqual((last(temp), last(owner)), ([disposable],) * 2)
-        results = self.each_wrong(T.Guards.ENV, main)
-        self.assertEqual(len(results), 2 * 14)
+    def test_the_experiment_s_own_entry_reads_the_real_environment(self):
+        fence_py, passed = [str(T.HERE / 'fence.py')], 'refusing: exactly one output folder is needed\n'
+        (_, r), = self.children([('real', fence_py, self.env(T.Guards.MAIN))])
+        self.assertEqual((r.returncode, r.stdout), (1, ''))
+        refused = re.fullmatch(r'refusing: precondition \((.*)\)\n', r.stderr)  # past the guard in any case
+        self.assertTrue(r.stderr == passed or not HOSTED and refused and set(refused[1].split(',')) <= self.MACHINE, r.stderr)
+        results = self.each_wrong(T.Guards.MAIN, fence_py)
+        self.assertEqual(len(results), 2 * 16)
         for name, r in results:
             key = name.split()[0]
             with self.subTest(name):
-                self.assertEqual((r.returncode, r.stdout, last(r)), (1, '', [refusal % ('REVIEWED_SHA' if 'SHA' in key else key)]))
+                self.assertEqual((r.returncode, r.stdout), (1, ''))
+                if key in ('GITHUB_RUN_ATTEMPT', 'GITHUB_WORKFLOW_REF'):
+                    got = set(re.fullmatch(r'refusing: precondition \((.*)\)\n', r.stderr)[1].split(','))
+                    self.assertEqual(got if HOSTED else got - self.MACHINE, {key})
+                else:
+                    self.assertEqual(r.stderr, 'refusing: not the reviewed GitHub-hosted dispatch (%s)\n' % ('REVIEWED_SHA' if 'SHA' in key else key))
+
+    def test_each_missing_precondition_alone_is_named_by_the_experiment(self):
+        system = os.path.join(os.environ.get('SystemRoot', '/none'), 'System32')
+        temp = Path(self.tmp) / 'begun'
+        (temp / 'arx-dns-fence').mkdir(parents=True)
+        fence_py, run = [str(T.HERE / 'fence.py')], 'sys.exit(fence.main([], fence.os.environ))'
+        cases = [('RUNNER_TEMP', fence_py, dict(RUNNER_TEMP=None)), ('RUNNER_TEMP', fence_py, dict(RUNNER_TEMP=os.path.join(self.tmp, 'none'))), ('work folder', fence_py, dict(RUNNER_TEMP=str(temp))),
+                 ('owner data folder', self.stub('fence', 'fence.OWNER_DATA = %r; ' % self.tmp + run), {}), ('elevation', self.stub('fence', 'fence.elevated = lambda: False; ' + run), {}),
+                 ('zstd', self.stub('fence', 'fence.zstd = lambda: "none"; ' + run), {})]
+        if os.name == 'nt':
+            cases += [('powershell.exe', fence_py, dict(PATH=system)), ('pktmon', fence_py, dict(PATH=os.path.join(system, 'WindowsPowerShell', 'v1.0')))]
+        for name, r in self.children([(n, args, self.env(T.Guards.MAIN, **change)) for n, args, change in cases]):
+            with self.subTest(name):
+                refused = re.fullmatch(r'refusing: precondition \((.*)\)\n', r.stderr)
+                self.assertTrue(refused, r.stderr)
+                got = set(refused[1].split(','))
+                self.assertEqual((got if HOSTED else got - (self.MACHINE - {name}), r.returncode, r.stdout), ({name}, 1, ''))
 
     def test_a_copied_environment_loses_the_case_on_windows(self):
         """Why main() gets os.environ itself: the mistake that ended run 51601429993 before it began."""

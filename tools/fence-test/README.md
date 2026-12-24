@@ -7,14 +7,19 @@ settings. Runs only as `.github/workflows/qemu-dns-fence.yml` on a disposable Gi
 
 ## What runs
 
-Setup checks every download's SHA-256, the recipe binding, that the pinned kernel's three modules depend on nothing
+Before the first download, `fence.py` refuses, and names what is wrong, unless this is the first attempt of its own workflow
+file, the temp folder exists, `pktmon`, `powershell.exe` and `zstd` are there, the process is elevated, no owner data folder
+exists (one that cannot be read counts as there) and no earlier run left its work folder.
+
+Setup tries each download up to four times, from its one pinned URL. A file that is gone, or whose bytes are not the
+pinned ones, ends the run; there is no other source. Setup checks every download's SHA-256, the recipe binding, that the pinned kernel's three modules depend on nothing
 outside themselves, and that virtio PCI is built in. Before any DNS change, a preflight refuses with one fixed reason
 unless: R0 (the first resolver) is remote and its route leaves an up adapter that pktmon lists; port 53 and the Web lease
 port are free; R0 answers over UDP and TCP; one paused launch of the Web argv reports QEMU 11.1.3 in `prelaunch`
 with the pinned libslirp DLL (path and hash) loaded and exits cleanly (it does not check other DLLs or boot the
 guest); and a pktmon self-test is clean and shows both canaries. Before the first DNS change, each listener must also
 forward an ordinary lookup, over UDP and over TCP (a TCP client is forwarded over TCP), and get an untruncated answer
-with an address. Every pktmon setup command must exit 0 with no stderr, and `pktmon filter list` must show only this
+with an address. Every pktmon setup command must exit 0 with no stderr and readable output, and `pktmon filter list` must show only this
 run's filter. The result of the first `pktmon filter remove` is not judged, because no published source shows what it
 returns with no filters present; the filter list proves the state instead.
 
@@ -64,6 +69,9 @@ written as INCONCLUSIVE instead of FAIL when all of this happens in one run: a r
 file stays locked through every read at capture stop; and during cleanup the file is readable again but its folder is
 locked, so it cannot be listed. `fence.py` does not keep the file's path, so it never tries to read it directly, and
 later deletes it if the lock clears. The search then counts as incomplete, so this cannot produce PASS.
+
+A capture that does not stop keeps its port 53 filter and its files; the next start and cleanup try again to stop it. The
+raw files count as deleted only when the capture has stopped, the file of every tried start was seen and the folder is gone.
 
 INCONCLUSIVE therefore never means "no leak found". It never allows the relaxed host-DNS rule to ship, and it never
 allows a rerun without a new owner decision.
@@ -123,11 +131,21 @@ folder, the tools and the elevation are the runner's own. CI does this on `windo
 
 ## Filter list readback
 
-`filter_readback.py` is the last step of `.github/workflows/fence-guards.yml`, on a disposable `windows-2022` runner. It
+`filter_readback.py` is a step of `.github/workflows/fence-guards.yml`, on a disposable `windows-2022` runner. It
 lists the packet filters, adds this harness's port 53 filter, lists, removes it and lists again. It refuses anywhere but
 in that job, and if the first list is not the known empty one it changes nothing. It has no capture, lookup, DNS change or
 QEMU, and is neither a trial nor part of the experiment. The step fails if the real tool ever prints another text than
 the two in the file, which are the fixtures for the trial's and the experiment's reading of that list.
+
+## Runner facts
+
+`runner_facts.py` is the last step of the same job. It is read only: it asks for every pinned file with a `HEAD` request, reads
+the runner's resolver, route and adapter through the harness's own code, and compares what `GetNetworkParams` returns with the
+interfaces that have DNS servers, showing letters instead of addresses. On 2026-12-24 all 90 files were served, and
+`windows-2022` had one such interface, whose list was exactly what `GetNetworkParams` returned
+([51605532637](https://github.com/Dytschgo/arxcovo/actions/runs/51605532637)). S1 to S3 rely on that: they set the servers of that
+one interface and read the same list back. The step fails on any other shape, or if a pinned file is gone. MSYS2 removes old
+packages in time, so run this job again shortly before the experiment.
 
 ## Starting the trial
 

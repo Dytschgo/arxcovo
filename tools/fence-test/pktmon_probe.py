@@ -4,7 +4,7 @@ Answers one question: does fence.py read the real tool's output? It starts no QE
 and says nothing about the DNS rule. The steps and parsers are fence.py's and fencelib.py's own: a recorder stands in
 for fence.pktmon, passes every call to the real one and keeps the result.
 Only fixed strings, counts, exit codes and mask()ed text are printed, in the log and the job summary."""
-import contextlib, ctypes, os, re, shutil, struct, sys, threading, time
+import contextlib, os, re, shutil, struct, sys, threading, time
 from collections import ChainMap, Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +18,7 @@ LABEL, ZONE = 'example', 'com'  # example.com is reserved for documentation (RFC
 RUN, RESERVE = 4 * 60, 3 * 60  # seconds for the trial, then for its cleanup; the workflow step ends after 8 minutes
 WORKFLOW = 'Dytschgo/arxcovo/.github/workflows/pktmon-probe.yml@refs/heads/main'
 MAX_LINES, MAX_CHUNKS = 40, 40
-OWNER_DATA = r'D:\ArxcovoData'  # only the owner's own machine has it
+OWNER_DATA, there, elevated = fence.OWNER_DATA, fence.there, fence.elevated
 NOTHING, CONFIRMED = 'nothing was started', 'the trial confirmed its cleanup'
 LEFT = 'a trial has begun; this step did not clean up after it'
 
@@ -131,17 +131,6 @@ def pcapng_shape(b):
     return ', '.join(n + (' x%d' % k if k > 1 else '') for n, k in runs) or 'empty file'
 
 
-def there(p):
-    """Whether p exists; an answer Windows refuses to give counts as yes."""
-    try:
-        os.stat(p)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        pass
-    return True
-
-
 def done(work):
     return work.with_name(work.name + '.done')
 
@@ -161,16 +150,12 @@ def guard(env):
         raise F.Refused('refusing: not the first attempt of the pktmon trial workflow (%s)' % ','.join(bad))
 
 
-def elevated():
-    return os.name == 'nt' and bool(ctypes.windll.shell32.IsUserAnAdmin())
-
-
 def preconditions(env, mode):
     """What this process needs from the machine, read only. The cleanup step needs only the first two: a missing tool must
     not keep it from trying."""
     temp = env.get('RUNNER_TEMP')
     bad = [] if temp and Path(temp).is_dir() else ['RUNNER_TEMP']
-    bad += ['owner data folder'] if Path(OWNER_DATA).exists() else []
+    bad += ['owner data folder'] if there(OWNER_DATA) else []
     if mode != 'leftovers':
         bad += [t for t in ('pktmon', 'powershell.exe') if not shutil.which(t)] + ([] if elevated() else ['elevation'])
         work = work_folder(env)

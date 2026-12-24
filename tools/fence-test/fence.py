@@ -3,8 +3,9 @@
 Changes this runner's DNS servers and restores them in cleanup. Refuses to run anywhere else.
 Raw NIC captures stay private: only results for nonces this run generated reach the log or the evidence.
 One-way pipeline: every source adds leaks to the run's Ledger at once; the verdict is computed last."""
-import ctypes, hashlib, io, ipaddress, json, lzma, os, queue, re, secrets, shutil, socket, struct, subprocess, sys, tarfile, threading, time, urllib.request
+import contextlib, ctypes, hashlib, http.client, io, ipaddress, json, locale, lzma, os, queue, re, secrets, shutil, socket, struct, subprocess, sys, tarfile, threading, time, urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -15,7 +16,10 @@ KEEP = re.compile(r'ucrt64/(?:bin/[\w.+-]+\.dll|bin/qemu-system-x86_64\.exe|shar
 RUN, RESERVE, LIMIT, SETTLE = 44 * 60, 10 * 60, 55 * 60, 12  # from fence.py's start; the job times out at 60 min
 LISTENERS = ('H', '127.0.0.53', '127.0.0.54')  # bound once for S1-S3; probes cover each setting's own
 END = [float('inf')]  # the current phase's end on the one monotonic clock: main sets the run's, cleanup its reserve
-RETRIES, RETRY_WAIT = 5, 0.5  # raw-file reads and the verdict write
+RETRIES, RETRY_WAIT = 5, 0.5  # raw-file reads and deletions, and the verdict write
+FETCHES, FETCH_WAIT = 4, 5  # tries per pinned download
+WORKFLOW = 'Dytschgo/arxcovo/.github/workflows/qemu-dns-fence.yml@refs/heads/main'
+OWNER_DATA = r'D:\ArxcovoData'  # only the owner's own machine has it
 
 
 def left(cap):
@@ -50,21 +54,55 @@ def pause(s):
     time.sleep(left(s))
 
 
+def there(p):
+    """Whether p exists; an answer Windows refuses to give counts as yes."""
+    try:
+        os.stat(p)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def elevated():
+    return os.name == 'nt' and bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def tool(argv, cap):
+    """One command: its exit code, stdout and stderr. Text that cannot be decoded is None, never a guess or a traceback; the
+    exit code still counts, because the command has run."""
+    r = subprocess.run(argv, capture_output=True, timeout=left(cap))
+
+    def text(b):
+        try:
+            return b.decode(locale.getpreferredencoding(False)).replace('\r\n', '\n').replace('\r', '\n')
+        except UnicodeDecodeError:
+            return None
+    return SimpleNamespace(returncode=r.returncode, stdout=text(r.stdout), stderr=text(r.stderr))
+
+
 def ps(cmd):
-    r = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd], capture_output=True, text=True, timeout=left(120))
-    if r.returncode:
+    """stdout of a PowerShell command in which no statement failed. Without the preference only the last one would count."""
+    r = tool(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference = 'Stop'; " + cmd], 120)
+    if r.returncode or r.stdout is None:
         raise F.Refused('PowerShell step failed: ' + cmd.split()[0])
     return r.stdout
 
 
 def pktmon(*args):
-    return subprocess.run(['pktmon', *args], capture_output=True, text=True, timeout=left(180))
+    return tool(['pktmon', *args], 180)
+
+
+def worked(r):
+    """Exit 0, nothing on stderr, and both outputs readable."""
+    return r.returncode == 0 and r.stdout is not None and r.stderr is not None and not r.stderr.strip()
 
 
 def pktmon_ok(why, *args):
-    """stdout of a pktmon step that must exit 0 with nothing on stderr; else Refused(why)."""
+    """stdout of a pktmon step that worked(); else Refused(why)."""
     r = pktmon(*args)
-    if r.returncode or r.stderr.strip():
+    if not worked(r):
         raise F.Refused(why)
     return r.stdout
 
@@ -91,19 +129,49 @@ def listing(d):
     return None
 
 
-def install(work, setup):
-    pins = F.parse_pins((HERE / 'pins.txt').read_text())
-    zstd, prefix, seen, debs = shutil.which('zstd') or r'C:\msys64\usr\bin\zstd.exe', work / 'q', set(), {}
-    def fetch(url):
+def delete(folder):
+    """Whether the folder is gone, with bounded retries: a scanner may hold a file for a moment."""
+    for _ in range(RETRIES):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not there(folder):
+            return True
+        time.sleep(RETRY_WAIT)
+    return False
+
+
+def zstd():
+    return shutil.which('zstd') or r'C:\msys64\usr\bin\zstd.exe'
+
+
+def download(sha, name, url):
+    """The pinned bytes, with bounded retries for a failed, stalled or cut transfer. There is no other source and no other
+    hash: a file that is gone or different ends the run."""
+    def fetch():
         with urllib.request.urlopen(url, timeout=60) as r:
             return r.read(512 << 20)
+    for i in range(FETCHES):
+        try:
+            data = bounded(300, fetch)
+            F.verify(sha, data, name)
+            return data
+        except F.Refused as e:
+            why = str(e)
+        except (OSError, http.client.HTTPException):
+            why = 'cannot download ' + name
+        if i < FETCHES - 1:
+            pause(FETCH_WAIT)  # refuses once the run's time is up
+    raise F.Refused(why)
+
+
+def install(work, setup):
+    pins = F.parse_pins((HERE / 'pins.txt').read_text())
+    prefix, seen, debs = work / 'q', set(), {}
     for sha, name, url in pins:
-        data = bounded(300, fetch, url)
-        F.verify(sha, data, name)
+        data = download(sha, name, url)
         if name.endswith('.deb'):
             debs[name] = data
             continue
-        tar = subprocess.run([zstd, '-d', '-c', '-q'], input=data, capture_output=True, check=True, timeout=left(300)).stdout
+        tar = subprocess.run([zstd(), '-d', '-c', '-q'], input=data, capture_output=True, check=True, timeout=left(300)).stdout
         with tarfile.open(fileobj=io.BytesIO(tar)) as t:
             if name == F.QEMU_PKG[0]:
                 F.check_buildinfo(t.extractfile('.BUILDINFO').read().decode())
@@ -439,27 +507,42 @@ def modules(pid):
 
 
 def slirp_ok(pid, ctx):
-    return F.slirp_loaded(modules(pid), ctx['slirp'], hashlib.sha256(Path(ctx['slirp']).read_bytes()).hexdigest())
+    try:
+        return F.slirp_loaded(modules(pid), ctx['slirp'], hashlib.sha256(Path(ctx['slirp']).read_bytes()).hexdigest(),
+                              lambda p: str(Path(p).resolve(strict=True)))
+    except OSError:  # a path that names no file
+        return False
 
 
 class Capture:
     """pktmon on the resolver route's adapter components only, port 53, whole packets, multi-file so nothing is
     overwritten. Raw files are read into memory, searched, then deleted; they never leave this process. Restricted
-    nonces are kept until the final sweep, so a file that could not be read at stop is still searched in cleanup."""
+    nonces are kept until the final sweep, so a file that could not be read at stop is still searched in cleanup.
+    active: a start was tried, and no stop has worked since. filtered: an add was tried, and no remove has worked since. While
+    active the filter stays, so the capture sees port 53 only, and nothing is deleted. unseen: folders of tried starts in
+    which no .etl file was found yet."""
     def __init__(self, root, comps, ledger):
         self.root, self.comps, self.ledger, self.n, self.active, self.hot = root, comps, ledger, 0, False, set()
+        self.filtered, self.unseen = False, set()
 
     def start(self, hot=()):
         self.hot |= set(hot)
+        if self.active:  # an earlier one: the steps below would take its filter away
+            with contextlib.suppress(Exception):
+                self.abort()
+            if self.active:
+                raise F.Refused('the last pktmon capture is not stopped')
         self.n += 1
         self.dir = self.root / ('cap%d' % self.n)
         self.dir.mkdir(parents=True)
         pktmon('filter', 'remove')  # no published result for an empty filter set: the list below proves what is active
-        self.active = True
+        self.filtered = True
         pktmon_ok('pktmon filter add failed', 'filter', 'add', 'arxdns', '-p', '53')
         rows = [line.split() for line in pktmon_ok('pktmon filter list failed', 'filter', 'list').splitlines() if re.match(r'\s*\d+\s', line)]
         if len(rows) != 1 or not {'arxdns', '53'} <= set(rows[0]):  # published rows start with the filter number
             raise F.Refused('pktmon filters are not exactly arxdns')
+        self.active = True
+        self.unseen.add(self.dir)
         pktmon_ok('pktmon start failed', 'start', '--capture', '--comp', *map(str, self.comps), '--pkt-size', '0', '--log-mode',
                   'multi-file', '--file-name', str(self.dir / 'nic.etl'))
         return True
@@ -471,6 +554,10 @@ class Capture:
             self.ledger.leak('NIC raw capture: restricted nonce bytes')
         return data
 
+    def saw(self, p):
+        if p.suffix == '.etl':
+            self.unseen.discard(p.parent)
+
     def sweep(self):
         """Final cleanup, before anything is deleted: search every raw file still on disk. True only if every folder
         was listed completely and every file read."""
@@ -480,13 +567,15 @@ class Capture:
             ok = ok and entries is not None
             for p, is_dir in entries or ():
                 todo += [p] if is_dir else []
+                self.saw(p)
                 ok = (is_dir or self.search(p) is not None) and ok
         return ok
 
     def stop(self, hot):
         """(raw files, frames, category or None). Never raises: stop, filter removal, each file read and the conversion
         are isolated. Each raw file is searched the moment it is read, before conversion or parsing. The files are
-        deleted here only if the folder was listed and every file read; otherwise they wait for the final sweep."""
+        deleted here only if the capture stopped, the folder was listed and every file read; otherwise they wait for the
+        final sweep. A capture that did not stop keeps its filter, and cleanup tries again."""
         self.hot |= set(hot)
         blobs, frames, cats, entries = [], [], [], None
 
@@ -495,15 +584,19 @@ class Capture:
                 r = pktmon(*args)
             except Exception:  # noqa: BLE001
                 return cats.append(cat + ': harness error')
-            cats.append(cat + ': failed' if r.returncode or r.stderr.strip() else None)
+            cats.append(None if worked(r) else cat + ': undecodable output' if None in (r.stdout, r.stderr) else cat + ': failed')
             return r
         try:
             r = run('stop', 'stop')
             if r is not None and r.returncode == 0:
                 self.active = False
-                cats.append(F.stop_category(r.stdout))
-            run('filter', 'filter', 'remove')
+                cats.append(F.stop_category(r.stdout or ''))
+            if not self.active:
+                r = run('filter', 'filter', 'remove')
+                self.filtered = r is None or r.returncode != 0
             entries = listing(self.dir)
+            for p, _ in entries or ():
+                self.saw(p)
             files = [p for p, is_dir in entries or () if not is_dir]
             blobs = [self.search(p) for p in files]
             cats.append('capture: unlisted capture folder' if entries is None else 'capture: unreadable raw file' if None in blobs
@@ -513,24 +606,28 @@ class Capture:
                 conv = run('convert', 'etl2pcap', str(files[0]), '--out', str(png))
                 blobs.append(self.search(png) if png.exists() else b'')
                 frames, err = F.pcapng_frames(blobs[-1]) if blobs[-1] else ([], 'convert: no readable output')
-                n, err2 = F.converted(conv.stdout) if conv is not None and conv.returncode == 0 else (None, None)
+                n, err2 = F.converted(conv.stdout or '') if conv is not None and conv.returncode == 0 else (None, None)
                 cats += [err, err2, None if n == len(frames) else 'convert: count mismatch']
         except Exception:  # noqa: BLE001 - a fixed category; what was read was already searched
             cats.append('capture: harness error')
-        if entries is not None and None not in blobs:
+        if entries is not None and None not in blobs and not self.active:
             shutil.rmtree(self.dir, ignore_errors=True)
         return [b for b in blobs if b], frames, next((c for c in cats if c), None)
 
     def abort(self):
+        """Stop the capture, then remove the filter: only in this order. True when nothing is left of either."""
         clean = True
         if self.active:
-            try:
-                r = pktmon('stop')
-                self.active, clean = r.returncode != 0, not r.stderr.strip()
-            finally:
-                r = pktmon('filter', 'remove')
-            clean = clean and not (r.returncode or r.stderr.strip())
-        return not self.active and clean
+            r = pktmon('stop')
+            self.active, clean = r.returncode != 0, worked(r)
+        if self.filtered and not self.active:
+            r = pktmon('filter', 'remove')
+            self.filtered, clean = r.returncode != 0, clean and worked(r)
+        return not self.active and not self.filtered and clean
+
+    def erase(self):
+        """True once every raw file is deleted: the capture has stopped, each tried start's file was seen, the folder is gone."""
+        return delete(self.root) and not self.active and not self.unseen
 
 
 def launch_checks(q, c, ctx):
@@ -742,8 +839,9 @@ def run(ctx, setup, records, res, ledger):
 
 def cleanup(ctx, setup, res):
     """In this order, each step isolated and each result a required setup key: stop intake, join every worker, stop
-    captures, restore DNS, search unreadable guest captures again, search then delete raw captures, then read the final error counter. Finishing the run late
-    is not ok. Cleanup gets RESERVE from its own start, but never past LIMIT after fence.py started."""
+    captures, restore DNS, search unreadable guest captures again, try once more to stop a capture that did not stop, search
+    then delete raw captures, then read the final error counter. Finishing the run late is not ok. Cleanup gets RESERVE from
+    its own start, but never past LIMIT after fence.py started."""
     setup['in_time'] = time.monotonic() <= ctx['start'] + RUN
     END[0] = min(time.monotonic() + RESERVE, ctx['start'] + LIMIT)
 
@@ -761,8 +859,10 @@ def cleanup(ctx, setup, res):
             search()
         except Exception:  # noqa: BLE001
             pass
+    if setup['captures_stopped'] is not True and (ctx['cap'].active or ctx['cap'].filtered):
+        safe('captures_stopped', ctx['cap'].abort)
     safe('raw_capture_searched', lambda: ctx['cap'].sweep() if ctx.get('cap') else True)
-    safe('raw_capture_deleted', lambda: shutil.rmtree(ctx['capdir'], ignore_errors=True) or not ctx['capdir'].exists())
+    safe('raw_capture_deleted', lambda: ctx['cap'].erase() if ctx.get('cap') else delete(ctx['capdir']))
     safe('listener_errors', lambda: res.errors == 0)
 
 
@@ -807,13 +907,34 @@ def publish(out, ledger, records, res, setup, ctx):
     return 0 if verdict == 'PASS' and written else 1
 
 
-def main():
-    F.guard(os.environ)
-    if Path(r'D:\ArxcovoData').exists() or not os.environ.get('RUNNER_TEMP'):
-        raise F.Refused('refusing: this is not a disposable runner')
-    out, work = Path(sys.argv[1]), Path(os.environ['RUNNER_TEMP']) / 'arx-dns-fence'
-    work.mkdir()
-    out.mkdir()
+def preconditions(env):
+    """What the run needs from its dispatch and its machine, read only and before the first download. Each that is wrong is named."""
+    temp = env.get('RUNNER_TEMP')
+    bad = [k for k, v in (('GITHUB_WORKFLOW_REF', WORKFLOW), ('GITHUB_RUN_ATTEMPT', '1')) if env.get(k) != v]
+    bad += [] if temp and Path(temp).is_dir() else ['RUNNER_TEMP']
+    bad += ['owner data folder'] if there(OWNER_DATA) else []
+    bad += [t for t in ('pktmon', 'powershell.exe') if not shutil.which(t)] + ([] if Path(zstd()).is_file() else ['zstd'])
+    bad += [] if elevated() else ['elevation']
+    bad += ['work folder'] if temp and there(Path(temp) / 'arx-dns-fence') else []
+    if bad:
+        raise F.Refused('refusing: precondition (%s)' % ','.join(bad))
+
+
+def main(argv, env):
+    """env is os.environ itself: Windows ignores the case of its names, a copy does not."""
+    threading.excepthook = lambda a: None  # a thread's traceback could hold host data; its silence is seen elsewhere
+    try:
+        F.guard(env)
+        preconditions(env)
+        if len(argv) != 1:
+            raise F.Refused('refusing: exactly one output folder is needed')
+        out, work = Path(argv[0]), Path(env['RUNNER_TEMP']) / 'arx-dns-fence'
+        work.mkdir()
+        out.mkdir()
+    except F.Refused as e:
+        return str(e)  # sys.exit writes it to stderr and ends with 1
+    except OSError:
+        return 'refusing: cannot create the work and output folders'
     return experiment(out, work)
 
 
@@ -838,4 +959,4 @@ def experiment(out, work):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:], os.environ))
