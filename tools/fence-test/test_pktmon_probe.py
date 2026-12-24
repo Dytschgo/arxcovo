@@ -487,12 +487,10 @@ HOSTED = os.name == 'nt' and os.environ.get('GITHUB_ACTIONS') == 'true' and os.e
 RUNNERS_OWN = ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'RUNNER_OS', 'USERNAME', 'ImageOS', 'GITHUB_REPOSITORY')
 
 
-class RealEntry(unittest.TestCase):
-    """The guards of both programs as child processes with the machine's own environment. Only what an ordinary CI run lacks is
-    set: event, actor, ref, SHA, attempt, workflow file and marker. The probe runs in its `guard` mode, which stops after
-    the checks. fence.py gets no output argument, so once its checks pass it refuses for that, before its first mkdir.
-    Elsewhere than on a hosted runner the runner's own values are set too."""
-    PROBE = [str(T.HERE / 'pktmon_probe.py'), 'guard']
+class Children(unittest.TestCase):
+    """Programs of this folder as child processes with the machine's own environment. Only what an ordinary CI run lacks is
+    set: event, actor, ref, SHA, attempt, workflow file and marker. Elsewhere than on a hosted runner the runner's own
+    values are set too."""
     STUBBED = "import sys; sys.path.insert(0, %r); import %s; %s"
     PASSED = 'every guard and precondition passed; nothing was started\n'
     MACHINE = {'owner data folder', 'pktmon', 'powershell.exe', 'zstd', 'elevation'}  # what a machine that is no hosted runner may lack
@@ -507,7 +505,7 @@ class RealEntry(unittest.TestCase):
         """This process's environment with `given`, then `change` (None removes a name). As Windows does, names are matched
         without case, so none is there twice."""
         given = {**{k: v for k, v in given.items() if not (HOSTED and k in RUNNERS_OWN)}, **({} if HOSTED else {'RUNNER_TEMP': self.tmp}), **change}
-        drop = {k.upper() for k in (*given, 'ARXCOVO_DNS_FENCE', 'REVIEWED_SHA', 'ARXCOVO_PKTMON_PROBE', 'PKTMON_PROBE_SHA', 'GITHUB_STEP_SUMMARY')}
+        drop = {k.upper() for k in (*given, 'ARXCOVO_DNS_FENCE', 'REVIEWED_SHA', 'ARXCOVO_PKTMON_PROBE', 'PKTMON_PROBE_SHA', 'ARXCOVO_BOOT_CHECK', 'BOOT_CHECK_SHA', 'GITHUB_STEP_SUMMARY')}
         return {**{k: v for k, v in os.environ.items() if k.upper() not in drop}, **{k: v for k, v in given.items() if v is not None}}
 
     def children(self, cases):
@@ -522,6 +520,12 @@ class RealEntry(unittest.TestCase):
 
     def each_wrong(self, given, args):
         return self.children([('%s %s' % (k, v), args, self.env(given, **{k: v})) for k in given for v in (None, 'other')])
+
+
+class RealEntry(Children):
+    """The guards of the trial and the experiment. The probe runs in its `guard` mode, which stops after the checks. fence.py
+    gets no output argument, so once its checks pass it refuses for that, before its first mkdir."""
+    PROBE = [str(T.HERE / 'pktmon_probe.py'), 'guard']
 
     def test_the_probe_accepts_this_machine_through_its_real_entry(self):
         (_, r), = self.children([('real', self.PROBE, self.env(Guards.ENV))])

@@ -5,6 +5,7 @@ on:
       - 'tools/fence-test/**'
       - '.github/workflows/pktmon-probe.yml'
       - '.github/workflows/qemu-dns-fence.yml'
+      - '.github/workflows/guest-boot-check.yml'
       - '.github/workflows/fence-guards.yml'
 permissions:
   contents: read

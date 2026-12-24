@@ -157,6 +157,32 @@ The trial is started by hand only, for the commit in its own repository variable
 run's first attempt. Neither job's environment satisfies the other's guard. A second dispatch at the same commit is stopped
 only by clearing that variable.
 
+## Guest boot check
+
+`.github/workflows/guest-boot-check.yml` runs `boot_check.py` on the same kind of runner. It answers one question: does the pinned
+guest boot there, and fast enough for 21 boots in the real run's 44 minutes? It uses the harness's own `install()`, `guest_image()`,
+`netdev()`, `qemu_argv()`, `Qmp` and `launch_checks()`, and boots once. No function of the harness was changed for it. It says nothing about
+the DNS rule. It differs from a real boot in this:
+
+- `-nic none` replaces the `-netdev` and `-device` pair of the restricted plain boot without a guest capture (TX). The guest finds
+  no `eth0`, so its `network` marker must be missing; if it is there, the check is not as needed.
+- The list of queries in the initrd is empty, so the guest starts no `nslookup` or `nc`. Its two fixed sleeps (14 s) stay.
+- There is no `filter-dump`, because that needs a netdev. The other 19 boots have one.
+- There are no listeners, no pktmon capture and no DNS lookups beside it, and its folder has another name.
+
+The pinned `libslirp-0.dll` is still loaded, since QEMU links to it, and `launch_checks()` still checks it. With no netdev, no slirp
+instance is created.
+
+It prints the processor's name and count, the time for the downloads (with their hash checks), the unpacking, QEMU's start, each
+marker, the power-off and the end of QEMU, and then how much time the real run has for each boot. That estimate takes the
+measured install off the 44 minutes, and for each boot the 12 s wait after it. It also takes off three guesses, named as such in the
+output: 30 s preflight, 40 s DNS changes, and 5 s of other steps for each boot. Serial output and stderr are only counted.
+
+QEMU is ended on every path. The files are deleted only after no process from the check's own QEMU folder is left, and the
+`always()` step tries again if that was not proven. Exit code 0: booted, enough time, cleaned up. 1: one of these is not so. 2: nothing
+was started. It is started by hand only, as a run's first attempt, for the commit in `GUEST_BOOT_REVIEWED_SHA`. Its environment
+satisfies no other job's guard here, and theirs do not satisfy its guard.
+
 ## What a PASS does not prove
 
 It does not test the installed product's own exe or full DLL set, so the relaxed rule must stay tied to each

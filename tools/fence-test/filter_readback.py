@@ -18,7 +18,7 @@ OURS = 'Packet Filters:\n     # Name   Port \n     - ----   ---- \n     1 arxdns
 WANT = {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted', 'RUNNER_OS': 'Windows', 'ImageOS': 'win22', 'USERNAME': 'runneradmin',
         'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REPOSITORY': 'Dytschgo/arxcovo'}
 WORKFLOW = 'Dytschgo/arxcovo/.github/workflows/fence-guards.yml@'
-OTHERS = ('ARXCOVO_PKTMON_PROBE', 'PKTMON_PROBE_SHA', 'ARXCOVO_DNS_FENCE', 'REVIEWED_SHA')  # the trial's and the experiment's
+OTHERS = ('ARXCOVO_PKTMON_PROBE', 'PKTMON_PROBE_SHA', 'ARXCOVO_DNS_FENCE', 'REVIEWED_SHA', 'ARXCOVO_BOOT_CHECK', 'BOOT_CHECK_SHA')  # the dispatch-only jobs'
 
 
 def guard(env):
