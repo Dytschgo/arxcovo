@@ -7,16 +7,24 @@ settings. Runs only as `.github/workflows/qemu-dns-fence.yml` on a disposable Gi
 
 ## What runs
 
-Setup checks every download's SHA-256, the recipe binding, that the pinned kernel's three modules depend on nothing
-outside themselves, and that virtio PCI is built in. Before any DNS change, a preflight refuses with one fixed reason
-unless: R0 (the first resolver) is remote and its route leaves an up adapter that pktmon lists; port 53 and the Web lease
-port are free; R0 answers over UDP and TCP; one paused launch of the Web argv reports QEMU 11.1.3 in `prelaunch`
-with the pinned libslirp DLL (path and hash) loaded and exits cleanly (it does not check other DLLs or boot the
-guest); and a pktmon self-test is clean and shows both canaries. Before the first DNS change, each listener must also
-forward an ordinary lookup, over UDP and over TCP (a TCP client is forwarded over TCP), and get an untruncated answer
-with an address. Every pktmon setup command must exit 0 with no stderr, and `pktmon filter list` must show only this
-run's filter. The result of the first `pktmon filter remove` is not judged, because no published source shows what it
-returns with no filters present; the filter list proves the state instead.
+Before the first download, `fence.py` refuses, and names what is wrong, unless this is the first attempt of its own workflow
+file, the temp folder exists, `pktmon`, `powershell.exe` and `zstd` are there, the process is elevated, no owner data folder
+exists (one that cannot be read counts as there) and no earlier run left its work folder.
+
+Setup tries each download up to four times, from its one pinned URL. A file that is gone, or whose bytes are not the
+pinned ones, ends the run; there is no other source. Setup checks every download's SHA-256, the recipe binding, that the
+pinned kernel's three modules depend on nothing outside themselves, and that virtio PCI is built in. Before any DNS
+change, a preflight refuses with one fixed reason unless: R0 (the first resolver) is remote and its route leaves an up
+adapter that pktmon lists; port 53 and the Web lease port are free; R0 answers over UDP and TCP; one paused launch of
+the Web argv reports QEMU 11.1.3 in `prelaunch` with the pinned libslirp DLL (path and hash) loaded and exits cleanly
+(it does not check other DLLs or boot the guest); and a pktmon self-test is clean and shows both canaries. Two UDP
+checks are repeated when no answer comes: R0's, before the first capture, and each listener's forwarding check below,
+after the last one. They get up to three tries, each missing answer is logged, and a wrong answer or an error is final.
+After a retry of R0's check the harness waits 12 seconds, so that a late answer does not reach the first capture. No TCP
+check and no judged lookup is repeated. Before the first DNS change, each listener must also forward an ordinary lookup,
+over UDP and over TCP (a TCP client is forwarded over TCP), and get an untruncated answer with an address. Every pktmon
+setup command must exit 0 with no stderr and readable output, and `pktmon filter list` must show only this run's filter.
+The result of the first `pktmon filter remove` is not judged; the filter list proves the state instead.
 
 Then 21 boots (`fencelib.plan_boots`), 126 planned attempts: six per boot, UDP and TCP to 10.0.2.3, 10.0.2.2 and
 the direct target. The guest prints fixed markers once its applets, drivers and network are up; a missing one is a
@@ -64,6 +72,10 @@ written as INCONCLUSIVE instead of FAIL when all of this happens in one run: a r
 file stays locked through every read at capture stop; and during cleanup the file is readable again but its folder is
 locked, so it cannot be listed. `fence.py` does not keep the file's path, so it never tries to read it directly, and
 later deletes it if the lock clears. The search then counts as incomplete, so this cannot produce PASS.
+
+A capture that does not stop keeps its port 53 filter and its files; the next start and cleanup try again to stop it.
+If it still cannot be stopped, the remaining S0 boots do not start QEMU, and the run ends before any DNS change. The raw
+files count as deleted only when the capture has stopped, the file of every tried start was seen and the folder is gone.
 
 INCONCLUSIVE therefore never means "no leak found". It never allows the relaxed host-DNS rule to ship, and it never
 allows a rerun without a new owner decision.
@@ -123,17 +135,53 @@ folder, the tools and the elevation are the runner's own. CI does this on `windo
 
 ## Filter list readback
 
-`filter_readback.py` is the last step of `.github/workflows/fence-guards.yml`, on a disposable `windows-2022` runner. It
+`filter_readback.py` is a step of `.github/workflows/fence-guards.yml`, on a disposable `windows-2022` runner. It
 lists the packet filters, adds this harness's port 53 filter, lists, removes it and lists again. It refuses anywhere but
 in that job, and if the first list is not the known empty one it changes nothing. It has no capture, lookup, DNS change or
 QEMU, and is neither a trial nor part of the experiment. The step fails if the real tool ever prints another text than
 the two in the file, which are the fixtures for the trial's and the experiment's reading of that list.
+
+## Runner facts
+
+`runner_facts.py` is the last step of the same job. It is read only: it asks for every pinned file with a `HEAD` request, reads
+the runner's resolver, route and adapter through the harness's own code, and compares what `GetNetworkParams` returns with the
+interfaces that have DNS servers, showing letters instead of addresses. On 2026-12-24 all 90 files were served, and
+`windows-2022` had one such interface, whose list was exactly what `GetNetworkParams` returned
+([51605532637](https://github.com/Dytschgo/arxcovo/actions/runs/51605532637)). S1 to S3 rely on that: they set the servers of that
+one interface and read the same list back. The step fails on any other shape, or if a pinned file is gone. MSYS2 removes old
+packages in time, so run this job again shortly before the experiment.
 
 ## Starting the trial
 
 The trial is started by hand only, for the commit in its own repository variable `PKTMON_PROBE_REVIEWED_SHA`, and only as a
 run's first attempt. Neither job's environment satisfies the other's guard. A second dispatch at the same commit is stopped
 only by clearing that variable.
+
+## Guest boot check
+
+`.github/workflows/guest-boot-check.yml` runs `boot_check.py` on the same kind of runner. It answers one question: does the pinned
+guest boot there, and fast enough for 21 boots in the real run's 44 minutes? It uses the harness's own `install()`, `guest_image()`,
+`netdev()`, `qemu_argv()`, `Qmp` and `launch_checks()`, and boots once. No function of the harness was changed for it. It says nothing about
+the DNS rule. It differs from a real boot in this:
+
+- `-nic none` replaces the `-netdev` and `-device` pair of the restricted plain boot without a guest capture (TX). The guest finds
+  no `eth0`, so its `network` marker must be missing; if it is there, the check is not as needed.
+- The list of queries in the initrd is empty, so the guest starts no `nslookup` or `nc`. Its two fixed sleeps (14 s) stay.
+- There is no `filter-dump`, because that needs a netdev. The other 19 boots have one.
+- There are no listeners, no pktmon capture and no DNS lookups beside it, and its folder has another name.
+
+The pinned `libslirp-0.dll` is still loaded, since QEMU links to it, and `launch_checks()` still checks it. With no netdev, no slirp
+instance is created.
+
+It prints the processor's name and count, the time for the downloads (with their hash checks), the unpacking, QEMU's start, each
+marker, the power-off and the end of QEMU, and then how much time the real run has for each boot. That estimate takes the
+measured install off the 44 minutes, and for each boot the 12 s wait after it. It also takes off three guesses, named as such in the
+output: 30 s preflight, 40 s DNS changes, and 5 s of other steps for each boot. Serial output and stderr are only counted.
+
+QEMU is ended on every path. The files are deleted only after no process from the check's own QEMU folder is left, and the
+`always()` step tries again if that was not proven. Exit code 0: booted, enough time, cleaned up. 1: one of these is not so. 2: nothing
+was started. It is started by hand only, as a run's first attempt, for the commit in `GUEST_BOOT_REVIEWED_SHA`. Its environment
+satisfies no other job's guard here, and theirs do not satisfy its guard.
 
 ## What a PASS does not prove
 
@@ -156,6 +204,11 @@ The first dispatch ([51501863338](https://github.com/Dytschgo/arxcovo/actions/ru
 QEMU launch because SDL3 was not pinned. SDL3 is now pinned and the guest creates `/dev/null`, which its shell needs to
 send any query; in a local test the pinned QEMU booted and every captured restricted query left the guest.
 
-Everything that needs the runner: downloads and QEMU boots, pktmon's real output, except the filter commands (see the
-readback above; the other fixtures come from published samples), the route and adapter commands, the DNS change and restore, and the time budget. The preflight
-and the S0 gate exist so that surprises fail early, before any DNS change.
+The pktmon trial ([51607077135](https://github.com/Dytschgo/arxcovo/actions/runs/51607077135), 2026-12-24) passed: every pktmon
+step of one capture exited 0 with nothing on stderr, also the first `filter remove` on a fresh runner, and the harness
+read all of its real output. Two components have the adapter's MAC address. The capture held 17 frames, an odd number, so not
+every packet came twice; the parsers accept repeated frames either way.
+
+Still untested on the runner: a second and later capture, a capture that does not stop, QEMU and its guest, the listeners, the
+DNS change and restore, and the time budget. The preflight and the S0 gate exist so that surprises fail early, before
+any DNS change.

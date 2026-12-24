@@ -28,7 +28,7 @@ class Tool:
         if kind and not late:
             if error:
                 raise error
-            return SimpleNamespace(returncode=1, stdout='', stderr='Error: %s\n' % T.H)
+            return SimpleNamespace(returncode=1, stdout=b'', stderr=b'Error: %s\r\n' % T.H.encode())
         out = ''
         if argv[2] == 'add':
             self.rows.append('arxdns   53')
@@ -38,7 +38,7 @@ class Tool:
             out = self.text or (HEAD + ''.join('     %d %s \n' % (i + 1, r) for i, r in enumerate(self.rows)) if self.rows else R.EMPTY)
         if error:
             raise error
-        return SimpleNamespace(returncode=int(bool(kind)), stdout=out, stderr=self.stderr)
+        return SimpleNamespace(returncode=int(bool(kind)), stdout=out.replace('\n', '\r\n').encode(), stderr=self.stderr.encode())  # as Windows sends it
 
 
 class Other(Tool):
@@ -102,7 +102,7 @@ class Readback(unittest.TestCase):
         others = {n: never for n in ('ps', 'lookup', 'resolver_adapter', 'Capture', 'experiment', 'install', 'preflight', 'main', 'socket', 'pause')}
         with mock.patch.multiple(fence, END=[0.0], **others), mock.patch.multiple(P, **{'elevated': lambda: True, 'OWNER_DATA': T.HERE / 'none', 'main': never, 'trial': never,
                                  'leftovers': never, 'Trial': never, **patches}), mock.patch.object(subprocess, 'run', tool), \
-                mock.patch.object(subprocess, 'Popen', never), mock.patch.object(R.shutil, 'which', which), contextlib.redirect_stdout(out):
+                mock.patch.object(subprocess, 'Popen', never), mock.patch.object(R.shutil, 'which', which), mock.patch.object(R.threading, 'excepthook', None), contextlib.redirect_stdout(out):
             code = R.main(env)
         self.assertLessEqual(set(tool.calls), ALLOWED)
         self.assertEqual((TP.private(out.getvalue()), out.getvalue().isascii()), ([], True))
@@ -168,8 +168,8 @@ class Readback(unittest.TestCase):
                 self.assertEqual(self.go(tool, env, **patches), (2, 'refusing: not the hosted guard job (%s)\n' % name))
                 self.assertEqual(tool.calls, [])
         self.assertEqual(self.go(Tool(), which=lambda t: None), (2, 'refusing: not the hosted guard job (pktmon)\n'))
-        with mock.patch.object(R.Path, 'exists', side_effect=PermissionError):  # no answer is not a no
-            self.assertEqual(self.go(Tool()), (2, 'error PermissionError\n'))
+        with mock.patch.object(fence.os, 'stat', side_effect=PermissionError):  # no answer is not a no
+            self.assertEqual(self.go(Tool()), (2, 'refusing: not the hosted guard job (owner data folder)\n'))
 
     def test_the_real_entry_reads_the_real_environment(self):
         """A child process with this machine's environment and the fake tool; the workflow step itself is the unstubbed case."""
@@ -194,16 +194,17 @@ class Readback(unittest.TestCase):
         text = (T.HERE / 'filter_readback.py').read_text()
         self.assertEqual({('pktmon', *s) for s in R.STEPS.values()}, ALLOWED)
         self.assertEqual(set(re.findall(r'\bfence\.(\w+)', text)), {'pktmon', 'END'})
-        self.assertEqual(set(re.findall(r'\bP\.(\w+)', text)), {'OWNER_DATA', 'elevated', 'WORDS', 'HEADINGS', 'MAX_LINES', 'mask_line'})
+        self.assertEqual(set(re.findall(r'\bP\.(\w+)', text)), {'OWNER_DATA', 'there', 'elevated', 'WORDS', 'HEADINGS', 'MAX_LINES', 'mask_line'})
         self.assertEqual(set(re.findall(r'\bF\.(\w+)', text)), {'Refused'})
-        self.assertEqual(re.findall(r'^\s*(?:import|from) (.*)', text, re.M), ['contextlib, os, re, shutil, sys, time', 'pathlib import Path', 'fence  # noqa: E402',
+        self.assertEqual(re.findall(r'^\s*(?:import|from) (.*)', text, re.M), ['contextlib, os, re, shutil, sys, threading, time', 'pathlib import Path', 'fence  # noqa: E402',
                                                                               'fencelib as F  # noqa: E402', 'pktmon_probe as P  # noqa: E402'])
         self.assertNotRegex(text, r'subprocess|socket|os\.(?!environ)|open\(|write|mkdir|getattr|eval|exec|__import__')
 
     def test_the_workflow_runs_it_on_the_hosted_runner_only(self):
         w = (TP.WORKFLOWS / 'fence-guards.yml').read_text()
         self.assertEqual(re.findall(r'runs-on: (.*)', w), ['windows-2022'])
-        self.assertEqual(re.findall(r'^ +run: (.*)', w, re.M), ["python -I -B -m unittest discover -v -s tools/fence-test -p 'test_*.py'", 'python -I -B tools/fence-test/filter_readback.py'])
+        self.assertEqual(re.findall(r'^ +run: (.*)', w, re.M), ["python -I -B -m unittest discover -v -s tools/fence-test -p 'test_*.py'", 'python -I -B tools/fence-test/filter_readback.py',
+                                                                 'python -I -B tools/fence-test/runner_facts.py'])
         self.assertNotRegex(w, r'\benv:|vars\.|secrets\.|pull_request_target|self-hosted|continue-on-error')
         self.assertLess(R.RUN + R.RESERVE, 2 * 60)
         for path in TP.WORKFLOWS.glob('*.yml'):

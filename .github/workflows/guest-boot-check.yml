@@ -1,0 +1,41 @@
+name: Guest boot check (one boot, no network)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  boot:
+    # Boots the pinned guest once, without a network card, and prints how long each step takes. It uploads nothing.
+    # It has its own variable and markers, so it can neither start nor satisfy another dispatch-only job.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Dytschgo/arxcovo' &&
+      github.actor == 'Dytschgo' && github.triggering_actor == 'Dytschgo' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      vars.GUEST_BOOT_REVIEWED_SHA != '' &&
+      github.sha == vars.GUEST_BOOT_REVIEWED_SHA &&
+      github.workflow_sha == vars.GUEST_BOOT_REVIEWED_SHA
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ARXCOVO_BOOT_CHECK: reviewed-boot-v1
+      BOOT_CHECK_SHA: ${{ vars.GUEST_BOOT_REVIEWED_SHA }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Offline guard, cleanup and stand-in checks
+        timeout-minutes: 1
+        run: python -I -B -m unittest discover -s tools/fence-test -p 'test_boot_check.py'
+      - name: One boot (ends it and deletes the files in finally)
+        timeout-minutes: 7
+        run: python -I -B tools/fence-test/boot_check.py boot
+      - name: Check nothing was left behind
+        if: always()
+        timeout-minutes: 1
+        run: python -I -B tools/fence-test/boot_check.py leftovers
