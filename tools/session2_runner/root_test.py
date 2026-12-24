@@ -284,7 +284,8 @@ def test_grant(work):
         if not os.path.exists(f"/usr/bin/{tool}"):
             os.symlink(f"/usr/sbin/{tool}", f"/usr/bin/{tool}")
     Path("/usr/local/libexec").mkdir(exist_ok=True)
-    for path in ("/usr", "/usr/local", "/usr/local/libexec", "/var", "/var/lib", "/var/log"):
+    for path in ("/", "/home", "/usr", "/usr/local", "/usr/local/libexec", "/var", "/var/lib",
+                 "/var/log"):
         os.chown(path, 0, 0)
         os.chmod(path, 0o755)
     for path in Path("/etc/sudoers.d").iterdir():  # `visudo -c` wants 0440
