@@ -356,6 +356,12 @@ fn guest_storage_boot_release_restart_and_interrupted_disposal() {
     let plan = |pr, rq| st.plan_boot(ctrl, &res, &inp, pr, rq);
     let op = |vm, sl, ac, sx| seed_op(store, vm, sl, ac, sx);
     let ep = |epoch, request| lt::BootEpoch { epoch, request };
+    // The real launch reserves the registered boot's permission; this fixture never launches.
+    let launched = |rq: lt::BootRequest| {
+        store
+            .transact(|db| lt::start_permit::settle_for_fixture(db, rq.boot, true))
+            .unwrap();
+    };
     let settle = |activity, route, bt, ts| {
         let ro = lt::ReleaseOwner {
             activity,
@@ -372,6 +378,7 @@ fn guest_storage_boot_release_restart_and_interrupted_disposal() {
     drop(first);
     let ep1 = ep(1, req1);
     assert_eq!(plan(Some(ep1), req1).err(), Some(E::CustodyRefused));
+    launched(req1);
     // `pending_vm` admits one pending lifecycle activity per VM: finish the Start.
     let started = store.transact(|db| finish(db, a1, Status::Succeeded, NOW, Some(true)));
     started.unwrap();
@@ -388,6 +395,7 @@ fn guest_storage_boot_release_restart_and_interrupted_disposal() {
     v2.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"vars-after-boot1");
     drop(second);
+    launched(req2);
     let (rec, _) = op(owned.vm_id, 15, Action::Recover, 3);
     settle(rec, lt::ReleaseRoute::Recovery, ep(2, req2), NOW + 20);
     op(owned.vm_id, 25, Action::Expire, 4);

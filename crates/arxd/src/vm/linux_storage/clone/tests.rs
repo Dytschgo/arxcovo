@@ -1557,6 +1557,17 @@ fn preparation_handoff_retains_the_charge_until_expiry_and_disposal_replays() {
     assert_eq!(writer.charged_bytes().unwrap(), DISK.total().unwrap());
     custody.released_boot.set(Some(live));
     prepared_disposal::check_preparation_disposal(&writer, &session, &custody, [slot, vars, disk]);
+    // Settlement retires the scope's reservation permits with its run.
+    let permits: i64 = store
+        .read_only(|db| {
+            Ok(
+                db.query_row("SELECT count(*) FROM linux_test_start_permit_v1", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(permits, 0);
 }
 
 fn start_prepared(
@@ -1567,6 +1578,16 @@ fn start_prepared(
 ) -> BootEpoch {
     let worker = admit_run_action(controller, vm, Operation::Start, nonce);
     let boot = register_fixture_boot(controller, session, &worker, nonce);
+    controller
+        .compose_store()
+        .transact(|db| {
+            crate::store::vm::linux_test::start_permit::settle_for_fixture(
+                db,
+                boot.request.boot,
+                true,
+            )
+        })
+        .unwrap();
     assert_eq!(
         controller.finish(&worker, Completion::Succeeded).unwrap(),
         Status::Succeeded
@@ -1871,6 +1892,16 @@ fn check_start_restart(previous_stop: bool, registered: bool) {
             boot: Some(boot),
         };
         assert!(session.settle_boot_release(owner).is_err());
+        // The closed attempt the custody proof stands for reserved the permission first.
+        store
+            .transact(|db| {
+                crate::store::vm::linux_test::start_permit::settle_for_fixture(
+                    db,
+                    boot.request.boot,
+                    true,
+                )
+            })
+            .unwrap();
         custody.released_boot.set(Some(boot));
         session.settle_boot_release(owner).unwrap();
         assert_eq!(
