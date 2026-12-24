@@ -1548,7 +1548,6 @@ consume:
 - `network_namespace: { path: "/run/netns/<component>", inode: u64,
   device_major: u32, device_minor: u32 }`. It is bound to the existing
   `policy.network` digest.
-  **PROPOSED, needs the owner's decision (2026-12-24):** the network namespace is measured and pinned through this host record; this build does not join it.
 
 The distribution receipt is already pinned (`HostRecord.distribution`: the
 exact length and SHA-256 of `linux-test-distribution.json`) and does not

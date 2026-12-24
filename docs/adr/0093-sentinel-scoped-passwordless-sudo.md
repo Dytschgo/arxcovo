@@ -177,10 +177,6 @@ The deployed policy, runtime status and native Linux-hosts paths remain
 Status: Accepted by Dylan on 2026-12-21, relayed by oversight, for Step 6 Session 2
 only. The `service status` grant above is unchanged and remains a separate
 decision. Everything in this amendment is **unverified on real hardware**.
-The 2026-12-24 changes to the **Dropped caller** item and the **Threat model**
-below, which let `next` copy a card's log to its standard output after the card
-has exited, are proposed, not approved: they are the owner's decision and have
-not been made.
 
 ### Decision
 
@@ -261,25 +257,11 @@ interpreter line, executed by descriptor.
   successfully after the removal still counts as completed (`sudoers_d_status`
   `session2_grant_revoked`). Then it cleans up.
 - **Dropped caller.** `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM` while a
-  card runs. While it runs, the card's output goes to a root-only log under the
-  state directory, never directly to the caller's terminal; after the card has
-  exited, `next` copies that log, capped at 1 MiB, to its own standard output.
-  (This copy is proposed, not approved.) A dropped caller has two phases.
-  *While the card runs:* if `next` dies anyway, the next
+  card runs, and the card's output goes to a root-only log under the state
+  directory, never to the caller's terminal. If `next` dies anyway, the next
   `next`, the timer or `revoke` finds the stale in-flight record, removes the
   grant, lets the card run to its limit, stops its verified group, records
   `aborted_mid_card` with the failed and recovery cards, and revokes.
-  *During the copy:* the copy starts only after `next` has finished with the
-  card and released the lock, and it changes nothing `next` recorded. It is not
-  evidence of the outcome (`result` in the frame is only the exit code `next` is
-  about to return). The root-only `state.json` and `audit.jsonl` are the record,
-  as far as they could be written. The exit status and the `cards.log` line are
-  advisory: neither alone shows that the grant was removed. If `next` dies or its
-  reader closes or stalls during the copy, the output is lost to the caller and
-  stays in the root-only log; a one-use value lost this way cannot be produced
-  again in this plan, so stop with `revoke` and recover through Path A. A
-  hand-off value is usable only when `card_output.py` accepts the copy and exits
-  `0`.
 - **Continuation.** After a stop, a new plan may carry a validated
   `continuation` block: the earlier plan's digest, its audit digest, its full
   card list and the completed cards, which must be an exact prefix of it. The
@@ -321,11 +303,7 @@ The grant belongs to the login, as with the status grant, so any process under
 that login can call `next` or `revoke`. `revoke` only removes access. `next` can
 only run the next reviewed card, after that card's own non-root `--check`. The
 worst case for a hostile process under the login is starting the next card
-earlier than the coordinator intended, or aborting the session. With the proposed,
-not approved output copy, the process that calls `next` also receives that card's
-output, up to 1 MiB, which can hold host data and signed one-use envelopes; a
-hostile process that calls `next` first takes such a value, and the plan cannot
-issue it again. It cannot choose
+earlier than the coordinator intended, or aborting the session. It cannot choose
 a card, change a reviewed line, add arguments, reuse a nonce, run past the TTL or
 survive a reboot. The trusted base is the root-owned runner, plan, review copies,
 `/usr/bin/python3`, `/usr/bin/bash` and sudo itself. The install card verifies
@@ -348,168 +326,3 @@ the custody of all of them before it publishes.
 - Host state left by an aborted or expired card is recovered only by the named
   Path A recovery card, never through this grant. The per-card table is in the
   [runbook](../sentinel-step6-runbook.md#mid-segment-expiry-recovery).
-
-## Amendment 2026-12-24: several grants instead of one (proposed)
-
-Status: **PROPOSED, needs the owner's decision.** Nothing in this section is approved,
-merged into the operation or deployed. Until the owner decides, the amendment of
-2026-12-21 above stands as written. Everything here is **unverified on real hardware**.
-
-### Proposed decision
-
-**PROPOSED, needs the owner's decision.** Session 2 uses several grants, one after the
-other, instead of one grant for `S6-05` through `S6-14-restore-timer`. Each grant has its
-own fixed card list, its own reviewed plan, its own install card and its own Path A
-approval. Between two grants nothing is granted, and people review what the first one
-printed before the next is approved. The implementation knows two grants:
-
-| Grant | Cards | What it does |
-| --- | --- | --- |
-| `G1` | `S6-05`, `S6-06`, `S6-07`, `S6-08` | Installs on disk and measures. Starts and enables no Arxcovo service |
-| `G2` | `S6-08-handover`, `S6-09`, `S6-10`, `S6-10-n1`, `S6-10-close`, `S6-14-restore-timer` | Compares the measured values, tests the closed state, stops everything again |
-
-No card in either grant signs an activation or installs the shipping record. A further
-grant needs its own reviewed change to the table and its own decision here.
-
-If accepted, this section replaces owner constraint 1 (Scope) of the 2026-12-21
-amendment, and the allowlisted issuance assignments and the continuation rule in its
-Mechanism. The other constraints stay: at most 4 hours, one boot, two pinned commands,
-recovery cards outside every grant, fail closed, full audit.
-
-### Proposed changes to the mechanism
-
-**PROPOSED, needs the owner's decision.**
-
-- **Fixed values.** Only a card's nonce, the boot ID and the issue time may differ between
-  the reviewed and the issued card. Every other value, the audit note included, is fixed
-  in the reviewed text or the plan.
-- **Inputs.** The approved install card copies every plan input into root custody and
-  checks the copy against the plan. Plan cards read only those copies.
-- **Text checks are not a security boundary.** The renderer, and the runner again before
-  each start, refuse a card whose text names a relative path, a path the owner login can
-  write, an undeclared input, the shipping record or `sign-activation`. This finds
-  mistakes. It does not stop an author who hides a path, for example by building it at run
-  time. The boundary is that each card is reviewed, pinned by its SHA-256 and approved, and
-  that its inputs are root-owned copies.
-- **One rule for `next`.** It either runs exactly the reviewed card or removes the grant. A
-  damaged or missing state, a lock that cannot be opened, an ended plan and any unexpected
-  error all remove it. The card is on record before it starts. If `next` itself is killed,
-  the following `next`, `revoke`, the timer or the boot cleanup settles what it left. The one
-  answer that keeps the grant without running a card is `runner_busy`: another `next` or
-  `revoke` holds the lock and is bound by the same rule.
-- **One rule for the cleanup.** While a card may still run that nobody has settled, only the
-  grant goes. The record, the runner, the timer and the boot cleanup stay, the result is
-  "incomplete", and the timer's service starts at once and tries again until the card is
-  settled. A card is settled when it has ended or was stopped at its own limit; one that
-  cannot be looked at, or a record that cannot be read, counts as a card that may run. The
-  fallback revoke card follows the same rule. A card whose process ID was not recorded is
-  recognized only as root's own bash, never by its arguments alone, which any login can copy.
-- **First revoke, then speak.** Nothing is written to the caller before the grant is settled
-  and the lock is free, and each write has a time limit.
-- **A failed install.** Once the install card has published the drop-in, a card may have
-  run. If the install card then fails or a signal ends it, it writes the expiry marker,
-  removes the drop-in and deletes no state, log, timer or boot cleanup. The timer's service settles a running card.
-- **The one owner file still read** after the install is the issued card, compared with
-  the review copy. It is opened without following links or blocking and must be one
-  regular file with one link and at most 1 MiB.
-- **Two clocks.** The wrapper, the runner and the install card confirm the boot and then
-  check both the wall clock and the time since boot. The 4-hour limits are constants.
-- **Deadlines in a card.** The runner sees a deadline only as a line `NAME=seconds` whose
-  name says so, such as `PREPARATION_LIFETIME_SECONDS=7200`. It starts a card only if that
-  deadline, set as late as the card's limit allows, still ends within the grant. The first
-  card already needs the time for every later one, so a lack of time shows before `G2` hands
-  over the test directory. A `G2` plan whose `S6-10` has no such line is refused before the
-  approval. **The runner does not see** a deadline that is computed or that stands in an
-  input, such as `deadline_utc_ms` in the preparation file. `S6-10` itself must refuse a file
-  whose deadline is later than its own line allows, and its review must check that it does.
-- **What the login may do without a password.** Before it publishes, the install card
-  requires that the login has no passwordless sudo rule except, at most, the one for
-  `arxd service status`. Afterwards it requires exactly those rules plus the two of the grant,
-  compared as whole lines, and that no later rule overrides the two. A general rule that asks
-  for the password may exist; Path A needs one.
-- **Revocation.** `revoke` writes the marker and removes the drop-in in the wrapper,
-  before the runner starts.
-- **Continuation.** `G1` can continue after a stop. `G2` cannot; it is repeated from its
-  first card, which measures again.
-- **Approval text.** The text and the counts the owner sees are generated from the plan
-  and the card table.
-
-### What a hostile program under the owner login can still do
-
-**PROPOSED, needs the owner's decision.** This belongs to the approval. Such a program can:
-
-- start the next card earlier than intended, take that card's output, or end the grant;
-- write the issued card and choose its nonce and, within the allowed window, its issue
-  time;
-- write wherever the owner login can, including the test directory once `G2` has handed
-  it over, and so make a later card refuse;
-- **falsify what reviewers read.** Every card output passes through the owner login on its
-  way to the reviewers. The digest in the output frame finds damage, not an attacker. A
-  falsified report can make a failed test look passed and so mislead reviewers and the
-  owner into approving a later grant. `G2` measures the host record values again as root
-  and compares them with the approved ones. A test result has no such second check.
-
-It cannot make a card of the grant run with a value nobody approved: the runner starts
-only the text pinned in the approved plan, apart from the three open values, and the
-inputs in root custody are the ones pinned there. This holds for values fixed in the card
-or the plan. It says nothing about whether the approved text is right, and a card that
-reads host state sees whatever that state is.
-
-### Taking the test directory back
-
-**PROPOSED, needs the owner's decision.** `G2` hands `/srv/test` to the owner login, and
-`S6-10-close` takes it back. It does not change the owner in place: a process that already
-has the directory open would keep its access. One shared block, `detach_test_volume`, does
-it after the card has stopped everything, the writer socket and slice included:
-
-1. It reads the mount table and requires the mount IDs, device and file system type that
-   `G1` measured, and the UUID on the device. A mount on top of the directory, inside it, or
-   of the same device elsewhere refuses. The owner login can make such a mount through FUSE.
-2. It unmounts the quota view and then the volume, without force, without a lazy unmount
-   and without following a link. It looks at the mount table again before each attempt and
-   gives a short-lived user 10 seconds. If the volume is still busy then, the card stops.
-3. It opens the loop device exclusively. That fails while the file system is alive
-   anywhere, also as a private copy in another mount namespace or behind an open file,
-   where step 2 sees nothing.
-4. In a mount namespace of its own, it mounts the volume below a root-only directory with
-   `nosuid`, `nodev` and `noexec`, makes the volume's top directory root-only, and compares
-   the expected directories: inode, owner, mode, no content, no access list or attribute. It
-   reports anything else without opening it and deletes nothing.
-5. It unmounts the volume and repeats step 3. The loop devices, the golden volume and the
-   network namespace stay as they were.
-
-**The end states.** This table is the only definition. `pass` always means audited and clean.
-A volume that was never audited, or that has findings, is never reported as `pass`.
-
-| State of the test volume | Which card ends it | What that card may claim |
-| --- | --- | --- |
-| Attached | `S6-10-close`; after a failure `S6-10-stop-recovery` | `pass … volume=detached audit=clean`, or one of the states below |
-| Detached and clean | None needed. `S6-05-reattach`, when a later step needs the volume | That it audited the volume again, clean, before it mounted anything |
-| Detached with findings: root-only, the content is not as expected | `S6-10-close` fails here. `S6-10-stop-recovery` finishes the stop, each time it runs | `done … audit=findings:N` and each finding; never `pass` |
-| Not attached, after a reboot: on disk the directory may still belong to the owner login | `S6-10-stop-recovery` finishes the stop. `S6-05-reattach` ends the state | Recovery: `done … volume=not_attached audit=none`, so nothing was checked. Re-attach: its own audit |
-| Busy: something still uses the volume | End the process, then `S6-10-stop-recovery` | Nothing: the block refuses and forces nothing |
-| Unknown: an unexpected mount, another device or mount ID, any other refusal | A person finds the cause, then `S6-10-stop-recovery`, with new fixed values if a mount ID changed | Nothing: the block refuses |
-
-- **`S6-05-reattach` audits first.** It attaches the loop device, runs the same block, which
-  takes the top directory back and audits it privately, and only then mounts the volume on
-  the host. With findings or without an audit it stops before that mount.
-- **Findings do not go away by themselves.** `S6-05-reattach` refuses until they are
-  resolved: by `S6-05-rollback` and a new `G1`, or by a reviewed card of its own. No prepared
-  card deletes or accepts one.
-- **Busy and unknown are holds.** The grant has ended and nothing of ours runs, but the owner
-  login may still be able to write to the volume. A hostile program can keep up a hold for as
-  long as it runs, or until a reboot, which leads to "not attached". A volume that was
-  detached but not yet audited is audited by the next run of the block.
-- **The disk cleanup timer stays held** after a failed `G2`, because `S6-14-restore-timer` did
-  not run. `S6-14-restore-timer-prestage` restores it.
-
-**After `G2` the test volume and its quota view are detached.** Mount IDs change when they
-are mounted again. So a later grant that pins them needs `S6-05-reattach`, with its own
-approval, before that grant's plan is reviewed: one more approval than the options memo
-counts.
-
-The block may name the directory only because the schema pins the block's SHA-256 and the
-cards that may carry it: `S6-10-close`, `S6-10-stop-recovery` and `S6-05-reattach`. The runner
-checks this again for `S6-10-close`. A CI job runs the block with real mounts on a disposable
-Ubuntu machine, including a hidden copy and a simulated reboot. That is not the target
-system: it stays **unverified on real hardware**.

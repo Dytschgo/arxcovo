@@ -3,13 +3,11 @@
 **Unverified on real hardware.** Nothing here has run on Sentinel. The tests use
 fakes, temporary trees and an unprivileged test build of the wrapper.
 
-**Proposed, not approved.** This version splits Step 6 Session 2 into several grants.
-That needs the owner's decision
-([ADR 0093, proposed amendment of 2026-12-24](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one-proposed)).
-Do not build or install it before then. The approved design is one grant for
-`S6-05` to `S6-14-restore-timer`
-([amendment of 2026-12-21](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-21-session-2-single-approval-runner));
-this version can no longer build that one.
+**The design is accepted, no card is approved.** On 2026-12-24 Dylan accepted several grants
+instead of one for the smaller first session: `G1` and `G2` below. The rule text is the
+ADR 0093 amendment of 2026-12-24 in [PR #1128](https://github.com/Dytschgo/arxcovo/pull/1128).
+Each grant needs Dylan's own typed approval, and a later grant its own decision. This
+version can no longer build the single grant of 2026-12-21.
 
 Session 1 and every recovery card stay per-card Path A. The workflow is in the
 [Step 6 runbook](../../docs/sentinel-step6-runbook.md#session-2-single-approval-workflow).
@@ -46,14 +44,15 @@ change.
 | `G2`, closed-state test | `S6-08-handover`, `S6-09`, `S6-10`, `S6-10-n1`, `S6-10-close`, `S6-14-restore-timer` | No: the rest would skip the card that measures again |
 
 The table also fixes each card's recovery card. `S6-08-handover`, `S6-10-n1`,
-`S6-10-close`, `S6-05-rollback`, `S6-06-rollback` and `S6-05-reattach` are proposed
-names for cards that do not exist yet.
+`S6-10-close`, `S6-05-rollback`, `S6-06-rollback` and `S6-05-reattach` are the
+planned names of cards that do not exist yet.
 
 **The test directory.** `S6-08-handover` gives `/srv/test` to the owner login. From then on
 no card may name it, or its second name `/srv/quota-view`, outside the shared block
 `detach_test_volume`, whose digest `plan_schema.py` pins. The states that block can leave, the
 card that ends each and what it may claim are in one table in the
-[proposed amendment](../../docs/adr/0093-sentinel-scoped-passwordless-sudo.md#taking-the-test-directory-back).
+ADR 0093 amendment of 2026-12-24, "Taking the test directory back"
+([PR #1128](https://github.com/Dytschgo/arxcovo/pull/1128)).
 `S6-10-close` and `S6-05-reattach` call the block with `strict`, `S6-10-stop-recovery` with
 `report`. A recovery card holds fixed mount IDs too: after an ID has changed it needs new
 values. After a reboot, run `S6-05-reattach` before a `G1` plan that continues.
