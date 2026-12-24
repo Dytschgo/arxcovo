@@ -301,13 +301,13 @@ def test_grant(work):
         out = verb("next")
         check(f"\nrun {card}\n" in out and f"session2-output-end card={card} " in out, card, out)
         check(SUDOERS.exists() == (number < len(grant.cards)), f"drop-in after {card}")
-    check(state()["status"] == "complete", "status", audit())
+    check(state()["revoked_event"] == "complete", "the last event", audit())
     grant.gone("whole grant")
     print("pass grant: installed, four cards run through sudo, grant removed after the last")
 
     grant = Grant(work, "refused")
     grant.install()
-    out = verb("next", code=runner.EXIT_REFUSED)  # no card was issued
+    verb("next", code=runner.EXIT_REFUSED)  # no card was issued
     grant.gone("refused card")
     print("pass grant: a missing issued card removes the grant")
 
@@ -345,14 +345,14 @@ def test_grant(work):
     log.seek(0)
     text = log.read()
     check("session2_grant=install_interrupted_after_publish" in text, "install output", text)
-    code = card.wait(60)
+    check(card.wait(60) == runner.EXIT_EXPIRED, "next, whose grant went meanwhile", audit())
     until(lambda: not RUNNER.parent.exists(), "cleanup by the timer's service")
     run("systemctl", "is-active", "--wait", runner.TIMER_SERVICE, code=None)
     check(ENDED.exists() and '"S6-05"' in audit(), "the card ran to its end", audit())
     check(any((STATE / "output").iterdir()), "card log")
     grant.gone("race")
-    print(f"pass grant: install killed after publication with a card running: grant gone at once, "
-          f"card finished (next gave {code}), evidence kept")
+    print("pass grant: install killed after publication with a card running: grant gone at once, "
+          "card finished, evidence kept")
 
     grant = Grant(work, "fallback")
     grant.install()
