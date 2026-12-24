@@ -847,7 +847,7 @@ class RunAndCleanup(unittest.TestCase):
             self.assertRaises(F.Refused, fence.run, {'h': H, 'r0': R0}, {'s0_gate': 'not reached'}, records, None, F.Ledger())
             self.assertEqual(records, [])
         with mock.patch.multiple(fence, END=[time.monotonic() + 60]):
-            self.assertLessEqual(fence.left(300), 60)
+            self.assertLessEqual(fence.left(300), 60 + 1e-6)  # float rounding of a large monotonic clock
 
     def test_whole_download_and_exchange_are_bounded(self):
         slow = fake(read=lambda self, n: time.sleep(3) or b'')  # data keeps coming, so no single blocking read times out
