@@ -177,6 +177,10 @@ The deployed policy, runtime status and native Linux-hosts paths remain
 Status: Accepted by Dylan on 2026-12-21, relayed by oversight, for Step 6 Session 2
 only. The `service status` grant above is unchanged and remains a separate
 decision. Everything in this amendment is **unverified on real hardware**.
+The 2026-12-24 changes to the **Dropped caller** item and the **Threat model**
+below, which let `next` copy a card's log to its standard output after the card
+has exited, are proposed, not approved: they are the owner's decision and have
+not been made.
 
 ### Decision
 
@@ -257,11 +261,25 @@ interpreter line, executed by descriptor.
   successfully after the removal still counts as completed (`sudoers_d_status`
   `session2_grant_revoked`). Then it cleans up.
 - **Dropped caller.** `next` ignores `SIGHUP`, `SIGINT` and `SIGTERM` while a
-  card runs, and the card's output goes to a root-only log under the state
-  directory, never to the caller's terminal. If `next` dies anyway, the next
+  card runs. While it runs, the card's output goes to a root-only log under the
+  state directory, never directly to the caller's terminal; after the card has
+  exited, `next` copies that log, capped at 1 MiB, to its own standard output.
+  (This copy is proposed, not approved.) A dropped caller has two phases.
+  *While the card runs:* if `next` dies anyway, the next
   `next`, the timer or `revoke` finds the stale in-flight record, removes the
   grant, lets the card run to its limit, stops its verified group, records
   `aborted_mid_card` with the failed and recovery cards, and revokes.
+  *During the copy:* the copy starts only after `next` has finished with the
+  card and released the lock, and it changes nothing `next` recorded. It is not
+  evidence of the outcome (`result` in the frame is only the exit code `next` is
+  about to return). The root-only `state.json` and `audit.jsonl` are the record,
+  as far as they could be written. The exit status and the `cards.log` line are
+  advisory: neither alone shows that the grant was removed. If `next` dies or its
+  reader closes or stalls during the copy, the output is lost to the caller and
+  stays in the root-only log; a one-use value lost this way cannot be produced
+  again in this plan, so stop with `revoke` and recover through Path A. A
+  hand-off value is usable only when `card_output.py` accepts the copy and exits
+  `0`.
 - **Continuation.** After a stop, a new plan may carry a validated
   `continuation` block: the earlier plan's digest, its audit digest, its full
   card list and the completed cards, which must be an exact prefix of it. The
@@ -303,7 +321,11 @@ The grant belongs to the login, as with the status grant, so any process under
 that login can call `next` or `revoke`. `revoke` only removes access. `next` can
 only run the next reviewed card, after that card's own non-root `--check`. The
 worst case for a hostile process under the login is starting the next card
-earlier than the coordinator intended, or aborting the session. It cannot choose
+earlier than the coordinator intended, or aborting the session. With the proposed,
+not approved output copy, the process that calls `next` also receives that card's
+output, up to 1 MiB, which can hold host data and signed one-use envelopes; a
+hostile process that calls `next` first takes such a value, and the plan cannot
+issue it again. It cannot choose
 a card, change a reviewed line, add arguments, reuse a nonce, run past the TTL or
 survive a reboot. The trusted base is the root-owned runner, plan, review copies,
 `/usr/bin/python3`, `/usr/bin/bash` and sudo itself. The install card verifies
