@@ -170,6 +170,7 @@ fn a_helper_lost_during_the_joined_probe_leaves_no_receipt_and_keeps_the_charge(
     );
     let kept = rows(&seen.store.unwrap())?;
     assert_eq!(kept, [0, 1, 1, 1, seen.base[4] + 8192]);
-    assert!(seen.ended.unwrap().recv_timeout(STARTUP_TIMEOUT)?.is_err());
+    // The custody retires the lost writer and stays up, without one, until the service ends.
+    seen.ended.unwrap().recv_timeout(STARTUP_TIMEOUT)??;
     Ok(())
 }
