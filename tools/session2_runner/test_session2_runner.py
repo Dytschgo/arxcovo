@@ -323,11 +323,11 @@ class FakeOps:
     def killpg(self, pgid, sig):
         self.signals.append((pgid, sig, self.mono))
         handle = self.handles.get(pgid)
-        if handle and not (handle.ignore_kill if sig == KILL else handle.ignore_term):
+        if handle and not handle.reaped and not (handle.ignore_kill if sig == KILL else handle.ignore_term):
             handle.killed = sig
         for worker in handle.workers if handle else ():
             if sig == KILL:
-                worker.killed = True
+                worker.killed = not handle.ignore_kill
             elif worker.term_at is None:
                 worker.term_at = self.mono
 
@@ -681,9 +681,9 @@ class FakeRunnerTests(unittest.TestCase):
         for verb, event in verbs:
             with self.subTest(verb=verb):
                 self.setUp()
-                self.ops.state_dir_absent = True
+                self.ops.state_dir_absent, self.ops.state_bytes = True, None
                 self.assertEqual(getattr(self.runner, f"cmd_{verb}")(), runner.EXIT_OK)
-                self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+                self.assertFalse(self.artifacts & self.ops.paths, "no card was ever started")
                 last = self.audit()[-1]
                 self.assertEqual((last["event"], last["marker_error"], last["revocation"]),
                                  (event, None, "complete"))
@@ -1148,6 +1148,37 @@ class FakeRunnerTests(unittest.TestCase):
         (_, sig1, t1), (_, sig2, t2) = self.ops.signals
         self.assertEqual((sig1, sig2), (TERM, KILL))
         self.assertGreaterEqual(t2 - t1, runner.KILL_GRACE_SECONDS)
+
+    def test_a_timeout_ends_only_when_the_whole_group_is_gone(self):
+        """The leader ends at SIGTERM; its child cannot be killed, e.g. stuck in the kernel."""
+        self.set_runtime(0, 5)
+        self.ops.behaviors["S6-05"] = {"runtime": None, "workers": (None,), "ignore_kill": True}
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_REVOKE_INCOMPLETE)
+        self.assert_kept_for_the_card("in_flight")
+        self.assertEqual(self.audit()[-1]["settle_error"], "card_survives_kill")
+        handle = self.ops.handles[max(self.ops.handles)]
+        handle.ignore_kill = False
+        self.assertEqual(self.runner.cmd_timer_expire(), runner.EXIT_OK)
+        self.assertFalse(handle.workers[0].alive())
+
+    def test_a_leader_that_ends_past_the_limit_leaves_no_child_running(self):
+        self.set_runtime(0, 5)
+        self.ops.behaviors["S6-05"] = {"runtime": 5.01, "rc": 1, "workers": (None,)}
+        failed = self.assert_aborted(runner.EXIT_TIMEOUT, "aborted_mid_card", ("S6-05",))
+        self.assertEqual((failed["exit_code"], [s[1] for s in self.ops.signals]), (1, [TERM, KILL]))
+        self.assertFalse(self.ops.handles[max(self.ops.handles)].workers[0].alive())
+
+    def test_a_card_that_fails_before_its_limit_leaves_no_child_running(self):
+        self.ops.behaviors["S6-05"] = {"rc": 3, "workers": (None,)}
+        failed = self.assert_aborted(runner.EXIT_CARD_FAILED, spawned=("S6-05",))
+        self.assertEqual((failed["exit_code"], [s[1] for s in self.ops.signals]), (3, [TERM, KILL]))
+        self.assertFalse(self.ops.handles[max(self.ops.handles)].workers[0].alive())
+
+    def test_a_card_that_succeeds_as_its_limit_passes_is_completed(self):
+        self.set_runtime(0, 5)
+        self.ops.behaviors["S6-05"] = {"runtime": 5.01}
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
+        self.assertEqual((self.state()["next_index"], self.ops.signals), (1, []))
 
     def test_grace_ends_without_sigkill_when_the_last_worker_exits(self):
         self.set_runtime(0, 5)
@@ -1719,6 +1750,19 @@ class FakeRunnerTests(unittest.TestCase):
                 self.assert_revoked("aborted_mid_card")
                 self.assertEqual(self.state()["status"], "aborted_mid_card")
 
+    def test_a_revocation_that_fails_itself_hands_over_to_the_timer_service(self):
+        def fault():
+            raise OSError(errno.EMFILE, "injected")
+        for verb in ("next", "revoke", "timer_expire", "boot_cleanup"):
+            with self.subTest(verb=verb):
+                self.setUp()
+                self.ops.visudo_check, self.ops.check = fault, (1, b"pass a\n")
+                self.assertEqual(getattr(self.runner, f"cmd_{verb}")(), runner.EXIT_REVOKE_INCOMPLETE)
+                self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+                self.assertEqual(self.audit()[-1]["event"], "revoke_failed")
+                self.assertEqual(self.ops.systemctl_calls,
+                                 [("start", "--no-block", runner.TIMER_SERVICE)])
+
     def test_a_card_that_survives_the_kill_or_a_damaged_record_is_not_settled(self):
         for name in ("survivor", "record"):
             with self.subTest(name=name):
@@ -1733,6 +1777,28 @@ class FakeRunnerTests(unittest.TestCase):
                 self.assert_kept_for_the_card("in_flight")
                 self.assertEqual(self.audit()[-1]["settle_error"], {
                     "survivor": "card_survives_kill", "record": "in_flight_record"}[name])
+
+    def test_the_runner_stays_until_no_card_can_run(self):
+        """The next install archives any record, readable or not. It relies on this alone:
+        the runner's directory is gone only when no card can run any more."""
+        for alive in (True, False):
+            for damage in (False, True):
+                for verb in ("next", "revoke", "timer_expire", "boot_cleanup"):
+                    with self.subTest(alive=alive, damage=damage, verb=verb):
+                        self.setUp()
+                        handle = self.start_in_flight(700, {
+                            "runtime": None if alive else 0, "ignore_term": True, "ignore_kill": True})
+                        if damage:
+                            self.ops.state_bytes = b"{"
+                        if verb == "boot_cleanup":  # the kernel took the card with it
+                            self.ops.handles.clear()
+                        getattr(self.runner, f"cmd_{verb}")()
+                        known_dead = verb == "boot_cleanup" or not (alive or damage)
+                        self.assertEqual(handle.alive(), alive)
+                        self.assertEqual(self.runner.libexec_dir in self.ops.paths, not known_dead)
+                        self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
+                        if damage:
+                            self.assertEqual(self.ops.state_bytes, b"{", "the record is evidence")
 
     def test_a_card_in_flight_is_settled_whatever_the_status_says(self):
         for status in runner.STATUSES:

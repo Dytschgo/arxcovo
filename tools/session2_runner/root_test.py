@@ -334,6 +334,42 @@ def refuses(grant, name, why):
     return out
 
 
+def abandon(work, name):
+    """A grant whose `next` was killed while its card runs, and whose record is damaged, so
+    nobody can tell whether a card runs. systemd now waits to start the timer's service again."""
+    grant = Grant(work, name, first=SLOW)
+    grant.install()
+    grant.issue("S6-05")
+    STARTED.unlink(missing_ok=True), ENDED.unlink(missing_ok=True)
+    card = subprocess.Popen(as_owner("--", str(RUNNER), "next"), stdout=subprocess.DEVNULL)
+    until(STARTED.exists, "card")
+    run("systemd-run", "--wait", "--quiet", "/usr/bin/true")  # pulls in local-fs.target
+    check(SUDOERS.exists() and RUNNER.exists(), "the boot cleanup ran without a reboot")
+    run("pkill", "-KILL", "-u", "root", "-f", "/proc/self/fd/[0-9]+ next$")
+    check(card.wait(60) != 0, "next was killed")
+    record = (STATE / "state.json").read_bytes()
+    (STATE / "state.json").write_bytes(b"{")
+    verb("revoke", code=runner.EXIT_REVOKE_INCOMPLETE)
+    units = [Path("/run/systemd/system") / runner.TIMER_SERVICE,
+             Path("/etc/systemd/system") / runner.BOOT_UNIT]
+    check(not SUDOERS.exists() and all(p.exists() for p in (RUNNER, *units)), "only the grant goes")
+    check('"unsettled":"no_readable_record"' in audit() and not ENDED.exists(), "record", audit())
+    refuses(Grant(work, name + "-next"), "an install while a card may run", f"absent:{RUNNER.parent}")
+    until(waiting, "a second try by systemd")
+    return grant, record
+
+
+def waiting():
+    return run("systemctl", "show", "-P", "SubState", runner.TIMER_SERVICE).strip() == "auto-restart"
+
+
+def timer_start():
+    """When the timer became active, 0 if it is not."""
+    if run("systemctl", "is-active", runner.TIMER_UNIT, code=None).strip() != "active":
+        return "0"
+    return run("systemctl", "show", "-P", "ActiveEnterTimestampMonotonic", runner.TIMER_UNIT).strip()
+
+
 def test_grant(work):
     # What the target system has and this runner lacks: merged /usr/sbin and plain modes.
     for tool in ("visudo", "runuser"):
@@ -377,9 +413,10 @@ def test_grant(work):
     status = f"(root:root) CWD=/ NOPASSWD: NOSETENV: sha256:{'d4' * 32} {render.ARXD_STATUS_COMMAND}"
     more = Path("/etc/sudoers.d/20-arx-root-test")
     grant = Grant(work, "rules")
-    for rule in ("ALL=(root) NOPASSWD: /usr/bin/id",
-                 f"ALL={status.replace('sha256', '/usr/bin/id, sha256')}"):
-        more.write_text(f"{LOGIN} {rule}\n")
+    for rule in (f"{LOGIN} ALL=(root) NOPASSWD: /usr/bin/id",
+                 f"{LOGIN} ALL={status.replace('sha256', '/usr/bin/id, sha256')}",
+                 "Defaults!/usr/bin/id !authenticate", "Defaults>root !authenticate"):
+        more.write_text(f"{rule}\n")
         more.chmod(0o440)
         refuses(grant, rule, "baseline_passwordless_route")
         check(not RUNNER.parent.exists() and not SUDOERS.exists(), "a refused install left something")
@@ -392,7 +429,8 @@ def test_grant(work):
     late.rename(general)
     more.write_text(f"{LOGIN} ALL={status}\n")  # stays for the scenarios below
     more.chmod(0o440)
-    print("pass grant: another passwordless rule and a later password rule refuse the install")
+    print("pass grant: another passwordless rule, a default that lifts the password for a command or "
+          "a target user, and a later password rule refuse the install")
 
     grant = Grant(work, "pipes")
     grant.install()
@@ -436,23 +474,7 @@ def test_grant(work):
     print("pass grant: install killed after publication with a card running: grant gone at once, "
           "card finished, evidence kept")
 
-    grant = Grant(work, "abandoned", first=SLOW)
-    grant.install()
-    grant.issue("S6-05")
-    STARTED.unlink(), ENDED.unlink()
-    card = subprocess.Popen(as_owner("--", str(RUNNER), "next"), stdout=subprocess.DEVNULL)
-    until(STARTED.exists, "card")
-    run("pkill", "-KILL", "-u", "root", "-f", "/proc/self/fd/[0-9]+ next$")
-    check(card.wait(60) != 0, "next was killed")
-    record = (STATE / "state.json").read_bytes()
-    (STATE / "state.json").write_bytes(b"{")  # nobody can tell now whether a card runs
-    verb("revoke", code=runner.EXIT_REVOKE_INCOMPLETE)
-    units = [Path("/run/systemd/system") / runner.TIMER_SERVICE,
-             Path("/etc/systemd/system") / runner.BOOT_UNIT]
-    check(not SUDOERS.exists() and all(p.exists() for p in (RUNNER, *units)), "only the grant goes")
-    check('"unsettled":"no_readable_record"' in audit() and not ENDED.exists(), "record", audit())
-    until(lambda: run("systemctl", "show", "-P", "SubState", runner.TIMER_SERVICE).strip()
-          == "auto-restart", "a second try by systemd")
+    grant, record = abandon(work, "abandoned")
     (STATE / "state.json").write_bytes(record)
     until(lambda: not RUNNER.parent.exists(), "cleanup by the second try", 120)
     check(ENDED.exists() and '"event":"aborted_mid_card"' in audit(), "the card was settled", audit())
@@ -466,6 +488,41 @@ def test_grant(work):
     check(out.rstrip().endswith("session2_grant=revoked"), "fallback card", out)
     grant.gone("fallback card")
     print("pass grant: the fallback revoke card")
+
+    # systemd forgets a waiting try when the fallback card has removed the unit and reloads. The
+    # try lives on only if that reload fails, and the timer only if its stop fails too, so this
+    # fallback card has neither.
+    grant, record = abandon(work, "waiting")
+    second_try = time.monotonic() + 60  # RestartSec
+    until(ENDED.exists, "end of the card")
+    (STATE / "state.json").write_text(json.dumps(dict(json.loads(record), in_flight=None),
+                                                 separators=(",", ":")))
+    text = (grant.out / "S6-session2-grant-revoke.sh").read_text()
+    for line in ("  step systemctl daemon-reload\n",
+                 f"  systemctl stop -- {runner.TIMER_UNIT} >/dev/null 2>&1 || true\n"):
+        check(text.count(line) == 1, "a line of the fallback card", line)
+        text = text.replace(line, "")
+    out = run("bash", "-s", input=text)
+    check(out.rstrip().endswith("session2_grant=revoked"), "fallback card without a reload", out)
+    check(not RUNNER.parent.exists() and not SUDOERS.exists(), "it left something", out)
+    check(waiting(), "systemd no longer waits: this proves nothing about the next grant")
+    old_timer = timer_start()
+    check(old_timer != "0", "the old timer is gone: this proves nothing about the next grant")
+    (STATE / "state.json").write_bytes(b"{")  # and the record left behind is damaged
+    grant = Grant(work, "after")
+    grant.install()
+    kept = [path.read_bytes() for path in Path(f"{STATE}-archive").glob("*/state/state.json")]
+    check(b"{" in kept, "the damaged record is in the archive")
+    check(timer_start() not in ("0", old_timer), "the old timer still runs for the new grant")
+    time.sleep(max(0, second_try + 20 - time.monotonic()))
+    check(SUDOERS.exists() and not (STATE / "expired").exists(),
+          "the old service's next try ended the new grant", audit())
+    grant.issue("S6-05")
+    verb("next")
+    verb("revoke")
+    grant.gone("the grant after a damaged record")
+    print("pass grant: a damaged record is archived, and neither the old timer nor the old "
+          "service's pending try touches the new grant")
 
 
 if __name__ == "__main__":

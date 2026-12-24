@@ -229,6 +229,18 @@ def terminate_verified_group(ops, inflight):
     return "terminated"
 
 
+def stop_card(ops, inflight):
+    """terminate_verified_group, and return its answer only when nothing of the group is left
+    running; whatever cannot be read or does not die raises."""
+    result = terminate_verified_group(ops, inflight)
+    end = ops.monotonic() + KILL_GRACE_SECONDS
+    while group_status(ops, inflight)[1]:
+        if ops.monotonic() > end:
+            raise Refusal(EXIT_REVOKE_INCOMPLETE, "card_survives_kill")
+        ops.sleep(0.2)
+    return result
+
+
 def end_card(ops, inflight):
     """Wait for the recorded card, stop its group once it is past its own limit, and
     return how it ended. It returns only when nothing of the card is left running;
@@ -247,13 +259,7 @@ def end_card(ops, inflight):
         ops.sleep(1)
     else:
         return "already_exited"
-    result = terminate_verified_group(ops, inflight)
-    end = ops.monotonic() + KILL_GRACE_SECONDS
-    while group_status(ops, inflight)[1]:
-        if ops.monotonic() > end:
-            raise Refusal(EXIT_REVOKE_INCOMPLETE, "card_survives_kill")
-        ops.sleep(0.2)
-    return result
+    return stop_card(ops, inflight)
 
 
 def stuff_lines(data):
@@ -1035,7 +1041,6 @@ class Runner:
         self._ran_card = None  # (handle, card id, log path) of the card this `next` launched
         self._state = None  # what this `next` loaded and changed, for `_next_failed`
         self._launching = None  # the card, once `next` is at or past its spawn
-        self._unspawned = False  # the in_flight record is this `next`'s own, before its spawn
 
     # state and logs
     def load_state(self):
@@ -1284,7 +1289,6 @@ class Runner:
         the next `next`, the timer or the boot cleanup settles what it left."""
         ops, lock, code = self.ops, None, None
         self._ran_card, self._state, self._launching = None, None, None
-        self._unspawned = False
         try:
             ops.shield_signals()
             lock = ops.try_lock(self.lock_path)
@@ -1330,10 +1334,7 @@ class Runner:
                              recovery_card=self._launching.recovery_card)
                 code = EXIT_REVOKE_INCOMPLETE  # unless in_flight says the card is not settled
             stale = state is not None and state["in_flight"] is not None
-            if stale and self._unspawned:  # its own record, and nothing was launched
-                extra["refused_card"] = state["in_flight"]["card_id"]
-                state["in_flight"], state["status"] = None, "aborted"
-            elif stale:
+            if stale:
                 code = EXIT_CARD_FAILED if self._launching else EXIT_REFUSED
                 settled = self.settle_stale_in_flight(state, "next_error")
                 marker_err = marker_err or settled["marker_error"]
@@ -1492,7 +1493,6 @@ class Runner:
                     "max_runtime_seconds": card.max_runtime_seconds,
                     "recovery_card": card.recovery_card}
         state["used_nonces"].append(nonce)
-        self._unspawned = True
         state["in_flight"] = inflight
         try:
             self.save_state(state)
@@ -1509,7 +1509,7 @@ class Runner:
             return self._refuse_late(state, card, copy, late)
         started_utc = launch_utc  # the exact value the deadline check accepted
         log_path = f"{self.output_dir}/{card.id}.{nonce[:16]}.log"
-        self._launching, self._unspawned = card, False
+        self._launching = card
         try:
             handle = ops.spawn_card(copy, log_path)
         except (Refusal, OSError) as exc:
@@ -1529,20 +1529,17 @@ class Runner:
             _say(f"persistence_failed event=in_flight failed_card={card.id} "
                  f"recovery_card={card.recovery_card} persistence_error={inflight_error}")
 
-        timed_out = False
         while True:
             rc = handle.poll()
             elapsed = ops.monotonic() - inflight["started_monotonic_s"]
-            if rc is not None:
-                timed_out = rc != 0 and elapsed > card.max_runtime_seconds
-                break
-            if elapsed > card.max_runtime_seconds:
-                if terminate_verified_group(ops, inflight) == "gone" and handle.poll() is None:
-                    ops.killpg(handle.pid, SIGKILL)  # our own unreaped child
-                rc = handle.wait()
-                timed_out = True
+            if rc is not None or elapsed > card.max_runtime_seconds:
                 break
             ops.sleep(POLL_SECONDS)
+        timed_out = rc != 0 and elapsed > card.max_runtime_seconds
+        if rc != 0:  # past its limit or failed: nothing of the card may outlive the runner
+            if stop_card(ops, inflight) == "gone" and handle.poll() is None:
+                ops.killpg(handle.pid, SIGKILL)  # our own unreaped child
+            rc = handle.wait()
         sudoers_status = sudoers_delta(before, ops.sudoers_snapshot(self.sudoers_dir),
                                        os.path.basename(plan.sudoers_path), state["grant_sha256"],
                                        ops.marker_valid(self.marker_path))
