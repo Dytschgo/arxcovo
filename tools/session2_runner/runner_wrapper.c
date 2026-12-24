@@ -4,8 +4,10 @@
  * sudo executes this ELF by descriptor (fdexec=always) after matching its
  * sha256: pin, so no interpreter line is ever resolved by path. The wrapper:
  *   1. requires real and effective UID 0 and exactly one verb, "next" or "revoke";
- *   2. requires the pinned boot and an unexpired grant for "next" (on failure it
- *      writes the runner's revoke marker, unlinks the sudoers drop-in, then
+ *   2. for "revoke", writes the revoke marker and unlinks the sudoers drop-in at
+ *      once, before anything that could fail for lack of memory or space; for
+ *      "next", requires the pinned boot and then an unexpired grant on both the
+ *      wall clock and the monotonic clock (on failure it marks, unlinks and
  *      exits non-zero);
  *   3. opens the pinned Python runner and plan with O_NOFOLLOW, checks custody on
  *      the descriptors and compares their SHA-256 in constant time;
@@ -19,12 +21,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -171,11 +174,24 @@ static void sha256_final(sha256_ctx *ctx, uint8_t out[32])
 
 /* ---- helpers ---- */
 
+static void on_signal(int signum) { (void)signum; }
+
+/* All messages together wait at most about two seconds: a caller that does not
+ * read its pipe must not hold up the wrapper. The timer repeats, so one that
+ * fires just before write() starts cannot leave it waiting. */
 static void say(const char *msg)
 {
-    size_t len = strlen(msg);
-    ssize_t rc = write(STDERR_FILENO, msg, len);
-    (void)rc;
+    static int unread = 0;
+    const struct itimerval on = {{0, 100000}, {2, 0}}, off = {{0, 0}, {0, 0}};
+    struct sigaction action;
+    ssize_t rc;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_signal; /* no SA_RESTART: write() returns EINTR */
+    if (unread || sigaction(SIGALRM, &action, NULL) != 0 || setitimer(ITIMER_REAL, &on, NULL) != 0)
+        return;
+    rc = write(STDERR_FILENO, msg, strlen(msg));
+    unread = rc < 0 && errno == EINTR;
+    (void)setitimer(ITIMER_REAL, &off, NULL);
 }
 
 static int hex_nibble(char c)
@@ -220,11 +236,15 @@ static int equal32_ct(const uint8_t *a, const uint8_t *b)
 static int mark_revoked(void)
 {
     int dfd, fd, ok = 1;
+    struct stat st;
     dfd = open(STATE_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0)
         return errno == ENOENT;
-    fd = openat(dfd, MARKER_NAME, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC, 0600);
-    if (fd < 0 || fsync(fd) != 0)
+    fd = openat(dfd, MARKER_NAME,
+                O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0600);
+    /* what Runner.marker_valid accepts: an entry someone else left does not count */
+    if (fd < 0 || fsync(fd) != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || st.st_gid != getegid() || st.st_nlink != 1 || (st.st_mode & 07777) != 0600)
         ok = 0;
     if (fd >= 0)
         (void)close(fd);
@@ -234,15 +254,17 @@ static int mark_revoked(void)
     return ok;
 }
 
-/* Mark, then remove the sudoers drop-in. ENOENT counts as success. */
+/* Mark, then remove the sudoers drop-in, then speak. ENOENT counts as success. */
 static void revoke_grant(void)
 {
-    if (!mark_revoked())
+    int marked = mark_revoked();
+    int kept = unlink(SUDOERS_PATH) != 0 && errno != ENOENT;
+    if (!marked)
         say("session2-runner: could not write the revoke marker\n");
-    if (unlink(SUDOERS_PATH) != 0 && errno != ENOENT)
+    if (kept)
         say("session2-runner: could not unlink the sudoers drop-in\n");
     else
-        say("session2-runner: sudoers drop-in removed (fail closed)\n");
+        say("session2-runner: sudoers drop-in removed\n");
 }
 
 static void ensure_std_fds(void)
@@ -255,19 +277,6 @@ static void ensure_std_fds(void)
                 _exit(EXIT_EXEC);
         }
     }
-}
-
-static void close_other_fds(void)
-{
-    struct rlimit rl;
-    long limit = 1024;
-    long fd;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
-        limit = (long)rl.rlim_cur;
-    if (limit > 65536)
-        limit = 65536;
-    for (fd = 3; fd < limit; fd++)
-        (void)close((int)fd);
 }
 
 static int boot_matches(void)
@@ -287,12 +296,15 @@ static int boot_matches(void)
     return strcmp(buf, PINNED_BOOT_ID) == 0;
 }
 
+/* Both clocks: setting the wall clock back gains no time. The monotonic value
+ * means something only on the pinned boot, so call this after boot_matches(). */
 static int unexpired(void)
 {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+    struct timespec wall, boot;
+    if (clock_gettime(CLOCK_REALTIME, &wall) != 0 || clock_gettime(CLOCK_BOOTTIME, &boot) != 0)
         return 0;
-    return (long long)ts.tv_sec <= (long long)EXPIRES_UTC_EPOCH;
+    return (long long)wall.tv_sec <= (long long)EXPIRES_UTC_EPOCH &&
+           (long long)boot.tv_sec <= (long long)EXPIRES_BOOTTIME_S;
 }
 
 static uid_t expected_uid(void)
@@ -391,11 +403,17 @@ static int open_pinned(const char *path, const char *pinned_hex, long max_bytes)
 
 int main(int argc, char **argv)
 {
+    sigset_t none;
     char script[64], plan_env[64];
     char *child_argv[6];
     char *child_envp[4];
-    int revoke, py_fd, plan_fd;
+    int revoke, closed, py_fd, plan_fd;
 
+    (void)sigemptyset(&none); /* a caller's blocked SIGALRM would unbound say() */
+    (void)sigprocmask(SIG_SETMASK, &none, NULL);
+    /* a caller that closed its pipe must not end a revoke half-way; unlike
+     * SIG_IGN, a handler is reset by the exec */
+    (void)signal(SIGPIPE, on_signal);
 #if ARXCOVO_TEST_ALLOW_NONROOT
     say("ARXCOVO_TEST_ALLOW_NONROOT_ENABLED: test build, never install\n");
 #else
@@ -412,8 +430,15 @@ int main(int argc, char **argv)
     revoke = strcmp(argv[1], "revoke") == 0;
     umask(077);
     ensure_std_fds();
-    close_other_fds();
+    closed = close_range(3, ~0U, 0) == 0; /* the runner gets no descriptor of the caller */
+    if (revoke)
+        revoke_grant(); /* the runner repeats this, then cleans up and records it */
 
+    if (!closed) {
+        revoke_grant();
+        say("session2-runner: refuse close_range\n");
+        return EXIT_EXEC;
+    }
     if (!boot_matches() && !revoke) {
         revoke_grant();
         say("session2-runner: refuse wrong_boot\n");
