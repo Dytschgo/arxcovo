@@ -163,8 +163,9 @@ _RULE_COMMAND_RE = re.compile(
     r"(?: \^(?:\\.|[^\\$])*\$| (?!\^)(?:\\.|[^\\,])*)?(?:, (?=.)|$)", re.ASCII)
 # A safety net: no known rule may start one of these, whatever a plan says.
 _NEVER_KNOWN_RE = re.compile(
-    r"/usr/local/libexec/arxcovo.*|.*/(?:(?:(?:r?ba|da|z|k|t?c|fi)?sh|busybox|env|sudo|su|python|perl"
-    r"|ruby|lua|node|php|[gm]?awk)[0-9.]*)", re.ASCII)
+    r"/usr/local/libexec/arxcovo.*|.*/(?:(?:(?:r?ba|da|z|m?k|t?c|fi|a)?sh|busybox|toybox|env|sudo|su"
+    r"|doas|pkexec|runuser|nsenter|chroot|systemd-run|find|xargs|python|pypy|perl|ruby|lua|luajit"
+    r"|node|deno|bun|php|[gm]?awk)[0-9.]*)", re.ASCII)
 
 class PlanError(ValueError):
     """The plan, a literal or an issued card failed validation."""

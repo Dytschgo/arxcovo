@@ -126,6 +126,9 @@ values. After a reboot, run `S6-05-reattach` before a `G1` plan that continues.
    `review/<card-id>.sh` and `inputs/<name>` into the owner bundle directory. Independently review
    the rendered install card and pin its digest. Run its `--check` without root.
 
+Rendered files, plan values and pins are owner-private. Keep them out of the
+repository and of agent output.
+
 ### Known passwordless sudo rules
 
 **Waits for Dylan's decision** (ADR 0093, "Proposed exception"). A desktop package may already
@@ -152,17 +155,20 @@ With it, the login must have exactly these rules, in this order, plus at most th
   digest, that the file and every directory on the way belong to root, and that no group and
   nobody else may write them. `--check` does the same without root and also compares the lines,
   so a package update refuses there and not after the approval. What the login may not read
-  shows as `unknown … (root only)`.
+  shows there as `unknown … (root only)`. The install itself leaves nothing open: what root
+  cannot read refuses.
+- **Not pinned**: shared libraries, configuration and other commands that an allowed program
+  loads or starts. Not seen: access lists that are not POSIX ones (NFSv4), and a directory on
+  the way that root mounted from a file system whose content can change by itself, such as FUSE
+  or a network share. The reviewer looks for these.
 - **Not checked again during the grant.** Do not update packages while a grant is open. After an
   update, review the lines and files again and write a new plan.
 - **A person reviews the lines and the files.** `plan_schema.py` refuses a few things whatever the
   plan says: `ALL`, a pattern or a directory as the command (they cannot be named in `files`), a
-  shell or an interpreter, `env`, `sudo`, `su`, anything of Arxcovo's in `/usr/local/libexec`,
+  shell or an interpreter, a program that starts others (`env`, `sudo`, `su`, `pkexec`, `find`,
+  `xargs`, `systemd-run` and a few more), anything of Arxcovo's in `/usr/local/libexec`,
   `SETENV` and `!authenticate`. That is only a safety net. It does not know what a script does,
   and it misses, for example, an editor or a package manager.
-
-Rendered files, plan values and pins are owner-private. Keep them out of the
-repository and of agent output.
 
 ## Security notes
 

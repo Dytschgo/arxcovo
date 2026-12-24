@@ -215,6 +215,8 @@ verdict() {
   shift
   if "$@" >/dev/null 2>&1; then echo "pass $name"; else echo "refuse $name"; refusals=$((refusals + 1)); fi
 }
+# NAME could not be looked at. A --check without root says so and goes on; root refuses.
+not_seen() { case $(id -u) in 0 | '') verdict "$1" false ;; *) echo "unknown $1 (root only)" ;; esac; }
 sha_is() { [ "$(sha256sum -- "$2" | cut -c1-64)" = "$1" ]; }
 plain_file() { [ -f "$1" ] && [ ! -L "$1" ]; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
@@ -315,7 +317,14 @@ known_file() {
     case $link in /*) ;; *) link=$dir/$link ;; esac
     at=$(realpath -m -s -- "$link") || return 1
   done
-  [ "$at" = "$2" ] && [ -f "$at" ] && root_only "$at" && sha_is "$3" "$at"
+  [ "$at" = "$2" ] && [ "$(realpath -e -- "$1")" = "$2" ] && [ -f "$at" ] && root_only "$at" && sha_is "$3" "$at"
+}
+# NAME, or a directory on the way to it, may not be read by whoever runs this.
+closed() {
+  local at
+  at=$(realpath -m -- "$1") || return 1
+  while [ ! -e "${at:-/}" ]; do at=${at%/*}; done
+  if [ -d "${at:-/}" ]; then [ ! -x "${at:-/}" ]; else [ ! -r "$at" ]; fi
 }
 preconditions() {
   local tool path entry
@@ -331,8 +340,8 @@ preconditions() {
   done
   for entry in "${KNOWN_FILES[@]}"; do
     set -- $entry
-    if [ -e "$1" ] && [ ! -r "$1" ]; then
-      echo "unknown known_file:$1 (root only)"
+    if closed "$1"; then
+      not_seen "known_file:$1"
     else
       verdict "known_file:$1" known_file "$@"
     fi
@@ -348,8 +357,8 @@ preconditions() {
     verdict "absent:$SUDOERS" absent "$SUDOERS"
     verdict "absent:$STAGE" absent "$STAGE"
   else
-    echo "unknown absent:$SUDOERS (root only)"
-    echo "unknown absent:$STAGE (root only)"
+    not_seen "absent:$SUDOERS"
+    not_seen "absent:$STAGE"
   fi
 }
 
@@ -362,7 +371,7 @@ if [ "${1-}" = --check ]; then
   if sudo -n -l < /dev/null >/dev/null 2>&1; then
     verdict sudo_rules baseline_routes_ok "$(sudo_lines -n -l < /dev/null)"
   else
-    echo "unknown sudo_rules (root only)"
+    not_seen sudo_rules
   fi
   if [ "$refusals" -eq 0 ]; then exit 0; fi
   exit 1
@@ -682,6 +691,8 @@ verdict() {
   shift
   if "$@" >/dev/null 2>&1; then echo "pass $name"; else echo "refuse $name"; refusals=$((refusals + 1)); fi
 }
+# NAME could not be looked at. A --check without root says so and goes on; root refuses.
+not_seen() { case $(id -u) in 0 | '') verdict "$1" false ;; *) echo "unknown $1 (root only)" ;; esac; }
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 report() { if present "$1"; then echo "pass present:$1"; else echo "pass absent:$1"; fi; }
 
@@ -690,7 +701,7 @@ if [ "${1-}" = --check ]; then
   for tool in /usr/bin/visudo /usr/bin/systemctl /usr/bin/runuser /usr/bin/sudo; do
     verdict "tool:${tool##*/}" test -x "$tool"
   done
-  if [ -r /etc/sudoers.d ] && [ -x /etc/sudoers.d ]; then report "$SUDOERS"; else echo "unknown grant (root only)"; fi
+  if [ -r /etc/sudoers.d ] && [ -x /etc/sudoers.d ]; then report "$SUDOERS"; else not_seen grant; fi
   for path in "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS" "$LIBEXEC" "$INPUTS_DIR" "$LARGE_DIR"; do report "$path"; done
   if [ "$refusals" -eq 0 ]; then exit 0; fi
   exit 1

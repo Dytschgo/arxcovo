@@ -481,7 +481,8 @@ passwordless routes to root, so the install card would refuse.
   such a script sources. Before it publishes, the install card checks each path and digest, that
   root owns the file and every directory on the way, and that nobody else may write them.
 - **Never allowed**, whatever a plan says: `ALL`, a pattern or a directory as the command, a shell
-  or an interpreter, `env`, `sudo`, `su`, Arxcovo's own programs, `SETENV` and `!authenticate`.
+  or an interpreter, a program that starts others such as `env`, `sudo` or `find`, Arxcovo's own
+  programs, `SETENV` and `!authenticate`.
   This list is a safety net. The protection is that a person reviews the lines and the files.
 
 **Limits.**

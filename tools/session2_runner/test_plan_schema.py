@@ -138,7 +138,7 @@ class KnownRulesTests(unittest.TestCase):
                  "python3.13", "perl", "ruby", "lua5.4", "node", "php", "awk", "gawk", "doas", "pkexec",
                  "runuser", "nsenter", "chroot", "systemd-run", "find", "xargs", "ash", "mksh", "toybox",
                  "pypy3", "luajit", "deno", "bun")
-        for name in ("example-dns", "example-set-browser-policy", "findmnt", "locale-find"):
+        for name in ("dash-dns", "example-set-browser-policy", "findmnt", "locale-find"):
             self.load(self.allow(f"NOPASSWD: /usr/bin/{name}", f"/usr/bin/{name}"))
         for path in (*(f"/usr/bin/{name}" for name in names), schema.PRODUCTION_PATHS["runner_path"],
                      "/usr/local/libexec/arxcovo/arxd"):
