@@ -75,6 +75,8 @@ values. After a reboot, run `S6-05-reattach` before a `G1` plan that continues.
   copy before each start. It finds mistakes and is not a security boundary; the card review
   is. It also refuses some harmless text, comments included: `\./` in a pattern (write
   `[.]/`), `/proc/self/fd/N`, `/dev/stdin`, and `mktemp` without a literal directory.
+  It misses, among others, a relative path without a final slash (`ls srv/test`), a path
+  glued to a digit or a long option (`-2/home/x`, `--file/home/x`) and `/proc/<pid>/mem`.
 - **The issued card** is the one owner file read after the install. It is opened without
   following links and without blocking, and must be one regular file with one link,
   mode `0600` and at most 1 MiB.
@@ -85,8 +87,9 @@ values. After a reboot, run `S6-05-reattach` before a `G1` plan that continues.
 - **Deadlines in a card.** A line `NAME=seconds` whose name says that it is a deadline
   (`PREPARATION_LIFETIME_SECONDS`) must end within the grant even if this card and all before
   it take their full `max_runtime_seconds`; otherwise nothing is rendered and the first card
-  does not start. A deadline that is computed or stands in an input is not seen. Compare
-  the one in the preparation file when you review `S6-10`.
+  does not start. `S6-10` must have this line. A deadline that is computed or stands in an
+  input is not seen: `S6-10` itself must compare the one in the preparation file with its
+  line. Check that when you review the card.
 
 ## Build, pin and render
 
@@ -135,9 +138,18 @@ repository and of agent output.
   in between; the tests inject a fault at each step. A killed `next` cannot act, so the card is
   recorded before it starts, and the following `next`, `revoke`, timer or boot cleanup settles
   it. Only `runner_busy` keeps the grant without running a card.
+- **While a card may still run that nobody has settled, only the grant goes.** The record, the
+  runner and both cleanup units stay, the command ends with `76`, and the audit says
+  `revocation=incomplete` and `unsettled`. The timer's service starts at once and, while it
+  fails, starts again after a minute and in the end once an hour. A state file that cannot be
+  read counts as such a card, so then the runner's files stay until a reboot. The fallback
+  revoke card does the same and says `card_in_flight`.
+- The install card compares the login's passwordless sudo rules, as `sudo -l -U` prints them,
+  with the expected ones line by line. The format is that of sudo 1.9.15 to 1.9.17; another
+  one refuses the install and leaves no grant.
 - Nothing is written to the caller before the grant is settled and the lock is free, and each
   write is cut off after 10 s (standard output) or 2 s. The timer waits at most 10 minutes for a
-  lock whose holder shows no card within its limit; then it cleans up without the lock.
+  lock whose holder shows no card within its limit; then it goes on without the lock.
 - If the install card fails after it published the drop-in, it withdraws the grant, keeps the
   state and logs, and starts the timer's service, which settles a card that may be running.
   Its output then says `session2_grant=install_interrupted_after_publish`.
@@ -162,8 +174,8 @@ repository and of agent output.
   it runs, each card writes to `<state-dir>/output/<card-id>.<nonce-prefix>.log` (`0600`),
   never directly to the caller. Afterwards `next` prints a [copy](#card-output-copy). A
   stale in-flight card left by a dead `next` is settled by the next `next`, the timer or
-  `revoke`: grant removed, card allowed to its limit, group stopped, `aborted_mid_card`
-  recorded, grant revoked.
+  `revoke`: grant removed, card allowed to its limit, group stopped and seen to be gone,
+  `aborted_mid_card` recorded, grant revoked.
 - The `--check` output is read incrementally and capped at 1 MiB; a longer or
   slower check is killed and refused. Every line must be `pass NAME` or
   `unknown NAME`, at least one must be a `pass`, and the last must be whole. Empty,

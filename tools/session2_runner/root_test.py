@@ -259,6 +259,8 @@ class Grant:
 
     def gone(self, name):
         """No grant, no runner, no units and no inputs are left; the evidence is."""
+        until(lambda: run("systemctl", "is-active", runner.TIMER_SERVICE, code=None).strip()
+              not in ("active", "activating"), "end of the timer's service")
         for path in (SUDOERS, STAGE, RUNNER.parent, PATHS["inputs_dir"], PATHS["large_dir"],
                      *(Path("/run/systemd/system") / unit for unit in (runner.TIMER_UNIT, runner.TIMER_SERVICE)),
                      Path("/etc/systemd/system") / runner.BOOT_UNIT):
@@ -298,24 +300,19 @@ def full_pipe():
 
 def test_find_card(work):
     """A process of the login that looks like the card in all it can choose: arguments,
-    session leader, lower PID, and it really is bash. It is even undumpable, so that
-    /proc/<pid> itself belongs to root."""
+    session leader, lower PID, and it really is bash."""
     account, card = pwd.getpwnam(LOGIN), work / "card.sh"
     card.write_text("sleep 300\n:\n")
     lure = Path(tempfile.mkdtemp())
     lure.chmod(0o755)
-    (lure / "hide.c").write_text("#include <sys/prctl.h>\n__attribute__((constructor)) "
-                                 "static void hide(void) { prctl(PR_SET_DUMPABLE, 0); }\n")
-    run("gcc", "-shared", "-fPIC", "-o", str(lure / "hide.so"), str(lure / "hide.c"))
-    (lure / "env").write_text(f"enable -f {lure}/hide.so hide 2>/dev/null\n"
-                              "while :; do sleep 1; done\n")
-    for path in lure.iterdir():
-        path.chmod(0o755)
+    (lure / "env").write_text(f"echo > {lure}/up; while :; do sleep 1; done\n")
+    (lure / "env").chmod(0o644)
+    os.chown(lure, account.pw_uid, 0)
     argv, ops = [runner.BASH, str(card)], runner.PosixOps()
     decoy = subprocess.Popen(argv, start_new_session=True, env={"BASH_ENV": str(lure / "env")},
                              user=account.pw_uid, group=account.pw_gid, extra_groups=[],
                              stderr=subprocess.DEVNULL)
-    until(lambda: os.stat(f"/proc/{decoy.pid}").st_uid == 0, "undumpable decoy")
+    until((lure / "up").exists, "decoy")  # bash runs this file before it opens the card
     check(Path(f"/proc/{decoy.pid}/cmdline").read_bytes().split(b"\0")[:2]
           == [arg.encode() for arg in argv] and ops.proc_stat(decoy.pid)[1] == decoy.pid
           and os.path.samefile(f"/proc/{decoy.pid}/exe", runner.BASH), "the decoy is no good")
@@ -433,13 +430,35 @@ def test_grant(work):
     check("session2_grant=install_interrupted_after_publish" in text, "install output", text)
     check(card.wait(60) == runner.EXIT_EXPIRED, "next, whose grant went meanwhile", audit())
     until(lambda: not RUNNER.parent.exists(), "cleanup by the timer's service")
-    until(lambda: run("systemctl", "is-active", runner.TIMER_SERVICE, code=None).strip()
-          not in ("active", "activating"), "end of the timer's service")
     check(ENDED.exists() and '"S6-05"' in audit(), "the card ran to its end", audit())
     check(any((STATE / "output").iterdir()), "card log")
     grant.gone("race")
     print("pass grant: install killed after publication with a card running: grant gone at once, "
           "card finished, evidence kept")
+
+    grant = Grant(work, "abandoned", first=SLOW)
+    grant.install()
+    grant.issue("S6-05")
+    STARTED.unlink(), ENDED.unlink()
+    card = subprocess.Popen(as_owner("--", str(RUNNER), "next"), stdout=subprocess.DEVNULL)
+    until(STARTED.exists, "card")
+    run("pkill", "-KILL", "-u", "root", "-f", "/proc/self/fd/[0-9]+ next$")
+    check(card.wait(60) != 0, "next was killed")
+    record = (STATE / "state.json").read_bytes()
+    (STATE / "state.json").write_bytes(b"{")  # nobody can tell now whether a card runs
+    verb("revoke", code=runner.EXIT_REVOKE_INCOMPLETE)
+    units = [Path("/run/systemd/system") / runner.TIMER_SERVICE,
+             Path("/etc/systemd/system") / runner.BOOT_UNIT]
+    check(not SUDOERS.exists() and all(p.exists() for p in (RUNNER, *units)), "only the grant goes")
+    check('"unsettled":"no_readable_record"' in audit() and not ENDED.exists(), "record", audit())
+    until(lambda: run("systemctl", "show", "-P", "SubState", runner.TIMER_SERVICE).strip()
+          == "auto-restart", "a second try by systemd")
+    (STATE / "state.json").write_bytes(record)
+    until(lambda: not RUNNER.parent.exists(), "cleanup by the second try", 120)
+    check(ENDED.exists() and '"event":"aborted_mid_card"' in audit(), "the card was settled", audit())
+    grant.gone("abandoned card")
+    print("pass grant: next killed and its record unreadable: grant gone, the rest kept until the "
+          "timer's service could settle the card")
 
     grant = Grant(work, "fallback")
     grant.install()

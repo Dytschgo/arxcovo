@@ -2648,6 +2648,13 @@ class PosixRunnerTests(unittest.TestCase):
             self.assertFalse(os.path.lexists(self.paths[key]), key)
         self.assertFalse(os.path.lexists(os.path.dirname(self.paths["runner_path"])))
 
+    def assert_revoked_without_a_record(self, verb):
+        """Nobody can tell whether a card runs, except after a reboot."""
+        if verb == "boot_cleanup":
+            return self.assert_artifacts_removed()
+        self.assertFalse(self.grant_present())
+        self.assertTrue(os.path.lexists(self.paths["runner_path"]), "needed to settle a card")
+
     def test_real_state_dir_replaced_by_a_file_still_revokes_and_reports_incomplete(self):
         for verb in ("boot_cleanup", "revoke", "timer_expire"):
             with self.subTest(verb=verb):
@@ -2657,7 +2664,7 @@ class PosixRunnerTests(unittest.TestCase):
                 Path(self.paths["state_dir"]).write_bytes(b"")
                 rc, written = self.run_quietly(getattr(run, f"cmd_{verb}"))
                 self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
-                self.assert_artifacts_removed()
+                self.assert_revoked_without_a_record(verb)
                 self.assertIn("marker_failed error=ENOTDIR", written)
                 self.assertIn("revoke_incomplete marker_error=ENOTDIR", written)
                 self.assertIn("audit_failed", written)
@@ -2678,7 +2685,7 @@ class PosixRunnerTests(unittest.TestCase):
                 os.symlink(target, self.paths["state_dir"])
                 rc, written = self.run_quietly(getattr(run, f"cmd_{verb}"))
                 self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
-                self.assert_artifacts_removed()
+                self.assert_revoked_without_a_record(verb)
                 self.assertTrue((target / "exec" / "keep.sh").exists(), "followed the symlink")
                 self.assertFalse(os.path.lexists(target / "expired"))
                 self.assertFalse(os.path.lexists(target / "audit.jsonl"))

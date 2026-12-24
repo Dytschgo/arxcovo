@@ -457,7 +457,7 @@ _DECLARED = r"^\s*(?:(?:export|readonly|local|declare|typeset)\s+(?:-[A-Za-z]+\s
 DEADLINE_RE = re.compile(
     _DECLARED + r"((?:[A-Z0-9]+_)*(?:DEADLINE|EXPIR[A-Z]*|LIFETIME|TTL|TIMEOUT|VALID_FOR)"
     r"(?:_[A-Z0-9_]*)?)=(.*)$", re.ASCII | re.MULTILINE)
-_OPEN_LINE_RE = re.compile(_DECLARED + r"([A-Z][A-Z0-9_]*)=\s*$", re.ASCII | re.MULTILINE)
+_OPEN_LINE_RE = re.compile(_DECLARED + r"([A-Z][A-Z0-9_]*)=\s*(?:#.*)?$", re.ASCII | re.MULTILINE)
 # What no card of G1 or G2 may name, except to say that it is absent.
 _FORBIDDEN = (("sign-activation", "may sign an activation"),
               ("shipping-credential-history", "may name the shipping record"))

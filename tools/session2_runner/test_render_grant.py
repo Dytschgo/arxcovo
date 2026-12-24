@@ -553,8 +553,7 @@ class RevokeCardRunTests(unittest.TestCase):
                               proc.stdout)
 
     def test_it_refuses_when_the_owner_may_still_run_the_runner(self):
-        rule = "/usr/local/libexec/arxcovo-session2/session2-runner next"
-        for stub, why in ((f"sudo() {{ echo '    (root) {rule}'; }}", "runner_still_allowed"),
+        for stub, why in (("sudo() { echo \"    (root) $RUNNER next\"; }", "runner_still_allowed"),
                           ("runuser() { return 0; }", "true_allowed")):
             self.setUp()
             proc = self.run_card(stub)

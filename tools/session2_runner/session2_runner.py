@@ -924,9 +924,8 @@ class PosixOps:
         for a card whose runner died before it could record the PID.
 
         Any login can start a process with the same arguments, so only one that is
-        root in all its IDs and runs the real bash counts. The IDs come from `status`:
-        the owner of /proc/<pid> itself reads as root for any undumpable process. One
-        that ends meanwhile is not the card; one that cannot be read raises."""
+        root in all its IDs (a set-user-ID program is not) and runs the real bash counts.
+        One that ends meanwhile is not the card; one that cannot be read raises."""
         bash = os.stat(BASH)
         for entry in filter(str.isdigit, os.listdir("/proc")):
             try:

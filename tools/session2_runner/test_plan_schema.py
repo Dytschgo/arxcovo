@@ -525,7 +525,7 @@ class CardTextTests(unittest.TestCase):
         self.assertEqual(schema.clock_refusal(plan, NOW, BOOTTIME + 1, left), late)
 
     def test_no_other_open_value(self):
-        for line in ("REVIEWED_EVIDENCE_SHA256=", "readonly HOST_SHA256=", "  export X=  ",
+        for line in ("REVIEWED_EVIDENCE_SHA256=", "EVIL=  # later", "readonly HOST_SHA256=", "  export X=  ",
                      "declare -r PAYLOAD_SHA256="):
             self.refused(line, why="is not allowed")
         self.refused("x='@@HOST_SHA256@@'", why="placeholder")
