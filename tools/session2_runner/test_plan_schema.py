@@ -27,7 +27,8 @@ REVIEW_TEMPLATE = (
 
 
 def review_bytes(card_id):
-    return REVIEW_TEMPLATE.format(card=card_id).encode("ascii")
+    deadline = "PREPARATION_LIFETIME_SECONDS=60\n" if card_id == "S6-10" else ""
+    return (REVIEW_TEMPLATE.format(card=card_id) + deadline).encode("ascii")
 
 
 def issue(review, nonce, issued_at=NOW, boot_id=BOOT_ID):
@@ -482,7 +483,7 @@ class CardTextTests(unittest.TestCase):
         self.assertEqual(reserve(3600), 3600 + 600)  # the card may set it as late as it ends
         self.assertEqual(reserve(14400), 14400 + 600)
         plan = self.plans["G2"]
-        self.assertEqual(schema.deadline_reserve(review_bytes("S6-10"), plan.cards[2], plan), 0)
+        self.assertEqual(schema.deadline_reserve(review_bytes("S6-09"), plan.cards[1], plan), 0)
         for value in (14401, 28800, 0, "$1", "'60'", "$((60 * 60))", ""):
             with self.assertRaises(schema.PlanError, msg=value):
                 reserve(value)
@@ -495,14 +496,22 @@ class CardTextTests(unittest.TestCase):
             self.assertEqual(reserve(60, name=f"{name} PREPARATION_LIFETIME_SECONDS"), 660)
         # not a deadline, or one that only the card review can see
         for name in ("SETTLE_SECONDS", "prep_seconds", "END=$((ISSUED_UTC_SECONDS + 28800)) #"):
-            self.assertEqual(reserve(60, name=name), 0)
+            self.assertEqual(reserve(60, card="S6-09", name=name), 0)
+
+    def test_s6_10_must_name_its_deadline(self):
+        plan = self.plans["G2"]
+        for line in ("", "# PREPARATION_LIFETIME_SECONDS=60\n", "echo PREPARATION_LIFETIME_SECONDS=60\n",
+                     "PREPARATION_SECONDS=60\n"):
+            text = review_bytes("S6-10").replace(b"PREPARATION_LIFETIME_SECONDS=60\n", line.encode())
+            with self.assertRaisesRegex(schema.PlanError, "S6-10: needs a line PREPARATION_LIFETIME"):
+                schema.deadline_reserve(text, plan.cards[2], plan)
 
     def test_the_first_card_needs_the_time_of_every_later_deadline(self):
         """S6-10 sets a deadline: S6-08-handover must not hand over the directory first
         and leave S6-10 to be refused for lack of time."""
         plan = self.plans["G2"]
         reviews = {card.id: review_bytes(card.id) for card in plan.cards}
-        self.assertEqual(schema.time_needed(reviews, plan), 0)
+        self.assertEqual(schema.time_needed(reviews, plan), 1200 + 660)
         reviews["S6-10"] += b"PREPARATION_LIFETIME_SECONDS=3600\n"
         self.assertEqual([schema.time_needed(reviews, plan, index) for index in range(6)],
                          [1200 + 4200, 600 + 4200, 4200, 0, 0, 0])

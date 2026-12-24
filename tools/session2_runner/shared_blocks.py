@@ -202,13 +202,14 @@ def unmount(target, device, ids):
     end = time.monotonic() + WAIT_SECONDS
     while target in survey(device, ids):
         code = call("umount2", target.encode(), NOFOLLOW)
-        if code and code != errno.EBUSY:
+        if not code:
+            return  # what is mounted there now came later: main refuses it
+        if code != errno.EBUSY:
             refuse("umount:%s:%s" % (target, errno.errorcode.get(code, code)))
-        if code and time.monotonic() >= end:
+        if time.monotonic() >= end:
             holders(device)
             refuse("busy:%s is still in use; nothing was forced" % target)
-        if code:
-            time.sleep(0.2)
+        time.sleep(0.2)
 
 def released(loop):
     # An exclusive open of the device fails while its file system is alive anywhere:

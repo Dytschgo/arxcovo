@@ -24,6 +24,9 @@ EPOCH_FUTURE_SLACK = 60
 # Deadlines a card may set, in seconds, with the cap no card of any later shape may
 # exceed. A card of a grant must also end them within that grant (`clock_refusal`).
 DEADLINE_LIMITS = {"PREPARATION_LIFETIME_SECONDS": 8 * 3600}
+# The card that sets a deadline must say so in such a line, and must itself compare the
+# preparation file, which only it reads, with that line.
+DEADLINE_CARDS = {"S6-10": "PREPARATION_LIFETIME_SECONDS"}
 MAX_INPUTS = 128
 MAX_INPUT_BYTES = 256 * 1024 * 1024
 MAX_INPUTS_TOTAL_BYTES = 1024 * 1024 * 1024
@@ -47,7 +50,7 @@ TEST_DIRS = ("/srv/test", "/srv/quota-view")
 # mounts the volume. The digest is that of the block with its marker lines
 # (`shared_blocks.framed`; a test compares them).
 TAKE_BACK_BLOCK = "detach_test_volume"
-TAKE_BACK_BLOCK_SHA256 = "95607a84e76af18250f88d13acce1a7ba8e0038fcc0d4a0bff2ffdd8a413bc52"
+TAKE_BACK_BLOCK_SHA256 = "7e0c43ca9b58447dfa20e9979e537fb0487d743734843226a73e1e97497b2898"
 TAKE_BACK_CARDS = ("S6-10-close", "S6-10-stop-recovery", "S6-05-reattach")
 SHAPES = {
     "G1": Shape("install and measure", True, (
@@ -83,8 +86,9 @@ SHAPES = {
         "After this grant no Arxcovo service runs until a later step starts one. The test volume "
         "and its quota view are detached; S6-05-reattach has to check, attach and measure them "
         "again. The storage files and the recovery seed stay on disk.",
-        "The first card starts only if S6-10 can still set its deadline when every card before it "
-        "takes its full time.",
+        "The first card starts only if the grant is long enough for the deadline that S6-10 names in "
+        "its own text, even when every card before it takes its full time. The runner does not open "
+        "the preparation file: that its deadline is no later is checked by S6-10 itself.",
         "If a card fails, S6-10-stop-recovery stops everything. It reports what it finds in the "
         "test directory and does not call that a pass; the disk cleanup timer stays held until "
         "its own recovery card runs.",
@@ -550,10 +554,11 @@ def deadline_reserve(review, card, plan):
     of its own runtime. Refuses one that is unknown, not a plain number, over its
     fixed cap or longer than the whole grant.
 
-    It sees only a line `NAME=SECONDS` whose name says that it is a deadline. A
-    deadline that is computed, named otherwise or read from an input is not seen;
-    comparing such a one with the end of the grant is left to the card review."""
-    longest = 0
+    It sees only a line `NAME=SECONDS` whose name says that it is a deadline, and
+    refuses a card of DEADLINE_CARDS without its line. A deadline that is computed,
+    named otherwise or read from an input is not seen: the card must compare it
+    with its line, and the card review must check that it does."""
+    longest, names = 0, set()
     for match in DEADLINE_RE.finditer(bytes(review).decode("ascii").replace("\\\n", "")):
         name, value = match.groups()
         if name not in DEADLINE_LIMITS:
@@ -562,6 +567,9 @@ def deadline_reserve(review, card, plan):
         if not re.fullmatch(r"[1-9][0-9]{0,8}", value) or int(value) > limit:
             _fail(f"{card.id}: {name} must be a plain number of at most {limit}")
         longest = max(longest, int(value))
+        names.add(name)
+    if card.id in DEADLINE_CARDS and DEADLINE_CARDS[card.id] not in names:
+        _fail(f"{card.id}: needs a line {DEADLINE_CARDS[card.id]}=SECONDS")
     return longest + card.max_runtime_seconds if longest else 0
 
 

@@ -138,12 +138,17 @@ class DetachTestVolumeTests(unittest.TestCase):
         self.links = {"/proc/self/ns/mnt": "mnt:[1]", "/proc/1/ns/mnt": "mnt:[1]"}
         self.block.update(
             open=lambda path, mode: io.BytesIO("".join(row + "\n" for row in self.rows).encode()),
-            call=self.call, root_only=lambda path, forbidden: path not in self.codes,
+            call=self.call, root_only=self.root_only,
             check_device=lambda *args: self.steps.append("device"),
             released=lambda loop: self.steps.append("released") or not self.copies,
             holders=lambda device: self.steps.append("holders"),
             time=types.SimpleNamespace(monotonic=lambda: self.clock[0], sleep=self.sleep),
             audit=lambda top, expected: self.steps.append("audit") or self.wrong)
+
+    def root_only(self, path, forbidden):
+        """Others may pass through the system directories; mount points are root's alone."""
+        self.assertEqual(forbidden, 0o022 if path in ("/", "/srv", "/run") else 0o077, path)
+        return path not in self.codes
 
     def sleep(self, seconds):
         self.clock[0] += seconds
