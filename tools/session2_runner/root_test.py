@@ -279,7 +279,7 @@ def full_pipe():
 
 
 def test_grant(work):
-    # What the target system has and Ubuntu lacks: merged /usr/sbin and plain directory modes.
+    # What the target system has and this runner lacks: merged /usr/sbin and plain modes.
     for tool in ("visudo", "runuser"):
         if not os.path.exists(f"/usr/bin/{tool}"):
             os.symlink(f"/usr/sbin/{tool}", f"/usr/bin/{tool}")
@@ -287,6 +287,9 @@ def test_grant(work):
     for path in ("/usr", "/usr/local", "/usr/local/libexec", "/var", "/var/lib", "/var/log"):
         os.chown(path, 0, 0)
         os.chmod(path, 0o755)
+    for path in Path("/etc/sudoers.d").iterdir():  # `visudo -c` wants 0440
+        path.chmod(0o440)
+    run("visudo", "-c")
     run("useradd", "--create-home", "--shell", "/usr/bin/bash", LOGIN)
 
     grant = Grant(work, "whole")
