@@ -204,7 +204,7 @@ class Readback(unittest.TestCase):
         w = (TP.WORKFLOWS / 'fence-guards.yml').read_text()
         self.assertEqual(re.findall(r'runs-on: (.*)', w), ['windows-2022'])
         self.assertEqual(re.findall(r'^ +run: (.*)', w, re.M), ["python -I -B -m unittest discover -v -s tools/fence-test -p 'test_*.py'", 'python -I -B tools/fence-test/filter_readback.py',
-                                                                 'python -I -B tools/fence-test/runner_facts.py'])
+                                                                 'python -I -B tools/fence-test/runner_facts.py', 'python -I -B tools/fence-test/half_close.py'])
         self.assertNotRegex(w, r'\benv:|vars\.|secrets\.|pull_request_target|self-hosted|continue-on-error')
         self.assertLess(R.RUN + R.RESERVE, 2 * 60)
         for path in TP.WORKFLOWS.glob('*.yml'):
