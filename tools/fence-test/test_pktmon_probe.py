@@ -440,6 +440,7 @@ class Guards(unittest.TestCase):
             env = {**self.ENV, 'RUNNER_TEMP': tmp, 'GITHUB_STEP_SUMMARY': os.path.join(tmp, 's.md')}
             for argv in ((), ('other',), ('trial', 'trial')):
                 self.assertEqual(run(env, argv, trial=never, leftovers=never), (2, 'refusing: unknown mode\nnothing was started\n'))
+            self.assertEqual(run(env, ('guard',), trial=never, leftovers=never), (0, RealEntry.PASSED))
             self.assertEqual(run(env, trial=boom), (2, 'error OSError\nnothing was started\n'))
             work = P.work_folder(env)
             for folder, said in ((work, 'a trial has begun; this step did not clean up after it'), (P.done(work), 'the trial confirmed its cleanup')):
@@ -559,6 +560,13 @@ class RealEntry(unittest.TestCase):
                 got = set(refused[1].split(','))
                 self.assertEqual(got if HOSTED else got - (self.MACHINE - {name}), {name})
                 self.assertEqual(r.returncode, 1 if name == 'trial folder' else 2)  # there, something had begun
+
+    def test_the_cleanup_step_is_not_kept_from_trying(self):
+        folder = Path(self.tmp) / 'cleanup'
+        (folder / 'arx-pktmon-probe').mkdir(parents=True)
+        check = 'P.elevated = lambda: False; P.OWNER_DATA = %r; P.preconditions(P.os.environ, "leftovers"); print("may try")' % os.path.join(self.tmp, 'none')
+        (_, r), = self.children([('no tools, not elevated', self.stub('pktmon_probe as P', check), self.env(Guards.ENV, PATH=self.tmp, RUNNER_TEMP=str(folder)))])
+        self.assertEqual((r.stdout, r.stderr), ('may try\n', ''))
 
     def test_the_experiment_reads_the_same_environment_through_its_own_main(self):
         main = self.stub('fence', 'fence.experiment = None; fence.main()')
