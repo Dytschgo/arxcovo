@@ -263,8 +263,12 @@ def audit():
     return (STATE / "audit.jsonl").read_text()
 
 
-def verb(word, **kwargs):
-    return run(*as_owner("--", str(RUNNER), word), **kwargs)
+def verb(word, code=0):
+    proc = subprocess.run(as_owner("--", str(RUNNER), word), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, timeout=180)
+    check(proc.returncode == code, f"{word} gave {proc.returncode}",
+          proc.stdout + audit() + run("namei", "-l", f"/home/{LOGIN}/issued", str(STATE / "review")))
+    return proc.stdout
 
 
 def full_pipe():

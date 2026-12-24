@@ -1491,7 +1491,7 @@ class FakeRunnerTests(unittest.TestCase):
         for state in ("no_card", "unreadable", "card_past_its_limit"):
             with self.subTest(state=state):
                 self.setUp()
-                self.ops.lock_busy = 10 ** 9
+                self.ops.lock_busy = 5000
                 if state == "unreadable":
                     self.ops.state_bytes = b"{"
                 elif state == "card_past_its_limit":
