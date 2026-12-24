@@ -397,6 +397,13 @@ recovery cards outside every grant, fail closed, full audit.
   the following `next`, `revoke`, the timer or the boot cleanup settles what it left. The one
   answer that keeps the grant without running a card is `runner_busy`: another `next` or
   `revoke` holds the lock and is bound by the same rule.
+- **One rule for the cleanup.** While a card may still run that nobody has settled, only the
+  grant goes. The record, the runner, the timer and the boot cleanup stay, the result is
+  "incomplete", and the timer's service starts at once and tries again until the card is
+  settled. A card is settled when it has ended or was stopped at its own limit; one that
+  cannot be looked at, or a record that cannot be read, counts as a card that may run. The
+  fallback revoke card follows the same rule. A card whose process ID was not recorded is
+  recognized only as root's own bash, never by its arguments alone, which any login can copy.
 - **First revoke, then speak.** Nothing is written to the caller before the grant is settled
   and the lock is free, and each write has a time limit.
 - **A failed install.** Once the install card has published the drop-in, a card may have
@@ -411,9 +418,15 @@ recovery cards outside every grant, fail closed, full audit.
   name says so, such as `PREPARATION_LIFETIME_SECONDS=7200`. It starts a card only if that
   deadline, set as late as the card's limit allows, still ends within the grant. The first
   card already needs the time for every later one, so a lack of time shows before `G2` hands
-  over the test directory. **The runner does not see** a deadline that is computed or that
-  stands in an input, such as `deadline_utc_ms` in the preparation file. Such a deadline can
-  end after the grant. The review of `S6-10` has to compare it.
+  over the test directory. A `G2` plan whose `S6-10` has no such line is refused before the
+  approval. **The runner does not see** a deadline that is computed or that stands in an
+  input, such as `deadline_utc_ms` in the preparation file. `S6-10` itself must refuse a file
+  whose deadline is later than its own line allows, and its review must check that it does.
+- **What the login may do without a password.** Before it publishes, the install card
+  requires that the login has no passwordless sudo rule except, at most, the one for
+  `arxd service status`. Afterwards it requires exactly those rules plus the two of the grant,
+  compared as whole lines, and that no later rule overrides the two. A general rule that asks
+  for the password may exist; Path A needs one.
 - **Revocation.** `revoke` writes the marker and removes the drop-in in the wrapper,
   before the runner starts.
 - **Continuation.** `G1` can continue after a stop. `G2` cannot; it is repeated from its

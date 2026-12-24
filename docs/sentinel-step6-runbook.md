@@ -1012,7 +1012,9 @@ its grant and this whole workflow are **unverified on real hardware**.
    calls exactly as written below, with their cold-idle waits. They use no root.
 5. **The end.** After the separate `S6-14-restore-timer` card succeeds, the runner revokes the grant
    itself, audited as `S6-session2-grant-revoke`, and exits `0`. Confirm with
-   `sudo -n -k -l -- <runner-path> next` (must refuse) and the usual `sudo -n true`.
+   `sudo -n -k -l` (must refuse, or list no rule that names `<runner-path>`) and the usual
+   `sudo -n true`. Do not ask `sudo -l -- <command>`: for a login with a general sudo rule it
+   can say yes to a command that still needs the password.
 6. **Any stop.** A refusal, a failed card, a runtime overrun, expiry or a reboot
    revokes the grant on its own. The audit names the `recovery_card`. Recovery
    cards are never in the plan: each one needs its own Path A card and its own
