@@ -6,6 +6,10 @@ launch and B2 readiness join, `PUBLICATION_CLOSED` and the shipping credential h
 Statuses, line numbers and "absent" findings describe that commit unless a row says
 otherwise, so re-check them at the commit under review.
 
+**Record for the frozen commit `aa3f69eba` (2026-12-24):**
+[step5-record-aa3f69eba.md](step5-record-aa3f69eba.md). It re-checks every row below at that
+commit and holds the verdict. The text below stays as the history.
+
 ## 1. Purpose, scope and honesty boundary
 
 Step 5 is the whole-path review between the Step 4 operator documents and Step 6, the
@@ -232,10 +236,10 @@ in-process fixtures, so the real helpers, KVM and Sentinel paths remain
 
   | Changed file | Hunks (base line) | ADR 0101 exception row |
   | --- | --- | --- |
-  | `native/installed.rs` | 208, 294 | [`O_PATH` exception, #1032](adr/0101-limited-root-service-handshake.md#pre-freeze-owner_custody-o_path-exception-pr-1032-2026-12-16), approved by the babysitter. **Owner confirmation is pending.** |
-  | `native/installed/tests.rs` | 232 | The regression test for #1032, in a second frozen file. **Owner confirmation is pending.** |
+  | `native/installed.rs` | 208, 294 | [`O_PATH` exception, #1032](adr/0101-limited-root-service-handshake.md#pre-freeze-owner_custody-o_path-exception-pr-1032-2026-12-16), approved by the babysitter on 2026-12-16. Confirmed by the owner on 2026-12-24, after the fact. |
+  | `native/installed/tests.rs` | 232 | The regression test for #1032, in a second frozen file. Confirmed by the owner on 2026-12-24, after the fact. |
   | `provisioning.rs` | 34; after 91 | Step 3e quota view exception, still as approved. |
-  | `provisioning.rs` | 82–87, 109–113, 390 | **No approved row.** [#1047](adr/0101-limited-root-service-handshake.md#unrecorded-provisioningrs-change-pr-1047-2026-12-17-owner-confirmation-pending) changed the file to blob `48b836429e261f6eb85895bd5b8088cbc60ed434` and removed the Step 3e `mountinfo()` helper. **Owner confirmation is pending, so this check is not a pass.** |
+  | `provisioning.rs` | 82–87, 109–113, 390 | **Merged without an approved row.** [#1047](adr/0101-limited-root-service-handshake.md#provisioningrs-change-pr-1047-2026-12-17-confirmed-by-the-owner-after-the-fact) changed the file to blob `48b836429e261f6eb85895bd5b8088cbc60ed434` and removed the Step 3e `mountinfo()` helper. Confirmed by the owner on 2026-12-24, after the fact. |
 
   Step 5 still has to verify, at its own commit, that no hunk falls outside these rows
   and that the stop-rule lines (for example `native/installed.rs:239–269` and the
