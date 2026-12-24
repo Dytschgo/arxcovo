@@ -914,7 +914,7 @@ Order. `N` steps use no root.
 | 11 | S6-06 sysfs bind-mount test | card | S6-05; audited CI test harness |
 | 12 | S6-07 private producers, manager units and `/run` custody | card | E4, E5 built |
 | 13 | S6-08 observation publisher | card | Audited CI publisher bundle; S6-07 |
-| 14 | S6-09 start and verify the service | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
+| 14 | S6-09 start and verify the service. *2026-12-24:* in grant `G2`, `S6-09` only holds the cleanup timer. `S6-10` makes the first start of the new `arxd` service | card | [Order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
 | 15 | S6-10 publish the stage (no record) | card | E5 built; [order superseded](#superseded-start-order-in-s6-09-s6-10-and-s6-12) |
 | 16 | N-closed: qualify on host, expect refusal at the gate | no | 10-minute cold-idle wait from the first refused attempt |
 | 17 | S6-11 install the shipping record | card | N-trace PASS, N-closed |
@@ -1110,7 +1110,7 @@ custody, keep the timer held and stop for Dylan.
 | `S6-05` | Volume or mount units as far as the card got | TEST volume partly provisioned; services unchanged | Held | `S6-05` rollback card (S6-05 rollback rule); then `S6-14-restore-timer-prestage` if abandoning |
 | `S6-06` | Copied test binary present in `<root-copy-dir>`; private namespace ended with the process | Host mount table unchanged; services unchanged | Held | `S6-06` rollback card: remove the copied `arxd-s606-tests` binary; then `S6-05` rollback card and `S6-14-restore-timer-prestage` if abandoning |
 | `S6-07`, `S6-08` | Producers, units, `/run` custody or publisher as far as the card got | Services as after S6-04 | Held | That card's rollback card (removes only what it created), or `S6-rollback-legacy`; then `S6-14-restore-timer-prestage` |
-| `S6-09`, `S6-10` | Services possibly stopped for the installer, or a mixed stage with no preparation | No shipping record; TEST closed | Held | `S6-10-stop-recovery` (stop all three, keep evidence); restage only on a fresh card |
+| `S6-09`, `S6-10` | Services possibly stopped for the installer, or a mixed stage with no preparation. *2026-12-24:* in grant `G2`, `S6-09` only holds the cleanup timer. `S6-10` makes the first start of the new `arxd` service | No shipping record; TEST closed | Held | `S6-10-stop-recovery` (stop all three, keep evidence); restage only on a fresh card |
 | `N-closed` (no card in flight) | Stage published, no shipping record | Services running; TEST closed | Held | Nothing in flight. Continue with a new install card, or `S6-10-stop-recovery`, the `withdraw-stage` card, then `S6-14-restore-timer-prestage` |
 | `S6-11`, before the record move | `.shipping-record.stage` may exist; `shipping-credential-history.v1` absent | No shipping record; TEST closed | Held | `S6-11` stage-removal card (remove `/etc/arxcovo/.shipping-record.stage` only); then continue, or abandon as in the `N-closed` row |
 | `S6-11`, after the record move | `shipping-credential-history.v1` present (`root:root 400 1`) | Record installed; not yet restaged; TEST closed | Held | `S6-11` rollback card (move the record to `<backup-dir>`, sync); then abandon as in the `N-closed` row |
@@ -1124,7 +1124,7 @@ custody, keep the timer held and stop for Dylan.
 | `S6-14` record-move card | Withdrawal receipt kept; record in `/etc/arxcovo` or already in `<backup-dir>`; service stopped or started with TEST closed | Stage withdrawn | Held | A fresh `S6-14` record-move card for whatever it did not finish (move the record unless Dylan keeps TEST enabled, start with TEST closed, restore the prior boot-enable state); then `S6-14-restore-timer-prestage` |
 | After `S6-14`, before `S6-14-restore-timer` | Teardown complete; READY with TEST closed | Services running, TEST closed | Held | `S6-14-restore-timer-prestage` |
 | `S6-14-restore-timer` in flight | Teardown complete | Services running, TEST closed | Restored if the card finished; unknown if it was killed | Finished: none. Killed or failed: `S6-14-restore-timer-prestage` |
-| Return to the legacy release, only while the new `arxd` has never been started, so only until `S6-10` has begun | Per the row where it stopped | Per the row where it stopped | Held until restored | `S6-10-stop-recovery` first if `G2` stopped after the handover; then the [combined undo card](#combined-undo-card), which proves "never started" itself from evidence on the host and refuses if that is missing or unclear. Once `S6-10` has begun there is no prepared way back |
+| Return to the legacy release, only while the new `arxd` service has never been started, so only until `S6-10` has begun | Per the row where it stopped | Per the row where it stopped | Held until restored | `S6-10-stop-recovery` first if `G2` stopped after the handover and before `S6-10` has begun; then the [combined undo card](#combined-undo-card), which proves "never started" itself from evidence on the host and refuses if that is missing or unclear. Once `S6-10` has begun there is no prepared way back |
 
 ### Decision memo: package path and guest memory
 
@@ -1256,8 +1256,8 @@ A narrow, one-time exception to ADR 0101
 [upgrade step 2](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14),
 approved by Dylan on 2026-12-16 for **this one legacy pre-D2-2 install only**. It
 is not a general bypass: every other upgrade and rollback keeps the
-matched-generation rule, except the [undo of a generation that was never
-started](#combined-undo-card) (2026-12-24). The ADR 0101 amendment merged in
+matched-generation rule, except the [combined undo card](#combined-undo-card) while the
+new `arxd` service has never been started (2026-12-24). The ADR 0101 amendment merged in
 [#1023](https://github.com/Dytschgo/arxcovo/pull/1023). If this text and
 [ADR 0101](adr/0101-limited-root-service-handshake.md#one-time-legacy-pre-d2-2-retirement--e10-2026-12-16)
 differ, no card opens until this text is changed.
@@ -1287,9 +1287,11 @@ plus `ActiveState` and `UnitFileState`. Root-only objects are recorded by S6-03a
 
 **Rollback (own card):** restore the exact backed-up files to their recorded paths
 after checking their SHA-256, then `systemctl daemon-reload` and
-`systemctl enable --now <legacy-unit-name>`. If a D2-2 generation is installed, remove
-it first with the S6-04 rollback. Whether the legacy binary can open the persistent
-state after a D2-2 service has run is not established.
+`systemctl enable --now <legacy-unit-name>`. This card is for a return before S6-04 has begun.
+*2026-12-24:* once S6-04 has begun, the way back is the
+[combined undo card](#combined-undo-card), and only while the new `arxd` service has never
+been started. At its first ordinary start the new service changes `activity.sqlite3` from
+schema 5 to 6. The legacy release cannot open that file, and there is no prepared way back.
 
 #### S6-03a — Stop and disable the legacy service
 
@@ -1397,7 +1399,7 @@ interrupted. The reboot clears `/run`.
   [`launch.rs`](../crates/arxd/src/service/linux_test_installed/launch.rs)); unit
   and drop-in digests equal the frozen commit; `arx-lookup` is locked with no
   sudo; `ActiveState` and `UnitFileState` before and after (target: inactive,
-  disabled until S6-09); no second drop-in.
+  disabled; *2026-12-24:* no card before S6-10 starts the service); no second drop-in.
 - **Rollback:** `S6-04-rollback`, then the
   [E10-Backup rollback](#inventory-backup-and-rollback-e10-backup), both as parts of the
   combined undo card below.
@@ -1407,11 +1409,13 @@ unit file, a half-written file can remain. `service uninstall` then refuses and 
 nothing. That refusal is intended
 ([ADR 0014](adr/0014-unix-owner-lifecycle-corrections.md)). That the installer can leave such
 a file is a small product defect that fails closed ([roadmap](ROADMAP.md)).
-`S6-04-rollback` handles this case. It touches only files it can identify by digest, or as an
-exact beginning of our own file, and sets them aside. It is valid only while the new `arxd`
-has never been started. For that case alone,
+`S6-04-rollback` handles this case as a part of the [combined undo card](#combined-undo-card).
+It touches only files it can identify by digest, or as an exact beginning of our own file, and
+sets them aside. It is valid only while the new `arxd` service has never been started. For
+that case alone,
 [ADR 0101](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14)
-allows this card instead of the uninstall (accepted by Dylan on 2026-12-24).
+allows the reviewed combined undo card instead of `service uninstall` (accepted by Dylan on
+2026-12-24).
 
 #### Combined undo card
 
@@ -1427,14 +1431,16 @@ No card is approved, and it does not exist yet. It is **unverified on real hardw
 - **New files** are set aside, never deleted.
 - **After an interruption** the same card can be run again. Each repeat is a new typed
   approval.
-- **Limit:** it works only while the new `arxd` has never been started, so only until the new
-  program's setup has begun (card `S6-10`). After that there is no prepared way back to the
-  old release. The card proves "never started" itself from evidence on the host. It refuses
-  if that evidence is missing or unclear. The order of the cards alone is not enough.
-- **Approvals:** 1 in most cases. 2 when the session stops in grant `G2` after the handover:
-  `S6-10-stop-recovery` stays a separate card, and a person reads its findings first.
+- **Limit:** it works only while the new `arxd` service has never been started, so only until
+  the new program's setup has begun (card `S6-10`). After that there is no prepared way back
+  to the old release. The card proves "never started" itself from evidence on the host. It
+  refuses if that evidence is missing or unclear. The order of the cards alone is not enough.
+  `S6-04` runs the `arxd` program for `service install`; that is no start of the service.
+- **Approvals:** 1 in most cases. 2 when the session stops in grant `G2` after the handover
+  and before `S6-10` has begun: `S6-10-stop-recovery` stays a separate card, and a person
+  reads its findings first.
 - **Before S6-04 is issued,** this card must pass its own tests, with an interruption after
-  every part, an independent audit and a Neon review of a redacted copy.
+  every part, an audit and an independent review of a redacted copy.
 
 ### S6-05 — Provision the TEST storage volume
 
@@ -1943,6 +1949,11 @@ finishes, not from the service start: the installer restarts the services before
 publishes the preparation.
 
 ### S6-09 — Start the service and verify the loaded unit
+
+> **Dated note, 2026-12-24.** In grant `G2`, `S6-09` only holds the cleanup timer
+> ([card table](../tools/session2_runner/plan_schema.py)). It starts and enables no Arxcovo service.
+> `S6-10` makes the first start of the new `arxd` service and does not enable it at boot. The
+> text below is the older draft and has not been rewritten. Unverified on real hardware.
 
 - **Purpose:** ordinary READY with TEST closed. Start and stop stay on Path A
   ([ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md)).

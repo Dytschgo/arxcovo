@@ -1533,7 +1533,7 @@ single existing legacy pre-D2-2 `arxd.service` installation on Sentinel. That un
 that the [matched-generation upgrade](#matched-generation-upgrade-and-release-pins-2026-12-14)
 requires. This is **not** a general bypass: every other upgrade and rollback, including
 every stop or removal of a D2-2 generation, follows that rule unchanged. *2026-12-24:* a
-second, separate exception for a D2-2 generation that was never started is recorded
+second, separate exception, while the new `arxd` service has never been started, is recorded
 [at that rule](#matched-generation-upgrade-and-release-pins-2026-12-14).
 
 For this one retirement, run in order:
@@ -1577,15 +1577,16 @@ pre-D2-2 installation, and nothing else, run in order:
 5. **Install D2-2.**
 
 **Rollback** restores the exact backed-up files to their recorded paths, then runs
-`systemctl daemon-reload` and `systemctl enable --now` for the legacy unit. Whether the
-legacy binary can still open the persistent state after a D2-2 service has run is not
-established.
+`systemctl daemon-reload` and `systemctl enable --now` for the legacy unit. *2026-12-24:*
+this way back exists only while the new `arxd` service has never been started. At its first
+ordinary start the new service changes `activity.sqlite3` from schema 5 to 6. The legacy
+release cannot open that file, and there is no prepared way back.
 
 Each root step keeps its own [Path A](0088-homelab-agent-sudo-via-secret-cards.md) one-use
-card with Dylan typing `Authorized`. *2026-12-24:* for the rollback, the
+card with Dylan typing `Authorized`. *2026-12-24:* for the rollback once step 5 has begun, the
 [combined undo card](0088-homelab-agent-sudo-via-secret-cards.md#amendment-2026-12-24-one-combined-undo-card)
-is the one exception. The flow has not been run and is **unverified on real
-hardware**. Merging this record is not a card authorization.
+is the one exception; it is itself one Path A card. The flow has not been run and is
+**unverified on real hardware**. Merging this record is not a card authorization.
 
 ###### D2-3 qualification record (2026-12-15)
 
@@ -1626,10 +1627,12 @@ single legacy pre-D2-2 installation on Sentinel, with its own sequence and rollb
 **Second exception, accepted by Dylan on 2026-12-24 (relayed by the coordinator):** a new
 generation that was never started may be taken back by the reviewed
 [combined undo card](0088-homelab-agent-sudo-via-secret-cards.md#amendment-2026-12-24-one-combined-undo-card)
-instead of `service uninstall`; once it has been started, this rule stands unchanged. The
-card proves "never started" itself from evidence on the host and refuses if that evidence is
-missing or unclear; the order of the cards alone is not enough. No card is approved, and this
-is **unverified on real hardware**.
+instead of `service uninstall`; once it has been started, this rule stands unchanged. "Never
+started" means that the new `arxd` service has never been started. `S6-04` runs the `arxd`
+program for `service install`; that is no start of the service. The card proves "never
+started" itself from evidence on the host and refuses if that evidence is missing or unclear;
+the order of the cards alone is not enough. No card is approved, and this is **unverified on
+real hardware**.
 
 1. Stop the service with the outgoing binary.
 2. Verify a successful post-stop. The owner status query must require
