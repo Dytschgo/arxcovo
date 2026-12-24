@@ -208,7 +208,7 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn(f"ExecStartPre=/usr/bin/rm", self.install)
 
     def test_cards_write_the_marker_before_removing_the_drop_in(self):
-        marker = '( : > "$STATE/expired" )'
+        marker = '( : >> "$STATE/expired" )'
         rollback = self.install[self.install.index("finish() {"):self.install.index("trap finish EXIT")]
         self.assertLess(rollback.index(marker), rollback.index('rm -f -- "$SUDOERS"'))
         self.assertLess(self.revoke.index(marker), self.revoke.index('rm -f -- "$SUDOERS" "$STAGE"'))
@@ -264,6 +264,9 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(render.main([*command, "--out", str(Path(tmp) / "out")]), 1)
             (cards / "S6-05.sh").write_bytes(b"changed\n")
             self.assertEqual(render.main([*command, "--out", str(Path(tmp) / "other")]), 1)
+            (cards / "S6-05.sh").write_bytes(cards_for(self.plan_bytes)["S6-05"])
+            (cards / "S6-05.sh.orig").write_bytes(b"left over\n")
+            self.assertEqual(render.main([*command, "--out", str(Path(tmp) / "other")]), 1)
             self.assertFalse((Path(tmp) / "other").exists())
 
     def test_review_cards_must_be_the_plans_and_pass_the_text_check(self):
@@ -278,6 +281,18 @@ class RenderTests(unittest.TestCase):
         plan["cards"][0]["review_sha256"] = hashlib.sha256(text).hexdigest()
         with self.assertRaisesRegex(schema.PlanError, "writable by the owner login"):
             render_plan(encode(plan), dict(good, **{"S6-05": text}))
+
+    def test_cards_that_cannot_all_meet_their_deadline_are_not_rendered(self):
+        for seconds, fits in ((3 * 3600, True), (4 * 3600 - 1200 - 600 + 1, False)):
+            plan = make_plan(shape="G2")
+            text = review_bytes("S6-10") + b"PREPARATION_LIFETIME_SECONDS=%d\n" % seconds
+            plan["cards"][2]["review_sha256"] = hashlib.sha256(text).hexdigest()
+            cards = dict(cards_for(encode(plan)), **{"S6-10": text})
+            if fits:
+                render_plan(encode(plan), cards)
+            else:
+                with self.assertRaisesRegex(render.RenderError, "more than the grant"):
+                    render_plan(encode(plan), cards)
 
     def test_every_input_is_taken_into_root_custody_and_read_by_a_card(self):
         plan_bytes, cards = plan_with_inputs()
@@ -478,6 +493,11 @@ class RevokeCardRunTests(unittest.TestCase):
         return subprocess.run([BASH, str(card)], capture_output=True, text=True, timeout=60,
                               env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
 
+    def link_state_elsewhere(self):
+        state = self.marker.parent
+        state.rename(self.root / "elsewhere")
+        state.symlink_to(self.root / "elsewhere")
+
     def assert_gone(self):
         self.assertFalse(self.sudoers.exists())
         self.assertEqual(self.other.read_text(), "other\n")
@@ -496,6 +516,8 @@ class RevokeCardRunTests(unittest.TestCase):
     def test_every_failing_step_still_removes_the_grant_and_reports_it(self):
         cases = {
             "marker (as on a full disk)": ("", lambda: self.marker.mkdir()),
+            "marker is a pipe nobody reads": ("", lambda: os.mkfifo(self.marker)),
+            "state directory is a symlink": ("", self.link_state_elsewhere),
             "no process for systemctl": ("systemctl() { return 126; }", None),
             "no process for visudo": ("visudo() { return 126; }", None),
             "capacity cannot be read": ("grep() { return 2; }\ndf() { return 1; }", None),
@@ -537,6 +559,77 @@ OTHER_ENTRY = "10-owner f 0:0 440 40\n" + "b8" * 32 + "  /etc/sudoers.d/10-owner
 IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 SUPPLEMENTARY_GID = next((g for g in (os.getgroups() if hasattr(os, "getgroups") else [])
                           if hasattr(os, "getgid") and g != os.getgid()), None)
+
+
+@unittest.skipUnless(LINUX, "needs a Linux bash")
+class InstallRollbackTests(unittest.TestCase):
+    """`finish` of the rendered install card, run as the card's EXIT trap."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="s2finish"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        install = render_plan(encode(make_plan()))["S6-session2-grant-install.sh"].decode()
+        self.finish = install.split("# BEGIN finish\n", 1)[1].split("# END finish\n", 1)[0]
+        self.kept = [self.root / name for name in ("state", "log", "libexec", "inputs", "timer")]
+
+    def fail(self, published, extra="", drop_in="linked", end="exit 70", code=70):
+        """The card ends with `end` at the given point of publication."""
+        for path in self.kept:
+            path.mkdir()
+        (self.root / "state/output").mkdir()
+        (self.root / "state/output/S6-05.log").write_text("evidence\n")
+        stage, sudoers = self.root / "stage", self.root / "arxcovo-session2"
+        stage.write_text("grant\n")
+        if drop_in == "linked":
+            os.link(stage, sudoers)
+        elif drop_in == "foreign":
+            sudoers.write_text("someone else's\n")
+        script = (f"set -euo pipefail\nSTATE={self.root}/state\nSUDOERS={sudoers}\nSTAGE={stage}\n"
+                  f"created=({' '.join(map(str, self.kept))})\nstaged=1\npublished={published}\n"
+                  "installed=0\n"
+                  "mirror=''\nbefore=''\nvisudo() { :; }\n"
+                  f'systemctl() {{ echo "$*" >> {self.root}/systemctl; }}\n{extra}\n'
+                  f"{self.finish}\ntrap finish EXIT\n{end}\n")
+        proc = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        self.assertFalse(stage.exists())
+        return proc.stdout, (self.root / "systemctl").read_text()
+
+    def test_before_publication_everything_is_rolled_back(self):
+        out, calls = self.fail(0, drop_in="none")
+        self.assertEqual([p for p in self.kept if p.exists()], [])
+        self.assertIn("stop -- step6-session2-revoke.timer", calls)
+        self.assertNotIn("after_publish", out)
+
+    def test_after_publication_the_evidence_and_the_cleanup_stay(self):
+        """Also when the owner has run `next` and then `revoke` meanwhile, so the
+        drop-in is already gone (the race of security finding B-1)."""
+        for published, drop_in in ((1, "linked"), (2, "linked"), (2, "none")):
+            with self.subTest(published=published, drop_in=drop_in):
+                self.setUp()
+                out, calls = self.fail(published, drop_in=drop_in)
+                self.assertEqual([p for p in self.kept if not p.exists()], [])
+                self.assertEqual((self.root / "state/output/S6-05.log").read_text(), "evidence\n")
+                self.assertTrue((self.root / "state/expired").is_file())
+                self.assertFalse((self.root / "arxcovo-session2").exists())
+                self.assertIn("session2_grant=install_interrupted_after_publish\n", out)
+                self.assertEqual(calls, "start --no-block -- step6-session2-revoke.service\n")
+
+    def test_a_signal_is_a_failure_too(self):
+        """bash enters the EXIT trap with `$?` 0 when a signal ends the card."""
+        out, _ = self.fail(2, end="true; kill -TERM $$; sleep 5", code=-15)
+        self.assertIn("session2_grant=install_interrupted_after_publish\n", out)
+        self.assertFalse((self.root / "arxcovo-session2").exists())
+        self.assertTrue((self.root / "state/expired").is_file())
+
+    def test_the_marker_is_there_before_the_drop_in_goes(self):
+        spy = ('rm() { [ -f "$STATE/expired" ] || echo "UNMARKED $*"; command rm "$@"; }')
+        out, _ = self.fail(2, extra=spy)
+        self.assertNotIn("UNMARKED", out)
+
+    def test_a_link_that_failed_on_a_foreign_file_leaves_that_file(self):
+        self.fail(1, drop_in="foreign")
+        self.assertEqual((self.root / "arxcovo-session2").read_text(), "someone else's\n")
 
 
 @unittest.skipUnless(LINUX, "needs GNU coreutils stat on Linux")
@@ -708,7 +801,7 @@ class MarkerCommandTests(unittest.TestCase):
 FAULT_PRELUDE = """\
 import errno, json, os, sys, types
 program, cfg = sys.argv[1], json.loads(sys.argv[2])
-for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC"):
+for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
     if not hasattr(os, name):
         setattr(os, name, 0)
 def fault(step):

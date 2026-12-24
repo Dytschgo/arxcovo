@@ -1,7 +1,5 @@
-"""Render one Session 2 grant: sudoers drop-in, Path A install card and revoke card.
-
-PROPOSED, NOT APPROVED: one install card per plan shape (ADR 0093, amendment of
-2026-12-24) needs the owner's decision.
+"""Render one Session 2 grant: sudoers drop-in, Path A install card and revoke card
+(ADR 0093, amendment of 2026-12-24: one install card per plan shape).
 
     python3 -I -B render_grant.py render --plan PLAN --pins runner-pins.v1.json --cards DIR --out DIR
     python3 -I -B render_grant.py audit-cards CARD.sh [CARD.sh ...]
@@ -21,7 +19,7 @@ differs from the plan or fails `plan_schema.check_card_text`.
 is compatible with a pre-installed, pinned `/etc/sudoers.d/arxcovo-session2`;
 every other match is flagged for the Sentinel card re-audit.
 
-Rendered values stay owner-private. Unverified on real hardware.
+Rendered values stay owner-private.
 """
 
 import argparse
@@ -100,7 +98,7 @@ def marker_command(state_dir, uid=0, gid=0):
             "f=os.open(d,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC); "
             "sys.excepthook=lambda t,v,b: os._exit(71); s=os.fstat(f); "
             f"(s.st_uid,s.st_gid,s.st_mode&4095)==({uid},{gid},448) or sys.exit(70); "
-            "m=os.open('expired',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,384,dir_fd=f); "
+            "m=os.open('expired',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,384,dir_fd=f); "
             "os.fsync(m); os.close(m); os.fsync(f)")
 
 
@@ -364,32 +362,48 @@ write_new() {
 }
 
 created=()
+installed=0
 staged=0
 published=0
 mirror=''
 before=''
+# BEGIN finish
+# published: 0 the grant was never in force; 1 its link was being made; 2 it was made.
+# From 1 on a card may have run, whatever is left of the drop-in now:
+# then only the grant is withdrawn, marker first. The state, the logs, the timer and the
+# boot cleanup stay, and the timer's service settles a running card and cleans up.
 finish() {
   local rc=$? i
   set +e
-  if [ -n "$mirror" ]; then rm -rf -- "$mirror"; fi
+  if [ "$rc" -eq 0 ] && [ "$installed" != 1 ]; then rc=70; fi  # a signal arrives here with rc 0
+  trap '' PIPE HUP INT TERM
   if [ "$rc" -ne 0 ]; then
-    echo "rollback rc=$rc"
-    if [ "$published" = 1 ] && sha_is "$SUDOERS_SHA256" "$SUDOERS"; then
-      if [ -d "$STATE" ] && [ ! -L "$STATE" ] && [ ! -L "$STATE/expired" ]; then ( : > "$STATE/expired" ); fi
-      rm -f -- "$SUDOERS"
+    # nothing is printed before the grant is gone: nobody may be reading
+    if [ "$published" != 0 ]; then
+      if [ -d "$STATE" ] && [ ! -L "$STATE" ] && [ ! -L "$STATE/expired" ]; then ( : >> "$STATE/expired" ); fi
+      if [ "$published" = 2 ] || [ "$SUDOERS" -ef "$STAGE" ]; then rm -f -- "$SUDOERS"; fi
     fi
     if [ "$staged" = 1 ]; then rm -f -- "$STAGE"; fi
-    systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1
-    systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1
-    for ((i = ${#created[@]} - 1; i >= 0; i--)); do rm -rf -- "${created[i]}"; done
-    systemctl daemon-reload >/dev/null 2>&1
+    echo "rollback rc=$rc"
+    if [ "$published" != 0 ]; then
+      if [ ! -f "$STATE/expired" ] || [ -L "$STATE/expired" ]; then echo "refuse revoke_marker"; fi
+      echo session2_grant=install_interrupted_after_publish
+      systemctl start --no-block -- @@TIMER_SERVICE@@ >/dev/null 2>&1 || echo "cleanup=at_expiry"
+    else
+      systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1
+      systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1
+      for ((i = ${#created[@]} - 1; i >= 0; i--)); do rm -rf -- "${created[i]}"; done
+      systemctl daemon-reload >/dev/null 2>&1
+    fi
     if visudo -c -q >/dev/null 2>&1; then echo visudo_after_rollback=pass; else echo visudo_after_rollback=FAIL; fi
     if [ -n "$before" ]; then
       if [ "$before" = "$(snap)" ]; then echo sudoers_d=unchanged; else echo sudoers_d=CHANGED; rc=72; fi
     fi
   fi
+  if [ -n "$mirror" ]; then rm -rf -- "$mirror"; fi
   exit "$rc"
 }
+# END finish
 trap finish EXIT
 
 echo "step baseline"
@@ -514,8 +528,9 @@ mirror=''
 [ "$before" = "$(snap | without "${STAGE##*/} f 0:0 440 $SUDOERS_SIZE" "$SUDOERS_SHA256  $STAGE")" ]
 
 echo "step publish"
+published=1  # before the link: from here on nothing the grant may have written is deleted
 ln -T -- "$STAGE" "$SUDOERS"
-published=1
+published=2
 rm -- "$STAGE"
 staged=0
 [ "$(stat -c '%u:%g %a %h %F' -- "$SUDOERS")" = "0:0 440 1 regular file" ]
@@ -550,6 +565,7 @@ if [ "$before" != "$(snap | without "${SUDOERS##*/} f 0:0 440 $SUDOERS_SIZE" "$S
 fi
 echo sudoers_d=only_session2_added
 echo "session2_grant=installed shape=@@SHAPE@@ expires_utc_epoch=$EXPIRES timer_remaining_s=$remaining"
+installed=1
 """
 
 REVOKE_TEMPLATE = r"""#!/usr/bin/bash
@@ -607,20 +623,29 @@ snap() {
 others() { awk -v a="$SUDOERS" -v b="$STAGE" '$1 != "arxcovo-session2" && $1 != ".arxcovo-session2-stage" && $2 != a && $2 != b'; }
 @@LOG_CAPACITY@@
 # The grant goes first. No step before or during the removal may stop it: not a
-# full disk or /run, not low memory, not a card that hangs.
+# full disk or /run, not low memory, not a card that hangs, not an unread pipe.
+trap '' PIPE
 incomplete=0
 step() { "$@" || { echo "incomplete $1"; incomplete=1; }; }
 before=$(snap | others) || before=unreadable
-if [ -d "$STATE" ] && [ ! -L "$STATE" ] && [ ! -L "$STATE/expired" ]; then
-  ( : > "$STATE/expired" ) || { echo "incomplete revoke_marker"; incomplete=1; }
+marker=absent_state
+if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then
+  marker=failed
+  if [ ! -L "$STATE/expired" ] && { [ ! -e "$STATE/expired" ] || [ -f "$STATE/expired" ]; } &&
+    ( : >> "$STATE/expired" ) 2>/dev/null; then marker=written; fi
+elif present "$STATE"; then
+  marker=failed
 fi
 step rm -f -- "$SUDOERS" "$STAGE"
+if [ "$marker" = failed ]; then echo "incomplete revoke_marker"; incomplete=1; fi
 log_capacity
 systemctl stop -- @@TIMER_UNIT@@ >/dev/null 2>&1 || true
 systemctl disable -- @@BOOT_UNIT@@ >/dev/null 2>&1 || true
 step rm -f -- "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS"
 step systemctl daemon-reload
-step rm -rf -- "$LIBEXEC" "$REVIEW" "$STATE/exec" "$INPUTS_DIR" "$LARGE_DIR"
+step rm -rf -- "$LIBEXEC" "$INPUTS_DIR" "$LARGE_DIR"
+# never through a symlink or file in place of the state directory
+if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then step rm -rf -- "$REVIEW" "$STATE/exec"; fi
 step visudo -c -q
 for path in "$SUDOERS" "$STAGE" "$TIMER_UNIT" "$TIMER_SERVICE" "$BOOT_UNIT" "$BOOT_WANTS" "$LIBEXEC" "$INPUTS_DIR" "$LARGE_DIR"; do
   if present "$path"; then echo "refuse leftover:$path"; incomplete=1; fi
@@ -753,7 +778,9 @@ def check_cards(plan, cards):
         if sha256_hex(cards[card.id]) != card.review_sha256:
             raise RenderError(f"{card.id}: review copy differs from the plan")
         schema.check_card_text(cards[card.id], card, plan)
-        schema.deadline_reserve(cards[card.id], card, plan)
+    needed = schema.time_needed(cards, plan)
+    if needed > plan.expires_utc_epoch - plan.issued_utc_epoch:
+        raise RenderError(f"the cards and their deadlines need {needed} s, more than the grant")
     text = b"\n".join(cards.values()).decode("ascii")
     for entry in plan.inputs:
         if not re.search(re.escape(entry.path) + r"(?![A-Za-z0-9._-])", text):
@@ -947,7 +974,11 @@ def main(argv=None):
     try:
         plan_bytes = Path(args.plan).read_bytes()
         pins = json.loads(Path(args.pins).read_text(encoding="ascii"))
-        cards = {path.stem: path.read_bytes() for path in sorted(Path(args.cards).iterdir())}
+        cards = {}
+        for path in sorted(Path(args.cards).iterdir()):
+            if path.suffix != ".sh" or path.is_symlink() or not path.is_file():
+                raise RenderError(f"--cards holds something else than <card-id>.sh files: {path.name}")
+            cards[path.stem] = path.read_bytes()
         files = render_all(plan_bytes, pins, cards)
         out = Path(args.out)
         out.mkdir(mode=0o700)
