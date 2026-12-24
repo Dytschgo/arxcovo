@@ -198,6 +198,8 @@ class Text:
 
     def _mentions(self, line, name):
         """`name` as a command or call, not as part of a quoted message."""
+        if name not in line:  # the common case, and much cheaper than the patterns
+            return False
         if "trap " not in line:
             line = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"",
                           lambda m: m.group(0) if "$(" in m.group(0) else " ", line)
