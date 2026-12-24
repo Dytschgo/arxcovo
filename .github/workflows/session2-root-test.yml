@@ -1,0 +1,31 @@
+# Real mounts, sudo and systemd for tools/session2_runner, as root on the disposable
+# hosted runner. Not a required check. It uses no secret and stores no artifact.
+name: session2-root-test
+
+on:
+  pull_request:
+    paths:
+      - tools/session2_runner/**
+      - .github/workflows/session2-root-test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: session2-root-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  root-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [detach, grant]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: sudo --preserve-env=GITHUB_ACTIONS /usr/bin/python3 -I -B tools/session2_runner/root_test.py ${{ matrix.part }}
