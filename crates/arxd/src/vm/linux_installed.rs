@@ -31,13 +31,11 @@ pub(crate) use guest::{ActorBackendProxy, GrantIssuer, StorageSettlement};
 #[cfg(test)]
 pub(crate) use guest::{UnissuedGrants, UnsettledStorage};
 pub(in crate::vm) use journal::WriterGrants;
+#[cfg(test)]
+pub(crate) use journal::composed_server;
 pub(crate) use journal::{
     Export, GuestInputs, GuestProfile, LedgerView, LiveAuthorization, LocalCancel, ServiceLedger,
     open_server as guest_journal_server, run_publisher,
-};
-#[cfg(test)]
-pub(crate) use journal::{
-    ScriptedDispose, composed_server, composed_server_with, dispose_through_records,
 };
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
 pub(crate) use lane::{ControlLane, recv_frame, send_frame};

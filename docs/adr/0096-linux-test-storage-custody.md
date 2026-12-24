@@ -79,11 +79,12 @@ release under its designated cleanup activity.
 > launched, for exactly one case: a Start is refused after boot registration and
 > before reservation, with the worker session still alive, on the same host
 > boot, while the service is still running and its release is still active, and
-> the refused Start is fully recorded before the VM's lifetime ends. An
-> ordinary refusal comes back as a `Refused` frame, so the session survives. An
-> actor call that errors is not this case (see what stays locked), and neither
-> is a lifetime that ends first (see known limits). Nothing else is recovered by
-> this addition.
+> local cancellation finishes within its slice, and the refused Start is fully
+> recorded before the VM's lifetime ends. An ordinary refusal comes back as a
+> `Refused` frame, so the session survives. An actor call that errors is not
+> this case (see what stays locked), and neither is a busy store or a lifetime
+> that ends first (see known limits). Nothing else is recovered by this
+> addition.
 >
 > Boot registration commits one versioned `Pending` reservation permission
 > (`linux_test_start_permit_v1`, VM schema v26) in the same transaction as the
@@ -151,21 +152,6 @@ release under its designated cleanup activity.
 > closed-attempt proof in place, which matters only in an already inconsistent
 > store.
 >
-> **Release proven later, at expiry (this case only).** If local cancellation
-> misses its slice (for example while the store is busy) and the actor route
-> mints no evidence, the refused Start completes with no release proof. The
-> service then keeps the receipt's boot ID and settles the Start in one
-> transaction only if durable rows show the boot unspent: its stored permission
-> for exactly this run is `Pending` or `Cancelled`, passes the verifier with the
-> run unreleased, and no attempt names the boot or its operation. The Start then
-> ends `interrupted` with cleanup unconfirmed and the VM is recovering. No
-> release is recorded or claimed. Expiry releases the boot later through the
-> same local cancellation and disposes as below. A missing, `Reserved`,
-> mismatched, unverifiable or contradicted permission, or an attempt naming the
-> boot or its operation, fences as before. Startup and crash recovery do not
-> take this route. Boot registration refuses while a `Pending` permission is
-> outstanding, and a recovering VM admits no Start.
->
 > **A cancelled VM is disposal-only.** It cannot be restarted. The charge
 > stays held, and a second Create is refused, until ordinary expiry. On the
 > native route that refusal is `state_unavailable`: storage custody refuses to
@@ -176,7 +162,10 @@ release under its designated cleanup activity.
 > the allocation. A fresh Create is then the route. The failed Start's own
 > activity, recorded as the run's release owner, is not a cleanup route.
 >
-> **Known limits (accepted by the owner, Dylan, 2026-12-23).**
+> **Known limits (accepted by the owner, Dylan, 2026-12-23).** The first three
+> were accepted directly. The fourth is the owner's agreed fallback: a code
+> fix was tried, failed both independent reviews because it accepted more than a
+> refused Start, and was dropped.
 >
 > 1. *The VM's lifetime ends while its refused Start is still being processed or
 >    recorded.* The service may fence and stop accepting new VMs. The projector
@@ -193,9 +182,18 @@ release under its designated cleanup activity.
 >    nothing and grants no launch or release.
 > 3. *Its proof can be pruned first.* Each fresh Create, Start or Stop admission
 >    prunes expired operation receipts, and the disposal receipt goes with them.
->    Activity retention keeps only the newest terminal receipts
->    (`MAX_RECEIPTS` = 128), and outbox and tombstone retention can also remove
->    the rows. A projection delayed past that fences.
+>    Activity retention keeps at most 128 terminal receipts (`MAX_RECEIPTS`),
+>    cleanup-linked ones first and then the newest, and outbox and tombstone
+>    retention can also remove the rows. A projection delayed past that fences.
+> 4. *The store is busy while a Start is refused.* Local cancellation has at
+>    most 250 ms. If the store stays busy past that, the Start completes with no
+>    release proof, so its completion does not match the stored boot intent. The
+>    service then fences until it stops: every VM tool refuses and no new VM is
+>    accepted. The Start stays `pending`. A test that held the store for 700 ms
+>    fenced every time. The disk probably stays charged, because the fence
+>    closes the release authorization that disposal needs; that part is source
+>    reading, not a test result. How often a store is busy that long has not
+>    been measured. No unsafe launch or release was found.
 >
 > Any other terminal state also refuses and fences.
 >
@@ -210,6 +208,10 @@ release under its designated cleanup activity.
 >   the disk stays charged and Create stays refused;
 > - a withdrawn release or a lost actor before disposal completes;
 > - a Start transfer that stays stuck.
+>
+> A Start that completes without a release proof fences the service as in known
+> limit 4. That includes a Start whose actor call is still outstanding when its
+> 30-second budget ends.
 >
 > It also proves nothing about a reserved attempt. A reservation whose reply
 > was lost goes only through ordinary attempt reconciliation, and cancellation

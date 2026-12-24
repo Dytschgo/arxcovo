@@ -208,15 +208,13 @@ valid closed attempt the boot stays quarantined.
 The [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md)
 recovers one case only: a Start refused before its reservation, with the
 worker session still alive, on the same host boot, with the service still
-running and its release still active, and fully recorded before the VM's
+running and its release still active, with the store free enough for the local
+cancellation (at most 250 ms), and fully recorded before the VM's
 lifetime ends. Fully recorded means `vm_operation` for that Start no longer
 reads `pending`. An ordinary refusal keeps the session; an actor call that
 errors is a locked case below. Expect `vm_start` to end
-`failed`, no guest attempt, no media and no child. If the local cancellation
-missed its slice (for example while the store was busy), the release is proven
-later, at expiry, instead: `vm_start` then ends `interrupted` with cleanup
-`cleanup_unconfirmed`, the VM reads `recovering`, and there is still no guest
-attempt, media or child. The VM is disposal-only: do not restart it. A second Create is refused until expiry; on the native route
+`failed`, no guest attempt, no media and no child. The VM is disposal-only: do
+not restart it. A second Create is refused until expiry; on the native route
 it answers `state_unavailable` (custody refuses the held clone), or `disk` if
 the disk cap already refuses a second charge. At expiry, require one confirmed
 cleanup, one disposal, one discharge and a settled allocation. Then a fresh
@@ -232,6 +230,15 @@ the Start operation, the VM's state and whether the tools still answer. Keep the
 store and all remaining rows. Get a separately reviewed recovery plan. The
 [ADR](adr/0096-linux-test-storage-custody.md) lists this limit and two related
 gaps in its proof checks.
+
+**Store busy during the refusal (known limit, accepted 2026-12-23).** If the
+store is busy for more than 250 ms while the Start is being refused, the service
+fences: every VM tool then answers `unknown tool or arguments` and no new VM is
+accepted. The Start stays `pending` in the store, but `vm_operation` can no longer
+report it. The disk probably stays charged, also after the VM's lifetime ends. The
+same can happen when a Start runs into its 30-second limit with its actor call
+still outstanding. Stop the run. Keep the store and all remaining rows. Do not
+restart the service to clear it. Get a separately reviewed recovery plan.
 
 Every other case stays locked. No supported forced clearance exists, and no
 case below is recovered after a reboot. The locked cases in this table release

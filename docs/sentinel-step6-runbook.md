@@ -2094,7 +2094,8 @@ on the run sheet before Create, so that both hold:
   receipts and the preparation deadline expire ([lifetimes](#activation-and-revocation-bindings)).
   Disposal needs an active release. The VM must also expire **and** be disposed before
   the 4-hour Session 2 grant ends ([mid-segment expiry](#mid-segment-expiry-recovery)),
-  with room left for the remaining signing and teardown cards through `S6-14`.
+  with room left to **start** every remaining card before that: the signing and
+  teardown cards, `S6-14`, and the last one, `S6-14-restore-timer`.
 
 If no value satisfies both, do not create the VM. Report it instead.
 
@@ -2139,11 +2140,10 @@ the publisher running while the boot needs live evidence.
 Under the [ADR 0096 addition (2026-12-23)](adr/0096-linux-test-storage-custody.md),
 one case recovers without a card: a Start is refused before reservation, with the
 worker session still alive, on the same host boot, with the service running and its
-release active, and fully recorded before the VM's lifetime ends. An actor call that
+release active, with the store free enough for the local cancellation (at most
+250 ms), and fully recorded before the VM's lifetime ends. An actor call that
 errors is a locked case below. Record `vm_start` `failed`, no guest attempt, no media
-and no child. If the local cancellation missed its slice, the release is proven later,
-at expiry: `vm_start` then reads `interrupted` with cleanup `cleanup_unconfirmed` and the
-VM `recovering`, still with no guest attempt, media or child. Do not restart that VM. A second
+and no child. Do not restart that VM. A second
 Create is refused until expiry: `state_unavailable` on the native route, or `disk` if
 the disk cap refuses first. At expiry, record one confirmed cleanup, one disposal and
 one discharge. Then a fresh Create with a new request key must be admitted.
@@ -2154,6 +2154,13 @@ while its refused Start is still being processed or recorded, the Start can end
 new VMs. **Stop the run**, even if the service stays open. Record the Start operation,
 the VM's state and whether the VM tools still answer, keep the store and all remaining
 rows, and get a separately reviewed recovery plan.
+
+**Store busy during the refusal (known limit, accepted 2026-12-23).** If the store is
+busy for more than 250 ms while a Start is being refused, or a Start runs into its
+30-second limit with its actor call still outstanding, the service fences: every VM tool
+answers `unknown tool or arguments`, no new VM is accepted, and the disk probably stays
+charged. **Stop the run: Step 6 ends here.** Keep the store and all remaining rows. Do
+not restart the service to clear it. Get a separately reviewed recovery plan.
 
 Every other case stays locked, and no case is recovered after a reboot. There is
 no supported forced clearance. In each case: **stop the run, keep the evidence and

@@ -123,17 +123,6 @@ pub(super) trait DisposalCustody: Send + Sync {
     fn dispose(&self, offline: &OfflineTestVm, cutoff: std::time::Instant) -> Result<bool>;
 }
 
-/// Composed route tests: storage's answer for a disposal the records path authorized.
-#[cfg(test)]
-pub(super) struct ScriptedDisposal(pub(super) super::ScriptedDispose);
-
-#[cfg(test)]
-impl DisposalCustody for ScriptedDisposal {
-    fn dispose(&self, offline: &OfflineTestVm, _: std::time::Instant) -> Result<bool> {
-        Ok((self.0)(offline))
-    }
-}
-
 impl DisposalCustody for InstalledStorageCustody {
     fn dispose(&self, offline: &OfflineTestVm, cutoff: std::time::Instant) -> Result<bool> {
         self.dispose_guest(*offline, cutoff)

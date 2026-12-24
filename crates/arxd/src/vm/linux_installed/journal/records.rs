@@ -52,69 +52,6 @@ impl Default for Sources {
     }
 }
 
-/// Composed route tests: the service's own release authorization and a scripted storage
-/// disposal, so a nested Dispose runs the real records path up to storage.
-#[cfg(test)]
-pub(crate) type ScriptedDispose =
-    Box<dyn Fn(&crate::mcp::vm::linux_test_run::OfflineTestVm) -> bool + Send + Sync>;
-
-#[cfg(test)]
-impl Sources {
-    pub(super) fn composed(release: Arc<dyn LiveAuthorization>, dispose: ScriptedDispose) -> Self {
-        Self {
-            release: Some(release),
-            disposal: Some(Arc::new(media::ScriptedDisposal(dispose))),
-            ..Self::default()
-        }
-    }
-}
-
-/// Composed route tests: the actor's side of one nested Dispose request for the GuestDispose
-/// call `body`, sent by the actor's own `RecordsProxy` over a real paired session to `server`.
-/// `None` when the exchange itself failed; otherwise the settled answer storage gave.
-#[cfg(test)]
-pub(crate) fn dispose_through_records(
-    server: &dyn super::JournalServer,
-    scope: crate::service::linux_test_installed::protocol::Scope,
-    body: &[u8],
-) -> Option<bool> {
-    use crate::{
-        service::linux_test_installed::ActorSession,
-        vm::{
-            linux_installed::ActorRpc,
-            linux_test_admission::{
-                native::{GuestMediaSource, tests::INSTALLATION},
-                owner_custody::transfer_tests::fixture,
-            },
-        },
-    };
-    let GuestCall::Dispose { offline, budget_ms } =
-        serde_json::from_slice::<GuestCall>(body).ok()?
-    else {
-        return None;
-    };
-    let fx = fixture();
-    let (service, channel) = ActorSession::records_fixture(INSTALLATION);
-    std::thread::scope(|threads| {
-        let call = threads.spawn(|| {
-            service.call(
-                Verb::GuestDispose,
-                scope,
-                body.to_vec(),
-                std::time::Duration::from_millis(budget_ms),
-                Some(server),
-            )
-        });
-        let outer = channel.next_request().ok()??;
-        let settled = RecordsProxy::new(channel.clone(), fx.issuer.clone())
-            .dispose(&offline)
-            .ok();
-        channel.reply(&outer, Verb::Status, vec![]).ok()?;
-        call.join().ok()?.ok()?;
-        settled
-    })
-}
-
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum Kind {

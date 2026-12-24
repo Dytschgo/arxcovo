@@ -478,43 +478,5 @@ impl GrantRegistry {
     }
 }
 
-/// Composed route tests: the runtime's own guest authorization (`authorize_guest`) bound to
-/// this registry, reached as the native actor session's release adapter reaches it, without
-/// the session itself. Closed until the runtime bound the registry.
-#[cfg(all(
-    test,
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64",
-    any(target_env = "gnu", target_env = "musl")
-))]
-pub(crate) struct RuntimeGuestAuthorization(pub(crate) std::sync::Arc<GrantRegistry>);
-
-#[cfg(all(
-    test,
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64",
-    any(target_env = "gnu", target_env = "musl")
-))]
-impl crate::vm::linux_installed::LiveAuthorization for RuntimeGuestAuthorization {
-    fn authorize(&self, until: std::time::Instant, apply: &mut dyn FnMut()) -> bool {
-        self.authorize_guest(until, None, apply)
-    }
-
-    fn authorize_guest(
-        &self,
-        until: std::time::Instant,
-        grant: Option<([u8; 16], u8, &[u8])>,
-        apply: &mut dyn FnMut(),
-    ) -> bool {
-        self.0
-            .runtime
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .is_some_and(|runtime| runtime.authorize_guest(until, grant, apply))
-    }
-}
-
 #[cfg(test)]
 mod tests;

@@ -193,8 +193,7 @@ impl<'a> GuestLedger<'a> {
     /// pending or cancelled one that cancellation durably refuses is
     /// [`CancelOutcome::Contradicted`]. Neither writes. `Err` is only transient: the deadline,
     /// the store lock, a writer grant the store no longer holds, or a store error. It proves
-    /// nothing either way. The deadline is checked just before COMMIT, so a commit can still
-    /// finish after the caller's own slice ran out; a later sweep reads it.
+    /// nothing either way and nothing commits.
     pub(in crate::vm) fn cancel_before_reserve(
         &self,
         boot: &BootIdentity,
