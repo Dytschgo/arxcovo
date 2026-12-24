@@ -77,3 +77,37 @@ grants, one at a time, are the only sudoers entry a Path A card may create. Ever
 recovery card, including the new `S6-05-rollback`, `S6-06-rollback` and `S6-05-reattach`,
 and each grant's install and fallback revoke cards remain one Path A card each. All of it
 is **unverified on real hardware**.
+
+## Amendment 2026-12-24: one combined undo card
+
+Status: Accepted by Dylan on 2026-12-24, relayed by the coordinator. This approves the
+design. It approves no card.
+
+Until now a person looks at each recovery card's result before the next one. Going back to
+the old service that way takes 2 to 6 recovery cards, each with its own approval. As the one
+exception, **one combined undo card, "back to the old service"**, runs these steps:
+
+- It runs the same recovery steps in the same order, with all of today's automatic checks.
+  Where their traces exist, it starts with `S6-06-rollback`, `S6-14-restore-timer-prestage`
+  and `S6-05-rollback`. Then come `S6-04-rollback`, `S6-rollback-legacy` and
+  `S6-04-old-service`.
+- It starts the old service only if every recorded fingerprint matches. Otherwise it stops
+  and starts nothing.
+- It sets new files aside and never deletes them.
+- After an interruption the same card can be run again. Each repeat is a new typed approval.
+- It works only while the new `arxd` service has never been started, so only until the new
+  program's setup has begun (card `S6-10`). After that there is no prepared way back to the
+  old release. The card proves "never started" itself from evidence on the host. It refuses
+  if that evidence is missing or unclear. The order of the cards alone is not enough.
+  `S6-04` runs the `arxd` program for `service install`; that is no start of the service.
+- It takes 1 approval in most cases. It takes 2 when the session stops in grant `G2` after
+  the handover and before `S6-10` has begun: the emergency stop `S6-10-stop-recovery` stays a
+  separate card, and a person reads its findings first.
+
+**What is given up:** a person's look between these recovery steps. That look stays required
+everywhere else, for every other card.
+
+**Before it can be used:** the card needs its own tests, with an interruption after every
+part, an audit and an independent review of a redacted copy. `S6-04` is not issued before the
+combined card has passed all three. The card does not exist yet, and all of this is
+**unverified on real hardware**.
