@@ -4,10 +4,7 @@ This module is the single source for what a `session2-plan.v2.json` may say and
 for which cards a grant may hold (`SHAPES`).
 `build_runner.py` bundles it verbatim into the pinned root runner, so it must
 stay standard-library only and must not import other project modules.
-
-PROPOSED, NOT APPROVED: the split into several grants needs the owner's decision
-(ADR 0093, amendment of 2026-12-24). Everything here is **unverified on real
-hardware**.
+ADR 0093, amendment of 2026-12-24.
 """
 
 import collections
@@ -36,8 +33,8 @@ MAX_LARGE_INPUTS_TOTAL_BYTES = 128 * 1024 * 1024 * 1024
 # ---- The plan shapes: the one table of which cards a grant may hold ----
 #
 # A plan names one shape and lists exactly its cards, in order. A new grant is a
-# new entry here, in its own reviewed change. The lint script, the approval text
-# and the approval counts are derived from this table.
+# new entry here, in its own reviewed change. The approval text and the approval
+# counts are derived from this table.
 #
 # `test_dir_open`: the owner login can write TEST_DIRS when this card starts.
 ShapeCard = collections.namedtuple("ShapeCard", "id recovery_card test_dir_open does")
@@ -46,11 +43,12 @@ Shape = collections.namedtuple("Shape", "title continuation cards notices")
 # Both names of the test directory: the quota view is a second mount of it.
 TEST_DIRS = ("/srv/test", "/srv/quota-view")
 # While `test_dir_open` holds, only the reviewed `detach_test_volume` block may name
-# TEST_DIRS, and only these cards may carry it. The digest is that of the block with
-# its marker lines (`shared_blocks.framed`; a test compares them).
+# TEST_DIRS, and only these cards may carry it; S6-05-reattach runs it before it
+# mounts the volume. The digest is that of the block with its marker lines
+# (`shared_blocks.framed`; a test compares them).
 TAKE_BACK_BLOCK = "detach_test_volume"
-TAKE_BACK_BLOCK_SHA256 = "f75e0cc9708bb471738b9eca2d23c1fd8040222d3e299b1ec673560712ae5413"
-TAKE_BACK_CARDS = ("S6-10-close", "S6-10-stop-recovery")
+TAKE_BACK_BLOCK_SHA256 = "95607a84e76af18250f88d13acce1a7ba8e0038fcc0d4a0bff2ffdd8a413bc52"
+TAKE_BACK_CARDS = ("S6-10-close", "S6-10-stop-recovery", "S6-05-reattach")
 SHAPES = {
     "G1": Shape("install and measure", True, (
         ShapeCard("S6-05", "S6-05-rollback", False,
@@ -66,13 +64,15 @@ SHAPES = {
     # No continuation: a rest of G2 would skip the card that measures again.
     "G2": Shape("closed-state test", False, (
         ShapeCard("S6-08-handover", "S6-10-stop-recovery", False,
-                  "measure again and compare, then hand the test directory to the owner login"),
+                  "measure again and compare, create the /run files, probe the publisher, then "
+                  "hand the test directory to the owner login"),
         ShapeCard("S6-09", "S6-10-stop-recovery", True, "hold the disk cleanup timer"),
         ShapeCard("S6-10", "S6-10-stop-recovery", True,
                   "install the stage and start the service, not enabled at boot"),
         ShapeCard("S6-10-n1", "S6-10-stop-recovery", True, "print the mount evidence, read-only"),
         ShapeCard("S6-10-close", "S6-10-stop-recovery", True,
-                  "stop everything, take the test directory back, check it and leave it detached"),
+                  "stop everything, withdraw the stage and the /run files, take the test "
+                  "directory back, check it and leave it detached"),
         ShapeCard("S6-14-restore-timer", "S6-14-restore-timer-prestage", False,
                   "restore the disk cleanup timer"),
     ), (
@@ -81,7 +81,13 @@ SHAPES = {
         "TEST is not opened: no card in this grant signs an activation or installs the "
         "shipping record.",
         "After this grant no Arxcovo service runs until a later step starts one. The test volume "
-        "and its quota view are detached; a later step has to attach and measure them again.",
+        "and its quota view are detached; S6-05-reattach has to check, attach and measure them "
+        "again. The storage files and the recovery seed stay on disk.",
+        "The first card starts only if S6-10 can still set its deadline when every card before it "
+        "takes its full time.",
+        "If a card fails, S6-10-stop-recovery stops everything. It reports what it finds in the "
+        "test directory and does not call that a pass; the disk cleanup timer stays held until "
+        "its own recovery card runs.",
     )),
 }
 
@@ -92,10 +98,11 @@ RECOVERY_CARDS = collections.OrderedDict((
     ("S6-05-rollback", "undo S6-05"),
     ("S6-06-rollback", "undo S6-06"),
     ("S6-rollback-legacy", "return to the old release, only before the first start of the new one"),
-    ("S6-05-reattach", "attach what is missing of the storage and the network namespace, after G2 or a "
-                        "reboot, and measure again"),
-    ("S6-10-stop-recovery", "stop everything and take the test directory back; TEST was never "
-                            "activated"),
+    ("S6-05-reattach", "after G2 or a reboot: check the test directory and take it back before "
+                        "anything is mounted, attach what is missing of the storage and the network "
+                        "namespace, and measure again"),
+    ("S6-10-stop-recovery", "stop everything and take the test directory back, also with findings, "
+                            "which it lists; TEST was never activated"),
     ("S6-14-restore-timer-prestage", "restore the disk cleanup timer after a stop"),
 ))
 RECOVERY_CARD_IDS = frozenset(RECOVERY_CARDS)
@@ -416,68 +423,84 @@ def clock_refusal(plan, wall, boottime, reserve=0):
 
 # ---- What the text of a plan card may name ----
 #
-# A plan card may name only paths under PATH_ROOTS, and none that the owner
-# login can write. The scan reads literal text: a path assembled from pieces at
-# run time is for the card review to find.
-PATH_ROOTS = ("/dev", "/etc", "/proc", "/run", "/srv", "/sys", "/usr", "/var/lib", "/var/log")
-OWNER_WRITABLE = ("/home", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue", "/run/user", "/run/lock")
-# a path starts after anything but a name character, `/`, or a closing bracket,
-# and also directly after a one-letter option such as `-C/path`
-PATH_TOKEN_RE = re.compile(
-    r"(?=(?:(?<![A-Za-z0-9_.\-/*})\]])|(?<=\s-[A-Za-z]))(/[^\s'\"`;|&<>(),]*))", re.ASCII)
+# Cards run with the working directory `/` and name only absolute, normalized,
+# literal paths under PATH_ROOTS, none of them writable by the owner login. This
+# finds mistakes. It is not a security boundary: a path assembled at run time
+# passes. The boundary is that each card is reviewed, pinned by digest and
+# approved, and that its inputs are root-owned copies.
+PATH_ROOTS = ("/dev", "/etc", "/proc", "/run", "/srv", "/sys", "/usr", "/var/lib", "/var/log",
+              "/bin", "/sbin", "/lib", "/lib64")
+OWNER_WRITABLE = ("/home", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue", "/run/user", "/run/lock",
+                  "/dev/fd", "/dev/stdin", "/dev/pts", "/dev/tty")
+# a path starts after anything but a name character, `/`, or a closing bracket
+PATH_TOKEN_RE = re.compile(r"(?=(?<![A-Za-z0-9_.\-/*})\]])(/[^\s'\"`;|&<>(),]*))", re.ASCII)
+_OPTION_PATH_RE = re.compile(r"((?:^|\s)-[A-Za-z]+)(?=/)", re.ASCII)  # -C/path, -rf/path
 _VAGUE_PATH_RE = re.compile(r"/[^/]*[*?\[{\\].*|/[^/]+/[^/]*[*?\[{\\].*|/(?:dev|run|srv)/\$.*", re.ASCII)
-_PROC_OWNER_RE = re.compile(r"/proc/[^/]+/(?:task/[^/]+/)?(?:cwd|root|fd)(?:/.*)?", re.ASCII)
+_PROC_OWNER_RE = re.compile(r"/proc/[^/]+/(?:task/[^/]+/)?(?:cwd|root|exe|fd|fdinfo|map_files)(?:/.*)?",
+                            re.ASCII)
 _HIDDEN_PATH_RES = (
+    ("a path that is not absolute and normalized",
+     re.compile(r"(?<![\w.])\.\.?/|/\.\.?(?![\w.])")),
     ("a home or temporary directory variable",
      re.compile(r"\$\{?!?(?:HOME|OLDPWD|PWD|TMPDIR|TEMP|TMP|XDG_[A-Z_]+|SUDO_[A-Z]+|USER|LOGNAME)\b")),
     ("a tilde path", re.compile(r"(?:^|[\s:'\"(])~(?=/|[a-z_])|=~(?=/)", re.MULTILINE)),
     ("a home or temporary directory helper",
      re.compile(r"\bexpanduser\b|\bgetpwuid\b|\bgetpwnam\b|\.home\(|\btempfile\b")),
     ("mktemp without a root-only directory",
-     re.compile(r"\bmktemp\b(?![^\n]*\s['\"]?/(?:run|srv|var/lib)/)")),
+     re.compile(r"\bmktemp\b(?!(?:\s+(?:-d|-q|--))*\s+['\"]?/(?:run|srv|var/lib)/)")),
 )
+_DECLARED = r"^\s*(?:(?:export|readonly|local|declare|typeset)\s+(?:-[A-Za-z]+\s+)*)?"
 DEADLINE_RE = re.compile(
-    r"^\s*(?:readonly\s+)?([A-Z0-9_]*(?:DEADLINE|EXPIR|LIFETIME|TTL|TIMEOUT|VALID_FOR)[A-Z0-9_]*)"
-    r"=(.*)$", re.ASCII | re.MULTILINE)
-_OPEN_LINE_RE = re.compile(
-    r"^\s*(?:(?:export|readonly|local|declare|typeset)\s+(?:-[A-Za-z]+\s+)*)?([A-Z][A-Z0-9_]*)=\s*$",
-    re.ASCII | re.MULTILINE)
+    _DECLARED + r"((?:[A-Z0-9]+_)*(?:DEADLINE|EXPIR[A-Z]*|LIFETIME|TTL|TIMEOUT|VALID_FOR)"
+    r"(?:_[A-Z0-9_]*)?)=(.*)$", re.ASCII | re.MULTILINE)
+_OPEN_LINE_RE = re.compile(_DECLARED + r"([A-Z][A-Z0-9_]*)=\s*$", re.ASCII | re.MULTILINE)
+# What no card of G1 or G2 may name, except to say that it is absent.
+_FORBIDDEN = (("sign-activation", "may sign an activation"),
+              ("shipping-credential-history", "may name the shipping record"))
+_RECORD_ABSENT_RE = re.compile(
+    r"^absent ['\"]?/etc/arxcovo/shipping-credential-history\.v1['\"]?$", re.MULTILINE)
 
 
 def under(path, root):
     return path == root or path.startswith(root + "/")
 
 
-def _take_back_lines(text, card):
-    """The line numbers of the exact reviewed block, in a card that may carry it."""
+def _without_take_back(text, card):
+    """`text` with the exact reviewed block blanked out, in a card that may carry it."""
     begin, end = (f"# {word} shared:{TAKE_BACK_BLOCK}" for word in ("BEGIN", "END"))
     lines = text.split("\n")
     if card.id not in TAKE_BACK_CARDS or lines.count(begin) != 1 or lines.count(end) != 1:
-        return range(0)
+        return text
     first, last = lines.index(begin), lines.index(end)
     block = "\n".join(lines[first:last + 1]) + "\n"
-    exact = hashlib.sha256(block.encode("ascii")).hexdigest() == TAKE_BACK_BLOCK_SHA256
-    return range(first + 1, last + 2) if exact else range(0)
+    if hashlib.sha256(block.encode("ascii")).hexdigest() != TAKE_BACK_BLOCK_SHA256:
+        return text
+    return "\n".join(lines[:first] + [""] * (last + 1 - first) + lines[last + 1:])
 
 
-def path_refusal(token, card, plan, take_back=False):
+def _writable(card, plan):
+    return (OWNER_WRITABLE + (plan.bundle_dir, plan.issued_dir)
+            + (TEST_DIRS if card.test_dir_open else ()))
+
+
+def path_refusal(token, card, plan):
     """Why this card may not name this path, or None."""
     path = re.sub(r"/+", "/", token)
-    if path == "/" or take_back and path in TEST_DIRS:
+    if path == "/" or re.fullmatch(r"/@[A-Za-z0-9_-]*", path):  # the latter: a btrfs subvolume
         return None
-    if any(part in (".", "..") for part in path.split("/")):
-        return "is not normalized"
     if _VAGUE_PATH_RE.fullmatch(path):
         return "does not say which location it means"
-    path = path.split(":", 1)[0].rstrip("/")
+    path = path.rstrip("/:")
+    head, _, rest = path.partition(":")  # `/a:/b` and `/a:ro`; `/b` is looked at on its own
+    head = head.rstrip("/")
     for root in (plan.inputs_dir, plan.large_dir):
-        if under(path, root):
-            return None if path in {entry.path for entry in plan.inputs} else "is not a plan input"
-    writable = OWNER_WRITABLE + (plan.bundle_dir, plan.issued_dir)
-    if card.test_dir_open:
-        writable += TEST_DIRS
-    if any(under(path, root) for root in writable) or _PROC_OWNER_RE.fullmatch(path):
+        if under(head, root):
+            named = head in {entry.path for entry in plan.inputs} and (not rest or rest[0] == "/")
+            return None if named else "is not a plan input"
+    if any(under(path, root) or under(head, root) for root in _writable(card, plan)) \
+            or _PROC_OWNER_RE.fullmatch(head):
         return "is writable by the owner login"
+    path = head
     if not any(under(path, root) for root in PATH_ROOTS):
         return "is outside the root-only locations"
     return None
@@ -485,9 +508,10 @@ def path_refusal(token, card, plan, take_back=False):
 
 def check_card_text(review, card, plan):
     """Refuse a plan card's review copy that names an owner-writable path, reads
-    an input other than the root-custody copies, leaves another value open or
-    signs an activation. The runner calls this on the root-owned review copy
-    before every start; the renderer calls it before the approval."""
+    an input other than the root-custody copies, leaves another value open, signs
+    an activation or names the shipping record. The runner calls this on the
+    root-owned review copy before every start; the renderer calls it before the
+    approval. It reads the text as bash does: with continued lines joined."""
     try:
         text = bytes(review).decode("ascii")
     except UnicodeDecodeError:
@@ -496,30 +520,41 @@ def check_card_text(review, card, plan):
         _fail(f"{card.id}: review copy contains a control character")
     if "@@" in text:
         _fail(f"{card.id}: review copy still has an unfilled @@ placeholder")
-    for match in _OPEN_LINE_RE.finditer(text):
+    text = _without_take_back(text, card).replace("\\\n", "\0")
+    plain = text.replace("\0", "")
+    for match in _OPEN_LINE_RE.finditer(plain):
         if match.group(1) not in OPEN_VALUES:
             _fail(f"{card.id}: open value {match.group(1)} is not allowed; only "
                   f"{sorted(OPEN_VALUES)} may vary")
-    if "sign-activation" in text:
-        _fail(f"{card.id}: no card of shape {plan.shape} may sign an activation")
-    take_back = _take_back_lines(text, card)
-    for number, line in enumerate(text.split("\n"), 1):
-        for what, pattern in _HIDDEN_PATH_RES:
+    for word, what in _FORBIDDEN:
+        if word in _RECORD_ABSENT_RE.sub("", plain):
+            _fail(f"{card.id}: no card of shape {plan.shape} {what}")
+    from_root = re.compile(r"(?<![\w./$}-])(?:" + "|".join(
+        re.escape(root[1:]) for root in _writable(card, plan)) + r")(?=/)")
+    number = 0
+    for line in text.split("\n"):
+        number, first = number + 1 + line.count("\0"), number + 1
+        line = _OPTION_PATH_RE.sub(r"\1 ", line.replace("\0", ""))
+        for what, pattern in (*_HIDDEN_PATH_RES, ("a path without its first slash", from_root)):
             if pattern.search(line):
-                _fail(f"{card.id}: line {number} uses {what}")
+                _fail(f"{card.id}: line {first} uses {what}")
         for match in PATH_TOKEN_RE.finditer(line):
-            why = path_refusal(match.group(1), card, plan, number in take_back)
+            why = path_refusal(match.group(1), card, plan)
             if why:
-                _fail(f"{card.id}: line {number} names {match.group(1)}, which {why}")
+                _fail(f"{card.id}: line {first} names {match.group(1)}, which {why}")
 
 
 def deadline_reserve(review, card, plan):
     """Seconds that must be left in the grant when this card starts, or 0 if it
     sets no deadline: its longest deadline, which it may set as late as the end
     of its own runtime. Refuses one that is unknown, not a plain number, over its
-    fixed cap or longer than the whole grant."""
+    fixed cap or longer than the whole grant.
+
+    It sees only a line `NAME=SECONDS` whose name says that it is a deadline. A
+    deadline that is computed, named otherwise or read from an input is not seen;
+    comparing such a one with the end of the grant is left to the card review."""
     longest = 0
-    for match in DEADLINE_RE.finditer(bytes(review).decode("ascii")):
+    for match in DEADLINE_RE.finditer(bytes(review).decode("ascii").replace("\\\n", "")):
         name, value = match.groups()
         if name not in DEADLINE_LIMITS:
             _fail(f"{card.id}: deadline {name} has no fixed upper limit")
@@ -528,6 +563,19 @@ def deadline_reserve(review, card, plan):
             _fail(f"{card.id}: {name} must be a plain number of at most {limit}")
         longest = max(longest, int(value))
     return longest + card.max_runtime_seconds if longest else 0
+
+
+def time_needed(reviews, plan, index=0):
+    """Seconds that must be left when card `index` starts, so that this card and each
+    later one that sets a deadline still can, even if every card before it takes its
+    full time. `reviews`: {card id: review bytes} of the cards from `index` on. The
+    first card of a grant so refuses before anything is changed or handed over."""
+    needed = before = 0
+    for card in plan.cards[index:]:
+        reserve = deadline_reserve(reviews[card.id], card, plan)
+        needed = max(needed, before + reserve if reserve else 0)
+        before += card.max_runtime_seconds
+    return needed
 
 
 def _placeholder(name):

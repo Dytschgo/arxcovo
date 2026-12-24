@@ -397,7 +397,9 @@ class CardTextTests(unittest.TestCase):
                      "cp '/var/lib/arxcovo-session2-large/example.disk' /srv/golden/x",
                      "findmnt -rno TARGET / ", 'echo "a/b and $dir/home and ${dir}/tmp"',
                      "temp=", "local temp_id=", "[[ $x =~ ^[a-z]+$ ]]", "python: v&~0xc1",
-                     "d=$(mktemp -d /run/arx-x.XXXXXXXXXX)", "echo ok 2>/dev/null"):
+                     "d=$(mktemp -d /run/arx-x.XXXXXXXXXX)", "echo ok 2>/dev/null", "/bin/bash -n x",
+                     "mktemp -d -- '/run/x.XX'", "mount -o subvol=/@example,ro", "grep -v a/b",
+                     "stat \\\n  /etc/machine-id", "find . -type f", "echo done. /etc/fstab ..."):
             self.check(line)
 
     def test_owner_writable_paths_refuse(self):
@@ -407,15 +409,26 @@ class CardTextTests(unittest.TestCase):
                      "for f in {/usr/a,/tmp/b}; do :; done", "# reads /home/owner/x",
                      "cat /proc/self/cwd/x", "ls /proc/$pid/root/x", "cat /proc/1/task/1/cwd"):
             self.refused(line, why="writable by the owner login")
-        for line in ("cat /usr/../home/x", "cat /usr/./x"):
-            self.refused(line, why="not normalized")
+        for line in ("cat /usr/../home/x", "cat /usr/./x", "cat ./home/owner/x", "cat ../home/x",
+                     "cat ./tmp/x", "stat ./srv/test/x", "cat $d/../x", "x=../y", "ls /srv/.."):
+            self.refused(line, why="not absolute and normalized")
+        for line in ("cat home/owner/x", "x='tmp/y'", "cat run/user/1234/x"):  # they run in /
+            self.refused(line, why="without its first slash")
+        for line in ("rm -rf/home/x", "tar -xf/tmp/x", "cat /ho\\\nme/owner/x", "cat \\\n/tmp/x",
+                     "cat /proc/$pid/exe", "ls /proc/1/map_files/x", "cat /dev/fd/3", "cat /dev/stdin",
+                     "echo x > /dev/pts/0", "cat /home:x", "cat /run/user:ro"):
+            self.refused(line, why="writable by the owner login")
+        self.refused("stat -IB/srv/test/x", "S6-10", "writable by the owner login")
+        self.refused("stat srv/test/x", "S6-10", "without its first slash")
+        self.refused("true\ntrue \\\n  a \\\n  b\ncat /tmp/x", why="line 12 names /tmp/x")
         for line in ("cat /h*/x", "cat /run/use?/1", "cat /dev/s[h]m/x", "cat /run/$d/x"):
             self.refused(line, why="does not say which location")
         for line in ("cat /opt/x", "cat /mnt/x", "ls /root", "cat /var/x"):
             self.refused(line, why="outside the root-only locations")
         for line in ("cat $HOME/x", 'cat "${HOME}/x"', "cat ~/x", "cat ~owner/x", "cd $OLDPWD",
                      "mktemp -d", 'x=$(mktemp "$d/x.XXXX")', "import tempfile", "P.home()",
-                     "os.path.expanduser(x)", "echo $SUDO_USER"):
+                     "os.path.expanduser(x)", "echo $SUDO_USER", "mktemp -d # /run/x",
+                     "mktemp -p /run -d"):
             self.refused(line, why="uses")
 
     def test_the_plans_own_owner_directories_refuse_wherever_they_are(self):
@@ -428,7 +441,8 @@ class CardTextTests(unittest.TestCase):
     def test_only_declared_root_copies_count_as_inputs(self):
         for line in ("cat /var/lib/arxcovo-session2-inputs/other.json",
                      "ls /var/lib/arxcovo-session2-inputs", "I=/var/lib/arxcovo-session2-large/",
-                     "cat /var/lib/arxcovo-session2-inputs/example.disk"):
+                     "cat /var/lib/arxcovo-session2-inputs/example.disk",
+                     "cat /var/lib/arxcovo-session2-inputs/example-input.json:other"):
             self.refused(line, why="is not a plan input")
 
     def test_the_test_directory_is_refused_while_the_owner_login_can_write_it(self):
@@ -472,8 +486,24 @@ class CardTextTests(unittest.TestCase):
                 reserve(value)
         with self.assertRaises(schema.PlanError):  # a shorter grant lowers the limit
             reserve(3601, expires_utc_epoch=NOW - 60 + 3600)
-        with self.assertRaises(schema.PlanError):
-            reserve(60, name="MY_TIMEOUT")
+        for name in ("MY_TIMEOUT", "export X_TTL", "declare -r EXPIRES_UTC", "local DEADLINE"):
+            with self.assertRaises(schema.PlanError, msg=name):
+                reserve(60, name=name)
+        for name in ("export", "readonly", "declare -ri", "  export"):
+            self.assertEqual(reserve(60, name=f"{name} PREPARATION_LIFETIME_SECONDS"), 660)
+        # not a deadline, or one that only the card review can see
+        for name in ("SETTLE_SECONDS", "prep_seconds", "END=$((ISSUED_UTC_SECONDS + 28800)) #"):
+            self.assertEqual(reserve(60, name=name), 0)
+
+    def test_the_first_card_needs_the_time_of_every_later_deadline(self):
+        """S6-10 sets a deadline: S6-08-handover must not hand over the directory first
+        and leave S6-10 to be refused for lack of time."""
+        plan = self.plans["G2"]
+        reviews = {card.id: review_bytes(card.id) for card in plan.cards}
+        self.assertEqual(schema.time_needed(reviews, plan), 0)
+        reviews["S6-10"] += b"PREPARATION_LIFETIME_SECONDS=3600\n"
+        self.assertEqual([schema.time_needed(reviews, plan, index) for index in range(6)],
+                         [1200 + 4200, 600 + 4200, 4200, 0, 0, 0])
 
     def test_the_reserve_is_checked_on_both_clocks(self):
         plan = self.plans["G2"]
@@ -490,7 +520,14 @@ class CardTextTests(unittest.TestCase):
         self.refused("x='@@HOST_SHA256@@'", why="placeholder")
 
     def test_no_signing_and_no_hidden_characters(self):
-        self.refused("arxd service sign-activation", why="sign an activation")
+        for line in ("arxd service sign-activation", "arxd service sign-\\\nactivation"):
+            self.refused(line, why="sign an activation")
+        self.check("absent '/etc/arxcovo/shipping-credential-history.v1'")
+        for card in ("S6-08", "S6-10-close"):
+            for line in ("cp x /etc/arxcovo/shipping-credential-history.v1",
+                         'mv x "$etc/shipping-credential-history.v1"',
+                         "absent /etc/arxcovo/shipping-credential-history.v1; rm x"):
+                self.refused(line, card, "may name the shipping record")
         for line in ("echo \u200b", "echo \x1b[2K", "echo \r"):
             self.refused(line)
 
