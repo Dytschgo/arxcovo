@@ -21,12 +21,12 @@ MOSTLY = 8  # of 10
 
 def attempt(server, name, variant):
     """(how the try ended, seconds). Any complete DNS answer to this very question counts, also "no such name"."""
-    start = time.monotonic()
+    start = time.perf_counter()  # monotonic() moves in steps of 16 ms on the runner
     label, _, zone = name.partition('.')
     q, data, connected = F.query(label, zone=zone), b'', False
 
     def rest():
-        t = start + LIMIT - time.monotonic()
+        t = start + LIMIT - time.perf_counter()
         if t <= 0:
             raise socket.timeout
         return t
@@ -58,7 +58,7 @@ def attempt(server, name, variant):
         how = 'no connection (%s)' % how
     elif data and 'answer' not in how:
         how += ' after part of an answer'
-    return how, time.monotonic() - start
+    return how, time.perf_counter() - start
 
 
 def judged(answers):

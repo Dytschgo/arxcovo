@@ -160,6 +160,11 @@ open, B closes it right after the query, C closes it 10 ms after. Each try asks 
 repeated name would be answered from the server's cache. The suspicion is confirmed only if A gets at least 8 answers and B at most
 2. The result is only printed and never fails the job.
 
+**Confirmed on 2026-12-24** ([51621256708](https://github.com/Dytschgo/arxcovo/actions/runs/51621256708)): A got 10 answers, after 47 to 328 ms; B
+none, each connection was closed at once; C 2, both within 16 ms. So a guest's TCP query is answered only if the answer comes before
+the guest's FIN. In the guest that gap was 6 to 8 ms in four local boots. The local boots of #1122 could not show this: their
+listener answered in under 1 ms.
+
 ## Starting the trial
 
 The trial is started by hand only, for the commit in its own repository variable `PKTMON_PROBE_REVIEWED_SHA`, and only as a
