@@ -1,7 +1,7 @@
 """What `pktmon filter list` really prints on a GitHub-hosted runner: with no filter, with this harness's filter, and
 again with none (see README.md). It lists, adds and removes that one filter and nothing else: no capture, no lookup, no
 DNS change, no QEMU. It is not the pktmon trial, leaves nothing for it to find and says nothing about the DNS rule."""
-import contextlib, os, re, shutil, sys, time
+import contextlib, os, re, shutil, sys, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -18,14 +18,14 @@ OURS = 'Packet Filters:\n     # Name   Port \n     - ----   ---- \n     1 arxdns
 WANT = {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted', 'RUNNER_OS': 'Windows', 'ImageOS': 'win22', 'USERNAME': 'runneradmin',
         'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REPOSITORY': 'Dytschgo/arxcovo'}
 WORKFLOW = 'Dytschgo/arxcovo/.github/workflows/fence-guards.yml@'
-OTHERS = ('ARXCOVO_PKTMON_PROBE', 'PKTMON_PROBE_SHA', 'ARXCOVO_DNS_FENCE', 'REVIEWED_SHA')  # the trial's and the experiment's
+OTHERS = ('ARXCOVO_PKTMON_PROBE', 'PKTMON_PROBE_SHA', 'ARXCOVO_DNS_FENCE', 'REVIEWED_SHA', 'ARXCOVO_BOOT_CHECK', 'BOOT_CHECK_SHA')  # the dispatch-only jobs'
 
 
 def guard(env):
     """Only the pull-request job on a disposable runner. Both dispatch-only jobs are refused here, as this one is there."""
     bad = [k for k, v in WANT.items() if env.get(k) != v] + [k for k in OTHERS if k in env]
     bad += [] if env.get('GITHUB_WORKFLOW_REF', '').startswith(WORKFLOW) else ['GITHUB_WORKFLOW_REF']
-    bad += ['owner data folder'] if Path(P.OWNER_DATA).exists() else []
+    bad += ['owner data folder'] if P.there(P.OWNER_DATA) else []
     bad += ([] if shutil.which('pktmon') else ['pktmon']) + ([] if P.elevated() else ['elevation'])
     if bad:
         raise F.Refused('refusing: not the hosted guard job (%s)' % ','.join(bad))
@@ -87,6 +87,7 @@ def readback():
 
 def main(env):
     """0: every list read as known and the filter is gone. 1: not so. 2: refused, and nothing was run."""
+    threading.excepthook = lambda a: None  # never a traceback in the log
     try:
         guard(env)
     except Exception as e:  # noqa: BLE001

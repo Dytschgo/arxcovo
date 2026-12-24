@@ -450,9 +450,11 @@ def info_state(text):
     return 'restrict=' + values[0] if len(values) == 1 else None
 
 
-def slirp_loaded(paths, expected, digest):
+def slirp_loaded(paths, expected, digest, resolve=lambda p: p):
+    """Exactly one loaded libslirp-0.dll, and it is the expected file. `resolve` turns a path into its file's one real path, so
+    another spelling of the folder (a junction, an 8.3 name) is not another file."""
     hits = [p for p in paths if p.replace('/', '\\').rsplit('\\', 1)[-1].lower() == 'libslirp-0.dll']
-    return len(hits) == 1 and hits[0].lower() == expected.lower() and digest == SLIRP_DLL_SHA256
+    return len(hits) == 1 and resolve(hits[0]).lower() == resolve(expected).lower() and digest == SLIRP_DLL_SHA256
 
 
 def plan_boots():
