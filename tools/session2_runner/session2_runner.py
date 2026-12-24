@@ -1,5 +1,8 @@
 #!/usr/bin/python3
-"""Session 2 single-approval scoped root runner (ADR 0093 amendment 2026-12-21).
+"""Session 2 scoped root runner (ADR 0093 amendments 2026-12-21 and 2026-12-24).
+
+PROPOSED, NOT APPROVED: the plan shapes, root-custody inputs and clock checks of
+the 2026-12-24 amendment need the owner's decision.
 
 The pinned C wrapper (`runner_wrapper.c`) verifies this file and the plan by
 SHA-256 on open descriptors and executes it as
@@ -7,9 +10,10 @@ SHA-256 on open descriptors and executes it as
 named by `ARXCOVO_SESSION2_PLAN_FD`. The expiry timer and boot cleanup units run
 it directly as root with `--timer-expire` or `--boot-cleanup`.
 
-`next` runs exactly one card: `plan.cards[next_index]`, after a strict
-line-by-line comparison of the owner-issued card against its root-owned review
-copy, `bash -n` and an unprivileged `--check`. Any refusal, failure, timeout,
+`next` runs exactly one card: `plan.cards[next_index]`, after a check of what the
+card's text names (`plan_schema.check_card_text`), a strict line-by-line
+comparison of the owner-issued card against its root-owned review copy,
+`bash -n` and an unprivileged `--check`. Any refusal, failure, timeout,
 expiry or reboot revokes the whole grant. Recovery cards are never in the plan.
 Once `next` has finished with the card and released the lock, it copies the
 card's log, capped at 1 MiB, to its own stdout in one frame (`output_frame`;
@@ -123,14 +127,31 @@ def decode_state(data, plan, plan_sha256):
     return state
 
 
-def check_refusals(output):
-    """Count `refuse` verdict lines in a card's --check output."""
-    count = 0
-    for line in output.decode("utf-8", "replace").splitlines():
-        words = line.split(None, 1)
-        if words and words[0] == "refuse":
-            count += 1
-    return count
+def check_verdict(output):
+    """Why a card's --check output is not a pass, or None.
+
+    Every line must be `pass NAME` or `unknown NAME`, the last one must be whole
+    and at least one must be a `pass`, so empty, cut-off or framed output and
+    any other line refuse. `unknown` is what the owner login cannot see; the
+    card checks it again as root."""
+    if not output.endswith(b"\n"):
+        return "check_output_empty_or_cut"
+    passed = 0
+    for line in output[:-1].split(b"\n"):
+        verdict, _, name = line.partition(b" ")
+        if verdict == b"refuse":
+            return "check_refused"
+        if verdict not in (b"pass", b"unknown") or not name.strip():
+            return "check_output_unknown_line"
+        passed += verdict == b"pass"
+    return None if passed else "check_passed_nothing"
+
+
+def write_all(fd, data):
+    """os.write may write less than asked, for example on a nearly full disk."""
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
 
 
 def sudoers_delta(before, after, grant_name, grant_sha256, grant_revoked):
@@ -320,6 +341,11 @@ class PosixOps:
     def monotonic(self):
         return time.monotonic()
 
+    def boottime(self):
+        """Whole seconds since this boot; no wall-clock change moves it, and it
+        also counts time spent suspended."""
+        return int(time.clock_gettime(time.CLOCK_BOOTTIME))
+
     def sleep(self, seconds):
         time.sleep(seconds)
 
@@ -363,8 +389,9 @@ class PosixOps:
     def _read(self, path, uid, max_bytes, trusted):
         parent, name = self._parent(path, trusted)
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY,
-                         dir_fd=parent)
+            # O_NONBLOCK: a planted pipe is refused below instead of hanging here
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                         | os.O_NOCTTY, dir_fd=parent)
         except FileNotFoundError:
             raise Refusal(EXIT_REFUSED, "file_missing") from None
         except OSError:
@@ -410,11 +437,18 @@ class PosixOps:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                          0o600, dir_fd=parent)
             try:
-                os.write(fd, data)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+                try:
+                    write_all(fd, data)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+            except OSError:  # e.g. a full disk: the old state stays, the next try can write
+                try:
+                    os.unlink(tmp, dir_fd=parent)
+                except OSError:
+                    pass
+                raise
             os.fsync(parent)
         finally:
             os.close(parent)
@@ -430,7 +464,7 @@ class PosixOps:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid not in self.trusted:
                 raise Refusal(EXIT_REFUSED, "log_custody")
-            os.write(fd, line.encode("utf-8") + b"\n")
+            write_all(fd, line.encode("utf-8") + b"\n")
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -624,7 +658,7 @@ class PosixOps:
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                          0o600, dir_fd=dfd)
             try:
-                os.write(fd, data)
+                write_all(fd, data)
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -881,13 +915,19 @@ class PosixOps:
                          f"{stat.S_IMODE(st.st_mode):o} {st.st_size} {digest}")
         return "\n".join(lines)
 
+    def _tool(self, argv):
+        """The exit code; 126 when the tool cannot be started (no memory, no
+        process slot), so a revocation goes on and reports itself incomplete."""
+        try:
+            return self.run(argv, timeout=60)[0]
+        except (OSError, MemoryError, subprocess.SubprocessError):
+            return 126
+
     def visudo_check(self):
-        rc, _ = self.run([VISUDO, "-c", "-q"], timeout=60)
-        return rc
+        return self._tool([VISUDO, "-c", "-q"])
 
     def systemctl(self, *args):
-        rc, _ = self.run([SYSTEMCTL, *args], timeout=60)
-        return rc
+        return self._tool([SYSTEMCTL, *args])
 
 
 class Runner:
@@ -905,6 +945,7 @@ class Runner:
         self.sudoers_dir = os.path.dirname(self.plan.sudoers_path)
         self.grant_owner = "0:0"  # uid:gid of the drop-in in sudoers_snapshot
         self.libexec_dir = os.path.dirname(self.plan.runner_path)
+        self.check_card_text = schema.check_card_text
         self._ran_card = None  # (handle, card id, log path) of the card this `next` launched
 
     # state and logs
@@ -918,7 +959,8 @@ class Runner:
         self.ops.write_state(self.state_path, encode_state(state))
 
     def audit(self, record):
-        record = dict(record, plan_sha256=self.plan_sha256)
+        record = dict(record, plan_sha256=self.plan_sha256, shape=self.plan.shape,
+                      reviewed_evidence_sha256=self.plan.reviewed_evidence_sha256)
         self.ops.append_line(self.audit_path, json.dumps(record, sort_keys=True,
                                                          separators=(",", ":")))
         summary = " ".join(f"{key}={record[key]}" for key in
@@ -937,7 +979,8 @@ class Runner:
                  f"{PERSISTENT_UNIT_DIR}/{BOOT_UNIT}", f"{BOOT_WANTS_DIR}/{BOOT_UNIT}")
         leftovers = [path for path in units if not ops.unlink(path)]
         ops.systemctl("daemon-reload")
-        for path in (self.libexec_dir, self.plan.review_dir):
+        for path in (self.libexec_dir, self.plan.review_dir, self.plan.inputs_dir,
+                     self.plan.large_dir):
             if not ops.remove_tree(path):
                 leftovers.append(path)
         # the exec copies live under the state directory: never follow an
@@ -1081,6 +1124,7 @@ class Runner:
         Returns (refusal or None, launch_utc). The clock is read last, after the
         boot ID, the marker, the in-memory and persisted state and the
         /etc/sudoers.d snapshot, and that one checked value is the start time.
+        The monotonic clock is checked with it, on the boot just confirmed.
         """
         ops, plan = self.ops, self.plan
         if ops.marker_present(self.marker_path):
@@ -1097,10 +1141,8 @@ class Runner:
             return "grant_missing", None
         if ops.marker_present(self.marker_path):
             return "revoked_marker", None
-        launch_utc = ops.now()
-        if launch_utc > plan.expires_utc_epoch:
-            return "start_deadline_passed", launch_utc
-        return None, launch_utc
+        boottime, launch_utc = ops.boottime(), ops.now()
+        return schema.clock_refusal(plan, launch_utc, boottime), launch_utc
 
     # verbs
     def cmd_next(self):
@@ -1179,7 +1221,7 @@ class Runner:
                         failures={"persistence_error": record["persistence_error"]})
             return EXIT_REFUSED
         if (state["expired"] or ops.marker_present(self.marker_path) or ops.boot_id() != plan.boot_id
-                or ops.now() > plan.expires_utc_epoch):
+                or schema.clock_refusal(plan, ops.now(), ops.boottime())):
             self.revoke(state, "refused_expired")
             return EXIT_EXPIRED
         index = state["next_index"]
@@ -1193,10 +1235,11 @@ class Runner:
             review = ops.read_root_file(f"{plan.review_dir}/{card.id}.sh", schema.MAX_CARD_BYTES)
             if sha256_hex(review) != card.review_sha256:
                 raise Refusal(EXIT_REFUSED, "review_digest_mismatch")
+            self.check_card_text(review, card, plan)
             issued = ops.read_owner_file(f"{plan.issued_dir}/{card.id}-issued.sh", plan.owner_uid,
                                          schema.MAX_CARD_BYTES)
             values = schema.check_issued_card(review, issued, card, ops.now(),
-                                              set(state["used_nonces"]))
+                                              set(state["used_nonces"]), plan.boot_id)
             nonce = values[schema.NONCE_NAME]
             base.update(issued_sha256=sha256_hex(issued), nonce=nonce)
             copy = ops.write_exec_copy(self.exec_dir, f"{card.id}.{nonce[:16]}.sh", issued)
@@ -1206,9 +1249,11 @@ class Runner:
             rc, out = ops.run([BASH, "-s", "--", "--check"], timeout=CHECK_TIMEOUT_SECONDS,
                               stdin_path=copy, owner=(plan.owner_uid, plan.owner_gid))
             _say(stuff_lines(out).decode("utf-8", "replace"), sys.stdout)  # no frame lines
-            if rc != 0 or len(out) > MAX_CHECK_OUTPUT or check_refusals(out):
-                raise Refusal(EXIT_REFUSED, f"check_refused rc={rc}")
-        except (Refusal, schema.PlanError) as exc:
+            verdict = check_verdict(out)
+            if rc != 0 or len(out) > MAX_CHECK_OUTPUT or verdict:
+                raise Refusal(EXIT_REFUSED, f"{verdict or 'check_failed'} rc={rc}")
+        except (Refusal, schema.PlanError, OSError, MemoryError) as exc:
+            # an OSError here is the host's, e.g. a full disk under the exec copy
             _say(f"refuse {card.id}: {exc}")
             return self._abort(state, "aborted", dict(base, refusal=str(exc)), EXIT_REFUSED)
 
@@ -1475,7 +1520,7 @@ def main(argv=None):
             ops = PosixOps()
             try:
                 runner = Runner(_read_plan_fd(), ops, production=True)
-            except (Refusal, schema.PlanError, OSError):
+            except (Refusal, schema.PlanError, OSError, MemoryError):
                 fail_closed(ops)
                 raise
             return runner.cmd_next() if argv == ["next"] else runner.cmd_revoke()
@@ -1489,7 +1534,7 @@ def main(argv=None):
                 if sha256_hex(data) != argv[4]:
                     raise Refusal(EXIT_REFUSED, "plan_digest_mismatch")
                 runner = Runner(data, ops, production=True)
-            except (Refusal, schema.PlanError):
+            except (Refusal, schema.PlanError, OSError, MemoryError):
                 fail_closed(ops)
                 raise
             return runner.cmd_timer_expire() if argv[0] == "--timer-expire" \

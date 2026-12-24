@@ -33,7 +33,8 @@ import build_runner
 import card_output as consumer
 import plan_schema as schema
 import session2_runner as runner
-from test_plan_schema import CARD_IDS, NOW, BOOT_ID, encode, issue, make_plan, nonce, review_bytes
+from test_plan_schema import (BOOT_ID, BOOTTIME, CARD_IDS, NOW, encode, issue, make_plan, nonce,
+                              plan_input, review_bytes)
 
 TERM, KILL = runner.SIGTERM, runner.SIGKILL
 LINUX = sys.platform.startswith("linux") and os.path.exists("/usr/bin/bash")
@@ -96,6 +97,7 @@ class FakeHandle:
 class FakeOps:
     def __init__(self):
         self.mono = 100.0
+        self.wall_offset = 0  # what someone set the wall clock forward or back by
         self.boot = BOOT_ID
         self.files, self.owner_files, self.lines = {}, {}, {}
         self.paths = set()
@@ -145,10 +147,13 @@ class FakeOps:
             raise runner.Refusal(runner.EXIT_REFUSED, "path_walk_failed")
 
     def now(self):
-        return int(NOW + (self.mono - 100.0))
+        return int(NOW + self.wall_offset + (self.mono - 100.0))
 
     def monotonic(self):
         return self.mono
+
+    def boottime(self):
+        return int(BOOTTIME + (self.mono - 100.0))
 
     def sleep(self, seconds):
         if self.on_sleep:
@@ -345,6 +350,7 @@ class FakeRunnerTests(unittest.TestCase):
             self.ops.files[f"{plan.review_dir}/{card.id}.sh"] = review
             self.ops.owner_files[f"{plan.issued_dir}/{card.id}-issued.sh"] = issue(review, nonce(index + 1))
         self.artifacts = {plan.sudoers_path, self.runner.libexec_dir, plan.review_dir,
+                          plan.inputs_dir, plan.large_dir,
                           f"{runner.RUNTIME_UNIT_DIR}/{runner.TIMER_UNIT}",
                           f"{runner.RUNTIME_UNIT_DIR}/{runner.TIMER_SERVICE}",
                           f"{runner.PERSISTENT_UNIT_DIR}/{runner.BOOT_UNIT}",
@@ -381,8 +387,8 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(self.ops.spawned, list(CARD_IDS))
         self.assert_revoked("complete")
         state = self.state()
-        self.assertEqual((state["status"], state["next_index"]), ("revoked", 3))
-        self.assertEqual(state["used_nonces"], [nonce(1), nonce(2), nonce(3)])
+        self.assertEqual((state["status"], state["next_index"]), ("revoked", 4))
+        self.assertEqual(state["used_nonces"], [nonce(n) for n in (1, 2, 3, 4)])
         completed = [r for r in self.audit() if r.get("event") == "completed"]
         self.assertEqual([r["card_id"] for r in completed], list(CARD_IDS))
         for record in completed:
@@ -391,13 +397,13 @@ class FakeRunnerTests(unittest.TestCase):
             for key in ("review_sha256", "issued_sha256", "nonce", "started_utc", "finished_utc"):
                 self.assertIn(key, record)
         self.assertTrue(self.ops.lines[self.runner.plan.cards_log_path])
-        self.assertEqual(self.ops.shielded, 3)
-        self.assertEqual(len(self.ops.logs), 3)
+        self.assertEqual(self.ops.shielded, 4)
+        self.assertEqual(len(self.ops.logs), 4)
         for log, record in zip(self.ops.logs, completed):
             self.assertTrue(log.startswith(self.runner.output_dir + "/" + record["card_id"] + "."))
             self.assertEqual(record["output_log"], log)
         self.assertEqual(self.runner.cmd_next(), runner.EXIT_REFUSED)
-        self.assertEqual(len(self.ops.spawned), 3)
+        self.assertEqual(len(self.ops.spawned), 4)
 
     def test_in_flight_is_recorded_before_waiting(self):
         seen = []
@@ -407,7 +413,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(inflight["card_id"], "S6-05")
         self.assertEqual(inflight["child_pgid"], inflight["child_pid"])
         self.assertEqual(inflight["child_starttime_ticks"], 1000 + inflight["child_pid"])
-        self.assertEqual(inflight["recovery_card"], "S6-10-stop-recovery")
+        self.assertEqual(inflight["recovery_card"], "S6-05-rollback")
         self.assertIsNone(self.state()["in_flight"])
 
     def assert_aborted(self, code, status="aborted", spawned=()):
@@ -417,7 +423,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertIsNone(self.state()["in_flight"])
         self.assert_revoked(f"revoked_after_{status}")
         failed = [r for r in self.audit() if r.get("event") == status][0]
-        self.assertEqual(failed["recovery_card"], "S6-10-stop-recovery")
+        self.assertEqual(failed["recovery_card"], "S6-05-rollback")
         return failed
 
     def test_check_refusal_aborts_and_revokes(self):
@@ -509,7 +515,7 @@ class FakeRunnerTests(unittest.TestCase):
         def expire():
             self.ops.mono = 100.0 + (self.runner.plan.expires_utc_epoch - NOW) + 1
         self.ops.on_check = expire
-        self.assert_refused_at_start("start_deadline_passed")
+        self.assert_refused_at_start("deadline_passed")
 
     def test_timer_firing_during_check_never_starts_the_card(self):
         def timer():  # what the timer does before it waits for the lock
@@ -542,7 +548,7 @@ class FakeRunnerTests(unittest.TestCase):
                        lambda: self.runner.revoke(None, "x"),
                        lambda: self.runner.settle_stale_in_flight(
                            dict(self.state(), in_flight={"card_id": "S6-05",
-                                                         "recovery_card": "S6-10-stop-recovery"}),
+                                                         "recovery_card": "S6-05-rollback"}),
                            "next")):
             self.setUp()
             action()
@@ -934,14 +940,14 @@ class FakeRunnerTests(unittest.TestCase):
                     self.assertFalse(self.artifacts & self.ops.paths, "artifacts left behind")
                     error = f"{fault}:EIO"
                     self.assertIn("persistence_failed event=aborted_mid_card failed_card=S6-07 "
-                                  "recovery_card=S6-14-restore-timer-prestage marker_error=EIO "
+                                  "recovery_card=S6-rollback-legacy marker_error=EIO "
                                   f"persistence_error={error}", written)
                     self.assertIn("revoke_incomplete marker_error=EIO", written)
                     if fault == "audit":
                         self.assertIn(f"audit_failed event={event} marker_error=EIO "
                                       f"revocation=incomplete persistence_error={error} "
                                       "failed_card=S6-07 "
-                                      "recovery_card=S6-14-restore-timer-prestage", written)
+                                      "recovery_card=S6-rollback-legacy", written)
                     else:
                         last = self.audit()[-1]
                         self.assertEqual(
@@ -949,7 +955,7 @@ class FakeRunnerTests(unittest.TestCase):
                              last["persistence_error"], last["failed_card"],
                              last["recovery_card"]),
                             (event, "incomplete", "EIO", error, "S6-07",
-                             "S6-14-restore-timer-prestage"))
+                             "S6-rollback-legacy"))
                         self.assertIn(self.runner.state_path, last["leftovers"])
 
     def test_a_failed_state_write_while_aborting_still_revokes(self):
@@ -960,7 +966,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertNotIn(self.runner.plan.sudoers_path, self.ops.paths)
         self.assertFalse(self.artifacts & self.ops.paths)
         self.assertIn("persistence_failed event=aborted failed_card=S6-05 "
-                      "recovery_card=S6-10-stop-recovery", written)
+                      "recovery_card=S6-05-rollback", written)
         last = self.audit()[-1]
         self.assertEqual((last["event"], last["revocation"], last["persistence_error"]),
                          ("revoked_after_aborted", "incomplete", "state_write:EIO"))
@@ -1011,7 +1017,7 @@ class FakeRunnerTests(unittest.TestCase):
                 self.ops.mono += 1  # the clock ticks while the boot ID is read
         self.ops.on_check = at_deadline
         self.ops.on_boot_id = tick
-        self.assert_refused_at_start("start_deadline_passed")
+        self.assert_refused_at_start("deadline_passed")
 
     def test_launch_exactly_at_the_deadline_records_that_time(self):
         expires = self.runner.plan.expires_utc_epoch
@@ -1168,7 +1174,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertGreater(at - (100.0 - 10), 600)
         aborted = [r for r in self.audit() if r.get("event") == "aborted_mid_card"][0]
         self.assertEqual((aborted["failed_card"], aborted["recovery_card"], aborted["stale_from"]),
-                         ("S6-07", "S6-14-restore-timer-prestage", "next"))
+                         ("S6-07", "S6-rollback-legacy", "next"))
         self.assertEqual(self.state()["status"], "aborted_mid_card")
         self.assert_revoked("revoked_after_aborted_mid_card")
 
@@ -1182,7 +1188,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assert_revoked("aborted_mid_card")
         last = self.audit()[-1]
         self.assertEqual((last["failed_card"], last["recovery_card"]),
-                         ("S6-07", "S6-14-restore-timer-prestage"))
+                         ("S6-07", "S6-rollback-legacy"))
         self.assertIsNone(self.state()["in_flight"])
 
     def test_dead_next_whose_card_already_exited_is_recorded_without_signals(self):
@@ -1202,14 +1208,14 @@ class FakeRunnerTests(unittest.TestCase):
 
     def test_stale_in_flight_from_a_crash_aborts(self):
         state = self.state()
-        state["in_flight"] = {"card_id": "S6-05", "recovery_card": "S6-10-stop-recovery"}
+        state["in_flight"] = {"card_id": "S6-05", "recovery_card": "S6-05-rollback"}
         self.ops.state_bytes = runner.encode_state(state)
         self.assert_aborted(runner.EXIT_REFUSED, "aborted_mid_card")
 
     def test_nonce_reuse_across_cards_aborts(self):
         plan = self.runner.plan
-        review = review_bytes("S6-07")
-        self.ops.owner_files[f"{plan.issued_dir}/S6-07-issued.sh"] = issue(review, nonce(1))
+        review = review_bytes("S6-06")
+        self.ops.owner_files[f"{plan.issued_dir}/S6-06-issued.sh"] = issue(review, nonce(1))
         self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
         self.assertEqual(self.runner.cmd_next(), runner.EXIT_REFUSED)
         self.assertEqual(self.ops.spawned, ["S6-05"])
@@ -1220,7 +1226,7 @@ class FakeRunnerTests(unittest.TestCase):
         with self.assertRaises(runner.Refusal):
             runner.decode_state(runner.encode_state(state), self.runner.plan, self.runner.plan_sha256)
         state = runner.initial_state(self.runner.plan_sha256, GRANT_SHA)
-        for mutate in (lambda s: s.update(extra=1), lambda s: s.update(next_index=4),
+        for mutate in (lambda s: s.update(extra=1), lambda s: s.update(next_index=5),
                        lambda s: s.update(status="paused"), lambda s: s.update(expired=0),
                        lambda s: s.update(grant_sha256="A7" * 32), lambda s: s.update(grant_sha256="")):
             bad = dict(state)
@@ -1230,9 +1236,114 @@ class FakeRunnerTests(unittest.TestCase):
         with self.assertRaises(runner.Refusal):
             runner.decode_state(b"{", self.runner.plan, self.runner.plan_sha256)
 
-    def test_check_refusal_counting(self):
-        self.assertEqual(runner.check_refusals(b"pass a\nunknown b\nrefuse c\nrefuse  d\n"), 2)
-        self.assertEqual(runner.check_refusals(b"pass refuse\n  refuse x\nrefused y\n"), 1)
+    def test_check_verdict_needs_a_pass_and_refuses_unknown_lines(self):
+        for output in (b"pass a\n", b"pass a\nunknown b\n", b"unknown b\npass a\n",
+                       b"pass refuse\n", b"pass name_with=value\n"):
+            self.assertIsNone(runner.check_verdict(output), output)
+        frame = runner.output_frame("S6-05", "S6-05.0123456789abcdef.log", 0, "complete", 7,
+                                    b"pass a\n")
+        for output, reason in (
+                (b"", "check_output_empty_or_cut"), (b"pass a", "check_output_empty_or_cut"),
+                (b"pass a\npass b", "check_output_empty_or_cut"),
+                (b"pass a\nrefuse b\n", "check_refused"), (b"refuse\n", "check_refused"),
+                (b"unknown a\n", "check_passed_nothing"),
+                (b"\n", "check_output_unknown_line"), (b"pass a\n\n", "check_output_unknown_line"),
+                (b"pass\n", "check_output_unknown_line"), (b"pass \n", "check_output_unknown_line"),
+                (b" pass a\n", "check_output_unknown_line"), (b"PASS a\n", "check_output_unknown_line"),
+                (b"pass a\n  refuse x\n", "check_output_unknown_line"),
+                (b"pass a\nrefused y\n", "check_output_unknown_line"),
+                (b"pass a\nrefuse\tb\n", "check_output_unknown_line"),
+                (frame, "check_output_unknown_line"), (b"pass a\n" + frame, "check_output_unknown_line"),
+                (frame + b"pass a\n", "check_output_unknown_line")):
+            self.assertEqual(runner.check_verdict(output), reason, output)
+
+    def test_next_refuses_every_check_output_that_is_not_a_pass(self):
+        for output in (b"", b"pass a", b"all good\n", b"unknown a\n", b"pass a\nrefuse b\n"):
+            with self.subTest(output=output):
+                self.setUp()
+                self.ops.check = (0, output)
+                self.assert_aborted(runner.EXIT_REFUSED)
+
+    # what the text of a card may name, checked again by `next` itself
+    def test_next_refuses_a_card_text_the_plan_rules_forbid(self):
+        for line, why in ((b"cat /home/owner/step6/bundle/x\n", "writable by the owner login"),
+                          (b"cat /srv/test/x; cat /tmp/x\n", "writable by the owner login"),
+                          (b"AUDIT_NOTE=\n", "open value AUDIT_NOTE"),
+                          (b"cat /var/lib/arxcovo-session2-inputs/other\n", "is not a plan input"),
+                          (b"arxd sign-activation\n", "may sign an activation")):
+            with self.subTest(line=line):
+                self.setUp()
+                review = review_bytes("S6-05") + line
+                plan_dict = make_plan()
+                plan_dict["cards"][0]["review_sha256"] = hashlib.sha256(review).hexdigest()
+                self.setUp(plan_dict)
+                plan = self.runner.plan
+                self.ops.files[f"{plan.review_dir}/S6-05.sh"] = review
+                self.ops.owner_files[f"{plan.issued_dir}/S6-05-issued.sh"] = issue(review, nonce(1))
+                failed = self.assert_aborted(runner.EXIT_REFUSED)
+                self.assertIn(why, failed["refusal"])
+
+    def test_the_real_card_check_is_the_one_next_calls(self):
+        self.assertIs(self.runner.check_card_text, schema.check_card_text)
+
+    # both clocks
+    def test_a_wall_clock_set_back_gains_no_time(self):
+        ttl = self.runner.plan.expires_utc_epoch - NOW
+        for offset in (-ttl, -3600):  # past the deadline since boot, but not by the wall clock
+            with self.subTest(offset=offset):
+                self.setUp()
+                self.ops.mono += ttl + 1
+                self.ops.wall_offset = offset
+                self.assertEqual(self.runner.cmd_next(), runner.EXIT_EXPIRED)
+                self.assertEqual(self.ops.spawned, [])
+                self.assert_revoked("refused_expired")
+
+    def test_a_wall_clock_outside_the_grant_or_a_boot_clock_before_it_refuses(self):
+        for change in (lambda: setattr(self.ops, "wall_offset", 5 * 3600),
+                       lambda: setattr(self.ops, "wall_offset", -61),
+                       lambda: setattr(self.ops, "boottime", lambda: BOOTTIME - 61)):
+            self.setUp()
+            change()
+            self.assertEqual(self.runner.cmd_next(), runner.EXIT_EXPIRED)
+            self.assertEqual(self.ops.spawned, [])
+            self.assert_revoked("refused_expired")
+
+    def test_the_wall_clock_set_back_during_check_never_starts_the_card(self):
+        ttl = self.runner.plan.expires_utc_epoch - NOW
+
+        def late():
+            self.ops.mono += ttl + 1
+            self.ops.wall_offset = -ttl
+        self.ops.on_check = late
+        self.assert_refused_at_start("deadline_passed")
+
+    # a full disk or no memory
+    def test_a_host_error_before_the_launch_revokes_the_grant(self):
+        for name in ("write_exec_copy", "read_root_file", "run"):
+            for error in (OSError(errno.ENOSPC, "injected"), OSError(errno.ENOMEM, "injected"),
+                          MemoryError("injected")):
+                with self.subTest(operation=name, error=repr(error)):
+                    self.setUp()
+                    setattr(self.ops, name, mock.Mock(side_effect=error))
+                    self.assert_aborted(runner.EXIT_REFUSED)
+
+    def test_revoke_removes_the_grant_and_the_inputs_when_no_tool_can_start(self):
+        ops = self.ops
+        ops.visudo_check = lambda: 126
+        ops.systemctl = lambda *args: 126
+        rc, written = self.capture(self.runner.cmd_revoke)
+        self.assertEqual(rc, runner.EXIT_REVOKE_INCOMPLETE)
+        self.assertFalse(self.artifacts & ops.paths)
+        self.assertIn("revoke_incomplete", written)
+        self.assertEqual(self.audit()[-1]["visudo_rc"], 126)
+
+    def test_every_audit_line_names_the_shape_and_the_reviewed_evidence(self):
+        self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
+        self.assertEqual(self.runner.cmd_revoke(), runner.EXIT_OK)
+        self.assertEqual(len(self.audit()), 2)
+        for record in self.audit():
+            self.assertEqual((record["shape"], record["reviewed_evidence_sha256"]),
+                             ("G1", "f4" * 32))
 
     # revoke verb
     def test_owner_revoke_cleans_up(self):
@@ -1253,7 +1364,7 @@ class FakeRunnerTests(unittest.TestCase):
         state = self.state()
         state["in_flight"] = {"card_id": "S6-07", "child_pid": 5000, "child_pgid": 5000,
                               "child_starttime_ticks": 6000, "started_monotonic_s": self.ops.mono - elapsed,
-                              "max_runtime_seconds": 600, "recovery_card": "S6-14-restore-timer-prestage"}
+                              "max_runtime_seconds": 600, "recovery_card": "S6-rollback-legacy"}
         self.ops.state_bytes = runner.encode_state(state)
         return handle
 
@@ -1295,7 +1406,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertLess(self.ops.signals[0][2], started)
         self.assert_revoked("aborted_mid_card")
         last = self.audit()[-1]
-        self.assertEqual((last["failed_card"], last["recovery_card"]), ("S6-07", "S6-14-restore-timer-prestage"))
+        self.assertEqual((last["failed_card"], last["recovery_card"]), ("S6-07", "S6-rollback-legacy"))
 
     def test_timer_expiry_never_signals_a_reused_pid(self):
         handle = self.start_in_flight(elapsed=700)
@@ -1318,7 +1429,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assert_revoked("revoked_on_reboot")
         self.assertEqual(self.state()["status"], "aborted_mid_card")
         self.assertIsNone(self.state()["in_flight"])
-        self.assertEqual(self.audit()[-1]["recovery_card"], "S6-14-restore-timer-prestage")
+        self.assertEqual(self.audit()[-1]["recovery_card"], "S6-rollback-legacy")
         self.assertEqual(self.ops.signals, [])
 
     # card output: after the card, `next` copies its log to stdout, framed
@@ -1352,7 +1463,7 @@ class FakeRunnerTests(unittest.TestCase):
     def output_scenarios(self):
         """(name, setup, exit code, grant kept, card) for every return path after a launch."""
         def last_card():
-            for _ in range(2):
+            for _ in CARD_IDS[:-1]:
                 self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
             self.ops.out.clear()
 
@@ -1370,7 +1481,7 @@ class FakeRunnerTests(unittest.TestCase):
             self.ops.append_line = append_line
         return (
             ("next_card", lambda: None, runner.EXIT_OK, True, "S6-05"),
-            ("last_card", last_card, runner.EXIT_OK, False, "S6-14-restore-timer"),
+            ("last_card", last_card, runner.EXIT_OK, False, CARD_IDS[-1]),
             ("failed", lambda: self.ops.behaviors.update({"S6-05": {"rc": 3}}),
              runner.EXIT_CARD_FAILED, False, "S6-05"),
             ("timeout", timeout, runner.EXIT_TIMEOUT, False, "S6-05"),
@@ -1425,10 +1536,10 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
         self.ops.write_error = None
         self.assertEqual(self.runner.cmd_next(), runner.EXIT_OK)
-        self.assertEqual(self.ops.spawned, ["S6-05", "S6-07"])
+        self.assertEqual(self.ops.spawned, ["S6-05", "S6-06"])
         self.assertEqual(self.state()["next_index"], 2)
         self.assertEqual(consumer.complete_card_output(self.frames()[1]["data"], runner.EXIT_OK),
-                         b"out-S6-07\n")
+                         b"out-S6-06\n")
 
     def test_nothing_is_copied_without_a_launch_or_a_settled_result(self):
         def raise_after_the_card():  # `_next_locked` raises once the card has run
@@ -1524,15 +1635,15 @@ class FakeRunnerTests(unittest.TestCase):
         printed = io.StringIO()
         with mock.patch.object(runner.sys, "stdout", new=printed):
             rc, _ = self.capture(self.runner.cmd_next)
-        self.assertEqual(rc, runner.EXIT_OK)
+        self.assertEqual(rc, runner.EXIT_REFUSED, "a line that is no verdict passed")
+        self.assertEqual((self.ops.spawned, self.frames()), ([], []))
         text = printed.getvalue().encode()
-        self.assertIn(b"\n\\session2-output-begin card=S6-05", text)
+        self.assertIn(b"\n" + b"\\" + b"session2-output-begin card=S6-05", text)
         self.assertFalse([line for line in text.split(b"\n")
                           if line.startswith(runner.FRAME_PREFIX)])
-        stream = text + self.frames()[0]["data"]
-        self.assertEqual(consumer.complete_card_output(stream, rc), b"out-S6-05\n")
-        with self.assertRaises(ValueError):
-            consumer.complete_card_output(text, rc)
+        for result in (rc, runner.EXIT_OK):
+            with self.assertRaises(ValueError):
+                consumer.complete_card_output(text, result)
 
 
 SAMPLES = (b"", b"one line\n", b"no newline", b"\n", b"\n\n", b"\\", b"\\\n\\\\x\n",
@@ -1820,7 +1931,8 @@ class PosixRunnerTests(unittest.TestCase):
                                    owner_uid=os.getuid(), owner_gid=os.getgid(),
                                    boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                                    issued_utc_epoch=int(time.time()) - 60,
-                                   expires_utc_epoch=int(time.time()) + 3600)
+                                   expires_utc_epoch=int(time.time()) + 3600,
+                                   issued_boottime_s=max(1, runner.PosixOps().boottime() - 60))
 
     def write(self, path, data, mode=0o600):
         path = Path(path)
@@ -1830,7 +1942,8 @@ class PosixRunnerTests(unittest.TestCase):
 
     def review(self, card_id, body, check=None):
         check = check or f'echo "pass {card_id}"'
-        return (f"#!/usr/bin/bash\nset -euo pipefail\nCARD_NONCE_HEX=\nISSUED_AT=\n"
+        return (f"#!/usr/bin/bash\nset -euo pipefail\nCARD_NONCE_HEX=\n"
+                f"CURRENT_BOOT_UUID=\nISSUED_UTC_SECONDS=\n"
                 f'if [ "${{1-}}" = --check ]; then {check}; exit 0; fi\n{body}\n').encode()
 
     def prepare(self, bodies, runtime=600, checks=None):
@@ -1848,20 +1961,26 @@ class PosixRunnerTests(unittest.TestCase):
             os.chmod(path, 0o700)
         self.write(self.paths["sudoers_path"], b"fake grant\n", 0o440)
         self.write(self.paths["runner_path"], b"elf", 0o755)
+        self.write(self.paths["inputs_dir"] + "/example-input.json", b"{}\n", 0o400)
+        self.write(self.paths["large_dir"] + "/example-image", b"image\n", 0o400)
         now = int(time.time())
         for index, card in enumerate(self.plan_dict["cards"]):
             review = self.review(card["id"], bodies[card["id"]], checks.get(card["id"]))
             self.write(f"{self.paths['review_dir']}/{card['id']}.sh", review)
-            self.write(f"{self.root}/issued/{card['id']}-issued.sh", issue(review, nonce(index + 1), now))
+            self.write(f"{self.root}/issued/{card['id']}-issued.sh",
+                       issue(review, nonce(index + 1), now, self.plan_dict["boot_id"]))
         ops = self.Ops()
         ops.stdout_fd = self.devnull  # each test that reads the copy points it elsewhere
         run = runner.Runner(plan_bytes, ops, production=False)
+        # these cards write under a temporary directory, which the real rule refuses;
+        # FakeRunnerTests and test_plan_schema.py cover that rule
+        run.check_card_text = lambda review, card, plan: None
         grant = hashlib.sha256(Path(self.paths["sudoers_path"]).read_bytes()).hexdigest()
         ops.write_state(run.state_path, runner.encode_state(runner.initial_state(run.plan_sha256, grant)))
         run.grant_owner = f"{os.getuid()}:{os.getgid()}"  # the test drop-in is not root's
         return run
 
-    def test_three_real_cards_then_revoke(self):
+    def test_every_real_card_runs_then_the_grant_revokes(self):
         bodies = {cid: f"touch {self.root}/ran-{cid}" for cid in CARD_IDS}
         run = self.prepare(bodies)
         for _ in CARD_IDS:
@@ -1870,6 +1989,8 @@ class PosixRunnerTests(unittest.TestCase):
             self.assertTrue((self.root / f"ran-{cid}").exists())
         self.assertFalse(os.path.lexists(self.paths["sudoers_path"]))
         self.assertFalse(os.path.lexists(self.paths["review_dir"]))
+        self.assertFalse(os.path.lexists(self.paths["inputs_dir"]))
+        self.assertFalse(os.path.lexists(self.paths["large_dir"]))
         self.assertFalse(os.path.lexists(os.path.dirname(self.paths["runner_path"])))
         self.assertFalse(os.path.lexists(run.exec_dir))
         st = os.stat(run.state_path)
@@ -1877,12 +1998,13 @@ class PosixRunnerTests(unittest.TestCase):
         state = json.loads(Path(run.state_path).read_text())
         self.assertEqual((state["status"], state["revoked_event"]), ("revoked", "complete"))
         audit = [json.loads(line) for line in Path(run.audit_path).read_text().splitlines()]
-        self.assertEqual(sum(1 for r in audit if r.get("event") == "completed"), 3)
-        self.assertEqual(len(Path(self.paths["cards_log_path"]).read_text().splitlines()), 4)
+        self.assertEqual(sum(1 for r in audit if r.get("event") == "completed"), 4)
+        self.assertEqual(len(Path(self.paths["cards_log_path"]).read_text().splitlines()), 5)
 
     def test_symlinked_or_loose_issued_cards_refuse(self):
+        """The one owner file `next` reads: never followed, never waited for."""
         bodies = {cid: "true" for cid in CARD_IDS}
-        for mutate in ("symlink", "mode", "hardlink"):
+        for mutate in ("symlink", "mode", "hardlink", "pipe", "directory", "empty", "too_large"):
             with self.subTest(mutate=mutate):
                 run = self.prepare(bodies)
                 issued = self.root / "issued" / "S6-05-issued.sh"
@@ -1894,12 +2016,56 @@ class PosixRunnerTests(unittest.TestCase):
                     issued.symlink_to(target)
                 elif mutate == "mode":
                     os.chmod(issued, 0o644)
-                else:
+                elif mutate == "hardlink":
                     os.link(issued, self.root / "second-link.sh")
+                elif mutate == "empty":
+                    issued.write_bytes(b"")
+                elif mutate == "too_large":
+                    os.truncate(issued, schema.MAX_CARD_BYTES + 1)
+                else:
+                    issued.unlink()
+                    if mutate == "pipe":  # no writer: a blocking open would hang here
+                        os.mkfifo(issued, 0o600)
+                    else:
+                        issued.mkdir(0o700)
+                started = time.monotonic()
                 self.assertEqual(run.cmd_next(), runner.EXIT_REFUSED)
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertFalse(os.path.lexists(run.output_dir), "a card started")
                 self.assertFalse(os.path.lexists(self.paths["sudoers_path"]))
                 shutil.rmtree(self.root)
                 self.root.mkdir(mode=0o700)
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_a_full_disk_is_an_error_and_never_a_short_write(self):
+        fd = os.open("/dev/full", os.O_WRONLY)
+        self.addCleanup(os.close, fd)
+        with self.assertRaises(OSError):
+            runner.write_all(fd, b"x")
+
+    def test_a_failed_state_write_leaves_no_temporary_file_and_revoke_goes_on(self):
+        run = self.prepare({cid: "true" for cid in CARD_IDS})
+        before = Path(run.state_path).read_bytes()
+        with mock.patch.object(runner, "write_all", side_effect=OSError(errno.ENOSPC, "injected")):
+            with self.assertRaises(OSError):
+                run.ops.write_state(run.state_path, b"{}\n")
+            self.assertEqual([n for n in os.listdir(self.paths["state_dir"]) if n.endswith(".tmp")], [])
+            self.assertEqual(Path(run.state_path).read_bytes(), before)
+            self.assertEqual(run.cmd_revoke(), runner.EXIT_REVOKE_INCOMPLETE)
+        self.assertFalse(os.path.lexists(self.paths["sudoers_path"]))
+        for gone in ("inputs_dir", "large_dir", "review_dir"):
+            self.assertFalse(os.path.lexists(self.paths[gone]))
+
+    def test_a_tool_that_cannot_start_is_126_not_an_exception(self):
+        ops = runner.PosixOps()
+        for error in (OSError(errno.ENOMEM, "injected"), MemoryError(),
+                      subprocess.SubprocessError()):
+            with mock.patch.object(runner.subprocess, "Popen", side_effect=error):
+                self.assertEqual((ops.visudo_check(), ops.systemctl("daemon-reload")), (126, 126))
+
+    def test_boottime_is_the_kernel_boot_clock(self):
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        self.assertAlmostEqual(runner.PosixOps().boottime(), uptime, delta=3)
 
     def test_runtime_limit_kills_the_whole_group_even_if_term_is_ignored(self):
         pidfile = self.root / "bg.pid"
@@ -1967,7 +2133,7 @@ class PosixRunnerTests(unittest.TestCase):
         state = json.loads(Path(run.state_path).read_text())
         state["in_flight"] = {"card_id": "S6-05", "child_pid": handle.pid, "child_pgid": handle.pid,
                               "child_starttime_ticks": st[2], "started_monotonic_s": time.monotonic(),
-                              "max_runtime_seconds": 2, "recovery_card": "S6-10-stop-recovery"}
+                              "max_runtime_seconds": 2, "recovery_card": "S6-05-rollback"}
         run.ops.write_state(run.state_path, runner.encode_state(state))
         started = time.monotonic()
         self.assertEqual(run.cmd_timer_expire(), runner.EXIT_OK)
@@ -1977,7 +2143,7 @@ class PosixRunnerTests(unittest.TestCase):
         self.assertEqual([m for m in run.ops.group_members(handle.pid) if m[1] != "Z"], [])
         audit = [json.loads(line) for line in Path(run.audit_path).read_text().splitlines()]
         aborted = [r for r in audit if r.get("event") == "aborted_mid_card"][0]
-        self.assertEqual((aborted["signal"], aborted["recovery_card"]), ("killed", "S6-10-stop-recovery"))
+        self.assertEqual((aborted["signal"], aborted["recovery_card"]), ("killed", "S6-05-rollback"))
         self.assertFalse(os.path.lexists(self.paths["sudoers_path"]))
 
     def test_check_output_is_capped_and_bounded_in_time(self):
@@ -2256,7 +2422,7 @@ class PosixRunnerTests(unittest.TestCase):
                                           "child_pgid": gone.pid, "child_starttime_ticks": 1,
                                           "started_monotonic_s": time.monotonic() - 10,
                                           "max_runtime_seconds": 600,
-                                          "recovery_card": "S6-10-stop-recovery"}
+                                          "recovery_card": "S6-05-rollback"}
                     run.ops.write_state(run.state_path, runner.encode_state(state))
                     os.mkdir(run.marker_path, 0o700)
                     if fault == "audit":
@@ -2270,11 +2436,11 @@ class PosixRunnerTests(unittest.TestCase):
                     self.assertEqual(rc, code)
                     self.assert_artifacts_removed()
                     self.assertIn("persistence_failed event=aborted_mid_card failed_card=S6-05 "
-                                  "recovery_card=S6-10-stop-recovery marker_error=EISDIR "
+                                  "recovery_card=S6-05-rollback marker_error=EISDIR "
                                   f"persistence_error={error}", written)
                     self.assertIn("revoke_incomplete marker_error=EISDIR", written)
                     self.assertIn(f"persistence_error={error} failed_card=S6-05 "
-                                  "recovery_card=S6-10-stop-recovery", written)
+                                  "recovery_card=S6-05-rollback", written)
 
     # card output copy, real files, pipes and processes
     def next_to(self, run, fd):
@@ -2407,7 +2573,7 @@ class PosixRunnerTests(unittest.TestCase):
                          list(CARD_IDS))
         self.assertEqual((audit[-1]["event"], audit[-1]["revocation"]), ("complete", "complete"))
         self.assert_artifacts_removed()
-        self.assertEqual(len(list(Path(run.output_dir).iterdir())), 3, "a card ran twice")
+        self.assertEqual(len(list(Path(run.output_dir).iterdir())), 4, "a card ran twice")
         # a failing card with a closed stdout still aborts and revokes as before
         self.reset_root()
         bodies["S6-05"] = "exit 3"
@@ -2497,13 +2663,13 @@ class PosixRunnerTests(unittest.TestCase):
         bodies["S6-05"] = "echo real"
         run = self.prepare(bodies, checks={"S6-05": f'echo "pass S6-05"; cat {forged}'})
         rc, stream = self.next_to_file(run, shared=True)
-        self.assertEqual(rc, runner.EXIT_OK)
-        self.assertIn(b"\n\\session2-output-begin card=S6-05", stream)
-        self.assertEqual(consumer.complete_card_output(stream, rc), b"real\n")
-        before_copy = stream[:stream.rindex(runner.FRAME_BEGIN)]  # as if no real frame followed
-        for cut in range(len(before_copy) + 1):
+        self.assertEqual(rc, runner.EXIT_REFUSED)
+        self.assertIn(b"\n" + b"\\" + b"session2-output-begin card=S6-05", stream)
+        self.assertFalse(os.path.lexists(run.output_dir), "the card started")
+        self.assertFalse(self.grant_present())
+        for cut in range(len(stream) + 1):  # not even a reader that ignores the exit status
             with self.assertRaises(ValueError, msg=f"cut at {cut}"):
-                consumer.complete_card_output(before_copy[:cut], rc)
+                consumer.complete_card_output(stream[:cut], runner.EXIT_OK)
 
     def test_a_replaced_linked_or_symlinked_log_is_not_copied(self):
         decoy = self.root.parent / f"{self.root.name}-decoy"

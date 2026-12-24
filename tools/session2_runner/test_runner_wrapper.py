@@ -55,7 +55,7 @@ class WrapperTests(unittest.TestCase):
         for path in (self.state, self.private):
             path.mkdir(mode=0o700)
         self.python = self.private / "session2_runner.py"
-        self.plan = self.private / "session2-plan.v1.json"
+        self.plan = self.private / "session2-plan.v2.json"
         self.sudoers_dir = self.root / "sudoers.d"
         self.sudoers_dir.mkdir(mode=0o755)
         (self.sudoers_dir / "10-other").write_bytes(b"other\n")
@@ -74,11 +74,13 @@ class WrapperTests(unittest.TestCase):
             os.chmod(path, 0o600)
         self.sudoers.write_bytes(b"grant\n")
 
-    def build(self, test=True, boot_id=None, expires=None, python_sha=None, plan_sha=None):
+    def build(self, test=True, boot_id=None, expires=None, python_sha=None, plan_sha=None,
+              expires_boottime=None):
         out = Path(tempfile.mkdtemp(prefix="s2elf", dir=self.root))
         header = build_runner.render_pin_header(
             python_sha or sha(self.python_bytes), plan_sha or sha(self.plan_bytes),
             boot_id or BOOT_ID, expires if expires is not None else int(time.time()) + 3600,
+            expires_boottime or int(time.clock_gettime(time.CLOCK_BOOTTIME)) + 3600,
             str(self.state), str(self.sudoers), str(self.python), str(self.plan),
             python_exe=os.path.realpath(sys.executable))
         (out / "runner_pins.h").write_text(header)
@@ -109,7 +111,9 @@ class WrapperTests(unittest.TestCase):
         elf = self.build()
         for verb in ("next", "revoke"):
             out = self.assert_probe(self.run_elf(elf, verb), verb)
-            self.assertTrue(self.sudoers.exists())
+            # `revoke` removes the grant in C, before Python could fail to start
+            self.assertEqual((self.sudoers.exists(), self.marker.exists()),
+                             (verb == "next", verb == "revoke"))
             self.assertNotEqual(out["script_fd"], out["plan_fd"])
 
     def test_environment_and_descriptors_do_not_leak(self):
@@ -180,6 +184,39 @@ class WrapperTests(unittest.TestCase):
         self.assert_refused(self.run_elf(elf, "next"), 67)
         self.assertFalse(self.sudoers.exists())
         self.assert_probe(self.run_elf(elf, "revoke"), "revoke")
+
+    def test_the_boot_clock_alone_expires_the_grant(self):
+        """The wall clock says an hour is left, as after someone set it back."""
+        elf = self.build(expires_boottime=max(1, int(time.clock_gettime(time.CLOCK_BOOTTIME)) - 5))
+        self.assert_refused(self.run_elf(elf, "next"), 67)
+        self.assertTrue(self.marker.is_file())
+        self.assert_probe(self.run_elf(elf, "revoke"), "revoke")
+
+    def test_revoke_works_when_nothing_else_does(self):
+        elf = self.build()
+        cases = {
+            "runner missing": lambda: self.python.unlink(),
+            "plan changed": lambda: self.plan.write_bytes(b"other\n"),
+            "marker cannot be written": lambda: self.marker.mkdir(),
+            "marker is a pipe nobody reads": lambda: os.mkfifo(self.marker, 0o600),
+            "no state directory": lambda: shutil.rmtree(self.state),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self.reset_files()
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.state.mkdir(mode=0o700)
+                mutate()
+                proc = self.run_elf(elf, "revoke")
+                self.assertFalse(self.sudoers.exists(), proc.stderr)
+
+    def test_revoke_works_with_too_little_memory_for_the_runner(self):
+        elf = self.build()
+        proc = subprocess.run(
+            ["/bin/sh", "-c", 'ulimit -v 6000; exec "$0" revoke', str(elf)], capture_output=True,
+            text=True, timeout=60)
+        self.assertNotEqual(proc.returncode, 0, "the runner started after all")
+        self.assertFalse(self.sudoers.exists(), proc.stderr)
 
     def test_expired_wrapper_marks_before_the_grant_goes(self):
         import session2_runner as runner
@@ -271,12 +308,15 @@ class HeaderTests(unittest.TestCase):
     def test_header_rejects_unsafe_literals(self):
         good = dict(python_sha256="a" * 64, plan_sha256="b" * 64,
                     boot_id="0a0b0c0d-0000-4000-8000-00000000000e", expires_utc_epoch=1_800_000_000,
+                    expires_boottime_s=20_000,
                     state_dir="/var/lib/x", sudoers_path="/etc/sudoers.d/x", python_path="/p/x.py",
                     plan_path="/p/plan.json")
         header = build_runner.render_pin_header(**good)
         self.assertIn("#define EXPIRES_UTC_EPOCH 1800000000LL", header)
+        self.assertIn("#define EXPIRES_BOOTTIME_S 20000LL", header)
         for key, value in (("python_sha256", "A" * 64), ("plan_sha256", "b" * 63),
                            ("boot_id", 'x"y'), ("expires_utc_epoch", "1"), ("expires_utc_epoch", -1),
+                           ("expires_boottime_s", 0), ("expires_boottime_s", True),
                            ("state_dir", '/x" "y'), ("sudoers_path", "/x\\n"), ("python_path", "/a b"),
                            ("plan_path", "")):
             with self.assertRaises(build_runner.BuildError, msg=key):
@@ -304,6 +344,9 @@ class HeaderTests(unittest.TestCase):
         body = source[source.index("static void revoke_grant(void)"):]
         body = body[:body.index("\n}\n")]
         self.assertLess(body.index("mark_revoked()"), body.index("unlink(SUDOERS_PATH)"))
+        body = source[source.index("int main("):]
+        self.assertLess(body.index("if (revoke)\n        revoke_grant();"), body.index("boot_matches()"))
+        self.assertLess(body.index("boot_matches()"), body.index("unexpired()"))
 
 
 if __name__ == "__main__":

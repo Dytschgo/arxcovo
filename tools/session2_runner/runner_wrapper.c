@@ -4,8 +4,10 @@
  * sudo executes this ELF by descriptor (fdexec=always) after matching its
  * sha256: pin, so no interpreter line is ever resolved by path. The wrapper:
  *   1. requires real and effective UID 0 and exactly one verb, "next" or "revoke";
- *   2. requires the pinned boot and an unexpired grant for "next" (on failure it
- *      writes the runner's revoke marker, unlinks the sudoers drop-in, then
+ *   2. for "revoke", writes the revoke marker and unlinks the sudoers drop-in at
+ *      once, before anything that could fail for lack of memory or space; for
+ *      "next", requires the pinned boot and then an unexpired grant on both the
+ *      wall clock and the monotonic clock (on failure it marks, unlinks and
  *      exits non-zero);
  *   3. opens the pinned Python runner and plan with O_NOFOLLOW, checks custody on
  *      the descriptors and compares their SHA-256 in constant time;
@@ -223,7 +225,8 @@ static int mark_revoked(void)
     dfd = open(STATE_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0)
         return errno == ENOENT;
-    fd = openat(dfd, MARKER_NAME, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC, 0600);
+    fd = openat(dfd, MARKER_NAME,
+                O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0600);
     if (fd < 0 || fsync(fd) != 0)
         ok = 0;
     if (fd >= 0)
@@ -242,7 +245,7 @@ static void revoke_grant(void)
     if (unlink(SUDOERS_PATH) != 0 && errno != ENOENT)
         say("session2-runner: could not unlink the sudoers drop-in\n");
     else
-        say("session2-runner: sudoers drop-in removed (fail closed)\n");
+        say("session2-runner: sudoers drop-in removed\n");
 }
 
 static void ensure_std_fds(void)
@@ -287,12 +290,15 @@ static int boot_matches(void)
     return strcmp(buf, PINNED_BOOT_ID) == 0;
 }
 
+/* Both clocks: setting the wall clock back gains no time. The monotonic value
+ * means something only on the pinned boot, so call this after boot_matches(). */
 static int unexpired(void)
 {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+    struct timespec wall, boot;
+    if (clock_gettime(CLOCK_REALTIME, &wall) != 0 || clock_gettime(CLOCK_BOOTTIME, &boot) != 0)
         return 0;
-    return (long long)ts.tv_sec <= (long long)EXPIRES_UTC_EPOCH;
+    return (long long)wall.tv_sec <= (long long)EXPIRES_UTC_EPOCH &&
+           (long long)boot.tv_sec <= (long long)EXPIRES_BOOTTIME_S;
 }
 
 static uid_t expected_uid(void)
@@ -413,6 +419,8 @@ int main(int argc, char **argv)
     umask(077);
     ensure_std_fds();
     close_other_fds();
+    if (revoke)
+        revoke_grant(); /* the runner repeats this, then cleans up and records it */
 
     if (!boot_matches() && !revoke) {
         revoke_grant();
