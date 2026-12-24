@@ -143,9 +143,17 @@ repository and of agent output.
   fails, starts again after a minute and in the end once an hour. A state file that cannot be
   read counts as such a card, so then the runner's files stay until a reboot. The fallback
   revoke card does the same and says `card_in_flight`.
+- **A damaged state file and the next install.** While the runner's directory is there, the
+  install card refuses. It goes when every card is settled, or with a restart of the host. So
+  restart the host if the state file cannot be read. Then the next install archives that file
+  as it is. If the disk cannot even copy it, the install refuses and a separate card is needed.
 - The install card compares the login's passwordless sudo rules, as `sudo -l -U` prints them,
   with the expected ones line by line. The format is that of sudo 1.9.15 to 1.9.17; another
-  one refuses the install and leaves no grant.
+  one refuses the install and leaves no grant. `sudo -l` leaves out `Defaults` for a command or
+  a target user, so the card asks `cvtsudoers` for those and refuses any with `authenticate`,
+  `exempt_group` or `pam_service`. Others, such as `setenv` for the runner, it does not see.
+- If `bash` is replaced while a card runs and `next` dies before it recorded the card's PID, the
+  card is not recognised and counts as ended. Do not update the host during a grant.
 - Nothing is written to the caller before the grant is settled and the lock is free, and each
   write is cut off after 10 s (standard output) or 2 s. The timer waits at most 10 minutes for a
   lock whose holder shows no card within its limit; then it goes on without the lock.
@@ -195,8 +203,8 @@ repository and of agent output.
   `.ARCHIVE.sha256` manifest that also hashes any nested file of that name.
   It refuses on any symlink or special file in either tree, on any state entry
   not `root:root`, on any log entry not owned by root with the root or
-  cards-log group, on a loose archive root, and while a grant or an in-flight
-  card remains. It copies into a hidden `.staging-*` directory,
+  cards-log group, on a loose archive root, and while a grant or the
+  earlier runner remains. It copies into a hidden `.staging-*` directory,
   verifies, publishes with one rename and only then removes the originals.
 - The units are named `step6-session2-*`, so they never match `arxcovo-*` or
   `arxd` unit checks.

@@ -567,6 +567,13 @@ class RevokeCardRunTests(unittest.TestCase):
             self.assertIn(f"refuse {why}\n", proc.stdout)
             self.assert_gone()
 
+    def test_without_a_state_directory_no_card_was_started(self):
+        shutil.rmtree(self.marker.parent)
+        proc = self.run_card()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("session2_grant=revoked\n", proc.stdout)
+        self.assertFalse((self.root / "usr/local/libexec/arxcovo-session2").exists())
+
     def test_a_card_in_flight_keeps_what_settles_it(self):
         state = runner.initial_state("1" * 64, "2" * 64)
         busy = runner.encode_state(dict(state, in_flight={"card_id": "S6-05"}))
@@ -694,22 +701,27 @@ class RoutesTests(unittest.TestCase):
         install = render_plan(encode(make_plan()))["S6-session2-grant-install.sh"].decode()
         self.block = install.split("# BEGIN routes\n", 1)[1].split("# END routes\n", 1)[0]
 
-    def card(self, before, after, long=None):
-        """The baseline check, then the check after publication, as the card calls them."""
-        long = f"Sudoers entry: {schema.PRODUCTION_PATHS['sudoers_path']}" if long is None else long
+    def card(self, before, after, late="", long="", bound="", convert="return 0"):
+        """The baseline check, then the check after publication, as the card calls them. For the
+        verb `late` sudo names the rule `long`; cvtsudoers prints `bound`."""
+        ours = f"Sudoers entry: {schema.PRODUCTION_PATHS['sudoers_path']}"
         script = (
             "set -euo pipefail\nexport LC_ALL=C\nOWNER_LOGIN=owner\n"
             f"RUNNER={self.RUNNER}\nRUNNER_SHA256={RUNNER_SHA}\n"
             f"SUDOERS={schema.PRODUCTION_PATHS['sudoers_path']}\n"
-            f"sudo() {{ if [ \"$1\" = -ll ]; then printf '%s\\n' '{long}' '    Commands:'; "
-            "else printf '%s' \"$list\"; fi; }\n"
+            f"sudo() {{ if [ \"$1\" != -ll ]; then printf '%s' \"$list\"; "
+            f"elif [ \"$6\" = '{late}' ]; then printf '%s\\n' '{long}' '    Commands:'; "
+            f"else printf '%s\\n' '{ours}' '    Commands:'; fi; }}\n"
+            f"cvtsudoers() {{ printf '%s' '{bound}'; {convert}; }}\n"
             f"{self.block}\nlist='{self.HEAD}{before}'\nbase=$(routes)\n"
             "baseline_routes_ok \"$base\" || { echo baseline; exit 0; }\n"
             f"list='{self.HEAD}{after}'\n"
             "only_session2_added \"$base\" || { echo effective; exit 0; }\n"
-            "applies next || { echo overridden; exit 0; }\necho installed\n")
+            "both_apply >&2 || { echo overridden; exit 0; }\necho installed\n")
         proc = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
-        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        if proc.stdout.strip() == "overridden":
+            self.assertIn(f"refuse overridden:{late} ", proc.stderr)
         return proc.stdout.strip()
 
     def test_exactly_the_two_rules_and_the_status_rule_pass(self):
@@ -747,8 +759,18 @@ class RoutesTests(unittest.TestCase):
         self.assertEqual(self.card(self.STATUS, both), "effective", "the status rule is gone")
 
     def test_a_later_rule_that_asks_for_a_password_refuses(self):
-        for long in ("Sudoers entry: /etc/sudoers.d/zz-admin", "Sudoers entry: /etc/sudoers", ""):
-            self.assertEqual(self.card("", self.NEXT + self.REVOKE, long=long), "overridden")
+        for verb in ("next", "revoke"):
+            for long in ("Sudoers entry: /etc/sudoers.d/zz-admin", "Sudoers entry: /etc/sudoers", ""):
+                self.assertEqual(self.card("", self.NEXT + self.REVOKE, verb, long), "overridden")
+
+    def test_a_default_for_a_command_or_target_user_that_changes_the_login_check_refuses(self):
+        both = self.NEXT + self.REVOKE
+        for bound in ("Defaults!/usr/bin/id !authenticate\n", "Defaults>root exempt_group=staff\n",
+                      f"Defaults!{self.RUNNER} env_reset, \\\n    pam_service=other\n"):
+            self.assertEqual(self.card("", both, bound=bound), "baseline", bound)
+        self.assertEqual(self.card("", both, convert="return 1"), "baseline", "cannot be read")
+        self.assertEqual(self.card("", both, bound="Defaults!/usr/bin/visudo env_keep+=EDITOR\n"),
+                         "installed")
 
 
 @unittest.skipUnless(LINUX, "needs GNU coreutils stat on Linux")

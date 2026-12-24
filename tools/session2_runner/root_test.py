@@ -406,9 +406,10 @@ def test_grant(work):
     status = f"(root:root) CWD=/ NOPASSWD: NOSETENV: sha256:{'d4' * 32} {render.ARXD_STATUS_COMMAND}"
     more = Path("/etc/sudoers.d/20-arx-root-test")
     grant = Grant(work, "rules")
-    for rule in ("ALL=(root) NOPASSWD: /usr/bin/id",
-                 f"ALL={status.replace('sha256', '/usr/bin/id, sha256')}"):
-        more.write_text(f"{LOGIN} {rule}\n")
+    for rule in (f"{LOGIN} ALL=(root) NOPASSWD: /usr/bin/id",
+                 f"{LOGIN} ALL={status.replace('sha256', '/usr/bin/id, sha256')}",
+                 "Defaults!/usr/bin/id !authenticate", "Defaults>root !authenticate"):
+        more.write_text(f"{rule}\n")
         more.chmod(0o440)
         refuses(grant, rule, "baseline_passwordless_route")
         check(not RUNNER.parent.exists() and not SUDOERS.exists(), "a refused install left something")
@@ -421,7 +422,8 @@ def test_grant(work):
     late.rename(general)
     more.write_text(f"{LOGIN} ALL={status}\n")  # stays for the scenarios below
     more.chmod(0o440)
-    print("pass grant: another passwordless rule and a later password rule refuse the install")
+    print("pass grant: another passwordless rule, a default that lifts the password for a command or "
+          "a target user, and a later password rule refuse the install")
 
     grant = Grant(work, "pipes")
     grant.install()
@@ -473,19 +475,27 @@ def test_grant(work):
     print("pass grant: next killed and its record unreadable: grant gone, the rest kept until the "
           "timer's service could settle the card")
 
-    grant, record = abandon(work, "fallback")
+    grant = Grant(work, "fallback")
+    grant.install()
+    out = run("bash", str(grant.out / "S6-session2-grant-revoke.sh"))
+    check(out.rstrip().endswith("session2_grant=revoked"), "fallback card", out)
+    grant.gone("fallback card")
+    print("pass grant: the fallback revoke card")
+
+    # systemd forgets a waiting try when the fallback card has removed the unit and reloads. The
+    # try lives on only if that reload fails, so this fallback card has none.
+    grant, record = abandon(work, "waiting")
     second_try = time.monotonic() + 60  # RestartSec
     until(ENDED.exists, "end of the card")
     (STATE / "state.json").write_text(json.dumps(dict(json.loads(record), in_flight=None),
                                                  separators=(",", ":")))
-    out = run("bash", str(grant.out / "S6-session2-grant-revoke.sh"))
-    check(out.rstrip().endswith("session2_grant=revoked"), "fallback card", out)
-    check(not RUNNER.parent.exists() and not SUDOERS.exists(), "fallback card left something", out)
+    text = (grant.out / "S6-session2-grant-revoke.sh").read_text()
+    check(text.count("  step systemctl daemon-reload\n") == 1, "the reload in the fallback card")
+    out = run("bash", "-s", input=text.replace("  step systemctl daemon-reload\n", ""))
+    check(out.rstrip().endswith("session2_grant=revoked"), "fallback card without a reload", out)
+    check(not RUNNER.parent.exists() and not SUDOERS.exists(), "it left something", out)
     check(waiting(), "systemd no longer waits: this proves nothing about the next grant")
-    print("pass grant: the fallback revoke card")
-
-    # The old service still waits for its next try, and the record left behind is damaged.
-    (STATE / "state.json").write_bytes(b"{")
+    (STATE / "state.json").write_bytes(b"{")  # and the record left behind is damaged
     grant = Grant(work, "after")
     grant.install()
     kept = [path.read_bytes() for path in Path(f"{STATE}-archive").glob("*/state/state.json")]

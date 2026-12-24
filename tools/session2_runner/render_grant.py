@@ -252,7 +252,7 @@ preconditions() {
   verdict boot_id boot_ok
   verdict grant_ttl ttl_ok
   verdict machine_id machine_ok
-  for tool in /usr/bin/visudo /usr/bin/systemctl /usr/bin/python3 /usr/bin/runuser /usr/bin/sudo /usr/bin/sha256sum; do
+  for tool in /usr/bin/visudo /usr/bin/systemctl /usr/bin/python3 /usr/bin/runuser /usr/bin/sudo /usr/bin/cvtsudoers /usr/bin/sha256sum; do
     verdict "tool:${tool##*/}" test -x "$tool"
   done
   verdict libexec_parent test -d /usr/local/libexec
@@ -297,8 +297,15 @@ without() { grep -v -x -F -e "$1" -e "$2" || true; }
 # Every rule and default that spares OWNER_LOGIN its password, a line each, as
 # `sudo -l -U` prints them into a pipe. Whole lines are compared, so anything more,
 # less or different refuses. A general rule that asks for a password is not listed.
+# `sudo -l` leaves out defaults bound to a command or a target user; cvtsudoers has them.
 readonly PASSWORDLESS='    (root : root) CWD=/ NOSETENV: NOPASSWD: sha256:'
-routes() { { sudo -l -U "$OWNER_LOGIN" 2>&1 || true; } | { grep -E 'NOPASSWD|!authenticate' || true; } | sort; }
+routes() {
+  {
+    { sudo -l -U "$OWNER_LOGIN" 2>&1 || true; } | { grep -E 'NOPASSWD|!authenticate' || true; }
+    { cvtsudoers -f sudoers -d command,runas -s aliases,privileges /etc/sudoers 2>&1 ||
+      echo authenticate=unknown; } | { grep -E 'authenticate|exempt_group|pam_service' || true; }
+  } | sort
+}
 baseline_routes_ok() {
   local status='@@ARXD_STATUS_COMMAND@@'
   [ -z "$1" ] && return 0
@@ -310,10 +317,14 @@ only_session2_added() {
     printf '%s\n' "$PASSWORDLESS$RUNNER_SHA256 $RUNNER next" "$PASSWORDLESS$RUNNER_SHA256 $RUNNER revoke"; } | sort)" ]
 }
 # sudo applies the last rule that matches: one that asks for a password must not follow.
-applies() {
-  local rule
-  rule=$(sudo -ll -U "$OWNER_LOGIN" -- "$RUNNER" "$1" 2>/dev/null) || return 1
-  [ "${rule%%$'\n'*}" = "Sudoers entry: $SUDOERS" ]
+both_apply() {
+  local word rule
+  for word in next revoke; do
+    rule=$(sudo -ll -U "$OWNER_LOGIN" -- "$RUNNER" "$word" 2>/dev/null) || rule=''
+    [ "${rule%%$'\n'*}" = "Sudoers entry: $SUDOERS" ] ||
+      { echo "refuse overridden:$word (a later sudo rule applies)"; return 1; }
+    echo "pass applies:$word"
+  done
 }
 # END routes
 # BEGIN archive_prior_evidence
@@ -568,10 +579,7 @@ visudo -c -q
 echo "step effective"
 only_session2_added "$base_routes" || { echo "refuse effective_passwordless_routes"; exit 70; }
 echo "pass passwordless_routes=only_session2_added"
-for word in next revoke; do
-  applies "$word" || { echo "refuse overridden:$word (a later sudo rule applies)"; exit 70; }
-  echo "pass applies:$word"
-done
+both_apply || exit 70
 if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -- /usr/bin/true >/dev/null 2>&1; then
   echo "refuse true_allowed"
   exit 70
