@@ -252,7 +252,7 @@ preconditions() {
   verdict boot_id boot_ok
   verdict grant_ttl ttl_ok
   verdict machine_id machine_ok
-  for tool in /usr/bin/visudo /usr/bin/systemctl /usr/bin/python3 /usr/bin/runuser /usr/bin/sudo /usr/bin/sha256sum; do
+  for tool in /usr/bin/visudo /usr/bin/systemctl /usr/bin/python3 /usr/bin/runuser /usr/bin/sudo /usr/bin/cvtsudoers /usr/bin/sha256sum; do
     verdict "tool:${tool##*/}" test -x "$tool"
   done
   verdict libexec_parent test -d /usr/local/libexec
@@ -263,7 +263,7 @@ preconditions() {
     if absent "$path"; then
       echo "pass absent:$path"
     else
-      echo "unknown prior_evidence:$path (archived at install when no grant and no card in flight)"
+      echo "unknown prior_evidence:$path (archived at install)"
     fi
   done
   if [ -r /etc/sudoers.d ] && [ -x /etc/sudoers.d ]; then
@@ -297,8 +297,15 @@ without() { grep -v -x -F -e "$1" -e "$2" || true; }
 # Every rule and default that spares OWNER_LOGIN its password, a line each, as
 # `sudo -l -U` prints them into a pipe. Whole lines are compared, so anything more,
 # less or different refuses. A general rule that asks for a password is not listed.
+# `sudo -l` leaves out defaults bound to a command or a target user; cvtsudoers has them.
 readonly PASSWORDLESS='    (root : root) CWD=/ NOSETENV: NOPASSWD: sha256:'
-routes() { { sudo -l -U "$OWNER_LOGIN" 2>&1 || true; } | { grep -E 'NOPASSWD|!authenticate' || true; } | sort; }
+routes() {
+  {
+    { sudo -l -U "$OWNER_LOGIN" 2>&1 || true; } | { grep -E 'NOPASSWD|!authenticate' || true; }
+    { cvtsudoers -f sudoers -d command,runas -s aliases,privileges /etc/sudoers 2>&1 ||
+      echo authenticate=unknown; } | { grep -E 'authenticate|exempt_group|pam_service' || true; }
+  } | sort
+}
 baseline_routes_ok() {
   local status='@@ARXD_STATUS_COMMAND@@'
   [ -z "$1" ] && return 0
@@ -310,10 +317,14 @@ only_session2_added() {
     printf '%s\n' "$PASSWORDLESS$RUNNER_SHA256 $RUNNER next" "$PASSWORDLESS$RUNNER_SHA256 $RUNNER revoke"; } | sort)" ]
 }
 # sudo applies the last rule that matches: one that asks for a password must not follow.
-applies() {
-  local rule
-  rule=$(sudo -ll -U "$OWNER_LOGIN" -- "$RUNNER" "$1" 2>/dev/null) || return 1
-  [ "${rule%%$'\n'*}" = "Sudoers entry: $SUDOERS" ]
+both_apply() {
+  local word rule
+  for word in next revoke; do
+    rule=$(sudo -ll -U "$OWNER_LOGIN" -- "$RUNNER" "$word" 2>/dev/null) || rule=''
+    [ "${rule%%$'\n'*}" = "Sudoers entry: $SUDOERS" ] ||
+      { echo "refuse overridden:$word (a later sudo rule applies)"; return 1; }
+    echo "pass applies:$word"
+  done
 }
 # END routes
 # BEGIN archive_prior_evidence
@@ -321,9 +332,12 @@ applies() {
 # directory, verify the copy, publish it with one rename, and only then remove
 # the originals. An interruption before the rename leaves the originals intact
 # and only a hidden .staging-* directory, which is never treated as an archive.
-# Never overwrites. Refuses while a grant or card is live, and on any symlink
+# Never overwrites. Refuses while a grant is there, and on any symlink
 # or unexpected file type anywhere in either tree. Every STATE entry must be
 # UID:GID; LOGDIR entries may instead carry LOG_GID (the cards log group).
+# What the record says does not matter: it may be damaged. That no card can run is
+# known from the precondition absent:$LIBEXEC. The runner's directory stays until
+# every card is settled or the host has restarted.
 #   archive_prior_evidence STATE LOGDIR ARCHIVE_ROOT GRANT UID GID LOG_GID
 archive_prior_evidence() {
   local state=$1 logdir=$2 root=$3 grant=$4 uid=$5 gid=$6 loggid=$7 src bad stage dest tree group
@@ -343,10 +357,6 @@ archive_prior_evidence() {
       -o \( ! -gid "$gid" ! -gid "$group" \) \) -print -quit) || bad=unreadable
     if [ -n "$bad" ]; then echo "refuse prior_evidence_custody:$src"; return 70; fi
   done
-  if [ -e "$state/state.json" ] && ! grep -q -F '"in_flight":null' "$state/state.json"; then
-    echo "refuse prior_card_in_flight"
-    return 70
-  fi
   if absent "$root"; then mkdir -m 0700 -- "$root" || { echo "refuse archive_root_create"; return 70; }; fi
   if [ ! -d "$root" ] || [ -L "$root" ] || [ "$(stat -c '%u:%g %a' -- "$root")" != "$uid:$gid 700" ]; then
     echo "refuse archive_root_custody"
@@ -454,6 +464,11 @@ fi
 echo "pass baseline sudoers_d_sha256=$(printf '%s\n' "$before" | sha256sum | cut -c1-64)"
 
 echo "step prior_evidence"
+# The timer and the service of an earlier grant have the same names. If systemd still holds
+# them, the old time or a waiting try would end this grant. 5: there is no such unit.
+for unit in @@TIMER_UNIT@@ @@TIMER_SERVICE@@; do
+  systemctl stop -- "$unit" 2>/dev/null || [ "$?" -eq 5 ]
+done
 archived_to=''
 archive_manifest_sha256=''
 archive_prior_evidence "$STATE" "$LOGDIR" '@@ARCHIVE_ROOT@@' "$SUDOERS" 0 0 "$OWNER_GID"
@@ -569,10 +584,7 @@ visudo -c -q
 echo "step effective"
 only_session2_added "$base_routes" || { echo "refuse effective_passwordless_routes"; exit 70; }
 echo "pass passwordless_routes=only_session2_added"
-for word in next revoke; do
-  applies "$word" || { echo "refuse overridden:$word (a later sudo rule applies)"; exit 70; }
-  echo "pass applies:$word"
-done
+both_apply || exit 70
 if runuser -u "$OWNER_LOGIN" -- /usr/bin/sudo -n -k -- /usr/bin/true >/dev/null 2>&1; then
   echo "refuse true_allowed"
   exit 70
