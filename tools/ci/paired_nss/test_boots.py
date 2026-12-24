@@ -1,4 +1,5 @@
 """python -I -B tools/ci/paired_nss/test_boots.py — no QEMU or live lookups."""
+# Measurement-only branch for the 2026-12-24 freeze. Never merge.
 
 import contextlib
 from dataclasses import replace
