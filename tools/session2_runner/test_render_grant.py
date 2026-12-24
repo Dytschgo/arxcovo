@@ -17,7 +17,7 @@ import plan_schema as schema
 import render_grant as render
 import session2_runner as runner
 import shared_blocks as shared
-from test_plan_schema import CARD_IDS, encode, make_plan, plan_input, review_bytes
+from test_plan_schema import CARD_IDS, encode, known_rules, make_plan, plan_input, review_bytes
 
 RUNNER_SHA = "c1" * 32
 PY_SHA = "d2" * 32
@@ -364,6 +364,22 @@ class RenderTests(unittest.TestCase):
         self.assertLess(stop, self.install.index('\narchive_prior_evidence "$STATE"'))
         self.assertLess(stop, self.install.index('write_new "$TIMER_SERVICE"'))
 
+    def test_known_sudo_rules_stand_in_the_card_and_the_approval_text_word_for_word(self):
+        known = known_rules()
+        files = render_plan(encode(make_plan(known_sudo_rules=known)))
+        card, text = (files[name].decode() for name in ("S6-session2-grant-install.sh", "approval.txt"))
+        block = "\n".join(known["lines"]) + "\n"
+        self.assertIn("<<'KNOWN_RULES'\n" + block + "KNOWN_RULES\n", card)
+        self.assertIn("different:\n" + block + "Files behind", text)
+        self.assertIn("  /usr/bin/example-display: SHA-256 " + "d1" * 32 + "\n", text)
+        self.assertIn("  /usr/bin/example-dns -> /usr/share/example/bin/dns: SHA-256 " + "d2" * 32 + "\n", text)
+        for entry in known["files"]:
+            self.assertIn(f"  '{entry['name']} {entry['path']} {entry['sha256']}'\n", card)
+        # the default: nothing is known and the text says nothing about it
+        self.assertIn("<<'KNOWN_RULES'\nKNOWN_RULES\n", self.install)
+        self.assertIn("KNOWN_FILES=(\n\n)\n", self.install)
+        self.assertNotIn("already has", self.files["approval.txt"].decode())
+
     def test_nothing_is_archived_while_the_runner_of_an_earlier_grant_is_there(self):
         text = self.install
         self.assertIn('for path in "$LIBEXEC" ', text)
@@ -447,6 +463,61 @@ class CheckModeTests(unittest.TestCase):
         for line in proc.stdout.splitlines():
             self.assertRegex(line, r"^(pass|refuse|unknown) ")
         self.assertEqual(proc.returncode, 1 if any(l.startswith("refuse") for l in lines) else 0)
+
+    def run_as_root(self, name, *args, stop="\nsnap() {"):
+        """The card up to its first change, told that it is root: what root cannot read here is
+        what it could not read there. sudo gives no answer."""
+        text = self.files[name].decode().split(stop, 1)[0].replace("$(id -u)", "0")
+        text = text.replace("set -euo pipefail\n", "set -euo pipefail\nsudo() { return 1; }\n", 1)
+        return subprocess.run([BASH, "-c", text, "card", *args], capture_output=True, text=True, timeout=60,
+                              env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+
+    @unittest.skipIf(LINUX and os.getuid() == 0, "root can read everything")
+    def test_only_a_check_without_root_leaves_something_open(self):
+        closed, below = "/etc/shadow", "/root/example"
+        self.assertFalse(os.access(closed, os.R_OK) or os.access("/root", os.X_OK) or
+                         os.access("/etc/sudoers.d", os.X_OK), "this test needs them closed")
+        known = known_rules()
+        for name in (closed, below, "/etc/example-none"):
+            known["files"].append({"name": name, "path": name, "sha256": "d5" * 32})
+        self.render(known_sudo_rules=known)
+        install, revoke = "S6-session2-grant-install.sh", "S6-session2-grant-revoke.sh"
+        drop_in = f"absent:{schema.PRODUCTION_PATHS['sudoers_path']}"
+        out = self.run_check(install).stdout.splitlines()
+        with self.subTest("the login"):
+            for item in (f"known_file:{closed}", f"known_file:{below}", drop_in):
+                self.assertIn(f"unknown {item} (root only)", out)
+            self.assertIn("refuse known_file:/etc/example-none", out)
+            self.assertIn("unknown grant (root only)", self.run_check(revoke).stdout.splitlines())
+        for card, args, code, items in (
+                (install, (), 70, (f"known_file:{closed}", f"known_file:{below}", drop_in)),
+                (install, ("--check",), 1, (f"known_file:{closed}", drop_in, "sudo_rules")),
+                (revoke, ("--check",), 1, ("grant",))):
+            proc = self.run_as_root(card, *args)
+            for item in items:
+                with self.subTest("root", card=card, args=args, item=item):
+                    self.assertIn(f"refuse {item}", proc.stdout.splitlines(), proc.stdout + proc.stderr)
+            with self.subTest("root", card=card, args=args):
+                self.assertNotIn("(root only)", proc.stdout)
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+
+    def test_a_known_file_is_the_one_the_kernel_opens(self):
+        """`..` after a linked directory leads out of the directory behind the link."""
+        text = self.files["S6-session2-grant-install.sh"].decode()
+        block = "root_only() {" + text.split("\nroot_only() {", 1)[1].split("\npreconditions() {", 1)[0]
+        here, other = self.tmp / "here", self.tmp / "other"
+        (other / "sub").mkdir(parents=True), here.mkdir()
+        (here / "dir").symlink_to(other / "sub")
+        for place in (here, other):
+            (place / "script").write_text("same\n")
+        digest = hashlib.sha256(b"same\n").hexdigest()
+        for link, code in (("here/script", 0), ("here/dir/../script", 1)):
+            name = self.tmp / f"name{code}"
+            name.symlink_to(link)
+            script = (f"set -euo pipefail\n{block}\nroot_only() {{ :; }}\n"
+                      'sha_is() { [ "$(sha256sum -- "$2" | cut -c1-64)" = "$1" ]; }\n'
+                      f"if known_file {name} {here}/script {digest}; then exit 0; fi\nexit 1\n")
+            self.assertEqual(subprocess.run([BASH, "-c", script], timeout=60).returncode, code, link)
 
     def test_install_check_refuses_a_changed_review_card(self):
         (self.bundle / "review" / "S6-07.sh").write_bytes(b"tampered\n")
@@ -704,8 +775,8 @@ class RoutesTests(unittest.TestCase):
     STATUS = RULE.format("d4" * 32, render.ARXD_STATUS_COMMAND)
     NEXT, REVOKE = RULE.format(RUNNER_SHA, RUNNER + " next"), RULE.format(RUNNER_SHA, RUNNER + " revoke")
 
-    def setUp(self):
-        install = render_plan(encode(make_plan()))["S6-session2-grant-install.sh"].decode()
+    def setUp(self, **plan):
+        install = render_plan(encode(make_plan(**plan)))["S6-session2-grant-install.sh"].decode()
         self.block = install.split("# BEGIN routes\n", 1)[1].split("# END routes\n", 1)[0]
 
     def card(self, before, after, late="", long="", bound="", convert="return 0"):
@@ -764,6 +835,28 @@ class RoutesTests(unittest.TestCase):
         for name, after in cases.items():
             self.assertEqual(self.card(self.GENERAL, self.GENERAL + after), "effective", name)
         self.assertEqual(self.card(self.STATUS, both), "effective", "the status rule is gone")
+
+    def test_known_rules_must_all_be_there_in_their_order_and_nothing_else(self):
+        self.setUp(known_sudo_rules=known_rules())
+        both = self.NEXT + self.REVOKE
+        lines = [line + "\n" for line in known_rules()["lines"]]
+        known = "".join(lines)
+        for before in (known, self.GENERAL + known, known + self.STATUS, self.STATUS + known,
+                       lines[0] + self.GENERAL + "".join(lines[1:])):
+            self.assertEqual(self.card(before, before + both), "installed")
+            self.assertEqual(self.card(before, both + before), "installed")
+        others = {
+            "none": "", "one missing": "".join(lines[:-1]), "the deny line missing": lines[0] + "".join(lines[2:]),
+            "the deny line first": lines[1] + lines[0] + "".join(lines[2:]), "one twice": known + lines[3],
+            "one more": known + "    (root) NOPASSWD: /usr/bin/id\n", "a deny line more": known + "    (root) !/usr/bin/id\n",
+            "a character more": known.replace("hiddev*", "hiddev**"), "two status rules": known + self.STATUS * 2,
+            "another target user": known.replace("(ALL)", "(root)"),
+        }
+        for name, before in others.items():
+            self.assertEqual(self.card(before, before + both), "baseline", name)
+            self.assertEqual(self.card(known, before + both), "effective", name)
+        # a pattern of a known rule is text here: what it would match is another line
+        self.assertEqual(self.card(known.replace("[0-9]+$", "7$"), known + both), "baseline")
 
     def test_a_later_rule_that_asks_for_a_password_refuses(self):
         for verb in ("next", "revoke"):
