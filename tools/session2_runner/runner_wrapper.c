@@ -26,7 +26,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -175,7 +174,7 @@ static void sha256_final(sha256_ctx *ctx, uint8_t out[32])
 
 /* ---- helpers ---- */
 
-static void on_alarm(int signum) { (void)signum; }
+static void on_signal(int signum) { (void)signum; }
 
 /* All messages together wait at most about two seconds: a caller that does not
  * read its pipe must not hold up the wrapper. The timer repeats, so one that
@@ -187,7 +186,7 @@ static void say(const char *msg)
     struct sigaction action;
     ssize_t rc;
     memset(&action, 0, sizeof(action));
-    action.sa_handler = on_alarm; /* no SA_RESTART: write() returns EINTR */
+    action.sa_handler = on_signal; /* no SA_RESTART: write() returns EINTR */
     if (unread || sigaction(SIGALRM, &action, NULL) != 0 || setitimer(ITIMER_REAL, &on, NULL) != 0)
         return;
     rc = write(STDERR_FILENO, msg, strlen(msg));
@@ -245,7 +244,7 @@ static int mark_revoked(void)
                 O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0600);
     /* what Runner.marker_valid accepts: an entry someone else left does not count */
     if (fd < 0 || fsync(fd) != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 07777) != 0600)
+        st.st_uid != geteuid() || st.st_gid != getegid() || st.st_nlink != 1 || (st.st_mode & 07777) != 0600)
         ok = 0;
     if (fd >= 0)
         (void)close(fd);
@@ -278,21 +277,6 @@ static void ensure_std_fds(void)
                 _exit(EXIT_EXEC);
         }
     }
-}
-
-static void close_other_fds(void)
-{
-    struct rlimit rl;
-    long limit = 1024;
-    long fd;
-    if (close_range(3, ~0U, 0) == 0)
-        return;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
-        limit = (long)rl.rlim_cur;
-    if (limit > 65536)
-        limit = 65536;
-    for (fd = 3; fd < limit; fd++)
-        (void)close((int)fd);
 }
 
 static int boot_matches(void)
@@ -423,10 +407,13 @@ int main(int argc, char **argv)
     char script[64], plan_env[64];
     char *child_argv[6];
     char *child_envp[4];
-    int revoke, py_fd, plan_fd;
+    int revoke, closed, py_fd, plan_fd;
 
     (void)sigemptyset(&none); /* a caller's blocked SIGALRM would unbound say() */
     (void)sigprocmask(SIG_SETMASK, &none, NULL);
+    /* a caller that closed its pipe must not end a revoke half-way; unlike
+     * SIG_IGN, a handler is reset by the exec */
+    (void)signal(SIGPIPE, on_signal);
 #if ARXCOVO_TEST_ALLOW_NONROOT
     say("ARXCOVO_TEST_ALLOW_NONROOT_ENABLED: test build, never install\n");
 #else
@@ -443,10 +430,15 @@ int main(int argc, char **argv)
     revoke = strcmp(argv[1], "revoke") == 0;
     umask(077);
     ensure_std_fds();
-    close_other_fds();
+    closed = close_range(3, ~0U, 0) == 0; /* the runner gets no descriptor of the caller */
     if (revoke)
         revoke_grant(); /* the runner repeats this, then cleans up and records it */
 
+    if (!closed) {
+        revoke_grant();
+        say("session2-runner: refuse close_range\n");
+        return EXIT_EXEC;
+    }
     if (!boot_matches() && !revoke) {
         revoke_grant();
         say("session2-runner: refuse wrong_boot\n");

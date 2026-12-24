@@ -256,6 +256,18 @@ class WrapperTests(unittest.TestCase):
                 self.assertLess(gone_after, 2 + 1.5)
                 self.assertLess(time.monotonic() - started, 2 + 3)  # one wait, not one each
 
+    def test_a_caller_that_closed_its_pipe_cannot_end_a_revoke_half_way(self):
+        elf = self.build()
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            proc = subprocess.run([str(elf), "revoke"], stdout=subprocess.PIPE, stderr=write_end,
+                                  text=True, timeout=60)
+        finally:
+            os.close(write_end)
+        self.assert_probe(proc, "revoke")  # the runner started, for the record and the cleanup
+        self.assertFalse(self.sudoers.exists())
+
     def test_expired_wrapper_marks_before_the_grant_goes(self):
         import session2_runner as runner
         elf = self.build(expires=int(time.time()) - 5)
