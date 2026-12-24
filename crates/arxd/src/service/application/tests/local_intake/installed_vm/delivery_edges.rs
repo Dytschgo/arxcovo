@@ -388,9 +388,9 @@ async fn replay_waits_for_a_start_transfer_without_deadlock() {
 
     let (replayed_tx, replayed) = mpsc::channel();
     let (read_tx, read) = mpsc::channel();
-    let replayer = d.clone();
+    let second = d.clone();
     std::thread::spawn(move || {
-        assert_eq!(replayer.submit(Action::Start, vm, 2), Ok(start));
+        assert_eq!(second.submit(Action::Start, vm, 2), Ok(start));
         let _ = replayed_tx.send(());
     });
     std::thread::sleep(Duration::from_millis(200));
