@@ -1,0 +1,22 @@
+name: Fence test guards on windows-2022
+on:
+  pull_request:
+    paths:
+      - 'tools/fence-test/**'
+      - '.github/workflows/fence-guards.yml'
+permissions:
+  contents: read
+jobs:
+  guards:
+    # CI's Windows jobs use a newer image. This runs the offline suite, with its real-environment guard tests, on the
+    # image the dispatch-only workflows use. It captures nothing and starts neither of them.
+    name: fence guards (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Offline suite with the real runner environment
+        run: python -I -B -m unittest discover -v -s tools/fence-test -p 'test_*.py'
