@@ -3,7 +3,7 @@
 Answers one question: does the pinned guest boot under the pinned QEMU there, and how long does it take? Every step is
 fence.py's own. The one change is `-nic none` where a real boot has its network card, so nothing here can send a query.
 It says nothing about the DNS rule. Only fixed strings, numbers and the processor's name are printed."""
-import contextlib, json, os, re, shutil, sys, threading, time
+import contextlib, json, os, re, shutil, stat, sys, threading, time
 from collections import ChainMap
 from pathlib import Path
 
@@ -41,8 +41,20 @@ def guard(env):
         raise F.Refused('refusing: not the first attempt of the guest boot check workflow (%s)' % ','.join(bad))
 
 
+def temp_folder(env):
+    """Whether RUNNER_TEMP is a folder; None when the system does not say."""
+    try:
+        return bool(env.get('RUNNER_TEMP')) and stat.S_ISDIR(os.stat(env['RUNNER_TEMP']).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+
+
 def work_folder(env):
-    return Path(env['RUNNER_TEMP']) / 'arx-boot-check' if env.get('RUNNER_TEMP') else None
+    """None when there is certainly no temp folder: nothing can have begun there. Systems differ on a path below a file, so
+    none is asked about."""
+    return None if temp_folder(env) is False else Path(env['RUNNER_TEMP']) / 'arx-boot-check'
 
 
 def done(work):
@@ -52,7 +64,7 @@ def done(work):
 def preconditions(env, mode):
     """What this process needs from the machine, read only. The cleanup step needs only the first two: a missing tool must
     not keep it from trying."""
-    usable = bool(env.get('RUNNER_TEMP')) and Path(env['RUNNER_TEMP']).is_dir()
+    usable = temp_folder(env) is True
     bad = [] if usable else ['RUNNER_TEMP']
     bad += ['owner data folder'] if fence.there(OWNER_DATA) else []
     if mode != 'leftovers':

@@ -91,7 +91,7 @@ class Stand:
         with mock.patch.multiple(fence, **fake), mock.patch.multiple(B, **boot), mock.patch.object(B.shutil, 'which', lambda t: t), \
                 mock.patch.object(B.threading, 'excepthook', None), mock.patch.object(subprocess, 'Popen', self.popen), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = B.main(list(argv), {**env, 'RUNNER_TEMP': str(tmp), 'GITHUB_STEP_SUMMARY': str(Path(tmp) / 's.md')})
+            code = B.main(list(argv), {'RUNNER_TEMP': str(tmp), **env, 'GITHUB_STEP_SUMMARY': str(Path(tmp) / 's.md')})
         for x in self.launched:
             for pipe in (x.p.stdin, x.p.stdout) if x.p.poll() is not None else ():
                 with contextlib.suppress(OSError):
@@ -151,6 +151,27 @@ class StandIn(unittest.TestCase):
                 self.assertNotIn('to spare', log)
         code, log, _ = self.go('normal', slirp_ok=lambda pid, ctx: False)
         self.assertEqual((code, len(re.findall(r'libslirp file is (?:still )?loaded +NO', log))), (1, 2), log)
+
+    def test_each_system_s_way_to_say_that_qemu_is_gone(self):
+        """A closed input is another error on Windows than on Linux, and only Windows has exit codes this large."""
+        for error in (OSError(22, TP.HOSTNAME), BrokenPipeError(32, TP.HOSTNAME)):
+            class Gone(fence.Qmp):
+                def cmd(self, name, **args):
+                    if name == 'cont':
+                        self.p.kill()
+                        raise error
+                    return super().cmd(name, **args)
+            code, log, _ = self.go('normal', Qmp=Gone)
+            self.assertEqual((code, TP.HOSTNAME in log), (1, False), log)
+            self.assertIn('stopped waiting for QEMU: QEMU exited\n', log)
+        for number in (0xC0000135, 0xC0000135 - (1 << 32)):  # a DLL is missing
+            class Code(fence.Qmp):
+                def close(self):
+                    super().close()
+                    return number
+            code, log, _ = self.go('exits at once', Qmp=Code)
+            self.assertEqual(code, 1)
+            self.assertIn('exit code %d (0xC0000135);' % number, log)
 
     def test_a_hang_ends_at_the_limit_and_qemu_is_killed(self):
         for mode, limits, wants in (('hangs', dict(BOOT=1, RUN=3), (r'marker drivers +\d', r'marker end +not reached', r'power-off +not reached')),
@@ -267,7 +288,7 @@ class SameAsARealBoot(unittest.TestCase):
             'boot', 'drive'})  # the last two only in comments
         self.assertNotRegex(text, r'fence\.(?:boot|drive)\(')
         self.assertEqual(set(re.findall(r'\bF\.(\w+)', text)), {'Refused', 'STAGES', 'guard', 'guest_image', 'netdev', 'plan_boots', 'qemu_argv'})
-        self.assertEqual(re.findall(r'^\s*(?:import|from) (.*)', text, re.M), ['contextlib, json, os, re, shutil, sys, threading, time', 'collections import ChainMap',
+        self.assertEqual(re.findall(r'^\s*(?:import|from) (.*)', text, re.M), ['contextlib, json, os, re, shutil, stat, sys, threading, time', 'collections import ChainMap',
                                                                               'pathlib import Path', 'fence  # noqa: E402', 'fencelib as F  # noqa: E402', 'winreg'])
         self.assertEqual(len(re.findall(r'fence\.ps\(', text)), 1)
         self.assertNotRegex(B.END_QEMU, r'(?i)dns|net|route|firewall')
@@ -280,6 +301,12 @@ class SameAsARealBoot(unittest.TestCase):
         self.assertRegex(B.processor(), r'\A[A-Za-z0-9 ()@.+-]{1,80}\Z')
         if os.name == 'nt':
             self.assertNotEqual(B.processor(), 'unknown')
+        with mock.patch.dict(sys.modules, winreg=None):  # as on Linux
+            self.assertEqual(B.processor(), 'unknown')
+        for value, want in (('AMD EPYC 7763 64-Core Processor   ', 'AMD EPYC 7763 64-Core Processor'), ('Intel(R) \u00ae\n::x::1.2|y', 'Intel(R) x 1.2 y'), (OSError(), 'unknown')):
+            reg = SimpleNamespace(HKEY_LOCAL_MACHINE=0, OpenKey=lambda *a: contextlib.nullcontext(), QueryValueEx=mock.Mock(side_effect=[value if isinstance(value, OSError) else (value, 1)]))
+            with mock.patch.dict(sys.modules, winreg=reg):
+                self.assertEqual(B.processor(), want)
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows processes')
@@ -361,6 +388,31 @@ class Guards(TP.Children):
                 self.assertEqual((s.go(tmp, ['leftovers'], {**ENV, 'GITHUB_REF': 'x'}), s.shell), (1, []))
                 self.assertEqual(os.listdir(tmp), [folder])
                 (Path(tmp) / folder).rmdir()
+
+    def test_a_temp_folder_that_is_none_means_nothing_began_on_every_system(self):
+        """A path below a file does not exist for Windows and is an error for Linux; one that may not be read is no answer."""
+        real, below, nothing = os.stat, os.path.join(__file__, ''), '\nnothing was started\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            for answer in (FileNotFoundError(2, 'x'), NotADirectoryError(20, 'x')):
+                def stat(p, *a, **k):
+                    if str(p).startswith(below):
+                        raise answer
+                    return real(p, *a, **k)
+                for temp in (__file__, below + 'x', os.path.join(tmp, 'none'), ''):
+                    for mode in ('guard', 'boot', 'leftovers'):
+                        with self.subTest(answer=type(answer).__name__, temp=temp, mode=mode), mock.patch.object(os, 'stat', stat):
+                            s = Stand('normal')
+                            self.assertEqual((s.go(tmp, [mode], {**ENV, 'RUNNER_TEMP': temp}), s.log), (2, 'refusing: precondition (RUNNER_TEMP)' + nothing))
+
+            def denied(p, *a, **k):
+                if str(p).startswith(tmp) and not str(p).endswith('none'):
+                    raise PermissionError(13, 'x')
+                return real(p, *a, **k)
+            for mode in ('guard', 'boot', 'leftovers'):  # something may have begun
+                s = Stand('normal')
+                with mock.patch.object(os, 'stat', denied):
+                    self.assertEqual((s.go(tmp, [mode]), s.log), (1, 'refusing: precondition (RUNNER_TEMP)\n%s\n' % B.LEFT))
+            self.assertEqual((s.launched, s.shell, os.listdir(tmp)), ([], [], []))
 
     def test_the_last_step_is_not_kept_from_trying(self):
         folder = Path(self.tmp) / 'cleanup'
