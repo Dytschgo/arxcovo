@@ -471,7 +471,11 @@ class Guards(unittest.TestCase):
         self.assertNotIn('PKTMON_PROBE', real)
         for path in WORKFLOWS.glob('*.yml'):  # and nothing else starts or follows either of them
             if path.name not in ('pktmon-probe.yml', 'qemu-dns-fence.yml'):
-                self.assertNotRegex(path.read_text(encoding='utf-8'), r'pktmon-probe|qemu-dns-fence|Disposable (?:pktmon|QEMU)|PKTMON_PROBE|QEMU_DNS_FENCE', path.name)
+                text = path.read_text(encoding='utf-8')
+                if path.name == 'fence-guards.yml':  # a pull request that changes them runs their guard tests
+                    for watched in ('pktmon-probe', 'qemu-dns-fence'):
+                        text = text.replace("      - '.github/workflows/%s.yml'\n" % watched, '', 1)
+                self.assertNotRegex(text, r'pktmon-probe|qemu-dns-fence|Disposable (?:pktmon|QEMU)|PKTMON_PROBE|QEMU_DNS_FENCE', path.name)
 
     def test_the_probe_reaches_no_qemu_dns_or_verdict_code(self):
         text = (T.HERE / 'pktmon_probe.py').read_text()

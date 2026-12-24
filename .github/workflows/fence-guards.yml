@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'tools/fence-test/**'
+      - '.github/workflows/pktmon-probe.yml'
+      - '.github/workflows/qemu-dns-fence.yml'
       - '.github/workflows/fence-guards.yml'
 permissions:
   contents: read
@@ -10,7 +12,8 @@ jobs:
   guards:
     # CI's Windows jobs use a newer image. This runs the offline suite, with its real-environment guard tests, on the
     # image the dispatch-only workflows use. It then lists, adds and removes one packet filter to show what that
-    # list really looks like. It captures nothing and starts neither of them.
+    # list really looks like, and reads the facts about the runner that the experiment depends on. It captures nothing
+    # and starts neither of them.
     name: fence guards (windows-2022)
     runs-on: windows-2022
     timeout-minutes: 5
@@ -24,3 +27,7 @@ jobs:
       - name: Read the packet filter list (adds our port 53 filter and removes it again; no capture)
         timeout-minutes: 2
         run: python -I -B tools/fence-test/filter_readback.py
+      - name: Read the runner's DNS shape and check the pinned files are served (read only)
+        if: success() || failure()
+        timeout-minutes: 2
+        run: python -I -B tools/fence-test/runner_facts.py
