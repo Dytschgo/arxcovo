@@ -8,6 +8,10 @@
 mod command;
 mod config;
 mod dir;
+#[cfg(target_os = "linux")]
+mod egress;
+#[cfg(all(test, target_os = "linux"))]
+mod egress_tests;
 mod guest;
 mod host;
 mod launcher;
@@ -40,6 +44,8 @@ struct Caps {
     vcpus: u32,
     memory_mib: u32,
     lifetime_seconds: u32,
+    /// Outbound internet through a proxy. Only on Linux so far.
+    internet: bool,
 }
 
 impl Caps {
@@ -47,16 +53,19 @@ impl Caps {
         vcpus: 2,
         memory_mib: 1024,
         lifetime_seconds: 60,
+        internet: false,
     };
     const DEFAULT: Self = Self {
         vcpus: 2,
         memory_mib: 2048,
         lifetime_seconds: 60 * 60,
+        internet: false,
     };
     const MAX: Self = Self {
         vcpus: 4,
         memory_mib: 4096,
         lifetime_seconds: 4 * 60 * 60,
+        internet: false,
     };
 
     fn valid(self) -> bool {

@@ -5,9 +5,11 @@
 //! The boundary is the VM. A script may run as root in it, and such a script
 //! can leave its cgroup on purpose or stop this supervisor. The cgroup is
 //! there to clean up after ordinary scripts.
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::net::TcpListener;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -15,12 +17,12 @@ use std::time::{Duration, Instant};
 
 use arx_guest::ScriptOutcome;
 use arx_guest::simple::{
-    Get, Put, STDERR_PORT, STDOUT_PORT, SimpleScript, Supervisor, files, serve,
+    Get, Put, STDERR_PORT, STDOUT_PORT, SimpleScript, Supervisor, egress, files, serve,
 };
 
 use super::{
-    CgroupRoot, CommandCgroups, CommandGroup, Observation, ReapOwner, control, effective_uid,
-    invalid, open_pidfd, open_port, wait_readable,
+    CgroupRoot, CommandCgroups, CommandGroup, Observation, ReapOwner, bounded_read, control,
+    effective_uid, invalid, open_pidfd, open_port, set_blocking, wait_readable,
 };
 
 const SERVICE: &str = "arx-guest-simple.service";
@@ -38,10 +40,12 @@ pub(crate) fn serve_simple_virtio() -> Result<(), &'static str> {
     let stderr = output_port(STDERR_PORT).map_err(|_| "stderr port setup failed")?;
     let _reaps = ReapOwner::establish().map_err(|_| "SIGCHLD setup failed")?;
     let cgroups = CgroupRoot::discover(SERVICE, 0).map_err(|_| "cgroup delegation missing")?;
+    let internet = start_proxy().map_err(|_| "egress setup failed")?;
     let mut guest = Guest {
         cgroups,
         stdout,
         stderr,
+        internet,
     };
     serve(&port, &port, &mut guest).map_err(|_| "simple-mode session failed")
 }
@@ -50,6 +54,49 @@ struct Guest {
     cgroups: CgroupRoot,
     stdout: File,
     stderr: File,
+    internet: bool,
+}
+
+/// True if this VM has the egress port, and so the proxy.
+fn start_proxy() -> io::Result<bool> {
+    let link = Path::new("/dev/virtio-ports").join(egress::EGRESS_PORT);
+    let port = match fs::canonicalize(link) {
+        Ok(path) => open_egress(&path)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let reader = port.try_clone()?;
+    let listener = TcpListener::bind(egress::PROXY_ADDRESS)?;
+    std::thread::Builder::new()
+        .name("egress".into())
+        .spawn(move || egress::forward(&listener, reader, port))?;
+    Ok(true)
+}
+
+/// As for the agent's port: the opened descriptor must be the kernel's virtio
+/// port of this name, whatever the link in `/dev` says.
+fn open_egress(path: &Path) -> io::Result<File> {
+    if path.parent() != Some(Path::new("/dev")) || !path.metadata()?.file_type().is_char_device() {
+        return Err(invalid());
+    }
+    let port = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(path)?;
+    let opened = port.metadata()?;
+    let device = opened.rdev();
+    let sysfs =
+        Path::new("/sys/dev/char").join(format!("{}:{}", libc::major(device), libc::minor(device)));
+    if !opened.file_type().is_char_device()
+        || fs::canonicalize(sysfs.join("subsystem"))? != Path::new("/sys/class/virtio-ports")
+        || bounded_read(File::open(sysfs.join("name"))?, 128)?.trim_end_matches('\n')
+            != egress::EGRESS_PORT
+    {
+        return Err(invalid());
+    }
+    set_blocking(port.as_fd())?;
+    Ok(port)
 }
 
 /// This program, even after a root script has replaced its file.
@@ -57,7 +104,13 @@ const SELF: &str = "/proc/self/exe";
 
 impl Supervisor for Guest {
     fn run(&mut self, script: SimpleScript<'_>) -> io::Result<ScriptOutcome> {
-        run(&self.cgroups, &self.stdout, &self.stderr, script)
+        let Self {
+            cgroups,
+            stdout,
+            stderr,
+            internet,
+        } = self;
+        run(cgroups, stdout, stderr, *internet, script)
     }
 
     fn put(&mut self, put: &Put, content: &mut dyn Read) -> Result<(), String> {
@@ -78,7 +131,7 @@ fn output_port(name: &str) -> io::Result<File> {
         .open(Path::new("/dev/virtio-ports").join(name))
 }
 
-fn command(as_root: bool, stdout: &File, stderr: &File) -> io::Result<Command> {
+fn command(as_root: bool, internet: bool, stdout: &File, stderr: &File) -> io::Result<Command> {
     let mut command = Command::new("/bin/sh");
     command
         .arg("-s")
@@ -101,6 +154,9 @@ fn command(as_root: bool, stdout: &File, stderr: &File) -> io::Result<Command> {
     } else {
         command.env("PATH", "/usr/bin:/bin");
     }
+    if internet {
+        command.envs(egress::PROXY_ENVIRONMENT);
+    }
     Ok(command)
 }
 
@@ -109,12 +165,13 @@ fn run(
     cgroups: &impl CommandCgroups,
     stdout: &File,
     stderr: &File,
+    internet: bool,
     request: SimpleScript<'_>,
 ) -> io::Result<ScriptOutcome> {
     let deadline = Instant::now() + Duration::from_secs(request.timeout_s.into());
     let mut group = cgroups.new_command()?;
     control(&group.path, "pids.max", effective_uid())?.write_all(PIDS_MAX)?;
-    let Ok(mut child) = command(request.as_root, stdout, stderr)
+    let Ok(mut child) = command(request.as_root, internet, stdout, stderr)
         .and_then(|shell| files::spawn(shell, request.as_root))
     else {
         cgroups.remove_command(&group)?;
@@ -158,7 +215,6 @@ fn observe(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -166,7 +222,7 @@ mod tests {
     use super::*;
 
     /// Plain files in place of the kernel's; nothing is contained here.
-    struct FakeCgroups(PathBuf);
+    struct FakeCgroups(PathBuf, bool);
 
     impl FakeCgroups {
         fn new(events: &str) -> Self {
@@ -194,7 +250,7 @@ mod tests {
                     .write_all(text.as_bytes())
                     .unwrap();
             }
-            Self(path)
+            Self(path, false)
         }
 
         fn read(&self, name: &str) -> String {
@@ -213,7 +269,7 @@ mod tests {
                 timeout_s,
                 as_root,
             };
-            run(self, &output("stdout"), &output("stderr"), request)
+            run(self, &output("stdout"), &output("stderr"), self.1, request)
         }
     }
 
@@ -251,6 +307,35 @@ mod tests {
         assert_eq!(cgroups.read("stderr"), "oops\n");
         assert_eq!(cgroups.read("pids.max"), "1024");
         assert_eq!(cgroups.read("cgroup.kill"), "1");
+    }
+
+    #[test]
+    fn only_a_vm_with_internet_gives_scripts_a_proxy() {
+        let mut cgroups = FakeCgroups::new("populated 0\n");
+        let script = "env | grep -i proxy | LC_ALL=C sort";
+        cgroups.run(script, 30, true).unwrap();
+        assert_eq!(cgroups.read("stdout"), "");
+        cgroups.1 = true;
+        cgroups.run(script, 30, true).unwrap();
+        assert_eq!(
+            cgroups.read("stdout"),
+            "HTTPS_PROXY=http://127.0.0.1:3128\nHTTP_PROXY=http://127.0.0.1:3128\n\
+             http_proxy=http://127.0.0.1:3128\nhttps_proxy=http://127.0.0.1:3128\n\
+             no_proxy=localhost,127.0.0.1\n"
+        );
+        // The same variables for an unprivileged script, which a test that is
+        // not root cannot start.
+        for as_root in [true, false] {
+            let null = File::open("/dev/null").unwrap();
+            let command = command(as_root, true, &null, &null).unwrap();
+            for (name, value) in egress::PROXY_ENVIRONMENT {
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|pair| pair == (name.as_ref(), Some(value.as_ref())))
+                );
+            }
+        }
     }
 
     #[test]

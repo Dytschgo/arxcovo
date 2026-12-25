@@ -43,6 +43,9 @@ const EXIT: Duration = Duration::from_secs(10);
 /// these two calls, QEMU misses it and waits forever, so give it a moment.
 const LISTENS: Duration = Duration::from_millis(100);
 
+/// The proxy for a VM with internet access has no named pipe yet.
+pub(super) const EGRESS: Option<&str> = None;
+
 pub(super) const ACCELERATION: [&str; 4] = [
     "-machine",
     "q35,accel=whpx,pflash0=code,pflash1=vars",

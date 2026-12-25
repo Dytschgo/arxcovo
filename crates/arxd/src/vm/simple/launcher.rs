@@ -7,6 +7,7 @@ use super::{
     scratch::{DISK, SEED, VARS},
 };
 use anyhow::{Context, Result};
+use arx_guest::simple::egress::EGRESS_PORT;
 use serde_json::json;
 use std::{ffi::OsString, path::Path, time::Duration};
 
@@ -21,6 +22,8 @@ mod platform;
 pub(super) use platform::serve_ports;
 pub(super) use platform::{Machine, launch};
 
+/// Whether this platform can give a VM internet access.
+pub(super) const INTERNET: bool = platform::EGRESS.is_some();
 const ATTACH: Duration = Duration::from_secs(15);
 /// The chardevs of the agent, stdout and stderr ports, in that order.
 const IDS: [&str; 3] = ["agent", "stdout", "stderr"];
@@ -50,7 +53,8 @@ pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<V
         "-display",
         "none",
         "-no-reboot",
-        // No network card at all, so no inbound, outbound or host access.
+        // No network card at all, so no inbound, outbound or host access. A
+        // VM with internet access has none either, only one more port below.
         "-nic",
         "none",
     ]
@@ -85,11 +89,16 @@ pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<V
     ] {
         args.extend(["-device".into(), device.into()]);
     }
-    for ((id, backend), port) in IDS.iter().zip(platform::ports(dir)).zip([
-        crate::vm::qemu_args::GUEST_PORT,
-        STDOUT_PORT,
-        STDERR_PORT,
-    ]) {
+    let mut ports: Vec<_> = IDS
+        .into_iter()
+        .zip(platform::ports(dir))
+        .zip([crate::vm::qemu_args::GUEST_PORT, STDOUT_PORT, STDERR_PORT])
+        .collect();
+    if caps.internet {
+        let backend = platform::EGRESS.context("no internet access on this platform")?;
+        ports.push((("egress", backend.into()), EGRESS_PORT));
+    }
+    for ((id, backend), port) in ports {
         args.extend([
             "-chardev".into(),
             format!("{backend},id={id}"),

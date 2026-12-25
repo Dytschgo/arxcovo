@@ -153,3 +153,56 @@ what may be created, replaced and removed are shared.
 
 What Windows lacks: QEMU has no seccomp sandbox there, so a guest that escapes
 QEMU holds the login's full rights. The Job limits only its lifetime.
+
+## Amendment, 2026-12-25: outbound internet
+
+Owner-directed: off by default, and a caller can switch it on for one VM with
+`internet: true` in `simple_vm_create`. Without it nothing changes: no extra
+port, no proxy on either side, and no trace of one in the seed. Creation and
+status replies say which kind of VM it is.
+
+Only `arxd` on Linux can do this so far. On Windows `internet: true` is refused
+with that reason before anything is created, and VMs without it work as before.
+The proxy over a named pipe there is a later step of its own.
+
+- **Still no network card.** `-nic none` stays on every VM. A VM with internet
+  gets a fourth virtio port, `org.arxcovo.simple.egress.0`. In the VM,
+  `arx-guest` offers an HTTP proxy on `127.0.0.1:3128` and carries each
+  connection over that port. `arxd` ends the port and makes the connections. On
+  the host nothing listens on TCP or UDP, as before.
+- **What works.** `CONNECT` for HTTPS and plain HTTP requests, to ports 80 and
+  443 only. The seed and the agent set the usual proxy variables and apt's
+  proxy, so programs that honour them need no setup. Anything else, such as
+  DNS, SSH, ping, UDP and a program that ignores the proxy, has no way out. A
+  plain HTTP upload without a `Content-Length` is refused with 411.
+- **Public addresses only.** The host looks each name up itself, before it
+  connects. If any of its addresses is not public, the whole request is
+  refused, and the connection goes to an address that was checked, never to the
+  name again. The resolver gets the full name and tries no search domain of the
+  home network. For IPv4 the strict path's frozen deny list applies: private,
+  CGNAT, loopback, link-local, multicast and reserved ranges. For IPv6 only
+  `2000::/3` passes, without 6to4, Teredo, documentation and protocol ranges.
+- **The home's own public addresses.** At home, IPv6 gives this host and its
+  neighbours public addresses. So the networks of the host's own interfaces are
+  refused as well, and for IPv6 the /48 around each of its addresses. If the
+  host's addresses cannot be read, everything is refused.
+- **Plain HTTP requests** are parsed strictly and rewritten: one request per
+  connection, `Host` taken from the request line, no user name, and no
+  `Proxy-` or other hop-by-hop headers. A refusal is a bare 403, 400, 411 or
+  502 and names no address.
+- **Bounds.** 64 connections at a time, each with at most 256 KiB waiting in
+  either direction, so a slow one neither stops the others nor fills memory.
+  15 seconds for a request head and for connecting, 2 minutes without traffic.
+  Commands and file transfers have their own port and never wait for downloads.
+  Deleting the VM or stopping `arxd` waits for no connection.
+
+What this does not cover:
+
+- The host does not know its router's public IPv4 address. If the router
+  answers on that address from the inside, on port 80 or 443, a VM with
+  internet can reach what it shows there.
+- Whatever is in such a VM, including files copied in, can be sent anywhere on
+  the internet, and its traffic comes from the owner's address.
+
+The configured `guest_agent` must be built from this version or later. With an
+older one, a VM created with `internet: true` has no proxy.

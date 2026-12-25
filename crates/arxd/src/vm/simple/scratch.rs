@@ -21,8 +21,11 @@ pub(super) const VARS: &str = "vars.fd";
 pub(super) const SEED: &str = "seed.iso";
 #[cfg(unix)]
 pub(super) const SOCKETS: [&str; 3] = ["agent.sock", "stdout.sock", "stderr.sock"];
+/// Only for a VM with internet access.
 #[cfg(unix)]
-const FILES: [&str; 6] = [DISK, VARS, SEED, SOCKETS[0], SOCKETS[1], SOCKETS[2]];
+pub(super) const EGRESS: &str = "egress.sock";
+#[cfg(unix)]
+const FILES: [&str; 7] = [DISK, VARS, SEED, SOCKETS[0], SOCKETS[1], SOCKETS[2], EGRESS];
 /// Windows named pipes are not files.
 #[cfg(windows)]
 const FILES: [&str; 3] = [DISK, VARS, SEED];

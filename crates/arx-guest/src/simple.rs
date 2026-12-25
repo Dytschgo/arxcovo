@@ -22,6 +22,7 @@ use crate::protocol::{Message, ProtocolError, ScriptStatus, private, read_frame,
 use crate::session::ScriptOutcome;
 
 mod bytes;
+pub mod egress;
 #[cfg(target_os = "linux")]
 pub mod files;
 
