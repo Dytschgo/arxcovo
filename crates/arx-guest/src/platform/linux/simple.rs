@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use arx_guest::ScriptOutcome;
 use arx_guest::simple::{
-    Get, Put, STDERR_PORT, STDOUT_PORT, SimpleScript, Supervisor, egress, files, serve,
+    Get, Put, STDERR_PORT, STDOUT_PORT, SimpleScript, Supervisor, egress, files, ingress, serve,
 };
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::{
     CgroupRoot, CommandCgroups, CommandGroup, Observation, ReapOwner, bounded_read, control,
@@ -41,6 +42,8 @@ pub(crate) fn serve_simple_virtio() -> Result<(), &'static str> {
     let _reaps = ReapOwner::establish().map_err(|_| "SIGCHLD setup failed")?;
     let cgroups = CgroupRoot::discover(SERVICE, 0).map_err(|_| "cgroup delegation missing")?;
     let internet = start_proxy().map_err(|_| "egress setup failed")?;
+    start_ingress().map_err(|_| "ingress setup failed")?;
+    watch_host(&port).map_err(|_| "virtio setup failed")?;
     let mut guest = Guest {
         cgroups,
         stdout,
@@ -57,13 +60,66 @@ struct Guest {
     internet: bool,
 }
 
+/// The host ends a static VM by hanging up the agent's port, because a request
+/// would have to wait for a script or a transfer. Then this process ends, and
+/// its unit powers the VM off in good order. A throwaway VM's host never hangs
+/// up before the VM itself is gone.
+fn watch_host(port: &File) -> io::Result<()> {
+    let port = port.try_clone()?;
+    std::thread::Builder::new()
+        .name("host-watch".into())
+        .spawn(move || {
+            if wait_hangup(&port).is_ok() {
+                std::process::exit(0);
+            }
+        })?;
+    Ok(())
+}
+
+/// Wait until the other end of `port` was there and has gone. The kernel
+/// reports a port whose host has not connected yet in the same way as one
+/// whose host has left, so the first of these is waited out.
+fn wait_hangup(port: &impl AsFd) -> io::Result<()> {
+    let hung_up = |limit: Option<&Timespec>| -> io::Result<bool> {
+        // A hangup is reported without being asked for.
+        let mut fds = [PollFd::new(port, PollFlags::empty())];
+        match poll(&mut fds, limit) {
+            Ok(_) => Ok(fds[0].revents().contains(PollFlags::HUP)),
+            Err(rustix::io::Errno::INTR) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    while hung_up(Some(&Timespec::default()))? {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    while !hung_up(None)? {}
+    Ok(())
+}
+
+/// One of the ports that only some VMs have.
+fn optional_port(name: &str) -> io::Result<Option<File>> {
+    match fs::canonicalize(Path::new("/dev/virtio-ports").join(name)) {
+        Ok(path) => open_optional(&path, name).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Carry the host's inbound connections, if this VM has the ingress port.
+fn start_ingress() -> io::Result<()> {
+    if let Some(port) = optional_port(ingress::INGRESS_PORT)? {
+        let reader = port.try_clone()?;
+        std::thread::Builder::new()
+            .name("ingress".into())
+            .spawn(move || ingress::serve(reader, port))?;
+    }
+    Ok(())
+}
+
 /// True if this VM has the egress port, and so the proxy.
 fn start_proxy() -> io::Result<bool> {
-    let link = Path::new("/dev/virtio-ports").join(egress::EGRESS_PORT);
-    let port = match fs::canonicalize(link) {
-        Ok(path) => open_egress(&path)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+    let Some(port) = optional_port(egress::EGRESS_PORT)? else {
+        return Ok(false);
     };
     let reader = port.try_clone()?;
     let listener = TcpListener::bind(egress::PROXY_ADDRESS)?;
@@ -75,7 +131,7 @@ fn start_proxy() -> io::Result<bool> {
 
 /// As for the agent's port: the opened descriptor must be the kernel's virtio
 /// port of this name, whatever the link in `/dev` says.
-fn open_egress(path: &Path) -> io::Result<File> {
+fn open_optional(path: &Path, name: &str) -> io::Result<File> {
     if path.parent() != Some(Path::new("/dev")) || !path.metadata()?.file_type().is_char_device() {
         return Err(invalid());
     }
@@ -90,8 +146,7 @@ fn open_egress(path: &Path) -> io::Result<File> {
         Path::new("/sys/dev/char").join(format!("{}:{}", libc::major(device), libc::minor(device)));
     if !opened.file_type().is_char_device()
         || fs::canonicalize(sysfs.join("subsystem"))? != Path::new("/sys/class/virtio-ports")
-        || bounded_read(File::open(sysfs.join("name"))?, 128)?.trim_end_matches('\n')
-            != egress::EGRESS_PORT
+        || bounded_read(File::open(sysfs.join("name"))?, 128)?.trim_end_matches('\n') != name
     {
         return Err(invalid());
     }
@@ -336,6 +391,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_a_host_that_was_there_can_hang_up() {
+        let (host, port) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(wait_hangup(&port).is_ok()).unwrap());
+        // Neither time nor data ends the wait.
+        (&host).write_all(b"data").unwrap();
+        assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(host);
+        assert!(ended.recv_timeout(Duration::from_secs(20)).unwrap());
+
+        let (host, port) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(host);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(wait_hangup(&port).is_ok()));
+        assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]

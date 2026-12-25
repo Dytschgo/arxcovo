@@ -24,6 +24,10 @@ pub(in super::super) struct Machine {
     child: Child,
     console: Tail,
     diagnostics: Tail,
+    /// The agent's port once more, to hang it up.
+    agent: Option<UnixStream>,
+    /// For whoever carries the inbound connections.
+    pub ingress: Option<UnixStream>,
 }
 
 pub(super) fn ports(_: &Path) -> Ports {
@@ -35,7 +39,12 @@ pub(super) fn egress(_: &Path) -> String {
     format!("socket,path={},server=off", scratch::EGRESS)
 }
 
-/// What such a VM's console needs beyond that of any other.
+/// The backend of the port for the static VM's inbound connections.
+pub(super) fn ingress(_: &Path) -> String {
+    format!("socket,path={},server=off", scratch::INGRESS)
+}
+
+/// What the console of a VM with internet access needs beyond that of any other.
 pub(super) const EGRESS_CONSOLE: &str = "";
 
 impl Port for UnixStream {
@@ -87,6 +96,7 @@ pub(in super::super) fn launch(
     let listeners = SOCKETS
         .into_iter()
         .chain(caps.internet.then_some(scratch::EGRESS))
+        .chain(caps.ingress.then_some(scratch::INGRESS))
         .map(|name| UnixListener::bind(dir.join(name)).context("cannot bind a VM socket"))
         .collect::<Result<Vec<_>>>()?;
     let mut child = Command::new(&settings.qemu)
@@ -106,6 +116,8 @@ pub(in super::super) fn launch(
         child,
         console,
         diagnostics,
+        agent: None,
+        ingress: None,
     };
     let deadline = Instant::now() + super::ATTACH;
     let attached = listeners
@@ -115,12 +127,16 @@ pub(in super::super) fn launch(
         .and_then(|mut streams| {
             // The proxy has its own port, so neither it nor the agent ever
             // waits for the other.
-            if let Some(port) = streams.drain(SOCKETS.len()..).next() {
+            let mut more = streams.drain(SOCKETS.len()..);
+            if let Some(port) = caps.internet.then(|| more.next()).flatten() {
                 egress::attach(port)?;
             }
+            machine.ingress = more.next();
+            drop(more);
             let [agent, stdout, stderr]: [UnixStream; 3] = streams
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("QEMU port missing"))?;
+            machine.agent = Some(agent.try_clone()?);
             Ok(Guest::connect(agent.try_clone()?, agent, stdout, stderr))
         });
     match attached {
@@ -135,6 +151,37 @@ pub(in super::super) fn launch(
 impl Machine {
     pub fn exited(&mut self) -> Result<bool> {
         Ok(self.child.try_wait()?.is_some())
+    }
+
+    /// Tell the guest to shut down. It finds the agent's port hung up, whatever
+    /// it is doing, and its agent ends; see the static VM's unit in `seed.rs`.
+    pub fn hang_up(&mut self) -> Result<()> {
+        // An error means the machine is already gone.
+        let _ = self.agent.take().map(|port| port.shutdown(Shutdown::Both));
+        self.exited().map(|_| ())
+    }
+
+    /// How much memory the guest has really taken by now, or 0 if unknown.
+    pub fn resident_bytes(&self) -> u64 {
+        std::fs::read_to_string(format!("/proc/{}/status", self.child.id()))
+            .ok()
+            .and_then(|status| {
+                let line = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("RssAnon:"))?;
+                line.trim().strip_suffix(" kB")?.parse::<u64>().ok()
+            })
+            .map_or(0, |kib| kib.saturating_mul(1024))
+    }
+
+    /// Only what the guest wrote. QEMU's own messages can contain host paths,
+    /// so they stay in this terminal.
+    pub fn console(&self) -> String {
+        let diagnostics = self.diagnostics.output().text;
+        if !diagnostics.trim().is_empty() {
+            eprintln!("arxd: QEMU: {}", diagnostics.trim());
+        }
+        self.console.output().text
     }
 
     /// Returns only once the process is gone and reaped.

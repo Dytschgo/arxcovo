@@ -5,7 +5,8 @@
 //!
 //! This module is the transport, for both ends: many streams over one pair of
 //! byte streams. A frame is `kind: u8, id: u32, length: u16, payload`, with
-//! big-endian numbers. Only the guest opens streams.
+//! big-endian numbers. Only one end opens streams: here the guest, and on the
+//! port of [`super::ingress`], which uses the same transport, the host.
 //!
 //! Each direction of a stream starts with [`WINDOW`] bytes of credit, and the
 //! reader hands credit back as it consumes. So the thread that reads the link
@@ -241,7 +242,8 @@ impl Link {
     }
 
     /// Wait until another stream may be opened. False once the link is gone.
-    fn vacancy(&self) -> bool {
+    #[must_use]
+    pub fn vacancy(&self) -> bool {
         let full = |table: &mut Table| !table.closed && table.streams.len() >= MAX_STREAMS;
         let table = self
             .freed
@@ -250,7 +252,7 @@ impl Link {
         !table.closed
     }
 
-    /// Open a stream. For the guest only.
+    /// Open a stream. For one end of a link only.
     ///
     /// # Errors
     ///
@@ -468,6 +470,21 @@ impl Stream {
     pub fn wait_over(&self, limit: Option<Duration>) -> bool {
         let (state, _) = self.slot.wait(limit, State::over);
         state.over() && !state.reset
+    }
+
+    /// Wait for the stream's end for as long as data still passes, and reset it
+    /// once none has for `limit`.
+    pub fn settle(&self, limit: Duration) {
+        let from = Instant::now();
+        loop {
+            let left = limit.saturating_sub(self.idle().min(from.elapsed()));
+            if self.slot.wait(Some(left), State::over).0.over() {
+                return;
+            }
+            if left.is_zero() {
+                return self.reset();
+            }
+        }
     }
 
     /// How long no data has passed in either direction.

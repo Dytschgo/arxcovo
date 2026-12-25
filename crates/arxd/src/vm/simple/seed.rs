@@ -1,9 +1,13 @@
-//! The `NoCloud` seed: installs the agent on the guest's first and only boot.
+//! The `NoCloud` seed: installs the agent on a throwaway VM's first and only
+//! boot, and on every boot of the static VM.
 use super::{STDERR_PORT, STDOUT_PORT};
 use crate::vm::qemu_args::GUEST_PORT;
 use crate::vm::{Id, template::simple_seed};
 use anyhow::{Context, Result};
-use arx_guest::simple::egress::{EGRESS_PORT, PROXY_ADDRESS, PROXY_ENVIRONMENT};
+use arx_guest::simple::{
+    egress::{EGRESS_PORT, PROXY_ADDRESS, PROXY_ENVIRONMENT},
+    ingress::INGRESS_PORT,
+};
 
 /// Simple mode's own supervisor unit. When the supervisor ends for any reason,
 /// even by a root script's hand, the VM powers off, so the host notices at
@@ -105,7 +109,181 @@ bridges:
     optional: true
 ";
 
+/// The static VM's supervisor unit. It starts on every boot, and when it ends
+/// the VM shuts down in good order, because its disk is kept. That is also how
+/// the host stops the VM: it hangs up, and the agent ends.
+///
+/// In the pinned image `cloud-init.service` runs `bootcmd`, so the agent starts
+/// only after that has renewed it. It is an order and no requirement: if
+/// cloud-init fails, the agent of the last boot starts.
+fn static_unit(internet: bool, ingress: bool) -> String {
+    let ports = [
+        Some(GUEST_PORT),
+        Some(STDOUT_PORT),
+        Some(STDERR_PORT),
+        internet.then_some(EGRESS_PORT),
+        ingress.then_some(INGRESS_PORT),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|port| [" /dev/virtio-ports/", port].concat())
+    .collect::<String>();
+    format!(
+        "[Unit]
+Description=Arxcovo simple-mode guest supervisor
+After=systemd-udevd.service cloud-init.service
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=simple
+User=root
+ExecStartPre=/usr/bin/udevadm wait --timeout=10{ports}
+ExecStart=/usr/local/bin/arx-guest serve-simple-virtio
+Delegate=pids
+DelegateSubgroup=arx-supervisor
+TasksMax=infinity
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
+"
+    )
+}
+
+/// `put FILE` writes its input to a file of the static VM, whole or not at all,
+/// because `arxd` can be killed at any time and the disk is kept. A file that
+/// is already as it should be is left alone.
+const PUT: &str = r#"put() {
+  cat > "$1.new"
+  if cmp -s "$1.new" "$1"; then
+    rm "$1.new"
+  else
+    sync "$1.new" && mv -f "$1.new" "$1"
+  fi
+}
+"#;
+
+/// The proxy for everything in the static VM that has a setting for it, or the
+/// removal of these settings after the owner has switched internet off.
+fn static_proxy(internet: bool) -> String {
+    const APT: &str = "/etc/apt/apt.conf.d/99arxcovo-proxy";
+    const PROFILE: &str = "/etc/profile.d/arxcovo-proxy.sh";
+    const DOCKER: &str = "/etc/systemd/system/docker.service.d/arxcovo-proxy.conf";
+    let lines = |prefix: &str| {
+        PROXY_ENVIRONMENT
+            .map(|(name, value)| format!("{prefix}{name}={value}\n"))
+            .concat()
+    };
+    // The file is Ubuntu's own, and this runs on every boot. Below, `$a\` ends
+    // its last line if that has no end.
+    let others = PROXY_ENVIRONMENT
+        .map(|(name, value)| format!(" -e '\\|^{name}={}$|d'", value.replace('.', "\\.")))
+        .concat();
+    if !internet {
+        return format!(
+            "rm -f {APT} {PROFILE} {DOCKER}
+sed{others} /etc/environment | put /etc/environment
+"
+        );
+    }
+    format!(
+        "put {APT} <<'EOF'
+Acquire::http::Proxy \"http://{PROXY_ADDRESS}\";
+Acquire::https::Proxy \"http://{PROXY_ADDRESS}\";
+APT::Periodic::Enable \"0\";
+EOF
+put {PROFILE} <<'EOF'
+{}EOF
+{{
+sed{others} -e '$a\\' /etc/environment
+cat <<'EOF'
+{}EOF
+}} | put /etc/environment
+mkdir -p /etc/systemd/system/docker.service.d
+put {DOCKER} <<'EOF'
+[Service]
+Environment=\"HTTP_PROXY=http://{PROXY_ADDRESS}\"
+Environment=\"HTTPS_PROXY=http://{PROXY_ADDRESS}\"
+Environment=\"NO_PROXY=localhost,127.0.0.1\"
+EOF
+",
+        lines("export "),
+        lines("")
+    )
+}
+
+/// cloud-init runs `bootcmd` on every boot, before ordinary services start, and
+/// everything else only once per instance. So a new agent and a changed
+/// configuration arrive with the next start, and the VM's own data stays. If
+/// the seed cannot be read, the agent of the last boot starts.
+///
+/// systemd gives a service 90 seconds to stop, but the host switches the VM off
+/// after 20. Ubuntu's snapd does take that long when it has only just started.
+/// So one that hangs is killed in time for the disk to be unmounted.
+fn static_user_data(internet: bool, ingress: bool) -> String {
+    let script = format!(
+        "mkdir -p /run/arx-seed
+if mount -o ro -t iso9660 /dev/disk/by-label/CIDATA /run/arx-seed; then
+  if ! cmp -s /run/arx-seed/arx-guest /usr/local/bin/arx-guest; then
+    install -m 0755 /run/arx-seed/arx-guest /usr/local/bin/arx-guest.new &&
+      sync /usr/local/bin/arx-guest.new &&
+      mv -f /usr/local/bin/arx-guest.new /usr/local/bin/arx-guest
+  fi
+  umount /run/arx-seed
+fi
+{PUT}put /etc/systemd/system/arx-guest-simple.service <<'EOF'
+{}EOF
+mkdir -p /etc/systemd/system.conf.d
+put /etc/systemd/system.conf.d/arxcovo.conf <<'EOF'
+[Manager]
+DefaultTimeoutStopSec=15
+EOF
+{}systemctl daemon-reload
+systemctl enable arx-guest-simple.service
+systemctl start --no-block arx-guest-simple.service
+",
+        static_unit(internet, ingress),
+        static_proxy(internet)
+    )
+    .lines()
+    .map(|line| match line {
+        "" => "\n".to_owned(),
+        line => format!("      {line}\n"),
+    })
+    .collect::<String>();
+    format!(
+        "#cloud-config
+users: []
+disable_root: true
+ssh_pwauth: false
+package_update: false
+package_upgrade: false
+bootcmd:
+  - - sh
+    - -c
+    - |
+{script}"
+    )
+}
+
+/// The seed of a throwaway VM.
 pub(super) fn render(id: Id, agent: &[u8], internet: bool) -> Result<Vec<u8>> {
+    image(id, agent, &user_data(internet))
+}
+
+/// The seed of the static VM. Its `id` never changes, so for cloud-init every
+/// boot is one of the same instance.
+pub(super) fn render_static(
+    id: Id,
+    agent: &[u8],
+    internet: bool,
+    ingress: bool,
+) -> Result<Vec<u8>> {
+    image(id, agent, &static_user_data(internet, ingress))
+}
+
+fn image(id: Id, agent: &[u8], user_data: &str) -> Result<Vec<u8>> {
     let meta = format!(
         "instance-id: {}\nlocal-hostname: arxcovo-simple\n",
         hex::encode(id)
@@ -114,7 +292,7 @@ pub(super) fn render(id: Id, agent: &[u8], internet: bool) -> Result<Vec<u8>> {
         agent,
         meta.as_bytes(),
         NETWORK.as_bytes(),
-        user_data(internet).as_bytes(),
+        user_data.as_bytes(),
     ])
     .context("the guest agent does not fit the seed image")
 }

@@ -225,3 +225,79 @@ older one, a VM created with `internet: true` has no proxy.
   that Windows gives for an empty host name are added. If either source fails,
   everything is refused. For a VPN's public IPv4 address only that address is
   refused, not its subnet, because the second source has no prefixes.
+
+## Amendment, 2026-12-25: one static VM, on Linux
+
+Owner-directed: off by default. The owner can configure one VM that is kept, for
+static sites, web apps and Docker Compose services. Without
+`simple_vm_mode.static_vm` nothing changes: no directory, no port, no listener.
+
+```json
+"static_vm": {
+  "name": "apps", "vcpus": 4, "memory_mib": 4096, "disk_gib": 40,
+  "internet": true, "auto_start": true,
+  "forwards": [{"listen": "127.0.0.1:8080", "guest_port": 8080}]
+}
+```
+
+Only `name` is required. The other defaults are the values above, except that
+`internet` is false and there are no forwards. Limits: 2 to 8 vCPUs, 1 to 8 GiB
+RAM, a disk of 20 to 100 GiB, 16 forwards. No tool can change any of it.
+
+- **Linux only so far.** On Windows, `arxd` refuses a configuration with
+  `static_vm`.
+- **Kept.** Its files are in `STATE/static/<name>`, outside everything that is
+  swept or deleted. The first start makes a random ID, the disk and the firmware
+  variables; later starts use them again, also after `arxd` was killed. The disk
+  holds the differences from the pinned image, so the record names that image
+  and another one is refused. `disk_gib` counts only when the disk is made.
+- **No-delete fence.** `simple_vm_delete` refuses the static VM, running or not,
+  and no code path removes its disk, variables or record. Only the owner can, by
+  hand. Three new tools show, start and stop it: `simple_vm_static_status`,
+  `simple_vm_static_start` and `simple_vm_static_stop`. Running scripts and
+  copying files work as in a throwaway VM, with the static VM's `vm_id`.
+- **Orderly end.** To stop it, `arxd` hangs up the agent's port. The agent then
+  ends, even in the middle of a script, and its unit powers the VM off, so
+  services stop and file systems are written. A service that hangs is killed
+  after 15 seconds, and after 20 the machine is switched off. Stopping `arxd`
+  does the same.
+- **Every boot** renews the agent, its unit and the proxy settings from the
+  seed, through cloud-init's `bootcmd`, before the agent starts. The instance ID
+  never changes, so nothing that belongs to the first boot runs again.
+- **Beside a throwaway VM.** Each of the two is admitted as if the other had
+  already taken all the vCPUs, memory and disk it may. So the 16 GiB RAM reserve,
+  half of the CPUs and the 50 GiB disk floor hold for both together.
+- **Inbound connections, private only.** The VM still has no network card. While
+  it runs, `arxd` listens on the configured addresses and carries each
+  connection over a fifth virtio port, `org.arxcovo.simple.ingress.0`, to
+  `127.0.0.1:<guest_port>` in the VM. It uses the egress port's transport and
+  limits, except that a connection open in both directions may be silent for any
+  time. An address must be loopback, RFC 1918, `100.64.0.0/10` or `fc00::/7`, so
+  no configuration can publish anything by itself. Tool replies name the ports
+  but never the addresses.
+- **Docker.** With `internet: true`, the Docker daemon gets the proxy too, so
+  `docker pull` works.
+
+What this does not cover:
+
+- **Root inside the VM can erase what is in it.** The fence protects the VM and
+  its disk file, not the data from an agent's own script. There are no backups or
+  snapshots.
+- Anyone who can reach a configured address can use the service behind it.
+  `arxd` checks no login and adds no TLS.
+- A reboot inside the VM ends as `stopped`; start it again with the tool.
+- If `arxd` is killed, that is a power cut for the VM. What its programs wrote in
+  the last half minute without syncing it can be lost. This includes Docker's
+  record that a new container runs, so such a container may stay down.
+- The agent and the VM end together. If a script breaks the agent, or a transfer
+  gets no answer, the static VM stops, with everything it serves.
+- The VM cannot reach a time server. It takes the host's time when it starts.
+- If a listen address is taken or missing, for example because a VPN is not up
+  yet, or the host lacks free memory at that moment, the VM does not start and
+  says so. `arxd` does not try again by itself.
+- Containers do not get the proxy by themselves. A container or an image build
+  that needs the internet needs host networking and the proxy variables.
+- With `internet: true`, Ubuntu's timed updates are off, as in a throwaway VM.
+  Updating the kept system is up to its users.
+
+The configured `guest_agent` must be built from this version or later.

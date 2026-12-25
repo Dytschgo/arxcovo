@@ -7,7 +7,11 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +35,123 @@ pub(super) struct Settings {
     /// there is no file transfer.
     #[serde(default)]
     pub transfer_dir: Option<PathBuf>,
+    /// The one VM that is kept. Without it there is none.
+    #[serde(default)]
+    pub static_vm: Option<StaticVmConfig>,
+}
+
+/// The owner's static VM. No tool can change any of this.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StaticVmConfig {
+    pub name: String,
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u32,
+    #[serde(default = "default_memory")]
+    pub memory_mib: u32,
+    /// Counts when the disk is made, on the first start.
+    #[serde(default = "default_disk")]
+    pub disk_gib: u32,
+    #[serde(default)]
+    pub internet: bool,
+    #[serde(default = "default_auto_start")]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub forwards: Vec<Forward>,
+}
+
+/// Connections to `listen` on this host go to `guest_port` on the VM's own
+/// loopback.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Forward {
+    pub listen: SocketAddr,
+    pub guest_port: u16,
+}
+
+fn default_vcpus() -> u32 {
+    4
+}
+fn default_memory() -> u32 {
+    4096
+}
+fn default_disk() -> u32 {
+    40
+}
+fn default_auto_start() -> bool {
+    true
+}
+
+const MAX_FORWARDS: usize = 16;
+
+/// Addresses that only this host, its home network or its VPN can reach. What
+/// is not listed is refused, above all the addresses that mean "every one".
+fn is_private(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            address.is_loopback()
+                || address.is_private()
+                || (first == 100 && (64..128).contains(&second))
+        }
+        IpAddr::V6(address) => address.is_loopback() || address.is_unique_local(),
+    }
+}
+
+impl StaticVmConfig {
+    fn check(&self) -> Result<()> {
+        let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        let name = self.name.as_bytes();
+        ensure!(
+            (1..=32).contains(&name.len())
+                && name.iter().all(|byte| plain(*byte) || *byte == b'-')
+                && [name.first(), name.last()]
+                    .into_iter()
+                    .flatten()
+                    .all(|byte| plain(*byte)),
+            "static_vm.name must be 1 to 32 of a-z, 0-9 and -, without - at either end"
+        );
+        for (key, value, allowed) in [
+            ("vcpus", self.vcpus, 2..=8),
+            ("memory_mib", self.memory_mib, 1024..=8192),
+            ("disk_gib", self.disk_gib, 20..=100),
+        ] {
+            ensure!(
+                allowed.contains(&value),
+                "static_vm.{key} must be {} to {}",
+                allowed.start(),
+                allowed.end()
+            );
+        }
+        ensure!(
+            self.forwards.len() <= MAX_FORWARDS,
+            "static_vm.forwards has more than {MAX_FORWARDS} entries"
+        );
+        let mut seen = HashSet::new();
+        for Forward { listen, guest_port } in &self.forwards {
+            ensure!(
+                is_private(listen.ip()),
+                "static_vm.forwards: {listen} is not a loopback, private or VPN address"
+            );
+            ensure!(
+                listen.port() != 0 && *guest_port != 0,
+                "static_vm.forwards: {listen} to {guest_port}: a port must not be 0"
+            );
+            // By address and port, so a scope or flow label hides no repetition.
+            ensure!(
+                seen.insert((listen.ip(), listen.port())),
+                "static_vm.forwards: {listen} is listed twice"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Only Linux can run one so far.
+pub(super) fn check_static_vm(config: Option<&StaticVmConfig>, windows: bool) -> Result<()> {
+    let Some(config) = config else { return Ok(()) };
+    ensure!(!windows, "static_vm is not available on Windows yet");
+    config.check()
 }
 
 pub(super) struct Loaded {
@@ -40,6 +161,10 @@ pub(super) struct Loaded {
 }
 
 /// Root, or on Windows an elevated or service token (ADR 0029).
+#[cfg_attr(
+    unix,
+    allow(clippy::unnecessary_wraps, reason = "it can fail on Windows")
+)]
 pub(super) fn privileged() -> Result<bool> {
     #[cfg(unix)]
     return Ok(crate::unix_ffi::effective_uid() == 0);
@@ -57,6 +182,10 @@ pub(super) fn require_ordinary_login(privileged: bool) -> Result<()> {
 }
 
 /// Whether `path`, which exists, is `dir` or below it.
+#[cfg_attr(
+    unix,
+    allow(clippy::unnecessary_wraps, reason = "it can fail on Windows")
+)]
 fn within(path: &Path, dir: &Path) -> Result<bool> {
     #[cfg(unix)]
     return Ok(path.starts_with(dir));
@@ -100,6 +229,7 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
         .context("not a simple VM mode configuration (simple_vm_mode is required)")?;
     let settings = file.simple_vm_mode;
     ensure!(settings.enabled, "simple_vm_mode.enabled is not true");
+    check_static_vm(settings.static_vm.as_ref(), cfg!(windows))?;
     ensure!(file.agents.len() == 1, "exactly one agent is required");
     ensure!(
         file.local.client_identity == crate::local::vm_supervisor_identity()?,

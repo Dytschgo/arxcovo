@@ -8,6 +8,8 @@ use super::{
 };
 use anyhow::{Context, Result};
 use arx_guest::simple::egress::EGRESS_PORT;
+#[cfg(unix)]
+use arx_guest::simple::ingress::INGRESS_PORT;
 use serde_json::json;
 use std::{ffi::OsString, path::Path, time::Duration};
 
@@ -27,6 +29,9 @@ const ATTACH: Duration = Duration::from_secs(15);
 const IDS: [&str; 3] = ["agent", "stdout", "stderr"];
 /// One more, last, for a VM with internet access.
 const EGRESS: &str = "egress";
+/// And after that, for the static VM with inbound connections.
+#[cfg(unix)]
+const INGRESS: &str = "ingress";
 /// Their backends, without the ID.
 type Ports = [String; 3];
 
@@ -54,7 +59,8 @@ pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<V
         "none",
         "-no-reboot",
         // No network card at all, so no inbound, outbound or host access. A
-        // VM with internet access has none either, only one more port below.
+        // VM with internet access or inbound connections has none either, only
+        // one more port below for each.
         "-nic",
         "none",
     ]
@@ -96,6 +102,10 @@ pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<V
         .collect();
     if caps.internet {
         ports.push(((EGRESS, platform::egress(dir)), EGRESS_PORT));
+    }
+    #[cfg(unix)]
+    if caps.ingress {
+        ports.push(((INGRESS, platform::ingress(dir)), INGRESS_PORT));
     }
     for ((id, backend), port) in ports {
         args.extend([

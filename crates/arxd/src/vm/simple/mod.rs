@@ -1,5 +1,6 @@
-//! Simple VM mode (ADR 0105): one throwaway Ubuntu VM at a time, run by a
-//! foreground `arxd` as the owner's ordinary login.
+//! Simple VM mode (ADR 0105): one throwaway Ubuntu VM at a time and, if the
+//! owner has configured it, one static VM beside it, run by a foreground `arxd`
+//! as the owner's ordinary login.
 //!
 //! Off unless arxd is started with [`FLAG`] and a configuration whose
 //! `simple_vm_mode.enabled` is true. It is separate from the strict VM path:
@@ -12,10 +13,15 @@ mod egress;
 #[cfg(test)]
 mod egress_tests;
 mod guest;
+mod home;
 mod host;
+#[cfg(unix)]
+mod ingress;
 mod launcher;
 mod scratch;
 mod seed;
+#[cfg(test)]
+mod static_tests;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -45,6 +51,8 @@ struct Caps {
     lifetime_seconds: u32,
     /// Outbound internet through a proxy.
     internet: bool,
+    /// Inbound connections. Only the static VM's configuration can ask for it.
+    ingress: bool,
 }
 
 impl Caps {
@@ -53,18 +61,21 @@ impl Caps {
         memory_mib: 1024,
         lifetime_seconds: 60,
         internet: false,
+        ingress: false,
     };
     const DEFAULT: Self = Self {
         vcpus: 2,
         memory_mib: 2048,
         lifetime_seconds: 60 * 60,
         internet: false,
+        ingress: false,
     };
     const MAX: Self = Self {
         vcpus: 4,
         memory_mib: 4096,
         lifetime_seconds: 4 * 60 * 60,
         internet: false,
+        ingress: false,
     };
 
     fn valid(self) -> bool {
@@ -119,12 +130,13 @@ fn bind(endpoint: &crate::local::Endpoint) -> Result<crate::local::Listener> {
     })
 }
 
-/// Serve simple mode until a stop signal, then remove the VM.
+/// Serve simple mode until a stop signal, then remove the throwaway VM and shut
+/// the static one down.
 ///
 /// # Errors
 ///
 /// The configuration, state directory, image or endpoint is refused, the
-/// listener fails, or the VM could not be removed at the end.
+/// listener fails, or a VM could not be removed or stopped at the end.
 pub async fn run(path: &Path) -> Result<()> {
     let loaded = config::load(path)?;
     let config = loaded.config;
@@ -138,6 +150,9 @@ pub async fn run(path: &Path) -> Result<()> {
     // keep other Windows programs from saving files in the folders above it.
     drop(loaded.state);
     let listener = bind(&endpoint)?;
+    // Not before: a daemon that cannot serve must not cut a boot short.
+    let starting = host.clone();
+    tokio::task::spawn_blocking(move || starting.auto_start()).await?;
     eprintln!(
         "arxd: SIMPLE VM MODE. VMs run as this login, without the strict path's protections (ADR 0105)."
     );

@@ -14,6 +14,8 @@ pub(super) struct Run {
     started: Instant,
     /// Live output; the finished command keeps its own copy.
     streams: (Tail, Tail),
+    /// What happens to a VM that has lost its agent.
+    fate: &'static str,
     /// The error is why the VM ended before the command did.
     result: Mutex<Option<Result<Finished, String>>>,
     finished: Condvar,
@@ -45,11 +47,12 @@ impl Run {
         Ok(hex::encode(id))
     }
 
-    pub fn new(id: String, streams: (Tail, Tail)) -> Self {
+    pub fn new(id: String, streams: (Tail, Tail), fate: &'static str) -> Self {
         Self {
             id,
             started: Instant::now(),
             streams,
+            fate,
             result: Mutex::default(),
             finished: Condvar::new(),
         }
@@ -92,7 +95,8 @@ impl Run {
             ),
             Some(Err(reason)) => {
                 return Err(Refused(format!(
-                    "the command did not finish and the VM is being removed: {reason}"
+                    "the command did not finish and the VM is being {}: {reason}",
+                    self.fate
                 )));
             }
         };

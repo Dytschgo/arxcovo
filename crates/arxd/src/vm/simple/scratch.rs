@@ -1,6 +1,6 @@
-//! The only code in simple mode that creates or deletes files.
+//! The only code in simple mode that deletes a VM's files.
 //!
-//! Every VM has one directory, `STATE/vms/<id>`, reached only relative to the
+//! Every throwaway VM has one directory, `STATE/vms/<id>`, reached only relative to the
 //! held `vms` directory and never by joining caller input into a path.
 //! Removal unlinks a fixed list of names and then the empty directory. There
 //! is no recursive delete, no link is followed, and a directory that lacks
@@ -14,8 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const RECORD: &str = "record.json";
-const CREATOR: &str = "arxcovo-simple-vm";
+pub(super) const RECORD: &str = "record.json";
+pub(super) const CREATOR: &str = "arxcovo-simple-vm";
 pub(super) const DISK: &str = "disk.qcow2";
 pub(super) const VARS: &str = "vars.fd";
 pub(super) const SEED: &str = "seed.iso";
@@ -24,6 +24,9 @@ pub(super) const SOCKETS: [&str; 3] = ["agent.sock", "stdout.sock", "stderr.sock
 /// Only for a VM with internet access.
 #[cfg(unix)]
 pub(super) const EGRESS: &str = "egress.sock";
+/// Only for the static VM, so it is never in a directory of this module.
+#[cfg(unix)]
+pub(super) const INGRESS: &str = "ingress.sock";
 #[cfg(unix)]
 const FILES: [&str; 7] = [DISK, VARS, SEED, SOCKETS[0], SOCKETS[1], SOCKETS[2], EGRESS];
 /// Windows named pipes are not files.
@@ -158,6 +161,13 @@ impl Scratch {
             .collect()
     }
 
+    /// Bytes that the VM's disk already takes on the host.
+    pub fn materialized(&self, id: Id) -> u64 {
+        self.root
+            .dir(&hex::encode(id))
+            .map_or(0, |dir| materialized(&dir))
+    }
+
     /// Whether a machine still has the VM's disk open.
     pub fn in_use(&self, id: Id) -> Result<bool> {
         let used = self
@@ -168,6 +178,23 @@ impl Scratch {
             Err(Fault::Missing) => Ok(false),
             used => Ok(used?),
         }
+    }
+}
+
+/// 0 if that is unknown, which only makes a VM's future growth look larger.
+pub(super) fn materialized(dir: &Dir) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        dir.read(DISK)
+            .ok()
+            .and_then(|disk| disk.metadata().ok())
+            .map_or(0, |disk| disk.blocks().saturating_mul(512))
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        0
     }
 }
 
