@@ -24,7 +24,10 @@ use rustix::process::{
 
 mod compose_runtime;
 mod docker_trial;
+mod simple;
 mod static_origin;
+
+pub(crate) use simple::serve_simple_virtio;
 
 use compose_runtime::{
     DockerRunner, OPERATION_DRAIN, ROOT_UID, compose_finalized, is_tmpfs, open_at, private_subdir,

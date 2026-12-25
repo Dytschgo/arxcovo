@@ -5,6 +5,7 @@
 //! `simple_vm_mode.enabled` is true. It is separate from the strict VM path:
 //! its own state directory, tools and lifecycle, and no way into the other.
 //! A hostile program under the same login is out of scope.
+mod command;
 mod config;
 mod guest;
 mod host;
@@ -18,13 +19,11 @@ mod tools;
 pub(crate) use tools::Tools;
 
 use anyhow::{Context, Result};
+use arx_guest::simple::{STDERR_PORT, STDOUT_PORT};
 use std::{path::Path, time::Duration};
 
 /// The command-line half of the switch.
 pub const FLAG: &str = "--simple-vm-mode";
-
-const STDOUT_PORT: &str = "org.arxcovo.simple.stdout.0";
-const STDERR_PORT: &str = "org.arxcovo.simple.stderr.0";
 
 /// Ubuntu 24.04 LTS server cloud image, release 20261213:
 /// <https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img>
@@ -82,6 +81,16 @@ async fn stop_signal() -> Result<()> {
     Ok(())
 }
 
+/// The error names the socket for this terminal; no tool reply carries it.
+fn bind(endpoint: &crate::local::Endpoint) -> Result<crate::local::Listener> {
+    crate::local::Listener::bind(endpoint).with_context(|| {
+        format!(
+            "cannot bind the local socket {} (a leftover one must be removed by hand)",
+            endpoint.address
+        )
+    })
+}
+
 /// Serve simple mode until a stop signal, then remove the VM.
 ///
 /// # Errors
@@ -97,8 +106,7 @@ pub async fn run(path: &Path) -> Result<()> {
     let host =
         tokio::task::spawn_blocking(move || host::Host::open(&state_dir, settings)).await??;
     loaded.state.verify(&config.state_dir)?;
-    let listener = crate::local::Listener::bind(&endpoint)
-        .context("cannot bind the local socket (a leftover one must be removed by hand)")?;
+    let listener = bind(&endpoint)?;
     eprintln!(
         "arxd: SIMPLE VM MODE. VMs run as this login, without the strict path's protections (ADR 0105)."
     );

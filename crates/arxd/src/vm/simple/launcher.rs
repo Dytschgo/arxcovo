@@ -176,7 +176,7 @@ pub(super) fn launch(settings: &Settings, dir: &Path, caps: Caps) -> Result<(Mac
         Ok(guest) => Ok((machine, guest)),
         Err(error) => {
             machine.kill()?;
-            Err(error.context(machine.diagnostics.text()))
+            Err(error.context(machine.diagnostics.output().text))
         }
     }
 }
@@ -195,6 +195,10 @@ impl Machine {
     }
 
     pub fn log(&self) -> String {
-        format!("{}\n{}", self.diagnostics.text(), self.console.text())
+        format!(
+            "{}\n{}",
+            self.diagnostics.output().text,
+            self.console.output().text
+        )
     }
 }

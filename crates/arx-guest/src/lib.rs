@@ -4,6 +4,7 @@ pub mod docker_trial;
 pub mod fixture_probe;
 pub mod protocol;
 pub mod session;
+pub mod simple;
 pub mod static_origin;
 
 pub use compose::ComposeService;

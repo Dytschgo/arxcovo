@@ -1,7 +1,7 @@
 use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256, STDERR_PORT, STDOUT_PORT, config,
     config::Settings,
-    guest::{Guest, TAIL, max_script, valid_request},
+    guest::{Command, Finished, Guest, TAIL},
     host::{DISK_BYTES, GIB, Host, State, Status, admit, policy, verify_image},
     launcher,
     scratch::{DISK, Scratch, empty_overlay, parse_id},
@@ -145,6 +145,20 @@ fn configuration_refuses_shared_state_other_clients_and_wider_settings() {
         s.value["state_dir"] = json!(link);
     });
     change(&|s| s.value["simple_vm_mode"]["qemu"] = json!(s.state().join("missing")));
+}
+
+#[tokio::test]
+async fn a_leftover_socket_is_named_and_left_in_place() {
+    let setup = Setup::new();
+    let endpoint: crate::local::Endpoint =
+        serde_json::from_value(setup.value["local"].clone()).unwrap();
+    write(Path::new(&endpoint.address), "", 0o600);
+    let error = format!("{:#}", super::bind(&endpoint).err().expect("refused"));
+    assert!(
+        error.contains(&format!("local socket {} (a leftover", endpoint.address)),
+        "{error}"
+    );
+    assert!(Path::new(&endpoint.address).exists());
 }
 
 #[test]
@@ -302,9 +316,16 @@ fn the_seed_creates_no_login() {
         "agent-bytes",
         STDOUT_PORT,
         STDERR_PORT,
+        "/etc/systemd/system/arx-guest-simple.service",
+        "ExecStart=/usr/local/bin/arx-guest serve-simple-virtio",
+        "Delegate=pids",
+        "DelegateSubgroup=arx-supervisor",
+        "User=root",
+        "FailureAction=poweroff-force",
     ] {
         assert!(text.contains(expected), "{expected}");
     }
+    assert!(!text.contains("serve-virtio") && !text.contains("/arx-guest.service"));
     assert!(!text.contains("ssh_authorized_keys") && !text.contains("passwd"));
     assert!(seed::render(ID, &vec![0; 33 * 1024 * 1024]).is_err());
 }
@@ -467,7 +488,7 @@ fn one_vm_at_a_time_and_a_failed_start_leaves_nothing() {
     assert_eq!(first.state, State::Starting);
     assert!(host.create(Caps::DEFAULT).unwrap_err().0.contains("one VM"));
     assert!(
-        host.run(first.id, "id", 5)
+        host.run(first.id, command("id", 5), Duration::ZERO)
             .unwrap_err()
             .0
             .contains("not running")
@@ -516,83 +537,237 @@ fn tools_reach_only_simple_mode_vms() {
             tools::RUN,
             json!({"vm_id": "ab".repeat(16), "script": "id"}),
         ),
+        (
+            tools::RUN_STATUS,
+            json!({"vm_id": "ab".repeat(16), "run_id": "ab".repeat(8)}),
+        ),
     ] {
         assert!(call(name, args.clone()).is_err(), "{name} {args}");
     }
     assert_eq!(call(tools::STATUS, json!({})).unwrap()["state"], "none");
 }
 
-#[test]
-fn script_requests_are_bounded() {
-    assert!(valid_request(&"x".repeat(max_script()), 120));
-    assert!(!valid_request(&"x".repeat(max_script() + 1), 1));
-    assert!(!valid_request("", 1) && !valid_request("a\0b", 1));
-    assert!(!valid_request("id", 0) && !valid_request("id", 121));
-}
-
-struct FakeAgent {
-    stdout: UnixStream,
-    stderr: UnixStream,
-}
-
-impl arx_guest::ScriptExecutor for FakeAgent {
-    fn script_execution(&self) -> arx_guest::ScriptExecution {
-        arx_guest::ScriptExecution::Available
+fn command(script: &str, timeout_s: u32) -> Command {
+    Command {
+        script: script.into(),
+        timeout_s,
+        as_root: false,
     }
+}
 
-    fn run_script(&mut self, script: &str, _: u32) -> arx_guest::ScriptOutcome {
-        let (redirect, script) = script.split_once('\n').unwrap();
-        assert_eq!(
-            redirect,
-            format!("exec >/dev/virtio-ports/{STDOUT_PORT} 2>/dev/virtio-ports/{STDERR_PORT}")
-        );
-        if script == "flood" {
-            self.stdout.write_all(&vec![b'x'; 3 * TAIL]).unwrap();
-            self.stdout.write_all(b"end").unwrap();
-        } else {
-            self.stdout.write_all(script.as_bytes()).unwrap();
-            self.stderr.write_all(b"\x1b[31merr\xff\r\n").unwrap();
+/// The guest side of the three ports, with a few fixed scripts.
+fn fake_agent(agent: UnixStream, mut stdout: UnixStream, mut stderr: UnixStream) {
+    let _ = arx_guest::simple::serve(agent.try_clone().unwrap(), agent, |request| {
+        match request.script {
+            "flood" => {
+                stdout.write_all(&vec![b'x'; 3 * TAIL])?;
+                stdout.write_all(b"end")?;
+            }
+            "slow" => {
+                stdout.write_all(b"before\n")?;
+                std::thread::sleep(Duration::from_secs(2));
+                stdout.write_all(b"after\n")?;
+            }
+            "hang" => {
+                stdout.write_all(b"before\n")?;
+                std::thread::sleep(Duration::from_secs(600));
+            }
+            "lost" => return Err(std::io::ErrorKind::TimedOut.into()),
+            script => {
+                write!(stdout, "{script} {} {}", request.timeout_s, request.as_root)?;
+                stderr.write_all(b"\x1b[31merr\xff\r\n")?;
+            }
         }
-        arx_guest::ScriptOutcome::Exited { exit_code: 7 }
-    }
+        Ok(arx_guest::ScriptOutcome::Exited { exit_code: 7 })
+    });
 }
 
 #[test]
 fn a_script_returns_its_own_bounded_output() {
+    fn run(guest: &mut Guest, script: &str) -> anyhow::Result<Finished> {
+        guest.begin();
+        guest.run(&command(script, 5))
+    }
     let [(a, b), (out, out_end), (err, err_end)] = [(); 3].map(|()| UnixStream::pair().unwrap());
-    let agent = std::thread::spawn(move || {
-        let mut fake = FakeAgent {
-            stdout: out_end,
-            stderr: err_end,
-        };
-        let _ = arx_guest::serve(b.try_clone().unwrap(), b, &mut fake);
-    });
+    let agent = std::thread::spawn(move || fake_agent(b, out_end, err_end));
     let mut guest = Guest::connect(a.try_clone().unwrap(), a.try_clone().unwrap(), out, err);
     guest
         .ready(Instant::now() + Duration::from_secs(20))
         .unwrap();
 
-    let first = guest.run("hello", 5).unwrap();
+    let first = run(&mut guest, "hello").unwrap();
     assert_eq!(
         (first.exit_code, first.stdout.text.as_str()),
-        (Some(7), "hello")
+        (Some(7), "hello 5 false")
     );
     // Nothing a terminal would act on, and nothing left from before.
     assert_eq!(first.stderr.text, "\u{fffd}[31merr\u{fffd}\n");
-    let flood = guest.run("flood", 5).unwrap();
+    let flood = run(&mut guest, "flood").unwrap();
     assert!(flood.stdout.truncated && flood.stdout.text.ends_with("xend"));
     assert_eq!(flood.stdout.text.len(), TAIL);
     assert_eq!(
         (flood.stderr.text.as_str(), flood.stderr.truncated),
         ("", false)
     );
-    let last = guest.run("again", 5).unwrap();
+    let last = run(&mut guest, "again").unwrap();
     assert_eq!(
         (last.stdout.text.as_str(), last.stdout.truncated),
-        ("again", false)
+        ("again 5 false", false)
     );
 
     a.shutdown(std::net::Shutdown::Both).unwrap();
-    assert!(guest.run("gone", 5).is_err());
+    assert!(run(&mut guest, "gone").is_err());
     agent.join().unwrap();
+}
+
+const FAKE_QEMU: &str = "ARX_TEST_FAKE_QEMU";
+
+/// Not a test of its own: the "QEMU" of [`running_host`] is this test binary,
+/// started again in the VM's directory with only this test selected.
+#[test]
+fn fake_qemu_process() {
+    if std::env::var_os(FAKE_QEMU).is_none() {
+        return;
+    }
+    let [agent, stdout, stderr] =
+        crate::vm::simple::scratch::SOCKETS.map(|name| UnixStream::connect(name).unwrap());
+    fake_agent(agent, stdout, stderr);
+}
+
+/// A host whose VM runs, with an agent but without a real machine.
+fn running_host() -> (Setup, Arc<Host>, String) {
+    let setup = Setup::new();
+    let test = std::env::current_exe().unwrap();
+    write(
+        &setup.root.path().join("qemu"),
+        format!(
+            "#!/bin/sh\n{FAKE_QEMU}=1 exec '{}' --exact vm::simple::tests::fake_qemu_process --nocapture\n",
+            test.display()
+        ),
+        0o700,
+    );
+    let host = Host::take(&setup.state(), setup.settings(), |_| Ok(plenty())).unwrap();
+    let id = host.create(Caps::DEFAULT).unwrap().id;
+    let status = host.status(Duration::from_secs(30)).unwrap();
+    assert_eq!(status.state, State::Running, "{status:?}");
+    (setup, host, hex::encode(id))
+}
+
+fn call(host: &Arc<Host>, name: &str, args: &Value) -> Result<Value, String> {
+    tools::call(host, name, args.as_object().unwrap().clone()).map_err(|refused| refused.0)
+}
+
+#[test]
+fn a_short_command_needs_one_call() {
+    let (_setup, host, vm) = running_host();
+    let run = |args: Value| {
+        let mut all = json!({"vm_id": vm});
+        all.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        call(&host, tools::RUN, &all)
+    };
+    let done = run(json!({"script": "id"})).unwrap();
+    assert_eq!(
+        (&done["status"], &done["exit_code"]),
+        (&json!("exited"), &json!(7))
+    );
+    // The defaults: 60 seconds, and never root unless asked.
+    assert_eq!(done["stdout"]["text"], "id 60 false");
+    assert_eq!(done["run_id"].as_str().unwrap().len(), 16);
+    let root = run(json!({"script": "id", "as_root": true, "timeout_seconds": 1800})).unwrap();
+    assert_eq!(root["stdout"]["text"], "id 1800 true");
+
+    for bad in [
+        json!({"script": ""}),
+        json!({"script": "a\0b"}),
+        json!({"script": "x".repeat(4097)}),
+        json!({"script": "id", "timeout_seconds": 0}),
+        json!({"script": "id", "timeout_seconds": 1801}),
+        json!({"script": "id", "as_root": "yes"}),
+        json!({"script": "id", "user": "root"}),
+    ] {
+        assert!(run(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(run(json!({"script": "x".repeat(4096)})).is_ok());
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_long_command_is_polled_until_its_result() {
+    let (_setup, host, vm) = running_host();
+    let run = |script: &str| {
+        let args =
+            json!({"vm_id": vm, "script": script, "timeout_seconds": 300, "wait_seconds": 1});
+        call(&host, tools::RUN, &args)
+    };
+    let poll = |run_id: &Value, wait: u64| {
+        let args = json!({"vm_id": vm, "run_id": run_id, "wait_seconds": wait});
+        call(&host, tools::RUN_STATUS, &args)
+    };
+    let started = run("slow").unwrap();
+    assert_eq!(started["status"], "running");
+    assert_eq!(started["stdout"]["text"], "before\n");
+    assert!(started["elapsed_seconds"].is_u64() && started.get("exit_code").is_none());
+    let id = &started["run_id"];
+
+    let busy = run("id").unwrap_err();
+    assert!(busy.contains(id.as_str().unwrap()), "{busy}");
+    assert_eq!(poll(id, 0).unwrap()["status"], "running");
+
+    let done = poll(id, 30).unwrap();
+    assert_eq!(
+        (&done["status"], &done["exit_code"], &done["run_id"]),
+        (&json!("exited"), &json!(7), id)
+    );
+    assert_eq!(done["stdout"]["text"], "before\nafter\n");
+    // Kept until the next command, and only then replaced.
+    assert_eq!(poll(id, 0).unwrap(), done);
+    let next = run("id").unwrap();
+    assert_eq!(next["status"], "exited");
+    assert!(poll(id, 0).unwrap_err().contains("no such run_id"));
+    assert_eq!(poll(&next["run_id"], 0).unwrap(), next);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_running_command_never_delays_the_vms_end() {
+    type End = fn(&Host, Id);
+    let delete: End = |host, id| host.delete(id).unwrap();
+    let shutdown: End = |host, _| host.shutdown().unwrap();
+    for end in [delete, shutdown] {
+        let (setup, host, vm) = running_host();
+        let args =
+            json!({"vm_id": vm, "script": "hang", "timeout_seconds": 1800, "wait_seconds": 0});
+        let run_id = call(&host, tools::RUN, &args).unwrap()["run_id"].clone();
+        let args = json!({"vm_id": vm, "run_id": run_id, "wait_seconds": 60});
+        let (polled, asked) = (host.clone(), args.clone());
+        let waiter = std::thread::spawn(move || call(&polled, tools::RUN_STATUS, &asked));
+        std::thread::sleep(Duration::from_millis(200));
+
+        let started = Instant::now();
+        end(&host, parse_id(&vm).unwrap());
+        assert_eq!(fs::read_dir(setup.state().join("vms")).unwrap().count(), 0);
+        // The caller who was waiting learns why, long before its own limit.
+        let lost = waiter.join().unwrap().unwrap_err();
+        assert!(
+            lost.contains("deleted") || lost.contains("stopped"),
+            "{lost}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(call(&host, tools::RUN_STATUS, &args).is_err());
+    }
+}
+
+#[test]
+fn a_lost_agent_ends_the_command_and_the_vm() {
+    let (setup, host, vm) = running_host();
+    let args = json!({"vm_id": vm, "script": "lost", "timeout_seconds": 1800});
+    let started = Instant::now();
+    let lost = call(&host, tools::RUN, &args).unwrap_err();
+    assert!(lost.contains("being removed"), "{lost}");
+    let end = ended(&host);
+    assert!(matches!(end.state, State::Removed(_)) && end.log.is_some());
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(fs::read_dir(setup.state().join("vms")).unwrap().count(), 0);
 }
