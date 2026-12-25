@@ -153,13 +153,17 @@ WantedBy=multi-user.target
 
 /// `put FILE` writes its input to a file of the static VM, whole or not at all,
 /// because `arxd` can be killed at any time and the disk is kept. A file that
-/// is already as it should be is left alone.
+/// is already as it should be is left alone, and so is one whose new content
+/// cannot be written: with a full disk the VM must still start as it did last.
 const PUT: &str = r#"put() {
-  cat > "$1.new"
+  if ! cat > "$1.new"; then
+    rm -f "$1.new"
+    return 1
+  fi
   if cmp -s "$1.new" "$1"; then
     rm "$1.new"
   else
-    sync "$1.new" && mv -f "$1.new" "$1"
+    sync "$1.new" && mv -f "$1.new" "$1" || { rm -f "$1.new"; return 1; }
   fi
 }
 "#;
@@ -170,20 +174,23 @@ fn static_proxy(internet: bool) -> String {
     const APT: &str = "/etc/apt/apt.conf.d/99arxcovo-proxy";
     const PROFILE: &str = "/etc/profile.d/arxcovo-proxy.sh";
     const DOCKER: &str = "/etc/systemd/system/docker.service.d/arxcovo-proxy.conf";
+    const TEXT: &str = "/run/arx-environment";
     let lines = |prefix: &str| {
         PROXY_ENVIRONMENT
             .map(|(name, value)| format!("{prefix}{name}={value}\n"))
             .concat()
     };
     // The file is Ubuntu's own, and this runs on every boot. Below, `$a\` ends
-    // its last line if that has no end.
+    // its last line if that has no end. A pipe would hide that `sed` failed, so
+    // the new text goes through a file, in memory and not on the VM's disk.
     let others = PROXY_ENVIRONMENT
         .map(|(name, value)| format!(" -e '\\|^{name}={}$|d'", value.replace('.', "\\.")))
         .concat();
     if !internet {
         return format!(
             "rm -f {APT} {PROFILE} {DOCKER}
-sed{others} /etc/environment | put /etc/environment
+[ -e /etc/environment ] || touch /etc/environment
+sed{others} /etc/environment > {TEXT} && put /etc/environment < {TEXT}
 "
         );
     }
@@ -195,11 +202,11 @@ APT::Periodic::Enable \"0\";
 EOF
 put {PROFILE} <<'EOF'
 {}EOF
+[ -e /etc/environment ] || touch /etc/environment
 {{
-sed{others} -e '$a\\' /etc/environment
-cat <<'EOF'
+sed{others} -e '$a\\' /etc/environment && cat <<'EOF'
 {}EOF
-}} | put /etc/environment
+}} > {TEXT} && put /etc/environment < {TEXT}
 mkdir -p /etc/systemd/system/docker.service.d
 put {DOCKER} <<'EOF'
 [Service]

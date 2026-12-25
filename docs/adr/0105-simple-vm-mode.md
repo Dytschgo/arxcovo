@@ -262,8 +262,9 @@ RAM, a disk of 20 to 100 GiB, 16 forwards. No tool can change any of it.
   after 15 seconds, and after 20 the machine is switched off. Stopping `arxd`
   does the same.
 - **Every boot** renews the agent, its unit and the proxy settings from the
-  seed, through cloud-init's `bootcmd`, before the agent starts. The instance ID
-  never changes, so nothing that belongs to the first boot runs again.
+  seed, through cloud-init's `bootcmd`, before the agent starts. What cannot be
+  written, for example because the VM's disk is full, stays as it was. The
+  instance ID never changes, so nothing that belongs to the first boot runs again.
 - **Beside a throwaway VM.** Each of the two is admitted as if the other had
   already taken all the vCPUs, memory and disk it may. So the 16 GiB RAM reserve,
   half of the CPUs and the 50 GiB disk floor hold for both together.

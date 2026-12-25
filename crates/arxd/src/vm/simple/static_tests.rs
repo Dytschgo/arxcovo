@@ -237,7 +237,30 @@ fn the_static_vms_seed_waits_for_its_ports_and_tells_docker_about_the_proxy() {
     }
 }
 
-/// The part of the seed that writes to `/etc`, run on another directory.
+/// Run the part of the seed that writes to `/etc` on `root` instead, after
+/// `before`. Only a boot that has nothing in its way must succeed throughout.
+#[cfg(unix)]
+fn boot(root: &std::path::Path, internet: bool, before: Option<&str>) {
+    let text = seed(internet, false);
+    let script: String = text
+        .lines()
+        .map(str::trim_start)
+        .skip_while(|line| *line != "put() {")
+        .take_while(|line| !line.starts_with("systemctl"))
+        .map(|line| {
+            line.replace("/run/", &format!("{}/", root.display()))
+                .replace("/etc/", &format!("{}/etc/", root.display()))
+                + "\n"
+        })
+        .collect();
+    let script = format!("{}\n{script}", before.unwrap_or("set -e"));
+    let status = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .status()
+        .unwrap();
+    assert!(status.success() || before.is_some(), "{script}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_boot_changes_only_what_is_different_and_whole_files_at_once() {
@@ -251,19 +274,7 @@ fn a_boot_changes_only_what_is_different_and_whole_files_at_once() {
     let environment = etc.join("environment");
     fs::write(&environment, own).unwrap();
     let boot = |internet| {
-        let text = seed(internet, false);
-        let script: String = text
-            .lines()
-            .map(str::trim_start)
-            .skip_while(|line| *line != "put() {")
-            .take_while(|line| !line.starts_with("systemctl"))
-            .map(|line| line.replace("/etc/", &format!("{}/", etc.display())) + "\n")
-            .collect();
-        let status = std::process::Command::new("sh")
-            .args(["-ec", &script])
-            .status()
-            .unwrap();
-        assert!(status.success(), "{script}");
+        boot(dir.path(), internet, None);
         fs::read_to_string(&environment).unwrap()
     };
     let files = [
@@ -293,6 +304,48 @@ fn a_boot_changes_only_what_is_different_and_whole_files_at_once() {
     assert_eq!(boot(true), once);
     fs::write(&environment, "A=1").unwrap();
     assert!(boot(true).starts_with("A=1\nhttp_proxy="));
+    fs::remove_file(&environment).unwrap();
+    assert!(boot(true).starts_with("http_proxy="));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_boot_that_cannot_write_leaves_the_files_of_the_last_one() {
+    use std::fs;
+    const UNIT: &str = "systemd/system/arx-guest-simple.service";
+    const KEPT: [&str; 3] = ["environment", UNIT, "systemd/system.conf.d/arxcovo.conf"];
+    let dir = tempfile::tempdir().unwrap();
+    let etc = dir.path().join("etc");
+    for name in ["apt/apt.conf.d", "profile.d", "systemd/system"] {
+        fs::create_dir_all(etc.join(name)).unwrap();
+    }
+    fs::write(etc.join("environment"), "PATH=\"/usr/bin\"\n").unwrap();
+    let read = || KEPT.map(|name| fs::read_to_string(etc.join(name)).unwrap());
+    for internet in [true, false] {
+        for failure in [
+            // As with a full disk: the file is there, but takes nothing.
+            "trap '' XFSZ; ulimit -f 0",
+            "cat() { return 1; }",
+            "cat() { head -c 9; return 1; }",
+            "sync() { return 1; }",
+            "mv() { return 1; }",
+            "sed() { return 1; }",
+            "sed() { echo half; return 1; }",
+        ] {
+            boot(dir.path(), internet, None);
+            let before = read();
+            // The other setting, so there is something to write.
+            boot(dir.path(), !internet, Some(failure));
+            let after = read();
+            assert_eq!(after[0], before[0], "{failure}");
+            assert_eq!(after[2], before[2], "{failure}");
+            // `sed` has no part in the unit.
+            assert_eq!(after[1] == before[1], !failure.starts_with("sed"));
+            for name in KEPT {
+                assert!(!etc.join(format!("{name}.new")).exists(), "{failure}");
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
