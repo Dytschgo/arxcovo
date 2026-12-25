@@ -19,7 +19,7 @@
 
 ### State of the strict Step 6 route (on hold)
 
-**Step 5 is signed for the frozen build `aa3f69eba`. The cards for a smaller first Sentinel session passed their final reviews. None of these cards has run: they are unverified on real hardware.** The last merged PR is [#1137](https://github.com/Dytschgo/arxcovo/pull/1137), `700e06df8c6fc29c78e55b41a382a596139b5ff4`. `HEAD:crates` on `main` is `62543ac1da16fea7e501575deebd91c27331debc`. It differs from the freeze commit by test code only, and the freeze commit stays in force. `main` CI [51693149242](https://github.com/Dytschgo/arxcovo/actions/runs/51693149242), Ratchet [51693149175](https://github.com/Dytschgo/arxcovo/actions/runs/51693149175) and the advisory macOS run [51693149249](https://github.com/Dytschgo/arxcovo/actions/runs/51693149249) are green.
+**Step 5 is signed for the frozen build `aa3f69eba`. The cards for a smaller first Sentinel session passed their final reviews (coordinator statement; the cards are private). None of these cards has run: they are unverified on real hardware.** The last merged PR is [#1137](https://github.com/Dytschgo/arxcovo/pull/1137), `700e06df8c6fc29c78e55b41a382a596139b5ff4`. `HEAD:crates` on `main` is `62543ac1da16fea7e501575deebd91c27331debc`. It differs from the freeze commit by test code only, and the freeze commit stays in force. `main` CI [51693149242](https://github.com/Dytschgo/arxcovo/actions/runs/51693149242), Ratchet [51693149175](https://github.com/Dytschgo/arxcovo/actions/runs/51693149175) and the advisory macOS run [51693149249](https://github.com/Dytschgo/arxcovo/actions/runs/51693149249) are green.
 
 ### Owner decisions (Dylan, 2026-12-23 to 2026-12-24)
 
@@ -67,7 +67,7 @@ Builders are taken from the commit trailers, reviews from the `agent-review` sta
 
 - **The real run [51619518899](https://github.com/Dytschgo/arxcovo/actions/runs/51619518899) on `48532fcb3` was INCONCLUSIVE. That is not a pass.** It stopped after 4 of 21 boots, before any DNS change. In the two control boots without a fence, all 6 UDP queries were answered, but only 1 of 6 TCP queries.
 - **Cause, by the evidence so far:** the guest's `nc` closes its sending side right after the query, and the runner's DNS server then drops the connection. #1136 showed this server behaviour in two runs. The guest itself was not run again.
-- The one run the owner approved is used up. A second run needs a new owner decision.
+- The one further run the owner approved after the first is used up. A second run needs a new owner decision.
 - The guest boot check [51618945186](https://github.com/Dytschgo/arxcovo/actions/runs/51618945186) and the `pktmon` trial [51607077135](https://github.com/Dytschgo/arxcovo/actions/runs/51607077135) succeeded. An earlier trial, [51601429993](https://github.com/Dytschgo/arxcovo/actions/runs/51601429993), refused before it started anything; #1132 fixed that.
 - Further DNS trials are on hold.
 
