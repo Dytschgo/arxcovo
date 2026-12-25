@@ -39,6 +39,7 @@ use windows_sys::{
             FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             FileFullDirectoryInfo, FileFullDirectoryRestartInfo, SYNCHRONIZE,
         },
+        System::WindowsProgramming::DRIVE_FIXED,
     },
 };
 
@@ -71,6 +72,23 @@ fn attributes(handle: &impl AsHandle) -> io::Result<u32> {
     win32::file_attribute_tag(handle.as_handle()).map(|tag| tag.FileAttributes)
 }
 
+fn one_component(name: &str) -> Result<(), Fault> {
+    if matches!(name, "" | "." | "..") || name.contains(['\\', '/', ':', '\0']) {
+        return Err(Fault::Other(io::ErrorKind::InvalidInput.into()));
+    }
+    Ok(())
+}
+
+/// The volume that `root`, such as `D:\`, names and `held` is open on.
+fn local_ntfs(root: &str, held: &File) -> Result<()> {
+    let name: Vec<u16> = root.encode_utf16().chain([0]).collect();
+    ensure!(
+        win32::drive_type(&name) == DRIVE_FIXED && native::verify_ntfs(held).is_ok(),
+        "not on a local NTFS volume"
+    );
+    Ok(())
+}
+
 /// The object of that name itself; a link is refused, not followed.
 fn open(
     dir: &File,
@@ -80,9 +98,7 @@ fn open(
     disposition: u32,
     options: u32,
 ) -> Result<OwnedHandle, Fault> {
-    if name.is_empty() || name.contains(['\\', '/', ':', '\0']) {
-        return Err(Fault::Other(io::ErrorKind::InvalidInput.into()));
-    }
+    one_component(name)?;
     let name: Vec<u16> = name.encode_utf16().collect();
     let handle = win32::nt_open_child(
         dir.as_handle(),
@@ -117,6 +133,10 @@ fn patiently<T>(mut action: impl FnMut() -> Result<T, Fault>) -> Result<T, Fault
 impl Dir {
     /// An existing directory that only this login (and the system) can use.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_on(path, local_ntfs)
+    }
+
+    fn open_on(path: &Path, volume: fn(&str, &File) -> Result<()>) -> Result<Self> {
         let local = path
             .to_str()
             .and_then(|path| LocalPath::parse(path).ok())
@@ -128,6 +148,11 @@ impl Dir {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(root)?;
+        ensure!(
+            attributes(&handle)? & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "a link is in the path"
+        );
+        volume(root, &handle)?;
         let mut above = Vec::new();
         for name in rest.split('\\').filter(|name| !name.is_empty()) {
             let next = native::hold_publish_directory(&handle, name)?;
@@ -142,7 +167,7 @@ impl Dir {
             path: local.as_str().into(),
             above: Arc::new(above),
         };
-        crate::local::require_owner(path)?;
+        crate::local::require_owner(&dir.path)?;
         dir.require_private()?;
         Ok(dir)
     }
@@ -300,6 +325,7 @@ impl Dir {
     /// Without `replace`, an existing `to` is an error. With it, the name
     /// itself is replaced, so even a link there is not followed.
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), Fault> {
+        one_component(to)?;
         // This directory is held, so its path still leads here. The verbatim
         // form has no length limit.
         let mut target = std::ffi::OsString::from(r"\\?\");
@@ -330,5 +356,47 @@ impl Dir {
     #[cfg(test)]
     pub fn path(&self) -> PathBuf {
         self.path.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_local_ntfs_volume_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::dashboard::tests::set_owner_private(dir.path());
+        assert!(Dir::open(dir.path()).is_ok());
+        // Opening asks about the volume that it holds, and heeds the answer.
+        let refused = Dir::open_on(dir.path(), |root, held| {
+            local_ntfs(root, held)?;
+            anyhow::bail!("asked about {}", root.len())
+        });
+        let error = refused.err().expect("refused").to_string();
+        assert_eq!(error, "asked about 3");
+
+        let root = &dir.path().to_str().unwrap()[..3];
+        let held = File::create(dir.path().join("x")).unwrap();
+        assert!(local_ntfs(root, &held).is_ok());
+        assert!(local_ntfs(root, &File::open("NUL").unwrap()).is_err());
+        let unused = (b'A'..=b'Z')
+            .rev()
+            .map(|letter| format!(r"{}:\", char::from(letter)))
+            .find(|root| !Path::new(root).exists());
+        assert!(local_ntfs(&unused.unwrap(), &held).is_err());
+    }
+
+    #[test]
+    fn a_rename_stays_in_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::dashboard::tests::set_owner_private(dir.path());
+        let held = Dir::open(dir.path()).unwrap();
+        drop(held.create("a").unwrap());
+        for to in ["", ".", "..", r"..\b", "c/b", "a:b", "b\0"] {
+            assert!(held.rename("a", to, true).is_err(), "{to:?}");
+        }
+        held.rename("a", "b", false).unwrap();
+        assert_eq!(held.names().unwrap(), [Some("b".to_owned())]);
     }
 }

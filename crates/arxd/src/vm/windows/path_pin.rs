@@ -373,7 +373,7 @@ pub(super) fn nt_open_relative(
     .map(File::from)
 }
 
-pub(super) fn verify_ntfs(root: &File) -> io::Result<()> {
+pub(crate) fn verify_ntfs(root: &File) -> io::Result<()> {
     let mut fs = [0u16; 16];
     // The output buffer is sized in UTF-16 units and other outputs are unused.
     succeeded(unsafe {

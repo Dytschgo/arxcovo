@@ -260,6 +260,12 @@ fn configuration_refuses_shared_state_other_clients_and_wider_settings() {
     change(&|s| s.value["local"]["client_identity"] = os::STRANGER.into());
     change(&|s| s.value["agents"] = json!([]));
     change(&|s| s.value["local"]["address"] = os::SERVICE.into());
+    #[cfg(windows)]
+    {
+        let shouted = os::SERVICE.replace("arxd", "ARXD");
+        let error = change(&|s| s.value["local"]["address"] = json!(shouted));
+        assert!(error.contains("endpoint is reserved"), "{error}");
+    }
     change(&|s| os::share(&s.state()));
     change(&|s| {
         let link = s.state().with_file_name("link");
@@ -294,6 +300,19 @@ async fn a_leftover_socket_is_named_and_left_in_place() {
         "{error}"
     );
     assert!(Path::new(&endpoint.address).exists());
+}
+
+#[test]
+fn the_installed_services_endpoint_is_recognized_in_any_case_windows_takes() {
+    let installed = Path::new(os::SERVICE);
+    let shouted = os::SERVICE.replace("arxd", "ARXD");
+    assert!(config::same_endpoint(installed, os::SERVICE));
+    assert_eq!(
+        config::same_endpoint(installed, &shouted),
+        cfg!(windows),
+        "{shouted}"
+    );
+    assert!(!config::same_endpoint(installed, &format!("{shouted}-2")));
 }
 
 #[test]

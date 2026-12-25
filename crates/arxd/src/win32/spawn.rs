@@ -78,11 +78,11 @@ pub(crate) fn suspended_in_job(
             &raw const startup.StartupInfo,
             &raw mut info,
         ))?;
-        (owned(info.hProcess)?, owned(info.hThread)?)
+        (owned(info.hProcess), owned(info.hThread))
     };
     Ok(Suspended {
-        process,
-        thread,
+        process: process?,
+        thread: thread?,
         pid: info.dwProcessId,
     })
 }

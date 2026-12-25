@@ -65,6 +65,17 @@ fn within(path: &Path, dir: &Path) -> Result<bool> {
     Ok(crate::config::windows_path_contains(dir, &vm_path(path)?))
 }
 
+/// Windows pipe names, too, ignore case.
+pub(super) fn same_endpoint(installed: &Path, address: &str) -> bool {
+    if cfg!(windows) {
+        installed
+            .to_str()
+            .is_none_or(|installed| installed.eq_ignore_ascii_case(address))
+    } else {
+        installed == Path::new(address)
+    }
+}
+
 /// As private as `state_dir`, and apart from it and the installed service.
 fn transfer_dir(dir: &Path, state_dir: &Path, layout: &Layout) -> Result<()> {
     let real = vm_path(dir).context("transfer_dir refused")?;
@@ -98,7 +109,7 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
     // Never the installed service's state or endpoint, whoever owns them.
     let layout = Layout::system()?;
     ensure!(
-        layout.endpoint() != Path::new(&file.local.address),
+        !same_endpoint(layout.endpoint(), &file.local.address),
         "the installed service's endpoint is reserved"
     );
     let state_dir = vm_path(&file.state_dir).context("state_dir refused")?;
