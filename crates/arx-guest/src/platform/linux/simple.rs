@@ -6,20 +6,21 @@
 //! can leave its cgroup on purpose or stop this supervisor. The cgroup is
 //! there to clean up after ordinary scripts.
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use arx_guest::ScriptOutcome;
-use arx_guest::simple::{STDERR_PORT, STDOUT_PORT, SimpleScript, serve};
+use arx_guest::simple::{
+    Get, Put, STDERR_PORT, STDOUT_PORT, SimpleScript, Supervisor, files, serve,
+};
 
 use super::{
-    CgroupRoot, CommandCgroups, CommandGroup, Observation, ReapOwner, SCRIPT_GID, SCRIPT_UID,
-    control, effective_uid, invalid, open_pidfd, open_port, wait_readable,
+    CgroupRoot, CommandCgroups, CommandGroup, Observation, ReapOwner, control, effective_uid,
+    invalid, open_pidfd, open_port, wait_readable,
 };
 
 const SERVICE: &str = "arx-guest-simple.service";
@@ -37,10 +38,35 @@ pub(crate) fn serve_simple_virtio() -> Result<(), &'static str> {
     let stderr = output_port(STDERR_PORT).map_err(|_| "stderr port setup failed")?;
     let _reaps = ReapOwner::establish().map_err(|_| "SIGCHLD setup failed")?;
     let cgroups = CgroupRoot::discover(SERVICE, 0).map_err(|_| "cgroup delegation missing")?;
-    serve(&port, &port, |request| {
-        run(&cgroups, &stdout, &stderr, request)
-    })
-    .map_err(|_| "simple-mode session failed")
+    let mut guest = Guest {
+        cgroups,
+        stdout,
+        stderr,
+    };
+    serve(&port, &port, &mut guest).map_err(|_| "simple-mode session failed")
+}
+
+struct Guest {
+    cgroups: CgroupRoot,
+    stdout: File,
+    stderr: File,
+}
+
+/// This program, even after a root script has replaced its file.
+const SELF: &str = "/proc/self/exe";
+
+impl Supervisor for Guest {
+    fn run(&mut self, script: SimpleScript<'_>) -> io::Result<ScriptOutcome> {
+        run(&self.cgroups, &self.stdout, &self.stderr, script)
+    }
+
+    fn put(&mut self, put: &Put, content: &mut dyn Read) -> Result<(), String> {
+        files::put(Path::new(SELF), put, content)
+    }
+
+    fn get(&mut self, get: &Get, content: &mut dyn Write) -> Result<(), String> {
+        files::get(Path::new(SELF), get, content)
+    }
 }
 
 /// Held open for the VM's whole life: a virtio port has room for one opener,
@@ -73,31 +99,9 @@ fn command(as_root: bool, stdout: &File, stderr: &File) -> io::Result<Command> {
             ("USER", "root"),
         ]);
     } else {
-        // The standard library also drops every supplementary group here.
-        command
-            .env("PATH", "/usr/bin:/bin")
-            .uid(SCRIPT_UID)
-            .gid(SCRIPT_GID);
+        command.env("PATH", "/usr/bin:/bin");
     }
     Ok(command)
-}
-
-fn spawn(as_root: bool, stdout: &File, stderr: &File) -> io::Result<Child> {
-    let mut command = command(as_root, stdout, stderr)?;
-    if as_root {
-        return command.spawn();
-    }
-    // The attribute belongs to a thread and its children, and cannot be taken
-    // back, so only this short-lived thread gets it.
-    thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                rustix::thread::set_no_new_privs(true)?;
-                command.spawn()
-            })
-            .join()
-            .map_err(|_| invalid())?
-    })
 }
 
 /// An error means the script's processes may still be there.
@@ -110,7 +114,9 @@ fn run(
     let deadline = Instant::now() + Duration::from_secs(request.timeout_s.into());
     let mut group = cgroups.new_command()?;
     control(&group.path, "pids.max", effective_uid())?.write_all(PIDS_MAX)?;
-    let Ok(mut child) = spawn(request.as_root, stdout, stderr) else {
+    let Ok(mut child) = command(request.as_root, stdout, stderr)
+        .and_then(|shell| files::spawn(shell, request.as_root))
+    else {
         cgroups.remove_command(&group)?;
         return Ok(ScriptOutcome::LaunchFailed);
     };

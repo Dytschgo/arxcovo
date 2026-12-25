@@ -90,3 +90,37 @@ Owner-directed, as the next step of simple mode.
   record, the latest, until the next command or its removal. A second command is
   refused with the `run_id` of the first. Deleting the VM or stopping `arxd`
   does not wait for a command.
+
+## Amendment, 2026-12-25: files in and out
+
+Owner-directed, as the next step of simple mode. Two more tools,
+`simple_vm_copy_in` and `simple_vm_copy_out`, copy one file of at most 64 MiB.
+
+- **Off by default.** Both refuse unless `simple_vm_mode.transfer_dir` names one
+  existing directory. It must be as private as `state_dir`, apart from it and
+  from the installed service, and must not contain anything `arxd` itself uses.
+- **Host paths.** A caller gives only a relative path. Each component is opened
+  from a held descriptor without following links, so no name leads outside.
+  Replies never contain the directory's own path. A copy out is written to a
+  temporary file, checked, and only then renamed. It replaces a regular file
+  only with `overwrite`, and never a directory or a link. The policy's free-disk
+  floor applies to the directory's filesystem.
+- **Guest paths.** Each transfer runs in a short-lived process inside the VM:
+  as `nobody` with no new privileges, or as root with `as_root`. The guest's
+  kernel therefore decides what it may read or write. Only regular files are
+  read. A copy in appears whole, with its mode, or not at all.
+- **Protocol.** Files travel over the existing agent port in chunks of 16 KiB, as
+  further `Simple...` messages. Both sides check the size and the SHA-256, and
+  the host enforces the limit whatever the guest claims. A refusal, such as a
+  denied path, is an answer and leaves the VM running. A transfer still going
+  after 45 seconds is given up; if the guest does not answer at all, the VM
+  is removed.
+- **One at a time.** A transfer and a command exclude each other. Deleting the
+  VM or stopping `arxd` ends a transfer and removes its temporary file. If
+  `arxd` is killed, a `.arxcovo-*.part` file can stay in the directory.
+
+The configured `guest_agent` must be built from this version or later. An older
+one treats a transfer as a protocol error, which ends the VM.
+
+What comes out of a VM is data from an untrusted machine. The transfer limits
+where it lands and how large it is, not what it contains.

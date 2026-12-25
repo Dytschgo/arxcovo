@@ -5,20 +5,25 @@ use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256,
     command::{Report, Run},
     config::Settings,
-    guest::{Command, Guest},
+    guest::{Command, Guest, Receipt, TRANSFER_BUDGET},
     launcher,
     scratch::{DISK, SEED, Scratch, VARS, empty_overlay},
     seed,
+    transfer::{Destination, TransferDir, parts},
 };
 use crate::vm::{Capacity, HostObservation, Id, Refusal, Resources, VmPolicy};
 use anyhow::{Context, Result, bail, ensure};
+use arx_guest::simple::{Get, MAX_TRANSFER_BYTES, Put};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::fs::OpenOptionsExt,
+    },
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -32,6 +37,7 @@ const EXTRA_BYTES: u64 = 128 * MIB;
 const MAX_AGENT: u64 = 32 * MIB;
 const BOOT_BUDGET: Duration = Duration::from_mins(4);
 const STOP_BUDGET: Duration = Duration::from_secs(30);
+const TRANSFER_CLEANUP: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
 const LOST: &str = "lost the guest agent";
 
@@ -60,7 +66,8 @@ struct Vm {
     id: Id,
     caps: Caps,
     expires: SystemTime,
-    /// Absent while a command runs: its thread owns the connection.
+    /// Absent while a command or a transfer runs: its thread owns the
+    /// connection.
     guest: Mutex<Option<Guest>>,
     /// The running command, or the last finished one.
     run: Mutex<Option<Arc<Run>>>,
@@ -74,6 +81,8 @@ struct Progress {
     stop: Option<String>,
     /// Console tail of a machine that ended on its own.
     log: Option<String>,
+    /// Until the transfer's thread has also cleaned up the host file.
+    transferring: bool,
 }
 
 #[derive(Debug)]
@@ -101,12 +110,14 @@ struct Slot {
     closing: bool,
 }
 
-type Observe = fn(&Scratch) -> Result<HostObservation>;
+/// The host now, with the free space where the directory is.
+type Observe = fn(BorrowedFd<'_>) -> Result<HostObservation>;
 
 pub(super) struct Host {
     settings: Settings,
     observe: Observe,
     scratch: Scratch,
+    transfer: Option<TransferDir>,
     slot: Mutex<Slot>,
     /// One daemon per state directory, held until this process ends.
     _lock: File,
@@ -157,7 +168,8 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn observe(scratch: &Scratch) -> Result<HostObservation> {
+fn observe(dir: BorrowedFd<'_>) -> Result<HostObservation> {
+    let disk = rustix::fs::fstatvfs(dir)?;
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     Ok(HostObservation {
@@ -166,7 +178,7 @@ fn observe(scratch: &Scratch) -> Result<HostObservation> {
         logical_cpus: Some(u32::try_from(std::thread::available_parallelism()?.get())?),
         available_ram: Some(system.available_memory()),
         capacity: Some(Capacity {
-            free_bytes: scratch.free_bytes()?,
+            free_bytes: disk.f_bavail.saturating_mul(disk.f_frsize),
             managed_bytes: 0,
         }),
     })
@@ -220,9 +232,15 @@ impl Host {
             lock.try_lock().is_ok(),
             "another arxd already uses this state_dir"
         );
+        let transfer = settings
+            .transfer_dir
+            .as_deref()
+            .map(TransferDir::open)
+            .transpose()?;
         let host = Self {
             settings,
             observe,
+            transfer,
             scratch: Scratch::open(state_dir)?,
             slot: Mutex::default(),
             _lock: lock,
@@ -253,7 +271,7 @@ impl Host {
         {
             return Err("only one VM at a time; delete the current one first".into());
         }
-        admit(caps, (self.observe)(&self.scratch)?)?;
+        admit(caps, (self.observe)(self.scratch.as_fd())?)?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| Refused("no randomness for an ID".into()))?;
         let vm = Arc::new(Vm {
@@ -266,6 +284,7 @@ impl Host {
                 state: State::Starting,
                 stop: None,
                 log: None,
+                transferring: false,
             }),
             changed: Condvar::new(),
         });
@@ -295,6 +314,9 @@ impl Host {
         // itself, because the machine and with it the connection are gone.
         *lock(&vm.guest) = None;
         *lock(&vm.run) = None;
+        // A transfer's thread ends the same way, but has a host file to clean
+        // up, which must not be cut short when arxd exits next.
+        vm.wait_for(TRANSFER_CLEANUP, |progress| !progress.transferring);
         match self.scratch.remove(vm.id) {
             Ok(()) => {
                 eprintln!("arxd: simple VM {name} removed: {reason}");
@@ -387,12 +409,82 @@ impl Host {
         if arx_guest::simple::valid_script(&command.script, command.timeout_s).is_err() {
             return Err("script or timeout_seconds is outside the limits".into());
         }
+        self.running(id)?.start(command)?.report(wait)
+    }
+
+    fn running(&self, id: Id) -> Result<Arc<Vm>, Refused> {
         let vm = self.current(id)?;
         let state = vm.status().state;
         if state != State::Running {
             return Err(Refused(format!("the VM is not running ({})", state.name())));
         }
-        vm.start(command)?.report(wait)
+        Ok(vm)
+    }
+
+    fn transfer_dir(&self) -> Result<&TransferDir, Refused> {
+        self.transfer
+            .as_ref()
+            .ok_or_else(|| "file transfer is not enabled in server configuration".into())
+    }
+
+    /// Copy `host_path` to `put.path`, whose size comes from the host file.
+    pub fn copy_in(
+        self: &Arc<Self>,
+        id: Id,
+        host_path: &str,
+        mut put: Put,
+    ) -> Result<Receipt, Refused> {
+        self.transfer_dir()?;
+        put.check()?;
+        parts(host_path)?;
+        let (host, host_path) = (self.clone(), host_path.to_owned());
+        self.running(id)?.transfer(move |guest| {
+            let (file, size) = match host.transfer_dir().and_then(|dir| dir.source(&host_path)) {
+                Ok(source) => source,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            put.size = size;
+            Ok(guest.put(put, file)?.map_err(Refused))
+        })
+    }
+
+    /// Copy `get.path` to `host_path`.
+    pub fn copy_out(
+        self: &Arc<Self>,
+        id: Id,
+        get: Get,
+        host_path: &str,
+        overwrite: bool,
+    ) -> Result<Receipt, Refused> {
+        self.transfer_dir()?;
+        get.check()?;
+        parts(host_path)?;
+        let (host, host_path) = (self.clone(), host_path.to_owned());
+        self.running(id)?.transfer(move |guest| {
+            let destination = match host.destination(&host_path, overwrite) {
+                Ok(destination) => destination,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            Ok(match guest.get(get, &destination.file)? {
+                Ok(receipt) => destination.place().map(|()| receipt),
+                Err(reason) => Err(Refused(reason)),
+            })
+        })
+    }
+
+    pub(super) fn destination(
+        &self,
+        host_path: &str,
+        overwrite: bool,
+    ) -> Result<Destination, Refused> {
+        let dir = self.transfer_dir()?;
+        let disk = (self.observe)(dir.as_fd())?
+            .capacity
+            .ok_or("the free disk space is unknown")?;
+        policy()
+            .disk(disk, 0, MAX_TRANSFER_BYTES)
+            .map_err(|_| "not enough free disk above the owner's reserve")?;
+        dir.destination(host_path, overwrite)
     }
 
     /// The running command, or the last finished one.
@@ -489,10 +581,9 @@ impl Vm {
             .clone()
     }
 
-    /// Hand the connection to a new thread for the length of one command.
-    fn start(self: &Arc<Self>, command: Command) -> Result<Arc<Run>, Refused> {
-        let mut latest = lock(&self.run);
-        if let Some(run) = &*latest
+    /// The connection, from the one command or transfer that may use it.
+    fn take_guest(&self, latest: Option<&Run>) -> Result<Guest, Refused> {
+        if let Some(run) = latest
             && run.is_running()
         {
             return Err(Refused(format!(
@@ -500,10 +591,74 @@ impl Vm {
                 run.id
             )));
         }
-        let id = Run::new_id()?;
-        let mut guest = lock(&self.guest)
+        if lock(&self.state).transferring {
+            return Err("a file transfer is still running; try again when it has ended".into());
+        }
+        lock(&self.guest)
             .take()
-            .ok_or_else(|| Refused("the VM is not running".into()))?;
+            .ok_or_else(|| "the VM is not running".into())
+    }
+
+    fn transferred(&self) {
+        lock(&self.state).transferring = false;
+        self.changed.notify_all();
+    }
+
+    /// Lend the connection to `work` on a thread of its own and wait for it.
+    /// An outer error of `work` leaves the exchange in an unknown state and
+    /// ends the VM; an inner one is only a refusal.
+    fn transfer(
+        self: &Arc<Self>,
+        work: impl FnOnce(&mut Guest) -> Result<Result<Receipt, Refused>> + Send + 'static,
+    ) -> Result<Receipt, Refused> {
+        let lost = |reason: String| {
+            Refused(format!(
+                "the transfer did not finish and the VM is being removed: {reason}"
+            ))
+        };
+        let mut guest = {
+            // Held until the transfer is on record, so no command can start.
+            let latest = lock(&self.run);
+            let guest = self.take_guest(latest.as_deref())?;
+            lock(&self.state).transferring = true;
+            guest
+        };
+        let (sender, ended) = mpsc::channel();
+        let vm = self.clone();
+        std::thread::Builder::new()
+            .name("simple-vm-transfer".into())
+            .spawn(move || {
+                // A panic must not leave the VM waiting for this transfer.
+                let work = std::panic::AssertUnwindSafe(|| work(&mut guest));
+                let result = std::panic::catch_unwind(work)
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")));
+                let result = match result {
+                    Ok(result) => {
+                        *lock(&vm.guest) = Some(guest);
+                        result
+                    }
+                    Err(error) => Err(lost(vm.stop(&format!("{LOST}: {error}")))),
+                };
+                vm.transferred();
+                let _ = sender.send(result);
+            })
+            .map_err(|error| {
+                self.transferred();
+                self.stop("no thread for a transfer");
+                Refused(format!("{error}; the VM is being removed"))
+            })?;
+        // A guest that has stopped reading would hold the thread forever.
+        // Without its machine the connection ends, and with it the thread.
+        ended
+            .recv_timeout(TRANSFER_BUDGET)
+            .unwrap_or_else(|_| Err(lost(self.stop(&format!("{LOST}: no answer in time")))))
+    }
+
+    /// Hand the connection to a new thread for the length of one command.
+    fn start(self: &Arc<Self>, command: Command) -> Result<Arc<Run>, Refused> {
+        let mut latest = lock(&self.run);
+        let id = Run::new_id()?;
+        let mut guest = self.take_guest(latest.as_deref())?;
         let run = Arc::new(Run::new(id, guest.begin()));
         let (vm, started) = (self.clone(), run.clone());
         std::thread::Builder::new()
@@ -532,9 +687,13 @@ impl Vm {
     }
 
     fn wait(&self, budget: Duration, done: impl Fn(&State) -> bool) {
+        self.wait_for(budget, |progress| done(&progress.state));
+    }
+
+    fn wait_for(&self, budget: Duration, done: impl Fn(&Progress) -> bool) {
         let _unused = self
             .changed
-            .wait_timeout_while(lock(&self.state), budget, |progress| !done(&progress.state));
+            .wait_timeout_while(lock(&self.state), budget, |progress| !done(progress));
     }
 
     fn status(&self) -> Status {

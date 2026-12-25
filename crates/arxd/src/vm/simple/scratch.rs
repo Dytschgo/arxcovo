@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::fd::OwnedFd,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
 };
 
@@ -50,7 +50,7 @@ pub(super) fn parse_id(value: &str) -> Option<Id> {
     Some(id)
 }
 
-fn open_dir(at: impl std::os::fd::AsFd, name: impl rustix::path::Arg) -> Result<OwnedFd> {
+pub(super) fn open_dir(at: impl AsFd, name: impl rustix::path::Arg) -> Result<OwnedFd> {
     Ok(rustix::fs::openat(
         at,
         name,
@@ -59,7 +59,7 @@ fn open_dir(at: impl std::os::fd::AsFd, name: impl rustix::path::Arg) -> Result<
     )?)
 }
 
-fn require_private_dir(dir: &OwnedFd) -> Result<rustix::fs::Stat> {
+pub(super) fn require_private_dir(dir: &OwnedFd) -> Result<rustix::fs::Stat> {
     let stat = rustix::fs::fstat(dir)?;
     ensure!(
         stat.st_uid == crate::unix_ffi::effective_uid() && stat.st_mode & 0o077 == 0,
@@ -211,10 +211,11 @@ impl Scratch {
             Err(error) => Err(error.into()),
         }
     }
+}
 
-    pub fn free_bytes(&self) -> Result<u64> {
-        let stat = rustix::fs::fstatvfs(&self.root)?;
-        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+impl AsFd for Scratch {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.root.as_fd()
     }
 }
 

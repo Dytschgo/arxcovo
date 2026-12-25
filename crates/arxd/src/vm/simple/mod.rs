@@ -15,6 +15,7 @@ mod seed;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod transfer;
 
 pub(crate) use tools::Tools;
 

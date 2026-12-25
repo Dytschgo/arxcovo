@@ -1,15 +1,19 @@
-//! The five MCP tools of simple mode. Their names are their own, so the
+//! The seven MCP tools of simple mode. Their names are their own, so the
 //! strict path's tools, delete fence and catalogue are not involved.
 use super::{
     Caps,
     command::{Progress, Report},
-    guest::{Command, Output},
+    guest::{Command, Output, Receipt},
     host::{Host, Refused, State, Status},
     scratch::parse_id,
+    transfer::MAX_HOST_PATH,
 };
 use arx_guest::{
     ScriptStatus,
-    simple::{MAX_SCRIPT, MAX_TIMEOUT_S, MIN_TIMEOUT_S},
+    simple::{
+        Get, MAX_GUEST_PATH, MAX_MODE, MAX_SCRIPT, MAX_TIMEOUT_S, MAX_TRANSFER_BYTES,
+        MIN_TIMEOUT_S, Put,
+    },
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -27,9 +31,11 @@ pub(super) const CREATE: &str = "simple_vm_create";
 pub(super) const STATUS: &str = "simple_vm_status";
 pub(super) const RUN: &str = "simple_vm_run";
 pub(super) const RUN_STATUS: &str = "simple_vm_run_status";
+pub(super) const COPY_IN: &str = "simple_vm_copy_in";
+pub(super) const COPY_OUT: &str = "simple_vm_copy_out";
 pub(super) const DELETE: &str = "simple_vm_delete";
 #[cfg(test)]
-pub(super) const NAMES: [&str; 5] = [CREATE, STATUS, RUN, RUN_STATUS, DELETE];
+pub(super) const NAMES: [&str; 7] = [CREATE, STATUS, RUN, RUN_STATUS, COPY_IN, COPY_OUT, DELETE];
 
 /// Longer calls risk the client's own tool-call timeout.
 const MAX_WAIT: u64 = 60;
@@ -112,12 +118,42 @@ struct RunStatus {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CopyIn {
+    vm_id: String,
+    host_path: String,
+    guest_path: String,
+    #[serde(default)]
+    as_root: bool,
+    #[serde(default = "default_mode")]
+    mode: u32,
+}
+
+fn default_mode() -> u32 {
+    0o644
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyOut {
+    vm_id: String,
+    guest_path: String,
+    host_path: String,
+    #[serde(default)]
+    as_root: bool,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Delete {
     vm_id: String,
 }
 
-fn schema() -> [Tool; 5] {
+fn schema() -> [Tool; 7] {
     let id = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
+    let guest_path = json!({"type":"string","minLength":2,"maxLength":MAX_GUEST_PATH,"pattern":"^/","description":"Absolute path of a file in the VM, without .."});
+    let host_path = json!({"type":"string","minLength":1,"maxLength":MAX_HOST_PATH,"pattern":"^[^/]","description":"Relative path inside the host's transfer directory, such as out/result.bin"});
     let tool = |name, description, properties: Value, required: &[&str]| {
         let schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
         Tool::new(
@@ -164,6 +200,30 @@ fn schema() -> [Tool; 5] {
                 "wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long for the script to finish"},
             }),
             &["vm_id", "run_id"],
+        ),
+        tool(
+            COPY_IN,
+            "Copy one file of at most 64 MiB from the host's transfer directory into the VM and check its SHA-256. An existing regular file at guest_path is replaced. Works only if the server configuration enables file transfer, and not while a script runs.",
+            json!({
+                "vm_id":id,
+                "host_path":host_path,
+                "guest_path":guest_path,
+                "as_root":{"type":"boolean","default":false,"description":"true: write as root inside the VM. false: write as the unprivileged user nobody, for example to /tmp."},
+                "mode":{"type":"integer","minimum":0,"maximum":MAX_MODE,"default":default_mode(),"description":"Permission bits of the new file as a decimal number: 420 is 0o644, 493 is 0o755"},
+            }),
+            &["vm_id", "host_path", "guest_path"],
+        ),
+        tool(
+            COPY_OUT,
+            "Copy one regular file of at most 64 MiB from the VM into the host's transfer directory and check its SHA-256. Missing subdirectories of host_path are created. Works only if the server configuration enables file transfer, and not while a script runs.",
+            json!({
+                "vm_id":id,
+                "guest_path":guest_path,
+                "host_path":host_path,
+                "as_root":{"type":"boolean","default":false,"description":"true: read as root inside the VM. false: read as the unprivileged user nobody."},
+                "overwrite":{"type":"boolean","default":false,"description":"Replace an existing regular file at host_path. Directories and symbolic links are never replaced."},
+            }),
+            &["vm_id", "guest_path", "host_path"],
         ),
         tool(
             DELETE,
@@ -249,6 +309,12 @@ fn report_value(report: &Report) -> Value {
     value
 }
 
+fn receipt_value(receipt: Receipt, name: &str, path: String) -> Value {
+    let mut value = json!({"bytes":receipt.bytes,"sha256":receipt.sha256});
+    value[name] = path.into();
+    value
+}
+
 pub(super) fn call(
     host: &Arc<Host>,
     name: &str,
@@ -287,6 +353,29 @@ pub(super) fn call(
             let wait = Duration::from_secs(args.wait_seconds.min(MAX_WAIT));
             host.run_status(vm_id(&args.vm_id)?, &args.run_id, wait)
                 .map(|report| report_value(&report))
+        }
+        COPY_IN => {
+            let args: CopyIn = parse(arguments)?;
+            let put = Put {
+                id: 0,
+                path: args.guest_path.clone(),
+                size: 0,
+                mode: args.mode,
+                as_root: args.as_root,
+            };
+            host.copy_in(vm_id(&args.vm_id)?, &args.host_path, put)
+                .map(|receipt| receipt_value(receipt, "guest_path", args.guest_path))
+        }
+        COPY_OUT => {
+            let args: CopyOut = parse(arguments)?;
+            let get = Get {
+                id: 0,
+                path: args.guest_path,
+                max_bytes: MAX_TRANSFER_BYTES,
+                as_root: args.as_root,
+            };
+            host.copy_out(vm_id(&args.vm_id)?, get, &args.host_path, args.overwrite)
+                .map(|receipt| receipt_value(receipt, "host_path", args.host_path))
         }
         DELETE => {
             let args: Delete = parse(arguments)?;
