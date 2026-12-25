@@ -1,0 +1,118 @@
+//! Simple VM mode (ADR 0105): one throwaway Ubuntu VM at a time, run by a
+//! foreground `arxd` as the owner's ordinary login.
+//!
+//! Off unless arxd is started with [`FLAG`] and a configuration whose
+//! `simple_vm_mode.enabled` is true. It is separate from the strict VM path:
+//! its own state directory, tools and lifecycle, and no way into the other.
+//! A hostile program under the same login is out of scope.
+mod config;
+mod guest;
+mod host;
+mod launcher;
+mod scratch;
+mod seed;
+#[cfg(test)]
+mod tests;
+mod tools;
+
+pub(crate) use tools::Tools;
+
+use anyhow::{Context, Result};
+use std::{path::Path, time::Duration};
+
+/// The command-line half of the switch.
+pub const FLAG: &str = "--simple-vm-mode";
+
+const STDOUT_PORT: &str = "org.arxcovo.simple.stdout.0";
+const STDERR_PORT: &str = "org.arxcovo.simple.stderr.0";
+
+/// Ubuntu 24.04 LTS server cloud image, release 20261213:
+/// <https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img>
+/// Digest from that directory's `SHA256SUMS`, signed by Ubuntu's image key
+/// D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81.
+const IMAGE_SHA256: &str = "ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2";
+const IMAGE_LENGTH: u64 = 607_870_464;
+
+/// What a caller may choose, within fixed limits no configuration can raise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Caps {
+    vcpus: u32,
+    memory_mib: u32,
+    lifetime_seconds: u32,
+}
+
+impl Caps {
+    const MIN: Self = Self {
+        vcpus: 2,
+        memory_mib: 1024,
+        lifetime_seconds: 60,
+    };
+    const DEFAULT: Self = Self {
+        vcpus: 2,
+        memory_mib: 2048,
+        lifetime_seconds: 60 * 60,
+    };
+    const MAX: Self = Self {
+        vcpus: 4,
+        memory_mib: 4096,
+        lifetime_seconds: 4 * 60 * 60,
+    };
+
+    fn valid(self) -> bool {
+        (Self::MIN.vcpus..=Self::MAX.vcpus).contains(&self.vcpus)
+            && (Self::MIN.memory_mib..=Self::MAX.memory_mib).contains(&self.memory_mib)
+            && (Self::MIN.lifetime_seconds..=Self::MAX.lifetime_seconds)
+                .contains(&self.lifetime_seconds)
+    }
+
+    fn lifetime(self) -> Duration {
+        Duration::from_secs(self.lifetime_seconds.into())
+    }
+}
+
+async fn stop_signal() -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = terminate.recv() => {}
+        _ = hangup.recv() => {}
+    }
+    Ok(())
+}
+
+/// Serve simple mode until a stop signal, then remove the VM.
+///
+/// # Errors
+///
+/// The configuration, state directory, image or endpoint is refused, the
+/// listener fails, or the VM could not be removed at the end.
+pub async fn run(path: &Path) -> Result<()> {
+    let loaded = config::load(path)?;
+    let config = loaded.config;
+    let settings = loaded.settings;
+    let state_dir = config.state_dir.clone();
+    let endpoint = config.local.clone().context("local endpoint missing")?;
+    let host =
+        tokio::task::spawn_blocking(move || host::Host::open(&state_dir, settings)).await??;
+    loaded.state.verify(&config.state_dir)?;
+    let listener = crate::local::Listener::bind(&endpoint)
+        .context("cannot bind the local socket (a leftover one must be removed by hand)")?;
+    eprintln!(
+        "arxd: SIMPLE VM MODE. VMs run as this login, without the strict path's protections (ADR 0105)."
+    );
+    let stop = crate::service::Shutdown::default();
+    let served = tokio::select! {
+        result = crate::local::run_simple_vm_listener(
+            listener,
+            config.into(),
+            Tools(host.clone()),
+            stop.clone(),
+        ) => result,
+        result = stop_signal() => result,
+    };
+    stop.cancel();
+    tokio::task::spawn_blocking(move || host.shutdown()).await??;
+    served
+}

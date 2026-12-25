@@ -114,6 +114,8 @@ pub mod qualification_record;
 pub(crate) mod reaper;
 pub mod runtime;
 pub(crate) mod selection_epoch;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod simple;
 pub mod snapshot;
 pub mod static_web;
 mod template;
