@@ -85,7 +85,7 @@ impl<'a> Image<'a, 2> {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 impl<'a> Image<'a, 4> {
     /// The simple mode seed (ADR 0105).
     pub(super) fn simple(files: [&'a [u8]; 4]) -> Option<Self> {

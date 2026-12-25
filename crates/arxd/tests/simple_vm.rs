@@ -1,5 +1,5 @@
 //! The command-line half of the simple VM mode switch (ADR 0105).
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 
 use std::process::Command;
 

@@ -31,20 +31,15 @@ use windows_sys::Win32::{
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
             QueryInformationJobObject,
         },
-        Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-            EXTENDED_STARTUPINFO_PRESENT, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW,
-        },
+        Threading::CREATE_NEW_PROCESS_GROUP,
     },
 };
 
 use crate::{
     vm::paths::LocalPath,
     win32::{
-        Attributes, SidRef, TokenUserBuffer, current_process_token, drive_type, equal_sid,
-        file_information, kill_on_close_job, owned, resume_thread, sid_wide, succeeded,
+        SidRef, TokenUserBuffer, current_process_token, drive_type, equal_sid, file_information,
+        kill_on_close_job, resume_thread, sid_wide, succeeded,
     },
 };
 
@@ -272,12 +267,6 @@ impl Process {
             OPEN_EXISTING,
             0,
         )?;
-        let job_handle = job.as_raw_handle();
-        let io_handle = device.as_raw_handle();
-        let mut attributes = Attributes::new(2)?;
-        attributes.insert(PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, &[job_handle])?;
-        attributes.insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, &[io_handle])?;
-
         // These paths came through LocalPath. The remaining args are fixed flags
         // and a loopback address. There are no embedded quotes or trailing slashes.
         let image = executable.to_str().ok_or_else(refuse)?;
@@ -288,47 +277,23 @@ impl Process {
             .join(" ");
         let mut command = wide(OsStr::new(&command));
         let env = zeroize::Zeroizing::new(connector_environment(credential)?);
-        let image = wide(executable.as_os_str());
-        let cwd = wide(cwd.as_os_str());
-        let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = struct_size_u32::<STARTUPINFOEXW>();
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        startup.StartupInfo.hStdInput = io_handle;
-        startup.StartupInfo.hStdOutput = io_handle;
-        startup.StartupInfo.hStdError = io_handle;
-        startup.lpAttributeList = attributes.pointer();
-        let mut info = PROCESS_INFORMATION::default();
-        let flags = EXTENDED_STARTUPINFO_PRESENT
-            | CREATE_SUSPENDED
-            | CREATE_UNICODE_ENVIRONMENT
-            | CREATE_NEW_PROCESS_GROUP;
-        // SAFETY: every pointer names a live NUL-terminated buffer, the
-        // attribute list or `info`, all outliving the call, and `command` is
-        // writable as required. Success transfers fresh process and thread
-        // handles, which are owned at once.
-        let (process, thread) = unsafe {
-            succeeded(CreateProcessW(
-                image.as_ptr(),
-                command.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                flags,
-                env.as_ptr().cast(),
-                cwd.as_ptr(),
-                &raw const startup.StartupInfo,
-                &raw mut info,
-            ))?;
-            (owned(info.hProcess)?, owned(info.hThread)?)
-        };
+        let child = crate::win32::spawn::suspended_in_job(
+            &job,
+            executable,
+            &mut command,
+            &env,
+            cwd,
+            [&device; 3],
+            CREATE_NEW_PROCESS_GROUP,
+        )?;
         // The initial thread can run only once the kernel assigned the Job.
-        if resume_thread(&thread) != 1 {
+        if resume_thread(&child.thread) != 1 {
             return Err(refuse());
         }
         Ok(Self {
             job,
-            handle: process,
-            pid: info.dwProcessId,
+            handle: child.process,
+            pid: child.pid,
         })
     }
 
@@ -466,10 +431,6 @@ fn system_roots(cap: usize) -> io::Result<rustls::RootCertStore> {
         return Err(refuse());
     }
     Ok(roots)
-}
-
-fn struct_size_u32<T>() -> u32 {
-    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }
 
 #[cfg(test)]

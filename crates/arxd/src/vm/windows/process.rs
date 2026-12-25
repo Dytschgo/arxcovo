@@ -227,7 +227,7 @@ impl Stdio {
     }
 }
 
-pub(super) fn anonymous_pipe(
+pub(in crate::vm) fn anonymous_pipe(
     attributes: &SECURITY_ATTRIBUTES,
     parent_reads: bool,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
@@ -657,7 +657,7 @@ pub(super) fn create_suspended(
     wrap_created_handles(process, desktop)
 }
 
-pub(super) fn quote_arg(out: &mut Vec<u16>, arg: &[u16]) -> io::Result<()> {
+pub(in crate::vm) fn quote_arg(out: &mut Vec<u16>, arg: &[u16]) -> io::Result<()> {
     if arg.contains(&0) {
         return Err(io::Error::other("embedded NUL in argument"));
     }

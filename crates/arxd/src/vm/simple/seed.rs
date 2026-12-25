@@ -32,7 +32,7 @@ TasksMax=infinity
 fn user_data() -> String {
     let unit = unit()
         .lines()
-        .map(|line| format!("      {line}\n"))
+        .map(|line| ["      ", line, "\n"].concat())
         .collect::<String>();
     format!(
         "#cloud-config

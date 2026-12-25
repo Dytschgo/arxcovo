@@ -1,24 +1,40 @@
 //! The one host directory that files may pass through, `transfer_dir`.
 //!
 //! Every name a caller gives is walked one component at a time from the held
-//! descriptor, and no link is followed, so nothing outside is reached. The
+//! directory, and no link is followed, so nothing outside is reached. The
 //! errors never contain a host path.
-use super::{host::Refused, scratch};
+use super::{
+    dir::{Dir, Fault, Kind},
+    host::Refused,
+};
 use anyhow::{Context, Result};
 use arx_guest::simple::MAX_TRANSFER_BYTES;
-use rustix::{
-    fs::{AtFlags, FileType, Mode, OFlags, RenameFlags},
-    io::Errno,
-};
-use std::{
-    fs::File,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
-    path::Path,
-};
+use std::{fs::File, path::Path};
 
 pub(super) const MAX_HOST_PATH: usize = 1024;
 
-pub(super) struct TransferDir(OwnedFd);
+pub(super) struct TransferDir(Dir);
+
+/// Names that Windows would read as something else than a plain file name:
+/// a drive, an alternate stream, a wildcard, a device, or a shorter name.
+#[cfg(any(windows, test))]
+pub(super) fn windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_uppercase();
+    let numbered = ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port).is_some_and(|rest| {
+            let mut rest = rest.chars();
+            matches!(rest.next(), Some('0'..='9' | '¹' | '²' | '³')) && rest.next().is_none()
+        })
+    });
+    !name.ends_with(['.', ' '])
+        && !name.contains(['<', '>', ':', '"', '|', '?', '*'])
+        && !numbered
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+}
 
 /// The components of a caller's relative path.
 pub(super) fn parts(host_path: &str) -> Result<Vec<&str>, Refused> {
@@ -29,34 +45,32 @@ pub(super) fn parts(host_path: &str) -> Result<Vec<&str>, Refused> {
     {
         return Err("host_path must be a plain relative path inside the transfer directory".into());
     }
+    #[cfg(windows)]
+    if !parts.iter().all(|part| windows_name(part)) {
+        return Err("host_path must be a plain relative path of valid Windows file names".into());
+    }
     Ok(parts)
 }
 
-fn refused(error: Errno) -> Refused {
-    match error {
-        Errno::NOENT => "host_path does not exist in the transfer directory".into(),
-        Errno::LOOP | Errno::NOTDIR => {
+fn refused(fault: Fault) -> Refused {
+    match fault {
+        Fault::Missing => "host_path does not exist in the transfer directory".into(),
+        Fault::NotPlain => {
             "host_path passes through a symbolic link or something else that is not a directory"
                 .into()
         }
-        error => Refused(format!("host_path refused: {error}")),
+        Fault::Exists => "host_path already exists; set overwrite to replace it".into(),
+        Fault::Other(error) => Refused(format!("host_path refused: {error}")),
     }
-}
-
-fn open_dir(at: impl AsFd, name: &str) -> Result<OwnedFd, Errno> {
-    rustix::fs::openat(
-        at,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
 }
 
 impl TransferDir {
     pub fn open(path: &Path) -> Result<Self> {
-        let dir = scratch::open_dir(rustix::fs::CWD, path)?;
-        scratch::require_private_dir(&dir).context("transfer_dir refused")?;
-        Ok(Self(dir))
+        Dir::open(path).map(Self).context("transfer_dir refused")
+    }
+
+    pub fn root(&self) -> &Dir {
+        &self.0
     }
 
     /// An existing regular file and its size.
@@ -65,20 +79,12 @@ impl TransferDir {
         let (name, parents) = parts.split_last().ok_or("host_path is empty")?;
         let mut dir = self.0.try_clone()?;
         for parent in parents {
-            dir = open_dir(&dir, parent).map_err(refused)?;
+            dir = dir.dir(parent).map_err(refused)?;
         }
-        // Without blocking, so that a FIFO cannot hold this thread.
-        let file = rustix::fs::openat(
-            &dir,
-            *name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| match error {
-            Errno::LOOP => "host_path is a symbolic link".into(),
-            error => refused(error),
+        let file = dir.read(name).map_err(|fault| match fault {
+            Fault::NotPlain => "host_path is a symbolic link".into(),
+            fault => refused(fault),
         })?;
-        let file = File::from(file);
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err("host_path is not a regular file".into());
@@ -97,26 +103,20 @@ impl TransferDir {
         let mut made = Made(Vec::new());
         let mut dir = self.0.try_clone()?;
         for parent in parents {
-            match rustix::fs::mkdirat(&dir, *parent, Mode::RWXU) {
+            match dir.make_dir(parent) {
                 Ok(()) => made.0.push((dir.try_clone()?, (*parent).to_owned())),
-                Err(Errno::EXIST) => {}
+                Err(Fault::Exists) => {}
                 Err(error) => return Err(refused(error)),
             }
-            dir = open_dir(&dir, parent).map_err(refused)?;
+            dir = dir.dir(parent).map_err(refused)?;
         }
         may_place(&dir, name, overwrite)?;
         let mut id = [0; 8];
         getrandom::fill(&mut id).map_err(|_| Refused("no randomness for a name".into()))?;
         let part = format!(".arxcovo-{}.part", hex::encode(id));
-        let file = rustix::fs::openat(
-            &dir,
-            part.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(refused)?;
+        let file = dir.create(&part).map_err(refused)?;
         Ok(Destination {
-            file: File::from(file),
+            file,
             part: Part { dir, name: part },
             name: (*name).to_owned(),
             overwrite,
@@ -125,46 +125,39 @@ impl TransferDir {
     }
 }
 
-impl AsFd for TransferDir {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
-    }
-}
-
 /// Whatever `overwrite` says, only a regular file is ever replaced.
-fn may_place(dir: &OwnedFd, name: &str, overwrite: bool) -> Result<(), Refused> {
-    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => Ok(()),
-        Err(error) => Err(refused(error)),
-        Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
-            Err("host_path exists and is not a regular file".into())
-        }
+fn may_place(dir: &Dir, name: &str, overwrite: bool) -> Result<(), Refused> {
+    match dir.kind(name) {
+        Err(Fault::Missing) => Ok(()),
+        Err(fault) => Err(refused(fault)),
+        Ok(kind) if kind != Kind::File => Err("host_path exists and is not a regular file".into()),
         Ok(_) if overwrite => Ok(()),
-        Ok(_) => Err("host_path already exists; set overwrite to replace it".into()),
+        Ok(_) => Err(refused(Fault::Exists)),
     }
 }
 
 /// Directories made for a file that has not arrived. Removal takes only empty
 /// ones, the innermost first.
-struct Made(Vec<(OwnedFd, String)>);
+struct Made(Vec<(Dir, String)>);
 
 impl Drop for Made {
     fn drop(&mut self) {
-        for (dir, name) in self.0.iter().rev() {
-            let _ = rustix::fs::unlinkat(dir, name.as_str(), AtFlags::REMOVEDIR);
+        // One at a time: Windows removes no directory that is still held.
+        while let Some((dir, name)) = self.0.pop() {
+            let _ = dir.remove_dir(&name);
         }
     }
 }
 
 /// The temporary file's name. After a successful rename it no longer exists.
 struct Part {
-    dir: OwnedFd,
+    dir: Dir,
     name: String,
 }
 
 impl Drop for Part {
     fn drop(&mut self) {
-        let _ = rustix::fs::unlinkat(&self.dir, self.name.as_str(), AtFlags::empty());
+        let _ = self.dir.remove_file(&self.name);
     }
 }
 
@@ -183,21 +176,10 @@ impl Destination {
     pub fn place(mut self) -> Result<(), Refused> {
         self.file.sync_all()?;
         may_place(&self.part.dir, &self.name, self.overwrite)?;
-        let flags = if self.overwrite {
-            // Replaces the name itself, so even a link that has just appeared
-            // there is not followed.
-            RenameFlags::empty()
-        } else {
-            RenameFlags::NOREPLACE
-        };
-        rustix::fs::renameat_with(
-            &self.part.dir,
-            self.part.name.as_str(),
-            &self.part.dir,
-            self.name.as_str(),
-            flags,
-        )
-        .map_err(refused)?;
+        self.part
+            .dir
+            .rename(&self.part.name, &self.name, self.overwrite)
+            .map_err(refused)?;
         self.made.0.clear();
         Ok(())
     }

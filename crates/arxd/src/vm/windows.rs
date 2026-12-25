@@ -151,6 +151,7 @@ use process::{
     Assignment, Child, Job, Launch, PartialChild, SpawnError, SpawnStage, Stdio, connect_serial,
     create_suspended, prove_serial_peer, spawn,
 };
+pub(super) use process::{anonymous_pipe, quote_arg};
 use release::{
     HeldWriters, PoisonOnDroppedRelease, ReleaseChild, release_checked_child,
     retry_shutdown_observation,
@@ -178,7 +179,7 @@ fn host_resources() -> Result<(u32, u64), NativeRefusal> {
     measured_host_resources().map_err(|_| NativeRefusal::ReservesUnverified)
 }
 
-fn disk_free(root: &LocalPath) -> Result<(u64, u64), NativeRefusal> {
+pub(super) fn disk_free(root: &LocalPath) -> Result<(u64, u64), NativeRefusal> {
     let pin = PathPin::open(root, true, false)?;
     let (mut available, mut total, mut free) = (0, 0, 0);
     // The root remains pinned while the name-based API gathers its two free-space observations.

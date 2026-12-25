@@ -7,6 +7,7 @@
 //! A hostile program under the same login is out of scope.
 mod command;
 mod config;
+mod dir;
 mod guest;
 mod host;
 mod launcher;
@@ -70,6 +71,22 @@ impl Caps {
     }
 }
 
+#[cfg(windows)]
+async fn stop_signal() -> Result<()> {
+    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+    let (mut interrupt, mut close, mut shutdown) = (ctrl_break()?, ctrl_close()?, ctrl_shutdown()?);
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = interrupt.recv() => {}
+        // Windows ends the process a few seconds later. If that is too soon
+        // for the removal, the next start completes it.
+        _ = close.recv() => {}
+        _ = shutdown.recv() => {}
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn stop_signal() -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
@@ -85,10 +102,12 @@ async fn stop_signal() -> Result<()> {
 /// The error names the socket for this terminal; no tool reply carries it.
 fn bind(endpoint: &crate::local::Endpoint) -> Result<crate::local::Listener> {
     crate::local::Listener::bind(endpoint).with_context(|| {
-        format!(
-            "cannot bind the local socket {} (a leftover one must be removed by hand)",
-            endpoint.address
-        )
+        let hint = if cfg!(windows) {
+            "another program may be using that name"
+        } else {
+            "a leftover one must be removed by hand"
+        };
+        format!("cannot bind the local socket {} ({hint})", endpoint.address)
     })
 }
 
@@ -107,6 +126,9 @@ pub async fn run(path: &Path) -> Result<()> {
     let host =
         tokio::task::spawn_blocking(move || host::Host::open(&state_dir, settings)).await??;
     loaded.state.verify(&config.state_dir)?;
+    // The host holds the directory itself by now. This stricter hold would
+    // keep other Windows programs from saving files in the folders above it.
+    drop(loaded.state);
     let listener = bind(&endpoint)?;
     eprintln!(
         "arxd: SIMPLE VM MODE. VMs run as this login, without the strict path's protections (ADR 0105)."
