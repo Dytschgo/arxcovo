@@ -25,6 +25,7 @@ mod bytes;
 pub mod egress;
 #[cfg(target_os = "linux")]
 pub mod files;
+pub mod ingress;
 
 pub use bytes::{Chunk, Digest};
 

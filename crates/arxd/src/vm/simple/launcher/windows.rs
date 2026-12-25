@@ -461,6 +461,15 @@ impl Machine {
         Ok(win32::process_signaled(&self.process, 0)?)
     }
 
+    /// No static VM runs here yet, and no other VM is asked to shut down.
+    pub fn hang_up(&mut self) -> Result<()> {
+        self.kill()
+    }
+
+    pub fn console(&self) -> String {
+        self.log()
+    }
+
     /// Returns only once the process is gone.
     pub fn kill(&mut self) -> Result<()> {
         win32::terminate_job(self.job.as_handle(), 1).context("cannot stop QEMU")?;

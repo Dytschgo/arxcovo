@@ -1,12 +1,15 @@
-//! One VM at a time, from creation to confirmed removal. One thread owns the
-//! machine and its directory for the VM's whole life; callers only ask it to
-//! stop and wait for the outcome.
+//! One throwaway VM at a time, from creation to confirmed removal, and the
+//! static VM beside it, whose files stay. One thread owns each machine for its
+//! whole life; callers only ask it to stop and wait for the outcome.
+#[cfg(unix)]
+use super::ingress::Inbound;
 use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256,
     command::{Report, Run},
-    config::Settings,
+    config::{Settings, StaticVmConfig},
     dir::Dir,
     guest::{Command, Guest, Receipt, TRANSFER_BUDGET},
+    home::Home,
     launcher,
     scratch::{DISK, SEED, Scratch, VARS, empty_overlay},
     seed,
@@ -19,8 +22,12 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
-    path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -31,12 +38,21 @@ pub(super) const GIB: u64 = 1024 * MIB;
 pub(super) const DISK_BYTES: u64 = 20 * GIB;
 /// Seed, firmware variables and qcow2 metadata on top of the disk itself.
 const EXTRA_BYTES: u64 = 128 * MIB;
+/// What QEMU itself may take on top of the guest's memory.
+const OVERHEAD_RAM: u64 = 512 * MIB;
 const MAX_AGENT: u64 = 32 * MIB;
 const BOOT_BUDGET: Duration = Duration::from_mins(4);
 const STOP_BUDGET: Duration = Duration::from_secs(30);
+/// For the static VM to stop its services and write everything to its disk.
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
+/// All of that, even if the machine had only just been started.
+const HALT_BUDGET: Duration = Duration::from_secs(45);
+/// For the machine of an `arxd` that was killed to end as well.
+const LEFTOVER_BUDGET: Duration = Duration::from_secs(5);
 const TRANSFER_CLEANUP: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
 const LOST: &str = "lost the guest agent";
+const KEPT: &str = "static VMs cannot be deleted by agents";
 
 /// The repository's resource policy with this mode's smaller limits. The
 /// owner's RAM reserve, free-disk floor and half-the-CPUs rule stay.
@@ -49,6 +65,16 @@ pub(super) fn policy() -> VmPolicy {
     }
 }
 
+/// The same for the static VM, within the limits of its configuration.
+fn static_policy() -> VmPolicy {
+    VmPolicy {
+        disk_cap: 101 * GIB,
+        max_guest_ram: 8 * GIB,
+        max_vcpus: 8,
+        ..VmPolicy::default()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum State {
     Starting,
@@ -57,12 +83,19 @@ pub(super) enum State {
     /// The machine is gone but its directory is not. Blocks a new VM.
     CleanupFailed(String),
     Removed(String),
+    /// Only the static VM: not running, with its disk in place.
+    Stopped(String),
 }
 
 struct Vm {
     id: Id,
     caps: Caps,
-    expires: SystemTime,
+    /// `None` for the static VM, which is kept.
+    expires: Option<SystemTime>,
+    /// The size of its disk as the guest sees it.
+    disk_bytes: u64,
+    /// How much of its memory the machine has really taken so far.
+    resident: AtomicU64,
     /// Absent while a command or a transfer runs: its thread owns the
     /// connection.
     guest: Mutex<Option<Guest>>,
@@ -101,10 +134,35 @@ impl<T: std::fmt::Display> From<T> for Refused {
     }
 }
 
+/// The static VM's own part of [`Status`].
+#[derive(Debug)]
+pub(super) struct StaticStatus<'a> {
+    pub config: &'a StaticVmConfig,
+    pub disk_bytes: u64,
+    pub status: Status,
+}
+
+/// The owner's static VM, whether it runs or not.
+struct Fixed {
+    config: StaticVmConfig,
+    home: Home,
+}
+
+/// One lock for both VMs, so each is admitted with the other one counted.
 #[derive(Default)]
 struct Slot {
     vm: Option<Arc<Vm>>,
+    /// The static VM's present or last run, from the start on.
+    fixed: Option<Arc<Vm>>,
     closing: bool,
+}
+
+/// What a VM can still take from the host, beyond what it already has.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Claim {
+    pub vcpus: u32,
+    pub ram: u64,
+    pub disk: u64,
 }
 
 /// The host now, with the free space where the directory is.
@@ -114,6 +172,7 @@ pub(super) struct Host {
     settings: Settings,
     observe: Observe,
     scratch: Scratch,
+    fixed: Option<Fixed>,
     transfer: Option<TransferDir>,
     slot: Mutex<Slot>,
     /// One daemon per state directory, held until this process ends.
@@ -180,18 +239,47 @@ fn observe(dir: &Dir) -> Result<HostObservation> {
     })
 }
 
+/// The host as it would be if a VM had already taken all it may.
+pub(super) fn without(observed: HostObservation, claim: Claim) -> HostObservation {
+    HostObservation {
+        // The policy allows half of them.
+        logical_cpus: observed
+            .logical_cpus
+            .map(|cpus| cpus.saturating_sub(claim.vcpus.saturating_mul(2))),
+        available_ram: observed
+            .available_ram
+            .map(|ram| ram.saturating_sub(claim.ram)),
+        capacity: observed.capacity.map(|capacity| Capacity {
+            free_bytes: capacity.free_bytes.saturating_sub(claim.disk),
+            ..capacity
+        }),
+        ..observed
+    }
+}
+
+/// A new throwaway VM.
 pub(super) fn admit(caps: Caps, observed: HostObservation) -> Result<(), Refused> {
     if !caps.valid() {
         return Err("vcpus, memory_mib or lifetime_seconds is outside the limits".into());
     }
+    within(policy(), caps, DISK_BYTES + EXTRA_BYTES, observed)
+}
+
+/// `disk` is what the VM's files can still grow by.
+fn within(
+    policy: VmPolicy,
+    caps: Caps,
+    disk: u64,
+    observed: HostObservation,
+) -> Result<(), Refused> {
     let resources = Resources {
         vcpus: caps.vcpus,
         guest_ram: u64::from(caps.memory_mib) * MIB,
-        overhead_ram: 512 * MIB,
+        overhead_ram: OVERHEAD_RAM,
     };
-    policy()
+    policy
         .host(observed, resources)
-        .and_then(|capacity| policy().disk(capacity, 0, DISK_BYTES + EXTRA_BYTES))
+        .and_then(|capacity| policy.disk(capacity, 0, disk))
         .map_err(|reason| {
             Refused(match reason {
                 Refusal::Ram => "not enough free memory above the owner's 16 GiB reserve; try a smaller memory_mib"
@@ -229,16 +317,39 @@ impl Host {
             .as_deref()
             .map(TransferDir::open)
             .transpose()?;
+        let mut slot = Slot::default();
+        let fixed = match settings.static_vm.clone() {
+            Some(config) => {
+                let home = Home::open(&state, state_dir, &config.name)
+                    .context("the static VM's directory is refused")?;
+                let configured = u64::from(config.disk_gib) * GIB;
+                let disk_bytes = home.disk_bytes()?.unwrap_or(configured);
+                if disk_bytes != configured {
+                    eprintln!(
+                        "arxd: the static VM keeps its disk of {disk_bytes} bytes; disk_gib counts only for a new one"
+                    );
+                }
+                slot.fixed = Some(Vm::fixed(
+                    &config,
+                    &home,
+                    disk_bytes,
+                    State::Stopped("not started since arxd started".into()),
+                ));
+                Some(Fixed { config, home })
+            }
+            None => None,
+        };
         let host = Self {
             settings,
             observe,
             transfer,
             scratch: Scratch::open(&state, state_dir)?,
-            slot: Mutex::default(),
+            fixed,
+            slot: Mutex::new(slot),
             _lock: lock,
         };
         for id in host.scratch.leftovers()? {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + LEFTOVER_BUDGET;
             while host.scratch.in_use(id)? {
                 ensure!(
                     Instant::now() < deadline,
@@ -263,42 +374,157 @@ impl Host {
         {
             return Err("only one VM at a time; delete the current one first".into());
         }
-        admit(caps, (self.observe)(self.scratch.root())?)?;
+        let host = (self.observe)(self.scratch.root())?;
+        admit(caps, without(host, self.claim(slot.fixed.as_deref())))?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| Refused("no randomness for an ID".into()))?;
-        let vm = Arc::new(Vm {
-            id,
-            caps,
-            expires: SystemTime::now() + caps.lifetime(),
-            guest: Mutex::default(),
-            run: Mutex::default(),
-            state: Mutex::new(Progress {
-                state: State::Starting,
-                stop: None,
-                log: None,
-                transferring: false,
-            }),
-            changed: Condvar::new(),
-        });
-        let (host, owned) = (self.clone(), vm.clone());
-        std::thread::Builder::new()
-            .name("simple-vm".into())
-            .spawn(move || host.own(&owned))?;
+        let expires = SystemTime::now() + caps.lifetime();
+        let vm = Vm::new(id, caps, Some(expires), DISK_BYTES, State::Starting);
+        self.launch(&vm)?;
         let status = vm.status();
         slot.vm = Some(vm);
         Ok(status)
     }
 
+    /// Start the thread that owns `vm`.
+    fn launch(self: &Arc<Self>, vm: &Arc<Vm>) -> Result<(), Refused> {
+        let (host, owned) = (self.clone(), vm.clone());
+        std::thread::Builder::new()
+            .name("simple-vm".into())
+            .spawn(move || host.own(&owned))?;
+        Ok(())
+    }
+
+    /// Nothing for a VM that has ended.
+    fn claim(&self, vm: Option<&Vm>) -> Claim {
+        let ended = |state: &State| {
+            matches!(
+                state,
+                State::Stopped(_) | State::Removed(_) | State::CleanupFailed(_)
+            )
+        };
+        let Some(vm) = vm.filter(|vm| !ended(&lock(&vm.state).state)) else {
+            return Claim::default();
+        };
+        let materialized = match &self.fixed {
+            Some(fixed) if vm.is_static() => fixed.home.materialized(),
+            _ => self.scratch.materialized(vm.id),
+        };
+        Claim {
+            vcpus: vm.caps.vcpus,
+            // What it has already taken is missing in the observation too.
+            ram: (u64::from(vm.caps.memory_mib) * MIB + OVERHEAD_RAM)
+                .saturating_sub(vm.resident.load(Ordering::Relaxed)),
+            disk: vm
+                .disk_bytes
+                .saturating_add(EXTRA_BYTES)
+                .saturating_sub(materialized),
+        }
+    }
+
+    fn fixed(&self) -> Result<&Fixed, Refused> {
+        self.fixed
+            .as_ref()
+            .ok_or_else(|| "no static VM is configured".into())
+    }
+
+    /// The static VM's present or last run, or `None` if none is configured.
+    pub fn static_status(&self, wait: Duration) -> Option<StaticStatus<'_>> {
+        let fixed = self.fixed.as_ref()?;
+        let vm = lock(&self.slot).fixed.clone()?;
+        // A start that fails is over only once its reason is known.
+        vm.wait(wait, |state| {
+            !matches!(state, State::Starting | State::Stopping)
+        });
+        Some(StaticStatus {
+            config: &fixed.config,
+            disk_bytes: vm.disk_bytes,
+            status: vm.status(),
+        })
+    }
+
+    /// Start the static VM, unless it already runs or is about to.
+    pub fn static_start(self: &Arc<Self>) -> Result<(), Refused> {
+        let Fixed { config, home } = self.fixed()?;
+        let mut slot = lock(&self.slot);
+        if slot.closing {
+            return Err("arxd is shutting down".into());
+        }
+        let last = slot.fixed.clone();
+        match last.as_ref().map(|vm| vm.status().state) {
+            Some(State::Starting | State::Running) => return Ok(()),
+            Some(State::Stopping) => {
+                return Err("the static VM is still stopping; try again".into());
+            }
+            _ => {}
+        }
+        let configured = u64::from(config.disk_gib) * GIB;
+        let admitted = (|| {
+            let disk_bytes = home.disk_bytes()?.unwrap_or(configured);
+            let vm = Vm::fixed(config, home, disk_bytes, State::Starting);
+            let host = (self.observe)(home.dir())?;
+            let growth = disk_bytes
+                .saturating_add(EXTRA_BYTES)
+                .saturating_sub(home.materialized());
+            let host = without(host, self.claim(slot.vm.as_deref()));
+            within(static_policy(), vm.caps, growth, host)?;
+            self.launch(&vm)?;
+            Ok(vm)
+        })();
+        match admitted {
+            Ok(vm) => slot.fixed = Some(vm),
+            Err(Refused(reason)) => {
+                if let Some(last) = last {
+                    last.set(State::Stopped(format!("not started: {reason}")));
+                }
+                return Err(Refused(reason));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns at once. Whatever goes wrong shows in the static VM's status.
+    pub fn auto_start(self: &Arc<Self>) {
+        if self
+            .fixed
+            .as_ref()
+            .is_some_and(|fixed| fixed.config.auto_start)
+            && let Err(Refused(reason)) = self.static_start()
+        {
+            eprintln!("arxd: static VM not started: {reason}");
+        }
+    }
+
+    /// Shut the static VM down, unless it is stopped already. Its files stay.
+    pub fn static_stop(&self) -> Result<(), Refused> {
+        self.fixed()?;
+        let vm = lock(&self.slot).fixed.clone();
+        vm.map_or(Ok(()), |vm| Self::halt(&vm, "stopped on request"))
+    }
+
+    fn halt(vm: &Vm, reason: &str) -> Result<(), Refused> {
+        let stopped = |state: &State| matches!(state, State::Stopped(_));
+        if !stopped(&vm.status().state) {
+            vm.stop(reason);
+            vm.wait(HALT_BUDGET, stopped);
+        }
+        if stopped(&vm.status().state) {
+            Ok(())
+        } else {
+            Err("the static VM has not stopped yet; try again".into())
+        }
+    }
+
     /// The owning thread, from the first file to the last.
     fn own(&self, vm: &Arc<Vm>) {
-        let name = hex::encode(vm.id);
-        eprintln!("arxd: simple VM {name} starting");
+        let name = vm.label();
+        eprintln!("arxd: {name} starting");
         // A panic must not skip the removal below; the machine itself is
         // killed by the guard in `live`.
         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.live(vm)))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")));
         let reason = ended.unwrap_or_else(|error| {
-            eprintln!("arxd: simple VM {name} failed: {error:#}");
+            eprintln!("arxd: {name} failed: {error:#}");
             "it failed to start or run; arxd's terminal has the details".into()
         });
         vm.set(State::Stopping);
@@ -309,16 +535,51 @@ impl Host {
         // A transfer's thread ends the same way, but has a host file to clean
         // up, which must not be cut short when arxd exits next.
         vm.wait_for(TRANSFER_CLEANUP, |progress| !progress.transferring);
+        if vm.is_static() {
+            eprintln!("arxd: {name} stopped: {reason}");
+            vm.set(State::Stopped(reason));
+            return;
+        }
         match self.scratch.remove(vm.id) {
             Ok(()) => {
-                eprintln!("arxd: simple VM {name} removed: {reason}");
+                eprintln!("arxd: {name} removed: {reason}");
                 vm.set(State::Removed(reason));
             }
             Err(error) => {
-                eprintln!("arxd: simple VM {name} is stopped but not removed: {error:#}");
+                eprintln!("arxd: {name} is stopped but not removed: {error:#}");
                 vm.set(State::CleanupFailed(reason));
             }
         }
+    }
+
+    /// The files of a new throwaway VM.
+    fn files(&self, vm: &Vm) -> Result<PathBuf> {
+        let dir = self.scratch.create(vm.id)?;
+        let agent = read_bounded(&self.settings.guest_agent, MAX_AGENT)?;
+        new_file(&dir, SEED, &seed::render(vm.id, &agent, vm.caps.internet)?)?;
+        new_file(
+            &dir,
+            VARS,
+            &read_bounded(&self.settings.firmware_vars, 4 * MIB)?,
+        )?;
+        new_file(&dir, DISK, &empty_overlay(DISK_BYTES))?;
+        Ok(dir)
+    }
+
+    /// The static VM's files, which only the first start makes.
+    fn kept_files(&self, vm: &Vm, home: &Home) -> Result<PathBuf> {
+        let deadline = Instant::now() + LEFTOVER_BUDGET;
+        while home.in_use()? {
+            ensure!(
+                Instant::now() < deadline,
+                "a machine of an earlier run still uses the static VM's disk"
+            );
+            std::thread::sleep(TICK);
+        }
+        let agent = read_bounded(&self.settings.guest_agent, MAX_AGENT)?;
+        let seed = seed::render_static(vm.id, &agent, vm.caps.internet, vm.caps.ingress)?;
+        let vars = read_bounded(&self.settings.firmware_vars, 4 * MIB)?;
+        home.prepare(&seed, &vars, vm.disk_bytes)
     }
 
     fn live(&self, vm: &Arc<Vm>) -> Result<String> {
@@ -330,15 +591,20 @@ impl Host {
         }
 
         let started = Instant::now();
-        let dir = self.scratch.create(vm.id)?;
-        let agent = read_bounded(&self.settings.guest_agent, MAX_AGENT)?;
-        new_file(&dir, SEED, &seed::render(vm.id, &agent, vm.caps.internet)?)?;
-        new_file(
-            &dir,
-            VARS,
-            &read_bounded(&self.settings.firmware_vars, 4 * MIB)?,
-        )?;
-        new_file(&dir, DISK, &empty_overlay(DISK_BYTES))?;
+        let fixed = self.fixed.as_ref().filter(|_| vm.is_static());
+        // Before the machine, so an address that is taken costs no boot.
+        #[cfg(unix)]
+        let mut inbound = match fixed.map(|fixed| Inbound::bind(&fixed.config.forwards)) {
+            Some(Err(error)) => {
+                eprintln!("arxd: static VM: {error:#}");
+                return Ok("a listen address of its forwards is in use or not on this host; arxd's terminal has the details".into());
+            }
+            bound => bound.transpose()?,
+        };
+        let dir = match fixed {
+            Some(fixed) => self.kept_files(vm, &fixed.home)?,
+            None => self.files(vm)?,
+        };
         let (machine, mut guest) = launcher::launch(&self.settings, &dir, vm.caps)?;
         let mut machine = Kill(machine);
 
@@ -346,8 +612,8 @@ impl Host {
         std::thread::spawn(move || match guest.ready(started + BOOT_BUDGET) {
             Ok(()) => {
                 eprintln!(
-                    "arxd: simple VM {} running after {:.1} s",
-                    hex::encode(greeted.id),
+                    "arxd: {} running after {:.1} s",
+                    greeted.label(),
                     started.elapsed().as_secs_f32()
                 );
                 *lock(&greeted.guest) = Some(guest);
@@ -361,19 +627,42 @@ impl Host {
         loop {
             // Its own statement: the lock must be free again for `keep_log`.
             let stop = lock(&vm.state).stop.clone();
-            if let Some(reason) = stop {
+            if let Some(mut reason) = stop {
+                if vm.is_static() {
+                    vm.set(State::Stopping);
+                    #[cfg(unix)]
+                    drop(inbound.take());
+                    if !shut_down(&mut machine.0)? {
+                        reason.push_str("; it did not shut down in time and was switched off");
+                    }
+                }
                 machine.0.kill()?;
                 if reason.starts_with("boot failed") || reason.starts_with(LOST) {
-                    vm.keep_log(machine.0.log());
+                    vm.keep_log(&machine.0);
                 }
                 return Ok(reason);
             }
             if machine.0.exited()? {
-                vm.keep_log(machine.0.log());
+                vm.keep_log(&machine.0);
                 return Ok("the guest shut down or QEMU exited".into());
             }
+            #[cfg(unix)]
+            {
+                vm.resident
+                    .store(machine.0.resident_bytes(), Ordering::Relaxed);
+                // The agent has opened its end by now.
+                if let Some(inbound) = &mut inbound
+                    && lock(&vm.state).state == State::Running
+                    && let Some(port) = machine.0.ingress.take()
+                    && let Err(error) = inbound.attach(port)
+                {
+                    vm.stop(&format!("cannot carry its forwards: {error}"));
+                }
+            }
             // Wall clock and monotonic time: a suspended host still expires.
-            if SystemTime::now() >= vm.expires || started.elapsed() >= vm.caps.lifetime() {
+            if let Some(expires) = vm.expires
+                && (SystemTime::now() >= expires || started.elapsed() >= vm.caps.lifetime())
+            {
                 vm.stop("lifetime limit reached");
             }
             std::thread::sleep(TICK);
@@ -381,14 +670,16 @@ impl Host {
     }
 
     fn current(&self, id: Id) -> Result<Arc<Vm>, Refused> {
-        lock(&self.slot)
-            .vm
-            .clone()
-            .filter(|vm| vm.id == id)
+        let slot = lock(&self.slot);
+        [&slot.vm, &slot.fixed]
+            .into_iter()
+            .flatten()
+            .find(|vm| vm.id == id)
+            .cloned()
             .ok_or_else(|| "no such simple-mode VM".into())
     }
 
-    /// The current VM, or the last one with the reason it ended.
+    /// The current throwaway VM, or the last one with the reason it ended.
     pub fn status(&self, wait: Duration) -> Option<Status> {
         let vm = lock(&self.slot).vm.clone()?;
         vm.wait(wait, |state| *state != State::Starting);
@@ -493,13 +784,20 @@ impl Host {
         run.report(wait)
     }
 
-    /// Succeeds only when the machine is gone and its directory removed.
+    /// Succeeds only when the machine is gone and its directory removed. Never
+    /// for the static VM, whether it runs or not.
     pub fn delete(&self, id: Id) -> Result<(), Refused> {
+        if self.fixed.as_ref().is_some_and(|vm| vm.home.id() == id) {
+            return Err(KEPT.into());
+        }
         let vm = self.current(id)?;
         self.remove(&vm, "deleted on request")
     }
 
     fn remove(&self, vm: &Vm, reason: &str) -> Result<(), Refused> {
+        if vm.is_static() {
+            return Err(KEPT.into());
+        }
         vm.stop(reason);
         vm.wait(STOP_BUDGET, |state| {
             matches!(state, State::Removed(_) | State::CleanupFailed(_))
@@ -524,18 +822,38 @@ impl Host {
     }
 
     pub fn shutdown(&self) -> Result<()> {
-        let vm = {
+        const REASON: &str = "arxd stopped";
+        let (vm, fixed) = {
             let mut slot = lock(&self.slot);
             slot.closing = true;
-            slot.vm.clone()
+            (slot.vm.clone(), slot.fixed.clone())
         };
-        if let Some(vm) = vm
-            && let Err(Refused(reason)) = self.remove(&vm, "arxd stopped")
-        {
-            bail!("{reason}");
+        // Both at once: the static VM needs its time.
+        if let Some(fixed) = &fixed {
+            fixed.stop(REASON);
+        }
+        let removed = vm.map_or(Ok(()), |vm| self.remove(&vm, REASON));
+        let stopped = fixed.map_or(Ok(()), |fixed| Self::halt(&fixed, REASON));
+        for ended in [removed, stopped] {
+            if let Err(Refused(reason)) = ended {
+                bail!("{reason}");
+            }
         }
         Ok(())
     }
+}
+
+/// Ask the guest to shut down and wait for it. False if it has not by the end.
+fn shut_down(machine: &mut launcher::Machine) -> Result<bool> {
+    machine.hang_up()?;
+    let deadline = Instant::now() + SHUTDOWN_BUDGET;
+    while !machine.exited()? {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(TICK);
+    }
+    Ok(true)
 }
 
 impl State {
@@ -546,11 +864,68 @@ impl State {
             Self::Stopping => "stopping",
             Self::CleanupFailed(_) => "cleanup_failed",
             Self::Removed(_) => "removed",
+            Self::Stopped(_) => "stopped",
         }
     }
 }
 
 impl Vm {
+    fn new(
+        id: Id,
+        caps: Caps,
+        expires: Option<SystemTime>,
+        disk_bytes: u64,
+        state: State,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            caps,
+            expires,
+            disk_bytes,
+            resident: AtomicU64::new(0),
+            guest: Mutex::default(),
+            run: Mutex::default(),
+            state: Mutex::new(Progress {
+                state,
+                stop: None,
+                log: None,
+                transferring: false,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// One run of the static VM.
+    fn fixed(config: &StaticVmConfig, home: &Home, disk_bytes: u64, state: State) -> Arc<Self> {
+        let caps = Caps {
+            vcpus: config.vcpus,
+            memory_mib: config.memory_mib,
+            lifetime_seconds: 0,
+            internet: config.internet,
+            ingress: !config.forwards.is_empty(),
+        };
+        Self::new(home.id(), caps, None, disk_bytes, state)
+    }
+
+    fn is_static(&self) -> bool {
+        self.expires.is_none()
+    }
+
+    /// For arxd's terminal.
+    fn label(&self) -> String {
+        let kind = if self.is_static() { "static" } else { "simple" };
+        format!("{kind} VM {}", hex::encode(self.id))
+    }
+
+    /// What a VM comes to when its agent is lost.
+    fn fate(&self) -> &'static str {
+        if self.is_static() {
+            "stopped"
+        } else {
+            "removed"
+        }
+    }
+
     fn set(&self, state: State) {
         lock(&self.state).state = state;
         self.changed.notify_all();
@@ -603,9 +978,10 @@ impl Vm {
         self: &Arc<Self>,
         work: impl FnOnce(&mut Guest) -> Result<Result<Receipt, Refused>> + Send + 'static,
     ) -> Result<Receipt, Refused> {
-        let lost = |reason: String| {
+        let fate = self.fate();
+        let lost = move |reason: String| {
             Refused(format!(
-                "the transfer did not finish and the VM is being removed: {reason}"
+                "the transfer did not finish and the VM is being {fate}: {reason}"
             ))
         };
         let mut guest = {
@@ -637,7 +1013,7 @@ impl Vm {
             .map_err(|error| {
                 self.transferred();
                 self.stop("no thread for a transfer");
-                Refused(format!("{error}; the VM is being removed"))
+                Refused(format!("{error}; the VM is being {fate}"))
             })?;
         // A guest that has stopped reading would hold the thread forever.
         // Without its machine the connection ends, and with it the thread.
@@ -651,7 +1027,7 @@ impl Vm {
         let mut latest = lock(&self.run);
         let id = Run::new_id()?;
         let mut guest = self.take_guest(latest.as_deref())?;
-        let run = Arc::new(Run::new(id, guest.begin()));
+        let run = Arc::new(Run::new(id, guest.begin(), self.fate()));
         let (vm, started) = (self.clone(), run.clone());
         std::thread::Builder::new()
             .name("simple-vm-run".into())
@@ -668,13 +1044,18 @@ impl Vm {
             })
             .map_err(|error| {
                 self.stop("no thread for a command");
-                Refused(format!("{error}; the VM is being removed"))
+                Refused(format!("{error}; the VM is being {}", self.fate()))
             })?;
         *latest = Some(run.clone());
         Ok(run)
     }
 
-    fn keep_log(&self, log: String) {
+    fn keep_log(&self, machine: &launcher::Machine) {
+        let log = if self.is_static() {
+            machine.console()
+        } else {
+            machine.log()
+        };
         lock(&self.state).log = Some(log);
     }
 
@@ -696,7 +1077,7 @@ impl Vm {
             state: progress.state.clone(),
             expires_in: self
                 .expires
-                .duration_since(SystemTime::now())
+                .and_then(|expires| expires.duration_since(SystemTime::now()).ok())
                 .unwrap_or_default(),
             log: progress.log.clone(),
         }

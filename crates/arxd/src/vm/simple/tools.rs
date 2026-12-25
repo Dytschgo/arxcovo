@@ -1,10 +1,11 @@
-//! The seven MCP tools of simple mode. Their names are their own, so the
-//! strict path's tools, delete fence and catalogue are not involved.
+//! The ten MCP tools of simple mode. Their names are their own, so the strict
+//! path's tools, delete fence and catalogue are not involved. None of them can
+//! delete the static VM or change its configuration.
 use super::{
     Caps,
     command::{Progress, Report},
     guest::{Command, Output, Receipt},
-    host::{Host, Refused, State, Status},
+    host::{GIB, Host, Refused, State, StaticStatus, Status},
     scratch::parse_id,
     transfer::MAX_HOST_PATH,
 };
@@ -34,8 +35,22 @@ pub(super) const RUN_STATUS: &str = "simple_vm_run_status";
 pub(super) const COPY_IN: &str = "simple_vm_copy_in";
 pub(super) const COPY_OUT: &str = "simple_vm_copy_out";
 pub(super) const DELETE: &str = "simple_vm_delete";
+pub(super) const STATIC_STATUS: &str = "simple_vm_static_status";
+pub(super) const STATIC_START: &str = "simple_vm_static_start";
+pub(super) const STATIC_STOP: &str = "simple_vm_static_stop";
 #[cfg(test)]
-pub(super) const NAMES: [&str; 7] = [CREATE, STATUS, RUN, RUN_STATUS, COPY_IN, COPY_OUT, DELETE];
+pub(super) const NAMES: [&str; 10] = [
+    CREATE,
+    STATUS,
+    RUN,
+    RUN_STATUS,
+    COPY_IN,
+    COPY_OUT,
+    DELETE,
+    STATIC_STATUS,
+    STATIC_START,
+    STATIC_STOP,
+];
 
 /// Longer calls risk the client's own tool-call timeout.
 const MAX_WAIT: u64 = 60;
@@ -78,6 +93,16 @@ struct Wait {
     #[serde(default)]
     wait_seconds: u64,
 }
+
+impl Wait {
+    fn duration(&self) -> Duration {
+        Duration::from_secs(self.wait_seconds.min(MAX_WAIT))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,23 +177,30 @@ struct Delete {
     vm_id: String,
 }
 
-fn schema() -> [Tool; 7] {
+fn tool(
+    name: &'static str,
+    description: &'static str,
+    properties: &Value,
+    required: &[&str],
+) -> Tool {
+    let schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    Tool::new(
+        name,
+        description,
+        Arc::new(schema.as_object().cloned().unwrap_or_default()),
+    )
+}
+
+fn schema() -> Vec<Tool> {
     let id = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
+    let either = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"The throwaway VM, or the static VM from simple_vm_static_status"});
     let guest_path = json!({"type":"string","minLength":2,"maxLength":MAX_GUEST_PATH,"pattern":"^/","description":"Absolute path of a file in the VM, without .."});
     let host_path = json!({"type":"string","minLength":1,"maxLength":MAX_HOST_PATH,"pattern":"^[^/]","description":"Relative path inside the host's transfer directory, such as out/result.bin"});
-    let tool = |name, description, properties: Value, required: &[&str]| {
-        let schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
-        Tool::new(
-            name,
-            description,
-            Arc::new(schema.as_object().cloned().unwrap_or_default()),
-        )
-    };
-    [
+    let mut tools = vec![
         tool(
             CREATE,
             "Create one throwaway Ubuntu 24.04 VM on this machine. It has no network, unless internet is true. Returns at once; use simple_vm_status with wait_seconds until its state is running. It is removed when its lifetime ends.",
-            json!({
+            &json!({
                 "vcpus":{"type":"integer","minimum":Caps::MIN.vcpus,"maximum":Caps::MAX.vcpus,"default":Caps::DEFAULT.vcpus},
                 "memory_mib":{"type":"integer","minimum":Caps::MIN.memory_mib,"maximum":Caps::MAX.memory_mib,"default":Caps::DEFAULT.memory_mib},
                 "lifetime_seconds":{"type":"integer","minimum":Caps::MIN.lifetime_seconds,"maximum":Caps::MAX.lifetime_seconds,"default":Caps::DEFAULT.lifetime_seconds},
@@ -178,18 +210,18 @@ fn schema() -> [Tool; 7] {
         ),
         tool(
             STATUS,
-            "Show the current simple-mode VM, or how the last one ended",
-            json!({"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long while the VM is starting"}}),
+            "Show the current throwaway VM, or how the last one ended",
+            &json!({"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long while the VM is starting"}}),
             &[],
         ),
         tool(
             RUN,
-            "Run a /bin/sh script in the VM, as the unprivileged user nobody unless as_root is true. Returns its status, exit code and the last part of stdout and stderr. A script still running after wait_seconds is not stopped: the reply then has status running, a run_id for simple_vm_run_status and the output so far. One script runs at a time, and its background processes end with it.",
-            json!({
-                "vm_id":id,
+            "Run a /bin/sh script in the VM, as the unprivileged user nobody unless as_root is true. Returns its status, exit code and the last part of stdout and stderr. A script still running after wait_seconds is not stopped: the reply then has status running, a run_id for simple_vm_run_status and the output so far. One script runs at a time, and its background processes end with it. In the static VM, a service that should stay is a systemd unit or a Docker container with a restart policy.",
+            &json!({
+                "vm_id":either,
                 "script":{"type":"string","minLength":1,"maxLength":MAX_SCRIPT,"description":"Write errors with >&2; /dev/stdout and /dev/stderr cannot be opened by path"},
                 "timeout_seconds":{"type":"integer","minimum":MIN_TIMEOUT_S,"maximum":MAX_TIMEOUT_S,"default":default_timeout(),"description":"The script is killed after this long. The VM's own lifetime still applies."},
-                "as_root":{"type":"boolean","default":false,"description":"true: run as root inside this throwaway VM, with HOME=/root. false: run as the unprivileged user nobody. Neither has any rights on the host."},
+                "as_root":{"type":"boolean","default":false,"description":"true: run as root inside the VM, with HOME=/root. false: run as the unprivileged user nobody. Neither has any rights on the host."},
                 "wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":default_wait(),"description":"Wait up to this long for the script to finish before replying"},
             }),
             &["vm_id", "script"],
@@ -197,8 +229,8 @@ fn schema() -> [Tool; 7] {
         tool(
             RUN_STATUS,
             "Show how far a script started by simple_vm_run is: its output so far while it is running, or its result. The VM keeps the latest script's result until the next simple_vm_run.",
-            json!({
-                "vm_id":id,
+            &json!({
+                "vm_id":either,
                 "run_id":{"type":"string","pattern":"^[0-9a-f]{16}$"},
                 "wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long for the script to finish"},
             }),
@@ -207,8 +239,8 @@ fn schema() -> [Tool; 7] {
         tool(
             COPY_IN,
             "Copy one file of at most 64 MiB from the host's transfer directory into the VM and check its SHA-256. An existing regular file at guest_path is replaced. Works only if the server configuration enables file transfer, and not while a script runs.",
-            json!({
-                "vm_id":id,
+            &json!({
+                "vm_id":either,
                 "host_path":host_path,
                 "guest_path":guest_path,
                 "as_root":{"type":"boolean","default":false,"description":"true: write as root inside the VM. false: write as the unprivileged user nobody, for example to /tmp."},
@@ -219,8 +251,8 @@ fn schema() -> [Tool; 7] {
         tool(
             COPY_OUT,
             "Copy one regular file of at most 64 MiB from the VM into the host's transfer directory and check its SHA-256. Missing subdirectories of host_path are created. Works only if the server configuration enables file transfer, and not while a script runs.",
-            json!({
-                "vm_id":id,
+            &json!({
+                "vm_id":either,
                 "guest_path":guest_path,
                 "host_path":host_path,
                 "as_root":{"type":"boolean","default":false,"description":"true: read as root inside the VM. false: read as the unprivileged user nobody."},
@@ -230,9 +262,34 @@ fn schema() -> [Tool; 7] {
         ),
         tool(
             DELETE,
-            "Stop a simple-mode VM and delete its disk. Cannot be undone.",
-            json!({"vm_id":id}),
+            "Stop the throwaway VM and delete its disk. Cannot be undone. The static VM is refused.",
+            &json!({"vm_id":id}),
             &["vm_id"],
+        ),
+    ];
+    tools.extend(static_tools());
+    tools
+}
+
+fn static_tools() -> [Tool; 3] {
+    [
+        tool(
+            STATIC_STATUS,
+            "Show the static VM: an Ubuntu 24.04 VM that the owner has configured and that keeps its disk. It runs beside the throwaway VM. Connections to listen_port on the host's private address go to guest_port on the VM's loopback. simple_vm_run and the copy tools take its vm_id. It cannot be deleted.",
+            &json!({"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long while the VM is starting or stopping"}}),
+            &[],
+        ),
+        tool(
+            STATIC_START,
+            "Start the static VM if it is stopped, and show it. Its services come back with it.",
+            &json!({"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long while the VM is starting or stopping"}}),
+            &[],
+        ),
+        tool(
+            STATIC_STOP,
+            "Shut the static VM down, unless it is stopped already, and show it. Its disk stays. To restart it, start it again afterwards; a reboot inside the VM only stops it.",
+            &json!({}),
+            &[],
         ),
     ]
 }
@@ -255,13 +312,43 @@ fn status_value(status: &Status) -> Value {
         "internet":status.caps.internet,
     });
     match &status.state {
-        State::Removed(reason) | State::CleanupFailed(reason) => {
+        State::Removed(reason) | State::CleanupFailed(reason) | State::Stopped(reason) => {
             value["reason"] = reason.as_str().into();
             if let Some(log) = &status.log {
                 value["console"] = fit(log, STREAM_BUDGET).0.into();
             }
         }
         _ => value["expires_in_seconds"] = status.expires_in.as_secs().into(),
+    }
+    value
+}
+
+/// Without the addresses it listens on, which would tell about the host's
+/// networks. The owner knows them.
+fn static_value(fixed: &StaticStatus<'_>) -> Value {
+    let StaticStatus { config, status, .. } = fixed;
+    let forwards: Vec<_> = config
+        .forwards
+        .iter()
+        .map(|forward| json!({"guest_port":forward.guest_port,"listen_port":forward.listen.port()}))
+        .collect();
+    let mut value = json!({
+        "configured":true,
+        "name":config.name,
+        "vm_id":hex::encode(status.id),
+        "persistent":true,
+        "state":status.state.name(),
+        "vcpus":status.caps.vcpus,
+        "memory_mib":status.caps.memory_mib,
+        "disk_gib":fixed.disk_bytes / GIB,
+        "internet":status.caps.internet,
+        "forwards":forwards,
+    });
+    if let State::Stopped(reason) = &status.state {
+        value["reason"] = reason.as_str().into();
+        if let Some(log) = &status.log {
+            value["console"] = fit(log, STREAM_BUDGET).0.into();
+        }
     }
     value
 }
@@ -319,6 +406,11 @@ fn receipt_value(receipt: Receipt, name: &str, path: String) -> Value {
     value
 }
 
+fn static_status(host: &Host, wait: Duration) -> Value {
+    host.static_status(wait)
+        .map_or_else(|| json!({"configured":false}), |fixed| static_value(&fixed))
+}
+
 pub(super) fn call(
     host: &Arc<Host>,
     name: &str,
@@ -332,14 +424,14 @@ pub(super) fn call(
                 memory_mib: args.memory_mib,
                 lifetime_seconds: args.lifetime_seconds,
                 internet: args.internet,
+                ingress: false,
             };
             host.create(caps).map(|status| status_value(&status))
         }
         STATUS => {
             let args: Wait = parse(arguments)?;
-            let wait = Duration::from_secs(args.wait_seconds.min(MAX_WAIT));
             Ok(host
-                .status(wait)
+                .status(args.duration())
                 .map_or_else(|| json!({"state":"none"}), |status| status_value(&status)))
         }
         RUN => {
@@ -387,6 +479,20 @@ pub(super) fn call(
             host.delete(vm_id(&args.vm_id)?)?;
             Ok(json!({"vm_id":args.vm_id,"state":"removed"}))
         }
+        STATIC_STATUS => {
+            let args: Wait = parse(arguments)?;
+            Ok(static_status(host, args.duration()))
+        }
+        STATIC_START => {
+            let args: Wait = parse(arguments)?;
+            host.static_start()?;
+            Ok(static_status(host, args.duration()))
+        }
+        STATIC_STOP => {
+            let Nothing {} = parse(arguments)?;
+            host.static_stop()?;
+            Ok(static_status(host, Duration::ZERO))
+        }
         _ => Err("unknown tool".into()),
     }
 }
@@ -402,7 +508,7 @@ impl ServerHandler for Tools {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult {
-            tools: schema().into(),
+            tools: schema(),
             ..Default::default()
         })
     }
@@ -462,7 +568,8 @@ mod tests {
 
     #[test]
     fn tools_have_their_own_names() {
-        assert_eq!(schema().map(|tool| tool.name.to_string()), NAMES);
+        let names: Vec<_> = schema().into_iter().map(|tool| tool.name).collect();
+        assert_eq!(names, NAMES);
         for name in NAMES {
             assert!(!crate::mcp::vm::forwarded_tool(name), "{name}");
         }

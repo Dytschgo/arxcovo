@@ -35,7 +35,7 @@ const ID: Id = [0xab; 16];
 
 /// What the tests need to know about the platform.
 #[cfg(unix)]
-mod os {
+pub(super) mod os {
     pub use std::os::unix::fs::PermissionsExt;
     use std::{fs, path::Path};
 
@@ -75,7 +75,7 @@ mod os {
     }
 }
 #[cfg(windows)]
-mod os {
+pub(super) mod os {
     use std::path::Path;
 
     pub const SERVICE: &str = r"\\.\pipe\arxcovo-arxd";
@@ -131,14 +131,14 @@ mod os {
 use os::PermissionsExt;
 use os::symlink;
 
-fn private_dir() -> tempfile::TempDir {
+pub(super) fn private_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     os::private(dir.path());
     dir
 }
 
 /// The one spelling of an existing path that a configuration may use.
-fn real(path: &Path) -> PathBuf {
+pub(super) fn real(path: &Path) -> PathBuf {
     let real = path.canonicalize().unwrap();
     let text = real.to_str().unwrap();
     text.strip_prefix(r"\\?\").unwrap_or(text).into()
@@ -146,7 +146,7 @@ fn real(path: &Path) -> PathBuf {
 
 /// The mode counts only where files have one. On Windows they inherit the
 /// rights of their directory.
-fn write(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) {
+pub(super) fn write(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) {
     fs::write(path, bytes).unwrap();
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -154,13 +154,13 @@ fn write(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) {
     let _ = mode;
 }
 
-struct Setup {
-    root: tempfile::TempDir,
-    value: Value,
+pub(super) struct Setup {
+    pub root: tempfile::TempDir,
+    pub value: Value,
 }
 
 impl Setup {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = private_dir();
         let path = |name: &str| real(root.path()).join(name);
         fs::create_dir(path("state")).unwrap();
@@ -184,13 +184,13 @@ impl Setup {
         Self { root, value }
     }
 
-    fn file(&self) -> PathBuf {
+    pub(super) fn file(&self) -> PathBuf {
         let path = real(self.root.path()).join("config.json");
         write(&path, self.value.to_string(), 0o600);
         path
     }
 
-    fn state(&self) -> PathBuf {
+    pub(super) fn state(&self) -> PathBuf {
         real(self.root.path()).join("state")
     }
 
@@ -206,11 +206,11 @@ impl Setup {
         self.state().with_file_name("files")
     }
 
-    fn refused(&self) -> String {
+    pub(super) fn refused(&self) -> String {
         format!("{:#}", config::load(&self.file()).err().expect("refused"))
     }
 
-    fn settings(&self) -> Settings {
+    pub(super) fn settings(&self) -> Settings {
         serde_json::from_value(self.value["simple_vm_mode"].clone()).unwrap()
     }
 }
@@ -357,7 +357,7 @@ fn caps_are_enforced_in_code() {
     assert!(policy().max_guest_ram == 4 * GIB && policy().max_vcpus == 4);
 }
 
-fn plenty() -> HostObservation {
+pub(super) fn plenty() -> HostObservation {
     HostObservation {
         owner_idle: Some(true),
         logical_cpus: Some(16),
@@ -989,6 +989,10 @@ fn fake_qemu_process() {
         if let Ok(port) = UnixStream::connect(super::scratch::EGRESS) {
             fake_proxy(port);
         }
+        if let Ok(port) = UnixStream::connect(super::scratch::INGRESS) {
+            let reader = port.try_clone().unwrap();
+            std::thread::spawn(move || arx_guest::simple::ingress::serve(reader, port));
+        }
         fake_agent((agent.try_clone().unwrap(), agent), stdout, stderr);
     }
     #[cfg(windows)]
@@ -1011,7 +1015,8 @@ fn running(setup: Setup) -> (Setup, Arc<Host>, String) {
     running_with(setup, Caps::DEFAULT)
 }
 
-fn running_with(setup: Setup, caps: Caps) -> (Setup, Arc<Host>, String) {
+/// Put this test binary in the place of QEMU.
+pub(super) fn with_fake_qemu(setup: &Setup) {
     let test = std::env::current_exe().unwrap();
     write(
         &setup.root.path().join(os::QEMU),
@@ -1022,6 +1027,10 @@ fn running_with(setup: Setup, caps: Caps) -> (Setup, Arc<Host>, String) {
         ),
         0o700,
     );
+}
+
+fn running_with(setup: Setup, caps: Caps) -> (Setup, Arc<Host>, String) {
+    with_fake_qemu(&setup);
     let host = Host::take(&setup.state(), setup.settings(), |_| Ok(plenty())).unwrap();
     let id = host.create(caps).unwrap().id;
     let status = host.status(Duration::from_secs(30)).unwrap();
@@ -1029,7 +1038,7 @@ fn running_with(setup: Setup, caps: Caps) -> (Setup, Arc<Host>, String) {
     (setup, host, hex::encode(id))
 }
 
-fn call(host: &Arc<Host>, name: &str, args: &Value) -> Result<Value, String> {
+pub(super) fn call(host: &Arc<Host>, name: &str, args: &Value) -> Result<Value, String> {
     tools::call(host, name, args.as_object().unwrap().clone()).map_err(|refused| refused.0)
 }
 
@@ -1322,7 +1331,7 @@ fn transfer_dir() -> (tempfile::TempDir, TransferDir) {
     (root, transfer)
 }
 
-fn names(dir: &Path) -> Vec<String> {
+pub(super) fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
