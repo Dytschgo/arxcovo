@@ -2,10 +2,10 @@
 
 ### Simple VM mode live on both Linux (KVM) and Windows (WHPX)
 
-**Simple VM mode ([ADR 0105](adr/0105-simple-vm-mode.md)) is now built, installed, registered in Claude Code, and verified end to end on real hardware on both Linux (KVM) and Windows (WHPX).** The last merged PR is [#1145](https://github.com/Dytschgo/arxcovo/pull/1145), `b448ae2c5ca1f87d211ff5538c48475c0bcc9cb6`. On `b448ae2c5`, Ratchet [51810051931](https://github.com/Dytschgo/arxcovo/actions/runs/51810051931) is green and `main` CI [51810051927](https://github.com/Dytschgo/arxcovo/actions/runs/51810051927) is running (PR #1145's CI [51807846743](https://github.com/Dytschgo/arxcovo/actions/runs/51807846743) and `ci-time-budget` passed on the same tree).
+**Simple VM mode ([ADR 0105](adr/0105-simple-vm-mode.md)) is now built, installed, registered in Claude Code, and verified end to end on real hardware on both Linux (KVM) and Windows (WHPX).** The last merged PR is [#1145](https://github.com/Dytschgo/arxcovo/pull/1145), `b448ae2c5ca1f87d211ff5538c48475c0bcc9cb6`. On `b448ae2c5`, Ratchet [51810051931](https://github.com/Dytschgo/arxcovo/actions/runs/51810051931) is green and `main` CI [51810051927](https://github.com/Dytschgo/arxcovo/actions/runs/51810051927) is running (PR #1145's CI [51807846743](https://github.com/Dytschgo/arxcovo/actions/runs/51807846743) passed on the same tree, and `ci-time-budget` passed on `main` run [51800262314](https://github.com/Dytschgo/arxcovo/actions/runs/51800262314) at `f43ce7937`).
 
 - **What works end to end through Claude Code on both hosts:** create/status/delete throwaway Ubuntu 24.04 VMs (`-nic none`, 1 VM at a time, 1h default / 4h max lifetime, up to 4 vCPUs / 4096 MiB RAM / 20 GiB disk), run commands as `nobody` (default) or `as_root: true` up to 30 min / 1024 PIDs with `simple_vm_run_status` polling, copy files up to 64 MiB in and out of a single configured private `transfer_dir`, and opt into per-VM outbound HTTP/HTTPS internet (`internet: true`, default `false`) on ports 80 and 443 with the host and local/VPN/IPv6 `/48` networks blocked and zero host TCP/UDP listeners.
-- **Strict path unchanged:** `serve-virtio`, guest protocol v1, strict controller/delete fence, `Cargo.lock`, and zero net new `unsafe` were preserved across all simple-mode PRs.
+- **Strict path unchanged:** `serve-virtio`, guest protocol v1, strict controller/delete fence, `Cargo.lock`, and zero net new `unsafe` in product code (one test-only `libc::fcntl` block in #1139, unchanged since) were preserved across all simple-mode PRs.
 
 ### Owner decisions (Dylan, 2026-12-25)
 
@@ -40,7 +40,8 @@ Builders are taken from commit trailers, reviews from the `agent-review` status.
 
 ### Known limits and next steps
 
-- **Documented simple-mode limits ([ADR 0105](adr/0105-simple-vm-mode.md)):** the host does not know its router's public IPv4 WAN address (hairpin NAT on port 80/443 if served internally is reachable when `internet: true`); plain HTTP uploads without `Content-Length` return `411` (HTTPS unaffected); Windows VPN adapters with a public IPv4 block only that `/32` host address; offline VMs boot in ~40–50 s (vs ~8–16 s with internet) due to Ubuntu `snapd.seeded` waiting for a network and Windows's agent-pipe polling sleep.
+- **Documented simple-mode limits ([ADR 0105](adr/0105-simple-vm-mode.md)):** the host does not know its router's public IPv4 WAN address (hairpin NAT on port 80/443 if served internally is reachable when `internet: true`); plain HTTP uploads without `Content-Length` return `411` (HTTPS unaffected); Windows VPN adapters with a public IPv4 block only that `/32` host address.
+- **Observed boot times (follow-up note):** offline VMs often took ~40–50 s with 2 vCPUs (vs ~8–16 s with internet, or 13.7 s in one 4-vCPU offline Windows run), largely due to Ubuntu `snapd.seeded` waiting for a network and a suspected Windows agent-pipe polling delay (unconfirmed).
 - **On hold (unchanged):** strict Step 6 Sentinel session, further strict-card audits, DNS trials and [#1136](https://github.com/Dytschgo/arxcovo/pull/1136), [#1117](https://github.com/Dytschgo/arxcovo/pull/1117), [#555](https://github.com/Dytschgo/arxcovo/pull/555), and Ratchet work.
 - **Next:** owner real-world use on both hosts; Step 7 hardening waits until the owner uses simple VM mode for real and agrees on scope first.
 
