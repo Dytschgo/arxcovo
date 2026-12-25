@@ -1,12 +1,16 @@
-//! The four MCP tools of simple mode. Their names are their own, so the
+//! The five MCP tools of simple mode. Their names are their own, so the
 //! strict path's tools, delete fence and catalogue are not involved.
 use super::{
     Caps,
-    guest::{Finished, Output, max_script},
+    command::{Progress, Report},
+    guest::{Command, Output},
     host::{Host, Refused, State, Status},
     scratch::parse_id,
 };
-use arx_guest::{MAX_TIMEOUT_S, ScriptStatus};
+use arx_guest::{
+    ScriptStatus,
+    simple::{MAX_SCRIPT, MAX_TIMEOUT_S, MIN_TIMEOUT_S},
+};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
@@ -22,11 +26,15 @@ use std::{sync::Arc, time::Duration};
 pub(super) const CREATE: &str = "simple_vm_create";
 pub(super) const STATUS: &str = "simple_vm_status";
 pub(super) const RUN: &str = "simple_vm_run";
+pub(super) const RUN_STATUS: &str = "simple_vm_run_status";
 pub(super) const DELETE: &str = "simple_vm_delete";
 #[cfg(test)]
-pub(super) const NAMES: [&str; 4] = [CREATE, STATUS, RUN, DELETE];
+pub(super) const NAMES: [&str; 5] = [CREATE, STATUS, RUN, RUN_STATUS, DELETE];
 
+/// Longer calls risk the client's own tool-call timeout.
 const MAX_WAIT: u64 = 60;
+/// A caller who waits for a command's whole limit also gets its verdict.
+const VERDICT_SLACK: u64 = 5;
 /// Encoded size of one stream in a reply: JSON inside a JSON text block, so
 /// escapes count twice. Two of them and the envelope stay inside the
 /// transport's 64 KiB response frame.
@@ -70,10 +78,36 @@ struct Run {
     script: String,
     #[serde(default = "default_timeout")]
     timeout_seconds: u32,
+    #[serde(default)]
+    as_root: bool,
+    #[serde(default = "default_wait")]
+    wait_seconds: u64,
 }
 
 fn default_timeout() -> u32 {
     60
+}
+fn default_wait() -> u64 {
+    MAX_WAIT
+}
+
+/// How long the call that starts a command stays with it.
+fn first_wait(timeout_seconds: u32, wait_seconds: u64) -> Duration {
+    let (timeout, wait) = (u64::from(timeout_seconds), wait_seconds.min(MAX_WAIT));
+    Duration::from_secs(if wait >= timeout {
+        wait.max(timeout + VERDICT_SLACK)
+    } else {
+        wait
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunStatus {
+    vm_id: String,
+    run_id: String,
+    #[serde(default)]
+    wait_seconds: u64,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +116,7 @@ struct Delete {
     vm_id: String,
 }
 
-fn schema() -> [Tool; 4] {
+fn schema() -> [Tool; 5] {
     let id = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
     let tool = |name, description, properties: Value, required: &[&str]| {
         let schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
@@ -111,13 +145,25 @@ fn schema() -> [Tool; 4] {
         ),
         tool(
             RUN,
-            "Run a /bin/sh script in the VM as the unprivileged user nobody. Returns its exit code and the last part of stdout and stderr.",
+            "Run a /bin/sh script in the VM, as the unprivileged user nobody unless as_root is true. Returns its status, exit code and the last part of stdout and stderr. A script still running after wait_seconds is not stopped: the reply then has status running, a run_id for simple_vm_run_status and the output so far. One script runs at a time, and its background processes end with it.",
             json!({
                 "vm_id":id,
-                "script":{"type":"string","minLength":1,"maxLength":max_script()},
-                "timeout_seconds":{"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_S,"default":default_timeout()},
+                "script":{"type":"string","minLength":1,"maxLength":MAX_SCRIPT,"description":"Write errors with >&2; /dev/stdout and /dev/stderr cannot be opened by path"},
+                "timeout_seconds":{"type":"integer","minimum":MIN_TIMEOUT_S,"maximum":MAX_TIMEOUT_S,"default":default_timeout(),"description":"The script is killed after this long. The VM's own lifetime still applies."},
+                "as_root":{"type":"boolean","default":false,"description":"true: run as root inside this throwaway VM, with HOME=/root. false: run as the unprivileged user nobody. Neither has any rights on the host."},
+                "wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":default_wait(),"description":"Wait up to this long for the script to finish before replying"},
             }),
             &["vm_id", "script"],
+        ),
+        tool(
+            RUN_STATUS,
+            "Show how far a script started by simple_vm_run is: its output so far while it is running, or its result. The VM keeps the latest script's result until the next simple_vm_run.",
+            json!({
+                "vm_id":id,
+                "run_id":{"type":"string","pattern":"^[0-9a-f]{16}$"},
+                "wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long for the script to finish"},
+            }),
+            &["vm_id", "run_id"],
         ),
         tool(
             DELETE,
@@ -173,23 +219,34 @@ fn fit(text: &str, budget: usize) -> (&str, bool) {
     (text, false)
 }
 
-fn finished_value(finished: &Finished) -> Value {
+fn report_value(report: &Report) -> Value {
     let stream = |output: &Output| {
         let (text, cut) = fit(&output.text, STREAM_BUDGET);
         json!({"text":text,"truncated":cut || output.truncated})
     };
-    json!({
-        "status":match finished.status {
-            ScriptStatus::Exited => "exited",
-            ScriptStatus::Unavailable => "unavailable",
-            ScriptStatus::TimedOut => "timed_out",
-            ScriptStatus::LaunchFailed => "launch_failed",
-            ScriptStatus::Terminated => "terminated",
-        },
-        "exit_code":finished.exit_code,
-        "stdout":stream(&finished.stdout),
-        "stderr":stream(&finished.stderr),
-    })
+    let mut value = json!({
+        "run_id":report.run_id,
+        "stdout":stream(&report.stdout),
+        "stderr":stream(&report.stderr),
+    });
+    match report.progress {
+        Progress::Running { elapsed } => {
+            value["status"] = "running".into();
+            value["elapsed_seconds"] = elapsed.as_secs().into();
+        }
+        Progress::Finished { status, exit_code } => {
+            value["status"] = match status {
+                ScriptStatus::Exited => "exited",
+                ScriptStatus::Unavailable => "unavailable",
+                ScriptStatus::TimedOut => "timed_out",
+                ScriptStatus::LaunchFailed => "launch_failed",
+                ScriptStatus::Terminated => "terminated",
+            }
+            .into();
+            value["exit_code"] = exit_code.into();
+        }
+    }
+    value
 }
 
 pub(super) fn call(
@@ -216,8 +273,20 @@ pub(super) fn call(
         }
         RUN => {
             let args: Run = parse(arguments)?;
-            host.run(vm_id(&args.vm_id)?, &args.script, args.timeout_seconds)
-                .map(|finished| finished_value(&finished))
+            let wait = first_wait(args.timeout_seconds, args.wait_seconds);
+            let command = Command {
+                script: args.script,
+                timeout_s: args.timeout_seconds,
+                as_root: args.as_root,
+            };
+            host.run(vm_id(&args.vm_id)?, command, wait)
+                .map(|report| report_value(&report))
+        }
+        RUN_STATUS => {
+            let args: RunStatus = parse(arguments)?;
+            let wait = Duration::from_secs(args.wait_seconds.min(MAX_WAIT));
+            host.run_status(vm_id(&args.vm_id)?, &args.run_id, wait)
+                .map(|report| report_value(&report))
         }
         DELETE => {
             let args: Delete = parse(arguments)?;
@@ -287,6 +356,14 @@ mod tests {
         }
         // Both streams at their limit still fit one response frame.
         const { assert!(2 * STREAM_BUDGET + 4096 < crate::local::RESPONSE_LIMIT) };
+    }
+
+    #[test]
+    fn a_call_waits_for_a_short_command_and_never_much_beyond_a_minute() {
+        let wait = |timeout, wait| first_wait(timeout, wait).as_secs();
+        assert_eq!((wait(60, 60), wait(5, 60), wait(5, 5)), (65, 60, 10));
+        assert_eq!((wait(1800, 60), wait(1800, u64::MAX)), (60, 60));
+        assert_eq!((wait(60, 3), wait(60, 0), wait(1, 0)), (3, 0, 0));
     }
 
     #[test]

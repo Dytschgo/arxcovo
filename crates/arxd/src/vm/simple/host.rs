@@ -3,8 +3,9 @@
 //! stop and wait for the outcome.
 use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256,
+    command::{Report, Run},
     config::Settings,
-    guest::{self, Finished, Guest},
+    guest::{Command, Guest},
     launcher,
     scratch::{DISK, SEED, Scratch, VARS, empty_overlay},
     seed,
@@ -32,6 +33,7 @@ const MAX_AGENT: u64 = 32 * MIB;
 const BOOT_BUDGET: Duration = Duration::from_mins(4);
 const STOP_BUDGET: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(100);
+const LOST: &str = "lost the guest agent";
 
 /// The repository's resource policy with this mode's smaller limits. The
 /// owner's RAM reserve, free-disk floor and half-the-CPUs rule stay.
@@ -58,7 +60,10 @@ struct Vm {
     id: Id,
     caps: Caps,
     expires: SystemTime,
+    /// Absent while a command runs: its thread owns the connection.
     guest: Mutex<Option<Guest>>,
+    /// The running command, or the last finished one.
+    run: Mutex<Option<Arc<Run>>>,
     state: Mutex<Progress>,
     changed: Condvar,
 }
@@ -256,6 +261,7 @@ impl Host {
             caps,
             expires: SystemTime::now() + caps.lifetime(),
             guest: Mutex::default(),
+            run: Mutex::default(),
             state: Mutex::new(Progress {
                 state: State::Starting,
                 stop: None,
@@ -285,7 +291,10 @@ impl Host {
             "it failed to start or run; arxd's terminal has the details".into()
         });
         vm.set(State::Stopping);
+        // Neither lock is ever held while a command runs. Its thread ends by
+        // itself, because the machine and with it the connection are gone.
         *lock(&vm.guest) = None;
+        *lock(&vm.run) = None;
         match self.scratch.remove(vm.id) {
             Ok(()) => {
                 eprintln!("arxd: simple VM {name} removed: {reason}");
@@ -330,13 +339,17 @@ impl Host {
                 *lock(&greeted.guest) = Some(guest);
                 greeted.running();
             }
-            Err(error) => greeted.stop(&format!("boot failed: {error}")),
+            Err(error) => {
+                greeted.stop(&format!("boot failed: {error}"));
+            }
         });
 
         loop {
-            if let Some(reason) = lock(&vm.state).stop.clone() {
+            // Its own statement: the lock must be free again for `keep_log`.
+            let stop = lock(&vm.state).stop.clone();
+            if let Some(reason) = stop {
                 machine.0.kill()?;
-                if reason.starts_with("boot failed") {
+                if reason.starts_with("boot failed") || reason.starts_with(LOST) {
                     vm.keep_log(machine.0.log());
                 }
                 return Ok(reason);
@@ -368,8 +381,10 @@ impl Host {
         Some(vm.status())
     }
 
-    pub fn run(&self, id: Id, script: &str, timeout_s: u32) -> Result<Finished, Refused> {
-        if !guest::valid_request(script, timeout_s) {
+    /// Start `command` and wait up to `wait` for its end. It keeps running
+    /// after that, until its own limit or the VM's end.
+    pub fn run(&self, id: Id, command: Command, wait: Duration) -> Result<Report, Refused> {
+        if arx_guest::simple::valid_script(&command.script, command.timeout_s).is_err() {
             return Err("script or timeout_seconds is outside the limits".into());
         }
         let vm = self.current(id)?;
@@ -377,20 +392,21 @@ impl Host {
         if state != State::Running {
             return Err(Refused(format!("the VM is not running ({})", state.name())));
         }
-        let mut guest = vm
-            .guest
-            .try_lock()
-            .map_err(|_| Refused("another script is still running".into()))?;
-        let finished = guest
-            .as_mut()
-            .ok_or_else(|| Refused("the VM is not running".into()))?
-            .run(script, timeout_s);
-        finished.map_err(|error| {
-            // The exchange is in an unknown state, so the VM is of no more use.
-            *guest = None;
-            vm.stop(&format!("lost the guest agent: {error}"));
-            Refused(format!("{error}; the VM is being removed"))
-        })
+        vm.start(command)?.report(wait)
+    }
+
+    /// The running command, or the last finished one.
+    pub fn run_status(&self, id: Id, run_id: &str, wait: Duration) -> Result<Report, Refused> {
+        let vm = self.current(id)?;
+        let run = lock(&vm.run).clone().filter(|run| run.id == run_id);
+        let Some(run) = run else {
+            return Err(match vm.status().state {
+                State::Running => "no such run_id; only the VM's latest command is kept".into(),
+                State::Removed(reason) => Refused(format!("the VM is removed: {reason}")),
+                state => Refused(format!("the VM is not running ({})", state.name())),
+            });
+        };
+        run.report(wait)
     }
 
     /// Succeeds only when the machine is gone and its directory removed.
@@ -465,10 +481,50 @@ impl Vm {
         self.changed.notify_all();
     }
 
-    fn stop(&self, reason: &str) {
+    /// The first reason stays, and is returned.
+    fn stop(&self, reason: &str) -> String {
         lock(&self.state)
             .stop
-            .get_or_insert_with(|| reason.to_owned());
+            .get_or_insert_with(|| reason.to_owned())
+            .clone()
+    }
+
+    /// Hand the connection to a new thread for the length of one command.
+    fn start(self: &Arc<Self>, command: Command) -> Result<Arc<Run>, Refused> {
+        let mut latest = lock(&self.run);
+        if let Some(run) = &*latest
+            && run.is_running()
+        {
+            return Err(Refused(format!(
+                "another command is still running (run_id {}); wait for it with simple_vm_run_status",
+                run.id
+            )));
+        }
+        let id = Run::new_id()?;
+        let mut guest = lock(&self.guest)
+            .take()
+            .ok_or_else(|| Refused("the VM is not running".into()))?;
+        let run = Arc::new(Run::new(id, guest.begin()));
+        let (vm, started) = (self.clone(), run.clone());
+        std::thread::Builder::new()
+            .name("simple-vm-run".into())
+            .spawn(move || {
+                let result = guest.run(&command).map_err(|error| {
+                    // The exchange is in an unknown state, so the VM is of no
+                    // more use.
+                    vm.stop(&format!("{LOST}: {error}"))
+                });
+                if result.is_ok() {
+                    *lock(&vm.guest) = Some(guest);
+                }
+                started.finish(result);
+            })
+            .map_err(|error| {
+                self.stop("no thread for a command");
+                Refused(format!("{error}; the VM is being removed"))
+            })?;
+        *latest = Some(run.clone());
+        Ok(run)
     }
 
     fn keep_log(&self, log: String) {

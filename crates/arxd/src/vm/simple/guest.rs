@@ -1,14 +1,14 @@
 //! The connection to the guest agent. It needs only byte streams, so another
 //! platform's launcher can supply pipes instead of Unix sockets.
 //!
-//! The agent protocol returns a status and an exit code but no output, and
-//! stays unchanged. Each script is prefixed with a redirection of its stdout
-//! and stderr to two further virtio ports, which the host only ever reads.
-use super::{STDERR_PORT, STDOUT_PORT};
-use anyhow::{Context, Result, bail, ensure};
+//! Simple mode's protocol returns a status and an exit code but no output. A
+//! script's stdout and stderr arrive through two further virtio ports, which
+//! the host only ever reads.
+use anyhow::{Context, Result, bail};
 use arx_guest::{
-    MAX_SCRIPT, MAX_TIMEOUT_S, MIN_TIMEOUT_S, PROTOCOL_VERSION, Request, Response, ScriptExecution,
-    ScriptStatus, read_frame, write_frame,
+    ScriptStatus, read_frame,
+    simple::{PROTOCOL_VERSION, SimpleRequest, SimpleResponse},
+    write_frame,
 };
 use std::{
     collections::VecDeque,
@@ -24,7 +24,8 @@ use std::{
 pub(super) const TAIL: usize = 64 * 1024;
 const HELLO_EVERY: Duration = Duration::from_secs(3);
 /// The guest's own timeout result may arrive this much later than its budget.
-const REPLY_SLACK: Duration = Duration::from_secs(10);
+/// The guest allows itself 10 seconds to clean up.
+const REPLY_SLACK: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_secs(2);
 
@@ -69,16 +70,19 @@ impl Tail {
         self.lock().total
     }
 
-    fn take(&self) -> Output {
-        let kept = std::mem::take(&mut *self.lock());
-        Output {
-            truncated: kept.total > kept.bytes.len() as u64,
-            text: printable(&Vec::from(kept.bytes)),
-        }
+    fn clear(&self) {
+        *self.lock() = Kept::default();
     }
 
-    pub fn text(&self) -> String {
-        printable(&Vec::from(self.lock().bytes.clone()))
+    pub fn output(&self) -> Output {
+        let (bytes, total) = {
+            let kept = self.lock();
+            (Vec::from(kept.bytes.clone()), kept.total)
+        };
+        Output {
+            truncated: total > bytes.len() as u64,
+            text: printable(&bytes),
+        }
     }
 }
 
@@ -96,13 +100,21 @@ fn printable(bytes: &[u8]) -> String {
         .collect()
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Output {
     pub text: String,
     pub truncated: bool,
 }
 
-#[derive(Debug)]
+/// One script and how to run it.
+#[derive(Clone, Debug)]
+pub(super) struct Command {
+    pub script: String,
+    pub timeout_s: u32,
+    pub as_root: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Finished {
     pub status: ScriptStatus,
     pub exit_code: Option<u32>,
@@ -112,19 +124,10 @@ pub(super) struct Finished {
 
 pub(super) struct Guest {
     writer: Box<dyn Write + Send>,
-    frames: Receiver<Response>,
+    frames: Receiver<SimpleResponse>,
     stdout: Tail,
     stderr: Tail,
     next_id: u32,
-}
-
-fn prefix() -> String {
-    format!("exec >/dev/virtio-ports/{STDOUT_PORT} 2>/dev/virtio-ports/{STDERR_PORT}\n")
-}
-
-/// The longest script a caller may send.
-pub(super) fn max_script() -> usize {
-    MAX_SCRIPT - prefix().len()
 }
 
 impl Guest {
@@ -137,7 +140,7 @@ impl Guest {
         let (sender, frames) = mpsc::sync_channel(64);
         std::thread::spawn(move || {
             let mut reader = reader;
-            while let Ok(Some(frame)) = read_frame::<Response>(&mut reader) {
+            while let Ok(Some(frame)) = read_frame::<SimpleResponse>(&mut reader) {
                 if sender.send(frame).is_err() {
                     break;
                 }
@@ -164,21 +167,15 @@ impl Guest {
             issued.push(challenge.clone());
             write_frame(
                 &mut self.writer,
-                &Request::Hello {
+                &SimpleRequest::SimpleHello {
                     version: PROTOCOL_VERSION,
                     challenge,
                 },
             )?;
             match self.frames.recv_timeout(HELLO_EVERY) {
-                Ok(Response::HelloAck {
-                    challenge,
-                    script_execution,
-                    ..
-                }) if issued.contains(&challenge) => {
-                    ensure!(
-                        script_execution == ScriptExecution::Available,
-                        "the guest agent cannot run scripts"
-                    );
+                Ok(SimpleResponse::SimpleHelloAck { challenge, .. })
+                    if issued.contains(&challenge) =>
+                {
                     return Ok(());
                 }
                 Ok(_) => bail!("unexpected guest agent reply"),
@@ -189,28 +186,35 @@ impl Guest {
         bail!("the guest agent did not answer in time")
     }
 
-    /// Any error leaves the exchange in an unknown state; the caller must not
-    /// use this connection again.
-    pub fn run(&mut self, script: &str, timeout_s: u32) -> Result<Finished> {
+    /// Forget the previous command's output. What arrives from now on can be
+    /// read through these while [`Self::run`] is still waiting.
+    pub fn begin(&self) -> (Tail, Tail) {
+        self.stdout.clear();
+        self.stderr.clear();
+        (self.stdout.clone(), self.stderr.clone())
+    }
+
+    /// Call [`Self::begin`] first. Any error leaves the exchange in an unknown
+    /// state; the caller must not use this connection again.
+    pub fn run(&mut self, command: &Command) -> Result<Finished> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).context("guest request IDs exhausted")?;
-        self.stdout.take();
-        self.stderr.take();
         write_frame(
             &mut self.writer,
-            &Request::RunScript {
+            &SimpleRequest::SimpleRunScript {
                 id,
-                script: prefix() + script,
-                timeout_s,
+                script: command.script.clone(),
+                timeout_s: command.timeout_s,
+                as_root: command.as_root,
             },
         )?;
-        let deadline = Instant::now() + Duration::from_secs(timeout_s.into()) + REPLY_SLACK;
+        let deadline = Instant::now() + Duration::from_secs(command.timeout_s.into()) + REPLY_SLACK;
         let (status, exit_code) = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.frames.recv_timeout(left) {
                 // Answers to greetings the guest had not read before `ready`.
-                Ok(Response::HelloAck { .. }) => {}
-                Ok(Response::ScriptResult {
+                Ok(SimpleResponse::SimpleHelloAck { .. }) => {}
+                Ok(SimpleResponse::SimpleScriptResult {
                     id: echo,
                     status,
                     exit_code,
@@ -224,8 +228,8 @@ impl Guest {
         Ok(Finished {
             status,
             exit_code,
-            stdout: self.stdout.take(),
-            stderr: self.stderr.take(),
+            stdout: self.stdout.output(),
+            stderr: self.stderr.output(),
         })
     }
 
@@ -243,10 +247,4 @@ impl Guest {
             seen = now;
         }
     }
-}
-
-pub(super) fn valid_request(script: &str, timeout_s: u32) -> bool {
-    (1..=max_script()).contains(&script.len())
-        && !script.contains('\0')
-        && (MIN_TIMEOUT_S..=MAX_TIMEOUT_S).contains(&timeout_s)
 }

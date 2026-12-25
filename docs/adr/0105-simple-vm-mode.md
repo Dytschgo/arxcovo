@@ -10,11 +10,12 @@ so simple mode is a separate, small path beside it.
 ## What it is
 
 A foreground `arxd`, run by the owner's ordinary login, that offers one
-throwaway Ubuntu 24.04 VM at a time through four MCP tools:
-`simple_vm_create`, `simple_vm_status`, `simple_vm_run` and `simple_vm_delete`.
+throwaway Ubuntu 24.04 VM at a time through five MCP tools:
+`simple_vm_create`, `simple_vm_status`, `simple_vm_run`, `simple_vm_run_status`
+and `simple_vm_delete`.
 The code is in `crates/arxd/src/vm/simple/`. It reuses the local socket with its
 token login and framing, the VM resource policy, the seed image writer, and the
-guest agent with its protocol. It does not use the strict path's store,
+guest agent binary with its frame codec. It does not use the strict path's store,
 controller, tools or delete fence, and none of those changed.
 
 ## How it is switched on
@@ -57,7 +58,35 @@ output or document may call it isolated in the strict path's sense.
 
 ## Later
 
-Root inside the VM, longer runs, outbound internet as an explicit option, files
-in and out, several VMs, and a Windows port (only `launcher.rs` and the socket
-types are Linux-specific). The strict path stays the default and the goal for
-real use. Each of these is its own decision.
+Outbound internet as an explicit option, files in and out, several VMs, and a
+Windows port (only `launcher.rs` and the socket types are Linux-specific). The
+strict path stays the default and the goal for real use. Each of these is its
+own decision.
+
+## Amendment, 2026-12-25: root and longer commands
+
+Owner-directed, as the next step of simple mode.
+
+- **Root inside the VM.** `simple_vm_run` takes `as_root`, false by default.
+  True runs the script as UID 0 with `HOME=/root`; false runs it as `nobody`
+  with no new privileges, as before. The boundary is the VM, not the guest
+  account: root there gains nothing on the host, but it gives a hostile script
+  more ways to attack QEMU, whose escape is already named above.
+- **Limits.** A command may run for 1800 seconds and hold 1024 processes. It
+  still ends with everything it started, by `cgroup.kill`. A root script can
+  leave that cgroup on purpose, for example by starting a systemd service; such
+  a process lives until the VM ends. The VM's own lifetime is unchanged.
+- **Its own guest service.** The seed starts `arx-guest serve-simple-virtio`
+  from its own unit. It speaks its own messages, all tagged `Simple…`, over the
+  same port and frame codec, so neither protocol accepts the other's frames.
+  `serve-virtio`, guest protocol v1 with its 120 seconds and 32 processes, and
+  the strict unit are unchanged. If the supervisor ends for any reason, the VM
+  powers off, so the host never waits out a long limit for a lost guest. The
+  configured `guest_agent` must be built from this version or later.
+- **Polling.** A thread of its own runs each command. `simple_vm_run` replies
+  with the result if it arrives within `wait_seconds` (60 at most), and
+  otherwise with `status: running`, a `run_id` and the output so far.
+  `simple_vm_run_status` waits and reports in the same way. The VM keeps one
+  record, the latest, until the next command or its removal. A second command is
+  refused with the `run_id` of the first. Deleting the VM or stopping `arxd`
+  does not wait for a command.

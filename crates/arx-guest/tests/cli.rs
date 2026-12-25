@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 const GUEST: &str = env!("CARGO_BIN_EXE_arx-guest");
 #[cfg(target_os = "linux")]
-const USAGE: &[u8] = b"Usage: arx-guest --version | serve-stdio | serve-virtio\n";
+const USAGE: &[u8] =
+    b"Usage: arx-guest --version | serve-stdio | serve-virtio | serve-simple-virtio\n";
 #[cfg(windows)]
 const USAGE: &[u8] = b"Usage: arx-guest --version | serve-stdio | serve-service\n";
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -79,17 +80,29 @@ fn bare_unknown_and_extra_arguments_fail_with_fixed_usage() {
         &["--version", "unexpected"],
         &["serve-stdio", "unexpected"],
         &["serve-virtio", "/dev/null"],
+        &["serve-simple-virtio", "/dev/null"],
         &["serve-service", "unexpected"],
         #[cfg(not(windows))]
         &["serve-service"],
         #[cfg(not(target_os = "linux"))]
         &["serve-virtio"],
+        #[cfg(not(target_os = "linux"))]
+        &["serve-simple-virtio"],
     ] {
         let output = run_guest(args, Stdio::piped(), |_, _| {});
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert_eq!(output.stderr, USAGE);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn simple_mode_supervisor_refuses_to_run_outside_its_vm() {
+    let output = run_guest(&["serve-simple-virtio"], Stdio::piped(), |_, _| {});
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.starts_with(b"arx-guest: "));
 }
 
 #[cfg(windows)]
