@@ -2,6 +2,7 @@ use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256, STDERR_PORT, STDOUT_PORT, config,
     config::Settings,
     dir::Dir,
+    egress::Port,
     guest::{Command, Finished, Guest, Receipt, TAIL},
     host::{DISK_BYTES, GIB, Host, State, Status, admit, policy, verify_image},
     launcher,
@@ -58,6 +59,10 @@ mod os {
         root.join("s").to_str().unwrap().into()
     }
 
+    pub fn has_egress(dir: &Path) -> bool {
+        dir.join("egress.sock").exists()
+    }
+
     pub fn sleeper() -> String {
         "#!/bin/sh\nexec /bin/sleep 1\n".into()
     }
@@ -108,6 +113,10 @@ mod os {
             };
             crate::vm::windows::fixture_junction(link.to_str().unwrap(), there.to_str().unwrap());
         }
+    }
+
+    pub fn has_egress(dir: &Path) -> bool {
+        super::launcher::has_egress(dir)
     }
 
     pub fn sleeper() -> String {
@@ -388,38 +397,44 @@ fn the_vm_has_no_network_and_nothing_listens() {
     // The name of a random directory could hold one of the words below.
     settings.firmware_code = "/assets/code".into();
     settings.firmware_vars = "/assets/vars".into();
-    let arguments = |internet| -> anyhow::Result<Vec<String>> {
+    let arguments = |internet| -> Vec<String> {
         let caps = Caps {
             internet,
             ..Caps::MAX
         };
-        let args = launcher::arguments(&settings, caps, Path::new("vms/0a"))?;
-        Ok(args
+        launcher::arguments(&settings, caps, Path::new("vms/0a"))
+            .unwrap()
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
-            .collect())
+            .collect()
     };
-    let args = arguments(false).unwrap();
+    let args = arguments(false);
     assert!(!args.iter().any(|arg| arg.contains("egress")));
-    // Internet access adds one virtio port and changes nothing else.
-    #[cfg(target_os = "linux")]
-    {
-        let mut online = arguments(true).unwrap();
-        let at = online
-            .iter()
-            .position(|arg| arg == "socket,path=egress.sock,server=off,id=egress")
-            .unwrap();
-        assert_eq!(
-            online.drain(at - 1..at + 3).skip(2).collect::<Vec<_>>(),
-            [
-                "-device",
-                "virtserialport,bus=ports.0,chardev=egress,name=org.arxcovo.simple.egress.0"
-            ]
-        );
-        assert_eq!(online, args);
+    // Internet access adds one virtio port.
+    let backend = if cfg!(windows) {
+        "pipe,path=arxcovo-simple-0a-egress,id=egress"
+    } else {
+        "socket,path=egress.sock,server=off,id=egress"
+    };
+    let mut online = arguments(true);
+    let at = online.iter().position(|arg| arg == backend).unwrap();
+    assert_eq!(
+        online.drain(at - 1..at + 3).collect::<Vec<_>>(),
+        [
+            "-chardev",
+            backend,
+            "-device",
+            "virtserialport,bus=ports.0,chardev=egress,name=org.arxcovo.simple.egress.0"
+        ]
+    );
+    // On Windows its console also takes the bytes that wake QEMU.
+    if cfg!(windows) {
+        let console = online.iter_mut().find(|arg| arg.starts_with("stdio,"));
+        let console = console.unwrap();
+        assert_eq!(console, "stdio,id=console,signal=off,mux=on");
+        console.truncate(console.len() - ",mux=on".len());
     }
-    #[cfg(windows)]
-    assert!(arguments(true).is_err());
+    assert_eq!(online, args);
     let value = |name: &str| {
         let at = args.iter().position(|arg| arg == name).unwrap();
         args[at + 1].as_str()
@@ -949,6 +964,14 @@ fn a_script_returns_its_own_bounded_output() {
     agent.join().unwrap();
 }
 
+/// The guest's proxy, with its address left in the VM's disk.
+fn fake_proxy(port: impl Port) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(DISK, listener.local_addr().unwrap().to_string()).unwrap();
+    let reader = port.share().unwrap();
+    std::thread::spawn(move || arx_guest::simple::egress::forward(&listener, reader, port));
+}
+
 const FAKE_QEMU: &str = "ARX_TEST_FAKE_QEMU";
 
 /// Not a test of its own: the "QEMU" of [`running_host`] is this test binary,
@@ -963,20 +986,19 @@ fn fake_qemu_process() {
         use std::os::unix::net::UnixStream;
         let [agent, stdout, stderr] =
             super::scratch::SOCKETS.map(|name| UnixStream::connect(name).unwrap());
-        // The guest's proxy, with its address left in the VM's disk.
         if let Ok(port) = UnixStream::connect(super::scratch::EGRESS) {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            fs::write(DISK, listener.local_addr().unwrap().to_string()).unwrap();
-            let reader = port.try_clone().unwrap();
-            std::thread::spawn(move || arx_guest::simple::egress::forward(&listener, reader, port));
+            fake_proxy(port);
         }
         fake_agent((agent.try_clone().unwrap(), agent), stdout, stderr);
     }
     #[cfg(windows)]
     {
         let dir = std::env::current_dir().unwrap();
-        let (agent, [stdout, stderr]) = launcher::serve_ports(&dir);
-        fake_agent(agent, stdout, stderr);
+        let ([agent, stdout, stderr], egress) = launcher::serve_ports(&dir);
+        if let Some(port) = egress {
+            fake_proxy(port);
+        }
+        fake_agent((agent.share().unwrap(), agent), stdout, stderr);
     }
 }
 
@@ -1132,7 +1154,7 @@ fn internet_is_off_unless_asked_for() {
     let status = call(&host, tools::STATUS, &json!({})).unwrap();
     assert_eq!(status["internet"], false);
     let dir = setup.state().join("vms").join(&vm);
-    assert!(dir.join(DISK).exists() && !dir.join("egress.sock").exists());
+    assert!(dir.join(DISK).exists() && !os::has_egress(&dir));
     host.shutdown().unwrap();
 
     let (setup, host) = fake_host();
@@ -1140,21 +1162,9 @@ fn internet_is_off_unless_asked_for() {
         let id = json!({"vm_id": created["vm_id"]});
         call(&host, tools::DELETE, &id).unwrap();
     };
-    // Windows has no proxy yet. The refusal says so and starts nothing.
-    let online = call(&host, tools::CREATE, &json!({"internet": true}));
-    #[cfg(windows)]
-    {
-        let refused = online.unwrap_err();
-        assert!(refused.contains("not available on Windows"), "{refused}");
-        let status = call(&host, tools::STATUS, &json!({})).unwrap();
-        assert_eq!(status["state"], "none");
-    }
-    #[cfg(not(windows))]
-    {
-        let created = online.unwrap();
-        assert_eq!(created["internet"], true);
-        delete(&created);
-    }
+    let online = call(&host, tools::CREATE, &json!({"internet": true})).unwrap();
+    assert_eq!(online["internet"], true);
+    delete(&online);
     let vms = setup.state().join("vms");
     assert_eq!(fs::read_dir(vms).unwrap().count(), 0);
     for args in [json!({}), json!({"internet": false})] {
@@ -1166,10 +1176,8 @@ fn internet_is_off_unless_asked_for() {
 
 /// Through the real policy, but only to destinations it refuses, so that no
 /// test leaves this machine.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_vm_with_internet_has_a_proxy_until_it_ends() {
-    use super::scratch::EGRESS;
     use std::net::TcpStream;
     type End = fn(&Host, Id);
     let delete: End = |host, id| host.delete(id).unwrap();
@@ -1183,7 +1191,7 @@ fn a_vm_with_internet_has_a_proxy_until_it_ends() {
         let status = call(&host, tools::STATUS, &json!({})).unwrap();
         assert_eq!(status["internet"], true);
         let dir = setup.state().join("vms").join(&vm);
-        assert!(dir.join(EGRESS).exists());
+        assert!(os::has_egress(&dir));
         let proxy = fs::read_to_string(dir.join(DISK)).unwrap();
         let connect = || {
             let client = TcpStream::connect(&proxy).unwrap();
@@ -1212,6 +1220,11 @@ fn a_vm_with_internet_has_a_proxy_until_it_ends() {
         end(&host, parse_id(&vm).unwrap());
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(fs::read_dir(setup.state().join("vms")).unwrap().count(), 0);
+        // Nobody waits for the proxy, but it ends at once too.
+        while os::has_egress(&dir) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
         for mut client in open {
             assert_eq!(client.read(&mut [0]).unwrap_or(0), 0);
         }

@@ -12,8 +12,7 @@ use arx_guest::simple::egress::{LINGER, Link, MAX_DATA, MAX_STREAMS, Stream};
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
-    os::unix::net::UnixStream,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -85,6 +84,19 @@ pub(super) fn is_near((own, prefix): Own, address: IpAddr) -> bool {
     }
 }
 
+/// The host's end of the VM's port. Reading and writing at once, from different
+/// threads, must not make either wait for the other.
+pub(super) trait Port: Read + Write + Send + Sized + 'static {
+    /// The same port once more.
+    fn share(&self) -> io::Result<Self>;
+    /// End every read and write on it, also those that wait in other threads.
+    fn close(&self);
+    /// Close it for good, once nobody reads it any more.
+    fn retire(self) {
+        self.close();
+    }
+}
+
 /// What the proxy needs from the world outside. Tests put their own in place.
 pub(super) trait Outside: Send + Sync {
     /// `name` is a full one, without the final dot.
@@ -103,11 +115,24 @@ impl Outside for Internet {
     }
 
     fn own(&self) -> Vec<Own> {
-        sysinfo::Networks::new_with_refreshed_list()
+        let mut own: Vec<Own> = sysinfo::Networks::new_with_refreshed_list()
             .values()
             .flat_map(sysinfo::NetworkData::ip_networks)
             .map(|network| (network.addr, network.prefix))
-            .collect()
+            .collect();
+        // On Windows that list lacks every adapter without a hardware address,
+        // such as a VPN's. There an empty name stands for all addresses of
+        // this host, but tells no prefixes. Without both, nothing is allowed.
+        if cfg!(windows) {
+            match ("", 0).to_socket_addrs() {
+                Ok(all) if !own.is_empty() => own.extend(all.map(|address| match address.ip() {
+                    ip @ IpAddr::V4(_) => (ip, 32),
+                    ip @ IpAddr::V6(_) => (ip, 128),
+                })),
+                _ => own.clear(),
+            }
+        }
+        own
     }
 
     fn connect(&self, address: SocketAddr, limit: Duration) -> io::Result<TcpStream> {
@@ -332,13 +357,29 @@ pub(super) struct Proxy {
     pub idle: Duration,
 }
 
+/// Make the last close of `server` a reset.
+#[cfg(not(windows))]
+fn abort_on_close(server: &TcpStream) -> io::Result<()> {
+    Ok(rustix::net::sockopt::set_socket_linger(
+        server,
+        Some(Duration::ZERO),
+    )?)
+}
+
+/// Make the last close of `server` a reset. The option belongs to the
+/// connection, so setting it through a second handle is enough.
+#[cfg(windows)]
+fn abort_on_close(server: &TcpStream) -> io::Result<()> {
+    tokio::net::TcpSocket::from_std_stream(server.try_clone()?).set_linger(Some(Duration::ZERO))
+}
+
 /// End both connections, and with them every read and write on them.
 fn hang_up(stream: &Stream, server: &TcpStream, whole: bool) {
     if !whole {
         stream.reset();
         // Close with a reset. Otherwise a server that is still sending may
         // wait a minute for a window that never opens again.
-        let _ = rustix::net::sockopt::set_socket_linger(server, Some(Duration::ZERO));
+        let _ = abort_on_close(server);
     }
     let _ = server.shutdown(Shutdown::Both);
 }
@@ -555,41 +596,63 @@ impl Proxy {
     /// Serve the VM behind `port` until the port closes, which happens at the
     /// latest when its machine is gone. That ends all connections; nobody has
     /// to wait for it.
-    pub fn attach(self, port: UnixStream) -> Result<()> {
-        let link = Link::new(port.try_clone()?);
+    pub fn attach(self, port: impl Port) -> Result<()> {
+        let link = Link::new(port.share()?);
+        let reader = port.share()?;
+        // To refuse a stream is to write to the port, which can wait for the
+        // VM. The thread that reads the port must not: QEMU on Windows reads
+        // nothing while it waits to be read, so both would wait forever.
+        let (opened, streams) = mpsc::sync_channel(2 * MAX_STREAMS);
+        thread::Builder::new()
+            .name("simple-vm-accept".into())
+            .spawn(move || self.accept(&streams))
+            .context("cannot start the VM's proxy")?;
         thread::Builder::new()
             .name("simple-vm-egress".into())
             .spawn(move || {
-                // One per thread. A thread can outlive its stream, but not by
-                // much more than a lookup and a connection attempt.
-                let threads = Arc::new(());
                 let mut accept = |stream: Stream| {
-                    if Arc::strong_count(&threads) > 2 * MAX_STREAMS {
-                        return;
+                    let waiting = opened.try_send(stream);
+                    // Only a VM that opens streams without end but reads no
+                    // answer gets here. Now dropping the stream cannot wait.
+                    if waiting.is_err() {
+                        port.close();
                     }
-                    let (proxy, place) = (self.clone(), threads.clone());
-                    // Without a thread the stream is dropped, which resets it.
-                    let _ = thread::Builder::new()
-                        .name("simple-vm-stream".into())
-                        .spawn(move || {
-                            let _ = proxy.serve(&stream);
-                            drop(place);
-                        });
+                    drop(waiting);
                 };
-                let ended = link.run(&port, Some(&mut accept));
+                let ended = link.run(reader, Some(&mut accept));
                 // Any other error only means that the machine is gone.
                 if ended.is_err_and(|error| error.kind() == ErrorKind::InvalidData) {
                     eprintln!("arxd: simple VM egress ended: the guest broke its protocol");
                 }
                 // Let the guest see that nobody listens any more.
-                let _ = port.shutdown(Shutdown::Both);
+                port.retire();
             })
             .context("cannot start the VM's proxy")?;
         Ok(())
     }
+
+    /// Serve each stream in a thread of its own.
+    fn accept(&self, streams: &mpsc::Receiver<Stream>) {
+        // One per thread. A thread can outlive its stream, but not by much
+        // more than a lookup and a connection attempt.
+        let threads = Arc::new(());
+        for stream in streams {
+            if Arc::strong_count(&threads) > 2 * MAX_STREAMS {
+                continue;
+            }
+            let (proxy, place) = (self.clone(), threads.clone());
+            // Without a thread the stream is dropped, which resets it.
+            let _ = thread::Builder::new()
+                .name("simple-vm-stream".into())
+                .spawn(move || {
+                    let _ = proxy.serve(&stream);
+                    drop(place);
+                });
+        }
+    }
 }
 
 /// Give the VM behind `port` its way to the internet.
-pub(super) fn attach(port: UnixStream) -> Result<()> {
+pub(super) fn attach(port: impl Port) -> Result<()> {
     Proxy::internet().attach(port)
 }

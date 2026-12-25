@@ -161,9 +161,8 @@ Owner-directed: off by default, and a caller can switch it on for one VM with
 port, no proxy on either side, and no trace of one in the seed. Creation and
 status replies say which kind of VM it is.
 
-Only `arxd` on Linux can do this so far. On Windows `internet: true` is refused
-with that reason before anything is created, and VMs without it work as before.
-The proxy over a named pipe there is a later step of its own.
+It works on Linux and, since the follow-up described at the end of this
+amendment, on Windows.
 
 - **Still no network card.** `-nic none` stays on every VM. A VM with internet
   gets a fourth virtio port, `org.arxcovo.simple.egress.0`. In the VM,
@@ -206,3 +205,23 @@ What this does not cover:
 
 The configured `guest_agent` must be built from this version or later. With an
 older one, a VM created with `internet: true` has no proxy.
+
+**On Windows** the policy, the proxy and the guest are the same. What differs:
+
+- **The port** is a fourth named pipe, reserved for this login like the other
+  three, and only made for a VM with internet access.
+- **Waking QEMU.** QEMU on Windows looks at its pipes and then sleeps until
+  something else happens. In an idle VM that took up to 9 seconds, long enough
+  to lose replies. So for such a VM QEMU's stdin is a pipe from `arxd` instead
+  of `NUL`, its console has `mux=on`, and `arxd` follows each write to the
+  egress pipe with the bytes `Ctrl-A` and `.`. They end that sleep. QEMU's
+  multiplexer takes them as an escape sequence without a meaning, so they never
+  reach the VM.
+- **Never leaving QEMU waiting.** QEMU stands still while nobody reads what it
+  writes. So the thread that reads the pipe never writes to it, and if the guest
+  breaks the protocol, `arxd` reads on and discards until QEMU is gone.
+- **The host's own addresses.** The list of interfaces that Linux uses lacks, on
+  Windows, adapters without a hardware address, such as a VPN's. The addresses
+  that Windows gives for an empty host name are added. If either source fails,
+  everything is refused. For a VPN's public IPv4 address only that address is
+  refused, not its subnet, because the second source has no prefixes.

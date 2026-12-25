@@ -172,7 +172,7 @@ fn schema() -> [Tool; 7] {
                 "vcpus":{"type":"integer","minimum":Caps::MIN.vcpus,"maximum":Caps::MAX.vcpus,"default":Caps::DEFAULT.vcpus},
                 "memory_mib":{"type":"integer","minimum":Caps::MIN.memory_mib,"maximum":Caps::MAX.memory_mib,"default":Caps::DEFAULT.memory_mib},
                 "lifetime_seconds":{"type":"integer","minimum":Caps::MIN.lifetime_seconds,"maximum":Caps::MAX.lifetime_seconds,"default":Caps::DEFAULT.lifetime_seconds},
-                "internet":{"type":"boolean","default":false,"description":"true: programs in the VM can reach public internet hosts on ports 80 and 443, through an HTTP proxy that apt, curl, git, pip, npm and cargo are set up to use. This host and its local network stay out of reach. false: no connection to anything. Refused if arxd runs on Windows."},
+                "internet":{"type":"boolean","default":false,"description":"true: programs in the VM can reach public internet hosts on ports 80 and 443, through an HTTP proxy that apt, curl, git, pip, npm and cargo are set up to use. This host and its local network stay out of reach. false: no connection to anything."},
             }),
             &[],
         ),

@@ -8,9 +8,8 @@
 mod command;
 mod config;
 mod dir;
-#[cfg(target_os = "linux")]
 mod egress;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod egress_tests;
 mod guest;
 mod host;
@@ -44,7 +43,7 @@ struct Caps {
     vcpus: u32,
     memory_mib: u32,
     lifetime_seconds: u32,
-    /// Outbound internet through a proxy. Only on Linux so far.
+    /// Outbound internet through a proxy.
     internet: bool,
 }
 
