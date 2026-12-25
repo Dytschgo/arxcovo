@@ -1,3 +1,49 @@
+## Docs Batch 87 — main `b448ae2c5` (2026-12-25)
+
+### Simple VM mode live on both Linux (KVM) and Windows (WHPX)
+
+**Simple VM mode ([ADR 0105](adr/0105-simple-vm-mode.md)) is now built, installed, registered in Claude Code, and verified end to end on real hardware on both Linux (KVM) and Windows (WHPX).** The last merged PR is [#1145](https://github.com/Dytschgo/arxcovo/pull/1145), `b448ae2c5ca1f87d211ff5538c48475c0bcc9cb6`. On `b448ae2c5`, Ratchet [51810051931](https://github.com/Dytschgo/arxcovo/actions/runs/51810051931) is green and `main` CI [51810051927](https://github.com/Dytschgo/arxcovo/actions/runs/51810051927) is running (PR #1145's CI [51807846743](https://github.com/Dytschgo/arxcovo/actions/runs/51807846743) and `ci-time-budget` passed on the same tree).
+
+- **What works end to end through Claude Code on both hosts:** create/status/delete throwaway Ubuntu 24.04 VMs (`-nic none`, 1 VM at a time, 1h default / 4h max lifetime, up to 4 vCPUs / 4096 MiB RAM / 20 GiB disk), run commands as `nobody` (default) or `as_root: true` up to 30 min / 1024 PIDs with `simple_vm_run_status` polling, copy files up to 64 MiB in and out of a single configured private `transfer_dir`, and opt into per-VM outbound HTTP/HTTPS internet (`internet: true`, default `false`) on ports 80 and 443 with the host and local/VPN/IPv6 `/48` networks blocked and zero host TCP/UDP listeners.
+- **Strict path unchanged:** `serve-virtio`, guest protocol v1, strict controller/delete fence, `Cargo.lock`, and zero net new `unsafe` were preserved across all simple-mode PRs.
+
+### Owner decisions (Dylan, 2026-12-25)
+
+Recorded directly by the coordinator (coordinator statement):
+
+- **Babysitter retired:** the separate babysitter thread was retired on 2026-12-25; the coordinator now reports status, questions and escalations directly to the owner and runs its own 3-hour check-in (`AGENTS.md` updated in this PR).
+- **Per-VM internet switch:** approved off by default (`internet: false`), selectable per VM (`internet: true`), with host and local networks blocked.
+- **Manual guest-agent CI workflow:** approved `.github/workflows/build-simple-guest-agent.yml` (`workflow_dispatch`, Ubuntu 24.04, glibc <= 2.39 check) to supply Linux `arx-guest` binaries to Windows hosts without a local Linux C cross-compiler.
+- **Direct Claude Code MCP registration:** authorized the coordinator to register `arxcovo` directly in Claude Code user config (`claude mcp add --scope user`) on both hosts.
+
+### Merged
+
+Builders are taken from commit trailers, reviews from the `agent-review` status.
+
+| PR | Merge | Content | Builder | Review |
+| --- | --- | --- | --- | --- |
+| [#1138](https://github.com/Dytschgo/arxcovo/pull/1138) | `5b6efdd49` | Docs Batch 86: Step 6 preparation and simple-VM priority record | Claude Opus 5.6; last fixes: coordinator | Grok 4.7: PASS |
+| [#1139](https://github.com/Dytschgo/arxcovo/pull/1139) | `400623949` | Off-by-default foreground simple VM mode on Linux (`--simple-vm-mode`) + ADR 0105 | Claude Opus 5.6 | Grok 4.7: PASS (`fbc6b6f71`, carried after `main` update) |
+| [#1140](https://github.com/Dytschgo/arxcovo/pull/1140) | `569a89355` | Simple VM root (`as_root: true`), 30 min / 1024 PIDs, `simple_vm_run_status`, and boot-failure deadlock fix | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS |
+| [#1141](https://github.com/Dytschgo/arxcovo/pull/1141) | `781a3eb2f` | Simple VM file transfer (`simple_vm_copy_in`, `simple_vm_copy_out`, up to 64 MiB, `transfer_dir`) | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS |
+| [#1143](https://github.com/Dytschgo/arxcovo/pull/1143) | `2b81831d9` | Manual GitHub Actions workflow (`build-simple-guest-agent.yml`) to build Linux `arx-guest` | Coordinator | Claude Opus 5.6 high: PASS |
+| [#1142](https://github.com/Dytschgo/arxcovo/pull/1142) | `fd51eb11a` | Simple VM mode on Windows (WHPX, Job object, private named pipes, NTFS volume pin) | Claude Opus 5.6 | Gemini `gemini-4-neon` high: FAIL (2 blockers), fixed, then PASS (`dd4687562`, carried after `main` update) |
+| [#1144](https://github.com/Dytschgo/arxcovo/pull/1144) | `f43ce7937` | Per-VM off-by-default `internet: true` switch on Linux (`org.arxcovo.simple.egress.0`, ports 80/443, host/LAN/IPv6 `/48` fence) | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS; fresh delta review after rebase onto #1142: PASS |
+| [#1145](https://github.com/Dytschgo/arxcovo/pull/1145) | `b448ae2c5` | Per-VM `internet: true` switch on Windows (4th named pipe, QEMU stdin wake-up, loopback/VPN adapter fence, shared pipe deadlock fix) | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS |
+
+### Real hardware evidence (coordinator statement)
+
+- **Linux (KVM) hard-crash `SIGKILL` check (`400623949`):** `kill -9` on `arxd` terminated QEMU automatically in 74 ms via `-run-with exit-with-parent=on`; restart swept leftover `state/vms/<id>` before failing closed on the leftover Unix socket as documented; removing the socket restored full create/run/delete/`SIGINT` recovery.
+- **Linux (KVM) live Claude Code E2E (`f43ce7937` installed):** booted Ubuntu 24.04 in 8.0 s (`internet: true`, 4 vCPUs, 4096 MiB, `-nic none`), upgraded `jq` via `apt-get`, confirmed `403` on private LAN (`192.168.1.1`), verified host↔VM file copy SHA-256 round-trip, and deleted cleanly with zero leftover processes or files. *(Note: the installed Linux binary is at `f43ce7937`, one commit behind `b448ae2c5`'s shared non-reading-guest pipe deadlock fix.)*
+- **Windows (WHPX) full live suites (`dd4687562` & `5fe95da61`):** 40/40 checks passed on #1142 (0 B / 1 B / 5 MiB / 64 MiB copy round-trips, root vs `nobody`, polling, 11 unsafe paths refused, zero TCP/UDP listeners, force-kill recovery); on #1145, 156/156 forbidden destinations (including all host/VPN addresses and gateways) returned `403`, zero TCP/UDP listeners across 30 download samples, 100 MiB download + 60 concurrent requests passed, mid-download delete took 0.24 s, and force-kill terminated QEMU within 0.8 s with clean recovery.
+- **Windows (WHPX) live Claude Code E2E (`b448ae2c5` installed, `arx-guest` built from `f43ce7937` via workflow run [51800314394](https://github.com/Dytschgo/arxcovo/actions/runs/51800314394)):** booted Ubuntu 24.04 in 16.2 s (`internet: true`, 4 vCPUs, 4096 MiB, `-nic none`) using the user-scoped `arxcovo` MCP server, upgraded `jq` via `apt-get`, confirmed `403` on `192.168.1.1`, verified file copy SHA-256 round-trip, and stopped cleanly via Ctrl-Break with exit code 0.
+
+### Known limits and next steps
+
+- **Documented simple-mode limits ([ADR 0105](adr/0105-simple-vm-mode.md)):** the host does not know its router's public IPv4 WAN address (hairpin NAT on port 80/443 if served internally is reachable when `internet: true`); plain HTTP uploads without `Content-Length` return `411` (HTTPS unaffected); Windows VPN adapters with a public IPv4 block only that `/32` host address; offline VMs boot in ~40–50 s (vs ~8–16 s with internet) due to Ubuntu `snapd.seeded` waiting for a network and Windows's agent-pipe polling sleep.
+- **On hold (unchanged):** strict Step 6 Sentinel session, further strict-card audits, DNS trials and [#1136](https://github.com/Dytschgo/arxcovo/pull/1136), [#1117](https://github.com/Dytschgo/arxcovo/pull/1117), [#555](https://github.com/Dytschgo/arxcovo/pull/555), and Ratchet work.
+- **Next:** owner real-world use on both hosts; Step 7 hardening waits until the owner uses simple VM mode for real and agrees on scope first.
+
 ## Docs Batch 86 — main `700e06df8` (2026-12-25)
 
 ### Current priority: a real throwaway VM first (owner, 2026-12-25)
