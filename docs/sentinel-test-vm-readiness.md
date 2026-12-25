@@ -395,29 +395,27 @@ pass. Record these as separate fields and leave each `unknown` until observed:
   and re-observes it at both ends of the bracket, so a privileged operator could
   still start it (nit N2). Record that unit state as observed.
 
-**Step 6 root resource provisioner contract (from
+**Root resource provisioner (contract from
 [#1011](https://github.com/Dytschgo/arxcovo/pull/1011)).** Installed-create Tx 1
 and Tx 2 merged in [#1011](https://github.com/Dytschgo/arxcovo/pull/1011) and the
 restart media reopen in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012)
 (see [Batch 73](PROGRESS.md#docs-batch-73--main-cb138b26b-2026-12-16)), both
-tested only in hosted CI and **unverified on real hardware**. The private root resource provisioner that the Step 6 package must supply sits
-outside this repository (the in-repo manager handles `BindClone` at
-`helper/responder.rs:261-293`). Alongside baseline provisioning, the external
-provisioner must serve the three new resource commands (`BoundObserver`,
-`RetireAdmission` and `CloneMedia`, `helper/resource.rs:76-102,145-188`),
-supply the bound observer grant with `setup` (which the observer consumes at
-`helper/stock/observer.rs:33-44,118-119`), and supply the sealed seed, VARS and
-linked disk. Without baseline provisioning, manager startup
-(`responder.rs:165-169`) and admission provisioning (`responder.rs:563-571`)
-refuse before Tx 1 with no Tx 1 charge. With an otherwise functional provisioner
-missing the new commands, a production create fails closed after Tx 1 (during
-`BindClone` if `BoundObserver` `setup` or `RetireAdmission` is missing, or at
-`CloneMedia` in `session/create.rs:168-180`). A failure after Tx 1 fences the
-writer permanently: the clone stays `preparing` and `recovering` with its
-charge, claim and confirmed checkpoints preserved, and only a daemon restart
-ends the fence. Record both as separate `unknown` fields in the Sentinel evidence pass.
-This note is documentation only. It grants no Sentinel or root authority, and
-every root step stays on Path A.
+tested only in hosted CI and **unverified on real hardware**. *Corrected
+2026-12-24:* the provisioner is now in this repository
+([#1031](https://github.com/Dytschgo/arxcovo/pull/1031),
+`custody/helper/provision/resources.rs`). It serves `BoundObserver`,
+`RetireAdmission` and `CloneMedia` (`:395-441`) and supplies the sealed seed,
+VARS and linked disk (`:203-234`). Without a working provisioner, manager
+startup and admission provisioning refuse before Tx 1 with no Tx 1 charge. If one
+of those three commands fails, a production create fails closed after Tx 1. A
+failure after Tx 1 fences the writer permanently: the clone stays `preparing` and
+`recovering` with its charge, claim and confirmed checkpoints preserved, and only
+a daemon restart ends the fence. Record the installed provisioner and the state
+of any such failure as separate `unknown` fields in the Sentinel evidence pass.
+This note is documentation only. It grants no Sentinel or root authority. Every
+root step stays on Path A, where the Session 2 grants of
+[ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one)
+each need their own approval.
 
 Compare storage, service and runtime custody with the owner's known layout.
 Require separate TEST roots and claims, a read-only golden, and private runtime
