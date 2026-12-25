@@ -18,6 +18,14 @@ Persistent Linux VM storage and the QEMU pin (items 1 and 3): the Arch Linux Arc
 
 Native read-only `arxd service preflight` is post-v1. It reuses `arxd`'s native `layout`, `native_unix`, `native_macos`, `owner_unix`, and `cluster_install` checks, with zero reimplementation drift. Closed PR #414 exhausted its builder budget at `3/3`. The independent diagnosis `D:/Temp/arx-pr414-diag/diagnosis.md` (SHA-256 `756619ab…`) showed that an external Python reimplementation does not converge. Delegated oversight did not approve an advisory Python preflight. After that decline, the manual read-only pre-onboarding checklist for [docs/host-onboarding.md](host-onboarding.md) merged in PR #419 (`004ac237`). The runbook section is [Pre-onboarding read-only checklist](host-onboarding.md#pre-onboarding-read-only-checklist). Real Linux systemd and macOS launchd onboarding stay **unverified on real hardware**.
 
+## Gaps before a first real VM
+
+Found on 2026-12-25 in a read-only check of the Windows route (coordinator statement). The code points were checked again at `700e06df8`.
+
+- **No VM has ever booted through Arxcovo's MCP tools on Windows** (coordinator statement). For Linux there is no recorded evidence of one either. The live Windows runs are [deferred](adr/0079-defer-m4-owner-host-acceptance.md), and `LH-07`, the first Linux boot, has not run.
+- **No MCP tool returns the output of a command run in a VM.** The guest's `ScriptResult` holds only a status and an exit code (`crates/arx-guest/src/protocol.rs:46–55`), so `vm_run_script` cannot show what a script printed. `run_command` does return output, but it runs on the host.
+- **No MCP tool deletes a VM.** The tool list (`crates/arxd/src/mcp/vm.rs:657–687`) has only `vm_snapshot_delete`, for restore points. `vm_delete` is refused by name (`crates/arxd/src/mcp/vm/delete_fence.rs:7`). A throwaway VM has a time limit instead.
+
 ## To settle before the full Step 6 test
 
 - **Closing the launch slot has no deadline of its own.** Read in the frozen source `aa3f69eba`; **unverified on real hardware**. `LaunchPort::close()` (`crates/arxd/src/service/launch/controller.rs:118–121`) sends a request to the main thread and waits for the answer. Neither step has a time limit.

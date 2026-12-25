@@ -86,8 +86,8 @@ the frozen build `aa3f69eba` and its
   [#1101](https://github.com/Dytschgo/arxcovo/pull/1101) (B1 is the fix 8 item, not
   the actor attestor). The guest trace passed, and the record takes that result over
   from the coordinator. The shipping record is not installed. The next
-  Sentinel session installs the build (`S6-04`) and tests the closed state only, with the
-  grants `G1` and `G2` ([ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one)).
+  strict Sentinel session is on hold since 2026-12-25. It would install the build
+  (`S6-04`) and test the closed state only, with the grants `G1` and `G2` ([ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one)).
   Installing the shipping record, opening TEST, `LH-07` and `LH-08` come later and need
   their own decisions. The Step 5 pass leaves every installed Linux host, KVM, Sentinel,
   LH-07 and LH-08 path **unverified on real hardware**.

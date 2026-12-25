@@ -1,5 +1,24 @@
 ## Docs Batch 86 — main `700e06df8` (2026-12-25)
 
+### Current priority: a real throwaway VM first (owner, 2026-12-25)
+
+**Dylan decided on 2026-12-25: first a real, simple throwaway VM, then safety.** In the owner's words: "let get the vm running first and then make it safe". The decision, the plan and the holds below are recorded as a coordinator statement.
+
+- **Goal:** Dylan creates a VM from Claude Code on their own hardware, runs something in it and deletes it.
+- **Route:** a separate foreground mode on Linux with KVM, off by default. It runs as the normal login, with no root and no service.
+- **Limits on the work:** at most three agents, one short ADR and one review. The review covers only host damage, data loss or exposure, and open network.
+- **What is missing today:** see [ROADMAP](ROADMAP.md#gaps-before-a-first-real-vm). The new mode is not built yet, and everything about it is **unverified on real hardware**.
+
+**On hold:**
+
+- the strict Sentinel session. Its cards passed both final reviews. None has been issued, and the session texts are not audited
+- further audits of the strict cards
+- the DNS trials and [#1136](https://github.com/Dytschgo/arxcovo/pull/1136)
+- [#1117](https://github.com/Dytschgo/arxcovo/pull/1117)
+- Ratchet
+
+### State of the strict Step 6 route (on hold)
+
 **Step 5 is signed for the frozen build `aa3f69eba`. The cards for a smaller first Sentinel session passed their final reviews. None of these cards has run: they are unverified on real hardware.** The last merged PR is [#1137](https://github.com/Dytschgo/arxcovo/pull/1137), `700e06df8c6fc29c78e55b41a382a596139b5ff4`. `HEAD:crates` on `main` is `62543ac1da16fea7e501575deebd91c27331debc`. It differs from the freeze commit by test code only, and the freeze commit stays in force. `main` CI [51693149242](https://github.com/Dytschgo/arxcovo/actions/runs/51693149242), Ratchet [51693149175](https://github.com/Dytschgo/arxcovo/actions/runs/51693149175) and the advisory macOS run [51693149249](https://github.com/Dytschgo/arxcovo/actions/runs/51693149249) are green.
 
 ### Owner decisions (Dylan, 2026-12-23 to 2026-12-24)
@@ -50,15 +69,12 @@ Builders are taken from the commit trailers, reviews from the `agent-review` sta
 - **Cause, by the evidence so far:** the guest's `nc` closes its sending side right after the query, and the runner's DNS server then drops the connection. #1136 showed this server behaviour in two runs. The guest itself was not run again.
 - The one run the owner approved is used up. A second run needs a new owner decision.
 - The guest boot check [51618945186](https://github.com/Dytschgo/arxcovo/actions/runs/51618945186) and the `pktmon` trial [51607077135](https://github.com/Dytschgo/arxcovo/actions/runs/51607077135) succeeded. An earlier trial, [51601429993](https://github.com/Dytschgo/arxcovo/actions/runs/51601429993), refused before it started anything; #1132 fixed that.
-- Further DNS trials come after the Sentinel session (coordinator statement).
+- Further DNS trials are on hold.
 
 ### Blockers and next steps
 
-- **Next:** the first Sentinel session. Each approval is Dylan's own.
-- **This PR stays a draft until that session is over,** because the session's recheck list pins `main` (coordinator statement).
-- **Before the full test:** settle the open question about closing the launch slot ([ROADMAP](ROADMAP.md#to-settle-before-the-full-step-6-test)).
-- After the session: review #1136.
-- Check the weekly mutation run on 2026-12-28.
+- **Next:** the short ADR and the foreground mode for the first real VM.
+- **When the strict route resumes:** audit the session texts first. Each approval is Dylan's own. Before the full test, settle the open question about closing the launch slot ([ROADMAP](ROADMAP.md#to-settle-before-the-full-step-6-test)).
 
 ## Docs Batch 85 — main `76b0464fb` (2026-12-24)
 
