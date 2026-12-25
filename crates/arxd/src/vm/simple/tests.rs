@@ -385,11 +385,41 @@ fn the_owners_reserves_come_first() {
 fn the_vm_has_no_network_and_nothing_listens() {
     let mut settings = Setup::new().settings();
     settings.image = "/a,b=c/image".into();
-    let args: Vec<String> = launcher::arguments(&settings, Caps::MAX, Path::new("vms/0a"))
-        .unwrap()
-        .into_iter()
-        .map(|arg| arg.into_string().unwrap())
-        .collect();
+    // The name of a random directory could hold one of the words below.
+    settings.firmware_code = "/assets/code".into();
+    settings.firmware_vars = "/assets/vars".into();
+    let arguments = |internet| -> anyhow::Result<Vec<String>> {
+        let caps = Caps {
+            internet,
+            ..Caps::MAX
+        };
+        let args = launcher::arguments(&settings, caps, Path::new("vms/0a"))?;
+        Ok(args
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect())
+    };
+    let args = arguments(false).unwrap();
+    assert!(!args.iter().any(|arg| arg.contains("egress")));
+    // Internet access adds one virtio port and changes nothing else.
+    #[cfg(target_os = "linux")]
+    {
+        let mut online = arguments(true).unwrap();
+        let at = online
+            .iter()
+            .position(|arg| arg == "socket,path=egress.sock,server=off,id=egress")
+            .unwrap();
+        assert_eq!(
+            online.drain(at - 1..at + 3).skip(2).collect::<Vec<_>>(),
+            [
+                "-device",
+                "virtserialport,bus=ports.0,chardev=egress,name=org.arxcovo.simple.egress.0"
+            ]
+        );
+        assert_eq!(online, args);
+    }
+    #[cfg(windows)]
+    assert!(arguments(true).is_err());
     let value = |name: &str| {
         let at = args.iter().position(|arg| arg == name).unwrap();
         args[at + 1].as_str()
@@ -474,7 +504,7 @@ fn the_overlay_is_a_plain_empty_image_without_a_backing_name() {
 
 #[test]
 fn the_seed_creates_no_login() {
-    let image = seed::render(ID, b"agent-bytes").unwrap();
+    let image = seed::render(ID, b"agent-bytes", false).unwrap();
     let text = String::from_utf8_lossy(&image);
     for expected in [
         "users: []",
@@ -494,7 +524,54 @@ fn the_seed_creates_no_login() {
     }
     assert!(!text.contains("serve-virtio") && !text.contains("/arx-guest.service"));
     assert!(!text.contains("ssh_authorized_keys") && !text.contains("passwd"));
-    assert!(seed::render(ID, &vec![0; 33 * 1024 * 1024]).is_err());
+    assert!(!text.contains("egress") && !text.to_lowercase().contains("proxy"));
+    assert!(seed::render(ID, &vec![0; 33 * 1024 * 1024], false).is_err());
+}
+
+#[test]
+fn only_a_vm_with_internet_is_told_about_the_proxy() {
+    let image = seed::render(ID, b"agent-bytes", true).unwrap();
+    let text = String::from_utf8_lossy(&image);
+    for expected in [
+        " /dev/virtio-ports/org.arxcovo.simple.stderr.0 /dev/virtio-ports/org.arxcovo.simple.egress.0\n",
+        "  - path: /etc/apt/apt.conf.d/99arxcovo-proxy
+    content: |
+      Acquire::http::Proxy \"http://127.0.0.1:3128\";
+      Acquire::https::Proxy \"http://127.0.0.1:3128\";
+",
+        "  - path: /etc/profile.d/arxcovo-proxy.sh
+    content: |
+      export http_proxy=http://127.0.0.1:3128
+      export https_proxy=http://127.0.0.1:3128
+      export HTTP_PROXY=http://127.0.0.1:3128
+      export HTTPS_PROXY=http://127.0.0.1:3128
+      export no_proxy=localhost,127.0.0.1
+",
+        "  - path: /etc/environment
+    append: true
+    content: |
+      http_proxy=http://127.0.0.1:3128
+",
+        "      no_proxy=localhost,127.0.0.1
+runcmd:
+",
+        "users: []",
+    ] {
+        assert!(text.contains(expected), "{expected}");
+    }
+    // Everything else is the same as without internet.
+    let plain = seed::render(ID, b"agent-bytes", false).unwrap();
+    let plain = String::from_utf8_lossy(&plain);
+    let user_data = |text: &str| {
+        let from = text.find("#cloud-config").unwrap();
+        text[from..].trim_end_matches('\0').to_owned()
+    };
+    let (online, plain) = (user_data(&text), user_data(&plain));
+    let mut kept = online.lines().peekable();
+    for line in plain.lines() {
+        let line = line.trim_end();
+        assert!(kept.any(|kept| kept.starts_with(line)), "{line}");
+    }
 }
 
 #[test]
@@ -531,6 +608,8 @@ fn removal_takes_exactly_its_own_directory() {
     let other = scratch.create([1; 16]).unwrap();
     let dir = scratch.create(ID).unwrap();
     write(&dir.join(DISK), "disk", 0o600);
+    #[cfg(unix)]
+    write(&dir.join(super::scratch::EGRESS), "", 0o600);
     assert_eq!(scratch.leftovers().unwrap().len(), 2);
     scratch.remove(ID).unwrap();
     assert!(!dir.exists() && other.join("record.json").exists());
@@ -603,8 +682,8 @@ fn removal_refuses_what_this_mode_did_not_record() {
 #[cfg(unix)]
 fn hold(held: &fs::File) {
     let lock = libc::flock {
-        l_type: libc::F_RDLCK as i16,
-        l_whence: libc::SEEK_SET as i16,
+        l_type: i16::try_from(libc::F_RDLCK).unwrap(),
+        l_whence: i16::try_from(libc::SEEK_SET).unwrap(),
         l_start: 100,
         l_len: 1,
         l_pid: 0,
@@ -692,7 +771,13 @@ fn a_start_clears_leftovers_and_takes_the_state_directory_alone() {
     let scratch = open_scratch(&setup.state()).unwrap();
     let dir = scratch.create(ID).unwrap();
     write(&dir.join(DISK), "disk", 0o600);
-    again().unwrap();
+    // A process that another test is starting right now holds a copy of the
+    // lock until it runs its own program.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(error) = again() {
+        assert!(Instant::now() < deadline, "{error:#}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(!dir.exists());
 }
 
@@ -711,6 +796,7 @@ fn tools_reach_only_simple_mode_vms() {
         (tools::CREATE, json!({"memory_mib": 8192})),
         (tools::CREATE, json!({"vcpus": 64})),
         (tools::CREATE, json!({"network": true})),
+        (tools::CREATE, json!({"internet": "yes"})),
         (
             tools::RUN,
             json!({"vm_id": "ab".repeat(16), "script": "id"}),
@@ -877,6 +963,13 @@ fn fake_qemu_process() {
         use std::os::unix::net::UnixStream;
         let [agent, stdout, stderr] =
             super::scratch::SOCKETS.map(|name| UnixStream::connect(name).unwrap());
+        // The guest's proxy, with its address left in the VM's disk.
+        if let Ok(port) = UnixStream::connect(super::scratch::EGRESS) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            fs::write(DISK, listener.local_addr().unwrap().to_string()).unwrap();
+            let reader = port.try_clone().unwrap();
+            std::thread::spawn(move || arx_guest::simple::egress::forward(&listener, reader, port));
+        }
         fake_agent((agent.try_clone().unwrap(), agent), stdout, stderr);
     }
     #[cfg(windows)]
@@ -893,6 +986,10 @@ fn running_host() -> (Setup, Arc<Host>, String) {
 }
 
 fn running(setup: Setup) -> (Setup, Arc<Host>, String) {
+    running_with(setup, Caps::DEFAULT)
+}
+
+fn running_with(setup: Setup, caps: Caps) -> (Setup, Arc<Host>, String) {
     let test = std::env::current_exe().unwrap();
     write(
         &setup.root.path().join(os::QEMU),
@@ -904,7 +1001,7 @@ fn running(setup: Setup) -> (Setup, Arc<Host>, String) {
         0o700,
     );
     let host = Host::take(&setup.state(), setup.settings(), |_| Ok(plenty())).unwrap();
-    let id = host.create(Caps::DEFAULT).unwrap().id;
+    let id = host.create(caps).unwrap().id;
     let status = host.status(Duration::from_secs(30)).unwrap();
     assert_eq!(status.state, State::Running, "{status:?}");
     (setup, host, hex::encode(id))
@@ -1027,6 +1124,98 @@ fn a_lost_agent_ends_the_command_and_the_vm() {
     assert!(matches!(end.state, State::Removed(_)) && end.log.is_some());
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(fs::read_dir(setup.state().join("vms")).unwrap().count(), 0);
+}
+
+#[test]
+fn internet_is_off_unless_asked_for() {
+    let (setup, host, vm) = running_host();
+    let status = call(&host, tools::STATUS, &json!({})).unwrap();
+    assert_eq!(status["internet"], false);
+    let dir = setup.state().join("vms").join(&vm);
+    assert!(dir.join(DISK).exists() && !dir.join("egress.sock").exists());
+    host.shutdown().unwrap();
+
+    let (setup, host) = fake_host();
+    let delete = |created: &Value| {
+        let id = json!({"vm_id": created["vm_id"]});
+        call(&host, tools::DELETE, &id).unwrap();
+    };
+    // Windows has no proxy yet. The refusal says so and starts nothing.
+    let online = call(&host, tools::CREATE, &json!({"internet": true}));
+    #[cfg(windows)]
+    {
+        let refused = online.unwrap_err();
+        assert!(refused.contains("not available on Windows"), "{refused}");
+        let status = call(&host, tools::STATUS, &json!({})).unwrap();
+        assert_eq!(status["state"], "none");
+    }
+    #[cfg(not(windows))]
+    {
+        let created = online.unwrap();
+        assert_eq!(created["internet"], true);
+        delete(&created);
+    }
+    let vms = setup.state().join("vms");
+    assert_eq!(fs::read_dir(vms).unwrap().count(), 0);
+    for args in [json!({}), json!({"internet": false})] {
+        let created = call(&host, tools::CREATE, &args).unwrap();
+        assert_eq!(created["internet"], false, "{args}");
+        delete(&created);
+    }
+}
+
+/// Through the real policy, but only to destinations it refuses, so that no
+/// test leaves this machine.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_vm_with_internet_has_a_proxy_until_it_ends() {
+    use super::scratch::EGRESS;
+    use std::net::TcpStream;
+    type End = fn(&Host, Id);
+    let delete: End = |host, id| host.delete(id).unwrap();
+    let shutdown: End = |host, _| host.shutdown().unwrap();
+    for end in [delete, shutdown] {
+        let caps = Caps {
+            internet: true,
+            ..Caps::DEFAULT
+        };
+        let (setup, host, vm) = running_with(Setup::new(), caps);
+        let status = call(&host, tools::STATUS, &json!({})).unwrap();
+        assert_eq!(status["internet"], true);
+        let dir = setup.state().join("vms").join(&vm);
+        assert!(dir.join(EGRESS).exists());
+        let proxy = fs::read_to_string(dir.join(DISK)).unwrap();
+        let connect = || {
+            let client = TcpStream::connect(&proxy).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            client
+        };
+        let mut refused = connect();
+        refused
+            .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        refused.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+
+        // Commands do not wait for connections.
+        let mut open: Vec<_> = (0..10).map(|_| connect()).collect();
+        for client in &mut open {
+            client.write_all(b"GET http://exa").unwrap();
+        }
+        let args = json!({"vm_id": vm, "script": "hello"});
+        assert_eq!(call(&host, tools::RUN, &args).unwrap()["exit_code"], 7);
+
+        let started = Instant::now();
+        end(&host, parse_id(&vm).unwrap());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(fs::read_dir(setup.state().join("vms")).unwrap().count(), 0);
+        for mut client in open {
+            assert_eq!(client.read(&mut [0]).unwrap_or(0), 0);
+        }
+    }
 }
 
 #[test]

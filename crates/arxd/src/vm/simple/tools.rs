@@ -58,6 +58,8 @@ struct Create {
     memory_mib: u32,
     #[serde(default = "default_lifetime")]
     lifetime_seconds: u32,
+    #[serde(default)]
+    internet: bool,
 }
 
 fn default_vcpus() -> u32 {
@@ -165,11 +167,12 @@ fn schema() -> [Tool; 7] {
     [
         tool(
             CREATE,
-            "Create one throwaway Ubuntu 24.04 VM without network on this machine. Returns at once; use simple_vm_status with wait_seconds until its state is running. It is removed when its lifetime ends.",
+            "Create one throwaway Ubuntu 24.04 VM on this machine. It has no network, unless internet is true. Returns at once; use simple_vm_status with wait_seconds until its state is running. It is removed when its lifetime ends.",
             json!({
                 "vcpus":{"type":"integer","minimum":Caps::MIN.vcpus,"maximum":Caps::MAX.vcpus,"default":Caps::DEFAULT.vcpus},
                 "memory_mib":{"type":"integer","minimum":Caps::MIN.memory_mib,"maximum":Caps::MAX.memory_mib,"default":Caps::DEFAULT.memory_mib},
                 "lifetime_seconds":{"type":"integer","minimum":Caps::MIN.lifetime_seconds,"maximum":Caps::MAX.lifetime_seconds,"default":Caps::DEFAULT.lifetime_seconds},
+                "internet":{"type":"boolean","default":false,"description":"true: programs in the VM can reach public internet hosts on ports 80 and 443, through an HTTP proxy that apt, curl, git, pip, npm and cargo are set up to use. This host and its local network stay out of reach. false: no connection to anything. Refused if arxd runs on Windows."},
             }),
             &[],
         ),
@@ -249,6 +252,7 @@ fn status_value(status: &Status) -> Value {
         "state":status.state.name(),
         "vcpus":status.caps.vcpus,
         "memory_mib":status.caps.memory_mib,
+        "internet":status.caps.internet,
     });
     match &status.state {
         State::Removed(reason) | State::CleanupFailed(reason) => {
@@ -327,6 +331,7 @@ pub(super) fn call(
                 vcpus: args.vcpus,
                 memory_mib: args.memory_mib,
                 lifetime_seconds: args.lifetime_seconds,
+                internet: args.internet,
             };
             host.create(caps).map(|status| status_value(&status))
         }

@@ -1,6 +1,12 @@
 //! QEMU with KVM, attached through Unix sockets in the VM's own directory.
 use super::{Ports, Tail, arguments};
-use crate::vm::simple::{Caps, config::Settings, guest::Guest, scratch::SOCKETS};
+use crate::vm::simple::{
+    Caps,
+    config::Settings,
+    egress,
+    guest::Guest,
+    scratch::{self, SOCKETS},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     io::ErrorKind,
@@ -22,6 +28,9 @@ pub(in super::super) struct Machine {
 pub(super) fn ports(_: &Path) -> Ports {
     SOCKETS.map(|socket| format!("socket,path={socket},server=off"))
 }
+
+/// The backend of the port for a VM with internet access.
+pub(super) const EGRESS: Option<&str> = Some("socket,path=egress.sock,server=off");
 
 pub(super) const ACCELERATION: [&str; 8] = [
     // The machine dies with the thread that started it, even on SIGKILL.
@@ -60,7 +69,8 @@ pub(in super::super) fn launch(
     caps: Caps,
 ) -> Result<(Machine, Guest)> {
     let listeners = SOCKETS
-        .iter()
+        .into_iter()
+        .chain(caps.internet.then_some(scratch::EGRESS))
         .map(|name| UnixListener::bind(dir.join(name)).context("cannot bind a VM socket"))
         .collect::<Result<Vec<_>>>()?;
     let mut child = Command::new(&settings.qemu)
@@ -86,7 +96,12 @@ pub(in super::super) fn launch(
         .iter()
         .map(|listener| accept(listener, &mut machine.child, deadline))
         .collect::<Result<Vec<_>>>()
-        .and_then(|streams| {
+        .and_then(|mut streams| {
+            // The proxy has its own port, so neither it nor the agent ever
+            // waits for the other.
+            if let Some(port) = streams.drain(SOCKETS.len()..).next() {
+                egress::attach(port)?;
+            }
             let [agent, stdout, stderr]: [UnixStream; 3] = streams
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("QEMU port missing"))?;

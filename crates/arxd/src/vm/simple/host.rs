@@ -184,6 +184,12 @@ pub(super) fn admit(caps: Caps, observed: HostObservation) -> Result<(), Refused
     if !caps.valid() {
         return Err("vcpus, memory_mib or lifetime_seconds is outside the limits".into());
     }
+    if caps.internet && !launcher::INTERNET {
+        return Err(
+            "internet access for a VM is not available on Windows yet; create it without internet"
+                .into(),
+        );
+    }
     let resources = Resources {
         vcpus: caps.vcpus,
         guest_ram: u64::from(caps.memory_mib) * MIB,
@@ -332,7 +338,7 @@ impl Host {
         let started = Instant::now();
         let dir = self.scratch.create(vm.id)?;
         let agent = read_bounded(&self.settings.guest_agent, MAX_AGENT)?;
-        new_file(&dir, SEED, &seed::render(vm.id, &agent)?)?;
+        new_file(&dir, SEED, &seed::render(vm.id, &agent, vm.caps.internet)?)?;
         new_file(
             &dir,
             VARS,
