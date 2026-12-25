@@ -1,3 +1,81 @@
+## Docs Batch 86 — main `700e06df8` (2026-12-25)
+
+### Current priority: a real throwaway VM first (owner, 2026-12-25)
+
+**Dylan decided on 2026-12-25: first a real, simple throwaway VM, then safety.** In the owner's words: "let get the vm running first and then make it safe". The decision, the plan and the holds below are recorded as a coordinator statement.
+
+- **Goal:** Dylan creates a VM from Claude Code on their own hardware, runs something in it and deletes it.
+- **Route:** a separate foreground mode on Linux with KVM, off by default. It runs as the normal login, with no root and no service.
+- **Limits on the work:** at most three agents, one short ADR and one review. The review covers only host damage, data loss or exposure, and open network.
+- **What is missing today:** see [ROADMAP](ROADMAP.md#gaps-before-a-first-real-vm). The new mode is not built yet, and everything about it is **unverified on real hardware**.
+
+**On hold:**
+
+- the strict Sentinel session. Its cards passed both final reviews. None has been issued, and the session texts are not audited
+- further audits of the strict cards
+- the DNS trials and [#1136](https://github.com/Dytschgo/arxcovo/pull/1136)
+- [#1117](https://github.com/Dytschgo/arxcovo/pull/1117)
+- Ratchet
+
+### State of the strict Step 6 route (on hold)
+
+**Step 5 is signed for the frozen build `aa3f69eba`. The cards for a smaller first Sentinel session passed their final reviews (coordinator statement; the cards are private). None of these cards has run: they are unverified on real hardware.** The last merged PR is [#1137](https://github.com/Dytschgo/arxcovo/pull/1137), `700e06df8c6fc29c78e55b41a382a596139b5ff4`. `HEAD:crates` on `main` is `62543ac1da16fea7e501575deebd91c27331debc`. It differs from the freeze commit by test code only, and the freeze commit stays in force. `main` CI [51693149242](https://github.com/Dytschgo/arxcovo/actions/runs/51693149242), Ratchet [51693149175](https://github.com/Dytschgo/arxcovo/actions/runs/51693149175) and the advisory macOS run [51693149249](https://github.com/Dytschgo/arxcovo/actions/runs/51693149249) are green.
+
+### Owner decisions (Dylan, 2026-12-23 to 2026-12-24)
+
+Relayed by the coordinator (coordinator statement). None of them approves a card.
+
+- **Build:** `aa3f69eba` is the new frozen build. Step 5 is signed, with three frozen-file changes accepted after the fact ([record](step5-record-aa3f69eba.md#owner-confirmation-of-frozen-file-changes)).
+- **Smaller first session:** install and closed-state test only. No VM starts. It takes three typed approvals, four with a restart. [ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one) counts only the grants: two, or three with a restart.
+- **Existing passwordless desktop rules** stay, while the login cannot write their files ([exception](adr/0093-sentinel-scoped-passwordless-sudo.md#exception-passwordless-rules-the-host-already-has)).
+- **Codex** is used only to execute approved root cards.
+- **Undo:** one [combined undo card](adr/0088-homelab-agent-sudo-via-secret-cards.md#amendment-2026-12-24-one-combined-undo-card). [ADR 0101](adr/0101-limited-root-service-handshake.md#matched-generation-upgrade-and-release-pins-2026-12-14) has the matching exception for a generation that was never started.
+- **Final card review:** Grok plus a fresh Claude Opus 5.6, instead of waiting for Neon.
+- **Routing:** new delegates use Claude Opus 5.6. Where another model family is needed, use Grok or Neon.
+
+### Merged
+
+Builders are taken from the commit trailers, reviews from the `agent-review` status.
+
+| PR | Merge | Content | Builder | Review |
+| --- | --- | --- | --- | --- |
+| [#1122](https://github.com/Dytschgo/arxcovo/pull/1122) | `5ad75cefb` | DNS fence test: pins SDL3 so QEMU starts, and creates `/dev/null` so the guest sends its queries | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1123](https://github.com/Dytschgo/arxcovo/pull/1123) | `d300e2314` | Step 5 record for `aa3f69eba`, with the owner's confirmation of three frozen-file changes | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1124](https://github.com/Dytschgo/arxcovo/pull/1124) | `d9dc8103f` | Tests for open Step 5 safety gaps that hosted Ubuntu can run | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1125](https://github.com/Dytschgo/arxcovo/pull/1125) | `77ca27777` | Session 2 runner: several grants (`G1`, `G2`) instead of one | Claude Opus 5.5 | Neon security review and Claude Opus code review: PASS |
+| [#1126](https://github.com/Dytschgo/arxcovo/pull/1126) | `eaeb7ddf4` | Tests that join the authenticated qualify to the storage probe | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1127](https://github.com/Dytschgo/arxcovo/pull/1127) | `ea065f2dd` | Tests for isolation, reconciliation, later fragments and failed inverse writes | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1128](https://github.com/Dytschgo/arxcovo/pull/1128) | `9d8ce8c43` | ADR 0088, 0093 and 0100 and the runbook: the rule for `G1` and `G2` | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1129](https://github.com/Dytschgo/arxcovo/pull/1129) | `8a05afff8` | Dispatch-only trial of the DNS fence test's `pktmon` steps | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1130](https://github.com/Dytschgo/arxcovo/pull/1130) | `8175851fb` | Session 2 runner: closes the review notes on #1125 | Claude Opus 5.5 | Gemini `gemini-4-neon`: PASS |
+| [#1131](https://github.com/Dytschgo/arxcovo/pull/1131) | `9d701f643` | Session 2 plans can name the host's known sudo rules; ADR 0093 exception | Claude Opus 5.5 | Gemini `gemini-4-neon`: PASS |
+| [#1132](https://github.com/Dytschgo/arxcovo/pull/1132) | `666fa1adb` | `pktmon` trial: the guard reads the real Windows environment; new guard job | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1133](https://github.com/Dytschgo/arxcovo/pull/1133) | `48532fcb3` | DNS fence test: removes avoidable failures; adds a guest boot check | Claude Opus 5.6 | Gemini `gemini-4-neon`: PASS |
+| [#1134](https://github.com/Dytschgo/arxcovo/pull/1134) | `d86190e2a` | ADR 0088, 0093 and 0101 and the runbook: one combined undo card | Claude Opus 5.6 | Neon: 4 findings, fixed; then Grok 4.7: PASS |
+| [#1135](https://github.com/Dytschgo/arxcovo/pull/1135) | `428af7ace` | Test fixture: removes a lock order that could hang a Linux TEST test forever | Claude Opus 5.6 | Claude Opus 5.6, separate thread: PASS |
+| [#1137](https://github.com/Dytschgo/arxcovo/pull/1137) | `700e06df8` | The exact end of the combined undo card's limit | Claude Opus 5.6; last wording fix: coordinator | Grok 4.7: PASS on the final head |
+
+**Open:** [#1136](https://github.com/Dytschgo/arxcovo/pull/1136), an unreviewed draft. It checks whether the hosted runner's DNS server answers a client that has closed its sending side.
+
+### Card reviews (coordinator statement)
+
+- The audit found one blocker: an early change by the stage installer was not recognised. It is fixed and was audited again.
+- The final reviews by Grok 4.7 and a fresh Claude Opus 5.6 both passed without a blocker. Their notes for the next card version are in [ROADMAP](ROADMAP.md#next-step-6-card-version).
+- The copy for outside reviewers was redacted and checked for private data. An earlier copy sent to Neon showed a private folder name in a path, but no credential. That was fixed before the copy went to Grok.
+
+### Windows DNS fence experiment
+
+- **The real run [51619518899](https://github.com/Dytschgo/arxcovo/actions/runs/51619518899) on `48532fcb3` was INCONCLUSIVE. That is not a pass.** It stopped after 4 of 21 boots, before any DNS change. In the two control boots without a fence, all 6 UDP queries were answered, but only 1 of 6 TCP queries.
+- **Cause, by the evidence so far:** the guest's `nc` closes its sending side right after the query, and the runner's DNS server then drops the connection. #1136 showed this server behaviour in two runs. The guest itself was not run again.
+- The one further run the owner approved after the first is used up. Another run needs a new owner decision.
+- The guest boot check [51618945186](https://github.com/Dytschgo/arxcovo/actions/runs/51618945186) and the `pktmon` trial [51607077135](https://github.com/Dytschgo/arxcovo/actions/runs/51607077135) succeeded. An earlier trial, [51601429993](https://github.com/Dytschgo/arxcovo/actions/runs/51601429993), refused before it started anything; #1132 fixed that.
+- Further DNS trials are on hold.
+
+### Blockers and next steps
+
+- **Next:** the short ADR and the foreground mode for the first real VM.
+- **When the strict route resumes:** audit the session texts first. Each approval is Dylan's own. Before the full test, settle the open question about closing the launch slot ([ROADMAP](ROADMAP.md#to-settle-before-the-full-step-6-test)).
+
 ## Docs Batch 85 — main `76b0464fb` (2026-12-24)
 
 **The Step 6 build is frozen again, and its four planned hosted runs passed. Step 5 is unsigned: the guest trace did not pass, and the frozen-file confirmation in [ADR 0101](adr/0101-limited-root-service-handshake.md) is pending. `S6-04` stays on hold.** The freeze commit is `aa3f69ebaa19139bed0c127d379b6861a4f2d732`, with `HEAD:crates` `a2dadf8efd3072f38a513b4f8ef1b8dcd3d0b136`. The last merged PR is [#1116](https://github.com/Dytschgo/arxcovo/pull/1116), `76b0464fbd72b2cef7c85fd89e4dc2ba8cadbc13`. It changes `HEAD:crates` on `main` to `9e639da1212476b9ae706f2cc00915a38bc19998`, by test code in `vm/qemu_args.rs` only; the freeze commit stays in force. `main` CI [51501827740](https://github.com/Dytschgo/arxcovo/actions/runs/51501827740) and Ratchet [51501827730](https://github.com/Dytschgo/arxcovo/actions/runs/51501827730) are green. The advisory macOS run `51501827758` is red because its Rust job was cancelled.

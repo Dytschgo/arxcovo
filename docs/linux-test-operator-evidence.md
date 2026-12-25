@@ -11,15 +11,20 @@ as `unknown`. Only a pass satisfies a required check.
 
 Gate status in this section is as of `main` at `cb138b26b`. It is a snapshot, so
 re-check it at the commit under review. Everything marked merged below ran only in
-hosted CI or in-process fixtures.
+hosted CI or in-process fixtures. Passages marked *2026-12-24* were corrected against
+the frozen build `aa3f69eba` and its
+[Step 5 record](step5-record-aa3f69eba.md).
 
 - **Service state.** The D2-2 `arxd` unit pair, the hardening drop-in and the
   static `arx-lookup` unit are packaged in `packaging/linux` on `main`, and the
   D2-2 candidate has not been deployed to Sentinel; current installed state on
   Sentinel stays `unknown` pending an authorized receipt (an earlier preflight
   recorded a resident, enabled `arxd` unit). The ordinary service can report
-  readiness with TEST closed. `require_actor_launch()` and `PUBLICATION_CLOSED`
-  are still closed, so the production `TEST` launch gate stays closed.
+  readiness with TEST closed. *2026-12-24:* the launch
+  and publication gate is now built
+  ([#1015](https://github.com/Dytschgo/arxcovo/pull/1015),
+  [#1016](https://github.com/Dytschgo/arxcovo/pull/1016)). Publication opens only after
+  the installed shipping record verifies. No record is installed, so TEST stays closed.
 - **Proofs 1–3 and D2-2/D2-3 qualification.** D2-3 passed all 7 items on one
   frozen commit, `a4cc2b8ca`
   ([Batch 71](PROGRESS.md#docs-batch-71--main-a4cc2b8ca-2026-12-15),
@@ -49,25 +54,21 @@ hosted CI or in-process fixtures.
   path) in [#1012](https://github.com/Dytschgo/arxcovo/pull/1012). All three
   ran in hosted `ubuntu-latest` CI only: #1010 ran 4,556 passed / 47 skipped,
   #1011 ran 4,565 passed / 47 skipped, and #1012 ran 4,568 passed / 47 skipped.
-- **Step 6 external root resource provisioner contract (from #1011).** The root
-  resource provisioner sits outside this repository (no `ResourceCommand`
-  variant has an in-repo server; the in-repo manager handles `BindClone` at
-  `helper/responder.rs:261-293`). Alongside baseline provisioning, the external
-  provisioner must implement the three new commands (`BoundObserver`,
-  `RetireAdmission` and `CloneMedia`, `helper/resource.rs:76-102,145-188`),
-  supply the bound observer grant with `setup` (which the observer consumes at
-  `helper/stock/observer.rs:33-44,118-119`), and supply the sealed seed, VARS
-  and linked disk. Without baseline provisioning, manager startup
-  (`responder.rs:165-169`) and admission provisioning (`responder.rs:563-571`)
-  refuse before Tx 1 with no Tx 1 charge. With an otherwise functional
-  provisioner missing the new commands, a production create fails closed after
-  Tx 1: missing `BoundObserver` `setup` or `RetireAdmission` fails during the
-  manager's `BindClone` request, while missing only `CloneMedia` fails at the
-  subsequent media request (`session/create.rs:168-180`). The seed pin is bound
-  only by size (≤ 64 MiB), seals and content digest, so trust rests on the
-  provisioner. The frozen `packaging/linux/test-private` documents do not
-  describe these commands yet. Keep this as a Step 6 deployment note. It grants
-  no authority to run anything on Sentinel.
+- **Root resource provisioner (contract from #1011).** *2026-12-24:* the provisioner is
+  now in this repository
+  ([#1031](https://github.com/Dytschgo/arxcovo/pull/1031),
+  `custody/helper/provision/resources.rs`). It serves the baseline commands and
+  `BoundObserver`, `RetireAdmission` and `CloneMedia` (`:395-441`), and supplies the
+  sealed seed, VARS and linked disk (`:203-234`). Card
+  [`S6-07`](sentinel-step6-runbook.md#s6-07--private-producers-and-units) installs it.
+  Without a working provisioner, manager startup and admission provisioning refuse
+  before Tx 1, with no Tx 1 charge. If `BoundObserver`, `RetireAdmission` or
+  `CloneMedia` fails, a production create fails closed after Tx 1. The seed pin is
+  bound only by size (≤ 64 MiB), seals and content digest, so trust rests on the
+  provisioner. The `packaging/linux/test-private` documents do not describe these
+  commands. Its tests ran only in hosted CI, so it stays
+  **unverified on real hardware**. This note grants no authority to run anything on
+  Sentinel.
 - **A post-Tx 1 failure fences the writer permanently.** After Tx 1 commits,
   any failure (bind, stage, timeout or a failed Tx 2 recheck) leaves the clone
   `preparing` and `recovering`, and keeps the claim, the held generation and
@@ -76,29 +77,28 @@ hosted CI or in-process fixtures.
   recovery needs a daemon restart (the ADR "Fence the session" rule). Use the
   [writer recovery tables](#when-to-stop-or-retain-a-charge) below for
   the charge.
-- **Still open before Step 6.** Step 5 is the
-  [whole-path review checklist](linux-test-step5-checklist.md) and is not ready
-  to open. One code gate remains
-  ([the only open pre-Step-5 code gate](linux-test-step5-checklist.md#the-only-open-pre-step-5-code-gate)):
-  the D2-2 launch in place of `require_actor_launch()` with `registered_pair()`,
-  the B2 readiness join `join_issuer_ready()`, and the deployment-side shipping
-  credential-history pin verifier in place of unconditional `PUBLICATION_CLOSED`
-  (owner decision 2026-12-16, Option 2: keep the check; wire the verifier and
-  launch/join in Step 5, and produce the shipping trace on Sentinel under Path A
-  in Step 6 before TEST opens). Step 5 then re-assesses the 3c-1 findings
-  [A1, A2 and B1](linux-test-step5-checklist.md#3-mandatory-re-assessment-step-3c-1-fix-8-a1-a2-and-b1)
-  (B1 is the fix 8 item, not the actor attestor; the tests exist, the
-  disposition stays with Step 5). Step 6 carries the v5 package, the
-  Path A hold (`systemd`, `systemd-libs`, `filesystem`), the Sentinel shipping
-  trace before TEST opens, and `LH-07`/`LH-08`.
-  A Step 5 pass leaves every installed Linux host, KVM, Sentinel, LH-07 and
-  LH-08 path **unverified on real hardware**.
+- **Step 5 is signed; Step 6 is open** (*2026-12-24*). The
+  [Step 5 record](step5-record-aa3f69eba.md) passes the frozen build `aa3f69eba`. It
+  closes the last code gate (the D2-2 launch, the B2 readiness join and the
+  shipping-record verifier in place of an unconditional `PUBLICATION_CLOSED`) and
+  records the 3c-1 findings
+  [A1, A2 and B1](step5-record-aa3f69eba.md#a1-a2-and-b1) as fixed in
+  [#1101](https://github.com/Dytschgo/arxcovo/pull/1101) (B1 is the fix 8 item, not
+  the actor attestor). The guest trace passed, and the record takes that result over
+  from the coordinator. The shipping record is not installed. The next
+  strict Sentinel session is on hold since 2026-12-25. It would install the build
+  (`S6-04`) and test the closed state only, with the grants `G1` and `G2` ([ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md#amendment-2026-12-24-several-grants-instead-of-one)).
+  Installing the shipping record, opening TEST, `LH-07` and `LH-08` come later and need
+  their own decisions. The Step 5 pass leaves every installed Linux host, KVM, Sentinel,
+  LH-07 and LH-08 path **unverified on real hardware**.
 - **Stock storage producers landed in #1008 and are unexercised on hardware.**
   `HostStorageProducers::stock()` and `stock_writer()` now attempt stock
   producer construction and can still return `None`: `stock()` supplies manager
   roles, the stock allocator issuer and trim policy, `stock_writer()` supplies
   the allocator issuer, and the separate confined observer serves group quota
-  (`provisioning.rs` is the approved blob `d4b1fbe3`). Their executed tests ran
+  (`provisioning.rs` was the approved blob `d4b1fbe3` at #1008; *2026-12-24:*
+  [#1047](https://github.com/Dytschgo/arxcovo/pull/1047) changed it later, and the owner
+  confirmed that change). Their executed tests ran
   only in hosted `ubuntu-latest` CI: 4,553 passed, 47 skipped (the new
   `#[ignore]` real sysfs bind-mount test was skipped and gets no execution
   credit). Keep hosted results and
