@@ -32,3 +32,7 @@ jobs:
         if: success() || failure()
         timeout-minutes: 2
         run: python -I -B tools/fence-test/runner_facts.py
+      - name: Ask the runner's DNS server over TCP with the sending side open and closed (only printed)
+        if: success() || failure()
+        timeout-minutes: 2
+        run: python -I -B tools/fence-test/half_close.py
