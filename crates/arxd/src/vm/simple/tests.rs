@@ -1,17 +1,27 @@
 use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256, STDERR_PORT, STDOUT_PORT, config,
     config::Settings,
-    guest::{Command, Finished, Guest, TAIL},
+    guest::{Command, Finished, Guest, Receipt, TAIL},
     host::{DISK_BYTES, GIB, Host, State, Status, admit, policy, verify_image},
     launcher,
     scratch::{DISK, Scratch, empty_overlay, parse_id},
     seed, tools,
+    transfer::{TransferDir, parts},
 };
 use crate::vm::{Capacity, HostObservation, Id};
+use arx_guest::{
+    ScriptOutcome, read_frame,
+    simple::{
+        Chunk, Digest, Get, MAX_TRANSFER_BYTES, Put, SimpleRequest, SimpleResponse, SimpleScript,
+        Supervisor, files,
+    },
+    write_frame,
+};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::{
         fs::{PermissionsExt, symlink},
         net::UnixStream,
@@ -72,6 +82,18 @@ impl Setup {
 
     fn state(&self) -> PathBuf {
         self.root.path().canonicalize().unwrap().join("state")
+    }
+
+    /// Switch file transfer on, with a fresh directory.
+    fn with_transfer(mut self) -> Self {
+        fs::create_dir(self.files()).unwrap();
+        fs::set_permissions(self.files(), fs::Permissions::from_mode(0o700)).unwrap();
+        self.value["simple_vm_mode"]["transfer_dir"] = json!(self.files());
+        self
+    }
+
+    fn files(&self) -> PathBuf {
+        self.state().with_file_name("files")
     }
 
     fn refused(&self) -> String {
@@ -555,9 +577,16 @@ fn command(script: &str, timeout_s: u32) -> Command {
     }
 }
 
-/// The guest side of the three ports, with a few fixed scripts.
-fn fake_agent(agent: UnixStream, mut stdout: UnixStream, mut stderr: UnixStream) {
-    let _ = arx_guest::simple::serve(agent.try_clone().unwrap(), agent, |request| {
+/// The guest side of the three ports, with a few fixed scripts and files.
+/// Other transfers use this machine's own files.
+struct FakeGuest {
+    stdout: UnixStream,
+    stderr: UnixStream,
+}
+
+impl Supervisor for FakeGuest {
+    fn run(&mut self, request: SimpleScript<'_>) -> std::io::Result<ScriptOutcome> {
+        let Self { stdout, stderr } = self;
         match request.script {
             "flood" => {
                 stdout.write_all(&vec![b'x'; 3 * TAIL])?;
@@ -578,8 +607,32 @@ fn fake_agent(agent: UnixStream, mut stdout: UnixStream, mut stderr: UnixStream)
                 stderr.write_all(b"\x1b[31merr\xff\r\n")?;
             }
         }
-        Ok(arx_guest::ScriptOutcome::Exited { exit_code: 7 })
-    });
+        Ok(ScriptOutcome::Exited { exit_code: 7 })
+    }
+
+    fn put(&mut self, put: &Put, content: &mut dyn Read) -> Result<(), String> {
+        if put.path == "/denied" {
+            return Err("Permission denied\x1b[31m".into());
+        }
+        files::receive(put, content)
+    }
+
+    fn get(&mut self, get: &Get, content: &mut dyn Write) -> Result<(), String> {
+        match get.path.as_str() {
+            "/hang" => {
+                content.write_all(b"before").unwrap();
+                std::thread::sleep(Duration::from_secs(600));
+            }
+            "/endless" => while content.write_all(&[0; 16 * 1024]).is_ok() {},
+            _ => return files::send(get, content),
+        }
+        Ok(())
+    }
+}
+
+fn fake_agent(agent: UnixStream, stdout: UnixStream, stderr: UnixStream) {
+    let mut guest = FakeGuest { stdout, stderr };
+    let _ = arx_guest::simple::serve(agent.try_clone().unwrap(), agent, &mut guest);
 }
 
 #[test]
@@ -636,7 +689,10 @@ fn fake_qemu_process() {
 
 /// A host whose VM runs, with an agent but without a real machine.
 fn running_host() -> (Setup, Arc<Host>, String) {
-    let setup = Setup::new();
+    running(Setup::new())
+}
+
+fn running(setup: Setup) -> (Setup, Arc<Host>, String) {
     let test = std::env::current_exe().unwrap();
     write(
         &setup.root.path().join("qemu"),
@@ -770,4 +826,535 @@ fn a_lost_agent_ends_the_command_and_the_vm() {
     assert!(matches!(end.state, State::Removed(_)) && end.log.is_some());
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(fs::read_dir(setup.state().join("vms")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_transfer_directory_is_private_and_apart_from_everything_else() {
+    if crate::unix_ffi::effective_uid() == 0 {
+        return;
+    }
+    let setup = Setup::new().with_transfer();
+    let loaded = config::load(&setup.file()).unwrap();
+    assert_eq!(loaded.settings.transfer_dir, Some(setup.files()));
+    // Without the key, everything else still loads.
+    let loaded = config::load(&Setup::new().file()).unwrap();
+    assert_eq!(loaded.settings.transfer_dir, None);
+
+    let refused = |edit: &dyn Fn(&mut Setup) -> PathBuf, reason: &str| {
+        let mut setup = Setup::new().with_transfer();
+        let dir = edit(&mut setup);
+        setup.value["simple_vm_mode"]["transfer_dir"] = json!(dir);
+        let error = setup.refused();
+        assert!(error.contains(reason), "{error}");
+    };
+    let private = |path: PathBuf| {
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    refused(&|s| s.state(), "overlaps state_dir");
+    refused(&|s| private(s.state().join("in")), "overlaps state_dir");
+    refused(
+        &|s| s.state().parent().unwrap().to_owned(),
+        "overlaps state_dir",
+    );
+    refused(
+        &|s| {
+            let state = private(s.files().join("state"));
+            s.value["state_dir"] = json!(state);
+            s.files()
+        },
+        "overlaps state_dir",
+    );
+    refused(&|_| "/".into(), "transfer_dir");
+    refused(&|_| "files".into(), "transfer_dir refused");
+    refused(&|s| s.files().join("../files"), "transfer_dir refused");
+    refused(&|s| s.files().join("missing"), "transfer_dir refused");
+    refused(
+        &|s| {
+            let link = s.files().with_file_name("link");
+            symlink(s.files(), &link).unwrap();
+            link
+        },
+        "transfer_dir refused",
+    );
+    refused(
+        &|s| {
+            write(&s.files().join("plain"), "", 0o600);
+            s.files().join("plain")
+        },
+        "transfer_dir refused",
+    );
+    refused(
+        &|s| {
+            fs::set_permissions(s.files(), fs::Permissions::from_mode(0o750)).unwrap();
+            s.files()
+        },
+        "transfer_dir refused",
+    );
+    // An agent could otherwise replace the program that arxd starts.
+    refused(
+        &|s| {
+            write(&s.files().join("qemu"), "", 0o700);
+            s.value["simple_vm_mode"]["qemu"] = json!(s.files().join("qemu"));
+            s.files()
+        },
+        "which arxd uses",
+    );
+}
+
+fn transfer_dir() -> (tempfile::TempDir, TransferDir) {
+    let root = private_dir();
+    let dir = root.path().join("files");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    write(&root.path().join("outside"), "outside", 0o600);
+    let transfer = TransferDir::open(&dir).unwrap();
+    (root, transfer)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn host_paths_never_leave_the_transfer_directory() {
+    let (root, transfer) = transfer_dir();
+    let dir = root.path().join("files");
+    let absolute = root.path().join("outside").to_str().unwrap().to_owned();
+    for bad in [
+        "",
+        "/",
+        ".",
+        "..",
+        "../outside",
+        "a/../../outside",
+        "a/..",
+        "./a",
+        "a//b",
+        "a/",
+        "a\\b",
+        "a\0b",
+        "a\nb",
+        &"a/".repeat(600),
+        &absolute,
+    ] {
+        assert!(parts(bad).is_err(), "{bad:?}");
+        assert!(transfer.source(bad).is_err(), "{bad:?}");
+        assert!(transfer.destination(bad, true).is_err(), "{bad:?}");
+    }
+    assert!(names(&dir).is_empty());
+
+    symlink(root.path().join("outside"), dir.join("file")).unwrap();
+    symlink(root.path(), dir.join("dir")).unwrap();
+    symlink("nowhere", dir.join("dangling")).unwrap();
+    for link in ["file", "dir", "dangling", "dir/outside", "dir/new"] {
+        assert!(transfer.source(link).is_err(), "{link}");
+        for overwrite in [false, true] {
+            let Err(refused) = transfer.destination(link, overwrite) else {
+                panic!("{link}");
+            };
+            assert!(!refused.0.contains(root.path().to_str().unwrap()));
+        }
+    }
+    assert_eq!(fs::read(root.path().join("outside")).unwrap(), b"outside");
+    assert_eq!(names(root.path()), ["files", "outside"]);
+    assert_eq!(names(&dir), ["dangling", "dir", "file"]);
+
+    // A link in place of the directory itself is no way in either.
+    symlink(&dir, root.path().join("link")).unwrap();
+    assert!(TransferDir::open(&root.path().join("link")).is_err());
+}
+
+#[test]
+fn only_regular_host_files_within_the_limit_go_in() {
+    let (root, transfer) = transfer_dir();
+    let dir = root.path().join("files");
+    fs::create_dir(dir.join("sub")).unwrap();
+    write(&dir.join("sub/f"), "four", 0o600);
+    assert_eq!(transfer.source("sub/f").unwrap().1, 4);
+    let _socket = std::os::unix::net::UnixListener::bind(dir.join("socket")).unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(dir.join("fifo"))
+        .status()
+        .unwrap();
+    assert!(fifo.success());
+    for bad in ["sub", "socket", "fifo", "missing", "sub/f/x"] {
+        assert!(transfer.source(bad).is_err(), "{bad}");
+    }
+    let large = fs::File::create(dir.join("large")).unwrap();
+    large.set_len(MAX_TRANSFER_BYTES).unwrap();
+    assert_eq!(transfer.source("large").unwrap().1, MAX_TRANSFER_BYTES);
+    large.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
+    let refused = transfer.source("large").unwrap_err();
+    assert!(refused.0.contains("larger than 64 MiB"), "{refused:?}");
+}
+
+#[test]
+fn a_destination_appears_whole_or_not_at_all() {
+    let (root, transfer) = transfer_dir();
+    let dir = root.path().join("files");
+    let begin = |path: &str, overwrite| {
+        let destination = transfer.destination(path, overwrite)?;
+        (&destination.file).write_all(b"new").unwrap();
+        Ok::<_, super::host::Refused>(destination)
+    };
+    // Given up: neither the file nor the directories made for it stay.
+    fs::create_dir(dir.join("kept")).unwrap();
+    drop(begin("kept/a/b/f", false).unwrap());
+    assert!(names(&dir.join("kept")).is_empty());
+
+    begin("kept/a/b/f", false).unwrap().place().unwrap();
+    assert_eq!(names(&dir.join("kept/a/b")), ["f"]);
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        (mode(dir.join("kept/a")), mode(dir.join("kept/a/b/f"))),
+        (0o700, 0o600)
+    );
+
+    write(&dir.join("old"), "old", 0o600);
+    assert!(
+        begin("old", false)
+            .err()
+            .unwrap()
+            .0
+            .contains("already exists")
+    );
+    begin("old", true).unwrap().place().unwrap();
+    assert_eq!(fs::read(dir.join("old")).unwrap(), b"new");
+
+    // What appears during the transfer is judged again at its end.
+    let late = begin("late", false).unwrap();
+    write(&dir.join("late"), "mine", 0o600);
+    assert!(late.place().is_err());
+    assert_eq!(fs::read(dir.join("late")).unwrap(), b"mine");
+    let late = begin("later", true).unwrap();
+    symlink(root.path().join("outside"), dir.join("later")).unwrap();
+    assert!(late.place().is_err());
+    assert_eq!(fs::read(root.path().join("outside")).unwrap(), b"outside");
+
+    // Neither a directory nor a link is replaced, even on request.
+    for name in ["kept", "later"] {
+        for overwrite in [false, true] {
+            assert!(begin(name, overwrite).is_err(), "{name}");
+        }
+    }
+    assert_eq!(names(&dir), ["kept", "late", "later", "old"]);
+}
+
+fn ok_sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// The guest side of the fake is this machine, below a directory of its own.
+fn with_files() -> (Setup, Arc<Host>, String, tempfile::TempDir) {
+    let (setup, host, vm) = running(Setup::new().with_transfer());
+    (setup, host, vm, private_dir())
+}
+
+#[test]
+fn a_file_goes_in_and_comes_back_out() {
+    let (setup, host, vm, guest) = with_files();
+    let files = setup.files();
+    let bytes: Vec<u8> = (0..500_000_u32).flat_map(u32::to_le_bytes).collect();
+    write(&files.join("in.bin"), &bytes, 0o600);
+    let there = guest.path().join("there").to_str().unwrap().to_owned();
+    let args = json!({"vm_id": vm, "host_path": "in.bin", "guest_path": there, "mode": 0o755});
+    assert_eq!(
+        call(&host, tools::COPY_IN, &args).unwrap(),
+        json!({"bytes": bytes.len(), "sha256": ok_sha(&bytes), "guest_path": there})
+    );
+    assert!(fs::read(&there).unwrap() == bytes);
+    assert_eq!(
+        fs::metadata(&there).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    let mut args = json!({"vm_id": vm, "guest_path": there, "host_path": "out/sub/back.bin"});
+    let expected =
+        json!({"bytes": bytes.len(), "sha256": ok_sha(&bytes), "host_path": "out/sub/back.bin"});
+    assert_eq!(call(&host, tools::COPY_OUT, &args).unwrap(), expected);
+    assert!(fs::read(files.join("out/sub/back.bin")).unwrap() == bytes);
+
+    fs::write(&there, "short").unwrap();
+    let refused = call(&host, tools::COPY_OUT, &args).unwrap_err();
+    assert!(refused.contains("already exists"), "{refused}");
+    assert!(fs::read(files.join("out/sub/back.bin")).unwrap() == bytes);
+    args["overwrite"] = true.into();
+    call(&host, tools::COPY_OUT, &args).unwrap();
+    assert_eq!(fs::read(files.join("out/sub/back.bin")).unwrap(), b"short");
+    assert_eq!(names(&files.join("out/sub")), ["back.bin"]);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_refused_transfer_leaves_the_vm_running() {
+    let (setup, host, vm, guest) = with_files();
+    let files = setup.files();
+    write(&files.join("f"), "file", 0o600);
+    write(&setup.state().with_file_name("outside"), "secret", 0o600);
+    symlink(setup.state().with_file_name("outside"), files.join("link")).unwrap();
+    let large = fs::File::create(files.join("large")).unwrap();
+    large.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
+    let large = fs::File::create(guest.path().join("large")).unwrap();
+    large.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
+    let at = |name: &str| guest.path().join(name).to_str().unwrap().to_owned();
+    let copy = |tool: &str, host_path: &str, guest_path: &str, more: Value| {
+        let mut args = json!({"vm_id": vm, "host_path": host_path, "guest_path": guest_path});
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let refused = call(&host, tool, &args).unwrap_err();
+        // No reply names a directory of the host.
+        assert!(!refused.contains(setup.root.path().to_str().unwrap()));
+        refused
+    };
+    let none = || json!({});
+    for (host_path, guest_path, more, reason) in [
+        ("../outside", at("x"), none(), "plain relative path"),
+        ("/etc/passwd", at("x"), none(), "plain relative path"),
+        ("link", at("x"), none(), "symbolic link"),
+        ("missing", at("x"), none(), "does not exist"),
+        ("large", at("x"), none(), "larger than 64 MiB"),
+        ("f", "x".into(), none(), "absolute path"),
+        ("f", "/tmp/../x".into(), none(), "absolute path"),
+        ("f", at("x"), json!({"mode": 0o1000}), "mode"),
+        ("f", at("x"), json!({"mode": -1}), "invalid arguments"),
+        ("f", at("x"), json!({"owner": "me"}), "invalid arguments"),
+        ("f", at("no/such/x"), none(), "guest refused: cannot create"),
+        // What the guest says is text for a terminal and nothing more.
+        ("f", "/denied".into(), none(), "Permission denied\u{fffd}["),
+    ] {
+        let refused = copy(tools::COPY_IN, host_path, &guest_path, more);
+        assert!(refused.contains(reason), "{host_path}: {refused}");
+    }
+    for (host_path, guest_path, reason) in [
+        ("../out", at("large"), "plain relative path"),
+        ("link", at("large"), "not a regular file"),
+        ("link/x", at("large"), "symbolic link"),
+        ("out/large", at("large"), "larger than the limit"),
+        ("out/dir", at(""), "absolute path"),
+        ("out/dir", guest.path().to_str().unwrap().into(), "regular"),
+        ("out/zero", "/dev/zero".into(), "not a regular file"),
+        ("out/none", at("missing"), "No such file"),
+    ] {
+        let overwrite = json!({"overwrite": true});
+        let refused = copy(tools::COPY_OUT, host_path, &guest_path, overwrite);
+        assert!(refused.contains(reason), "{host_path}: {refused}");
+    }
+    // Nothing was left on either side, and the connection still works.
+    assert_eq!(names(&files), ["f", "large", "link"]);
+    assert_eq!(names(guest.path()), ["large"]);
+    let args = json!({"vm_id": vm, "script": "id"});
+    assert_eq!(call(&host, tools::RUN, &args).unwrap()["status"], "exited");
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn transfers_need_the_setting_and_free_disk() {
+    let ask = |host: &Arc<Host>, vm: &str, tool: &str| {
+        let args = json!({"vm_id": vm, "host_path": "f", "guest_path": "/dev/null"});
+        call(host, tool, &args).unwrap_err()
+    };
+    let (_setup, host, vm) = running_host();
+    for tool in [tools::COPY_IN, tools::COPY_OUT] {
+        assert_eq!(
+            ask(&host, &vm, tool),
+            "file transfer is not enabled in server configuration"
+        );
+    }
+    host.shutdown().unwrap();
+
+    let setup = Setup::new().with_transfer();
+    let floor = policy().free_floor;
+    assert_eq!(floor, 50 * GIB);
+    // `create` sees enough disk and the transfer directory does not.
+    let host = Host::take(&setup.state(), setup.settings(), |dir| {
+        let mut host = plenty();
+        let here = fs::read_link(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&dir)
+        ))?;
+        if here.ends_with("files") {
+            host.capacity = Some(Capacity {
+                free_bytes: 50 * GIB + MAX_TRANSFER_BYTES,
+                managed_bytes: 0,
+            });
+        }
+        Ok(host)
+    })
+    .unwrap();
+    let error = host.destination("a/f", false).err().unwrap().0;
+    assert!(error.contains("not enough free disk"), "{error}");
+    assert!(names(&setup.files()).is_empty());
+}
+
+#[test]
+fn commands_and_transfers_exclude_each_other() {
+    let (setup, host, vm, _guest) = with_files();
+    write(&setup.files().join("f"), "file", 0o600);
+    let copy = |tool: &str, guest_path: &str| {
+        let args = json!({"vm_id": vm, "host_path": "f", "guest_path": guest_path});
+        call(&host, tool, &args)
+    };
+    let args = json!({"vm_id": vm, "script": "slow", "wait_seconds": 0});
+    let started = call(&host, tools::RUN, &args).unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    for tool in [tools::COPY_IN, tools::COPY_OUT] {
+        let busy = copy(tool, "/x").unwrap_err();
+        assert!(busy.contains(run_id), "{busy}");
+    }
+    let args = json!({"vm_id": vm, "run_id": run_id, "wait_seconds": 30});
+    let done = call(&host, tools::RUN_STATUS, &args).unwrap();
+    assert_eq!(done["status"], "exited");
+
+    // And the other way round; the finished command's record stays readable.
+    let (other, asked) = (host.clone(), vm.clone());
+    let transfer = std::thread::spawn(move || {
+        let args = json!({"vm_id": asked, "host_path": "new/out", "guest_path": "/hang"});
+        call(&other, tools::COPY_OUT, &args)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while names(&setup.files()) != ["f", "new"] {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let script = json!({"vm_id": vm, "script": "id"});
+    for busy in [
+        call(&host, tools::RUN, &script).unwrap_err(),
+        copy(tools::COPY_IN, "/x").unwrap_err(),
+    ] {
+        assert!(busy.contains("transfer is still running"), "{busy}");
+    }
+    assert_eq!(call(&host, tools::RUN_STATUS, &args).unwrap(), done);
+
+    // Deleting the VM does not wait for it, and its host file is gone by then.
+    let started = Instant::now();
+    host.delete(parse_id(&vm).unwrap()).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(names(&setup.files()), ["f"]);
+    let lost = transfer.join().unwrap().unwrap_err();
+    assert!(lost.contains("deleted on request"), "{lost}");
+}
+
+#[test]
+fn stopping_arxd_ends_a_transfer() {
+    let (setup, host, vm, _guest) = with_files();
+    let other = host.clone();
+    let transfer = std::thread::spawn(move || {
+        let args = json!({"vm_id": vm, "host_path": "out", "guest_path": "/hang"});
+        call(&other, tools::COPY_OUT, &args)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    host.shutdown().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(names(&setup.files()).is_empty());
+    assert!(transfer.join().unwrap().is_err());
+}
+
+#[test]
+fn a_guest_that_exceeds_the_limit_loses_its_vm() {
+    let (setup, host, vm, _guest) = with_files();
+    let args = json!({"vm_id": vm, "host_path": "out", "guest_path": "/endless"});
+    let lost = call(&host, tools::COPY_OUT, &args).unwrap_err();
+    assert!(lost.contains("more than the limit"), "{lost}");
+    assert!(matches!(ended(&host).state, State::Removed(_)));
+    assert!(names(&setup.files()).is_empty());
+}
+
+/// A guest agent that answers one transfer with fixed frames.
+fn scripted(replies: impl FnOnce(u32) -> Vec<SimpleResponse> + Send + 'static) -> Guest {
+    let (host, mut agent) = UnixStream::pair().unwrap();
+    std::thread::spawn(move || {
+        let id = loop {
+            match read_frame(&mut agent).unwrap().unwrap() {
+                SimpleRequest::SimpleGet(get) => break get.id,
+                SimpleRequest::SimplePutFinish { id, .. } => break id,
+                _ => {}
+            }
+        };
+        for reply in replies(id) {
+            write_frame(&mut agent, &reply).unwrap();
+        }
+    });
+    let quiet = std::io::empty;
+    Guest::connect(host.try_clone().unwrap(), host, quiet(), quiet())
+}
+
+#[test]
+fn the_host_checks_size_and_digest_itself() {
+    let digest = |bytes: &[u8]| Digest(Sha256::digest(bytes).into());
+    let get = || Get {
+        id: 0,
+        path: "/f".into(),
+        max_bytes: MAX_TRANSFER_BYTES,
+        as_root: false,
+    };
+    let answer = move |bytes: u64, sha256: Digest| {
+        scripted(move |id| {
+            vec![
+                SimpleResponse::SimpleGetChunk {
+                    id,
+                    data: Chunk(b"data".into()),
+                },
+                SimpleResponse::SimpleTransferDone { id, bytes, sha256 },
+            ]
+        })
+    };
+    let mut sink = Vec::new();
+    let receipt = answer(4, digest(b"data")).get(get(), &mut sink).unwrap();
+    assert_eq!(
+        receipt,
+        Ok(Receipt {
+            bytes: 4,
+            sha256: digest(b"data")
+        })
+    );
+    assert_eq!(sink, b"data");
+    for (bytes, sha256) in [(4, digest(b"date")), (5, digest(b"data"))] {
+        let refused = answer(bytes, sha256).get(get(), std::io::sink()).unwrap();
+        assert!(refused.unwrap_err().contains("different"));
+    }
+    // A full disk ends the exchange in order.
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let refused = answer(4, digest(b"data")).get(get(), full).unwrap();
+    assert!(refused.unwrap_err().contains("cannot write the host file"));
+
+    let put = |size| Put {
+        id: 0,
+        path: "/f".into(),
+        size,
+        mode: 0o644,
+        as_root: false,
+    };
+    let claims = |bytes, sha256| {
+        scripted(move |id| vec![SimpleResponse::SimpleTransferDone { id, bytes, sha256 }])
+    };
+    let sent = claims(4, digest(b"data")).put(put(4), &b"data"[..]);
+    assert!(sent.unwrap().is_ok());
+    assert!(claims(4, digest(b"no")).put(put(4), &b"data"[..]).is_err());
+    assert!(
+        claims(3, digest(b"data"))
+            .put(put(4), &b"data"[..])
+            .is_err()
+    );
+
+    // A host file that shrinks or grows is given up in order.
+    for size in [3, 5] {
+        let mut guest = scripted(|id| {
+            let reason = "gave up".into();
+            vec![SimpleResponse::SimpleTransferError { id, reason }]
+        });
+        let refused = guest.put(put(size), &b"data"[..]).unwrap().unwrap_err();
+        assert!(refused.contains("changed while it was read"), "{refused}");
+    }
 }

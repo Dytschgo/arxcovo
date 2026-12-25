@@ -7,9 +7,13 @@
 use anyhow::{Context, Result, bail};
 use arx_guest::{
     ScriptStatus, read_frame,
-    simple::{PROTOCOL_VERSION, SimpleRequest, SimpleResponse},
+    simple::{
+        Chunk, Digest, Get, MAX_CHUNK, MAX_TRANSFER_BYTES, PROTOCOL_VERSION, Put, SimpleRequest,
+        SimpleResponse, TRANSFER_LIMIT,
+    },
     write_frame,
 };
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
@@ -26,6 +30,9 @@ const HELLO_EVERY: Duration = Duration::from_secs(3);
 /// The guest's own timeout result may arrive this much later than its budget.
 /// The guest allows itself 10 seconds to clean up.
 const REPLY_SLACK: Duration = Duration::from_secs(20);
+/// An exchange that takes longer than this has lost the guest. Both sides
+/// give up in good order after [`TRANSFER_LIMIT`].
+pub(super) const TRANSFER_BUDGET: Duration = TRANSFER_LIMIT.saturating_add(Duration::from_secs(10));
 const QUIET: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_secs(2);
 
@@ -86,6 +93,10 @@ impl Tail {
     }
 }
 
+fn from_guest(reason: &str) -> String {
+    format!("the guest refused: {}", printable(reason.as_bytes()))
+}
+
 /// Guest bytes reach a terminal and an MCP client. Keep text, tabs and line
 /// breaks, and nothing that a terminal would interpret.
 fn printable(bytes: &[u8]) -> String {
@@ -120,6 +131,13 @@ pub(super) struct Finished {
     pub exit_code: Option<u32>,
     pub stdout: Output,
     pub stderr: Output,
+}
+
+/// A file that arrived whole on the other side.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Receipt {
+    pub bytes: u64,
+    pub sha256: Digest,
 }
 
 pub(super) struct Guest {
@@ -194,11 +212,151 @@ impl Guest {
         (self.stdout.clone(), self.stderr.clone())
     }
 
+    fn new_id(&mut self) -> Result<u32> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).context("guest request IDs exhausted")?;
+        Ok(id)
+    }
+
+    fn reply(&self, deadline: Instant) -> Result<SimpleResponse> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.frames.recv_timeout(left) {
+                // Answers to greetings the guest had not read before `ready`.
+                Ok(SimpleResponse::SimpleHelloAck { .. }) => {}
+                Ok(reply) => return Ok(reply),
+                Err(RecvTimeoutError::Timeout) => bail!("the guest agent did not reply in time"),
+                Err(RecvTimeoutError::Disconnected) => bail!("guest connection closed"),
+            }
+        }
+    }
+
+    /// Copy `put.size` bytes of `source` to `put.path`. The inner error is a
+    /// refusal and leaves the connection usable; after the outer one the
+    /// caller must not use it again.
+    pub fn put(
+        &mut self,
+        mut put: Put,
+        source: impl Read,
+    ) -> Result<std::result::Result<Receipt, String>> {
+        let deadline = Instant::now() + TRANSFER_BUDGET;
+        put.id = self.new_id()?;
+        let (id, size) = (put.id, put.size);
+        write_frame(&mut self.writer, &SimpleRequest::SimplePutStart(put))?;
+        let sent = self.send(id, size, source)?;
+        let sha256 = sent.as_ref().ok().copied();
+        write_frame(
+            &mut self.writer,
+            &SimpleRequest::SimplePutFinish { id, sha256 },
+        )?;
+        let ended = self.reply(deadline)?;
+        Ok(match (sent, ended) {
+            (Err(reason), SimpleResponse::SimpleTransferError { id: echo, .. }) if echo == id => {
+                Err(reason.into())
+            }
+            (Ok(_), SimpleResponse::SimpleTransferError { id: echo, reason }) if echo == id => {
+                Err(from_guest(&reason))
+            }
+            (
+                Ok(sent),
+                SimpleResponse::SimpleTransferDone {
+                    id: echo,
+                    bytes,
+                    sha256,
+                },
+            ) if echo == id && (bytes, sha256) == (size, sent) => Ok(Receipt { bytes, sha256 }),
+            _ => bail!("unexpected guest agent reply"),
+        })
+    }
+
+    /// Exactly `size` bytes of `source` as chunks, or why it stopped early.
+    fn send(
+        &mut self,
+        id: u32,
+        size: u64,
+        mut source: impl Read,
+    ) -> Result<std::result::Result<Digest, &'static str>> {
+        const CHANGED: &str = "the host file could not be read, or changed while it was read";
+        let give_up = Instant::now() + TRANSFER_LIMIT;
+        let mut hash = Sha256::new();
+        let mut left = size;
+        while left > 0 {
+            if Instant::now() >= give_up {
+                return Ok(Err("the transfer took too long"));
+            }
+            let want = MAX_CHUNK.min(usize::try_from(left).unwrap_or(MAX_CHUNK));
+            let mut data = vec![0; want];
+            if source.read_exact(&mut data).is_err() {
+                return Ok(Err(CHANGED));
+            }
+            hash.update(&data);
+            left -= want as u64;
+            let data = Chunk(data);
+            write_frame(
+                &mut self.writer,
+                &SimpleRequest::SimplePutChunk { id, data },
+            )?;
+        }
+        if !matches!(source.read(&mut [0]), Ok(0)) {
+            return Ok(Err(CHANGED));
+        }
+        Ok(Ok(Digest(hash.finalize().into())))
+    }
+
+    /// Copy `get.path` to `sink`, at most [`MAX_TRANSFER_BYTES`] of it whatever
+    /// the guest says. The two errors are those of [`Self::put`].
+    pub fn get(
+        &mut self,
+        mut get: Get,
+        mut sink: impl Write,
+    ) -> Result<std::result::Result<Receipt, String>> {
+        let deadline = Instant::now() + TRANSFER_BUDGET;
+        get.id = self.new_id()?;
+        let id = get.id;
+        let limit = get.max_bytes.min(MAX_TRANSFER_BYTES);
+        write_frame(&mut self.writer, &SimpleRequest::SimpleGet(get))?;
+        let mut hash = Sha256::new();
+        let mut total = 0;
+        let mut written = Ok(());
+        loop {
+            match self.reply(deadline)? {
+                SimpleResponse::SimpleGetChunk { id: echo, data } if echo == id => {
+                    total += data.0.len() as u64;
+                    if total > limit {
+                        bail!("the guest agent sent more than the limit");
+                    }
+                    hash.update(&data.0);
+                    // After a failure only read on, to the exchange's end.
+                    if written.is_ok() {
+                        written = sink.write_all(&data.0);
+                    }
+                }
+                SimpleResponse::SimpleTransferError { id: echo, reason } if echo == id => {
+                    return Ok(Err(from_guest(&reason)));
+                }
+                SimpleResponse::SimpleTransferDone {
+                    id: echo,
+                    bytes,
+                    sha256,
+                } if echo == id => {
+                    if bytes != total || sha256.0 != hash.finalize()[..] {
+                        return Ok(Err(
+                            "the file arrived with a different size or SHA-256".into()
+                        ));
+                    }
+                    return Ok(written
+                        .map(|()| Receipt { bytes, sha256 })
+                        .map_err(|error| format!("cannot write the host file: {error}")));
+                }
+                _ => bail!("unexpected guest agent reply"),
+            }
+        }
+    }
+
     /// Call [`Self::begin`] first. Any error leaves the exchange in an unknown
     /// state; the caller must not use this connection again.
     pub fn run(&mut self, command: &Command) -> Result<Finished> {
-        let id = self.next_id;
-        self.next_id = id.checked_add(1).context("guest request IDs exhausted")?;
+        let id = self.new_id()?;
         write_frame(
             &mut self.writer,
             &SimpleRequest::SimpleRunScript {
@@ -209,20 +367,13 @@ impl Guest {
             },
         )?;
         let deadline = Instant::now() + Duration::from_secs(command.timeout_s.into()) + REPLY_SLACK;
-        let (status, exit_code) = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.frames.recv_timeout(left) {
-                // Answers to greetings the guest had not read before `ready`.
-                Ok(SimpleResponse::SimpleHelloAck { .. }) => {}
-                Ok(SimpleResponse::SimpleScriptResult {
-                    id: echo,
-                    status,
-                    exit_code,
-                }) if echo == id => break (status, exit_code),
-                Ok(_) => bail!("unexpected guest agent reply"),
-                Err(RecvTimeoutError::Timeout) => bail!("the guest agent did not reply in time"),
-                Err(RecvTimeoutError::Disconnected) => bail!("guest connection closed"),
-            }
+        let (status, exit_code) = match self.reply(deadline)? {
+            SimpleResponse::SimpleScriptResult {
+                id: echo,
+                status,
+                exit_code,
+            } if echo == id => (status, exit_code),
+            _ => bail!("unexpected guest agent reply"),
         };
         self.settle();
         Ok(Finished {

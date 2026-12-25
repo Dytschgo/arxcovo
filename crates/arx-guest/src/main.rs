@@ -73,6 +73,10 @@ fn main() -> ExitCode {
         (Some("backup-sqlite-helper"), None) => {
             arx_guest::compose_backup::run_linux_backup_helper_main()
         }
+        #[cfg(target_os = "linux")]
+        (Some(arx_guest::simple::files::HELPER), Some(request)) if args.next().is_none() => {
+            arx_guest::simple::files::helper_main(request.to_str().unwrap_or_default())
+        }
         #[cfg(windows)]
         (Some("serve-service"), None) => match platform::serve_service() {
             Ok(()) => ExitCode::SUCCESS,

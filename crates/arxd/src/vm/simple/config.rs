@@ -1,7 +1,10 @@
 //! Simple mode's own configuration file. Its one extra key, `simple_vm_mode`,
 //! is unknown to every other loader, so no other start path accepts this file,
 //! and this loader accepts no file without it.
-use crate::config::{Agent, Config, RootPin, config_bytes, vm_path};
+use crate::{
+    config::{Agent, Config, RootPin, config_bytes, vm_path},
+    service::layout::Layout,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -24,6 +27,10 @@ pub(super) struct Settings {
     pub firmware_vars: PathBuf,
     pub image: PathBuf,
     pub guest_agent: PathBuf,
+    /// The only host directory files may be copied from or to. Without it
+    /// there is no file transfer.
+    #[serde(default)]
+    pub transfer_dir: Option<PathBuf>,
 }
 
 pub(super) struct Loaded {
@@ -36,6 +43,22 @@ pub(super) struct Loaded {
 pub(super) fn require_ordinary_login(euid: u32) -> Result<()> {
     ensure!(euid != 0, "simple VM mode refuses to run as root");
     Ok(())
+}
+
+/// As private as `state_dir`, and apart from it and the installed service.
+fn transfer_dir(dir: &Path, state_dir: &Path, layout: &Layout) -> Result<()> {
+    let real = vm_path(dir).context("transfer_dir refused")?;
+    ensure!(
+        !real.starts_with(state_dir) && !state_dir.starts_with(&real),
+        "transfer_dir overlaps state_dir"
+    );
+    ensure!(
+        real.to_str()
+            .is_some_and(|dir| layout.workspace_disjoint(dir)),
+        "transfer_dir overlaps the installed service"
+    );
+    RootPin::acquire(&real).context("transfer_dir refused")?;
+    crate::security::private(&real).context("transfer_dir refused")
 }
 
 pub(super) fn load(path: &Path) -> Result<Loaded> {
@@ -53,7 +76,7 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
     );
 
     // Never the installed service's state or endpoint, whoever owns them.
-    let layout = crate::service::layout::Layout::system()?;
+    let layout = Layout::system()?;
     ensure!(
         layout.endpoint() != Path::new(&file.local.address),
         "the installed service's endpoint is reserved"
@@ -75,6 +98,25 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
     ] {
         let real = vm_path(asset).with_context(|| format!("{} refused", asset.display()))?;
         ensure!(real.is_file(), "{} is not a file", asset.display());
+    }
+    if let Some(dir) = &settings.transfer_dir {
+        transfer_dir(dir, &state_dir, &layout)?;
+        // An agent must not be able to replace what arxd itself relies on.
+        for own in [
+            path,
+            Path::new(&file.local.address),
+            &settings.qemu,
+            &settings.firmware_code,
+            &settings.firmware_vars,
+            &settings.image,
+            &settings.guest_agent,
+        ] {
+            ensure!(
+                !own.starts_with(dir),
+                "transfer_dir contains {}, which arxd uses",
+                own.display()
+            );
+        }
     }
     let config = Config {
         state_dir,
