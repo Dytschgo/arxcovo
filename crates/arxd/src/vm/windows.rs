@@ -131,11 +131,12 @@ pub(in crate::vm::windows) use path_pin::{CustodyCheckError, verify_volume_root_
 use path_pin::{
     FileIdentityError, MAX_SETUP_VARS_BYTES, Node, PathPin, bind_installer_pin, file_identity,
     file_identity_typed, guard_setup_vars, open_directory, open_relative, open_relative_delete,
-    probe_relative, verify_ntfs,
+    probe_relative,
 };
 pub(crate) use path_pin::{
     hold_child_directory, hold_child_file, hold_or_create_publish_directory,
-    hold_publish_directory, open_private_child_for_rename, read_private_child, verify_volume_root,
+    hold_publish_directory, open_private_child_for_rename, read_private_child, verify_ntfs,
+    verify_volume_root,
 };
 #[cfg(test)]
 use pipe_workers::start_output;
@@ -151,6 +152,7 @@ use process::{
     Assignment, Child, Job, Launch, PartialChild, SpawnError, SpawnStage, Stdio, connect_serial,
     create_suspended, prove_serial_peer, spawn,
 };
+pub(super) use process::{anonymous_pipe, quote_arg};
 use release::{
     HeldWriters, PoisonOnDroppedRelease, ReleaseChild, release_checked_child,
     retry_shutdown_observation,
@@ -178,7 +180,7 @@ fn host_resources() -> Result<(u32, u64), NativeRefusal> {
     measured_host_resources().map_err(|_| NativeRefusal::ReservesUnverified)
 }
 
-fn disk_free(root: &LocalPath) -> Result<(u64, u64), NativeRefusal> {
+pub(super) fn disk_free(root: &LocalPath) -> Result<(u64, u64), NativeRefusal> {
     let pin = PathPin::open(root, true, false)?;
     let (mut available, mut total, mut free) = (0, 0, 0);
     // The root remains pinned while the name-based API gathers its two free-space observations.

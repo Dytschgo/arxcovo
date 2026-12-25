@@ -1,19 +1,22 @@
 use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256, STDERR_PORT, STDOUT_PORT, config,
     config::Settings,
+    dir::Dir,
     guest::{Command, Finished, Guest, Receipt, TAIL},
     host::{DISK_BYTES, GIB, Host, State, Status, admit, policy, verify_image},
     launcher,
     scratch::{DISK, Scratch, empty_overlay, parse_id},
     seed, tools,
-    transfer::{TransferDir, parts},
+    transfer::{TransferDir, parts, windows_name},
 };
 use crate::vm::{Capacity, HostObservation, Id};
+#[cfg(unix)]
+use arx_guest::simple::files;
 use arx_guest::{
     ScriptOutcome, read_frame,
     simple::{
         Chunk, Digest, Get, MAX_TRANSFER_BYTES, Put, SimpleRequest, SimpleResponse, SimpleScript,
-        Supervisor, files,
+        Supervisor,
     },
     write_frame,
 };
@@ -21,11 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
-    os::unix::{
-        fs::{PermissionsExt, symlink},
-        net::UnixStream,
-    },
+    io::{PipeReader, PipeWriter, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -33,15 +32,117 @@ use std::{
 
 const ID: Id = [0xab; 16];
 
+/// What the tests need to know about the platform.
+#[cfg(unix)]
+mod os {
+    pub use std::os::unix::fs::PermissionsExt;
+    use std::{fs, path::Path};
+
+    pub const SERVICE: &str = "/run/arxd/arxd.sock";
+    pub const STRANGER: &str = "4294967294";
+    pub const QEMU: &str = "qemu";
+
+    pub fn private(dir: &Path) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    pub fn share(dir: &Path) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+
+    pub fn address(root: &Path) -> String {
+        root.join("s").to_str().unwrap().into()
+    }
+
+    pub fn sleeper() -> String {
+        "#!/bin/sh\nexec /bin/sleep 1\n".into()
+    }
+
+    pub fn program(variable: &str, program: &Path, args: &str) -> String {
+        format!(
+            "#!/bin/sh\n{variable}=1 exec '{}' {args}\n",
+            program.display()
+        )
+    }
+}
+#[cfg(windows)]
+mod os {
+    use std::path::Path;
+
+    pub const SERVICE: &str = r"\\.\pipe\arxcovo-arxd";
+    pub const STRANGER: &str = "S-1-5-18";
+    pub const QEMU: &str = "qemu.cmd";
+
+    pub fn private(dir: &Path) {
+        crate::dashboard::tests::set_owner_private(dir);
+    }
+
+    pub fn share(dir: &Path) {
+        let done = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+    }
+
+    pub fn address(root: &Path) -> String {
+        let unique = root.file_name().unwrap().to_str().unwrap();
+        format!(r"\\.\pipe\arxcovo-{}", unique.trim_start_matches('.'))
+    }
+
+    /// Only some logins may make symbolic links. A junction is a link too, and
+    /// is opened and refused in the same way.
+    pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) {
+        let (target, link) = (target.as_ref(), link.as_ref());
+        let there = link.parent().unwrap().join(target);
+        if there.is_dir() || std::os::windows::fs::symlink_file(target, link).is_err() {
+            let there = if there.is_file() {
+                there.parent().unwrap()
+            } else {
+                &there
+            };
+            crate::vm::windows::fixture_junction(link.to_str().unwrap(), there.to_str().unwrap());
+        }
+    }
+
+    pub fn sleeper() -> String {
+        "@%SystemRoot%\\System32\\ping.exe -n 2 127.0.0.1 >nul\r\n".into()
+    }
+
+    pub fn program(variable: &str, program: &Path, args: &str) -> String {
+        format!("@set {variable}=1\r\n@\"{}\" {args}\r\n", program.display())
+    }
+}
+#[cfg(unix)]
+use os::PermissionsExt;
+use os::symlink;
+
 fn private_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    os::private(dir.path());
     dir
 }
 
+/// The one spelling of an existing path that a configuration may use.
+fn real(path: &Path) -> PathBuf {
+    let real = path.canonicalize().unwrap();
+    let text = real.to_str().unwrap();
+    text.strip_prefix(r"\\?\").unwrap_or(text).into()
+}
+
+/// The mode counts only where files have one. On Windows they inherit the
+/// rights of their directory.
 fn write(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) {
     fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(windows)]
+    let _ = mode;
 }
 
 struct Setup {
@@ -52,21 +153,21 @@ struct Setup {
 impl Setup {
     fn new() -> Self {
         let root = private_dir();
-        let path = |name: &str| root.path().canonicalize().unwrap().join(name);
+        let path = |name: &str| real(root.path()).join(name);
         fs::create_dir(path("state")).unwrap();
-        fs::set_permissions(path("state"), fs::Permissions::from_mode(0o700)).unwrap();
-        for asset in ["qemu", "code", "vars", "image", "agent"] {
+        os::private(&path("state"));
+        for asset in [os::QEMU, "code", "vars", "image", "agent"] {
             write(&path(asset), asset, 0o700);
         }
         let value = json!({
             "state_dir": path("state"),
             "agents": [{"principal": "owner", "token_sha256": "a".repeat(64)}],
             "local": {
-                "address": path("s"),
-                "client_identity": crate::unix_ffi::effective_uid().to_string(),
+                "address": os::address(root.path()),
+                "client_identity": crate::local::vm_supervisor_identity().unwrap(),
             },
             "simple_vm_mode": {
-                "enabled": true, "qemu": path("qemu"), "firmware_code": path("code"),
+                "enabled": true, "qemu": path(os::QEMU), "firmware_code": path("code"),
                 "firmware_vars": path("vars"), "image": path("image"),
                 "guest_agent": path("agent"),
             },
@@ -75,19 +176,19 @@ impl Setup {
     }
 
     fn file(&self) -> PathBuf {
-        let path = self.root.path().canonicalize().unwrap().join("config.json");
+        let path = real(self.root.path()).join("config.json");
         write(&path, self.value.to_string(), 0o600);
         path
     }
 
     fn state(&self) -> PathBuf {
-        self.root.path().canonicalize().unwrap().join("state")
+        real(self.root.path()).join("state")
     }
 
     /// Switch file transfer on, with a fresh directory.
     fn with_transfer(mut self) -> Self {
         fs::create_dir(self.files()).unwrap();
-        fs::set_permissions(self.files(), fs::Permissions::from_mode(0o700)).unwrap();
+        os::private(&self.files());
         self.value["simple_vm_mode"]["transfer_dir"] = json!(self.files());
         self
     }
@@ -107,10 +208,11 @@ impl Setup {
 
 #[test]
 fn simple_mode_needs_its_own_enabled_section() {
-    // The suite may run as root in a container; the mode itself never does.
-    assert!(config::require_ordinary_login(0).is_err());
-    assert!(config::require_ordinary_login(1000).is_ok());
-    if crate::unix_ffi::effective_uid() == 0 {
+    // The suite may run as root in a container or elevated on a hosted
+    // runner; the mode itself never does.
+    assert!(config::require_ordinary_login(true).is_err());
+    assert!(config::require_ordinary_login(false).is_ok());
+    if config::privileged().unwrap() {
         return;
     }
     let mut setup = Setup::new();
@@ -145,7 +247,7 @@ fn every_other_start_path_refuses_a_simple_mode_file() {
 
 #[test]
 fn configuration_refuses_shared_state_other_clients_and_wider_settings() {
-    if crate::unix_ffi::effective_uid() == 0 {
+    if config::privileged().unwrap() {
         return;
     }
     let change = |edit: &dyn Fn(&mut Setup)| {
@@ -155,20 +257,37 @@ fn configuration_refuses_shared_state_other_clients_and_wider_settings() {
     };
     change(&|s| s.value["simple_vm_mode"]["max_vms"] = 5.into());
     change(&|s| s.value["listen"] = "127.0.0.1:1".into());
-    change(&|s| s.value["local"]["client_identity"] = "4294967294".into());
+    change(&|s| s.value["local"]["client_identity"] = os::STRANGER.into());
     change(&|s| s.value["agents"] = json!([]));
-    change(&|s| s.value["local"]["address"] = "/run/arxd/arxd.sock".into());
-    change(&|s| {
-        fs::set_permissions(s.state(), fs::Permissions::from_mode(0o750)).unwrap();
-    });
+    change(&|s| s.value["local"]["address"] = os::SERVICE.into());
+    #[cfg(windows)]
+    {
+        let shouted = os::SERVICE.replace("arxd", "ARXD");
+        let error = change(&|s| s.value["local"]["address"] = json!(shouted));
+        assert!(error.contains("endpoint is reserved"), "{error}");
+    }
+    change(&|s| os::share(&s.state()));
     change(&|s| {
         let link = s.state().with_file_name("link");
-        symlink(s.state(), &link).unwrap();
+        symlink(s.state(), &link);
         s.value["state_dir"] = json!(link);
     });
     change(&|s| s.value["simple_vm_mode"]["qemu"] = json!(s.state().join("missing")));
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn a_pipe_name_in_use_is_named() {
+    let setup = Setup::new();
+    let endpoint: crate::local::Endpoint =
+        serde_json::from_value(setup.value["local"].clone()).unwrap();
+    let _first = super::bind(&endpoint).unwrap();
+    let error = format!("{:#}", super::bind(&endpoint).err().expect("refused"));
+    let expected = format!("local socket {} (another program", endpoint.address);
+    assert!(error.contains(&expected), "{error}");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn a_leftover_socket_is_named_and_left_in_place() {
     let setup = Setup::new();
@@ -181,6 +300,19 @@ async fn a_leftover_socket_is_named_and_left_in_place() {
         "{error}"
     );
     assert!(Path::new(&endpoint.address).exists());
+}
+
+#[test]
+fn the_installed_services_endpoint_is_recognized_in_any_case_windows_takes() {
+    let installed = Path::new(os::SERVICE);
+    let shouted = os::SERVICE.replace("arxd", "ARXD");
+    assert!(config::same_endpoint(installed, os::SERVICE));
+    assert_eq!(
+        config::same_endpoint(installed, &shouted),
+        cfg!(windows),
+        "{shouted}"
+    );
+    assert!(!config::same_endpoint(installed, &format!("{shouted}-2")));
 }
 
 #[test]
@@ -253,7 +385,7 @@ fn the_owners_reserves_come_first() {
 fn the_vm_has_no_network_and_nothing_listens() {
     let mut settings = Setup::new().settings();
     settings.image = "/a,b=c/image".into();
-    let args: Vec<String> = launcher::arguments(&settings, Caps::MAX)
+    let args: Vec<String> = launcher::arguments(&settings, Caps::MAX, Path::new("vms/0a"))
         .unwrap()
         .into_iter()
         .map(|arg| arg.into_string().unwrap())
@@ -265,8 +397,21 @@ fn the_vm_has_no_network_and_nothing_listens() {
     assert_eq!(value("-nic"), "none");
     assert_eq!(value("-display"), "none");
     assert_eq!((value("-smp"), value("-m")), ("4", "4096M"));
-    assert_eq!(value("-run-with"), "exit-with-parent=on");
-    assert!(value("-sandbox").starts_with("on,"));
+    #[cfg(unix)]
+    {
+        assert_eq!(value("-run-with"), "exit-with-parent=on");
+        assert!(value("-sandbox").starts_with("on,"));
+        assert!(value("-machine").contains("accel=kvm"));
+    }
+    #[cfg(windows)]
+    {
+        assert!(value("-machine").contains("accel=whpx"));
+        for port in ["agent", "stdout", "stderr"] {
+            let pipe = format!("pipe,path=arxcovo-simple-0a-{port},id={port}");
+            assert!(args.contains(&pipe), "{args:?}");
+        }
+        assert!(!args.iter().any(|arg| arg.starts_with("socket")));
+    }
     for arg in &args {
         for word in [
             "netdev",
@@ -368,9 +513,13 @@ fn ids_are_never_paths() {
     }
 }
 
+fn open_scratch(state: &Path) -> anyhow::Result<Scratch> {
+    Scratch::open(&Dir::open(&real(state))?, state)
+}
+
 fn scratch() -> (tempfile::TempDir, Scratch, PathBuf) {
     let state = private_dir();
-    let scratch = Scratch::open(state.path()).unwrap();
+    let scratch = open_scratch(state.path()).unwrap();
     let vms = state.path().join("vms");
     (state, scratch, vms)
 }
@@ -396,27 +545,31 @@ fn removal_refuses_links_and_leaves_their_targets() {
     let (state, scratch, vms) = scratch();
     let precious = state.path().join("precious");
     fs::create_dir(&precious).unwrap();
-    fs::set_permissions(&precious, fs::Permissions::from_mode(0o700)).unwrap();
+    os::private(&precious);
     // Even a target that looks exactly like a VM directory.
     let name = hex::encode(ID);
     let record = json!({"created_by": "arxcovo-simple-vm", "id": name}).to_string();
     write(&precious.join("record.json"), &record, 0o600);
     write(&precious.join(DISK), "precious", 0o600);
-    symlink(&precious, vms.join(&name)).unwrap();
+    symlink(&precious, vms.join(&name));
     assert!(scratch.remove(ID).is_err());
     assert_eq!(fs::read_to_string(precious.join(DISK)).unwrap(), "precious");
+    // A directory link is removed like a directory on Windows.
+    #[cfg(unix)]
     fs::remove_file(vms.join(&name)).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(vms.join(&name)).unwrap();
 
     let dir = scratch.create(ID).unwrap();
-    symlink(precious.join(DISK), dir.join(DISK)).unwrap();
+    symlink(precious.join(DISK), dir.join(DISK));
     assert!(scratch.remove(ID).is_err());
     assert!(dir.join("record.json").exists());
     assert_eq!(fs::read_to_string(precious.join(DISK)).unwrap(), "precious");
 
     // `vms` itself may not be a link either.
     let state = private_dir();
-    symlink(&precious, state.path().join("vms")).unwrap();
-    assert!(Scratch::open(state.path()).is_err());
+    symlink(&precious, state.path().join("vms"));
+    assert!(open_scratch(state.path()).is_err());
 }
 
 #[test]
@@ -447,16 +600,8 @@ fn removal_refuses_what_this_mode_did_not_record() {
     assert!(scratch.leftovers().is_err());
 }
 
-#[test]
-fn a_disk_still_locked_by_a_machine_is_in_use() {
-    let (_state, scratch, _) = scratch();
-    let dir = scratch.create(ID).unwrap();
-    assert!(!scratch.in_use(ID).unwrap());
-    write(&dir.join(DISK), "disk", 0o600);
-    assert!(!scratch.in_use(ID).unwrap());
-    // QEMU takes open-file-description locks, which conflict with the probe
-    // even inside one process.
-    let held = fs::File::open(dir.join(DISK)).unwrap();
+#[cfg(unix)]
+fn hold(held: &fs::File) {
     let lock = libc::flock {
         l_type: libc::F_RDLCK as i16,
         l_whence: libc::SEEK_SET as i16,
@@ -467,12 +612,27 @@ fn a_disk_still_locked_by_a_machine_is_in_use() {
     // SAFETY: the descriptor is live and the lock structure is initialized.
     let taken = unsafe {
         libc::fcntl(
-            std::os::fd::AsRawFd::as_raw_fd(&held),
+            std::os::fd::AsRawFd::as_raw_fd(held),
             libc::F_OFD_SETLK,
             &raw const lock,
         )
     };
     assert_eq!(taken, 0);
+}
+
+#[test]
+fn a_disk_still_locked_by_a_machine_is_in_use() {
+    let (_state, scratch, _) = scratch();
+    let dir = scratch.create(ID).unwrap();
+    assert!(!scratch.in_use(ID).unwrap());
+    write(&dir.join(DISK), "disk", 0o600);
+    assert!(!scratch.in_use(ID).unwrap());
+    // On Windows an open handle is enough.
+    let held = fs::File::open(dir.join(DISK)).unwrap();
+    // QEMU takes open-file-description locks, which conflict with the probe
+    // even inside one process.
+    #[cfg(unix)]
+    hold(&held);
     assert!(scratch.in_use(ID).unwrap());
     drop(held);
     assert!(!scratch.in_use(ID).unwrap());
@@ -481,11 +641,7 @@ fn a_disk_still_locked_by_a_machine_is_in_use() {
 /// A host whose "QEMU" runs for a moment and exits without attaching.
 fn fake_host() -> (Setup, Arc<Host>) {
     let setup = Setup::new();
-    write(
-        &setup.root.path().join("qemu"),
-        "#!/bin/sh\nexec /bin/sleep 1\n",
-        0o700,
-    );
+    write(&setup.root.path().join(os::QEMU), os::sleeper(), 0o700);
     let host = Host::take(&setup.state(), setup.settings(), |_| Ok(plenty())).unwrap();
     (setup, host)
 }
@@ -533,7 +689,7 @@ fn a_start_clears_leftovers_and_takes_the_state_directory_alone() {
     let again = || Host::take(&setup.state(), setup.settings(), |_| Ok(plenty()));
     assert!(again().is_err());
     drop(host);
-    let scratch = Scratch::open(&setup.state()).unwrap();
+    let scratch = open_scratch(&setup.state()).unwrap();
     let dir = scratch.create(ID).unwrap();
     write(&dir.join(DISK), "disk", 0o600);
     again().unwrap();
@@ -579,14 +735,17 @@ fn command(script: &str, timeout_s: u32) -> Command {
 
 /// The guest side of the three ports, with a few fixed scripts and files.
 /// Other transfers use this machine's own files.
-struct FakeGuest {
-    stdout: UnixStream,
-    stderr: UnixStream,
+struct FakeGuest<W> {
+    stdout: W,
+    stderr: W,
+    /// Windows has no files that look like a guest's, so there they are here.
+    #[cfg(windows)]
+    files: std::collections::HashMap<String, Vec<u8>>,
 }
 
-impl Supervisor for FakeGuest {
+impl<W: Write> Supervisor for FakeGuest<W> {
     fn run(&mut self, request: SimpleScript<'_>) -> std::io::Result<ScriptOutcome> {
-        let Self { stdout, stderr } = self;
+        let Self { stdout, stderr, .. } = self;
         match request.script {
             "flood" => {
                 stdout.write_all(&vec![b'x'; 3 * TAIL])?;
@@ -599,7 +758,7 @@ impl Supervisor for FakeGuest {
             }
             "hang" => {
                 stdout.write_all(b"before\n")?;
-                std::thread::sleep(Duration::from_secs(600));
+                std::thread::sleep(Duration::from_mins(10));
             }
             "lost" => return Err(std::io::ErrorKind::TimedOut.into()),
             script => {
@@ -614,25 +773,54 @@ impl Supervisor for FakeGuest {
         if put.path == "/denied" {
             return Err("Permission denied\x1b[31m".into());
         }
-        files::receive(put, content)
+        #[cfg(unix)]
+        return files::receive(put, content);
+        #[cfg(windows)]
+        {
+            let mut bytes = Vec::new();
+            content.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            // The SHA-256 follows the file.
+            let sum = bytes.split_off(usize::try_from(put.size).unwrap());
+            assert_eq!(hex::encode(sum), ok_sha(&bytes));
+            self.files.insert(put.path.clone(), bytes);
+            Ok(())
+        }
     }
 
     fn get(&mut self, get: &Get, content: &mut dyn Write) -> Result<(), String> {
         match get.path.as_str() {
             "/hang" => {
                 content.write_all(b"before").unwrap();
-                std::thread::sleep(Duration::from_secs(600));
+                std::thread::sleep(Duration::from_mins(10));
             }
             "/endless" => while content.write_all(&[0; 16 * 1024]).is_ok() {},
+            #[cfg(unix)]
             _ => return files::send(get, content),
+            #[cfg(windows)]
+            path => {
+                let file = self.files.get(path).ok_or("No such file or directory")?;
+                content.write_all(file).map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
 }
 
-fn fake_agent(agent: UnixStream, stdout: UnixStream, stderr: UnixStream) {
-    let mut guest = FakeGuest { stdout, stderr };
-    let _ = arx_guest::simple::serve(agent.try_clone().unwrap(), agent, &mut guest);
+fn fake_agent<W: Write>(agent: (impl Read + Send + 'static, impl Write), stdout: W, stderr: W) {
+    let mut guest = FakeGuest {
+        stdout,
+        stderr,
+        #[cfg(windows)]
+        files: std::collections::HashMap::default(),
+    };
+    let _ = arx_guest::simple::serve(agent.0, agent.1, &mut guest);
+}
+
+/// Both ends of a connection, each a reader and a writer.
+fn connection() -> [(PipeReader, PipeWriter); 2] {
+    let (left, to_left) = std::io::pipe().unwrap();
+    let (right, to_right) = std::io::pipe().unwrap();
+    [(left, to_right), (right, to_left)]
 }
 
 #[test]
@@ -641,9 +829,10 @@ fn a_script_returns_its_own_bounded_output() {
         guest.begin();
         guest.run(&command(script, 5))
     }
-    let [(a, b), (out, out_end), (err, err_end)] = [(); 3].map(|()| UnixStream::pair().unwrap());
+    let [(reader, writer), b] = connection();
+    let [(out, out_end), (err, err_end)] = [(); 2].map(|()| std::io::pipe().unwrap());
     let agent = std::thread::spawn(move || fake_agent(b, out_end, err_end));
-    let mut guest = Guest::connect(a.try_clone().unwrap(), a.try_clone().unwrap(), out, err);
+    let mut guest = Guest::connect(reader, writer, out, err);
     guest
         .ready(Instant::now() + Duration::from_secs(20))
         .unwrap();
@@ -668,7 +857,8 @@ fn a_script_returns_its_own_bounded_output() {
         ("again 5 false", false)
     );
 
-    a.shutdown(std::net::Shutdown::Both).unwrap();
+    // The agent ends, and the connection with it.
+    assert!(run(&mut guest, "lost").is_err());
     assert!(run(&mut guest, "gone").is_err());
     agent.join().unwrap();
 }
@@ -682,9 +872,19 @@ fn fake_qemu_process() {
     if std::env::var_os(FAKE_QEMU).is_none() {
         return;
     }
-    let [agent, stdout, stderr] =
-        crate::vm::simple::scratch::SOCKETS.map(|name| UnixStream::connect(name).unwrap());
-    fake_agent(agent, stdout, stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let [agent, stdout, stderr] =
+            super::scratch::SOCKETS.map(|name| UnixStream::connect(name).unwrap());
+        fake_agent((agent.try_clone().unwrap(), agent), stdout, stderr);
+    }
+    #[cfg(windows)]
+    {
+        let dir = std::env::current_dir().unwrap();
+        let (agent, [stdout, stderr]) = launcher::serve_ports(&dir);
+        fake_agent(agent, stdout, stderr);
+    }
 }
 
 /// A host whose VM runs, with an agent but without a real machine.
@@ -695,10 +895,11 @@ fn running_host() -> (Setup, Arc<Host>, String) {
 fn running(setup: Setup) -> (Setup, Arc<Host>, String) {
     let test = std::env::current_exe().unwrap();
     write(
-        &setup.root.path().join("qemu"),
-        format!(
-            "#!/bin/sh\n{FAKE_QEMU}=1 exec '{}' --exact vm::simple::tests::fake_qemu_process --nocapture\n",
-            test.display()
+        &setup.root.path().join(os::QEMU),
+        os::program(
+            FAKE_QEMU,
+            &test,
+            "--exact vm::simple::tests::fake_qemu_process --nocapture",
         ),
         0o700,
     );
@@ -830,7 +1031,7 @@ fn a_lost_agent_ends_the_command_and_the_vm() {
 
 #[test]
 fn a_transfer_directory_is_private_and_apart_from_everything_else() {
-    if crate::unix_ffi::effective_uid() == 0 {
+    if config::privileged().unwrap() {
         return;
     }
     let setup = Setup::new().with_transfer();
@@ -849,7 +1050,7 @@ fn a_transfer_directory_is_private_and_apart_from_everything_else() {
     };
     let private = |path: PathBuf| {
         fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        os::private(&path);
         path
     };
     refused(&|s| s.state(), "overlaps state_dir");
@@ -873,7 +1074,7 @@ fn a_transfer_directory_is_private_and_apart_from_everything_else() {
     refused(
         &|s| {
             let link = s.files().with_file_name("link");
-            symlink(s.files(), &link).unwrap();
+            symlink(s.files(), &link);
             link
         },
         "transfer_dir refused",
@@ -887,10 +1088,16 @@ fn a_transfer_directory_is_private_and_apart_from_everything_else() {
     );
     refused(
         &|s| {
-            fs::set_permissions(s.files(), fs::Permissions::from_mode(0o750)).unwrap();
+            os::share(&s.files());
             s.files()
         },
         "transfer_dir refused",
+    );
+    // Names that differ only in case are the same directory there.
+    #[cfg(windows)]
+    refused(
+        &|s| s.state().to_str().unwrap().to_uppercase().into(),
+        "overlaps state_dir",
     );
     // An agent could otherwise replace the program that arxd starts.
     refused(
@@ -907,9 +1114,9 @@ fn transfer_dir() -> (tempfile::TempDir, TransferDir) {
     let root = private_dir();
     let dir = root.path().join("files");
     fs::create_dir(&dir).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    os::private(&dir);
     write(&root.path().join("outside"), "outside", 0o600);
-    let transfer = TransferDir::open(&dir).unwrap();
+    let transfer = TransferDir::open(&real(&dir)).unwrap();
     (root, transfer)
 }
 
@@ -950,9 +1157,9 @@ fn host_paths_never_leave_the_transfer_directory() {
     }
     assert!(names(&dir).is_empty());
 
-    symlink(root.path().join("outside"), dir.join("file")).unwrap();
-    symlink(root.path(), dir.join("dir")).unwrap();
-    symlink("nowhere", dir.join("dangling")).unwrap();
+    symlink(root.path().join("outside"), dir.join("file"));
+    symlink(root.path(), dir.join("dir"));
+    symlink("nowhere", dir.join("dangling"));
     for link in ["file", "dir", "dangling", "dir/outside", "dir/new"] {
         assert!(transfer.source(link).is_err(), "{link}");
         for overwrite in [false, true] {
@@ -967,8 +1174,8 @@ fn host_paths_never_leave_the_transfer_directory() {
     assert_eq!(names(&dir), ["dangling", "dir", "file"]);
 
     // A link in place of the directory itself is no way in either.
-    symlink(&dir, root.path().join("link")).unwrap();
-    assert!(TransferDir::open(&root.path().join("link")).is_err());
+    symlink(&dir, root.path().join("link"));
+    assert!(TransferDir::open(&real(root.path()).join("link")).is_err());
 }
 
 #[test]
@@ -978,12 +1185,16 @@ fn only_regular_host_files_within_the_limit_go_in() {
     fs::create_dir(dir.join("sub")).unwrap();
     write(&dir.join("sub/f"), "four", 0o600);
     assert_eq!(transfer.source("sub/f").unwrap().1, 4);
+    #[cfg(unix)]
     let _socket = std::os::unix::net::UnixListener::bind(dir.join("socket")).unwrap();
-    let fifo = std::process::Command::new("mkfifo")
-        .arg(dir.join("fifo"))
-        .status()
-        .unwrap();
-    assert!(fifo.success());
+    #[cfg(unix)]
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(dir.join("fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
     for bad in ["sub", "socket", "fifo", "missing", "sub/f/x"] {
         assert!(transfer.source(bad).is_err(), "{bad}");
     }
@@ -1011,11 +1222,18 @@ fn a_destination_appears_whole_or_not_at_all() {
 
     begin("kept/a/b/f", false).unwrap().place().unwrap();
     assert_eq!(names(&dir.join("kept/a/b")), ["f"]);
-    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        (mode(dir.join("kept/a")), mode(dir.join("kept/a/b/f"))),
-        (0o700, 0o600)
-    );
+    #[cfg(unix)]
+    {
+        let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            (mode(dir.join("kept/a")), mode(dir.join("kept/a/b/f"))),
+            (0o700, 0o600)
+        );
+    }
+    #[cfg(windows)]
+    for made in ["kept/a", "kept/a/b/f"] {
+        crate::security::private(&dir.join(made)).unwrap();
+    }
 
     write(&dir.join("old"), "old", 0o600);
     assert!(
@@ -1034,7 +1252,7 @@ fn a_destination_appears_whole_or_not_at_all() {
     assert!(late.place().is_err());
     assert_eq!(fs::read(dir.join("late")).unwrap(), b"mine");
     let late = begin("later", true).unwrap();
-    symlink(root.path().join("outside"), dir.join("later")).unwrap();
+    symlink(root.path().join("outside"), dir.join("later"));
     assert!(late.place().is_err());
     assert_eq!(fs::read(root.path().join("outside")).unwrap(), b"outside");
 
@@ -1057,6 +1275,85 @@ fn with_files() -> (Setup, Arc<Host>, String, tempfile::TempDir) {
     (setup, host, vm, private_dir())
 }
 
+/// The same through Windows pipes and handles, with a guest that keeps its
+/// files in memory.
+#[cfg(windows)]
+#[test]
+fn files_cross_the_windows_host() {
+    let (setup, host, vm, _guest) = with_files();
+    let files = setup.files();
+    let bytes: Vec<u8> = (0..500_000_u32).flat_map(u32::to_le_bytes).collect();
+    write(&files.join("in.bin"), &bytes, 0o600);
+    write(&files.join("short"), "short", 0o600);
+    symlink(setup.state(), files.join("link"));
+    let copy = |tool: &str, host_path: &str, guest_path: &str, more: Value| {
+        let mut args = json!({"vm_id": vm, "host_path": host_path, "guest_path": guest_path});
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        call(&host, tool, &args)
+    };
+    let none = || json!({});
+    let sent = copy(tools::COPY_IN, "in.bin", "/there", none()).unwrap();
+    assert_eq!(
+        sent,
+        json!({"bytes": bytes.len(), "sha256": ok_sha(&bytes), "guest_path": "/there"})
+    );
+    let back = "out/sub/back.bin";
+    let got = copy(tools::COPY_OUT, back, "/there", none()).unwrap();
+    assert_eq!(
+        got,
+        json!({"bytes": bytes.len(), "sha256": ok_sha(&bytes), "host_path": back})
+    );
+    assert!(fs::read(files.join(back)).unwrap() == bytes);
+
+    copy(tools::COPY_IN, "short", "/there", none()).unwrap();
+    let refused = copy(tools::COPY_OUT, back, "/there", none()).unwrap_err();
+    assert!(refused.contains("already exists"), "{refused}");
+    assert!(fs::read(files.join(back)).unwrap() == bytes);
+    copy(tools::COPY_OUT, back, "/there", json!({"overwrite": true})).unwrap();
+    assert_eq!(fs::read(files.join(back)).unwrap(), b"short");
+
+    for tool in [tools::COPY_IN, tools::COPY_OUT] {
+        for (path, reason) in [
+            ("../state/lock", "plain relative path"),
+            ("C:/x", "Windows file names"),
+            ("in.bin:stream", "Windows file names"),
+            ("nul", "Windows file names"),
+            ("link", ""),
+            ("link/lock", "symbolic link"),
+        ] {
+            let refused = copy(tool, path, "/there", json!({})).unwrap_err();
+            assert!(refused.contains(reason), "{path}: {refused}");
+            assert!(!refused.contains(setup.root.path().to_str().unwrap()));
+        }
+    }
+    let none_there = copy(tools::COPY_OUT, "new/x", "/missing", none()).unwrap_err();
+    assert!(none_there.contains("No such file"), "{none_there}");
+    // Nothing was left behind, and the connection still works.
+    assert_eq!(names(&files), ["in.bin", "link", "out", "short"]);
+    assert_eq!(names(&files.join("out/sub")), ["back.bin"]);
+    let args = json!({"vm_id": vm, "script": "id"});
+    assert_eq!(call(&host, tools::RUN, &args).unwrap()["status"], "exited");
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn windows_device_names_and_streams_are_no_file_names() {
+    for bad in [
+        "C:", "a:b", "nul", "NUL.txt", "con", "Aux .log", "com1", "LPT9.x", "COM²", "a.", "a ",
+        "a*", "a?", "<a", "a|b", "\"", "conin$",
+    ] {
+        assert!(!windows_name(bad), "{bad}");
+        assert!(cfg!(unix) || parts(bad).is_err(), "{bad}");
+    }
+    for good in ["a", "null", "com", "com10", "a.nul", "é (1).txt", ".hidden"] {
+        assert!(windows_name(good), "{good}");
+        assert!(parts(good).is_ok(), "{good}");
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn a_file_goes_in_and_comes_back_out() {
     let (setup, host, vm, guest) = with_files();
@@ -1092,13 +1389,14 @@ fn a_file_goes_in_and_comes_back_out() {
     host.shutdown().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_refused_transfer_leaves_the_vm_running() {
     let (setup, host, vm, guest) = with_files();
     let files = setup.files();
     write(&files.join("f"), "file", 0o600);
     write(&setup.state().with_file_name("outside"), "secret", 0o600);
-    symlink(setup.state().with_file_name("outside"), files.join("link")).unwrap();
+    symlink(setup.state().with_file_name("outside"), files.join("link"));
     let large = fs::File::create(files.join("large")).unwrap();
     large.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
     let large = fs::File::create(guest.path().join("large")).unwrap();
@@ -1176,11 +1474,7 @@ fn transfers_need_the_setting_and_free_disk() {
     // `create` sees enough disk and the transfer directory does not.
     let host = Host::take(&setup.state(), setup.settings(), |dir| {
         let mut host = plenty();
-        let here = fs::read_link(format!(
-            "/proc/self/fd/{}",
-            std::os::fd::AsRawFd::as_raw_fd(&dir)
-        ))?;
-        if here.ends_with("files") {
+        if dir.path().ends_with("files") {
             host.capacity = Some(Capacity {
                 free_bytes: 50 * GIB + MAX_TRANSFER_BYTES,
                 managed_bytes: 0,
@@ -1270,10 +1564,10 @@ fn a_guest_that_exceeds_the_limit_loses_its_vm() {
 
 /// A guest agent that answers one transfer with fixed frames.
 fn scripted(replies: impl FnOnce(u32) -> Vec<SimpleResponse> + Send + 'static) -> Guest {
-    let (host, mut agent) = UnixStream::pair().unwrap();
+    let [host, (mut requests, mut agent)] = connection();
     std::thread::spawn(move || {
         let id = loop {
-            match read_frame(&mut agent).unwrap().unwrap() {
+            match read_frame(&mut requests).unwrap().unwrap() {
                 SimpleRequest::SimpleGet(get) => break get.id,
                 SimpleRequest::SimplePutFinish { id, .. } => break id,
                 _ => {}
@@ -1284,7 +1578,18 @@ fn scripted(replies: impl FnOnce(u32) -> Vec<SimpleResponse> + Send + 'static) -
         }
     });
     let quiet = std::io::empty;
-    Guest::connect(host.try_clone().unwrap(), host, quiet(), quiet())
+    Guest::connect(host.0, host.1, quiet(), quiet())
+}
+
+/// A file on a full disk.
+struct Full;
+impl Write for Full {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::StorageFull.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -1322,11 +1627,7 @@ fn the_host_checks_size_and_digest_itself() {
         assert!(refused.unwrap_err().contains("different"));
     }
     // A full disk ends the exchange in order.
-    let full = fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
-    let refused = answer(4, digest(b"data")).get(get(), full).unwrap();
+    let refused = answer(4, digest(b"data")).get(get(), Full).unwrap();
     assert!(refused.unwrap_err().contains("cannot write the host file"));
 
     let put = |size| Put {

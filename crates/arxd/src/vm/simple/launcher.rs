@@ -1,36 +1,35 @@
-//! Starts and kills one QEMU/KVM process. A later Windows port replaces this
-//! file (WHPX, named pipes) and keeps the rest.
+//! The QEMU command line, and one file per platform that starts, attaches and
+//! kills the process.
 use super::{
     Caps, STDERR_PORT, STDOUT_PORT,
     config::Settings,
-    guest::{Guest, Tail},
-    scratch::{DISK, SEED, SOCKETS, VARS},
+    guest::Tail,
+    scratch::{DISK, SEED, VARS},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde_json::json;
-use std::{
-    ffi::OsString,
-    io::ErrorKind,
-    os::unix::{
-        net::{UnixListener, UnixStream},
-        process::CommandExt,
-    },
-    path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::{ffi::OsString, path::Path, time::Duration};
+
+#[cfg(target_os = "linux")]
+#[path = "launcher/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "launcher/windows.rs"]
+mod platform;
+
+#[cfg(all(test, windows))]
+pub(super) use platform::serve_ports;
+pub(super) use platform::{Machine, launch};
 
 const ATTACH: Duration = Duration::from_secs(15);
-
-pub(super) struct Machine {
-    child: Child,
-    console: Tail,
-    diagnostics: Tail,
-}
+/// The chardevs of the agent, stdout and stderr ports, in that order.
+const IDS: [&str; 3] = ["agent", "stdout", "stderr"];
+/// Their backends, without the ID.
+type Ports = [String; 3];
 
 /// Every host path travels inside JSON, so none can add a QEMU option. The
 /// writable files are named relative to the VM's own directory.
-pub(super) fn arguments(settings: &Settings, caps: Caps) -> Result<Vec<OsString>> {
+pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<Vec<OsString>> {
     let text = |path: &Path| {
         path.to_str()
             .map(str::to_owned)
@@ -54,18 +53,10 @@ pub(super) fn arguments(settings: &Settings, caps: Caps) -> Result<Vec<OsString>
         // No network card at all, so no inbound, outbound or host access.
         "-nic",
         "none",
-        // The machine dies with the thread that started it, even on SIGKILL.
-        "-run-with",
-        "exit-with-parent=on",
-        "-sandbox",
-        "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-        "-machine",
-        "q35,accel=kvm,pflash0=code,pflash1=vars",
-        "-cpu",
-        "host",
     ]
     .map(str::to_owned)
     .into();
+    args.extend(platform::ACCELERATION.map(str::to_owned));
     args.extend([
         "-smp".into(),
         caps.vcpus.to_string(),
@@ -94,15 +85,14 @@ pub(super) fn arguments(settings: &Settings, caps: Caps) -> Result<Vec<OsString>
     ] {
         args.extend(["-device".into(), device.into()]);
     }
-    for (socket, port) in
-        SOCKETS
-            .iter()
-            .zip([crate::vm::qemu_args::GUEST_PORT, STDOUT_PORT, STDERR_PORT])
-    {
-        let id = socket.trim_end_matches(".sock");
+    for ((id, backend), port) in IDS.iter().zip(platform::ports(dir)).zip([
+        crate::vm::qemu_args::GUEST_PORT,
+        STDOUT_PORT,
+        STDERR_PORT,
+    ]) {
         args.extend([
             "-chardev".into(),
-            format!("socket,id={id},path={socket},server=off"),
+            format!("{backend},id={id}"),
             "-device".into(),
             format!("virtserialport,bus=ports.0,chardev={id},name={port}"),
         ]);
@@ -117,88 +107,4 @@ pub(super) fn arguments(settings: &Settings, caps: Caps) -> Result<Vec<OsString>
         .map(str::to_owned),
     );
     Ok(args.into_iter().map(Into::into).collect())
-}
-
-fn accept(listener: &UnixListener, child: &mut Child, deadline: Instant) -> Result<UnixStream> {
-    listener.set_nonblocking(true)?;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false)?;
-                return Ok(stream);
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error.into()),
-        }
-        ensure!(child.try_wait()?.is_none(), "QEMU exited at start");
-        ensure!(Instant::now() < deadline, "QEMU did not attach its ports");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// `exit-with-parent` follows the calling thread, so that thread must stay
-/// alive for as long as the machine should.
-pub(super) fn launch(settings: &Settings, dir: &Path, caps: Caps) -> Result<(Machine, Guest)> {
-    let listeners = SOCKETS
-        .iter()
-        .map(|name| UnixListener::bind(dir.join(name)).context("cannot bind a VM socket"))
-        .collect::<Result<Vec<_>>>()?;
-    let mut child = Command::new(&settings.qemu)
-        .args(arguments(settings, caps)?)
-        .current_dir(dir)
-        .env_clear()
-        // Ctrl-C reaches arxd, which then stops the machine itself.
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("cannot start QEMU")?;
-    let console = Tail::follow(child.stdout.take().context("QEMU console missing")?);
-    let diagnostics = Tail::follow(child.stderr.take().context("QEMU stderr missing")?);
-    let mut machine = Machine {
-        child,
-        console,
-        diagnostics,
-    };
-    let deadline = Instant::now() + ATTACH;
-    let attached = listeners
-        .iter()
-        .map(|listener| accept(listener, &mut machine.child, deadline))
-        .collect::<Result<Vec<_>>>()
-        .and_then(|streams| {
-            let [agent, stdout, stderr]: [UnixStream; 3] = streams
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("QEMU port missing"))?;
-            Ok(Guest::connect(agent.try_clone()?, agent, stdout, stderr))
-        });
-    match attached {
-        Ok(guest) => Ok((machine, guest)),
-        Err(error) => {
-            machine.kill()?;
-            Err(error.context(machine.diagnostics.output().text))
-        }
-    }
-}
-
-impl Machine {
-    pub fn exited(&mut self) -> Result<bool> {
-        Ok(self.child.try_wait()?.is_some())
-    }
-
-    /// Returns only once the process is gone and reaped.
-    pub fn kill(&mut self) -> Result<()> {
-        // An error means it had already exited; `wait` settles which.
-        let _ = self.child.kill();
-        self.child.wait().context("cannot reap QEMU")?;
-        Ok(())
-    }
-
-    pub fn log(&self) -> String {
-        format!(
-            "{}\n{}",
-            self.diagnostics.output().text,
-            self.console.output().text
-        )
-    }
 }

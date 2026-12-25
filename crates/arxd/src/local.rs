@@ -580,7 +580,7 @@ pub(crate) async fn run_vm_listener(
 
 /// Simple VM mode (ADR 0105): the same authentication and framing, and only
 /// that mode's own tools.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 pub(crate) async fn run_simple_vm_listener(
     listener: impl Acceptor,
     config: Arc<crate::config::Config>,
@@ -623,7 +623,7 @@ struct ConnectionProfile {
     #[cfg(target_os = "linux")]
     build: Option<Arc<crate::service::cluster_build::BuildService>>,
     vm: Option<Arc<crate::mcp::vm::Supervisor>>,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     simple_vm: Option<crate::vm::simple::Tools>,
     request_frames: FramePolicy,
     endpoint_failure: Option<crate::service::Shutdown>,
@@ -1027,7 +1027,7 @@ where
         .map(|_| CloseDelegated(crate::service::Shutdown::default()));
     let transport =
         AsyncRwTransport::new_server(sdk_read, sdk_write).with_max_line_length(sdk_limit);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     if let Some(tools) = profile.simple_vm {
         return serve_inventory(tools, transport).await;
     }

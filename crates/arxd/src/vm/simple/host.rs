@@ -5,6 +5,7 @@ use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256,
     command::{Report, Run},
     config::Settings,
+    dir::Dir,
     guest::{Command, Guest, Receipt, TRANSFER_BUDGET},
     launcher,
     scratch::{DISK, SEED, Scratch, VARS, empty_overlay},
@@ -18,10 +19,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::fs::OpenOptionsExt,
-    },
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     time::{Duration, Instant, SystemTime},
@@ -111,7 +108,7 @@ struct Slot {
 }
 
 /// The host now, with the free space where the directory is.
-type Observe = fn(BorrowedFd<'_>) -> Result<HostObservation>;
+type Observe = fn(&Dir) -> Result<HostObservation>;
 
 pub(super) struct Host {
     settings: Settings,
@@ -148,12 +145,12 @@ pub(super) fn verify_image(mut image: impl Read, length: u64, sha256: &str) -> R
 }
 
 fn new_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dir.join(name))?
-        .write_all(bytes)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // On Windows the private directory passes its access rights on.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(dir.join(name))?.write_all(bytes)?;
     Ok(())
 }
 
@@ -168,8 +165,7 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn observe(dir: BorrowedFd<'_>) -> Result<HostObservation> {
-    let disk = rustix::fs::fstatvfs(dir)?;
+fn observe(dir: &Dir) -> Result<HostObservation> {
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     Ok(HostObservation {
@@ -178,7 +174,7 @@ fn observe(dir: BorrowedFd<'_>) -> Result<HostObservation> {
         logical_cpus: Some(u32::try_from(std::thread::available_parallelism()?.get())?),
         available_ram: Some(system.available_memory()),
         capacity: Some(Capacity {
-            free_bytes: disk.f_bavail.saturating_mul(disk.f_frsize),
+            free_bytes: dir.free_bytes()?,
             managed_bytes: 0,
         }),
     })
@@ -220,13 +216,9 @@ impl Host {
         settings: Settings,
         observe: Observe,
     ) -> Result<Arc<Self>> {
-        let lock = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(state_dir.join("lock"))
+        let state = Dir::open(state_dir).context("state_dir refused")?;
+        let lock = state
+            .open_or_create("lock")
             .context("cannot open the state lock")?;
         ensure!(
             lock.try_lock().is_ok(),
@@ -241,7 +233,7 @@ impl Host {
             settings,
             observe,
             transfer,
-            scratch: Scratch::open(state_dir)?,
+            scratch: Scratch::open(&state, state_dir)?,
             slot: Mutex::default(),
             _lock: lock,
         };
@@ -271,7 +263,7 @@ impl Host {
         {
             return Err("only one VM at a time; delete the current one first".into());
         }
-        admit(caps, (self.observe)(self.scratch.as_fd())?)?;
+        admit(caps, (self.observe)(self.scratch.root())?)?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| Refused("no randomness for an ID".into()))?;
         let vm = Arc::new(Vm {
@@ -478,7 +470,7 @@ impl Host {
         overwrite: bool,
     ) -> Result<Destination, Refused> {
         let dir = self.transfer_dir()?;
-        let disk = (self.observe)(dir.as_fd())?
+        let disk = (self.observe)(dir.root())?
             .capacity
             .ok_or("the free disk space is unknown")?;
         policy()

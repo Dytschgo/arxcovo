@@ -1,21 +1,16 @@
 //! The only code in simple mode that creates or deletes files.
 //!
 //! Every VM has one directory, `STATE/vms/<id>`, reached only relative to the
-//! held `vms` descriptor and never by joining caller input into a path.
+//! held `vms` directory and never by joining caller input into a path.
 //! Removal unlinks a fixed list of names and then the empty directory. There
 //! is no recursive delete, no link is followed, and a directory that lacks
 //! this mode's own record or holds an unknown entry is left untouched.
+use super::dir::{Dir, Fault, Kind};
 use crate::vm::Id;
 use anyhow::{Context, Result, bail, ensure};
-use rustix::{
-    fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags},
-    io::Errno,
-};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
     io::{Read, Write},
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
 };
 
@@ -24,8 +19,13 @@ const CREATOR: &str = "arxcovo-simple-vm";
 pub(super) const DISK: &str = "disk.qcow2";
 pub(super) const VARS: &str = "vars.fd";
 pub(super) const SEED: &str = "seed.iso";
+#[cfg(unix)]
 pub(super) const SOCKETS: [&str; 3] = ["agent.sock", "stdout.sock", "stderr.sock"];
+#[cfg(unix)]
 const FILES: [&str; 6] = [DISK, VARS, SEED, SOCKETS[0], SOCKETS[1], SOCKETS[2]];
+/// Windows named pipes are not files.
+#[cfg(windows)]
+const FILES: [&str; 3] = [DISK, VARS, SEED];
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +35,7 @@ struct Record {
 }
 
 pub(super) struct Scratch {
-    root: OwnedFd,
+    root: Dir,
     path: PathBuf,
 }
 
@@ -50,62 +50,46 @@ pub(super) fn parse_id(value: &str) -> Option<Id> {
     Some(id)
 }
 
-pub(super) fn open_dir(at: impl AsFd, name: impl rustix::path::Arg) -> Result<OwnedFd> {
-    Ok(rustix::fs::openat(
-        at,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?)
-}
-
-pub(super) fn require_private_dir(dir: &OwnedFd) -> Result<rustix::fs::Stat> {
-    let stat = rustix::fs::fstat(dir)?;
-    ensure!(
-        stat.st_uid == crate::unix_ffi::effective_uid() && stat.st_mode & 0o077 == 0,
-        "not a private directory of this login"
-    );
-    Ok(stat)
-}
-
 impl Scratch {
-    pub fn open(state_dir: &Path) -> Result<Self> {
-        let state = open_dir(CWD, state_dir)?;
-        require_private_dir(&state)?;
-        match rustix::fs::mkdirat(&state, "vms", Mode::RWXU) {
-            Ok(()) | Err(Errno::EXIST) => {}
+    pub fn open(state: &Dir, state_dir: &Path) -> Result<Self> {
+        match state.make_dir("vms") {
+            Ok(()) | Err(Fault::Exists) => {}
             Err(error) => return Err(error.into()),
         }
-        let root = open_dir(&state, "vms").context("STATE/vms is not a plain directory")?;
-        require_private_dir(&root)?;
+        let root = state
+            .dir("vms")
+            .context("STATE/vms is not a plain directory")?;
+        root.require_private()?;
         Ok(Self {
             root,
             path: state_dir.join("vms"),
         })
     }
 
+    /// Where every VM's files are.
+    pub fn root(&self) -> &Dir {
+        &self.root
+    }
+
     /// A fresh directory whose first file is the record that permits removal.
     pub fn create(&self, id: Id) -> Result<PathBuf> {
         let name = hex::encode(id);
-        rustix::fs::mkdirat(&self.root, name.as_str(), Mode::RWXU)?;
-        let dir = open_dir(&self.root, name.as_str())?;
+        self.root.make_dir(&name)?;
+        let dir = self.root.dir(&name)?;
         let record = serde_json::to_vec(&Record {
             created_by: CREATOR.into(),
             id: name.clone(),
         })?;
-        let written = rustix::fs::openat(
-            &dir,
-            RECORD,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(std::io::Error::from)
-        .and_then(|file| File::from(file).write_all(&record));
+        let written = dir
+            .create(RECORD)
+            .map_err(anyhow::Error::from)
+            .and_then(|mut file| Ok(file.write_all(&record)?));
         if let Err(error) = written {
             // Only our own just-made names; anything else keeps the directory.
-            let _ = rustix::fs::unlinkat(&dir, RECORD, AtFlags::empty());
-            let _ = rustix::fs::unlinkat(&self.root, name.as_str(), AtFlags::REMOVEDIR);
-            return Err(error.into());
+            let _ = dir.remove_file(RECORD);
+            drop(dir);
+            let _ = self.root.remove_dir(&name);
+            return Err(error);
         }
         Ok(self.path.join(name))
     }
@@ -113,54 +97,34 @@ impl Scratch {
     /// Checks everything before the first unlink. Repeatable after a failure.
     pub fn remove(&self, id: Id) -> Result<()> {
         let name = hex::encode(id);
-        let dir = match rustix::fs::openat(
-            &self.root,
-            name.as_str(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
+        let dir = match self.root.dir(&name) {
             Ok(dir) => dir,
-            Err(Errno::NOENT) => return Ok(()),
+            Err(Fault::Missing) => return Ok(()),
             Err(error) => bail!("VM directory refused: {error}"),
         };
-        let stat = require_private_dir(&dir)?;
+        dir.require_private()?;
         ensure!(
-            stat.st_dev == rustix::fs::fstat(&self.root)?.st_dev,
+            dir.same_volume(&self.root)?,
             "VM directory is on another filesystem"
         );
         let mut entries = Vec::new();
-        for entry in Dir::read_from(&dir)? {
-            let entry = entry?;
-            match entry.file_name().to_str() {
-                Ok("." | "..") => {}
-                Ok(name) if name == RECORD || FILES.contains(&name) => {
-                    let kind = rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                    ensure!(
-                        matches!(
-                            FileType::from_raw_mode(kind.st_mode),
-                            FileType::RegularFile | FileType::Socket
-                        ),
-                        "VM directory holds a link or another unexpected object"
-                    );
-                    entries.push(name.to_owned());
-                }
-                _ => bail!("VM directory holds an entry this mode did not create"),
-            }
+        for entry in dir.names()? {
+            let entry = entry
+                .filter(|name| name == RECORD || FILES.contains(&name.as_str()))
+                .context("VM directory holds an entry this mode did not create")?;
+            ensure!(
+                dir.kind(&entry)? != Kind::Other,
+                "VM directory holds a link or another unexpected object"
+            );
+            entries.push(entry);
         }
         // An empty directory is what an interrupted removal leaves behind.
         if !entries.is_empty() {
             let mut text = String::new();
-            File::from(
-                rustix::fs::openat(
-                    &dir,
-                    RECORD,
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .context("VM record missing")?,
-            )
-            .take(4096)
-            .read_to_string(&mut text)?;
+            dir.read(RECORD)
+                .context("VM record missing")?
+                .take(4096)
+                .read_to_string(&mut text)?;
             let record: Record = serde_json::from_str(&text).context("VM record invalid")?;
             ensure!(
                 record.created_by == CREATOR && record.id == name,
@@ -170,52 +134,37 @@ impl Scratch {
         // The record goes last, so an interrupted removal can be repeated.
         entries.sort_by_key(|entry| entry == RECORD);
         for entry in entries {
-            rustix::fs::unlinkat(&dir, entry.as_str(), AtFlags::empty())?;
+            dir.remove_file(&entry)?;
         }
-        rustix::fs::unlinkat(&self.root, name.as_str(), AtFlags::REMOVEDIR)?;
+        // Windows removes no directory that is still held.
+        drop(dir);
+        self.root.remove_dir(&name)?;
         Ok(())
     }
 
     /// Directories left by a daemon that did not shut down cleanly.
     pub fn leftovers(&self) -> Result<Vec<Id>> {
-        let mut ids = Vec::new();
-        for entry in Dir::read_from(&self.root)? {
-            let entry = entry?;
-            match entry.file_name().to_str() {
-                Ok("." | "..") => {}
-                name => ids.push(
-                    name.ok()
-                        .and_then(parse_id)
-                        .context("STATE/vms holds an entry this mode did not create")?,
-                ),
-            }
-        }
-        Ok(ids)
+        self.root
+            .names()?
+            .into_iter()
+            .map(|name| {
+                name.as_deref()
+                    .and_then(parse_id)
+                    .context("STATE/vms holds an entry this mode did not create")
+            })
+            .collect()
     }
 
-    /// QEMU holds locks on its disk for as long as it lives.
+    /// Whether a machine still has the VM's disk open.
     pub fn in_use(&self, id: Id) -> Result<bool> {
-        let disk = match rustix::fs::openat(
-            &self.root,
-            format!("{}/{DISK}", hex::encode(id)),
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(disk) => disk,
-            Err(Errno::NOENT) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        match rustix::fs::fcntl_lock(&disk, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(false),
-            Err(Errno::ACCESS | Errno::AGAIN) => Ok(true),
-            Err(error) => Err(error.into()),
+        let used = self
+            .root
+            .dir(&hex::encode(id))
+            .and_then(|dir| dir.in_use(DISK));
+        match used {
+            Err(Fault::Missing) => Ok(false),
+            used => Ok(used?),
         }
-    }
-}
-
-impl AsFd for Scratch {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.root.as_fd()
     }
 }
 

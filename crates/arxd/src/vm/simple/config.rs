@@ -39,17 +39,48 @@ pub(super) struct Loaded {
     pub state: RootPin,
 }
 
-/// Root would turn every mistake here into a host-wide one.
-pub(super) fn require_ordinary_login(euid: u32) -> Result<()> {
-    ensure!(euid != 0, "simple VM mode refuses to run as root");
+/// Root, or on Windows an elevated or service token (ADR 0029).
+pub(super) fn privileged() -> Result<bool> {
+    #[cfg(unix)]
+    return Ok(crate::unix_ffi::effective_uid() == 0);
+    #[cfg(windows)]
+    crate::client_config::elevated().map_err(|_| anyhow::anyhow!("cannot inspect this login"))
+}
+
+/// Such rights would turn every mistake here into a host-wide one.
+pub(super) fn require_ordinary_login(privileged: bool) -> Result<()> {
+    ensure!(
+        !privileged,
+        "simple VM mode refuses to run as root or as an elevated administrator"
+    );
     Ok(())
+}
+
+/// Whether `path`, which exists, is `dir` or below it.
+fn within(path: &Path, dir: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    return Ok(path.starts_with(dir));
+    // Windows compares names without case.
+    #[cfg(windows)]
+    Ok(crate::config::windows_path_contains(dir, &vm_path(path)?))
+}
+
+/// Windows pipe names, too, ignore case.
+pub(super) fn same_endpoint(installed: &Path, address: &str) -> bool {
+    if cfg!(windows) {
+        installed
+            .to_str()
+            .is_none_or(|installed| installed.eq_ignore_ascii_case(address))
+    } else {
+        installed == Path::new(address)
+    }
 }
 
 /// As private as `state_dir`, and apart from it and the installed service.
 fn transfer_dir(dir: &Path, state_dir: &Path, layout: &Layout) -> Result<()> {
     let real = vm_path(dir).context("transfer_dir refused")?;
     ensure!(
-        !real.starts_with(state_dir) && !state_dir.starts_with(&real),
+        !within(&real, state_dir)? && !within(state_dir, &real)?,
         "transfer_dir overlaps state_dir"
     );
     ensure!(
@@ -62,7 +93,7 @@ fn transfer_dir(dir: &Path, state_dir: &Path, layout: &Layout) -> Result<()> {
 }
 
 pub(super) fn load(path: &Path) -> Result<Loaded> {
-    require_ordinary_login(crate::unix_ffi::effective_uid())?;
+    require_ordinary_login(privileged()?)?;
     let bytes = config_bytes(path).context("configuration file refused")?;
     let value = crate::local::check_json(&bytes).context("configuration is not strict JSON")?;
     let file: File = serde_json::from_value(value)
@@ -78,7 +109,7 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
     // Never the installed service's state or endpoint, whoever owns them.
     let layout = Layout::system()?;
     ensure!(
-        layout.endpoint() != Path::new(&file.local.address),
+        !same_endpoint(layout.endpoint(), &file.local.address),
         "the installed service's endpoint is reserved"
     );
     let state_dir = vm_path(&file.state_dir).context("state_dir refused")?;
@@ -104,6 +135,8 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
         // An agent must not be able to replace what arxd itself relies on.
         for own in [
             path,
+            // A Windows pipe is in no directory.
+            #[cfg(unix)]
             Path::new(&file.local.address),
             &settings.qemu,
             &settings.firmware_code,
@@ -112,7 +145,7 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
             &settings.guest_agent,
         ] {
             ensure!(
-                !own.starts_with(dir),
+                !within(own, dir)?,
                 "transfer_dir contains {}, which arxd uses",
                 own.display()
             );

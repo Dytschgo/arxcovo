@@ -1,6 +1,7 @@
 # 0105: Simple VM mode
 
-Status: owner-directed, 2026-12-25. Linux x86-64 only.
+Status: owner-directed, 2026-12-25. Linux x86-64, and Windows x86-64 as amended
+below.
 
 The owner decided to get one real VM running first and to make it safe
 afterwards. The strict Linux path (ADRs 0092 to 0104) is not finished and still
@@ -58,10 +59,8 @@ output or document may call it isolated in the strict path's sense.
 
 ## Later
 
-Outbound internet as an explicit option, files in and out, several VMs, and a
-Windows port (only `launcher.rs` and the socket types are Linux-specific). The
-strict path stays the default and the goal for real use. Each of these is its
-own decision.
+Outbound internet as an explicit option, and several VMs. The strict path stays
+the default and the goal for real use. Each of these is its own decision.
 
 ## Amendment, 2026-12-25: root and longer commands
 
@@ -124,3 +123,33 @@ one treats a transfer as a protocol error, which ends the VM.
 
 What comes out of a VM is data from an untrusted machine. The transfer limits
 where it lands and how large it is, not what it contains.
+
+## Amendment, 2026-12-25: Windows
+
+Owner-directed, as the next step of simple mode. The same mode, tools, limits,
+image, seed and guest agent, on Windows x86-64 with QEMU and WHPX. Linux is
+unchanged. Only `launcher/` and `dir/` have a file per platform; the rules about
+what may be created, replaced and removed are shared.
+
+- **Login.** It runs as the owner's ordinary login (`current_user`, ADR 0029)
+  and refuses an elevated administrator or service token, as Linux refuses root.
+- **QEMU's end.** QEMU is created inside a Job Object that kills its members when
+  the last handle closes, and only `arxd` holds one. So QEMU ends with `arxd`,
+  even if `arxd` is killed. The next start removes the files.
+- **MCP** uses a named pipe for this login instead of a Unix socket, and the
+  same token.
+- **The agent's three ports** are named pipes too, with the VM's random ID in
+  their names. QEMU creates its own pipes with default access rights, so `arxd`
+  first creates each name with rights for this login only and no network access.
+  Windows applies the first instance's rights to every later one. Nothing listens
+  on TCP or UDP.
+- **Files.** Each path component is opened relative to a held handle, and a
+  junction or link is refused. Private means an access list with only this login
+  and the system. A transfer also refuses names that Windows reads as something
+  else: drives, alternate streams, device names, and names that end in a dot or a
+  space. `state_dir` and `transfer_dir` must be on local NTFS volumes.
+- **QEMU's messages** contain host paths there, so they appear only in `arxd`'s
+  terminal. A tool reply about a failed VM has the guest's console.
+
+What Windows lacks: QEMU has no seccomp sandbox there, so a guest that escapes
+QEMU holds the login's full rights. The Job limits only its lifetime.

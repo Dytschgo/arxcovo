@@ -1,0 +1,124 @@
+//! QEMU with KVM, attached through Unix sockets in the VM's own directory.
+use super::{Ports, Tail, arguments};
+use crate::vm::simple::{Caps, config::Settings, guest::Guest, scratch::SOCKETS};
+use anyhow::{Context, Result, ensure};
+use std::{
+    io::ErrorKind,
+    os::unix::{
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub(in super::super) struct Machine {
+    child: Child,
+    console: Tail,
+    diagnostics: Tail,
+}
+
+pub(super) fn ports(_: &Path) -> Ports {
+    SOCKETS.map(|socket| format!("socket,path={socket},server=off"))
+}
+
+pub(super) const ACCELERATION: [&str; 8] = [
+    // The machine dies with the thread that started it, even on SIGKILL.
+    "-run-with",
+    "exit-with-parent=on",
+    "-sandbox",
+    "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+    "-machine",
+    "q35,accel=kvm,pflash0=code,pflash1=vars",
+    "-cpu",
+    "host",
+];
+
+fn accept(listener: &UnixListener, child: &mut Child, deadline: Instant) -> Result<UnixStream> {
+    listener.set_nonblocking(true)?;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        ensure!(child.try_wait()?.is_none(), "QEMU exited at start");
+        ensure!(Instant::now() < deadline, "QEMU did not attach its ports");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `exit-with-parent` follows the calling thread, so that thread must stay
+/// alive for as long as the machine should.
+pub(in super::super) fn launch(
+    settings: &Settings,
+    dir: &Path,
+    caps: Caps,
+) -> Result<(Machine, Guest)> {
+    let listeners = SOCKETS
+        .iter()
+        .map(|name| UnixListener::bind(dir.join(name)).context("cannot bind a VM socket"))
+        .collect::<Result<Vec<_>>>()?;
+    let mut child = Command::new(&settings.qemu)
+        .args(arguments(settings, caps, dir)?)
+        .current_dir(dir)
+        .env_clear()
+        // Ctrl-C reaches arxd, which then stops the machine itself.
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("cannot start QEMU")?;
+    let console = Tail::follow(child.stdout.take().context("QEMU console missing")?);
+    let diagnostics = Tail::follow(child.stderr.take().context("QEMU stderr missing")?);
+    let mut machine = Machine {
+        child,
+        console,
+        diagnostics,
+    };
+    let deadline = Instant::now() + super::ATTACH;
+    let attached = listeners
+        .iter()
+        .map(|listener| accept(listener, &mut machine.child, deadline))
+        .collect::<Result<Vec<_>>>()
+        .and_then(|streams| {
+            let [agent, stdout, stderr]: [UnixStream; 3] = streams
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("QEMU port missing"))?;
+            Ok(Guest::connect(agent.try_clone()?, agent, stdout, stderr))
+        });
+    match attached {
+        Ok(guest) => Ok((machine, guest)),
+        Err(error) => {
+            machine.kill()?;
+            Err(error.context(machine.diagnostics.output().text))
+        }
+    }
+}
+
+impl Machine {
+    pub fn exited(&mut self) -> Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+
+    /// Returns only once the process is gone and reaped.
+    pub fn kill(&mut self) -> Result<()> {
+        // An error means it had already exited; `wait` settles which.
+        let _ = self.child.kill();
+        self.child.wait().context("cannot reap QEMU")?;
+        Ok(())
+    }
+
+    pub fn log(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.diagnostics.output().text,
+            self.console.output().text
+        )
+    }
+}

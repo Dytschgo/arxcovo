@@ -88,7 +88,7 @@ fn main() {
         .build()
         .expect("foreground runtime");
     // Simple VM mode (ADR 0105) starts only from this exact flag.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     if args
         .first()
         .is_some_and(|arg| arg == arxd::vm::simple::FLAG)

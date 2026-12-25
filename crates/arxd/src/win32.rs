@@ -10,6 +10,9 @@ pub(crate) mod event;
 #[cfg(target_arch = "x86_64")]
 #[path = "win32/launch_acl.rs"]
 pub(crate) mod launch_acl;
+#[cfg(target_arch = "x86_64")]
+#[path = "win32/spawn.rs"]
+pub(crate) mod spawn;
 #[cfg(test)]
 pub(crate) use event::create_event;
 use std::{
