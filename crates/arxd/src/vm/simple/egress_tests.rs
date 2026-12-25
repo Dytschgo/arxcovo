@@ -1,16 +1,23 @@
 //! The outbound proxy: which destinations it refuses, what it forwards, and
 //! how its connections end. No test here leaves this machine.
 use super::egress::{
-    Host, Internet, Kind, Outside, Own, Proxy, Refusal, Request, is_near, is_public, parse,
+    Host, Internet, Kind, Outside, Own, Port, Proxy, Refusal, Request, is_near, is_public, parse,
 };
+#[cfg(windows)]
+use super::launcher::pair;
+use arx_guest::simple::egress::Frame;
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::unix::net::UnixStream,
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+fn pair() -> (std::os::unix::net::UnixStream, impl Port) {
+    std::os::unix::net::UnixStream::pair().unwrap()
+}
 
 const FORBIDDEN: &str = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
 const BAD: &str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
@@ -122,9 +129,28 @@ fn the_hosts_own_networks_are_never_public() {
         assert!(!near("5.9.1.2", prefix, "5.9.1.3"));
     }
     assert!(!near("5.9.1.2", 24, HOME) && !near(HOME, 64, "5.9.1.2"));
-    // The real source knows this machine.
+}
+
+#[test]
+fn the_real_source_knows_this_machine() {
     let own = Internet.own();
+    assert!(!own.is_empty());
+    #[cfg(unix)]
     assert!(own.contains(&(ip("127.0.0.1"), 8)), "{}", own.len());
+    // Windows does not list loopback, which is never public anyway. Whatever
+    // address this host would use towards the internet must be there. That is
+    // a look at the routes; nothing is sent.
+    for (any, public) in [("0.0.0.0", PUBLIC), ("::", "2606:4700::1111")] {
+        let Ok(socket) = UdpSocket::bind((ip(any), 0)) else {
+            continue;
+        };
+        if socket.connect((ip(public), 443)).is_ok() {
+            let used = socket.local_addr().unwrap().ip();
+            // Not printed: a log is no place for it.
+            assert!(own.iter().any(|(own, _)| *own == used));
+            assert!(own.iter().any(|own| is_near(*own, used)));
+        }
+    }
 }
 
 /// An outside world with a few names, whose only server is `server`.
@@ -422,12 +448,12 @@ fn a_request_that_could_be_read_in_two_ways_is_refused() {
 }
 
 /// The guest's end of a running proxy, as an address clients can connect to.
-fn attached(proxy: Proxy) -> (SocketAddr, UnixStream) {
-    let (guest, host) = UnixStream::pair().unwrap();
+fn attached(proxy: Proxy) -> (SocketAddr, impl Port) {
+    let (guest, host) = pair();
     proxy.attach(host).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let (reader, writer) = (guest.try_clone().unwrap(), guest.try_clone().unwrap());
+    let (reader, writer) = (guest.share().unwrap(), guest.share().unwrap());
     std::thread::spawn(move || arx_guest::simple::egress::forward(&listener, reader, writer));
     (address, guest)
 }
@@ -662,11 +688,40 @@ fn a_closed_port_ends_a_running_download() {
         arrivals.recv_timeout(Duration::from_secs(20)).unwrap();
     }
     let started = Instant::now();
-    guest.shutdown(Shutdown::Both).unwrap();
+    guest.close();
     served.join().unwrap();
     assert_eq!(silent.read(&mut [0]).unwrap_or(0), 0);
     // Not after the idle limit: at once.
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// QEMU on Windows reads nothing from its pipe while it waits for this side to
+/// read it. So whatever the VM does, this side must go on reading.
+#[test]
+fn a_vm_that_reads_nothing_cannot_block_the_port() {
+    let (upstream, _served) = server(1, |mut stream| {
+        read_head(&mut stream);
+        while stream.write_all(&[0; 4096]).is_ok() {}
+    });
+    let (_outside, proxy) = fake(Some(upstream));
+    let (mut guest, host) = pair();
+    proxy.attach(host).unwrap();
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Its answer fills the port, and then every thread waits to write.
+        Frame::Open { id: 1 }.write(&mut guest).unwrap();
+        let bytes = b"GET http://public.example/ HTTP/1.1\r\n\r\n".to_vec();
+        Frame::Data { id: 1, bytes }.write(&mut guest).unwrap();
+        // This side has enough of it at some point, and may close the port.
+        for id in 2..20_000 {
+            let open = Frame::Open { id }.write(&mut guest);
+            if open.and(Frame::Reset { id }.write(&mut guest)).is_err() {
+                break;
+            }
+        }
+        done.send(()).unwrap();
+    });
+    ended.recv_timeout(Duration::from_secs(30)).unwrap();
 }
 
 #[test]

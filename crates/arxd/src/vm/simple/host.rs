@@ -184,12 +184,6 @@ pub(super) fn admit(caps: Caps, observed: HostObservation) -> Result<(), Refused
     if !caps.valid() {
         return Err("vcpus, memory_mib or lifetime_seconds is outside the limits".into());
     }
-    if caps.internet && !launcher::INTERNET {
-        return Err(
-            "internet access for a VM is not available on Windows yet; create it without internet"
-                .into(),
-        );
-    }
     let resources = Resources {
         vcpus: caps.vcpus,
         guest_ram: u64::from(caps.memory_mib) * MIB,

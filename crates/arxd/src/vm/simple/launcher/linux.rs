@@ -3,13 +3,14 @@ use super::{Ports, Tail, arguments};
 use crate::vm::simple::{
     Caps,
     config::Settings,
-    egress,
+    egress::{self, Port},
     guest::Guest,
     scratch::{self, SOCKETS},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    io::ErrorKind,
+    io::{self, ErrorKind},
+    net::Shutdown,
     os::unix::{
         net::{UnixListener, UnixStream},
         process::CommandExt,
@@ -30,7 +31,22 @@ pub(super) fn ports(_: &Path) -> Ports {
 }
 
 /// The backend of the port for a VM with internet access.
-pub(super) const EGRESS: Option<&str> = Some("socket,path=egress.sock,server=off");
+pub(super) fn egress(_: &Path) -> String {
+    format!("socket,path={},server=off", scratch::EGRESS)
+}
+
+/// What such a VM's console needs beyond that of any other.
+pub(super) const EGRESS_CONSOLE: &str = "";
+
+impl Port for UnixStream {
+    fn share(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn close(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+}
 
 pub(super) const ACCELERATION: [&str; 8] = [
     // The machine dies with the thread that started it, even on SIGKILL.

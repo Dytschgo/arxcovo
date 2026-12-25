@@ -18,15 +18,15 @@ mod platform;
 #[path = "launcher/windows.rs"]
 mod platform;
 
-#[cfg(all(test, windows))]
-pub(super) use platform::serve_ports;
 pub(super) use platform::{Machine, launch};
+#[cfg(all(test, windows))]
+pub(super) use platform::{has_egress, pair, serve_ports};
 
-/// Whether this platform can give a VM internet access.
-pub(super) const INTERNET: bool = platform::EGRESS.is_some();
 const ATTACH: Duration = Duration::from_secs(15);
 /// The chardevs of the agent, stdout and stderr ports, in that order.
 const IDS: [&str; 3] = ["agent", "stdout", "stderr"];
+/// One more, last, for a VM with internet access.
+const EGRESS: &str = "egress";
 /// Their backends, without the ID.
 type Ports = [String; 3];
 
@@ -95,8 +95,7 @@ pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<V
         .zip([crate::vm::qemu_args::GUEST_PORT, STDOUT_PORT, STDERR_PORT])
         .collect();
     if caps.internet {
-        let backend = platform::EGRESS.context("no internet access on this platform")?;
-        ports.push((("egress", backend.into()), EGRESS_PORT));
+        ports.push(((EGRESS, platform::egress(dir)), EGRESS_PORT));
     }
     for ((id, backend), port) in ports {
         args.extend([
@@ -106,14 +105,16 @@ pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<V
             format!("virtserialport,bus=ports.0,chardev={id},name={port}"),
         ]);
     }
-    args.extend(
-        [
-            "-chardev",
-            "stdio,id=console,signal=off",
-            "-serial",
-            "chardev:console",
-        ]
-        .map(str::to_owned),
-    );
+    let input = if caps.internet {
+        platform::EGRESS_CONSOLE
+    } else {
+        ""
+    };
+    args.extend([
+        "-chardev".into(),
+        format!("stdio,id=console,signal=off{input}"),
+        "-serial".into(),
+        "chardev:console".into(),
+    ]);
     Ok(args.into_iter().map(Into::into).collect())
 }
