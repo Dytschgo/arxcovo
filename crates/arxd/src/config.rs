@@ -254,7 +254,7 @@ impl Config {
     }
 }
 
-fn config_bytes(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn config_bytes(path: &Path) -> Result<Vec<u8>> {
     checked_path(path)?;
     crate::security::private(path)?;
     anyhow::ensure!(path.is_file(), "configuration file required");

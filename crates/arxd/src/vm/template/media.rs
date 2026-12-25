@@ -85,6 +85,34 @@ impl<'a> Image<'a, 2> {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl<'a> Image<'a, 4> {
+    /// The simple mode seed (ADR 0105).
+    pub(super) fn simple(files: [&'a [u8]; 4]) -> Option<Self> {
+        let lengths = files.map(<[u8]>::len);
+        for (length, limit) in lengths.into_iter().zip([MAX_GUEST, 1024, 1024, 16 * 1024]) {
+            if length > limit {
+                return None;
+            }
+        }
+        let (extents, sectors) = file_extents(lengths)?;
+        Some(Self {
+            files,
+            extents,
+            sectors,
+            label: "CIDATA",
+            primary: ["ARXGUEST.;1", "METADATA.;1", "NETWORK.;1", "USERDATA.;1"],
+            joliet: [
+                "arx-guest.;1",
+                "meta-data.;1",
+                "network-config.;1",
+                "user-data.;1",
+            ],
+            joliet_order: [0, 1, 2, 3],
+        })
+    }
+}
+
 impl<'a> Image<'a, 5> {
     pub(super) fn windows(files: [&'a [u8]; 5]) -> Option<Self> {
         let lengths = files.map(<[u8]>::len);

@@ -15,6 +15,14 @@ pub(in crate::vm) use ubuntu::{
     DETACHED_HEALTH as UBUNTU_DETACHED_HEALTH, installed_witness_script,
 };
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// The simple mode seed: agent, meta-data, network-config and user-data.
+pub(super) fn simple_seed(files: [&[u8]; 4]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    media::Image::simple(files)?.write(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 pub(super) fn windows_recipe_id() -> super::Id {
     windows::catalog_id()
 }

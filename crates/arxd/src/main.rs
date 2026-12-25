@@ -83,11 +83,29 @@ fn main() {
         eprintln!("arxd: usage: arxd mcp-stdio --client-config FILE");
         std::process::exit(2);
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("foreground runtime")
-        .block_on(foreground());
+        .expect("foreground runtime");
+    // Simple VM mode (ADR 0105) starts only from this exact flag.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if args
+        .first()
+        .is_some_and(|arg| arg == arxd::vm::simple::FLAG)
+    {
+        if args.len() != 3 || args[1] != "--config" {
+            eprintln!("arxd: usage: arxd --simple-vm-mode --config FILE");
+            std::process::exit(2);
+        }
+        let result = runtime.block_on(arxd::vm::simple::run(&PathBuf::from(&args[2])));
+        if let Err(error) = result {
+            // The owner's own terminal; no token is ever part of an error.
+            eprintln!("arxd: simple VM mode: {error:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    runtime.block_on(foreground());
 }
 
 async fn foreground() {
