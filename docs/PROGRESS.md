@@ -67,7 +67,7 @@ Builders are taken from the commit trailers, reviews from the `agent-review` sta
 
 - **The real run [51619518899](https://github.com/Dytschgo/arxcovo/actions/runs/51619518899) on `48532fcb3` was INCONCLUSIVE. That is not a pass.** It stopped after 4 of 21 boots, before any DNS change. In the two control boots without a fence, all 6 UDP queries were answered, but only 1 of 6 TCP queries.
 - **Cause, by the evidence so far:** the guest's `nc` closes its sending side right after the query, and the runner's DNS server then drops the connection. #1136 showed this server behaviour in two runs. The guest itself was not run again.
-- The one further run the owner approved after the first is used up. A second run needs a new owner decision.
+- The one further run the owner approved after the first is used up. Another run needs a new owner decision.
 - The guest boot check [51618945186](https://github.com/Dytschgo/arxcovo/actions/runs/51618945186) and the `pktmon` trial [51607077135](https://github.com/Dytschgo/arxcovo/actions/runs/51607077135) succeeded. An earlier trial, [51601429993](https://github.com/Dytschgo/arxcovo/actions/runs/51601429993), refused before it started anything; #1132 fixed that.
 - Further DNS trials are on hold.
 
