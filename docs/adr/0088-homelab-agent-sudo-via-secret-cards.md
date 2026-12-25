@@ -95,14 +95,17 @@ exception, **one combined undo card, "back to the old service"**, runs these ste
   and starts nothing.
 - It sets new files aside and never deletes them.
 - After an interruption the same card can be run again. Each repeat is a new typed approval.
-- It works only while the new `arxd` service has never been started, so only until the new
-  program's setup has begun (card `S6-10`). After that there is no prepared way back to the
-  old release. The card proves "never started" itself from evidence on the host. It refuses
+- It works only while the new `arxd` service has never been started, and only until the stage
+  installer in `S6-10` has made its first change. After that there is no prepared way back to
+  the old release. The card proves both parts itself from evidence on the host. It refuses
   if that evidence is missing or unclear. The order of the cards alone is not enough.
   `S6-04` runs the `arxd` program for `service install`; that is no start of the service.
+  *Dylan was told "until the new program's setup has begun". The babysitter made that point
+  exact on 2026-12-24, under Dylan's delegation.*
 - It takes 1 approval in most cases. It takes 2 when the session stops in grant `G2` after
-  the handover and before `S6-10` has begun: the emergency stop `S6-10-stop-recovery` stays a
-  separate card, and a person reads its findings first.
+  the handover and before the stage installer in `S6-10` has made its first change: the
+  emergency stop `S6-10-stop-recovery` stays a separate card, and a person reads its findings
+  first.
 
 **What is given up:** a person's look between these recovery steps. That look stays required
 everywhere else, for every other card.
