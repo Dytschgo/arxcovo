@@ -25,8 +25,9 @@ The largest frame was 28,867 bytes against the 65,536-byte limit.
   before guest creation, while running and after restart. Login and logout
   bracketed authenticated reads with HTTP 401. The installed service and the
   existing configurations were untouched.
-- A separate, explicitly authorized static fixture booted twice on the same
-  disk. The service saw the configured GET. HTTP 204 and 200 were healthy,
+- A separate static fixture booted twice on the same disk. The owner
+  explicitly authorized deleting that one test VM after the run. The service
+  saw the configured GET. HTTP 204 and 200 were healthy,
   503 and 302 were unhealthy, and a closed port yielded no HTTP code. The
   redirect was never followed. Both stops rejected new probes. After a dry
   run and identity check, only that test fixture was removed. This run used
@@ -67,9 +68,10 @@ and hardware fixtures used the designated scratch drive.
 
 ### What ran on Linux
 
-Claude Opus 5.6 high built the same reviewed source with Rust 1.95.0 as the
-ordinary login. The CI binary needed a GitHub login there. The public source
-archive matched its expected digest and the build inputs matched the Git tree.
+Claude Opus 5.6 high used the ordinary login to make a debug build of the
+same reviewed source with Rust 1.95.0. The CI binary needed a GitHub login
+there. The public source archive matched its expected digest and the build
+inputs matched the Git tree.
 
 On KVM, an offline temporary VM ran an unprivileged marker command. The ID,
 state and resources matched the Unix socket reply. The socket was private
