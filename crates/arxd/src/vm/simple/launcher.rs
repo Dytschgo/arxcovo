@@ -7,9 +7,7 @@ use super::{
     scratch::{DISK, SEED, VARS},
 };
 use anyhow::{Context, Result};
-use arx_guest::simple::egress::EGRESS_PORT;
-#[cfg(unix)]
-use arx_guest::simple::ingress::INGRESS_PORT;
+use arx_guest::simple::{egress::EGRESS_PORT, ingress::INGRESS_PORT};
 use serde_json::json;
 use std::{ffi::OsString, path::Path, time::Duration};
 
@@ -30,18 +28,18 @@ const IDS: [&str; 3] = ["agent", "stdout", "stderr"];
 /// One more, last, for a VM with internet access.
 const EGRESS: &str = "egress";
 /// And after that, for the static VM with inbound connections.
-#[cfg(unix)]
 const INGRESS: &str = "ingress";
 /// Their backends, without the ID.
 type Ports = [String; 3];
 
 /// Every host path travels inside JSON, so none can add a QEMU option. The
-/// writable files are named relative to the VM's own directory.
+/// writable files are named relative to the VM's own directory. `id` is the
+/// VM's random ID in hex.
 pub(super) fn arguments(
     settings: &Settings,
     image: &Path,
     caps: Caps,
-    dir: &Path,
+    id: &str,
 ) -> Result<Vec<OsString>> {
     let text = |path: &Path| {
         path.to_str()
@@ -102,15 +100,14 @@ pub(super) fn arguments(
     }
     let mut ports: Vec<_> = IDS
         .into_iter()
-        .zip(platform::ports(dir))
+        .zip(platform::ports(id))
         .zip([crate::vm::qemu_args::GUEST_PORT, STDOUT_PORT, STDERR_PORT])
         .collect();
     if caps.internet {
-        ports.push(((EGRESS, platform::egress(dir)), EGRESS_PORT));
+        ports.push(((EGRESS, platform::egress(id)), EGRESS_PORT));
     }
-    #[cfg(unix)]
     if caps.ingress {
-        ports.push(((INGRESS, platform::ingress(dir)), INGRESS_PORT));
+        ports.push(((INGRESS, platform::ingress(id)), INGRESS_PORT));
     }
     for ((id, backend), port) in ports {
         args.extend([
@@ -120,8 +117,8 @@ pub(super) fn arguments(
             format!("virtserialport,bus=ports.0,chardev={id},name={port}"),
         ]);
     }
-    let input = if caps.internet {
-        platform::EGRESS_CONSOLE
+    let input = if caps.internet || caps.kept {
+        platform::INPUT_CONSOLE
     } else {
         ""
     };
@@ -131,5 +128,8 @@ pub(super) fn arguments(
         "-serial".into(),
         "chardev:console".into(),
     ]);
+    if caps.kept {
+        args.extend(platform::POWER_BUTTON.iter().map(|&arg| arg.into()));
+    }
     Ok(args.into_iter().map(Into::into).collect())
 }

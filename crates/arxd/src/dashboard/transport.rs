@@ -290,8 +290,9 @@ fn ipv6_url_form(address: &std::net::Ipv6Addr) -> String {
     output
 }
 
+/// A listener that no other program can bind over. Needs a Tokio runtime.
 #[cfg(windows)]
-fn exclusive_socket(addr: SocketAddr) -> std::io::Result<TcpListener> {
+pub(crate) fn exclusive_socket(addr: SocketAddr) -> std::io::Result<TcpListener> {
     use tokio::net::TcpSocket;
     use windows_sys::Win32::Networking::WinSock::SO_EXCLUSIVEADDRUSE;
     let socket = if addr.is_ipv4() {

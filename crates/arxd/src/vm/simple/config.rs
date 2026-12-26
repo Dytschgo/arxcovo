@@ -1,6 +1,7 @@
 //! Simple mode's own configuration file. Its one extra key, `simple_vm_mode`,
 //! is unknown to every other loader, so no other start path accepts this file,
 //! and this loader accepts no file without it.
+use super::transfer::windows_name;
 use crate::{
     config::{Agent, Config, RootPin, config_bytes, vm_path},
     service::layout::Layout,
@@ -9,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -124,11 +125,21 @@ fn is_private(address: IpAddr) -> bool {
     }
 }
 
+/// All that Windows listens on: this host's own programs, and no port that is
+/// usually a system service's.
+pub(super) fn is_loopback_only(listen: SocketAddr) -> bool {
+    listen.ip() == Ipv4Addr::LOCALHOST && listen.port() >= 1024
+}
+
 impl StaticVmConfig {
-    fn check(&self) -> Result<()> {
+    fn check(&self, windows: bool) -> Result<()> {
         ensure!(
             is_plain_name(&self.name),
             "static_vm.name must be 1 to 32 of a-z, 0-9 and -, without - at either end"
+        );
+        ensure!(
+            !windows || windows_name(&self.name),
+            "static_vm.name is the name of a Windows device"
         );
         for (key, value, allowed) in [
             ("vcpus", self.vcpus, 2..=8),
@@ -156,6 +167,10 @@ impl StaticVmConfig {
                 listen.port() != 0 && *guest_port != 0,
                 "static_vm.forwards: {listen} to {guest_port}: a port must not be 0"
             );
+            ensure!(
+                !windows || is_loopback_only(*listen),
+                "static_vm.forwards: {listen}: on Windows it must be 127.0.0.1 and a port from 1024"
+            );
             // By address and port, so a scope or flow label hides no repetition.
             ensure!(
                 seen.insert((listen.ip(), listen.port())),
@@ -166,11 +181,9 @@ impl StaticVmConfig {
     }
 }
 
-/// Only Linux can run one so far.
+/// `windows` is a parameter so that both sets of rules are tested everywhere.
 pub(super) fn check_static_vm(config: Option<&StaticVmConfig>, windows: bool) -> Result<()> {
-    let Some(config) = config else { return Ok(()) };
-    ensure!(!windows, "static_vm is not available on Windows yet");
-    config.check()
+    config.map_or(Ok(()), |config| config.check(windows))
 }
 
 /// The names and digests; the files are checked when the host takes them.

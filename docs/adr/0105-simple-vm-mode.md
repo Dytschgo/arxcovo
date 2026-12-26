@@ -226,7 +226,7 @@ older one, a VM created with `internet: true` has no proxy.
   everything is refused. For a VPN's public IPv4 address only that address is
   refused, not its subnet, because the second source has no prefixes.
 
-## Amendment, 2026-12-25: one static VM, on Linux
+## Amendment, 2026-12-25: one static VM
 
 Owner-directed: off by default. The owner can configure one VM that is kept, for
 static sites, web apps and Docker Compose services. Without
@@ -244,8 +244,7 @@ Only `name` is required. The other defaults are the values above, except that
 `internet` is false and there are no forwards. Limits: 2 to 8 vCPUs, 1 to 8 GiB
 RAM, a disk of 20 to 100 GiB, 16 forwards. No tool can change any of it.
 
-- **Linux only so far.** On Windows, `arxd` refuses a configuration with
-  `static_vm`.
+- **On Linux and, since the amendment of 2026-12-26 below, on Windows.**
 - **Kept.** Its files are in `STATE/static/<name>`, outside everything that is
   swept or deleted. The first start makes a random ID, the disk and the firmware
   variables; later starts use them again, also after `arxd` was killed. The disk
@@ -352,3 +351,35 @@ What this does not cover:
 - An image that is changed while `arxd` runs is noticed only at its next start.
 - The accounts and services that an image brings along stay. With no network card
   they cannot be reached from outside, except through the static VM's `forwards`.
+
+## Amendment, 2026-12-26: the static VM on Windows
+
+Owner-directed: the static VM and its private inbound connections, also on
+Windows with WHPX and with an image of the owner's. The configuration, tools,
+limits, seed, guest agent, no-delete fence and the rule that a disk stays with
+its image are those of the two amendments above. Without `static_vm` nothing
+changes.
+
+- **Files** are in `STATE\static\<name>`, opened relative to held handles as
+  for a throwaway VM: no link or junction is followed, and only this login and
+  the system have access. The name must not be that of a Windows device, such
+  as `con`.
+- **Loopback only.** `listen` must be `127.0.0.1` with a port from 1024. Other
+  loopback, home network and VPN addresses, which Linux allows, are refused when
+  the configuration is read and again when the port is opened. No other program
+  can bind over the port. Nothing here needs a firewall rule or an elevated
+  login. A client is always a program on this host, so there is no keep-alive;
+  the limits on connections and on silent ones are those of Linux.
+- **The port** is one more named pipe with the VM's random ID in its name,
+  reserved for this login like the others. As for the egress port, `arxd` wakes
+  QEMU after each write, and reads on until QEMU is gone, because a VM that
+  nobody reads from stands still and could not shut down.
+- **Shutting down.** QEMU on Windows does not tell the guest that a pipe was
+  closed, so hanging up is not enough there. For the static VM only, QEMU has a
+  monitor behind the console's multiplexer. It takes input from nothing but the
+  stdin pipe that `arxd` holds, and `arxd` uses it only to press the VM's power
+  button. For a guest that ignores the button, as a desktop may, `arxd` also
+  sends the agent a frame that ends it, and its unit powers the VM off. A guest
+  that ignores the button while a script runs is switched off after 20 seconds.
+- **Beside a throwaway VM.** What each VM has already taken is QEMU's working set
+  and the disk file's allocated size.

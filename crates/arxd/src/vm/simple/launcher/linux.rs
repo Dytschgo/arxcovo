@@ -1,11 +1,14 @@
 //! QEMU with KVM, attached through Unix sockets in the VM's own directory.
 use super::{Ports, Tail, arguments};
-use crate::vm::simple::{
-    Caps,
-    config::Settings,
-    egress::{self, Port},
-    guest::Guest,
-    scratch::{self, SOCKETS},
+use crate::vm::{
+    Id,
+    simple::{
+        Caps,
+        config::Settings,
+        egress::{self, Port},
+        guest::Guest,
+        scratch::{self, SOCKETS},
+    },
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -30,22 +33,25 @@ pub(in super::super) struct Machine {
     pub ingress: Option<UnixStream>,
 }
 
-pub(super) fn ports(_: &Path) -> Ports {
+pub(super) fn ports(_: &str) -> Ports {
     SOCKETS.map(|socket| format!("socket,path={socket},server=off"))
 }
 
 /// The backend of the port for a VM with internet access.
-pub(super) fn egress(_: &Path) -> String {
+pub(super) fn egress(_: &str) -> String {
     format!("socket,path={},server=off", scratch::EGRESS)
 }
 
 /// The backend of the port for the static VM's inbound connections.
-pub(super) fn ingress(_: &Path) -> String {
+pub(super) fn ingress(_: &str) -> String {
     format!("socket,path={},server=off", scratch::INGRESS)
 }
 
-/// What the console of a VM with internet access needs beyond that of any other.
-pub(super) const EGRESS_CONSOLE: &str = "";
+/// What the console of a VM with more than the agent's ports needs beyond that
+/// of any other.
+pub(super) const INPUT_CONSOLE: &str = "";
+/// How the static VM is told to shut down: here by hanging up alone.
+pub(super) const POWER_BUTTON: &[&str] = &[];
 
 impl Port for UnixStream {
     fn share(&self) -> io::Result<Self> {
@@ -92,6 +98,7 @@ pub(in super::super) fn launch(
     settings: &Settings,
     image: &Path,
     dir: &Path,
+    id: Id,
     caps: Caps,
 ) -> Result<(Machine, Guest)> {
     let listeners = SOCKETS
@@ -101,7 +108,7 @@ pub(in super::super) fn launch(
         .map(|name| UnixListener::bind(dir.join(name)).context("cannot bind a VM socket"))
         .collect::<Result<Vec<_>>>()?;
     let mut child = Command::new(&settings.qemu)
-        .args(arguments(settings, image, caps, dir)?)
+        .args(arguments(settings, image, caps, &hex::encode(id))?)
         .current_dir(dir)
         .env_clear()
         // Ctrl-C reaches arxd, which then stops the machine itself.

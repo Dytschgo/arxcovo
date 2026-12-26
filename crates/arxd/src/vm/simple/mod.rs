@@ -18,7 +18,6 @@ mod host;
 mod image;
 #[cfg(test)]
 mod image_tests;
-#[cfg(unix)]
 mod ingress;
 mod launcher;
 mod scratch;
@@ -56,6 +55,9 @@ struct Caps {
     internet: bool,
     /// Inbound connections. Only the static VM's configuration can ask for it.
     ingress: bool,
+    /// The static VM, whose disk outlives its machine. So it is asked to shut
+    /// down before it is switched off.
+    kept: bool,
 }
 
 impl Caps {
@@ -65,6 +67,7 @@ impl Caps {
         lifetime_seconds: 60,
         internet: false,
         ingress: false,
+        kept: false,
     };
     const DEFAULT: Self = Self {
         vcpus: 2,
@@ -72,6 +75,7 @@ impl Caps {
         lifetime_seconds: 60 * 60,
         internet: false,
         ingress: false,
+        kept: false,
     };
     const MAX: Self = Self {
         vcpus: 4,
@@ -79,6 +83,7 @@ impl Caps {
         lifetime_seconds: 4 * 60 * 60,
         internet: false,
         ingress: false,
+        kept: false,
     };
 
     fn valid(self) -> bool {

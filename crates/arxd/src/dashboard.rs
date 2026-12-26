@@ -14,6 +14,8 @@ pub(crate) use assets::{
 };
 pub use password::set_password;
 pub use transport::Listener;
+#[cfg(windows)]
+pub(crate) use transport::exclusive_socket;
 
 use self::{
     password::Verifier,

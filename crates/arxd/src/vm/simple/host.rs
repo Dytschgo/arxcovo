@@ -1,8 +1,6 @@
 //! One throwaway VM at a time, from creation to confirmed removal, and the
 //! static VM beside it, whose files stay. One thread owns each machine for its
 //! whole life; callers only ask it to stop and wait for the outcome.
-#[cfg(unix)]
-use super::ingress::Inbound;
 use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256,
     command::{Report, Run},
@@ -11,6 +9,7 @@ use super::{
     guest::{Command, Guest, Receipt, TRANSFER_BUDGET},
     home::Home,
     image::{Image, Images, verify_image},
+    ingress::Inbound,
     launcher,
     scratch::{DISK, SEED, Scratch, VARS, empty_overlay},
     seed,
@@ -598,7 +597,6 @@ impl Host {
         let started = Instant::now();
         let fixed = self.fixed.as_ref().filter(|_| vm.is_static());
         // Before the machine, so an address that is taken costs no boot.
-        #[cfg(unix)]
         let mut inbound = match fixed.map(|fixed| Inbound::bind(&fixed.config.forwards)) {
             Some(Err(error)) => {
                 eprintln!("arxd: static VM: {error:#}");
@@ -610,7 +608,8 @@ impl Host {
             Some(fixed) => self.kept_files(vm, &fixed.home)?,
             None => self.files(vm)?,
         };
-        let (machine, mut guest) = launcher::launch(&self.settings, &vm.image.path, &dir, vm.caps)?;
+        let (machine, mut guest) =
+            launcher::launch(&self.settings, &vm.image.path, &dir, vm.id, vm.caps)?;
         let mut machine = Kill(machine);
 
         let greeted = vm.clone();
@@ -635,7 +634,6 @@ impl Host {
             if let Some(mut reason) = stop {
                 if vm.is_static() {
                     vm.set(State::Stopping);
-                    #[cfg(unix)]
                     drop(inbound.take());
                     if !shut_down(&mut machine.0)? {
                         reason.push_str("; it did not shut down in time and was switched off");
@@ -651,18 +649,18 @@ impl Host {
                 vm.keep_log(&machine.0);
                 return Ok("the guest shut down or QEMU exited".into());
             }
-            #[cfg(unix)]
-            {
+            // Only for a second VM beside this one.
+            if self.fixed.is_some() {
                 vm.resident
                     .store(machine.0.resident_bytes(), Ordering::Relaxed);
-                // The agent has opened its end by now.
-                if let Some(inbound) = &mut inbound
-                    && lock(&vm.state).state == State::Running
-                    && let Some(port) = machine.0.ingress.take()
-                    && let Err(error) = inbound.attach(port)
-                {
-                    vm.stop(&format!("cannot carry its forwards: {error}"));
-                }
+            }
+            // The agent has opened its end by now.
+            if let Some(inbound) = &mut inbound
+                && lock(&vm.state).state == State::Running
+                && let Some(port) = machine.0.ingress.take()
+                && let Err(error) = inbound.attach(port)
+            {
+                vm.stop(&format!("cannot carry its forwards: {error}"));
             }
             // Wall clock and monotonic time: a suspended host still expires.
             if let Some(expires) = vm.expires
@@ -916,6 +914,7 @@ impl Vm {
             lifetime_seconds: 0,
             internet: config.internet,
             ingress: !config.forwards.is_empty(),
+            kept: true,
         };
         Self::new(home.id(), caps, image, None, disk_bytes, state)
     }
