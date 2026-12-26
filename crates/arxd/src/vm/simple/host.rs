@@ -6,7 +6,7 @@ use super::{
     command::{Report, Run},
     config::{Settings, StaticVmConfig},
     dir::Dir,
-    guest::{Command, Guest, Receipt, TRANSFER_BUDGET},
+    guest::{Command, Guest, Output, Receipt, TRANSFER_BUDGET, Tail},
     home::Home,
     image::{Image, Images, verify_image},
     ingress::Inbound,
@@ -140,6 +140,10 @@ struct Progress {
     lease: Option<Lease>,
     /// Set once: why the owning thread must stop the machine.
     stop: Option<String>,
+    /// The serial console of the machine, from its launch until its end
+    /// begins. Under the same lock as `state`, so nobody can read what comes
+    /// after that, such as the text of QEMU's monitor.
+    console: Option<Tail>,
     /// Console tail of a machine that ended on its own.
     log: Option<String>,
     /// Until the transfer's thread has also cleaned up the host file.
@@ -664,6 +668,8 @@ impl Host {
         let (machine, mut guest) =
             launcher::launch(&self.settings, &vm.image.path, &dir, vm.id, vm.caps)?;
         let mut machine = Kill(machine);
+        // Before the agent answers, which it may never do.
+        lock(&vm.state).console = Some(machine.0.serial());
 
         let greeted = vm.clone();
         std::thread::spawn(move || match guest.ready(started + BOOT_BUDGET) {
@@ -685,15 +691,21 @@ impl Host {
             // Its own statement: the lock must be free again for `keep_log`.
             let stop = lock(&vm.state).stop.clone();
             if let Some(mut reason) = stop {
+                let failed = reason.starts_with("boot failed") || reason.starts_with(LOST);
                 if vm.is_static() {
                     vm.set(State::Stopping);
+                    // On Windows the power button switches the serial port to
+                    // QEMU's monitor. Finish both live and saved readings first.
+                    if failed {
+                        vm.keep_log(&machine.0);
+                    }
                     drop(inbound.take());
                     if !shut_down(&mut machine.0)? {
                         reason.push_str("; it did not shut down in time and was switched off");
                     }
                 }
                 machine.0.kill()?;
-                if reason.starts_with("boot failed") || reason.starts_with(LOST) {
+                if failed && !vm.is_static() {
                     vm.keep_log(&machine.0);
                 }
                 return Ok(reason);
@@ -760,6 +772,13 @@ impl Host {
             return Err("script or timeout_seconds is outside the limits".into());
         }
         self.running(id)?.start(command)?.report(wait)
+    }
+
+    /// What the guest has written to its serial console so far, with the VM's
+    /// state at that moment. Only of a VM that starts or runs, and empty until
+    /// its machine is there. Neither the agent nor a command is involved.
+    pub fn console(&self, id: Id) -> Result<(State, Output), Refused> {
+        self.current(id)?.console()
     }
 
     fn running(&self, id: Id) -> Result<Arc<Vm>, Refused> {
@@ -957,6 +976,7 @@ impl Vm {
                 state,
                 lease,
                 stop: None,
+                console: None,
                 log: None,
                 transferring: false,
             }),
@@ -1002,8 +1022,13 @@ impl Vm {
         }
     }
 
+    /// For every state from the VM's end on, so its console is closed.
     fn set(&self, state: State) {
-        lock(&self.state).state = state;
+        {
+            let mut progress = lock(&self.state);
+            progress.state = state;
+            progress.console = None;
+        }
         self.changed.notify_all();
     }
 
@@ -1049,6 +1074,27 @@ impl Vm {
             lease.monotonic += more;
         }
         Ok(self.describe(&progress))
+    }
+
+    fn console(&self) -> Result<(State, Output), Refused> {
+        // Held until the text is copied, so the VM's end cannot begin before.
+        let progress = lock(&self.state);
+        if !matches!(progress.state, State::Starting | State::Running) {
+            let state = progress.state.name();
+            return Err(Refused(format!("the VM is not running ({state})")));
+        }
+        if let Some(reason) = &progress.stop {
+            let fate = self.fate();
+            return Err(Refused(format!("the VM is being {fate}: {reason}")));
+        }
+        let output = progress.console.as_ref().map_or_else(
+            || Output {
+                text: String::new(),
+                truncated: false,
+            },
+            Tail::output,
+        );
+        Ok((progress.state.clone(), output))
     }
 
     /// The connection, from the one command or transfer that may use it.

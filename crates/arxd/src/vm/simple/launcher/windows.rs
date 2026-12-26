@@ -592,6 +592,13 @@ impl Machine {
         Ok(())
     }
 
+    /// What the guest writes to its serial port, for as long as the machine
+    /// runs. Never QEMU's own messages; those are in `diagnostics`. But after
+    /// [`Self::hang_up`] the static VM's monitor writes here too.
+    pub fn serial(&self) -> Tail {
+        self.console.clone()
+    }
+
     /// For a tool reply, so only what the guest wrote. QEMU starts each of
     /// its own messages with its full host path; those stay in this terminal.
     pub fn console(&self) -> String {

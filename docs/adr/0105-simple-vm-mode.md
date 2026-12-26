@@ -433,3 +433,30 @@ configuration are unchanged.
 - **Nothing in the VM notices.** Its ID, its files, and a running command or
   transfer stay as they are. A command keeps its own limit.
 - **Not for the static VM,** which has no lifetime. The strict path is unchanged.
+
+## Reading the live serial console (2026-12-26)
+
+`simple_vm_console` takes the `vm_id` of a throwaway or static VM. It returns
+that ID, the VM's `state`, the latest serial `text` and a `truncated` flag.
+This lets the caller diagnose a stalled boot while the agent is starting.
+
+- **Early.** It works from the moment QEMU has attached its ports, long before
+  the agent answers. In the short time before that, the text is empty.
+- **Reading only.** `arxd` already keeps the last 64 KiB of the console in
+  memory. The tool copies that and sends nothing to QEMU, the guest or its agent.
+  So it works beside a command or a file transfer, and when the agent is stuck.
+- **Only a VM that starts or runs.** One that was told to stop, is stopping or
+  has ended is refused, and so is any other ID. Each start has its own console,
+  so the static VM, which keeps its ID, never shows the text of an earlier run.
+- **Only what the guest wrote.** QEMU's own messages go to stderr, can contain
+  host paths, and stay in `arxd`'s terminal. For the static VM on Windows, QEMU's
+  monitor shares the console's output once `arxd` presses the power button. So
+  the text is copied under the lock that also holds the VM's state, and `arxd`
+  closes live reads and saves any failure log before it switches to the monitor.
+- **Bounded.** Terminal control characters are replaced, and the reply has the
+  same limit after encoding as one output stream of a command. The oldest text
+  is left out first, and `truncated` says so.
+
+Treat serial output as untrusted guest data. The configured agent can read any
+secrets that guest programs print there. Images that send kernel messages
+elsewhere may show little beyond the firmware.

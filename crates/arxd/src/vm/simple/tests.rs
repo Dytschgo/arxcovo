@@ -198,14 +198,14 @@ impl Setup {
     }
 
     /// Switch file transfer on, with a fresh directory.
-    fn with_transfer(mut self) -> Self {
+    pub(super) fn with_transfer(mut self) -> Self {
         fs::create_dir(self.files()).unwrap();
         os::private(&self.files());
         self.value["simple_vm_mode"]["transfer_dir"] = json!(self.files());
         self
     }
 
-    fn files(&self) -> PathBuf {
+    pub(super) fn files(&self) -> PathBuf {
         self.state().with_file_name("files")
     }
 
@@ -752,14 +752,14 @@ fn a_vm_has_taken_what_its_disk_takes_on_the_host() {
 }
 
 /// A host whose "QEMU" runs for a moment and exits without attaching.
-fn fake_host() -> (Setup, Arc<Host>) {
+pub(super) fn fake_host() -> (Setup, Arc<Host>) {
     let setup = Setup::new();
     write(&setup.root.path().join(os::QEMU), os::sleeper(), 0o700);
     let host = Host::take(&setup.state(), setup.settings(), |_| Ok(plenty())).unwrap();
     (setup, host)
 }
 
-fn ended(host: &Host) -> Status {
+pub(super) fn ended(host: &Host) -> Status {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let status = host.status(Duration::from_secs(1)).unwrap();
@@ -886,6 +886,10 @@ impl<W: Write> Supervisor for FakeGuest<W> {
                 std::thread::sleep(Duration::from_mins(10));
             }
             "lost" => return Err(std::io::ErrorKind::TimedOut.into()),
+            "serial" => {
+                serial(&b"\"\\\n\t\x1b\xff".repeat(TAIL));
+                serial(SERIAL_END.as_bytes());
+            }
             script => {
                 write!(stdout, "{script} {} {}", request.timeout_s, request.as_root)?;
                 stderr.write_all(b"\x1b[31merr\xff\r\n")?;
@@ -996,6 +1000,54 @@ fn fake_proxy(port: impl Port) {
     std::thread::spawn(move || arx_guest::simple::egress::forward(&listener, reader, port));
 }
 
+/// What the fake guest writes to its serial console when it boots, and as the
+/// end of the script "serial".
+pub(super) const BOOTING: &str = "\x1b[1mbooting\r\n";
+pub(super) const SERIAL_END: &str = "serial end\n";
+/// What the fake QEMU writes itself: to its stderr when it starts, and through
+/// its monitor, to the same stdout as the guest, when it is told to end.
+pub(super) const DIAGNOSTIC: &str = "/host/path/qemu: a warning\n";
+pub(super) const MONITOR: &str = "QEMU monitor (qemu) system_powerdown\n";
+/// While this file is in the directory of [`Setup`], a fake machine neither
+/// finishes booting nor ends when it is told to.
+pub(super) const HOLD: &str = "hold";
+/// And this one appears there once such a machine's monitor has written.
+pub(super) const ENDING: &str = "ending";
+
+/// The fake machine works in `state/vms/ID` or `state/static/NAME`.
+fn beside_state(name: &str) -> PathBuf {
+    Path::new("../../..").join(name)
+}
+
+fn serial(bytes: &[u8]) {
+    let mut console = std::io::stdout().lock();
+    console.write_all(bytes).unwrap();
+    console.flush().unwrap();
+}
+
+fn held() {
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while beside_state(HOLD).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn fake_boot() {
+    std::io::stderr().write_all(DIAGNOSTIC.as_bytes()).unwrap();
+    serial(BOOTING.as_bytes());
+    held();
+}
+
+/// Only the static VM on Windows has a monitor. The fake has one everywhere, so
+/// that the tests of what comes after a VM's end began mean something.
+fn fake_end() {
+    if beside_state(HOLD).exists() {
+        serial(MONITOR.as_bytes());
+        fs::write(beside_state(ENDING), "").unwrap();
+        held();
+    }
+}
+
 /// A guest that shuts down as soon as QEMU's monitor is told so.
 #[cfg(windows)]
 fn power_button() {
@@ -1003,6 +1055,7 @@ fn power_button() {
     for byte in std::io::stdin().lock().bytes().map_while(Result::ok) {
         typed.push(byte);
         if typed.ends_with(b"\x01csystem_powerdown\n") {
+            fake_end();
             std::process::exit(0);
         }
     }
@@ -1029,7 +1082,9 @@ fn fake_qemu_process() {
             let reader = port.try_clone().unwrap();
             std::thread::spawn(move || arx_guest::simple::ingress::serve(reader, port));
         }
+        fake_boot();
         fake_agent((agent.try_clone().unwrap(), agent), stdout, stderr);
+        fake_end();
     }
     #[cfg(windows)]
     {
@@ -1044,16 +1099,19 @@ fn fake_qemu_process() {
             let reader = port.share().unwrap();
             std::thread::spawn(move || arx_guest::simple::ingress::serve(reader, port));
         }
+        fake_boot();
         fake_agent((agent.share().unwrap(), agent), stdout, stderr);
+        // The power button's thread ends the process.
+        held();
     }
 }
 
 /// A host whose VM runs, with an agent but without a real machine.
-fn running_host() -> (Setup, Arc<Host>, String) {
+pub(super) fn running_host() -> (Setup, Arc<Host>, String) {
     running(Setup::new())
 }
 
-fn running(setup: Setup) -> (Setup, Arc<Host>, String) {
+pub(super) fn running(setup: Setup) -> (Setup, Arc<Host>, String) {
     running_with(setup, Caps::DEFAULT)
 }
 
