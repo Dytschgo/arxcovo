@@ -682,7 +682,7 @@ class RunnerTests(unittest.TestCase):
     def hosted_env(profile):
         head = "a"*40
         return {**run.FIXED, "GITHUB_RUN_ID": "661", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": head,
-                "GITHUB_JOB": "rust", "GITHUB_WORKFLOW": "CI",
+                "GITHUB_JOB": "linux_build", "GITHUB_WORKFLOW": "CI",
                 "GITHUB_WORKFLOW_REF": run.REPO + "/.github/workflows/ci.yml@refs/pull/7/merge",
                 "GITHUB_WORKFLOW_SHA": head, "ImageOS": profile["image_os"],
                 "ImageVersion": profile["image_version"]}
@@ -700,11 +700,13 @@ class RunnerTests(unittest.TestCase):
         head = values["GITHUB_SHA"]
         receipt, selected = run.provenance(values, host, head)
         self.assertEqual(receipt["head"], head)
+        self.assertEqual(receipt["job"], "rust (ubuntu-latest, build)")
         self.assertEqual(selected, host["profiles"][0])
         for key, invalid in (("GITHUB_SHA", "b"*40), ("GITHUB_WORKFLOW_SHA", "b"*40), ("GITHUB_RUN_ID", "../../"),
                              ("GITHUB_RUN_ATTEMPT", "01"), ("GITHUB_WORKFLOW_REF", "another-workflow"),
                              ("ImageOS", "ubuntu26"), ("ImageVersion", "new"), ("GITHUB_REPOSITORY", "outsider/fork"),
-                             ("RUNNER_ENVIRONMENT", "self-hosted"), ("GITHUB_JOB", "verify")):
+                             ("RUNNER_ENVIRONMENT", "self-hosted"), ("GITHUB_JOB", "verify"),
+                             ("GITHUB_JOB", "rust"), ("GITHUB_JOB", "linux_test")):
             with self.subTest(key=key):
                 with self.assertRaises(fixture.Refusal):
                     run.provenance({**values, key: invalid}, host, head)
@@ -722,7 +724,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(receipt["job"], "flake-sweep")
                 self.assertEqual(selected, profile)
         for key, invalid in (
-            ("GITHUB_JOB", "rust"),
+            ("GITHUB_JOB", "linux_build"),
             ("GITHUB_WORKFLOW", "CI"),
             ("GITHUB_WORKFLOW_REF", values["GITHUB_WORKFLOW_REF"].replace("flake-sweep.yml", "ci.yml")),
             ("GITHUB_WORKFLOW_REF", values["GITHUB_WORKFLOW_REF"].replace("heads/main", "pull/7/merge")),

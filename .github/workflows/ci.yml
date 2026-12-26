@@ -11,7 +11,7 @@ permissions:
   contents: read
 jobs:
   rust:
-    name: rust (${{ matrix.os }}${{ matrix.os == 'windows-latest' && ', checks' || '' }})
+    name: rust (${{ matrix.os }}, checks)
     strategy:
       fail-fast: false
       matrix:
@@ -19,7 +19,7 @@ jobs:
         include:
           - os: windows-latest
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 15 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
@@ -39,6 +39,15 @@ jobs:
           cache-bin: 'false'
           cache-workspace-crates: 'false'
           save-if: 'false'
+      - name: Cache Linux Rust dependencies
+        if: runner.os == 'Linux' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-deps-v1-${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: 'false'
       - name: Cache macOS Rust dependencies
         if: runner.os == 'macOS' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -49,7 +58,7 @@ jobs:
           cache-workspace-crates: 'false'
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         with:
           tool: cargo-nextest@0.9.151
       - name: Pure Unix experiment guards (no provisioning)
@@ -207,7 +216,7 @@ jobs:
           python -I -B tools/ci/check-tracked-rustfmt.py
           exit $LASTEXITCODE
       - name: Verify pinned SQLite binding build
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -245,9 +254,18 @@ jobs:
           cargo --version --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preflight loader environment and lint Rust
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: pwsh
         run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preflight loader environment and lint Linux Rust
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -283,7 +301,7 @@ jobs:
           cargo test -p arxd --locked --lib service::native::stock_directory_observations::fixed_system_directory_observations -- --exact --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preflight loader environment and run workspace tests
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: pwsh
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
@@ -295,34 +313,133 @@ jobs:
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
           cargo nextest run --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($IsLinux) {
-            $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
-            $messages = Join-Path $proofRoot 'build-messages.jsonl'
-            $linkMessages = Join-Path $proofRoot 'arxd-build-messages.jsonl'
-            $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('/')
-            $arxd = Join-Path $targetDir 'debug/arxd'
-            $manifest = Join-Path $env:GITHUB_WORKSPACE 'crates/arxd/Cargo.toml'
-            cargo build --locked -p arxd --bin arxd --message-format=json-render-diagnostics > $linkMessages
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $ErrorActionPreference = 'Stop'
-            $linked = @(Get-Content -LiteralPath $linkMessages | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'arxd' -and ($_.target.kind -contains 'bin') -and $_.manifest_path -eq $manifest -and $_.executable })
-            if ($linked.Count -ne 1 -or $linked[0].executable -ne $arxd) { throw 'Invalid arxd compiler-artifact' }
-            $item = Get-Item -LiteralPath $arxd
-            if (($item.LinkType -and $item.LinkType -ne 'HardLink') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) { throw 'Invalid arxd artifact' }
-            $receipt = [ordered]@{
-              schema = 'arxcovo/r2-artifact/1'
-              head = $env:GITHUB_SHA
-              run = $env:GITHUB_RUN_ID
-              attempt = $env:GITHUB_RUN_ATTEMPT
-              target_dir = $targetDir
-              executable = $arxd
-              sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $arxd).Hash.ToLowerInvariant()
-              bytes = [int64]$item.Length
-              build_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $messages).Hash.ToLowerInvariant()
-              link_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $linkMessages).Hash.ToLowerInvariant()
-            }
-            $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
+      - name: Read-only service artifact checks
+        run: python -I scripts/test-service-artifacts.py
+  authority_fence:
+    name: authority fence (ubuntu-latest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+      - name: Test authority fence tooling and Linux compiler controls
+        shell: pwsh
+        run: |
+          $env:TMP = Join-Path $env:RUNNER_TEMP 'arx-authority-fence'
+          $env:TEMP = $env:TMP
+          $env:TMPDIR = $env:TMP
+          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  linux_build:
+    name: rust (ubuntu-latest, build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+      - name: Cache Linux Rust dependencies
+        if: runner.os == 'Linux' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-deps-v1-${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Verify pinned SQLite binding build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $env:TMP = Join-Path $proofRoot 'tmp'
+          $env:TEMP = $env:TMP
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          New-Item -ItemType Directory -Force -Path $proofRoot,$env:TMP | Out-Null
+          foreach ($name in @('TMP','TEMP','CARGO_HOME','CARGO_TARGET_DIR')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value.Contains("`n") -or $value.Contains("`r")) { throw 'Invalid build path' }
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$value"
+            Write-Output "$name=$value"
           }
+          $metadata = Join-Path $proofRoot 'metadata.json'
+          $messages = Join-Path $proofRoot 'build-messages.jsonl'
+          python -I -B -m unittest discover -s scripts -p 'test_bound_sqlite_loader.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo metadata --locked --format-version 1 > $metadata
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The archive and proof messages come from the same Cargo invocation.
+          $archive = Join-Path $proofRoot 'workspace.tar.zst'
+          cargo nextest archive --workspace --locked --archive-file $archive --zstd-level 1 --cargo-message-format json-render-diagnostics > $messages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $metadata,$messages | Format-List
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload the SQLite-verified Linux nextest build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-nextest-build
+          path: ${{ runner.temp }}/arx-bound-sqlite/workspace.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - name: Link the hosted arxd and record its receipt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $messages = Join-Path $proofRoot 'build-messages.jsonl'
+          $linkMessages = Join-Path $proofRoot 'arxd-build-messages.jsonl'
+          $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('/')
+          $arxd = Join-Path $targetDir 'debug/arxd'
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'crates/arxd/Cargo.toml'
+          cargo build --locked -p arxd --bin arxd --message-format=json-render-diagnostics > $linkMessages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $linked = @(Get-Content -LiteralPath $linkMessages | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'arxd' -and ($_.target.kind -contains 'bin') -and $_.manifest_path -eq $manifest -and $_.executable })
+          if ($linked.Count -ne 1 -or $linked[0].executable -ne $arxd) { throw 'Invalid arxd compiler-artifact' }
+          $item = Get-Item -LiteralPath $arxd
+          if (($item.LinkType -and $item.LinkType -ne 'HardLink') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) { throw 'Invalid arxd artifact' }
+          $receipt = [ordered]@{
+            schema = 'arxcovo/r2-artifact/1'
+            head = $env:GITHUB_SHA
+            run = $env:GITHUB_RUN_ID
+            attempt = $env:GITHUB_RUN_ATTEMPT
+            target_dir = $targetDir
+            executable = $arxd
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $arxd).Hash.ToLowerInvariant()
+            bytes = [int64]$item.Length
+            build_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $messages).Hash.ToLowerInvariant()
+            link_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $linkMessages).Hash.ToLowerInvariant()
+          }
+          $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
       - name: Hosted distinct-UID custody qualification
         if: runner.os == 'Linux'
         shell: bash
@@ -397,30 +514,51 @@ jobs:
         timeout-minutes: 5
         shell: bash
         run: python3 -I -B tools/ci/m3-containers/run.py --mode live
-      - name: Read-only service artifact checks
-        run: python -I scripts/test-service-artifacts.py
-  authority_fence:
-    name: authority fence (ubuntu-latest)
+  linux_test:
+    name: rust (ubuntu-latest, shard ${{ matrix.shard }}/3)
+    needs: linux_build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
-      - name: Test authority fence tooling and Linux compiler controls
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Download the SQLite-verified Linux nextest build
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: linux-nextest-build
+          path: ${{ runner.temp }}/arx-bound-sqlite
+      - name: Preflight loader environment and run workspace tests
         shell: pwsh
         run: |
-          $env:TMP = Join-Path $env:RUNNER_TEMP 'arx-authority-fence'
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $env:TMP = Join-Path $proofRoot 'tmp'
           $env:TEMP = $env:TMP
-          $env:TMPDIR = $env:TMP
-          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
           if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
-          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
+          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py' -v
+          $python = @(Get-Command -Name python3 -CommandType Application -ErrorAction Stop)[0].Source
+          & $python -I -B -c "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
+          Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
+          # Tests embed Cargo's absolute binary paths, so unpack over the same workspace path as the build.
+          $archive = Join-Path $proofRoot 'workspace.tar.zst'
+          cargo nextest run --archive-file $archive --extract-to $env:GITHUB_WORKSPACE --workspace-remap $env:GITHUB_WORKSPACE --partition "hash:${{ matrix.shard }}/3" --no-tests fail
+          exit $LASTEXITCODE
   windows_build:
     name: rust (windows-latest, build)
     runs-on: windows-latest
@@ -693,7 +831,7 @@ jobs:
         run: npm run test:desktop
   verify:
     name: verify (${{ matrix.os }})
-    needs: [rust, authority_fence, ui, windows_build, windows_test]
+    needs: [rust, authority_fence, ui, linux_build, linux_test, windows_build, windows_test]
     if: ${{ always() }}
     permissions:
       actions: read
@@ -710,11 +848,13 @@ jobs:
         run: |
           $rust = '${{ needs.rust.result }}'
           $ui = '${{ needs.ui.result }}'
+          $linuxBuild = '${{ needs.linux_build.result }}'
+          $linuxTest = '${{ needs.linux_test.result }}'
           $windowsBuild = '${{ needs.windows_build.result }}'
           $windowsTest = '${{ needs.windows_test.result }}'
           $authorityFence = '${{ needs.authority_fence.result }}'
-          if ($rust -ne 'success' -or $ui -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success') {
-            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence"
+          if ($rust -ne 'success' -or $ui -ne 'success' -or $linuxBuild -ne 'success' -or $linuxTest -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success') {
+            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui linux_build=$linuxBuild linux_test=$linuxTest windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence"
             exit 1
           }
       - name: Check out Windows nextest verifier

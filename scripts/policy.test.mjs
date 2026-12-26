@@ -185,6 +185,71 @@ test('the fenced ten-job Ubuntu and Windows layout earns credit on pushes to mai
   assert.equal(candidate().credit, 'unavailable:jobs-invalid', 'shard started before the shared build completed');
 });
 
+function linuxSplitSample() {
+  const data = fencedSample();
+  data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
+  const checks = data.jobs.jobs.find(job => job.name === 'rust (ubuntu-latest)');
+  checks.name = 'rust (ubuntu-latest, checks)';
+  const build = { ...checks, id: 14, name: 'rust (ubuntu-latest, build)', completed_at: iso(500) };
+  data.jobs.jobs.push(build, ...[700, 760, 720].map((end, i) => ({ ...checks, id: 15 + i, name: `rust (ubuntu-latest, shard ${i + 1}/3)`,
+    created_at: iso(500), started_at: iso(510), completed_at: iso(end) })));
+  data.jobs.total_count = data.jobs.jobs.length;
+  assert.equal(data.jobs.total_count, 14);
+  return data;
+}
+
+test('the fourteen-job layout splits Linux Rust and measures its build plus slowest shard beside the Windows path', () => {
+  const data = linuxSplitSample();
+  const find = (sampled, name) => sampled.jobs.jobs.find(job => job.name === name);
+  // The Windows path, 250 s of build plus a 350 s shard, is shorter than the 640 s fence.
+  let result = measure(data);
+  assert.deepEqual([result.credit, result.longestJobSeconds], ['applied', 640]);
+  assert.deepEqual(result.jobs.map(job => job.name).sort(), [
+    'authority fence (ubuntu-latest)', 'rust (ubuntu-latest, build)', 'rust (ubuntu-latest, checks)',
+    'rust (ubuntu-latest, shard 1/3)', 'rust (ubuntu-latest, shard 2/3)', 'rust (ubuntu-latest, shard 3/3)',
+    'rust (windows-latest, build)', 'rust (windows-latest, checks)', 'rust (windows-latest, shard 1/2)', 'rust (windows-latest, shard 2/2)',
+    'ui (ubuntu-latest)', 'ui (windows-latest)', 'verify (ubuntu-latest)', 'verify (windows-latest)',
+  ]);
+  // Without the long fence the Windows path leads; a slower Linux shard then takes over: 300 s of build plus 330 s.
+  find(data, 'authority fence (ubuntu-latest)').completed_at = iso(300);
+  assert.equal(measure(data).longestJobSeconds, 600);
+  find(data, 'rust (ubuntu-latest, shard 3/3)').completed_at = iso(840);
+  assert.equal(measure(data).longestJobSeconds, 630);
+  Object.assign(data.run, { event: 'pull_request', head_repository: { id: 7 } });
+  result = measure(data, data.run, 'candidate', 7);
+  assert.deepEqual([result.credit, result.longestJobSeconds], ['applied', 630]);
+
+  for (const { name } of linuxSplitSample().jobs.jobs) {
+    for (const conclusion of ['failure', 'cancelled']) {
+      const broken = linuxSplitSample();
+      find(broken, name).conclusion = conclusion;
+      assert.equal(measure(broken).credit, 'withheld:not-green', `${name} ${conclusion}`);
+    }
+    for (const replacement of ['rust (ubuntu-latest)', 'rust (ubuntu-latest, shard 4/3)', 'ui (macos-latest)']) {
+      const swapped = linuxSplitSample();
+      find(swapped, name).name = replacement;
+      assertSplitInvalid(swapped, `${replacement} instead of ${name}`);
+    }
+  }
+  for (const name of ['checks', 'build', 'shard 1/3', 'shard 2/3', 'shard 3/3'].map(part => `rust (ubuntu-latest, ${part})`)) {
+    const unpinned = linuxSplitSample();
+    find(unpinned, name).labels = ['ubuntu-latest'];
+    assertSplitInvalid(unpinned, `${name} on the unpinned runner label`);
+    const late = linuxSplitSample();
+    find(late, name).completed_at = iso(851);
+    assertSplitInvalid(late, `gates created before ${name} completed`);
+    const missing = linuxSplitSample();
+    missing.jobs.jobs = missing.jobs.jobs.filter(job => job.name !== name);
+    missing.jobs.total_count = 13;
+    assertSplitInvalid(missing, `missing ${name}`);
+  }
+  for (const build of ['rust (ubuntu-latest, build)', 'rust (windows-latest, build)']) {
+    const early = linuxSplitSample();
+    find(early, build).completed_at = iso(511);
+    assertSplitInvalid(early, `a shard started before ${build} completed`);
+  }
+});
+
 test('the fenced layout adds the Linux authority fence as a worker every gate waits for', () => {
   const data = fencedSample();
   const fence = data.jobs.jobs.find(job => job.name === 'authority fence (ubuntu-latest)');

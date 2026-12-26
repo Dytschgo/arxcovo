@@ -2,6 +2,9 @@ export const RUST_UBUNTU_RUNNER = 'ubuntu-24.04';
 const WINDOWS_BUILD = 'rust (windows-latest, build)';
 const WINDOWS_CHECKS = 'rust (windows-latest, checks)';
 const WINDOWS_SHARDS = [1, 2].map(shard => `rust (windows-latest, shard ${shard}/2)`);
+const LINUX_BUILD = 'rust (ubuntu-latest, build)';
+const LINUX_CHECKS = 'rust (ubuntu-latest, checks)';
+const LINUX_SHARDS = [1, 2, 3].map(shard => `rust (ubuntu-latest, shard ${shard}/3)`);
 const AUTHORITY_FENCE = 'authority fence (ubuntu-latest)';
 const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
 const MAIN_STALE_SECONDS = 60 * 60;
@@ -46,14 +49,16 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9, 10, 12, 13].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10, 12, 13, 14].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
   const split = payload.total_count !== 3;
   // The historical ten-job layout had macOS and no fence. The current layout
   // keeps the fence and Windows archive jobs but has no macOS entries on PRs or
   // main (macOS runs advisory in ci-macos.yml), so the fence marks ten jobs as
-  // Ubuntu plus Windows only.
-  const twoPlatform = payload.total_count === 10 && payload.jobs.some(job => job?.name === AUTHORITY_FENCE);
+  // Ubuntu plus Windows only. Fourteen jobs is that layout with the Linux Rust
+  // job split into checks, one archive build and three test shards.
+  const linuxSplit = payload.total_count === 14;
+  const twoPlatform = linuxSplit || (payload.total_count === 10 && payload.jobs.some(job => job?.name === AUTHORITY_FENCE));
   const platforms = twoPlatform ? ['ubuntu-latest', 'windows-latest'] : ['ubuntu-latest', 'windows-latest', 'macos-latest'];
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';
@@ -71,6 +76,10 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     for (const name of archived ? [...WINDOWS_SHARDS, WINDOWS_BUILD, WINDOWS_CHECKS] : WINDOWS_SHARDS) {
       names.set(name, { label: 'windows-latest', gate: false });
     }
+  }
+  if (linuxSplit) {
+    names.delete('rust (ubuntu-latest)');
+    for (const name of [LINUX_CHECKS, LINUX_BUILD, ...LINUX_SHARDS]) names.set(name, { label: RUST_UBUNTU_RUNNER, gate: false });
   }
   // The Linux authority fence is one more worker that every gate waits for.
   if (fenced) names.set(AUTHORITY_FENCE, { label: RUST_UBUNTU_RUNNER, gate: false });
@@ -102,13 +111,15 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     if (intervals.some(({ c, gate, inherited }) => gate && !inherited && c < workersCompleted)) return unavailable('jobs-invalid');
   }
   if (intervals.some(({ inherited }) => inherited)) return unavailable('partial-rerun');
-  let windowsPath = 0;
-  if (archived) {
-    const build = intervals.find(({ name }) => name === WINDOWS_BUILD);
-    const shards = intervals.filter(({ name }) => WINDOWS_SHARDS.includes(name));
-    if (shards.some(({ s }) => s < build.e)) return unavailable('jobs-invalid');
-    windowsPath = build.e - build.s + Math.max(...shards.map(({ s, e }) => e - s));
-  }
+  // Shards run the archive their build job made, so build plus slowest shard is one path.
+  const archivePath = (buildName, shardNames) => {
+    const build = intervals.find(({ name }) => name === buildName);
+    const shards = intervals.filter(({ name }) => shardNames.includes(name));
+    return shards.some(({ s }) => s < build.e) ? null : build.e - build.s + Math.max(...shards.map(({ s, e }) => e - s));
+  };
+  const windowsPath = archived ? archivePath(WINDOWS_BUILD, WINDOWS_SHARDS) : 0;
+  const linuxPath = linuxSplit ? archivePath(LINUX_BUILD, LINUX_SHARDS) : 0;
+  if (windowsPath === null || linuxPath === null) return unavailable('jobs-invalid');
   const points = [...new Set([S, U, ...intervals.flatMap(({ c, s, e }) => [c, s, e])])].sort((a, b) => a - b);
   let queueCreditSeconds = 0;
   for (let i = 0; i < points.length - 1; i++) {
@@ -116,7 +127,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     if (intervals.some(({ c, s }) => c <= t && t < s) && !intervals.some(({ s, e }) => s <= t && t < e)) queueCreditSeconds += points[i + 1] - t;
   }
   return { ...wall, metric: 'charged-v1', chargedSeconds: wall.seconds - queueCreditSeconds, queueCreditSeconds,
-    longestJobSeconds: Math.max(windowsPath, ...intervals.map(({ s, e }) => e - s)),
+    longestJobSeconds: Math.max(windowsPath, linuxPath, ...intervals.map(({ s, e }) => e - s)),
     credit: run.conclusion === 'success' && payload.jobs.every(job => job.conclusion === 'success') ? 'applied' : 'withheld:not-green',
     jobs: payload.jobs.map(job => ({ id: job.id, name: job.name, conclusion: job.conclusion, created: job.created_at, started: job.started_at, completed: job.completed_at })).sort((a, b) => a.name.localeCompare(b.name)) };
 }

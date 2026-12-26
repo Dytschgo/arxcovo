@@ -17,15 +17,17 @@ const rustMatrix = `${matrixHeader}[ubuntu-latest]
         include:
           - os: windows-latest
 `;
-const rustName = "${{ matrix.os }}${{ matrix.os == 'windows-latest' && ', checks' || '' }}";
-const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
+const rustName = '${{ matrix.os }}, checks';
+const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 15 }}";
 const gate = `$rust = '\${{ needs.rust.result }}'
 $ui = '\${{ needs.ui.result }}'
+$linuxBuild = '\${{ needs.linux_build.result }}'
+$linuxTest = '\${{ needs.linux_test.result }}'
 $windowsBuild = '\${{ needs.windows_build.result }}'
 $windowsTest = '\${{ needs.windows_test.result }}'
 $authorityFence = '\${{ needs.authority_fence.result }}'
-if ($rust -ne 'success' -or $ui -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success') {
-  Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence"
+if ($rust -ne 'success' -or $ui -ne 'success' -or $linuxBuild -ne 'success' -or $linuxTest -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success') {
+  Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui linux_build=$linuxBuild linux_test=$linuxTest windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence"
   exit 1
 }
 `;
@@ -124,7 +126,7 @@ function assertParsedHostedC14Quarantine(workflowText) {
   };
   walk(doc, '$');
   assert.equal(hits.length, 1);
-  assert.match(hits[0].path, /^\$\.jobs\.rust\.steps\[\d+\]$/);
+  assert.match(hits[0].path, /^\$\.jobs\.linux_build\.steps\[\d+\]$/);
   assert.deepEqual(hits[0].node, hostedC14Parsed);
   const named = Object.values(doc.jobs).flatMap(job => job.steps ?? []).filter(step => step?.name === hostedC14Parsed.name);
   assert.equal(named.length, 1);
@@ -152,7 +154,7 @@ function stepBlocks(text, id) {
   });
 }
 
-test('ci.yml runs exactly the ten Ubuntu and Windows jobs on every event, with no macOS leg', () => {
+test('ci.yml runs exactly the fourteen Ubuntu and Windows jobs on every event, with no macOS leg', () => {
   assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
   assert.deepEqual(ci.jobs.rust.strategy, { 'fail-fast': false, matrix: { os: ['ubuntu-latest'], include: [{ os: 'windows-latest' }] } });
   for (const id of ['ui', 'verify']) {
@@ -160,16 +162,19 @@ test('ci.yml runs exactly the ten Ubuntu and Windows jobs on every event, with n
   }
   assert.doesNotMatch(Object.values(ci.jobs).map(job => JSON.stringify([job['runs-on'], job.strategy, job.if])).join('\n'), /macos|fromJSON/i);
   assert.equal(ci.jobs.authority_fence.name, 'authority fence (ubuntu-latest)');
+  assert.equal(ci.jobs.linux_build.name, 'rust (ubuntu-latest, build)');
+  assert.deepEqual(ci.jobs.linux_test.strategy.matrix.shard, [1, 2, 3]);
+  assert.equal(ci.jobs.linux_test.name, 'rust (ubuntu-latest, shard ${{ matrix.shard }}/3)');
   assert.equal(ci.jobs.windows_build.name, 'rust (windows-latest, build)');
   assert.deepEqual(ci.jobs.windows_test.strategy.matrix.shard, [1, 2]);
   assert.equal(ci.jobs.windows_test.name, 'rust (windows-latest, shard ${{ matrix.shard }}/2)');
   // Required check contexts (.github/main-protection.json) keep their names.
   assert.equal(ci.jobs.verify.name, 'verify (${{ matrix.os }})');
   assert.equal(ci.jobs.ui.name, 'ui (${{ matrix.os }})');
-  assert.equal(ci.jobs.rust.name, "rust (${{ matrix.os }}${{ matrix.os == 'windows-latest' && ', checks' || '' }})");
+  assert.equal(ci.jobs.rust.name, 'rust (${{ matrix.os }}, checks)');
   // Nothing in ci.yml may be non-blocking except the single hosted C14 step.
   assertHostedC14Quarantine(workflow);
-  assert.deepEqual(ci.jobs.verify.needs, ['rust', 'authority_fence', 'ui', 'windows_build', 'windows_test']);
+  assert.deepEqual(ci.jobs.verify.needs, ['rust', 'authority_fence', 'ui', 'linux_build', 'linux_test', 'windows_build', 'windows_test']);
 });
 
 test('macOS runs advisory in its own workflow that only pushes to main trigger and no gate reads', () => {
@@ -227,9 +232,9 @@ test('the macOS jobs are exactly the steps of the ci.yml rust and ui jobs that r
   assert.doesNotMatch(macosWorkflow, /runner\.os == '(?:Linux|Windows)'|sudo|xvfb-run|rustup target add|windows-latest|ubuntu/);
 });
 
-test('CI runs the independent workers in parallel and requires all Windows build and test jobs', () => {
+test('CI runs the independent workers in parallel and requires all Linux and Windows build and test jobs', () => {
   assert.deepEqual(workflow.split('\n').filter(line => /^\S/.test(line)), ['name: CI', 'on:', 'concurrency:', 'permissions:', 'jobs:']);
-  assert.deepEqual(Object.keys(jobs), ['rust', 'authority_fence', 'windows_build', 'windows_test', 'ui', 'verify']);
+  assert.deepEqual(Object.keys(jobs), ['rust', 'authority_fence', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'ui', 'verify']);
   for (const id of ['rust', 'ui']) {
     const env = id === 'rust' ? "    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n" : '';
     const runner = id === 'rust'
@@ -241,7 +246,7 @@ test('CI runs the independent workers in parallel and requires all Windows build
     assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (${name})\n${workerMatrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
-  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, authority_fence, ui, windows_build, windows_test]\n    if: \${{ always() }}\n    permissions:\n      actions: read\n      contents: read\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}` + `      - name: Check out Windows nextest verifier
+  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, authority_fence, ui, linux_build, linux_test, windows_build, windows_test]\n    if: \${{ always() }}\n    permissions:\n      actions: read\n      contents: read\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}` + `      - name: Check out Windows nextest verifier
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -432,10 +437,10 @@ test('hosted C14 quarantine cannot widen past that single step', () => {
   }
 });
 
-test('required gates reject incomplete Rust, UI, Windows build, Windows test and authority fence results', () => {
+test('required gates reject incomplete Rust, UI, Linux build, Linux test, Windows build, Windows test and authority fence results', () => {
   const actualGate = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs.verify.steps[0].run;
   assert.equal(actualGate, gate);
-  const dependencies = ['rust', 'ui', 'windows_build', 'windows_test', 'authority_fence'];
+  const dependencies = ['rust', 'ui', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'authority_fence'];
   const success = Object.fromEntries(dependencies.map(name => [name, 'success']));
   const statuses = [success, ...dependencies.flatMap(name =>
     ['failure', 'cancelled', 'abandoned', 'skipped', ''].map(status => ({ ...success, [name]: status })))];
@@ -533,14 +538,14 @@ test('authority fence unit tests and compiler probes run on Linux as well as Win
   const job = workflow.match(/^ {2}authority_fence:\n(?: {4}.*\n|\n)+/m)[0];
   for (const [from, to] of [
     [job, ''],
-    ['    runs-on: ubuntu-24.04\n', '    runs-on: windows-latest\n'],
-    ['    runs-on: ubuntu-24.04\n', '    runs-on: macos-latest\n'],
+    ['    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n', '    runs-on: windows-latest\n    timeout-minutes: 20\n'],
+    ['    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n', '    runs-on: macos-latest\n    timeout-minutes: 20\n'],
     ['    timeout-minutes: 20\n    steps:\n', "    timeout-minutes: 20\n    if: ${{ false }}\n    steps:\n"],
     ["      - name: Test authority fence tooling and Linux compiler controls\n        shell: pwsh\n",
       "      - name: Test authority fence tooling and Linux compiler controls\n        if: runner.os == 'Windows'\n        shell: pwsh\n"],
     [`          ${authorityFenceDiscover} -v\n`, `          ${authorityFenceDiscover.replace("'test_*.py'", "'test_check.py'")} -v\n`],
-    ['          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n  windows_build:', '          exit 0\n  windows_build:'],
-    ['    needs: [rust, authority_fence, ui, windows_build, windows_test]\n', '    needs: [rust, ui, windows_build, windows_test]\n'],
+    ['          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n  linux_build:', '          exit 0\n  linux_build:'],
+    ['    needs: [rust, authority_fence, ui, linux_build, linux_test, windows_build, windows_test]\n', '    needs: [rust, ui, linux_build, linux_test, windows_build, windows_test]\n'],
     [" -or $authorityFence -ne 'success') {", ') {'],
     ["      - name: Test authority fence tooling and compiler controls\n        if: runner.os == 'Windows'\n",
       "      - name: Test authority fence tooling and compiler controls\n        if: runner.os == 'Linux'\n"],
@@ -894,6 +899,15 @@ test('Rust retains every native, Python and package validation with exact comman
           cache-bin: 'false'
           cache-workspace-crates: 'false'
           save-if: 'false'`,
+    `name: Cache Linux Rust dependencies
+        if: runner.os == 'Linux' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-deps-v1-\${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: 'false'`,
     `name: Cache macOS Rust dependencies
         if: runner.os == 'macOS' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -904,7 +918,7 @@ test('Rust retains every native, Python and package validation with exact comman
           cache-workspace-crates: 'false'
           save-if: \${{ github.ref == 'refs/heads/main' }}`,
     `uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         with:
           tool: cargo-nextest@0.9.151`,
     `name: Pure Unix experiment guards (no provisioning)
@@ -1062,7 +1076,7 @@ test('Rust retains every native, Python and package validation with exact comman
           python -I -B tools/ci/check-tracked-rustfmt.py
           exit $LASTEXITCODE`,
     `name: Verify pinned SQLite binding build
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1100,9 +1114,18 @@ test('Rust retains every native, Python and package validation with exact comman
           cargo --version --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Preflight loader environment and lint Rust
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: pwsh
         run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+    `name: Preflight loader environment and lint Linux Rust
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -1138,7 +1161,7 @@ test('Rust retains every native, Python and package validation with exact comman
           cargo test -p arxd --locked --lib service::native::stock_directory_observations::fixed_system_directory_observations -- --exact --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Preflight loader environment and run workspace tests
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: pwsh
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
@@ -1149,35 +1172,113 @@ test('Rust retains every native, Python and package validation with exact comman
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
           cargo nextest run --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+    `name: Read-only service artifact checks
+        run: python -I scripts/test-service-artifacts.py`
+  ]);
+  assert.equal(jobs['linux_build'].split('    steps:\n')[0], `    name: rust (ubuntu-latest, build)
+    runs-on: ${RUST_UBUNTU_RUNNER}
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+`);
+  assert.deepEqual(steps('linux_build'), [
+    `${checkout}
+        with:
+          persist-credentials: false`,
+    `uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0`,
+    `name: Cache Linux Rust dependencies
+        if: runner.os == 'Linux' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-deps-v1-\${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: \${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`,
+    `uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+        with:
+          tool: cargo-nextest@0.9.151`,
+    `name: Verify pinned SQLite binding build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $env:TMP = Join-Path $proofRoot 'tmp'
+          $env:TEMP = $env:TMP
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          New-Item -ItemType Directory -Force -Path $proofRoot,$env:TMP | Out-Null
+          foreach ($name in @('TMP','TEMP','CARGO_HOME','CARGO_TARGET_DIR')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value.Contains("\`n") -or $value.Contains("\`r")) { throw 'Invalid build path' }
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$value"
+            Write-Output "$name=$value"
+          }
+          $metadata = Join-Path $proofRoot 'metadata.json'
+          $messages = Join-Path $proofRoot 'build-messages.jsonl'
+          python -I -B -m unittest discover -s scripts -p 'test_bound_sqlite_loader.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($IsLinux) {
-            $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
-            $messages = Join-Path $proofRoot 'build-messages.jsonl'
-            $linkMessages = Join-Path $proofRoot 'arxd-build-messages.jsonl'
-            $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('/')
-            $arxd = Join-Path $targetDir 'debug/arxd'
-            $manifest = Join-Path $env:GITHUB_WORKSPACE 'crates/arxd/Cargo.toml'
-            cargo build --locked -p arxd --bin arxd --message-format=json-render-diagnostics > $linkMessages
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $ErrorActionPreference = 'Stop'
-            $linked = @(Get-Content -LiteralPath $linkMessages | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'arxd' -and ($_.target.kind -contains 'bin') -and $_.manifest_path -eq $manifest -and $_.executable })
-            if ($linked.Count -ne 1 -or $linked[0].executable -ne $arxd) { throw 'Invalid arxd compiler-artifact' }
-            $item = Get-Item -LiteralPath $arxd
-            if (($item.LinkType -and $item.LinkType -ne 'HardLink') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) { throw 'Invalid arxd artifact' }
-            $receipt = [ordered]@{
-              schema = 'arxcovo/r2-artifact/1'
-              head = $env:GITHUB_SHA
-              run = $env:GITHUB_RUN_ID
-              attempt = $env:GITHUB_RUN_ATTEMPT
-              target_dir = $targetDir
-              executable = $arxd
-              sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $arxd).Hash.ToLowerInvariant()
-              bytes = [int64]$item.Length
-              build_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $messages).Hash.ToLowerInvariant()
-              link_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $linkMessages).Hash.ToLowerInvariant()
-            }
-            $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
-          }`,
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo metadata --locked --format-version 1 > $metadata
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The archive and proof messages come from the same Cargo invocation.
+          $archive = Join-Path $proofRoot 'workspace.tar.zst'
+          cargo nextest archive --workspace --locked --archive-file $archive --zstd-level 1 --cargo-message-format json-render-diagnostics > $messages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $metadata,$messages | Format-List
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+    `name: Upload the SQLite-verified Linux nextest build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-nextest-build
+          path: \${{ runner.temp }}/arx-bound-sqlite/workspace.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true`,
+    `name: Link the hosted arxd and record its receipt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $messages = Join-Path $proofRoot 'build-messages.jsonl'
+          $linkMessages = Join-Path $proofRoot 'arxd-build-messages.jsonl'
+          $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('/')
+          $arxd = Join-Path $targetDir 'debug/arxd'
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'crates/arxd/Cargo.toml'
+          cargo build --locked -p arxd --bin arxd --message-format=json-render-diagnostics > $linkMessages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $linked = @(Get-Content -LiteralPath $linkMessages | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'arxd' -and ($_.target.kind -contains 'bin') -and $_.manifest_path -eq $manifest -and $_.executable })
+          if ($linked.Count -ne 1 -or $linked[0].executable -ne $arxd) { throw 'Invalid arxd compiler-artifact' }
+          $item = Get-Item -LiteralPath $arxd
+          if (($item.LinkType -and $item.LinkType -ne 'HardLink') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) { throw 'Invalid arxd artifact' }
+          $receipt = [ordered]@{
+            schema = 'arxcovo/r2-artifact/1'
+            head = $env:GITHUB_SHA
+            run = $env:GITHUB_RUN_ID
+            attempt = $env:GITHUB_RUN_ATTEMPT
+            target_dir = $targetDir
+            executable = $arxd
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $arxd).Hash.ToLowerInvariant()
+            bytes = [int64]$item.Length
+            build_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $messages).Hash.ToLowerInvariant()
+            link_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $linkMessages).Hash.ToLowerInvariant()
+          }
+          $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline`,
     `name: Hosted distinct-UID custody qualification
         if: runner.os == 'Linux'
         shell: bash
@@ -1252,8 +1353,52 @@ test('Rust retains every native, Python and package validation with exact comman
         timeout-minutes: 5
         shell: bash
         run: python3 -I -B tools/ci/m3-containers/run.py --mode live`,
-    `name: Read-only service artifact checks
-        run: python -I scripts/test-service-artifacts.py`
+  ]);
+  assert.equal(jobs['linux_test'].split('    steps:\n')[0], `    name: rust (ubuntu-latest, shard \${{ matrix.shard }}/3)
+    needs: linux_build
+    runs-on: ${RUST_UBUNTU_RUNNER}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+`);
+  assert.deepEqual(steps('linux_test'), [
+    `${checkout}
+        with:
+          persist-credentials: false`,
+    `uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0`,
+    `uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+        with:
+          tool: cargo-nextest@0.9.151`,
+    `name: Download the SQLite-verified Linux nextest build
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: linux-nextest-build
+          path: \${{ runner.temp }}/arx-bound-sqlite`,
+    `name: Preflight loader environment and run workspace tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $env:TMP = Join-Path $proofRoot 'tmp'
+          $env:TEMP = $env:TMP
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
+          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = @(Get-Command -Name python3 -CommandType Application -ErrorAction Stop)[0].Source
+          & $python -I -B -c "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
+          Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
+          # Tests embed Cargo's absolute binary paths, so unpack over the same workspace path as the build.
+          $archive = Join-Path $proofRoot 'workspace.tar.zst'
+          cargo nextest run --archive-file $archive --extract-to $env:GITHUB_WORKSPACE --workspace-remap $env:GITHUB_WORKSPACE --partition "hash:\${{ matrix.shard }}/3" --no-tests fail
+          exit $LASTEXITCODE`,
   ]);
   assert.equal(jobs['windows_build'].split('    steps:\n')[0], `    name: rust (windows-latest, build)
     runs-on: windows-latest
@@ -1671,18 +1816,20 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
   const concurrency = workflow.match(/^concurrency:\n((?:[ \t]+[^\n]*\n)+)/m)?.[1];
   assert.equal(concurrency, "  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n");
   assert.equal((workflow.match(/^\s*concurrency:/gm) ?? []).length, 1);
-  for (const name of ['rust', 'authority_fence', 'windows_build', 'windows_test', 'ui', 'verify']) {
+  for (const name of ['rust', 'authority_fence', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'ui', 'verify']) {
     const timeout = name === 'rust' ? rustTimeout : name === 'authority_fence' ? '    timeout-minutes: 20'
-      : name.startsWith('windows_') ? '    timeout-minutes: 25' : '    timeout-minutes: 12';
+      : name === 'linux_build' ? '    timeout-minutes: 15' : name.startsWith('windows_') ? '    timeout-minutes: 25' : '    timeout-minutes: 12';
     assert.deepEqual(jobs[name].match(/^ {4}timeout-minutes:.*$/gm), [timeout], name);
   }
   assert.deepEqual(workflow.match(/^.*\btimeout-minutes['"]?\s*:.*$/gm), [
     rustTimeout,
+    '    timeout-minutes: 20',
+    '    timeout-minutes: 15',
     '        timeout-minutes: 3',
     '        timeout-minutes: 2',
     '        timeout-minutes: 2',
     '        timeout-minutes: 5',
-    '    timeout-minutes: 20',
+    '    timeout-minutes: 12',
     '    timeout-minutes: 25',
     '    timeout-minutes: 25',
     '    timeout-minutes: 12',
@@ -1694,7 +1841,7 @@ test('CI disables dev debuginfo for Rust without overriding runtime profile defa
   assert.ok(jobs.rust.includes(`${rustTimeout}\n    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n    steps:\n`));
   const configured = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs;
   for (const [name, job] of Object.entries(configured)) {
-    assert.deepEqual(job.env, ['rust', 'windows_build'].includes(name) ? { CARGO_PROFILE_DEV_DEBUG: '0' } : undefined);
+    assert.deepEqual(job.env, ['rust', 'linux_build', 'windows_build'].includes(name) ? { CARGO_PROFILE_DEV_DEBUG: '0' } : undefined);
   }
   assert.deepEqual([...new Set(workflow.match(/\bCARGO_\w+/g))].sort(),
     ['CARGO_HOME', 'CARGO_PROFILE_DEV_DEBUG', 'CARGO_TARGET_DIR']);
