@@ -407,6 +407,14 @@ impl Host {
         self.images.names().collect()
     }
 
+    /// Every image, and whether it fits the disk that [`Self::create`] makes.
+    /// Known since the start of `arxd`, so no file or VM is touched.
+    pub fn images(&self) -> impl Iterator<Item = (&Image, bool)> {
+        self.images
+            .all()
+            .map(|image| (image, image.fits(DISK_BYTES).is_ok()))
+    }
+
     /// `image` is a configured name. Without one it is the default image.
     pub fn create(self: &Arc<Self>, caps: Caps, image: Option<&str>) -> Result<Status, Refused> {
         let image = self.images.named(image)?;

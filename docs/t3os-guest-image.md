@@ -66,6 +66,10 @@ sha256sum ~/images/t3os.qcow2
 These lines go beside the settings that are already there. `disk_gib` must be at least the
 size of the image. A throwaway VM has only 20 GiB, so it cannot use this image.
 
+Use `"tools": ["git", "node"]` to declare up to 32 tools installed in a named image.
+`simple_vm_images` shows agents your list and whether the image fits a throwaway VM.
+Review the list when you replace the image. `arxd` does not inspect installed software.
+
 Keep the file as long as a static VM uses it: the VM's disk holds only the differences. For
 a newer t3os, bake to a new name. An existing static VM stays with its image.
 
