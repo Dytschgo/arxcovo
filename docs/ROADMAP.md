@@ -9,7 +9,10 @@ Post-v1 improvement work runs as the ratchet: small measured PRs, each kept only
 3. Backups and maintenance updates. Static VMs moved into v1 (ADR 0058). Docker Compose hosting on the static VM is also in v1 (ADR 0064), including only a minimal protected same-host SQLite backup of the project data. Broader backups (scheduled, off-host, restore tooling) and maintenance updates stay here. The agent no-delete fence for static VMs, their volumes and backups applies now.
 4. Warm migration and host drain. The host board itself is in v1 as the Night Orbit Hosts view ([ADR 0073](adr/0073-dashboard-design-language-night-orbit.md)); only moving VMs between hosts and draining a host remain here.
 5. Mac hosts and macOS guests.
-6. Ephemeral GitHub runners.
+6. Broader GitHub runner pools. On 2026-12-26 the owner brought forward the
+   [foreground scheduler](ci-scheduler.md) and [one-job disposable runners](actions-runners.md).
+   Shared claims across controllers, continuous queue processing and a live
+   private workflow acceptance run are still outstanding.
 7. Agent spawning and encrypted secrets vault.
 8. Cloudflare exposure beyond the v1 tunnel publishing of ADR 0058.
 9. Signing and public release.

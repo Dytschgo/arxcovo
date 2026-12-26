@@ -13,6 +13,22 @@ Simple mode is opt-in and runs under the ordinary login. Use it for trusted
 experiments. The [read-only desktop view](docs/dashboard-api.md#simple-vms)
 uses a local pipe or socket.
 
+## Builds and remote screens
+
+- [Schedule a build](docs/ci-scheduler.md) with `arxd ci plan --config FILE`
+  and `arxd ci run --config FILE`. A private pipeline selects host commands
+  or temporary, offline VMs. VM jobs can take source files and return build
+  artifacts. Forwarding requires an enrolled Linux target and a matching grant.
+- [Test a GitHub Actions runner offline](docs/actions-runners.md) with
+  `arxd actions-vm probe --config FILE`. Live jobs require a separately
+  configured private organization repository. This public repository is
+  ineligible.
+- [Open RustDesk](docs/remote-desktop.md) from the desktop app's **Remote
+  desktop** menu. On Windows x64, Arxcovo can install and update the official
+  portable client when you use it. The [built-in viewer](docs/built-in-viewer.md)
+  opens an existing VNC WebSocket and defaults to view only. Neither option
+  gives a headless VM a desktop.
+
 ## What can be tested
 
 The Windows foreground daemon supports host inventory, tool discovery, bounded

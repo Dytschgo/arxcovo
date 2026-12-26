@@ -6,9 +6,11 @@ client of `arxd` daemons that already run. It opens no listener and changes no
 daemon. The reasons are in
 [ADR 0106](adr/0106-ci-scheduler.md).
 
-On Linux KVM, a temporary VM built and ran a Python program offline. A failing
-script skipped its dependent job. Interrupting a run removed the active VM.
-Host commands and forwarded builds are **unverified on real hardware**.
+On Windows, the foreground daemon compiled TypeScript and ran a dependent
+test over a named pipe. On Linux KVM, a temporary VM built and ran a Python
+program offline. A failing command skipped its dependent job on each platform.
+Interrupting a Linux VM run removed the VM. Forwarding between enrolled
+machines remains **unverified on real hardware**.
 
 ```text
 arxd ci plan --config FILE    check the file and show the order; contacts nothing
@@ -51,6 +53,15 @@ Linux host is a target like this:
 {"name": "builder", "client_config": "/home/owner/.config/arx/client.json",
  "runs_on": {"remote_host": {"node": 2, "workspace": "arxcovo"}}}
 ```
+
+The client file belongs to the cluster worker on the submitting computer.
+The node number identifies the other computer. The workspace names a directory
+already authorized there under [ADR 0049](adr/0049-target-authorized-build.md).
+The scheduler does not clone or synchronize a checkout on that host. To run
+two independent commands at once, define a target for each enrolled node, name
+one in each job and set `max_parallel` to at least 2. Use `needs` to make a
+later job wait for both. Planning checks the file offline. Only a run checks
+discovery and the grant.
 
 ## Fields
 
@@ -137,8 +148,10 @@ A `.pyc` file runs only with the Python version that made it.
 - An artifact is data from a VM. Look at it before you run it on a host.
 
 A host job with `inputs` or `artifacts`, even empty, refuses the whole file.
-The test suite covers these copies only with fake daemons. Copies inside a
-scheduled job are **unverified on real hardware**.
+The example passed on Linux KVM. A separate job returned three artifacts
+including a 64 MiB file with the same digest as its input. Interrupting either
+copy direction removed the VM and left no partial file. Scheduled transfers
+on Windows are **unverified on real hardware**.
 
 ## How jobs are placed
 
@@ -200,5 +213,5 @@ minutes when the daemon does not answer.
   `delegated_build_status`.
 - Two target names are recognised as the same computer only as described above. A
   remote node that is really this computer is not.
-- There is no trigger, history, artifact store, secret or GitHub Actions
-  connection.
+- This command has no trigger, history, artifact store or credentials for a
+  forge. [GitHub Actions runners](actions-runners.md) use a separate command.
