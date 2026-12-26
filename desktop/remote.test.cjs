@@ -333,11 +333,11 @@ test('clicks during the preparation are dropped, and a later click works again',
 });
 
 test('a failed preparation or an unexpected program starts nothing', async t => {
+  const [device] = parse(text(HOST));
   for (const other of ['different.exe', 'subfolder\\rustdesk.exe']) {
     const prepare = async () => path.win32.join(path.win32.dirname(MANAGED_EXE), other);
-    assert.equal(await launcher('win32', true, prepare)(HOST), 'untrusted');
+    assert.equal(await launcher('win32', true, prepare)(device), 'untrusted');
   }
-  const [device] = parse(text(HOST));
   const starts = fakeClient(t, 'win32', { file: MANAGED_EXE });
   assert.equal(await launcher('win32', true, () => { throw new Error('at once'); })(device), 'unprepared');
   for (const program of [undefined, null, '', 7, 'rustdesk.exe', 'Arxcovo-RustDesk\\rustdesk.exe', remote.CLIENTS.win32, 'D:\\Private\\rustdesk.exe', 'D:\\Private\\Arxcovo-RustDesk', 'D:\\Private\\Arxcovo-RustDesk\\..\\rustdesk.exe', 'D:\\Private\\Arxcovo-RustDesk-2\\rustdesk.exe', 'E:\\Private\\Arxcovo-RustDesk\\rustdesk.exe', '\\\\server\\share\\rustdesk.exe', 'D:\\Private\\Arxcovo-RustDesk\\rustdesk.cmd', 'D:\\Private\\Arxcovo-RustDesk\\a.txt:rustdesk.exe', `${MANAGED_EXE} --password x`]) {
