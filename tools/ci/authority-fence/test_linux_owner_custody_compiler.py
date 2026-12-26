@@ -2,6 +2,7 @@
 
 import importlib.util, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 IS_LINUX_X64 = sys.platform.startswith("linux") and os.uname().machine == "x86_64"
@@ -109,8 +110,11 @@ args = sys.argv[1:]
 for i in range(len(args) - 1):
     if args[i] == "--crate-name" and args[i + 1] == "arxd" and "--crate-type" in args and "lib" in args and "--test" not in args:
         env = {{k: os.environ[k] for k in ALLOWED if k in os.environ}}
-        with open(os.environ["ARX_CAPTURE_JSON"], "w", encoding="utf-8") as fh:
+        capture = os.environ["ARX_CAPTURE_JSON"]
+        partial = f"{{capture}}.{{os.getpid()}}.tmp"
+        with open(partial, "w", encoding="utf-8") as fh:
             json.dump({{"argv": args, "env": env}}, fh)
+        os.replace(partial, capture)
 sys.exit(subprocess.call(args))
 """
 
@@ -203,6 +207,55 @@ def _build_rustc_cmd(captured: list[str], lib_rs: Path, out_dir: Path) -> list[s
     return cmd
 
 
+class CaptureWrapperTests(unittest.TestCase):
+    """The rustc wrapper under parallel Cargo jobs, with Python standing in for rustc."""
+
+    LIB = ["--crate-name", "arxd", "--crate-type", "lib"]
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="arx-capture-wrapper-")
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.capture = self.dir / "captured.json"
+        self.env = {**os.environ, "ARX_CAPTURE_JSON": str(self.capture), "ARX_NOT_ALLOWLISTED": "x"}
+
+    def _start(self, crate_args: list[str], status: int = 0) -> tuple[list[str], subprocess.Popen]:
+        rustc = [sys.executable, "-I", "-c", f"raise SystemExit({status})", *crate_args]
+        return rustc, subprocess.Popen([sys.executable, "-I", "-B", "-c", WRAPPER_PY, *rustc], env=self.env)
+
+    def test_parallel_invocations_capture_only_the_arxd_library(self) -> None:
+        others = [
+            ["--crate-name", "arx_entry", "--crate-type", "lib"],
+            ["--crate-name", "arxd", "--crate-type", "bin"],
+            [*self.LIB, "--test"],
+        ]
+        started = [self._start(args) for args in [*others, self.LIB, *others]]
+        self.assertEqual([proc.wait(timeout=60) for _, proc in started], [0] * len(started))
+        data = json.loads(self.capture.read_text(encoding="utf-8"))
+        self.assertEqual(data["argv"], started[len(others)][0])
+        self.assertLessEqual(set(data["env"]), ALLOWED_ENV)
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["captured.json"], "no partial file may remain")
+
+    def test_other_crates_write_no_capture_and_compiler_status_is_kept(self) -> None:
+        _, proc = self._start(["--crate-name", "arx_entry", "--crate-type", "lib"], status=7)
+        self.assertEqual(proc.wait(timeout=60), 7)
+        self.assertEqual(list(self.dir.iterdir()), [])
+        _, proc = self._start(self.LIB, status=9)
+        self.assertEqual(proc.wait(timeout=60), 9)
+
+    def test_an_interrupted_write_is_never_visible_as_the_capture(self) -> None:
+        def interrupted(_data: dict, fh) -> None:
+            fh.write('{"argv": [')
+            raise OSError("interrupted")
+
+        with (
+            mock.patch.dict(os.environ, self.env), mock.patch.object(sys, "argv", ["capture.py", "rustc", *self.LIB]),
+            mock.patch.object(json, "dump", interrupted), self.assertRaisesRegex(OSError, "interrupted"),
+        ):
+            exec(compile(WRAPPER_PY, "capture.py", "exec"), {"__name__": "__main__"})
+        self.assertFalse(self.capture.exists())
+
+
 class LinuxOwnerCustodyCompilerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -234,8 +287,10 @@ class LinuxOwnerCustodyCompilerTests(unittest.TestCase):
         capture_json = scratch / "captured.json"
         env = {k: os.environ[k] for k in ALLOWED_ENV if k in os.environ}
         env.update({"RUSTC_WORKSPACE_WRAPPER": str(wrapper), "ARX_CAPTURE_JSON": str(capture_json), "CARGO_INCREMENTAL": "0"})
+        # CI caches dependencies built without debuginfo. ALLOWED_ENV drops CARGO_PROFILE_DEV_DEBUG,
+        # so name the same setting here; otherwise Cargo rebuilds the whole dependency graph.
         proc = subprocess.run(
-            ["cargo", "rustc", "--locked", "--jobs", "1", "-p", "arxd", "--lib", "--", "--emit=metadata"],
+            ["cargo", "rustc", "--locked", "--config", "profile.dev.debug=0", "-p", "arxd", "--lib", "--", "--emit=metadata"],
             cwd=ROOT, env=env, capture_output=True, text=True, check=False,
         )
         if proc.returncode != 0 or not capture_json.is_file():

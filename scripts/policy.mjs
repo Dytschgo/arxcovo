@@ -6,6 +6,7 @@ const LINUX_BUILD = 'rust (ubuntu-latest, build)';
 const LINUX_CHECKS = 'rust (ubuntu-latest, checks)';
 const LINUX_SHARDS = [1, 2, 3].map(shard => `rust (ubuntu-latest, shard ${shard}/3)`);
 const AUTHORITY_FENCE = 'authority fence (ubuntu-latest)';
+const AUTHORITY_FENCE_WINDOWS = 'authority fence (windows-latest)';
 const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
 const MAIN_STALE_SECONDS = 60 * 60;
 
@@ -49,17 +50,20 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9, 10, 12, 13, 14, 16].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10, 11, 12, 13, 14, 16, 17].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
   const split = payload.total_count !== 3;
-  // The historical ten- and twelve-job layouts had macOS and no fence. The
-  // current layout keeps the fence and Windows archive jobs with no macOS
-  // entries on PRs or main (macOS runs advisory in ci-macos.yml): ten jobs
-  // with two Windows shards, twelve with four, fourteen with split Linux and
-  // two Windows shards, or sixteen with split Linux and four Windows shards.
-  const linuxSplit = [14, 16].includes(payload.total_count);
-  const twoPlatform = linuxSplit || ([10, 12].includes(payload.total_count) && payload.jobs.some(job => job?.name === AUTHORITY_FENCE));
-  const shardNames = windowsShards(twoPlatform && [12, 16].includes(payload.total_count) ? 4 : 2);
+  // The historical ten- and twelve-job layouts had macOS and no fence. Later
+  // layouts keep the fence and Windows archive jobs with no macOS entries on
+  // PRs or main (macOS runs advisory in ci-macos.yml): ten jobs with two
+  // Windows shards, twelve with four, fourteen with split Linux and two Windows
+  // shards, or sixteen with split Linux and four Windows shards. Eleven and
+  // seventeen are the ten- and sixteen-job layouts with the Windows fence as
+  // its own worker instead of inside the Windows checks job. Seventeen is current.
+  const linuxSplit = [14, 16, 17].includes(payload.total_count);
+  const windowsFenced = [11, 17].includes(payload.total_count);
+  const twoPlatform = linuxSplit || windowsFenced || ([10, 12].includes(payload.total_count) && payload.jobs.some(job => job?.name === AUTHORITY_FENCE));
+  const shardNames = windowsShards(twoPlatform && [12, 16, 17].includes(payload.total_count) ? 4 : 2);
   const platforms = twoPlatform ? ['ubuntu-latest', 'windows-latest'] : ['ubuntu-latest', 'windows-latest', 'macos-latest'];
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';
@@ -82,8 +86,9 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     names.delete('rust (ubuntu-latest)');
     for (const name of [LINUX_CHECKS, LINUX_BUILD, ...LINUX_SHARDS]) names.set(name, { label: RUST_UBUNTU_RUNNER, gate: false });
   }
-  // The Linux authority fence is one more worker that every gate waits for.
+  // Each authority fence job is one more worker that every gate waits for.
   if (fenced) names.set(AUTHORITY_FENCE, { label: RUST_UBUNTU_RUNNER, gate: false });
+  if (windowsFenced) names.set(AUTHORITY_FENCE_WINDOWS, { label: 'windows-latest', gate: false });
   const ids = new Set(), intervals = [];
   for (const job of payload.jobs) {
     const expected = names.get(job?.name);

@@ -279,19 +279,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Test authority fence tooling and compiler controls
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $env:TMP = Join-Path $env:RUNNER_TEMP 'arx-authority-fence'
-          $env:TEMP = $env:TMP
-          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
-          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
-          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
-          python -I -B scripts/check-bound-sqlite.py --check-loader-env
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Read-only macOS stock-directory observations
         if: runner.os == 'macOS'
         shell: pwsh
@@ -319,17 +306,60 @@ jobs:
     name: authority fence (ubuntu-latest)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
+      - name: Cache Linux Rust dependencies
+        if: runner.os == 'Linux' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-deps-v1-${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: 'false'
       - name: Test authority fence tooling and Linux compiler controls
         shell: pwsh
         run: |
           $env:TMP = Join-Path $env:RUNNER_TEMP 'arx-authority-fence'
           $env:TEMP = $env:TMP
           $env:TMPDIR = $env:TMP
+          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  authority_fence_windows:
+    name: authority fence (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+      - name: Cache Windows Rust dependencies
+        if: runner.os == 'Windows' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-deps-v1-${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: 'false'
+      - name: Test authority fence tooling and compiler controls
+        shell: pwsh
+        run: |
+          $env:TMP = Join-Path $env:RUNNER_TEMP 'arx-authority-fence'
+          $env:TEMP = $env:TMP
           New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
           if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
           if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
@@ -831,7 +861,7 @@ jobs:
         run: npm run test:desktop
   verify:
     name: verify (${{ matrix.os }})
-    needs: [rust, authority_fence, ui, linux_build, linux_test, windows_build, windows_test]
+    needs: [rust, authority_fence, authority_fence_windows, ui, linux_build, linux_test, windows_build, windows_test]
     if: ${{ always() }}
     permissions:
       actions: read
@@ -853,8 +883,9 @@ jobs:
           $windowsBuild = '${{ needs.windows_build.result }}'
           $windowsTest = '${{ needs.windows_test.result }}'
           $authorityFence = '${{ needs.authority_fence.result }}'
-          if ($rust -ne 'success' -or $ui -ne 'success' -or $linuxBuild -ne 'success' -or $linuxTest -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success') {
-            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui linux_build=$linuxBuild linux_test=$linuxTest windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence"
+          $authorityFenceWindows = '${{ needs.authority_fence_windows.result }}'
+          if ($rust -ne 'success' -or $ui -ne 'success' -or $linuxBuild -ne 'success' -or $linuxTest -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success' -or $authorityFenceWindows -ne 'success') {
+            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui linux_build=$linuxBuild linux_test=$linuxTest windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence authority_fence_windows=$authorityFenceWindows"
             exit 1
           }
       - name: Check out Windows nextest verifier

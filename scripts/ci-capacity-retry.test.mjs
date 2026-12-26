@@ -178,18 +178,28 @@ test('the sharded workflow can retry capacity failures only when Windows coverag
 });
 
 test('PR, main-push and manual runs without macOS jobs never trigger a capacity retry', () => {
-  for (const [event, shards] of ['pull_request', 'push', 'workflow_dispatch'].flatMap(event => [[event, 2], [event, 4]])) {
+  for (const [event, total] of ['pull_request', 'push', 'workflow_dispatch'].flatMap(event => [10, 11, 12, 17].map(total => [event, total]))) {
     const s = shardedSetup(true, 'skipped');
     if (event === 'pull_request') s.openPull();
     else s.run.event = event;
     s.jobs = s.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
     assert.equal(s.jobs.length, 10);
-    if (shards === 4) {
+    if (total === 12 || total === 17) {
       const shard = s.jobs.find(job => job.name === 'rust (windows-latest, shard 1/2)');
       s.jobs = s.jobs.filter(job => !job.name.includes('shard'));
       for (const i of [1, 2, 3, 4]) s.jobs.push({ ...shard, id: 20 + i, name: `rust (windows-latest, shard ${i}/4)` });
-      assert.equal(s.jobs.length, 12);
     }
+    if (total === 17) {
+      const rust = s.jobs.find(job => job.name === 'rust (ubuntu-latest)');
+      s.jobs = s.jobs.filter(job => job !== rust);
+      for (const [i, part] of ['checks', 'build', 'shard 1/3', 'shard 2/3', 'shard 3/3'].entries()) {
+        s.jobs.push({ ...rust, id: 30 + i, name: `rust (ubuntu-latest, ${part})` });
+      }
+    }
+    if (total === 11 || total === 17) {
+      s.jobs.push({ ...s.jobs.find(job => job.name === 'rust (windows-latest, checks)'), id: 40, name: 'authority fence (windows-latest)' });
+    }
+    assert.equal(s.jobs.length, total);
     assert.equal(s.retry(), false);
     assert.deepEqual(s.requests, [`GET ${runPath}`, `GET ${runPath}/attempts/1/jobs?per_page=100`]);
   }
