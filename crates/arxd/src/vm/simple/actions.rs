@@ -23,6 +23,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod archive;
 #[cfg(test)]
 mod tests;
 
@@ -35,13 +36,25 @@ const MARKER: &[u8] = b"YXJ4LW9mZmxpbmU=";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Probe,
+    ProbeImage,
+    ProbeArchive([u8; 32]),
     Run,
+    RunArchive([u8; 32]),
 }
 
 impl Mode {
     fn parse(args: &[OsString]) -> Option<(Self, PathBuf)> {
         let mode = match args {
             [verb, option, _] if verb == "probe" && option == "--config" => Self::Probe,
+            [verb, option, _] if verb == "probe-image" && option == "--config" => Self::ProbeImage,
+            [verb, option, _, flag, pin] if verb == "probe-archive" && option == "--config" => {
+                Self::ProbeArchive(archive::pin(flag, pin)?)
+            }
+            [verb, option, _, flag, pin, consent]
+                if verb == "run" && option == "--config" && consent == "--github-egress" =>
+            {
+                Self::RunArchive(archive::pin(flag, pin)?)
+            }
             [verb, option, _, consent]
                 if verb == "run" && option == "--config" && consent == "--github-egress" =>
             {
@@ -53,16 +66,20 @@ impl Mode {
         path.is_absolute().then_some((mode, path))
     }
 
+    fn live(self) -> bool {
+        matches!(self, Self::Run | Self::RunArchive(_))
+    }
+
     fn caps(self) -> Caps {
         Caps {
-            lifetime_seconds: if self == Self::Run { 2400 } else { 420 },
-            internet: self == Self::Run,
+            lifetime_seconds: if self.live() { 2700 } else { 660 },
+            internet: self.live(),
             ..Caps::DEFAULT
         }
     }
 
     fn image(self) -> Option<&'static str> {
-        (self == Self::Run).then_some(IMAGE)
+        matches!(self, Self::Run | Self::ProbeImage).then_some(IMAGE)
     }
 }
 
@@ -74,7 +91,9 @@ fn dedicated(state: &Path, settings: &config::Settings, mode: Mode) -> bool {
         && settings.transfer_dir.is_none()
         && settings.static_vm.is_none()
         && settings.dashboard_status.is_none()
-        && (mode == Mode::Probe || settings.images.contains_key(IMAGE))
+        && mode
+            .image()
+            .is_none_or(|name| settings.images.contains_key(name))
 }
 
 /// Accept a single bounded standard base64 line. Do not parse GitHub's
@@ -182,8 +201,6 @@ test ! -L /dev/shm/arxcovo-jit
 "#;
 
 const RUNNER_CHECK: &str = r#"umask 077
-test -n "$https_proxy"
-cd /opt/actions-runner
 test -w .
 test -x ./bin/Runner.Listener
 test ! -e .runner
@@ -193,6 +210,7 @@ mkdir -m 700 /tmp/arxcovo-runner-home
 export HOME=/tmp/arxcovo-runner-home
 ./bin/Runner.Listener --version >/dev/null 2>&1
 "#;
+const REQUIRE_PROXY: &str = "test -n \"$https_proxy\"\n";
 
 // The shell and the command the host sees contain only constant text.
 // Only the guest's runner gets the transient input. GitHub's CommandSettings
@@ -215,8 +233,7 @@ test -n "$payload"
 const PROBE: &str = r#"test "$payload" = "YXJ4LW9mZmxpbmU="
 test -z "${https_proxy-}"
 "#;
-const LISTEN: &str = r#"cd /opt/actions-runner
-export HOME=/tmp/arxcovo-runner-home
+const LISTEN: &str = r#"export HOME=/tmp/arxcovo-runner-home
 export ACTIONS_RUNNER_INPUT_JITCONFIG="$payload"
 unset payload
 exec ./bin/Runner.Listener run
@@ -254,6 +271,7 @@ fn command(
 fn attempt(
     host: &Arc<Host>,
     mode: Mode,
+    archive: Option<archive::Archive>,
     control: &Control,
     output: &mut impl Write,
 ) -> Result<(), ()> {
@@ -272,38 +290,73 @@ fn attempt(
             _ => return Err(()),
         }
     }
-    let (check, run, seconds) = match mode {
-        Mode::Run => (RUNNER_CHECK, LISTEN, 1800),
-        Mode::Probe => ("", PROBE, 30),
+    let (setup, enter) = match archive {
+        Some(package) => (package.stage(host, id, control)?, archive::ENTER),
+        None => (String::new(), "cd /opt/actions-runner\n"),
     };
-    command(host, id, control, [CHECK, check].concat(), 45)?;
+    let mut check = CHECK.to_owned();
+    if mode.live() {
+        check.push_str(REQUIRE_PROXY);
+    }
+    if mode != Mode::Probe {
+        check.push_str(&setup);
+        check.push_str(enter);
+        check.push_str(RUNNER_CHECK);
+    }
+    command(host, id, control, check, 90)?;
     let payload = control.registration(output)?;
     control.active()?;
     host.put_runner_config(id, payload).map_err(|_| ())?;
-    command(host, id, control, [CONSUME, run].concat(), seconds)
+    if mode.live() {
+        command(host, id, control, [CONSUME, enter, LISTEN].concat(), 1800)
+    } else {
+        command(host, id, control, [CONSUME, PROBE].concat(), 30)
+    }
 }
 
-fn worker(path: &Path, mode: Mode, stop: Shutdown) -> Result<(), ()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Done,
+    Removed,
+}
+
+/// A failed or cancelled attempt can still leave the host clean. Never infer
+/// that from the worker process exiting or from a missing reply.
+fn after_shutdown(attempt: Result<(), ()>, shutdown: Result<(), ()>) -> Result<End, ()> {
+    shutdown?;
+    Ok(if attempt.is_ok() {
+        End::Done
+    } else {
+        End::Removed
+    })
+}
+
+fn worker(path: &Path, mode: Mode, stop: Shutdown) -> Result<End, ()> {
     let loaded = config::load(path).map_err(|_| ())?;
     let state = &loaded.config.state_dir;
     if !dedicated(state, &loaded.settings, mode) {
         return Err(());
     }
-    let pipe = match mode {
-        Mode::Run => Some(controller(io::stdin()).ok_or(())?),
-        Mode::Probe => None,
+    let pipe = if mode.live() {
+        Some(controller(io::stdin()).ok_or(())?)
+    } else {
+        None
     };
     let control = Control { stop, pipe };
+    control.active()?;
+    let archive = match mode {
+        Mode::ProbeArchive(pin) | Mode::RunArchive(pin) => Some(archive::Archive::open(path, pin)?),
+        _ => None,
+    };
     control.active()?;
     let host = Host::open(state, loaded.settings).map_err(|_| ())?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         loaded.state.verify(state).map_err(|_| ())?;
         drop(loaded.state);
-        attempt(&host, mode, &control, &mut io::stdout())
+        attempt(&host, mode, archive, &control, &mut io::stdout())
     }));
     let removed = host.shutdown().map_err(|_| ());
-    result.map_err(|_| ())??;
-    removed
+    after_shutdown(result.map_err(|_| ())?, removed)
 }
 
 /// One controller-only CLI invocation. Only fixed words cross stdout. Success
@@ -311,7 +364,7 @@ fn worker(path: &Path, mode: Mode, stop: Shutdown) -> Result<(), ()> {
 pub async fn actions_vm(args: &[OsString]) -> i32 {
     let Some((mode, path)) = Mode::parse(args) else {
         eprintln!(
-            "arxd: usage: arxd actions-vm probe --config FILE | arxd actions-vm run --config FILE --github-egress"
+            "arxd: usage: arxd actions-vm probe|probe-image --config FILE | probe-archive --config FILE --archive-sha256 SHA | run --config FILE [--archive-sha256 SHA] --github-egress"
         );
         return 2;
     };
@@ -325,8 +378,11 @@ pub async fn actions_vm(args: &[OsString]) -> i32 {
             task.await
         }
     };
-    let success = matches!(result, Ok(Ok(())));
-    let status = if success { "done" } else { "failed" };
+    let (status, success) = match result {
+        Ok(Ok(End::Done)) => ("done", true),
+        Ok(Ok(End::Removed)) => ("removed", false),
+        _ => ("failed", false),
+    };
     let written = writeln!(io::stdout().lock(), "{status}").is_ok();
     i32::from(!success || !written)
 }

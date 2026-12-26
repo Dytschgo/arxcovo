@@ -18,11 +18,15 @@ fn only_the_exact_run_form_enables_egress_and_a_pinned_image() {
     assert_eq!(mode, Mode::Probe);
     assert_eq!(mode.image(), None);
     assert!(!mode.caps().internet);
+    let (mode, _) = Mode::parse(&args(&["probe-image", "--config", path])).unwrap();
+    assert_eq!(mode, Mode::ProbeImage);
+    assert_eq!(mode.image(), Some("actions-runner"));
+    assert!(!mode.caps().internet);
     let (mode, _) = Mode::parse(&args(&["run", "--config", path, "--github-egress"])).unwrap();
     assert_eq!(mode, Mode::Run);
     assert_eq!(mode.image(), Some("actions-runner"));
     assert!(mode.caps().internet);
-    for mode in [Mode::Run, Mode::Probe] {
+    for mode in [Mode::Run, Mode::Probe, Mode::ProbeImage] {
         let caps = mode.caps();
         assert!(caps.valid() && !caps.ingress && !caps.kept);
     }
@@ -30,6 +34,7 @@ fn only_the_exact_run_form_enables_egress_and_a_pinned_image() {
         args(&[]),
         args(&["run", "--config", path]),
         args(&["probe", "--config", path, "--github-egress"]),
+        args(&["probe-image", "--config", path, "--github-egress"]),
         args(&["probe", "--config", "relative"]),
         args(&["run", "--config", "relative", "--github-egress"]),
         args(&["run", "--config", path, "--github-egress", "--command"]),
@@ -41,11 +46,44 @@ fn only_the_exact_run_form_enables_egress_and_a_pinned_image() {
 }
 
 #[test]
+fn staging_an_archive_requires_a_pin_and_a_separate_egress_flag_to_run() {
+    let path = if cfg!(windows) {
+        r"D:\private\server.json"
+    } else {
+        "/private/server.json"
+    };
+    let pin = "a5".repeat(32);
+    let parse = |verb: &str, digest: &str, egress: bool| {
+        let mut argv = args(&[verb, "--config", path, "--archive-sha256", digest]);
+        if egress {
+            argv.push("--github-egress".into());
+        }
+        Mode::parse(&argv).map(|(mode, _)| mode)
+    };
+    let probe = parse("probe-archive", &pin, false).unwrap();
+    assert_eq!(probe, Mode::ProbeArchive([0xa5; 32]));
+    assert!(!probe.caps().internet);
+    assert_eq!(probe.image(), None);
+    let run = parse("run", &pin, true).unwrap();
+    assert_eq!(run, Mode::RunArchive([0xa5; 32]));
+    assert!(run.caps().internet && run.caps().valid());
+    assert_eq!(run.image(), None);
+    assert!(parse("probe-archive", &pin, true).is_none());
+    assert!(parse("run", &pin, false).is_none());
+    assert!(parse("probe", &pin, false).is_none());
+    for bad in ["", "a5", &"x".repeat(64), &pin.to_ascii_uppercase()] {
+        assert!(parse("probe-archive", bad, false).is_none());
+        assert!(parse("run", bad, true).is_none());
+    }
+}
+
+#[test]
 fn refuses_shared_state_transfers_dashboard_and_static_disks() {
     let setup = Setup::new();
     let mut settings = setup.settings();
     let dir = setup.state().with_file_name("actions-vms");
     assert!(dedicated(&dir, &settings, Mode::Probe));
+    assert!(!dedicated(&dir, &settings, Mode::ProbeImage));
     assert!(!dedicated(&dir, &settings, Mode::Run));
     settings.images.insert(
         IMAGE.into(),
@@ -55,7 +93,13 @@ fn refuses_shared_state_transfers_dashboard_and_static_disks() {
             tools: None,
         },
     );
-    for mode in [Mode::Probe, Mode::Run] {
+    for mode in [
+        Mode::Probe,
+        Mode::ProbeImage,
+        Mode::Run,
+        Mode::ProbeArchive([1; 32]),
+        Mode::RunArchive([1; 32]),
+    ] {
         assert!(dedicated(&dir, &settings, mode));
         assert!(!dedicated(&setup.state(), &settings, mode));
         let mut other = settings.clone();
@@ -181,12 +225,21 @@ fn each_guest_command_fits_the_unprivileged_simple_mode_protocol() {
     for (script, seconds) in [
         (CHECK.to_owned(), 45),
         ([CHECK, RUNNER_CHECK].concat(), 45),
+        ([CHECK, REQUIRE_PROXY, RUNNER_CHECK].concat(), 45),
         ([CONSUME, PROBE].concat(), 30),
-        ([CONSUME, LISTEN].concat(), 1800),
+        ([CONSUME, archive::ENTER, LISTEN].concat(), 1800),
     ] {
         assert!(arx_guest::simple::valid_script(&script, seconds).is_ok());
         assert!(!script.contains("--jitconfig"));
     }
+}
+
+#[test]
+fn confirmed_removal_is_distinct_from_a_successful_run() {
+    assert_eq!(after_shutdown(Ok(()), Ok(())), Ok(End::Done));
+    assert_eq!(after_shutdown(Err(()), Ok(())), Ok(End::Removed));
+    assert!(after_shutdown(Ok(()), Err(())).is_err());
+    assert!(after_shutdown(Err(()), Err(())).is_err());
 }
 
 #[tokio::test]
