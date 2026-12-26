@@ -4,7 +4,8 @@ use super::{
     dir::Dir,
     egress::Port,
     guest::{Command, Finished, Guest, Receipt, TAIL},
-    host::{DISK_BYTES, GIB, Host, State, Status, admit, policy, verify_image},
+    host::{DISK_BYTES, GIB, Host, State, Status, admit, policy},
+    image::verify_image,
     launcher,
     scratch::{DISK, Scratch, empty_overlay, parse_id},
     seed, tools,
@@ -393,7 +394,6 @@ fn the_owners_reserves_come_first() {
 #[test]
 fn the_vm_has_no_network_and_nothing_listens() {
     let mut settings = Setup::new().settings();
-    settings.image = "/a,b=c/image".into();
     // The name of a random directory could hold one of the words below.
     settings.firmware_code = "/assets/code".into();
     settings.firmware_vars = "/assets/vars".into();
@@ -402,11 +402,16 @@ fn the_vm_has_no_network_and_nothing_listens() {
             internet,
             ..Caps::MAX
         };
-        launcher::arguments(&settings, caps, Path::new("vms/0a"))
-            .unwrap()
-            .into_iter()
-            .map(|arg| arg.into_string().unwrap())
-            .collect()
+        launcher::arguments(
+            &settings,
+            Path::new("/a,b=c/image"),
+            caps,
+            Path::new("vms/0a"),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|arg| arg.into_string().unwrap())
+        .collect()
     };
     let args = arguments(false);
     assert!(!args.iter().any(|arg| arg.contains("egress")));
@@ -756,9 +761,14 @@ fn ended(host: &Host) -> Status {
 fn one_vm_at_a_time_and_a_failed_start_leaves_nothing() {
     let (setup, host) = fake_host();
     let vms = setup.state().join("vms");
-    let first = host.create(Caps::DEFAULT).unwrap();
+    let first = host.create(Caps::DEFAULT, None).unwrap();
     assert_eq!(first.state, State::Starting);
-    assert!(host.create(Caps::DEFAULT).unwrap_err().0.contains("one VM"));
+    assert!(
+        host.create(Caps::DEFAULT, None)
+            .unwrap_err()
+            .0
+            .contains("one VM")
+    );
     assert!(
         host.run(first.id, command("id", 5), Duration::ZERO)
             .unwrap_err()
@@ -771,10 +781,10 @@ fn one_vm_at_a_time_and_a_failed_start_leaves_nothing() {
     assert_eq!(fs::read_dir(&vms).unwrap().count(), 0);
 
     // The place is free again, and shutdown empties it and closes the door.
-    host.create(Caps::DEFAULT).unwrap();
+    host.create(Caps::DEFAULT, None).unwrap();
     host.shutdown().unwrap();
     assert_eq!(fs::read_dir(&vms).unwrap().count(), 0);
-    assert!(host.create(Caps::DEFAULT).is_err());
+    assert!(host.create(Caps::DEFAULT, None).is_err());
 }
 
 #[test]
@@ -1032,7 +1042,7 @@ pub(super) fn with_fake_qemu(setup: &Setup) {
 fn running_with(setup: Setup, caps: Caps) -> (Setup, Arc<Host>, String) {
     with_fake_qemu(&setup);
     let host = Host::take(&setup.state(), setup.settings(), |_| Ok(plenty())).unwrap();
-    let id = host.create(caps).unwrap().id;
+    let id = host.create(caps, None).unwrap().id;
     let status = host.status(Duration::from_secs(30)).unwrap();
     assert_eq!(status.state, State::Running, "{status:?}");
     (setup, host, hex::encode(id))

@@ -15,6 +15,9 @@ mod egress_tests;
 mod guest;
 mod home;
 mod host;
+mod image;
+#[cfg(test)]
+mod image_tests;
 #[cfg(unix)]
 mod ingress;
 mod launcher;

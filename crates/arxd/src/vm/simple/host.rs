@@ -10,6 +10,7 @@ use super::{
     dir::Dir,
     guest::{Command, Guest, Receipt, TRANSFER_BUDGET},
     home::Home,
+    image::{Image, Images, verify_image},
     launcher,
     scratch::{DISK, SEED, Scratch, VARS, empty_overlay},
     seed,
@@ -18,7 +19,6 @@ use super::{
 use crate::vm::{Capacity, HostObservation, Id, Refusal, Resources, VmPolicy};
 use anyhow::{Context, Result, bail, ensure};
 use arx_guest::simple::{Get, MAX_TRANSFER_BYTES, Put};
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -90,6 +90,8 @@ pub(super) enum State {
 struct Vm {
     id: Id,
     caps: Caps,
+    /// What its disk is based on.
+    image: Arc<Image>,
     /// `None` for the static VM, which is kept.
     expires: Option<SystemTime>,
     /// The size of its disk as the guest sees it.
@@ -119,6 +121,8 @@ struct Progress {
 pub(super) struct Status {
     pub id: Id,
     pub caps: Caps,
+    /// `None` for the default image.
+    pub image: Option<String>,
     pub state: State,
     pub expires_in: Duration,
     pub log: Option<String>,
@@ -170,6 +174,7 @@ type Observe = fn(&Dir) -> Result<HostObservation>;
 
 pub(super) struct Host {
     settings: Settings,
+    images: Images,
     observe: Observe,
     scratch: Scratch,
     fixed: Option<Fixed>,
@@ -181,26 +186,6 @@ pub(super) struct Host {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-pub(super) fn verify_image(mut image: impl Read, length: u64, sha256: &str) -> Result<()> {
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    let mut total = 0;
-    loop {
-        let count = image.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        total += count as u64;
-        ensure!(total <= length, "the image is not the pinned Ubuntu image");
-        hash.update(&buffer[..count]);
-    }
-    ensure!(
-        total == length && hex::encode(hash.finalize()) == sha256,
-        "the image is not the pinned Ubuntu image"
-    );
-    Ok(())
 }
 
 fn new_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
@@ -292,7 +277,7 @@ fn within(
 }
 
 impl Host {
-    /// Takes the state directory, checks the image and removes what a crashed
+    /// Takes the state directory, checks the images and removes what a crashed
     /// daemon left behind.
     pub fn open(state_dir: &Path, settings: Settings) -> Result<Arc<Self>> {
         verify_image(File::open(&settings.image)?, IMAGE_LENGTH, IMAGE_SHA256)?;
@@ -312,6 +297,7 @@ impl Host {
             lock.try_lock().is_ok(),
             "another arxd already uses this state_dir"
         );
+        let images = Images::open(&settings)?;
         let transfer = settings
             .transfer_dir
             .as_deref()
@@ -320,10 +306,16 @@ impl Host {
         let mut slot = Slot::default();
         let fixed = match settings.static_vm.clone() {
             Some(config) => {
-                let home = Home::open(&state, state_dir, &config.name)
+                let image = images.named(config.image.as_deref())?;
+                let home = Home::open(&state, state_dir, &config.name, &image.sha256)
                     .context("the static VM's directory is refused")?;
                 let configured = u64::from(config.disk_gib) * GIB;
-                let disk_bytes = home.disk_bytes()?.unwrap_or(configured);
+                let disk = home.disk_bytes()?;
+                // A disk that is already there was checked when it was made.
+                if disk.is_none() {
+                    image.fits(configured).context("static_vm refused")?;
+                }
+                let disk_bytes = disk.unwrap_or(configured);
                 if disk_bytes != configured {
                     eprintln!(
                         "arxd: the static VM keeps its disk of {disk_bytes} bytes; disk_gib counts only for a new one"
@@ -332,6 +324,7 @@ impl Host {
                 slot.fixed = Some(Vm::fixed(
                     &config,
                     &home,
+                    image,
                     disk_bytes,
                     State::Stopped("not started since arxd started".into()),
                 ));
@@ -341,6 +334,7 @@ impl Host {
         };
         let host = Self {
             settings,
+            images,
             observe,
             transfer,
             scratch: Scratch::open(&state, state_dir)?,
@@ -364,7 +358,15 @@ impl Host {
         Ok(Arc::new(host))
     }
 
-    pub fn create(self: &Arc<Self>, caps: Caps) -> Result<Status, Refused> {
+    /// The names that [`Self::create`] takes, and nothing else about them.
+    pub fn image_names(&self) -> Vec<&str> {
+        self.images.names().collect()
+    }
+
+    /// `image` is a configured name. Without one it is the default image.
+    pub fn create(self: &Arc<Self>, caps: Caps, image: Option<&str>) -> Result<Status, Refused> {
+        let image = self.images.named(image)?;
+        image.fits(DISK_BYTES)?;
         let mut slot = lock(&self.slot);
         if slot.closing {
             return Err("arxd is shutting down".into());
@@ -379,7 +381,7 @@ impl Host {
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| Refused("no randomness for an ID".into()))?;
         let expires = SystemTime::now() + caps.lifetime();
-        let vm = Vm::new(id, caps, Some(expires), DISK_BYTES, State::Starting);
+        let vm = Vm::new(id, caps, image, Some(expires), DISK_BYTES, State::Starting);
         self.launch(&vm)?;
         let status = vm.status();
         slot.vm = Some(vm);
@@ -461,7 +463,10 @@ impl Host {
         let configured = u64::from(config.disk_gib) * GIB;
         let admitted = (|| {
             let disk_bytes = home.disk_bytes()?.unwrap_or(configured);
-            let vm = Vm::fixed(config, home, disk_bytes, State::Starting);
+            home.require_same_image()?;
+            let image = self.images.named(config.image.as_deref())?;
+            image.fits(disk_bytes)?;
+            let vm = Vm::fixed(config, home, image, disk_bytes, State::Starting);
             let host = (self.observe)(home.dir())?;
             let growth = disk_bytes
                 .saturating_add(EXTRA_BYTES)
@@ -605,7 +610,7 @@ impl Host {
             Some(fixed) => self.kept_files(vm, &fixed.home)?,
             None => self.files(vm)?,
         };
-        let (machine, mut guest) = launcher::launch(&self.settings, &dir, vm.caps)?;
+        let (machine, mut guest) = launcher::launch(&self.settings, &vm.image.path, &dir, vm.caps)?;
         let mut machine = Kill(machine);
 
         let greeted = vm.clone();
@@ -873,6 +878,7 @@ impl Vm {
     fn new(
         id: Id,
         caps: Caps,
+        image: &Arc<Image>,
         expires: Option<SystemTime>,
         disk_bytes: u64,
         state: State,
@@ -880,6 +886,7 @@ impl Vm {
         Arc::new(Self {
             id,
             caps,
+            image: image.clone(),
             expires,
             disk_bytes,
             resident: AtomicU64::new(0),
@@ -896,7 +903,13 @@ impl Vm {
     }
 
     /// One run of the static VM.
-    fn fixed(config: &StaticVmConfig, home: &Home, disk_bytes: u64, state: State) -> Arc<Self> {
+    fn fixed(
+        config: &StaticVmConfig,
+        home: &Home,
+        image: &Arc<Image>,
+        disk_bytes: u64,
+        state: State,
+    ) -> Arc<Self> {
         let caps = Caps {
             vcpus: config.vcpus,
             memory_mib: config.memory_mib,
@@ -904,7 +917,7 @@ impl Vm {
             internet: config.internet,
             ingress: !config.forwards.is_empty(),
         };
-        Self::new(home.id(), caps, None, disk_bytes, state)
+        Self::new(home.id(), caps, image, None, disk_bytes, state)
     }
 
     fn is_static(&self) -> bool {
@@ -1051,12 +1064,7 @@ impl Vm {
     }
 
     fn keep_log(&self, machine: &launcher::Machine) {
-        let log = if self.is_static() {
-            machine.console()
-        } else {
-            machine.log()
-        };
-        lock(&self.state).log = Some(log);
+        lock(&self.state).log = Some(machine.console());
     }
 
     fn wait(&self, budget: Duration, done: impl Fn(&State) -> bool) {
@@ -1074,6 +1082,7 @@ impl Vm {
         Status {
             id: self.id,
             caps: self.caps,
+            image: self.image.name.clone(),
             state: progress.state.clone(),
             expires_in: self
                 .expires

@@ -302,3 +302,53 @@ What this does not cover:
   Updating the kept system is up to its users.
 
 The configured `guest_agent` must be built from this version or later.
+
+## Amendment, 2026-12-26: images that the owner has pinned by name
+
+Owner-directed: off by default. Beside the pinned Ubuntu release, the owner can
+name up to 8 images of their own, for example a machine with t3os on it. Without
+`simple_vm_mode.images` nothing changes, and the Ubuntu image stays the default.
+
+```json
+"images": {
+  "t3os": {"path": "/srv/images/t3os.qcow2", "sha256": "<64 lowercase hex digits>"}
+}
+```
+
+- **Names.** 1 to 32 of `a-z`, `0-9` and `-`, without `-` at either end.
+  `default` is reserved.
+- **Checked at each start of `arxd`,** before any VM starts. The path must be
+  direct, not a link, and outside `transfer_dir`, as for every other file that
+  `arxd` uses. The whole file must have exactly the configured SHA-256, or
+  `arxd` does not start. Large images make the start slower.
+- **One self-contained qcow2 file, version 3.** One that names a backing file or
+  an external data file is refused, because QEMU would open that file too and
+  nothing pins it. So are encrypted and damaged images.
+- **The disk must be large enough.** The image's virtual size may be at most 100
+  GiB, and never more than the disk of the VM, which would cut its end off. A
+  throwaway VM keeps its 20 GiB, so a larger image is refused there and only the
+  static VM can use it, with a `disk_gib` that is large enough.
+- **Choosing one.** `simple_vm_create` takes `image`, a configured name and never
+  a path. `simple_vm_status` lists the names. For the static VM only the owner
+  chooses, with `static_vm.image`. No tool reply contains the path of an image.
+  For that, QEMU's own messages now stay in `arxd`'s terminal on Linux too.
+- **A static disk stays with its image.** Its record has the image's SHA-256.
+  With another image, or another release of the same one, the static VM does not
+  start and its disk is left as it is. Until the first start has made the disk,
+  the owner can still change the image.
+
+The image is not changed for this mode, so it has to fit already. It must be
+x86-64 and boot with UEFI. It needs systemd 251 or later, and cloud-init that is
+switched on, has not run before (`cloud-init clean`) and accepts the `NoCloud`
+seed. An installed system often has cloud-init switched off or fixed to another
+source; then the agent never starts, and the VM is given up after 4 minutes.
+
+What this does not cover:
+
+- The digest says that the image is the one the owner chose, not that it is
+  harmless. The limits of the VM are the same as for Ubuntu.
+- **Secrets in an image.** Everything in it, such as login keys or a VPN key from
+  its installation, can be read by any agent that starts a VM from it.
+- An image that is changed while `arxd` runs is noticed only at its next start.
+- The accounts and services that an image brings along stay. With no network card
+  they cannot be reached from outside, except through the static VM's `forwards`.

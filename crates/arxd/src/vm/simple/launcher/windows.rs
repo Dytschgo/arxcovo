@@ -350,10 +350,15 @@ fn push_arg(command: &mut Vec<u16>, arg: &OsStr) -> Result<()> {
 }
 
 /// The machine, and QEMU's stdin if it needs one.
-fn start(settings: &Settings, dir: &Path, caps: Caps) -> Result<(Machine, Option<File>)> {
+fn start(
+    settings: &Settings,
+    image: &Path,
+    dir: &Path,
+    caps: Caps,
+) -> Result<(Machine, Option<File>)> {
     let mut command = Vec::new();
     push_arg(&mut command, settings.qemu.as_os_str())?;
-    for arg in arguments(settings, caps, dir)? {
+    for arg in arguments(settings, image, caps, dir)? {
         command.push(u16::from(b' '));
         push_arg(&mut command, &arg)?;
     }
@@ -410,6 +415,7 @@ fn start(settings: &Settings, dir: &Path, caps: Caps) -> Result<(Machine, Option
 
 pub(in super::super) fn launch(
     settings: &Settings,
+    image: &Path,
     dir: &Path,
     caps: Caps,
 ) -> Result<(Machine, Guest)> {
@@ -424,7 +430,7 @@ pub(in super::super) fn launch(
         .iter()
         .map(|(_, name)| Reserved::new(name))
         .collect::<Result<Vec<_>>>()?;
-    let (mut machine, stdin) = start(settings, dir, caps)?;
+    let (mut machine, stdin) = start(settings, image, dir, caps)?;
     let deadline = Instant::now() + super::ATTACH;
     // In QEMU's own order: it waits at each pipe before it makes the next.
     let attached = ports
@@ -466,10 +472,6 @@ impl Machine {
         self.kill()
     }
 
-    pub fn console(&self) -> String {
-        self.log()
-    }
-
     /// Returns only once the process is gone.
     pub fn kill(&mut self) -> Result<()> {
         win32::terminate_job(self.job.as_handle(), 1).context("cannot stop QEMU")?;
@@ -483,7 +485,7 @@ impl Machine {
 
     /// For a tool reply, so only what the guest wrote. QEMU starts each of
     /// its own messages with its full host path; those stay in this terminal.
-    pub fn log(&self) -> String {
+    pub fn console(&self) -> String {
         let diagnostics = self.diagnostics.output().text;
         if !diagnostics.trim().is_empty() {
             eprintln!("arxd: QEMU: {}", diagnostics.trim());

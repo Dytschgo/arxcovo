@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
@@ -30,6 +30,9 @@ pub(super) struct Settings {
     pub firmware_code: PathBuf,
     pub firmware_vars: PathBuf,
     pub image: PathBuf,
+    /// More images to start a VM from, by the name that selects them.
+    #[serde(default)]
+    pub images: BTreeMap<String, PinnedImage>,
     pub guest_agent: PathBuf,
     /// The only host directory files may be copied from or to. Without it
     /// there is no file transfer.
@@ -38,6 +41,14 @@ pub(super) struct Settings {
     /// The one VM that is kept. Without it there is none.
     #[serde(default)]
     pub static_vm: Option<StaticVmConfig>,
+}
+
+/// An image that the owner has chosen and vouches for.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PinnedImage {
+    pub path: PathBuf,
+    pub sha256: String,
 }
 
 /// The owner's static VM. No tool can change any of this.
@@ -58,6 +69,9 @@ pub(super) struct StaticVmConfig {
     pub auto_start: bool,
     #[serde(default)]
     pub forwards: Vec<Forward>,
+    /// One of `images`, instead of the default one.
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 /// Connections to `listen` on this host go to `guest_port` on the VM's own
@@ -83,6 +97,18 @@ fn default_auto_start() -> bool {
 }
 
 const MAX_FORWARDS: usize = 16;
+const MAX_IMAGES: usize = 8;
+/// No image can have this name, so that it never means two things.
+const RESERVED_IMAGE: &str = "default";
+
+/// Safe as a directory name and in a tool reply.
+fn is_plain_name(name: &str) -> bool {
+    let plain = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let name = name.as_bytes();
+    (1..=32).contains(&name.len())
+        && name.iter().all(|byte| plain(byte) || *byte == b'-')
+        && [name.first(), name.last()].into_iter().flatten().all(plain)
+}
 
 /// Addresses that only this host, its home network or its VPN can reach. What
 /// is not listed is refused, above all the addresses that mean "every one".
@@ -100,15 +126,8 @@ fn is_private(address: IpAddr) -> bool {
 
 impl StaticVmConfig {
     fn check(&self) -> Result<()> {
-        let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-        let name = self.name.as_bytes();
         ensure!(
-            (1..=32).contains(&name.len())
-                && name.iter().all(|byte| plain(*byte) || *byte == b'-')
-                && [name.first(), name.last()]
-                    .into_iter()
-                    .flatten()
-                    .all(|byte| plain(*byte)),
+            is_plain_name(&self.name),
             "static_vm.name must be 1 to 32 of a-z, 0-9 and -, without - at either end"
         );
         for (key, value, allowed) in [
@@ -152,6 +171,39 @@ pub(super) fn check_static_vm(config: Option<&StaticVmConfig>, windows: bool) ->
     let Some(config) = config else { return Ok(()) };
     ensure!(!windows, "static_vm is not available on Windows yet");
     config.check()
+}
+
+/// The names and digests; the files are checked when the host takes them.
+pub(super) fn check_images(settings: &Settings) -> Result<()> {
+    let images = &settings.images;
+    ensure!(
+        images.len() <= MAX_IMAGES,
+        "simple_vm_mode.images has more than {MAX_IMAGES} entries"
+    );
+    for (name, image) in images {
+        ensure!(
+            is_plain_name(name),
+            "simple_vm_mode.images: a name must be 1 to 32 of a-z, 0-9 and -, without - at either end"
+        );
+        ensure!(
+            name != RESERVED_IMAGE,
+            "simple_vm_mode.images: the name {RESERVED_IMAGE} is reserved"
+        );
+        ensure!(
+            image.sha256.len() == 64
+                && image
+                    .sha256
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "simple_vm_mode.images: the sha256 of {name} must be 64 lowercase hex digits"
+        );
+    }
+    let chosen = settings.static_vm.as_ref().and_then(|vm| vm.image.as_ref());
+    ensure!(
+        chosen.is_none_or(|name| images.contains_key(name)),
+        "static_vm.image is not one of simple_vm_mode.images"
+    );
+    Ok(())
 }
 
 pub(super) struct Loaded {
@@ -230,6 +282,7 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
     let settings = file.simple_vm_mode;
     ensure!(settings.enabled, "simple_vm_mode.enabled is not true");
     check_static_vm(settings.static_vm.as_ref(), cfg!(windows))?;
+    check_images(&settings)?;
     ensure!(file.agents.len() == 1, "exactly one agent is required");
     ensure!(
         file.local.client_identity == crate::local::vm_supervisor_identity()?,
@@ -250,13 +303,18 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
         "state_dir overlaps the installed service"
     );
     let state = RootPin::acquire(&state_dir).context("state_dir refused")?;
-    for asset in [
+    let assets: Vec<&Path> = [
         &settings.qemu,
         &settings.firmware_code,
         &settings.firmware_vars,
         &settings.image,
         &settings.guest_agent,
-    ] {
+    ]
+    .into_iter()
+    .chain(settings.images.values().map(|image| &image.path))
+    .map(PathBuf::as_path)
+    .collect();
+    for asset in &assets {
         let real = vm_path(asset).with_context(|| format!("{} refused", asset.display()))?;
         ensure!(real.is_file(), "{} is not a file", asset.display());
     }
@@ -268,12 +326,10 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
             // A Windows pipe is in no directory.
             #[cfg(unix)]
             Path::new(&file.local.address),
-            &settings.qemu,
-            &settings.firmware_code,
-            &settings.firmware_vars,
-            &settings.image,
-            &settings.guest_agent,
-        ] {
+        ]
+        .into_iter()
+        .chain(assets)
+        {
             ensure!(
                 !within(own, dir)?,
                 "transfer_dir contains {}, which arxd uses",

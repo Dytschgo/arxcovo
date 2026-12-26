@@ -90,6 +90,7 @@ fn accept(listener: &UnixListener, child: &mut Child, deadline: Instant) -> Resu
 /// alive for as long as the machine should.
 pub(in super::super) fn launch(
     settings: &Settings,
+    image: &Path,
     dir: &Path,
     caps: Caps,
 ) -> Result<(Machine, Guest)> {
@@ -100,7 +101,7 @@ pub(in super::super) fn launch(
         .map(|name| UnixListener::bind(dir.join(name)).context("cannot bind a VM socket"))
         .collect::<Result<Vec<_>>>()?;
     let mut child = Command::new(&settings.qemu)
-        .args(arguments(settings, caps, dir)?)
+        .args(arguments(settings, image, caps, dir)?)
         .current_dir(dir)
         .env_clear()
         // Ctrl-C reaches arxd, which then stops the machine itself.
@@ -174,7 +175,7 @@ impl Machine {
             .map_or(0, |kib| kib.saturating_mul(1024))
     }
 
-    /// Only what the guest wrote. QEMU's own messages can contain host paths,
+    /// For a tool reply, so only what the guest wrote. QEMU's own messages can contain host paths,
     /// so they stay in this terminal.
     pub fn console(&self) -> String {
         let diagnostics = self.diagnostics.output().text;
@@ -190,13 +191,5 @@ impl Machine {
         let _ = self.child.kill();
         self.child.wait().context("cannot reap QEMU")?;
         Ok(())
-    }
-
-    pub fn log(&self) -> String {
-        format!(
-            "{}\n{}",
-            self.diagnostics.output().text,
-            self.console.output().text
-        )
     }
 }
