@@ -116,8 +116,9 @@ impl Inbound {
     }
 
     /// Serve the clients through `port`. The guest must have opened its end:
-    /// firmware could swallow what is written before.
-    pub fn attach(&mut self, port: impl Port) -> Result<()> {
+    /// firmware could swallow what is written before. Returns the link, which
+    /// lives no longer for it.
+    pub fn attach(&mut self, port: impl Port) -> Result<Weak<Link>> {
         let link = Link::new(port.share()?);
         let (reader, ended) = (port.share()?, port.share()?);
         self.hang_up = Some(Box::new(move || port.close()));
@@ -150,7 +151,7 @@ impl Inbound {
                     .spawn(move || shared.accept(at, &link))?,
             );
         }
-        Ok(())
+        Ok(Arc::downgrade(&link))
     }
 }
 

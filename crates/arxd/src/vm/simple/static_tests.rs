@@ -147,6 +147,84 @@ fn forwards_are_few_and_each_address_is_listed_once() {
     }
 }
 
+#[test]
+fn a_health_check_is_a_plain_path_on_a_forwarded_port() {
+    let with = |check: Value| {
+        let forwards = json!([
+            {"listen": "127.0.0.1:8080", "guest_port": 80},
+            {"listen": "127.0.0.1:8081", "guest_port": 3000},
+        ]);
+        parsed(json!({"name": "apps", "forwards": forwards, "health_check": check}))
+    };
+    let on = |path: &str| with(json!({"guest_port": 3000, "path": path}));
+    let longest = format!("/{}", "a".repeat(255));
+    for path in [
+        "/",
+        "/healthz",
+        "/api/v1/health/",
+        "/-/ready",
+        "/a..b/.c",
+        "/_~",
+        &longest,
+    ] {
+        let check = on(path).unwrap().health_check.unwrap();
+        assert_eq!((check.guest_port, check.path.as_str()), (3000, path));
+    }
+    let long = format!("{longest}a");
+    for path in [
+        "",
+        "healthz",
+        "http://127.0.0.1/",
+        "//example.com/",
+        "/a//b",
+        "/a//",
+        "/http://a",
+        "/a?b",
+        "/a#b",
+        "/a b",
+        " /a",
+        "/a\t",
+        "/a\r\nX: y",
+        "/a\0",
+        "/a\\b",
+        "/%61",
+        "/%0d%0a",
+        "/%",
+        "/.",
+        "/..",
+        "/a/../b",
+        "/a/./b",
+        "/a:80",
+        "/user@host",
+        "/\u{e9}",
+        "*",
+        &long,
+    ] {
+        let refused = on(path).unwrap_err();
+        assert!(refused.contains("health_check.path"), "{path:?}: {refused}");
+    }
+    for port in [0, 8080, 81] {
+        let refused = with(json!({"guest_port": port, "path": "/"})).unwrap_err();
+        assert!(refused.contains("health_check.guest_port"), "{refused}");
+    }
+    for check in [
+        json!({}),
+        json!({"guest_port": 80}),
+        json!({"path": "/"}),
+        json!({"guest_port": 65_536, "path": "/"}),
+        json!({"guest_port": "80", "path": "/"}),
+        json!({"guest_port": 80, "path": "/", "host": "a"}),
+        json!({"guest_port": 80, "path": "/", "method": "POST"}),
+        json!("http://127.0.0.1:80/"),
+    ] {
+        assert!(with(check.clone()).is_err(), "{check}");
+    }
+    assert!(with(Value::Null).unwrap().health_check.is_none());
+    // Without forwards there is no way to ask.
+    let alone = json!({"name": "apps", "health_check": {"guest_port": 80, "path": "/"}});
+    assert!(parsed(alone).unwrap_err().contains("health_check"));
+}
+
 /// Everything else there is as on Linux, whichever platform this runs on.
 #[test]
 fn windows_listens_only_on_loopback_and_on_no_system_port() {
@@ -406,7 +484,7 @@ mod host {
         io::{Read, Seek, SeekFrom, Write},
         net::{SocketAddr, TcpListener, TcpStream},
         path::PathBuf,
-        sync::Arc,
+        sync::{Arc, Mutex, mpsc},
         time::{Duration, Instant},
     };
 
@@ -467,7 +545,11 @@ mod host {
         let host = open(&setup, |_| Ok(plenty()));
         host.auto_start();
         assert_eq!(status(&host, 60), json!({"configured": false}));
-        for tool in [tools::STATIC_START, tools::STATIC_STOP] {
+        for tool in [
+            tools::STATIC_START,
+            tools::STATIC_STOP,
+            tools::STATIC_HEALTH,
+        ] {
             let refused = call(&host, tool, &json!({})).unwrap_err();
             assert_eq!(refused, "no static VM is configured");
         }
@@ -929,6 +1011,212 @@ mod host {
         // The machine's own end closes them as well.
         host.shutdown().unwrap();
         assert!(TcpStream::connect(first).is_err());
+    }
+
+    /// A service in the "VM" that never ends a connection by itself without an
+    /// answer.
+    struct Service {
+        port: u16,
+        /// Without one, clients wait.
+        answer: Arc<Mutex<Option<String>>>,
+        requests: mpsc::Receiver<String>,
+    }
+
+    impl Service {
+        fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let answer = Arc::new(Mutex::new(None::<String>));
+            let (sender, requests) = mpsc::channel();
+            let answers = answer.clone();
+            std::thread::spawn(move || {
+                for client in listener.incoming() {
+                    let (answers, sender) = (answers.clone(), sender.clone());
+                    std::thread::spawn(move || {
+                        let mut client = client.unwrap();
+                        let mut head = Vec::new();
+                        let mut byte = [0];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            if client.read(&mut byte).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            head.push(byte[0]);
+                        }
+                        let answer = answers.lock().unwrap().clone();
+                        let _ = sender.send(String::from_utf8(head).unwrap());
+                        if let Some(answer) = answer {
+                            let _ = client.write_all(answer.as_bytes());
+                        } else {
+                            let _ = client.read(&mut byte);
+                        }
+                    });
+                }
+            });
+            Self {
+                port,
+                answer,
+                requests,
+            }
+        }
+
+        fn answers(&self, answer: Option<&str>) {
+            *self.answer.lock().unwrap() = answer.map(str::to_owned);
+        }
+
+        fn config(&self, listen: SocketAddr) -> Value {
+            json!({
+                "forwards": [{"listen": listen, "guest_port": self.port}],
+                "health_check": {"guest_port": self.port, "path": "/healthz"},
+            })
+        }
+    }
+
+    /// The host connects to the VM only a moment after it has started.
+    fn health(host: &Arc<Host>) -> Result<Value, String> {
+        let deadline = Instant::now() + SOON;
+        loop {
+            match call(host, tools::STATIC_HEALTH, &json!({})) {
+                Err(error) if error.contains("not reachable yet") => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    #[test]
+    fn a_health_check_asks_once_and_returns_only_the_verdict_and_code() {
+        let service = Service::new();
+        let listen = free();
+        let setup = setup(&service.config(listen));
+        let (host, vm) = started(&setup);
+        let long = format!("HTTP/1.1 200 {}\r\n\r\n", "x".repeat(1024));
+        let elsewhere = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/other\r\n\r\n",
+            service.port
+        );
+        for (answer, status, code) in [
+            ("HTTP/1.1 200 OK\r\n\r\nsecret", "healthy", Some(200)),
+            ("HTTP/1.0 204 \r\n\r\n", "healthy", Some(204)),
+            (&elsewhere, "unhealthy", Some(302)),
+            ("HTTP/1.1 404 secret\r\n\r\n", "unhealthy", Some(404)),
+            (
+                "HTTP/1.1 503 secret\r\n\r\nHTTP/1.1 200 OK\r\n",
+                "unhealthy",
+                Some(503),
+            ),
+            ("secret\r\nHTTP/1.1 200 OK\r\n\r\n", "unhealthy", None),
+            ("HTTP/1.1 200 OK", "unhealthy", None),
+            (&long, "unhealthy", None),
+            ("", "unhealthy", None),
+        ] {
+            service.answers(Some(answer));
+            assert_eq!(
+                health(&host),
+                Ok(json!({"status": status, "http_status":code})),
+                "{answer}"
+            );
+            let request = service.requests.recv_timeout(SOON).unwrap();
+            assert!(
+                request.starts_with("GET /healthz HTTP/1.1\r\n"),
+                "{request}"
+            );
+        }
+        // No caller can say what is asked.
+        for args in [
+            json!({"path": "/other"}),
+            json!({"url": "http://127.0.0.1/"}),
+            json!({"guest_port": 80}),
+            json!({"wait_seconds": 1}),
+        ] {
+            let refused = call(&host, tools::STATIC_HEALTH, &args).unwrap_err();
+            assert_eq!(refused, "invalid arguments");
+        }
+        assert!(service.requests.try_recv().is_err());
+        // Nothing that was found has any consequence.
+        assert_eq!(status(&host, 0)["state"], "running");
+        assert_eq!(run(&host, &vm).unwrap()["exit_code"], 7);
+        service.answers(Some("HTTP/1.1 500 for a client\r\n\r\n"));
+        assert!(get(listen).contains("for a client"));
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_health_check_that_hangs_ends_and_is_in_nobodys_way() {
+        let service = Service::new();
+        let (listen, other) = (free(), free());
+        let mut config = service.config(listen);
+        let forward = json!({"listen": other, "guest_port": web()});
+        config["forwards"].as_array_mut().unwrap().push(forward);
+        let setup = setup(&config);
+        let (host, vm) = started(&setup);
+        let since = Instant::now();
+        let checking = host.clone();
+        let check = std::thread::spawn(move || health(&checking));
+        service.requests.recv_timeout(SOON).unwrap();
+        let busy = health(&host).unwrap_err();
+        assert!(busy.contains("another health check"), "{busy}");
+        assert!(get(other).starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(run(&host, &vm).unwrap()["exit_code"], 7);
+        assert_eq!(
+            check.join().unwrap(),
+            Ok(json!({"status":"unhealthy","http_status":null}))
+        );
+        assert!((5..15).contains(&since.elapsed().as_secs()));
+        assert_eq!(status(&host, 0)["state"], "running");
+        // Only the first of the two reached the service.
+        assert!(service.requests.try_recv().is_err());
+        service.answers(Some("HTTP/1.1 200 OK\r\n\r\n"));
+        assert_eq!(
+            health(&host),
+            Ok(json!({"status":"healthy","http_status":200}))
+        );
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_health_check_never_speaks_for_another_run_of_the_vm() {
+        let service = Service::new();
+        let setup = setup(&service.config(free()));
+        let (host, _) = started(&setup);
+        for _ in 0..2 {
+            service.answers(None);
+            let checking = host.clone();
+            let check = std::thread::spawn(move || health(&checking));
+            service.requests.recv_timeout(SOON).unwrap();
+            let since = Instant::now();
+            call(&host, tools::STATIC_STOP, &json!({})).unwrap();
+            let unknown = check.join().unwrap().unwrap_err();
+            assert!(
+                unknown.contains("stopped during") || unknown.contains("is unknown"),
+                "{unknown}"
+            );
+            assert!(since.elapsed() < SOON);
+            assert_eq!(health(&host).unwrap_err(), "the static VM is not running");
+
+            service.answers(Some("HTTP/1.1 200 OK\r\n\r\n"));
+            call(&host, tools::STATIC_START, &json!({"wait_seconds": 30})).unwrap();
+            assert_eq!(
+                health(&host),
+                Ok(json!({"status":"healthy","http_status":200}))
+            );
+            service.requests.recv_timeout(SOON).unwrap();
+        }
+        host.shutdown().unwrap();
+        assert_eq!(health(&host).unwrap_err(), "the static VM is not running");
+    }
+
+    #[test]
+    fn without_its_own_configuration_there_is_no_health_check() {
+        let service = Service::new();
+        let forwards = json!([{"listen": free(), "guest_port": service.port}]);
+        let setup = setup(&json!({"forwards": forwards}));
+        let (host, _) = started(&setup);
+        let refused = health(&host).unwrap_err();
+        assert_eq!(refused, "no health check is configured for the static VM");
+        assert!(service.requests.try_recv().is_err());
+        host.shutdown().unwrap();
     }
 
     #[test]

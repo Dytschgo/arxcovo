@@ -460,3 +460,35 @@ This lets the caller diagnose a stalled boot while the agent is starting.
 Treat serial output as untrusted guest data. The configured agent can read any
 secrets that guest programs print there. Images that send kernel messages
 elsewhere may show little beyond the firmware.
+
+## Checking a static service (2026-12-26)
+
+The owner can add one optional `health_check` to `static_vm`. The chosen
+`guest_port` must already appear in `forwards`. Omit the setting to disable
+checks. Remove it before reverting to an older daemon.
+
+```json
+"health_check": {"guest_port": 8080, "path": "/healthz"}
+```
+
+The path starts with a single slash and allows at most 256 ASCII characters.
+Its segments can contain letters, digits, `-`, `.`, `_` and `~`. Empty interior
+segments, `.` and `..` segments, queries and fragments are refused.
+
+`simple_vm_static_health` takes no arguments. Each call sends one HTTP GET
+through the current boot's existing ingress connection. It opens no host
+socket and runs no guest command. Choose a read-only endpoint. Redirects are
+never followed.
+
+- The response includes only `status` and the numeric `http_status`. A 2xx
+  response is `healthy`. All other responses and timeouts are `unhealthy`.
+  Without a valid status line in the first 1,024 bytes, the code is null.
+- If the VM stops, restarts or loses its link, the check returns an error.
+  A busy or unavailable check also leaves service health unknown.
+- Only one check may use the link at a time. Admission leaves a slot for
+  ordinary clients. The response deadline is five seconds, with up to another
+  half second for stream cleanup. A blocked writer keeps the check slot until
+  it finishes or the VM disconnects.
+
+The result describes this endpoint at the time of the call. It cannot prove
+that other clients can reach the service. No result stops or restarts a VM.

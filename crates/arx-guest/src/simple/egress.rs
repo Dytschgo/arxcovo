@@ -252,16 +252,34 @@ impl Link {
         !table.closed
     }
 
+    /// How many more streams there is a place for right now, without waiting.
+    /// `None` once the link is gone.
+    #[must_use]
+    pub fn places(&self) -> Option<usize> {
+        let table = lock(&self.table);
+        (!table.closed).then(|| MAX_STREAMS.saturating_sub(table.streams.len()))
+    }
+
     /// Open a stream. For one end of a link only.
     ///
     /// # Errors
     ///
     /// The link is gone, or it already carries [`MAX_STREAMS`].
     pub fn open(self: &Arc<Self>) -> io::Result<Stream> {
+        self.open_reserving(0)
+    }
+
+    /// Open a stream while reserving capacity for other clients. Admission and
+    /// the reservation check are atomic even with concurrent inbound clients.
+    ///
+    /// # Errors
+    ///
+    /// The link is closed, unavailable, or has too few free slots.
+    pub fn open_reserving(self: &Arc<Self>, reserve: usize) -> io::Result<Stream> {
         let mut writer = lock(&self.writer);
         let stream = {
             let mut table = lock(&self.table);
-            if table.closed || table.streams.len() >= MAX_STREAMS {
+            if table.closed || table.streams.len() >= MAX_STREAMS.saturating_sub(reserve) {
                 return Err(ErrorKind::NotConnected.into());
             }
             let id = table.last.checked_add(1).ok_or_else(violation)?;

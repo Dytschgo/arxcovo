@@ -320,6 +320,7 @@ mod tests {
         for _ in &clients {
             arrivals.recv_timeout(SOON).unwrap();
         }
+        assert_eq!(link.places(), Some(MAX_STREAMS - clients.len()));
         let started = Instant::now();
         host.shutdown(Shutdown::Both).unwrap();
         for (client, carried) in clients {
@@ -330,6 +331,7 @@ mod tests {
         }
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(open(&link).is_err());
+        assert_eq!(link.places(), None);
     }
 
     /// As on Windows, where a shutdown does not wake the thread that reads.
