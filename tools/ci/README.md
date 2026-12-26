@@ -90,3 +90,30 @@ To run a group by itself, or its suites one after another:
 python -I -B tools/ci/run-parallel-steps.py rust-windows
 python -I -B tools/ci/run-parallel-steps.py rust-windows --jobs 1
 ```
+
+## Changed-path gating (`ci_changes.py`)
+
+The `changes` job in `ci.yml` runs first and decides which workers a pull
+request needs. It compares the tested merge commit with its base parent, so a
+depth-two checkout holds the whole diff.
+
+| Output | `false` or `true` means |
+| --- | --- |
+| `rust` | `false` skips every Rust and authority fence job on Linux and Windows |
+| `ui` | `false` skips both UI jobs |
+| `docs_only` | `true` when both are skipped (informational) |
+
+Everything runs for pushes to `main`, manual runs, an unreadable or empty diff,
+an unrecognized path and any classifier error. The required `verify` jobs always
+run. They accept a skipped worker only on a pull request whose flag is exactly
+`false`, and they fail if a worker that should be skipped ran.
+
+A document counts as documentation only while no tracked file outside `docs/`
+names it, because a test may open it. `CITED_ONLY` lists the exceptions that
+code cites without reading.
+
+When a `ui` step starts reading a file under a `RUST_ONLY_PREFIXES` folder, add
+that file to `NOT_RUST_ONLY`. New top-level folders and new `tools/` folders run
+everything until they are listed.
+
+Run `python -I -B -m unittest discover -s tools/ci -p test_ci_changes.py`.

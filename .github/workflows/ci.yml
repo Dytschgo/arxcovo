@@ -10,8 +10,29 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.classify.outputs.rust }}
+      ui: ${{ steps.classify.outputs.ui }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      # Depth 2 holds the tested merge commit and its base parent, which is the whole diff.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test the changed-path classifier
+        run: python3 -I -B -m unittest discover -s tools/ci -p 'test_ci_changes.py'
+      - name: Classify changed paths
+        id: classify
+        run: python3 -I -B tools/ci/ci_changes.py
   rust:
     name: rust (${{ matrix.os }}, checks)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -263,6 +284,8 @@ jobs:
         run: python -I scripts/test-service-artifacts.py
   authority_fence:
     name: authority fence (ubuntu-latest)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -296,6 +319,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   authority_fence_windows:
     name: authority fence (windows-latest)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -328,6 +353,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   linux_build:
     name: rust (ubuntu-latest, build)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -505,7 +532,8 @@ jobs:
         run: python3 -I -B tools/ci/m3-containers/run.py --mode live
   linux_test:
     name: rust (ubuntu-latest, shard ${{ matrix.shard }}/3)
-    needs: linux_build
+    needs: [changes, linux_build]
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -550,6 +578,8 @@ jobs:
           exit $LASTEXITCODE
   windows_build:
     name: rust (windows-latest, build)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -641,7 +671,8 @@ jobs:
           overwrite: true
   windows_test:
     name: rust (windows-latest, shard ${{ matrix.shard }}/4)
-    needs: windows_build
+    needs: [changes, windows_build]
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
@@ -705,6 +736,8 @@ jobs:
           overwrite: true
   ui:
     name: ui (${{ matrix.os }})
+    needs: [changes]
+    if: ${{ needs.changes.outputs.ui == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -799,7 +832,7 @@ jobs:
         run: npm run test:desktop
   verify:
     name: verify (${{ matrix.os }})
-    needs: [rust, authority_fence, authority_fence_windows, ui, linux_build, linux_test, windows_build, windows_test]
+    needs: [changes, rust, authority_fence, authority_fence_windows, linux_build, linux_test, windows_build, windows_test, ui]
     if: ${{ always() }}
     permissions:
       actions: read
@@ -813,24 +846,52 @@ jobs:
     steps:
       - name: Require every Rust and UI worker to succeed
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_RUST: ${{ needs.changes.outputs.rust }}
+          RUN_UI: ${{ needs.changes.outputs.ui }}
+          RESULT_CHANGES: ${{ needs.changes.result }}
+          RESULT_RUST: ${{ needs.rust.result }}
+          RESULT_UI: ${{ needs.ui.result }}
+          RESULT_LINUX_BUILD: ${{ needs.linux_build.result }}
+          RESULT_LINUX_TEST: ${{ needs.linux_test.result }}
+          RESULT_WINDOWS_BUILD: ${{ needs.windows_build.result }}
+          RESULT_WINDOWS_TEST: ${{ needs.windows_test.result }}
+          RESULT_AUTHORITY_FENCE: ${{ needs.authority_fence.result }}
+          RESULT_AUTHORITY_FENCE_WINDOWS: ${{ needs.authority_fence_windows.result }}
         run: |
-          $rust = '${{ needs.rust.result }}'
-          $ui = '${{ needs.ui.result }}'
-          $linuxBuild = '${{ needs.linux_build.result }}'
-          $linuxTest = '${{ needs.linux_test.result }}'
-          $windowsBuild = '${{ needs.windows_build.result }}'
-          $windowsTest = '${{ needs.windows_test.result }}'
-          $authorityFence = '${{ needs.authority_fence.result }}'
-          $authorityFenceWindows = '${{ needs.authority_fence_windows.result }}'
-          if ($rust -ne 'success' -or $ui -ne 'success' -or $linuxBuild -ne 'success' -or $linuxTest -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success' -or $authorityFenceWindows -ne 'success') {
-            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui linux_build=$linuxBuild linux_test=$linuxTest windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence authority_fence_windows=$authorityFenceWindows"
+          # Only a pull request may skip workers, and only on an explicit 'false'.
+          $pullRequest = $env:EVENT_NAME -ceq 'pull_request'
+          $rustWant = if ($pullRequest -and $env:RUN_RUST -ceq 'false') { 'skipped' } else { 'success' }
+          $uiWant = if ($pullRequest -and $env:RUN_UI -ceq 'false') { 'skipped' } else { 'success' }
+          $want = [ordered]@{
+            rust = $rustWant
+            ui = $uiWant
+            linux_build = $rustWant
+            linux_test = $rustWant
+            windows_build = $rustWant
+            windows_test = $rustWant
+            authority_fence = $rustWant
+            authority_fence_windows = $rustWant
+            changes = 'success'
+          }
+          $failed = $false
+          $details = foreach ($name in $want.Keys) {
+            $result = [Environment]::GetEnvironmentVariable("RESULT_$($name.ToUpperInvariant())")
+            if ($result -cne $want[$name]) { $failed = $true }
+            "$name=$result"
+          }
+          if ($failed) {
+            Write-Output "::error title=verify-needs::dependency results: $details run_rust=$env:RUN_RUST run_ui=$env:RUN_UI event=$env:EVENT_NAME"
             exit 1
           }
       - name: Check out Windows nextest verifier
+        if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - name: Select Windows nextest artifacts
+        if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false' }}
         id: windows_artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -852,6 +913,7 @@ jobs:
           [[ $(printf '%s\n' "${ids[@]}" | sort -u | wc -l) -eq 4 ]] || exit 1
           printf 'ids=%s,%s,%s,%s\n' "${ids[@]}" >> "$GITHUB_OUTPUT"
       - name: Download Windows nextest evidence
+        if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false' }}
         id: windows_evidence
         shell: bash
         env:
@@ -867,6 +929,7 @@ jobs:
           done
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
       - name: Verify Windows nextest execution coverage
+        if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false' }}
         env:
           WINDOWS_EVIDENCE_DIR: ${{ steps.windows_evidence.outputs.directory }}
         run: |
