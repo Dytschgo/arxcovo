@@ -6,6 +6,9 @@
 //! `simple_vm_mode.enabled` is true. It is separate from the strict VM path:
 //! its own state directory, tools and lifecycle, and no way into the other.
 //! A hostile program under the same login is out of scope.
+mod activity;
+#[cfg(test)]
+mod activity_tests;
 mod command;
 mod config;
 #[cfg(test)]
@@ -171,7 +174,7 @@ pub async fn run(path: &Path) -> Result<()> {
         result = crate::local::run_simple_vm_listener(
             listener,
             config.into(),
-            Tools(host.clone()),
+            Tools::new(host.clone()),
             stop.clone(),
         ) => result,
         result = stop_signal() => result,

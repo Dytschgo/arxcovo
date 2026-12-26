@@ -3,9 +3,10 @@
 //! delete the static VM or change its configuration.
 use super::{
     Caps,
+    activity::{Known, Log, MAX_PAGE, Outcome},
     command::{Progress, Report},
     guest::{Command, Output, Receipt},
-    host::{DISK_BYTES, GIB, Host, Refused, State, StaticStatus, Status},
+    host::{DISK_BYTES, Failure, GIB, Host, State, StaticStatus, Status},
     image::Image,
     scratch::parse_id,
     transfer::MAX_HOST_PATH,
@@ -27,7 +28,7 @@ use rmcp::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 pub(super) const IMAGES: &str = "simple_vm_images";
 pub(super) const CREATE: &str = "simple_vm_create";
@@ -43,6 +44,28 @@ pub(super) const STATIC_STATUS: &str = "simple_vm_static_status";
 pub(super) const STATIC_START: &str = "simple_vm_static_start";
 pub(super) const STATIC_STOP: &str = "simple_vm_static_stop";
 pub(super) const STATIC_HEALTH: &str = "simple_vm_static_health";
+pub(super) const ACTIVITY: &str = "simple_vm_activity";
+/// Every tool is in one of these two lists, by which its calls are recorded. One
+/// that is in neither cannot be called.
+const READS: [&str; 7] = [
+    IMAGES,
+    STATUS,
+    CONSOLE,
+    RUN_STATUS,
+    STATIC_STATUS,
+    STATIC_HEALTH,
+    ACTIVITY,
+];
+const ACTIONS: [&str; 8] = [
+    CREATE,
+    EXTEND,
+    RUN,
+    COPY_IN,
+    COPY_OUT,
+    DELETE,
+    STATIC_START,
+    STATIC_STOP,
+];
 #[cfg(test)]
 pub(super) const NAMES: &[&str] = &[
     IMAGES,
@@ -59,6 +82,7 @@ pub(super) const NAMES: &[&str] = &[
     STATIC_START,
     STATIC_STOP,
     STATIC_HEALTH,
+    ACTIVITY,
 ];
 
 /// Longer calls risk the client's own tool-call timeout.
@@ -70,8 +94,82 @@ const VERDICT_SLACK: u64 = 5;
 /// transport's 64 KiB response frame.
 const STREAM_BUDGET: usize = 28 * 1024;
 
+/// Shared by all connections.
 #[derive(Clone)]
-pub(crate) struct Tools(pub(super) Arc<Host>);
+pub(crate) struct Tools {
+    host: Arc<Host>,
+    activity: Arc<Log>,
+}
+
+impl Tools {
+    pub(super) fn new(host: Arc<Host>) -> Self {
+        Self {
+            host,
+            activity: Arc::new(Log::new()),
+        }
+    }
+
+    /// The tools for a connection that has authenticated as `principal`. Only
+    /// this can be served, so no call is without its caller.
+    pub(crate) fn connection(self, principal: &str) -> Connection {
+        Connection {
+            tools: self,
+            principal: principal.into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Connection {
+    tools: Tools,
+    principal: Arc<str>,
+}
+
+impl Connection {
+    /// Carry out one call and put it on record, even if nobody waits for the
+    /// reply any more.
+    pub(super) fn call(&self, name: &str, arguments: Map<String, Value>) -> Result<Value, Failure> {
+        let tool = known(name);
+        let mut pending = self.tools.activity.begin(&self.principal, tool);
+        let result = match tool {
+            None => Err(unknown_tool()),
+            Some(Known { name: ACTIVITY, .. }) => self.activity(arguments),
+            Some(_) => call(&self.tools.host, name, arguments),
+        };
+        pending.outcome = match &result {
+            Ok(_) => Outcome::Ok,
+            Err(Failure(_, outcome)) => *outcome,
+        };
+        result
+    }
+
+    fn activity(&self, arguments: Map<String, Value>) -> Result<Value, Failure> {
+        let args: Activity = parse(arguments)?;
+        if !(1..=MAX_PAGE).contains(&args.limit) {
+            return Err(invalid("limit is outside 1 to 50"));
+        }
+        let before = args.before_id.get();
+        let log = &self.tools.activity;
+        Ok(log.page(&self.principal, before, args.limit, args.include_reads))
+    }
+}
+
+fn known(name: &str) -> Option<Known> {
+    let find = |names: &[&'static str], reads| {
+        let name = names.iter().copied().find(|known| *known == name)?;
+        Some(Known { name, reads })
+    };
+    find(&READS, true).or_else(|| find(&ACTIONS, false))
+}
+
+/// The caller's name for it is repeated nowhere.
+fn unknown_tool() -> Failure {
+    Failure("unknown tool".into(), Outcome::UnknownTool)
+}
+
+fn invalid(reason: &str) -> Failure {
+    Failure(reason.into(), Outcome::InvalidArguments)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -201,6 +299,24 @@ struct Delete {
     vm_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activity {
+    #[serde(default = "default_page")]
+    limit: usize,
+    #[serde(default = "newest")]
+    before_id: NonZeroU64,
+    #[serde(default)]
+    include_reads: bool,
+}
+
+fn default_page() -> usize {
+    20
+}
+fn newest() -> NonZeroU64 {
+    NonZeroU64::MAX
+}
+
 fn tool(
     name: &'static str,
     description: &'static str,
@@ -320,7 +436,22 @@ pub(super) fn schema() -> Vec<Tool> {
         ),
     ];
     tools.extend(static_tools());
+    tools.push(activity_tool());
     tools
+}
+
+fn activity_tool() -> Tool {
+    tool(
+        ACTIVITY,
+        "Show your recent simple-mode calls and outcomes, newest first. An ok call may still report a script error. A failed call began work. Rejections include invalid arguments and unknown tools. No arguments, output or paths are kept. Restarting arxd clears the in-memory history of up to 1000 actions, 200 rejections and 200 reads. Automatic events such as expiry are excluded.",
+        &json!({
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_PAGE,"default":default_page()},
+            "before_id":{"type":"integer","minimum":1,"description":"Return earlier entries. Pass next_before_id from the previous reply when present."},
+            "include_reads":{"type":"boolean","default":false,"description":"Include reads such as simple_vm_status"},
+        }),
+        &[],
+    )
+    .with_annotations(ToolAnnotations::new().read_only(true))
 }
 
 fn static_tools() -> [Tool; 4] {
@@ -352,13 +483,12 @@ fn static_tools() -> [Tool; 4] {
     ]
 }
 
-fn parse<T: DeserializeOwned>(arguments: Map<String, Value>) -> Result<T, Refused> {
-    serde_json::from_value(Value::Object(arguments))
-        .map_err(|_| Refused("invalid arguments".into()))
+fn parse<T: DeserializeOwned>(arguments: Map<String, Value>) -> Result<T, Failure> {
+    serde_json::from_value(Value::Object(arguments)).map_err(|_| invalid("invalid arguments"))
 }
 
-fn vm_id(value: &str) -> Result<crate::vm::Id, Refused> {
-    parse_id(value).ok_or_else(|| Refused("invalid vm_id".into()))
+fn vm_id(value: &str) -> Result<crate::vm::Id, Failure> {
+    parse_id(value).ok_or_else(|| invalid("invalid vm_id"))
 }
 
 /// Without its path and digest. What only the owner has said is marked as such.
@@ -508,7 +638,7 @@ fn receipt_value(receipt: Receipt, name: &str, path: String) -> Value {
     value
 }
 
-fn console_value(host: &Host, args: Console) -> Result<Value, Refused> {
+fn console_value(host: &Host, args: Console) -> Result<Value, Failure> {
     let (state, output) = host.console(vm_id(&args.vm_id)?)?;
     let mut value = stream(&output);
     value["vm_id"] = args.vm_id.into();
@@ -526,11 +656,12 @@ fn static_status(host: &Host, wait: Duration) -> Value {
         .map_or_else(|| json!({"configured":false}), |fixed| static_value(&fixed))
 }
 
+/// Every tool but [`ACTIVITY`], which needs to know its caller.
 pub(super) fn call(
     host: &Arc<Host>,
     name: &str,
     arguments: Map<String, Value>,
-) -> Result<Value, Refused> {
+) -> Result<Value, Failure> {
     match name {
         IMAGES => {
             let Nothing {} = parse(arguments)?;
@@ -546,8 +677,8 @@ pub(super) fn call(
                 ingress: false,
                 kept: false,
             };
-            host.create(caps, args.image.as_deref())
-                .map(|status| status_value(&status))
+            let status = host.create(caps, args.image.as_deref())?;
+            Ok(status_value(&status))
         }
         STATUS => {
             let args: Wait = parse(arguments)?;
@@ -562,8 +693,8 @@ pub(super) fn call(
         }
         EXTEND => {
             let args: Extend = parse(arguments)?;
-            host.extend(vm_id(&args.vm_id)?, args.lifetime_seconds)
-                .map(|status| status_value(&status))
+            let status = host.extend(vm_id(&args.vm_id)?, args.lifetime_seconds)?;
+            Ok(status_value(&status))
         }
         CONSOLE => console_value(host, parse(arguments)?),
         RUN => {
@@ -580,8 +711,8 @@ pub(super) fn call(
         RUN_STATUS => {
             let args: RunStatus = parse(arguments)?;
             let wait = Duration::from_secs(args.wait_seconds.min(MAX_WAIT));
-            host.run_status(vm_id(&args.vm_id)?, &args.run_id, wait)
-                .map(|report| report_value(&report))
+            let report = host.run_status(vm_id(&args.vm_id)?, &args.run_id, wait)?;
+            Ok(report_value(&report))
         }
         COPY_IN => {
             let args: CopyIn = parse(arguments)?;
@@ -629,11 +760,11 @@ pub(super) fn call(
             let Nothing {} = parse(arguments)?;
             Ok(health_value(host.static_health()?))
         }
-        _ => Err("unknown tool".into()),
+        _ => Err(unknown_tool()),
     }
 }
 
-impl ServerHandler for Tools {
+impl ServerHandler for Connection {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
@@ -654,15 +785,15 @@ impl ServerHandler for Tools {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let host = self.0.clone();
+        let connection = self.clone();
         let result = tokio::task::spawn_blocking(move || {
-            call(&host, &request.name, request.arguments.unwrap_or_default())
+            connection.call(&request.name, request.arguments.unwrap_or_default())
         })
         .await
-        .unwrap_or_else(|_| Err("internal error".into()));
+        .unwrap_or_else(|_| Err(Failure("internal error".into(), Outcome::Failed)));
         let (value, error) = match result {
             Ok(value) => (value, false),
-            Err(Refused(reason)) => (json!({"error":reason}), true),
+            Err(Failure(reason, _)) => (json!({"error":reason}), true),
         };
         let text = vec![ContentBlock::text(value.to_string())];
         Ok(if error {
@@ -676,6 +807,7 @@ impl ServerHandler for Tools {
 
 #[cfg(test)]
 mod tests {
+    use super::super::activity::{MAX_ACTIONS, MAX_READS, MAX_REJECTIONS};
     use super::*;
 
     #[test]
@@ -721,5 +853,19 @@ mod tests {
         for name in NAMES {
             assert!(!crate::mcp::vm::forwarded_tool(name), "{name}");
         }
+    }
+
+    #[test]
+    fn every_tool_is_recorded_as_a_read_or_an_action() {
+        assert_eq!(READS.len() + ACTIONS.len(), NAMES.len());
+        for tool in schema() {
+            let known = known(&tool.name).expect("in one of the lists");
+            assert_eq!(known.name, tool.name);
+            let read_only = tool.annotations.and_then(|hints| hints.read_only_hint);
+            assert!(known.reads || read_only != Some(true), "{}", known.name);
+        }
+        assert!(known("simple_vm_activity ").is_none() && known("").is_none());
+        let limits = [MAX_ACTIONS, MAX_REJECTIONS, MAX_READS, MAX_PAGE];
+        assert_eq!(limits, [1000, 200, 200, 50], "named in descriptions");
     }
 }
