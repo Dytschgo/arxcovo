@@ -14,7 +14,7 @@ spec = importlib.util.spec_from_file_location("executor_probe", Path(__file__).w
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
-RECEIPT = dict(zip(probe.PROVENANCE_FIELDS, ("42", "1", "a" * 40, "ubuntu26", "20261121", "rust")))
+RECEIPT = dict(zip(probe.PROVENANCE_FIELDS, ("42", "1", "a" * 40, "ubuntu26", "20261121", "linux_build")))
 
 
 class ExecutorProbeTests(unittest.TestCase):
@@ -26,14 +26,14 @@ class ExecutorProbeTests(unittest.TestCase):
             "GITHUB_WORKFLOW_REF": "Dytschgo/arxcovo/.github/workflows/flake-sweep.yml@refs/heads/main",
             "GITHUB_WORKFLOW_SHA": RECEIPT["head"], "GITHUB_EVENT_NAME": "schedule",
         }
-        rust = tuple(RECEIPT.values())
-        sweep = (*rust[:-1], "sweep")
+        build = tuple(RECEIPT.values())
+        sweep = (*build[:-1], "sweep")
         with patch.object(probe.sys, "platform", "linux"):
             for event in ("schedule", "workflow_dispatch"):
                 with self.subTest(event=event), patch.dict(probe.os.environ, {**env, "GITHUB_EVENT_NAME": event}, clear=True):
                     self.assertEqual(probe.hosted(sweep), {**RECEIPT, "job": "sweep"})
                     with self.assertRaisesRegex(probe.Refusal, "^sweep-workflow$"):
-                        probe.hosted(rust)
+                        probe.hosted(build)
             for name, invalid in (
                 ("GITHUB_WORKFLOW", "CI"),
                 ("GITHUB_WORKFLOW_REF", "Dytschgo/arxcovo/.github/workflows/ci.yml@refs/heads/main"),
@@ -52,7 +52,10 @@ class ExecutorProbeTests(unittest.TestCase):
             with patch.dict(probe.os.environ, {**env, "GITHUB_WORKFLOW": "CI", "GITHUB_WORKFLOW_REF":
                             "Dytschgo/arxcovo/.github/workflows/ci.yml@refs/pull/7/merge",
                             "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/7/merge"}, clear=True):
-                self.assertEqual(probe.hosted(rust), RECEIPT)
+                self.assertEqual(probe.hosted(build), RECEIPT)
+                for other in ("rust", "linux_test"):
+                    with self.subTest(job=other), self.assertRaisesRegex(probe.Refusal, "^provenance$"):
+                        probe.hosted((*build[:-1], other))
                 with self.assertRaises(probe.Refusal):
                     probe.hosted(sweep)
 

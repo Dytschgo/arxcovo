@@ -150,7 +150,7 @@ def provenance(values):
     require(ID.fullmatch(run) and ID.fullmatch(attempt)
             and re.fullmatch(r"[a-f0-9]{40}", head)
             and SAFE_VALUE.fullmatch(image) and SAFE_VALUE.fullmatch(version)
-            and job in {"rust", "sweep"}, "provenance")
+            and job in {"linux_build", "sweep"}, "provenance")
     return dict(zip(PROVENANCE_FIELDS, values))
 
 

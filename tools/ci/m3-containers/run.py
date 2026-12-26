@@ -46,10 +46,10 @@ def hosted_job(env, *, live):
     require(all(env.get(name) == value for name, value in FIXED.items()), "hosted-profile")
     identity = (env.get("GITHUB_JOB"), env.get("GITHUB_WORKFLOW"))
     workflow = env.get("GITHUB_WORKFLOW_REF", "")
-    if identity == ("rust", "CI"):
+    if identity == ("linux_build", "CI"):
         require(re.fullmatch(re.escape(REPO) + r"/\.github/workflows/ci\.yml@refs/(heads/main|pull/[1-9][0-9]{0,14}/merge)",
                              workflow), "source-workflow-head")
-        return "rust (ubuntu-latest)"
+        return "rust (ubuntu-latest, build)"
     require(live and identity == ("sweep", "flake-sweep"), "hosted-profile")
     require(workflow == SWEEP_REF and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}, "source-workflow-head")
