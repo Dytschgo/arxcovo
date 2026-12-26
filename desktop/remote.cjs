@@ -1,11 +1,11 @@
 'use strict';
 /* global module, TextDecoder */
-// Opt-in shortcuts from the native menu to the official RustDesk client, a
-// separate program (docs/remote-desktop.md, ADR 0107):
+// Opt-in shortcuts from the native menu to the official RustDesk client
+// (ADR 0107) and the isolated built-in VNC window (ADR 0108).
 //
 //   --remote-devices=<absolute path of the owner's private JSON file>
 //
-// The file supplies kinds, labels and numeric RustDesk IDs, and may choose the
+// The file supplies kinds, labels, viewer settings and RustDesk IDs. It may choose the
 // managed portable client over the installed one. The program that is started,
 // its first argument and its environment never come from the file or the
 // renderer. Refusals say what is wrong but
@@ -14,6 +14,7 @@ const childProcess = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { OPEN_FLAGS, readBounded, sameObject, samePath } = require('./assets.cjs');
+const { parseViewer } = require('./viewer/main.cjs');
 
 const REMOTE_SWITCH = '--remote-devices';
 const MAX_FILE_BYTES = 16 * 1024;
@@ -61,10 +62,10 @@ function isObject(value) {
 }
 
 function hasExactly(value, names) {
-  return isObject(value) && Object.keys(value).sort().join() === [...names].sort().join();
+  return isObject(value) && Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
 }
 
-/** Validates the file's content; returns { devices, managed } with frozen { kind, label, id } entries. */
+/** Each frozen device has a RustDesk ID, a checked viewer, or both. */
 function parseRemoteDevices(bytes, { platform = process.platform, arch = process.arch } = {}) {
   let text;
   let parsed;
@@ -82,27 +83,49 @@ function parseRemoteDevices(bytes, { platform = process.platform, arch = process
   if (managed && (platform !== 'win32' || arch !== 'x64')) refuse('"managedRustDesk" is available only on Windows x64');
   if (parsed.devices.length < 1 || parsed.devices.length > MAX_DEVICES) refuse(`list 1 to ${MAX_DEVICES} devices`);
 
+  let expectedNames = members.length;
   const devices = parsed.devices.map((entry, index) => {
     const at = `device ${index + 1}`;
-    if (!hasExactly(entry, ['kind', 'label', 'rustdeskId'])) refuse(`${at} must have exactly "kind", "label" and "rustdeskId"`);
+    const rustdesk = isObject(entry) && Object.hasOwn(entry, 'rustdeskId');
+    const screen = isObject(entry) && Object.hasOwn(entry, 'viewer');
+    const fields = ['kind', 'label'];
+    if (rustdesk) fields.push('rustdeskId');
+    if (screen) fields.push('viewer');
+    if ((!rustdesk && !screen) || !hasExactly(entry, fields)) {
+      refuse(`${at} must have exactly "kind", "label" and either "rustdeskId" or "viewer" or both`);
+    }
+    expectedNames += fields.length;
     if (!KINDS.includes(entry.kind)) refuse(`${at}: "kind" must be "host" or "vm"`);
     if (typeof entry.label !== 'string' || entry.label !== entry.label.normalize('NFC') || !LABEL.test(entry.label)) {
       refuse(`${at}: "label" must be 1 to 40 letters, digits, single spaces or . _ - ( ) '`);
     }
-    if (typeof entry.rustdeskId !== 'string' || !RUSTDESK_ID.test(entry.rustdeskId)) refuse(`${at}: "rustdeskId" must be a string of 6 to 12 digits without spaces`);
-    return Object.freeze({ kind: entry.kind, label: entry.label, id: entry.rustdeskId });
+    const device = { kind: entry.kind, label: entry.label };
+    if (rustdesk) {
+      if (typeof entry.rustdeskId !== 'string' || !RUSTDESK_ID.test(entry.rustdeskId)) refuse(`${at}: "rustdeskId" must be a string of 6 to 12 digits without spaces`);
+      device.id = entry.rustdeskId;
+    }
+    if (screen) {
+      try {
+        device.viewer = parseViewer(entry.viewer);
+      } catch (error) {
+        refuse(`${at}: ${error.message}`);
+      }
+      expectedNames += Object.keys(entry.viewer).length;
+    }
+    return Object.freeze(device);
   });
 
   // JSON.parse keeps the last of two equal names in one object. In valid JSON
   // only a name is followed by a colon, so count them in the text.
   const names = [...text.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/g)].filter(match => match[1]);
-  if (names.length !== members.length + 3 * devices.length) refuse('a name appears twice in one object');
+  if (names.length !== expectedNames) refuse('a name appears twice in one object');
   if (new Set(devices.map(device => device.label.normalize('NFKC').toLowerCase())).size !== devices.length) refuse('two devices have the same label');
-  if (new Set(devices.map(device => device.id)).size !== devices.length) refuse('two devices have the same rustdeskId');
+  const ids = devices.filter(device => device.id).map(device => device.id);
+  if (new Set(ids).size !== ids.length) refuse('two devices have the same rustdeskId');
   // The menu shows labels, so a label must not give away an ID.
   for (const device of devices) {
     const digits = device.label.normalize('NFKC').replace(/[^0-9]/g, '');
-    if (devices.some(other => digits.includes(other.id))) refuse('a label contains a rustdeskId');
+    if (ids.some(id => digits.includes(id))) refuse('a label contains a rustdeskId');
   }
   return Object.freeze({ devices: Object.freeze(devices), managed });
 }
@@ -239,6 +262,7 @@ function createRemoteLauncher({ managed, file: config }, { platform = process.pl
   }
 
   return async device => {
+    if (typeof device.id !== 'string' || !RUSTDESK_ID.test(device.id)) return 'failed';
     if (busy) return 'busy';
     busy = true;
     try {
@@ -270,11 +294,21 @@ function describeProblem(result, platform = process.platform) {
   }
 }
 
-/** The native menu: hosts and VMs in separate submenus. `open` gets the device and the window. */
-function remoteMenuTemplate(devices, open) {
+/** Only a menu click can start a client. A choice never falls back to the other client. */
+function remoteMenuTemplate(devices, open, screen) {
+  const item = device => {
+    const rustdesk = (_item, window) => open(device, window);
+    const viewer = (_item, window) => screen(device, window);
+    if (!device.viewer) return { label: device.label, click: rustdesk };
+    const action = device.viewer.viewOnly ? 'View screen' : 'Control screen';
+    if (!device.id) return { label: device.label, sublabel: action, click: viewer };
+    return { label: device.label, submenu: [
+      { label: 'Open RustDesk', click: rustdesk },
+      { label: action, click: viewer },
+    ] };
+  };
   const section = (label, kind) => {
-    const items = devices.filter(device => device.kind === kind)
-      .map(device => ({ label: device.label, click: (_item, window) => open(device, window) }));
+    const items = devices.filter(device => device.kind === kind).map(item);
     return { label, submenu: items.length > 0 ? items : [{ label: 'None configured', enabled: false }] };
   };
   return { label: 'Remote desktop', submenu: [section('Hosts', 'host'), section('Virtual machines', 'vm')] };

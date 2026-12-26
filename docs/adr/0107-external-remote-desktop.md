@@ -62,11 +62,11 @@ Updates of an installed client belong to RustDesk.
 - Arxcovo's simple VMs ([ADR 0105](0105-simple-vm-mode.md)) have no network
   card, so RustDesk cannot reach them.
 
-## Later: a built-in VNC viewer
+## Built-in VNC viewer
 
-A separate built-in viewer can use an existing screen endpoint without
-installing RustDesk in the guest. It needs an isolated window, limits on
-guest data and an explicit choice before it sends keyboard or pointer input.
+[ADR 0108](0108-built-in-viewer.md) describes the separate, opt-in viewer
+for existing VNC services. The two clients share only the native menu and
+the device file.
 
 ## Alternatives
 

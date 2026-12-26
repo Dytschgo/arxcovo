@@ -333,11 +333,11 @@ test('clicks during the preparation are dropped, and a later click works again',
 });
 
 test('a failed preparation or an unexpected program starts nothing', async t => {
+  const [device] = parse(text(HOST));
   for (const other of ['different.exe', 'subfolder\\rustdesk.exe']) {
     const prepare = async () => path.win32.join(path.win32.dirname(MANAGED_EXE), other);
-    assert.equal(await launcher('win32', true, prepare)(HOST), 'untrusted');
+    assert.equal(await launcher('win32', true, prepare)(device), 'untrusted');
   }
-  const [device] = parse(text(HOST));
   const starts = fakeClient(t, 'win32', { file: MANAGED_EXE });
   assert.equal(await launcher('win32', true, () => { throw new Error('at once'); })(device), 'unprepared');
   for (const program of [undefined, null, '', 7, 'rustdesk.exe', 'Arxcovo-RustDesk\\rustdesk.exe', remote.CLIENTS.win32, 'D:\\Private\\rustdesk.exe', 'D:\\Private\\Arxcovo-RustDesk', 'D:\\Private\\Arxcovo-RustDesk\\..\\rustdesk.exe', 'D:\\Private\\Arxcovo-RustDesk-2\\rustdesk.exe', 'E:\\Private\\Arxcovo-RustDesk\\rustdesk.exe', '\\\\server\\share\\rustdesk.exe', 'D:\\Private\\Arxcovo-RustDesk\\rustdesk.cmd', 'D:\\Private\\Arxcovo-RustDesk\\a.txt:rustdesk.exe', `${MANAGED_EXE} --password x`]) {
@@ -376,4 +376,63 @@ test('the menu separates hosts from VMs, hides IDs and opens nothing by itself',
 
   const [, vms] = remote.remoteMenuTemplate(parse(text(HOST)), () => {}).submenu;
   assert.deepEqual(vms.submenu, [{ label: 'None configured', enabled: false }]);
+});
+
+test('a viewer and RustDesk can share a device without starting each other', async () => {
+  const url = 'wss://screen.example.invalid/guest';
+  const devices = parse(text(
+    { ...HOST, viewer: { url, viewOnly: false } },
+    { kind: 'vm', label: 'Watch', viewer: { url } },
+    { kind: 'vm', label: 'Second', viewer: { url: url + '2' } },
+  ));
+  assert.equal(devices[1].viewer.viewOnly, true);
+  assert.equal(Object.hasOwn(devices[1], 'id'), false);
+  assert.ok(Object.isFrozen(devices[0].viewer));
+  const calls = [];
+  const menu = remote.remoteMenuTemplate(devices,
+    (d, w) => calls.push(['external', d.id, w]),
+    (d, w) => calls.push(['screen', d.viewer, w]));
+  assert.deepEqual(calls, []);
+  const encoded = JSON.stringify(menu);
+  assert.ok(!encoded.includes(url) && !encoded.includes(HOST.rustdeskId));
+  const [host, vm] = menu.submenu;
+  const choices = host.submenu[0].submenu;
+  assert.deepEqual(choices.map(x => x.label), ['Open RustDesk', 'Control screen']);
+  const win = {};
+  choices[0].click(null, win);
+  choices[1].click(null, win);
+  vm.submenu[0].click(null, win);
+  assert.deepEqual(calls, [
+    ['external', HOST.rustdeskId, win],
+    ['screen', devices[0].viewer, win],
+    ['screen', devices[1].viewer, win],
+  ]);
+  assert.equal(calls[1][1], devices[0].viewer);
+  let tried = false;
+  const launch = remote.createRemoteLauncher({ managed: true }, { prepare: () => { tried = true; } });
+  assert.equal(await launch(devices[1]), 'failed');
+  assert.equal(tried, false);
+});
+
+test('nested names, unexpected fields and invalid optional methods cannot hide in a device', () => {
+  const url = 'wss://private.example.invalid/path';
+  const view = { kind: 'vm', label: 'Private screen', viewer: { url } };
+  const good = text(view);
+  for (const bad of [
+    good.replace('"url":', '"url":"x","u\\u0072l":'),
+    good.replace('"viewer":', '"viewer":null,"viewer":'),
+    good.replace('"url":', '"viewOnly":false,"viewOnly":true,"url":'),
+    good.replace('"kind":', '"kind,label":'),
+    text({ ...view, rustdeskId: null }),
+    text({ ...view, viewer: null }),
+    text({ ...HOST, viewer: { url, password: 'forbidden' } }),
+    text({ ...HOST, viewer: { url: 'ws://private.example.invalid/path' } }),
+    text(HOST, { ...view, label: HOST.rustdeskId }),
+  ]) {
+    assert.throws(() => parse(bad), error => {
+      assert.match(error.message, /--remote-devices refused/);
+      assert.doesNotMatch(error.message, /private\.example|Private screen|forbidden|999999999901/);
+      return true;
+    });
+  }
 });

@@ -6,6 +6,9 @@
   "scripts": {
     "start": "electron ."
   },
+  "dependencies": {
+    "@novnc/novnc": "1.7.0"
+  },
   "devDependencies": {
     "electron": "45.3.0"
   }

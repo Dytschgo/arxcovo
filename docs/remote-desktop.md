@@ -7,9 +7,12 @@ separate submenus. A click starts the official RustDesk client for that one
 device. RustDesk stays a separate program with its own window, settings, login
 and updates.
 
-This is off unless you start the app with `--remote-devices`. The reasons and
-the plan for a built-in viewer are in
-[ADR 0107](adr/0107-external-remote-desktop.md).
+This is off unless you start the app with `--remote-devices`. See
+[ADR 0107](adr/0107-external-remote-desktop.md) for the design.
+If the device already offers VNC over a WebSocket, you can use the
+[built-in viewer](built-in-viewer.md) on its own or alongside RustDesk.
+When both are set up, the device menu offers **Open RustDesk** and
+**View screen** or **Control screen**. You choose one for each connection.
 
 ## 1. Prepare each host or VM
 
@@ -53,14 +56,15 @@ On macOS and Linux, create the file in your home directory and run
 
 | Name | Rule |
 | --- | --- |
-| `devices` | 1 to 32 entries, each with exactly the three names shown |
+| `devices` | 1 to 32 entries. Each needs a kind, a label and at least one of `rustdeskId` and `viewer` |
 | `kind` | `host` or `vm` |
 | `label` | 1 to 40 letters, digits, single spaces or `. _ - ( ) '`; each label only once, and no RustDesk ID in it |
-| `rustdeskId` | A string of 6 to 12 digits; each ID only once. Names, IP addresses and links are refused |
+| `rustdeskId` | A string of 6 to 12 digits. Use each ID only once |
+| `viewer` | A [VNC WebSocket address and optional control setting](built-in-viewer.md). Defaults to view only |
 | `managedRustDesk` | Optional, `true` or `false`. Default `false`. `true` only on Windows x64 |
 
-The file can be at most 16 KiB. Nothing in it can choose a program, an
-argument, a password or an address.
+The file can be at most 16 KiB. It cannot set executable paths, extra
+command-line arguments or passwords. Only the viewer accepts an address.
 
 ## 3. Choose where RustDesk comes from
 
