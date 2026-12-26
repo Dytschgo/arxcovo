@@ -498,6 +498,11 @@ mod host {
 
         let delete = || call(&host, tools::DELETE, &json!({"vm_id": vm})).unwrap_err();
         assert_eq!(delete(), "static VMs cannot be deleted by agents");
+        let extend = || {
+            let args = json!({"vm_id": vm, "lifetime_seconds": 14_400});
+            call(&host, tools::EXTEND, &args).unwrap_err()
+        };
+        assert_eq!(extend(), "the static VM has no lifetime to extend");
         assert_eq!(status(&host, 0)["state"], "running");
         for args in [json!({"vm_id": vm}), json!({"delete": true})] {
             assert!(call(&host, tools::STATIC_STOP, &args).is_err(), "{args}");
@@ -514,6 +519,8 @@ mod host {
             );
         }
         assert_eq!(delete(), "static VMs cannot be deleted by agents");
+        assert_eq!(extend(), "the static VM has no lifetime to extend");
+        assert_eq!(status(&host, 0)["state"], "stopped");
         assert!(run(&host, &vm).unwrap_err().contains("(stopped)"));
         assert!(home(&setup).join(DISK).exists() && home(&setup).join(RECORD).exists());
         host.shutdown().unwrap();

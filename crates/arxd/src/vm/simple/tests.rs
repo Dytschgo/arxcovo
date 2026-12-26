@@ -4,7 +4,7 @@ use super::{
     dir::Dir,
     egress::Port,
     guest::{Command, Finished, Guest, Receipt, TAIL},
-    host::{DISK_BYTES, GIB, Host, State, Status, admit, policy},
+    host::{DISK_BYTES, GIB, Host, Lease, State, Status, admit, policy},
     image::verify_image,
     launcher,
     scratch::{DISK, Scratch, empty_overlay, parse_id},
@@ -31,6 +31,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+mod lifetime;
 
 const ID: Id = [0xab; 16];
 
