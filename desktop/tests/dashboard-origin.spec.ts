@@ -2,7 +2,8 @@ import { _electron as electron, expect, test, type ElectronApplication } from '@
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
-import { env, platform } from 'node:process';
+import { electronEnv } from './launch-env';
+import { platform } from 'node:process';
 import { startDashboard, startStranger, startUntrusted } from './dashboard-fixture';
 
 // The desktop shell pointed at one dashboard with --dashboard-origin, in real
@@ -10,7 +11,7 @@ import { startDashboard, startStranger, startUntrusted } from './dashboard-fixtu
 // a selection.
 
 const MAIN = resolve('desktop/main.cjs');
-const launchEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[0] !== 'ELECTRON_RUN_AS_NODE' && entry[1] !== undefined));
+const launchEnv = electronEnv();
 
 // No owner profile or persistent data leaks into these tests.
 const privateProfile = () => `--user-data-dir=${test.info().outputPath('profile')}`;

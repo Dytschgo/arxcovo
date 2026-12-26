@@ -7,6 +7,7 @@ const { createOriginGuard, parseDashboardOrigin, selectDashboard } = require('./
 
 test('no dashboard switch selects nothing', () => {
   assert.equal(selectDashboard([]), null);
+  assert.equal(selectDashboard(['/dashboard/dev/desktop/main.cjs']), null);
   assert.equal(selectDashboard(['main.cjs', '--inspect=0', 'http://localhost:47613']), null);
 });
 

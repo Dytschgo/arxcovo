@@ -1,20 +1,20 @@
 import { _electron as electron, expect, test } from '@playwright/test';
 import { resolve } from 'node:path';
+import { electronEnv } from './launch-env';
 import { localHost, shot } from '../../ui/tests/live/evidence';
 
 test('Electron signs in to the foreground daemon and revokes the real session', async () => {
   const info = test.info();
   const origin = info.project.use.baseURL!;
-  const { ARX_LIVE_PASSWORD: password, ...env } = process.env;
-  delete env.ARX_LIVE_RUN;
-  delete env.ELECTRON_RUN_AS_NODE;
+  const password = process.env.ARX_LIVE_PASSWORD;
+  if (!password) throw new Error('The live launcher did not provision a test password');
   const app = await electron.launch({
     args: [
       `--user-data-dir=${info.outputPath('profile')}`,
       resolve('desktop/main.cjs'),
       `--dashboard-origin=${origin}`,
     ],
-    env,
+    env: electronEnv(),
   });
   try {
     const page = await app.firstWindow();
@@ -24,12 +24,24 @@ test('Electron signs in to the foreground daemon and revokes the real session', 
     expect(await sessionStatus()).toBe(401);
     await shot(page, 'desktop-login');
 
-    await page.getByLabel('Password').fill(password!);
+    await page.getByLabel('Password').fill(password);
     await page.getByRole('button', { name: 'Sign in' }).click();
     const navigation = page.getByRole('navigation', { name: 'Main' });
     await expect(navigation).toBeVisible();
     await expect(page.getByRole('list', { name: 'Hosts' }).getByRole('listitem')).toHaveCount(1);
     expect(await sessionStatus()).toBe(200);
+    const custody = await app.evaluate(async ({ BrowserWindow }) => {
+      const session = BrowserWindow.getAllWindows()[0].webContents.session;
+      const cookies = await session.cookies.get({});
+      return {
+        persistent: session.isPersistent(),
+        cookies: cookies.map(({ secure, httpOnly, sameSite, session: transient }) => ({ secure, httpOnly, sameSite, transient })),
+      };
+    });
+    expect(custody).toEqual({
+      persistent: false,
+      cookies: [{ secure: true, httpOnly: true, sameSite: 'strict', transient: true }],
+    });
     await shot(page, 'desktop-hosts', await localHost(page));
 
     await page.reload();

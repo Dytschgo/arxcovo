@@ -26,7 +26,7 @@ building the production UI. On headless Linux, prefix the command with
 `xvfb-run --auto-servernum`.
 
 ```sh
-npx playwright test --config desktop/playwright.live.config.ts
+npx playwright test --config desktop/playwright.live.config.mts
 ```
 
 This run uses a fresh Electron profile. It signs in, verifies the host list,

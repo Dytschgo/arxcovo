@@ -55,7 +55,8 @@ function parseDashboardOrigin(raw) {
 
 /** Resolve a launch selection before Electron creates its network service. */
 function selectDashboard(argv) {
-  const args = argv.filter(arg => /^(?:--?dashboard|\/dashboard)/i.test(arg));
+  // A Unix entry point can live under /dashboard/ without being a switch.
+  const args = argv.filter(arg => /^--?dashboard/i.test(arg) || /^\/dashboard[^/=]*(?:=|$)/i.test(arg));
   if (args.length === 0) return null;
   const family = args.filter(arg => arg.startsWith('--dashboard-loopback='));
   const origins = args.filter(arg => !arg.startsWith('--dashboard-loopback='));

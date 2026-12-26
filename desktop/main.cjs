@@ -146,7 +146,7 @@ function watchDashboard(window) {
   // UDP that skips the proxy would also skip the request filter.
   window.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
   window.webContents.on('did-fail-load', async (_event, code, description, _url, isMainFrame) => {
-    if (!isMainFrame || code === ERR_ABORTED) return;
+    if (!isMainFrame || code === ERR_ABORTED || window.isDestroyed()) return;
     const { response } = await dialog.showMessageBox(window, {
       type: 'error',
       message: `Cannot open the dashboard at ${selected.origin}`,
