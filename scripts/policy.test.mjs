@@ -250,32 +250,33 @@ test('the fourteen-job layout splits Linux Rust and measures its build plus slow
   }
 });
 
+function sixteenSample() {
+  const data = linuxSplitSample();
+  const shard = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, shard 1/2)');
+  data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.startsWith('rust (windows-latest, shard '));
+  data.jobs.jobs.push(...[700, 720, 850, 690].map((end, i) => ({
+    ...shard, id: 20 + i, name: `rust (windows-latest, shard ${i + 1}/4)`, completed_at: iso(end),
+  })));
+  data.jobs.total_count = data.jobs.jobs.length;
+  assert.equal(data.jobs.total_count, 16);
+  return data;
+}
+
 test('the sixteen-job layout combines split Linux Rust with all four Windows shards', () => {
-  const sixteen = () => {
-    const data = linuxSplitSample();
-    const shard = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, shard 1/2)');
-    data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.startsWith('rust (windows-latest, shard '));
-    data.jobs.jobs.push(...[700, 720, 850, 690].map((end, i) => ({
-      ...shard, id: 20 + i, name: `rust (windows-latest, shard ${i + 1}/4)`, completed_at: iso(end),
-    })));
-    data.jobs.total_count = data.jobs.jobs.length;
-    assert.equal(data.jobs.total_count, 16);
-    return data;
-  };
   const shard = (data, name) => data.jobs.jobs.find(job => job.name === `rust (windows-latest, shard ${name})`);
-  const main = measure(sixteen());
+  const main = measure(sixteenSample());
   assert.deepEqual([main.credit, main.longestJobSeconds], ['applied', 640]);
-  const slowWin = sixteen();
+  const slowWin = sixteenSample();
   shard(slowWin, '3/4').started_at = iso(450);
   assert.equal(measure(slowWin).longestJobSeconds, 650);
-  const slowLin = sixteen();
+  const slowLin = sixteenSample();
   slowLin.jobs.jobs.find(job => job.name === 'authority fence (ubuntu-latest)').completed_at = iso(300);
   slowLin.jobs.jobs.find(job => job.name === 'rust (ubuntu-latest, shard 3/3)').completed_at = iso(840);
   assert.equal(measure(slowLin).longestJobSeconds, 630);
-  const early = sixteen();
+  const early = sixteenSample();
   shard(early, '4/4').started_at = iso(449);
   assertSplitInvalid(early, 'Windows shard 4/4 started before Windows build completed');
-  const dup = sixteen();
+  const dup = sixteenSample();
   shard(dup, '4/4').name = 'rust (windows-latest, shard 3/4)';
   assertSplitInvalid(dup, 'duplicate Windows shard in sixteen-job layout');
 });
@@ -333,6 +334,68 @@ test('the fenced twelve-job layout requires all four Windows shards and stays di
   }, 'half of the four-shard layout cannot pass as the ten-job layout');
   invalid(data => { data.jobs.jobs.find(job => job.name === 'authority fence (ubuntu-latest)').name = 'rust (macos-latest)'; },
     'four shards without the fence cannot pass as the macOS layout');
+});
+
+function tenSample() {
+  const data = fencedSample();
+  data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
+  data.jobs.total_count = data.jobs.jobs.length;
+  return data;
+}
+
+for (const [total, base, linuxJobs, shards] of [
+  [11, tenSample, ['rust (ubuntu-latest)'], 2],
+  [17, sixteenSample, ['build', 'checks', 'shard 1/3', 'shard 2/3', 'shard 3/3'].map(part => `rust (ubuntu-latest, ${part})`), 4],
+]) test(`the ${total}-job layout adds the Windows authority fence as a worker every gate waits for`, () => {
+  const fenceName = 'authority fence (windows-latest)';
+  const fenced = () => {
+    const data = base();
+    const checks = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, checks)');
+    data.jobs.jobs.push({ ...checks, id: 40, name: fenceName, completed_at: iso(845) });
+    data.jobs.total_count = data.jobs.jobs.length;
+    assert.equal(data.jobs.total_count, total);
+    return data;
+  };
+  const named = (data, name) => data.jobs.jobs.find(job => job.name === name);
+  const main = measure(fenced());
+  // The Windows fence runs 200-845 s, so it is the longest job here.
+  assert.deepEqual([main.credit, main.longestJobSeconds], ['applied', 645]);
+  assert.deepEqual(main.jobs.map(job => job.name).sort(), [
+    'authority fence (ubuntu-latest)', fenceName, ...linuxJobs, 'rust (windows-latest, build)', 'rust (windows-latest, checks)',
+    ...Array.from({ length: shards }, (_, i) => `rust (windows-latest, shard ${i + 1}/${shards})`), 'ui (ubuntu-latest)', 'ui (windows-latest)',
+    'verify (ubuntu-latest)', 'verify (windows-latest)',
+  ]);
+  const pull = fenced();
+  Object.assign(pull.run, { event: 'pull_request', head_repository: { id: 7 } });
+  assert.equal(measure(pull, pull.run, 'candidate', 7).credit, 'applied');
+
+  for (const { name } of main.jobs) {
+    for (const conclusion of ['failure', 'cancelled']) {
+      const broken = fenced();
+      named(broken, name).conclusion = conclusion;
+      assert.equal(measure(broken).credit, 'withheld:not-green', `${name} ${conclusion}`);
+    }
+    // No worker or gate can be missing, replaced or duplicated.
+    for (const replacement of ['ui (macos-latest)', name === fenceName ? 'ui (ubuntu-latest)' : fenceName]) {
+      const swapped = fenced();
+      named(swapped, name).name = replacement;
+      assertSplitInvalid(swapped, `${name} replaced by ${replacement}`);
+    }
+  }
+  const skipped = fenced();
+  named(skipped, fenceName).conclusion = 'skipped';
+  assertSplitInvalid(skipped, 'skipped Windows authority fence');
+  const mislabelled = fenced();
+  named(mislabelled, fenceName).labels = ['ubuntu-latest'];
+  assertSplitInvalid(mislabelled, 'Windows authority fence on another runner');
+  const early = fenced();
+  named(early, fenceName).completed_at = iso(851);
+  assertSplitInvalid(early, 'gates created before the Windows authority fence completed');
+  // The Windows fence cannot stand in for a missing Linux fence in the smaller layout.
+  const linuxMissing = fenced();
+  linuxMissing.jobs.jobs = linuxMissing.jobs.jobs.filter(job => job.name !== 'authority fence (ubuntu-latest)');
+  linuxMissing.jobs.total_count = total - 1;
+  assertSplitInvalid(linuxMissing, 'missing Linux authority fence');
 });
 
 test('the fenced layout adds the Linux authority fence as a worker every gate waits for', () => {

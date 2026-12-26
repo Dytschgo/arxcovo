@@ -26,8 +26,9 @@ $linuxTest = '\${{ needs.linux_test.result }}'
 $windowsBuild = '\${{ needs.windows_build.result }}'
 $windowsTest = '\${{ needs.windows_test.result }}'
 $authorityFence = '\${{ needs.authority_fence.result }}'
-if ($rust -ne 'success' -or $ui -ne 'success' -or $linuxBuild -ne 'success' -or $linuxTest -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success') {
-  Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui linux_build=$linuxBuild linux_test=$linuxTest windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence"
+$authorityFenceWindows = '\${{ needs.authority_fence_windows.result }}'
+if ($rust -ne 'success' -or $ui -ne 'success' -or $linuxBuild -ne 'success' -or $linuxTest -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success' -or $authorityFenceWindows -ne 'success') {
+  Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui linux_build=$linuxBuild linux_test=$linuxTest windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence authority_fence_windows=$authorityFenceWindows"
   exit 1
 }
 `;
@@ -154,7 +155,7 @@ function stepBlocks(text, id) {
   });
 }
 
-test('ci.yml runs exactly the sixteen Ubuntu and Windows jobs on every event, with no macOS leg', () => {
+test('ci.yml runs exactly the seventeen Ubuntu and Windows jobs on every event, with no macOS leg', () => {
   assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
   assert.deepEqual(ci.jobs.rust.strategy, { 'fail-fast': false, matrix: { os: ['ubuntu-latest'], include: [{ os: 'windows-latest' }] } });
   for (const id of ['ui', 'verify']) {
@@ -162,6 +163,7 @@ test('ci.yml runs exactly the sixteen Ubuntu and Windows jobs on every event, wi
   }
   assert.doesNotMatch(Object.values(ci.jobs).map(job => JSON.stringify([job['runs-on'], job.strategy, job.if])).join('\n'), /macos|fromJSON/i);
   assert.equal(ci.jobs.authority_fence.name, 'authority fence (ubuntu-latest)');
+  assert.equal(ci.jobs.authority_fence_windows.name, 'authority fence (windows-latest)');
   assert.equal(ci.jobs.linux_build.name, 'rust (ubuntu-latest, build)');
   assert.deepEqual(ci.jobs.linux_test.strategy.matrix.shard, [1, 2, 3]);
   assert.equal(ci.jobs.linux_test.name, 'rust (ubuntu-latest, shard ${{ matrix.shard }}/3)');
@@ -174,7 +176,7 @@ test('ci.yml runs exactly the sixteen Ubuntu and Windows jobs on every event, wi
   assert.equal(ci.jobs.rust.name, 'rust (${{ matrix.os }}, checks)');
   // Nothing in ci.yml may be non-blocking except the single hosted C14 step.
   assertHostedC14Quarantine(workflow);
-  assert.deepEqual(ci.jobs.verify.needs, ['rust', 'authority_fence', 'ui', 'linux_build', 'linux_test', 'windows_build', 'windows_test']);
+  assert.deepEqual(ci.jobs.verify.needs, ['rust', 'authority_fence', 'authority_fence_windows', 'ui', 'linux_build', 'linux_test', 'windows_build', 'windows_test']);
 });
 
 test('macOS runs advisory in its own workflow that only pushes to main trigger and no gate reads', () => {
@@ -234,7 +236,7 @@ test('the macOS jobs are exactly the steps of the ci.yml rust and ui jobs that r
 
 test('CI runs the independent workers in parallel and requires all Linux and Windows build and test jobs', () => {
   assert.deepEqual(workflow.split('\n').filter(line => /^\S/.test(line)), ['name: CI', 'on:', 'concurrency:', 'permissions:', 'jobs:']);
-  assert.deepEqual(Object.keys(jobs), ['rust', 'authority_fence', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'ui', 'verify']);
+  assert.deepEqual(Object.keys(jobs), ['rust', 'authority_fence', 'authority_fence_windows', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'ui', 'verify']);
   for (const id of ['rust', 'ui']) {
     const env = id === 'rust' ? "    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n" : '';
     const runner = id === 'rust'
@@ -246,7 +248,7 @@ test('CI runs the independent workers in parallel and requires all Linux and Win
     assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (${name})\n${workerMatrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
-  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, authority_fence, ui, linux_build, linux_test, windows_build, windows_test]\n    if: \${{ always() }}\n    permissions:\n      actions: read\n      contents: read\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}` + `      - name: Check out Windows nextest verifier
+  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, authority_fence, authority_fence_windows, ui, linux_build, linux_test, windows_build, windows_test]\n    if: \${{ always() }}\n    permissions:\n      actions: read\n      contents: read\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}` + `      - name: Check out Windows nextest verifier
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -444,10 +446,10 @@ test('hosted C14 quarantine cannot widen past that single step', () => {
   }
 });
 
-test('required gates reject incomplete Rust, UI, Linux build, Linux test, Windows build, Windows test and authority fence results', () => {
+test('required gates reject incomplete Rust, UI, Linux build, Linux test, Windows build, Windows test and both authority fence results', () => {
   const actualGate = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs.verify.steps[0].run;
   assert.equal(actualGate, gate);
-  const dependencies = ['rust', 'ui', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'authority_fence'];
+  const dependencies = ['rust', 'ui', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'authority_fence', 'authority_fence_windows'];
   const success = Object.fromEntries(dependencies.map(name => [name, 'success']));
   const statuses = [success, ...dependencies.flatMap(name =>
     ['failure', 'cancelled', 'abandoned', 'skipped', ''].map(status => ({ ...success, [name]: status })))];
@@ -496,6 +498,18 @@ test('required gates reject incomplete Rust, UI, Linux build, Linux test, Window
 });
 
 const authorityFenceDiscover = "python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py'";
+const authorityFenceCache = os => ({
+  name: `Cache ${os} Rust dependencies`,
+  if: `runner.os == '${os}' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))`,
+  uses: 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+  with: {
+    'shared-key': `${os.toLowerCase()}-deps-v1-\${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust`,
+    'env-vars': 'ImageOS ImageVersion',
+    'cache-bin': 'false',
+    'cache-workspace-crates': 'false',
+    'save-if': 'false',
+  },
+});
 const authorityFenceLinuxStep = {
   name: 'Test authority fence tooling and Linux compiler controls',
   shell: 'pwsh',
@@ -512,54 +526,86 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 `,
 };
 
+const authorityFenceWindowsStep = {
+  name: 'Test authority fence tooling and compiler controls',
+  shell: 'pwsh',
+  run: authorityFenceLinuxStep.run.replace('$env:TMPDIR = $env:TMP\n', ''),
+};
+
 function assertAuthorityFenceOnLinuxAndWindows(workflowText) {
   const doc = yaml.load(workflowText, { schema: yaml.CORE_SCHEMA });
   const runs = Object.entries(doc.jobs).flatMap(([id, job]) => (job.steps ?? [])
     .filter(step => typeof step.run === 'string' && step.run.includes('tools/ci/authority-fence -p'))
     .map(step => ({ id, step })));
-  assert.deepEqual(runs.map(({ id }) => id), ['rust', 'authority_fence']);
-  // Windows: the checks worker keeps its own step, which runs only on the Windows matrix entry.
-  const windows = runs[0].step;
-  assert.equal(windows.name, 'Test authority fence tooling and compiler controls');
-  assert.equal(windows.if, "runner.os == 'Windows'");
-  assert.ok(windows.run.split('\n').includes(authorityFenceDiscover));
-  assert.ok(doc.jobs.rust.strategy.matrix.include.some(entry => entry.os === 'windows-latest'));
-  // Linux: an unconditional worker on the pinned Ubuntu runner, so the x86_64 Linux probes execute.
+  assert.deepEqual(runs.map(({ id }) => id), ['authority_fence', 'authority_fence_windows']);
+  const setup = [
+    { uses: checkout.slice('uses: '.length) },
+    { uses: 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8', with: { toolchain: '1.95.0' } },
+  ];
+  // Windows: an unconditional worker that only reads the dependency cache of the
+  // Windows build job. Its debug setting is part of that cache's key.
+  const windows = doc.jobs.authority_fence_windows;
+  assert.deepEqual(Object.keys(windows), ['name', 'runs-on', 'timeout-minutes', 'env', 'steps']);
+  assert.equal(windows.name, 'authority fence (windows-latest)');
+  assert.equal(windows['runs-on'], 'windows-latest');
+  assert.equal(windows['timeout-minutes'], 20);
+  assert.deepEqual(windows.env, doc.jobs.windows_build.env);
+  assert.deepEqual(windows.steps, [...setup, authorityFenceCache('Windows'), authorityFenceWindowsStep]);
+  // Linux: the same against the Linux build job's cache, on the pinned Ubuntu
+  // runner, so the x86_64 Linux probes execute.
   const linux = doc.jobs.authority_fence;
-  assert.deepEqual(Object.keys(linux), ['name', 'runs-on', 'timeout-minutes', 'steps']);
+  assert.deepEqual(Object.keys(linux), ['name', 'runs-on', 'timeout-minutes', 'env', 'steps']);
   assert.equal(linux.name, 'authority fence (ubuntu-latest)');
   assert.equal(linux['runs-on'], RUST_UBUNTU_RUNNER);
   assert.equal(linux['timeout-minutes'], 20);
+  assert.deepEqual(linux.env, doc.jobs.linux_build.env);
   assert.deepEqual(linux.steps, [
-    { uses: checkout.slice('uses: '.length) },
-    { uses: 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8', with: { toolchain: '1.95.0' } },
+    ...setup,
+    authorityFenceCache('Linux'),
     authorityFenceLinuxStep,
   ]);
-  // Every required verify gate waits for the Linux fence and fails unless it succeeded.
+  // Every required verify gate waits for both fences and fails unless they succeeded.
   assert.ok(doc.jobs.verify.needs.includes('authority_fence'));
-  assert.match(doc.jobs.verify.steps[0].run, /-or \$authorityFence -ne 'success'\)/);
+  assert.ok(doc.jobs.verify.needs.includes('authority_fence_windows'));
+  assert.match(doc.jobs.verify.steps[0].run, /-or \$authorityFence -ne 'success' -or \$authorityFenceWindows -ne 'success'\)/);
 }
 
 test('authority fence unit tests and compiler probes run on Linux as well as Windows', () => {
   assertAuthorityFenceOnLinuxAndWindows(workflow);
-  const job = workflow.match(/^ {2}authority_fence:\n(?: {4}.*\n|\n)+/m)[0];
-  for (const [from, to] of [
-    [job, ''],
-    ['    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n', '    runs-on: windows-latest\n    timeout-minutes: 20\n'],
-    ['    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n', '    runs-on: macos-latest\n    timeout-minutes: 20\n'],
-    ['    timeout-minutes: 20\n    steps:\n', "    timeout-minutes: 20\n    if: ${{ false }}\n    steps:\n"],
-    ["      - name: Test authority fence tooling and Linux compiler controls\n        shell: pwsh\n",
-      "      - name: Test authority fence tooling and Linux compiler controls\n        if: runner.os == 'Windows'\n        shell: pwsh\n"],
-    [`          ${authorityFenceDiscover} -v\n`, `          ${authorityFenceDiscover.replace("'test_*.py'", "'test_check.py'")} -v\n`],
-    ['          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n  linux_build:', '          exit 0\n  linux_build:'],
-    ['    needs: [rust, authority_fence, ui, linux_build, linux_test, windows_build, windows_test]\n', '    needs: [rust, ui, linux_build, linux_test, windows_build, windows_test]\n'],
-    [" -or $authorityFence -ne 'success') {", ') {'],
-    ["      - name: Test authority fence tooling and compiler controls\n        if: runner.os == 'Windows'\n",
-      "      - name: Test authority fence tooling and compiler controls\n        if: runner.os == 'Linux'\n"],
+  const block = id => workflow.match(new RegExp(`^ {2}${id}:\\n(?: {4}.*\\n|\\n)+`, 'm'))[0];
+  const linux = block('authority_fence');
+  const windows = block('authority_fence_windows');
+  const mutate = (scope, from, to) => {
+    assert.equal(workflow.split(scope).length, 2, 'mutation scope must be unique');
+    assert.equal(scope.split(from).length, 2, `mutation anchor must be unique: ${from}`);
+    assert.throws(() => assertAuthorityFenceOnLinuxAndWindows(workflow.replace(scope, () => scope.replace(from, () => to))),
+      assert.AssertionError, to);
+  };
+  const exitCheck = '          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n';
+  const linuxStep = `      - name: ${authorityFenceLinuxStep.name}\n`;
+  const windowsStep = `      - name: ${authorityFenceWindowsStep.name}\n`;
+  for (const [scope, runner, other, step] of [
+    [linux, 'ubuntu-24.04', 'windows-latest', linuxStep],
+    [windows, 'windows-latest', 'ubuntu-24.04', windowsStep],
   ]) {
-    assert.equal(workflow.split(from).length, 2, `mutation anchor must be unique: ${from}`);
-    assert.throws(() => assertAuthorityFenceOnLinuxAndWindows(workflow.replace(from, to)), assert.AssertionError, to);
+    mutate(scope, scope, '');
+    mutate(scope, `    runs-on: ${runner}\n`, `    runs-on: ${other}\n`);
+    mutate(scope, `    runs-on: ${runner}\n`, '    runs-on: macos-latest\n');
+    mutate(scope, '    timeout-minutes: 20\n', '    timeout-minutes: 20\n    if: ${{ false }}\n');
+    mutate(scope, step, `${step}        if: runner.os == 'macOS'\n`);
+    mutate(scope, step, `${step}        continue-on-error: true\n`);
+    mutate(scope, `${authorityFenceDiscover} -v\n`, `${authorityFenceDiscover.replace("'test_*.py'", "'test_check.py'")} -v\n`);
+    mutate(scope, `${authorityFenceDiscover} -v\n${exitCheck}`, `${authorityFenceDiscover} -v\n          exit 0\n`);
+    mutate(scope, 'python -I -B scripts/check-bound-sqlite.py --check-loader-env\n', 'python -I -B scripts/check-bound-sqlite.py\n');
+    mutate(scope, ' && github.event.pull_request.head.repo.full_name == github.repository', '');
+    mutate(scope, "          save-if: 'false'\n", "          save-if: 'true'\n");
+    mutate(scope, "    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n", '');
   }
+  const verify = block('verify');
+  mutate(verify, '[rust, authority_fence, authority_fence_windows,', '[rust, authority_fence_windows,');
+  mutate(verify, '[rust, authority_fence, authority_fence_windows,', '[rust, authority_fence,');
+  mutate(verify, " -or $authorityFence -ne 'success'", '');
+  mutate(verify, " -or $authorityFenceWindows -ne 'success'", '');
 });
 
 test('the Linux Rust job runs the tracked Rust formatting check once and propagates its exit code', () => {
@@ -1145,19 +1191,6 @@ test('Rust retains every native, Python and package validation with exact comman
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
-    `name: Test authority fence tooling and compiler controls
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $env:TMP = Join-Path $env:RUNNER_TEMP 'arx-authority-fence'
-          $env:TEMP = $env:TMP
-          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
-          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
-          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
-          python -I -B scripts/check-bound-sqlite.py --check-loader-env
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Read-only macOS stock-directory observations
         if: runner.os == 'macOS'
@@ -1825,13 +1858,14 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
   const concurrency = workflow.match(/^concurrency:\n((?:[ \t]+[^\n]*\n)+)/m)?.[1];
   assert.equal(concurrency, "  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n");
   assert.equal((workflow.match(/^\s*concurrency:/gm) ?? []).length, 1);
-  for (const name of ['rust', 'authority_fence', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'ui', 'verify']) {
-    const timeout = name === 'rust' ? rustTimeout : name === 'authority_fence' ? '    timeout-minutes: 20'
+  for (const name of ['rust', 'authority_fence', 'authority_fence_windows', 'linux_build', 'linux_test', 'windows_build', 'windows_test', 'ui', 'verify']) {
+    const timeout = name === 'rust' ? rustTimeout : name.startsWith('authority_fence') ? '    timeout-minutes: 20'
       : name === 'linux_build' ? '    timeout-minutes: 15' : name.startsWith('windows_') ? '    timeout-minutes: 25' : '    timeout-minutes: 12';
     assert.deepEqual(jobs[name].match(/^ {4}timeout-minutes:.*$/gm), [timeout], name);
   }
   assert.deepEqual(workflow.match(/^.*\btimeout-minutes['"]?\s*:.*$/gm), [
     rustTimeout,
+    '    timeout-minutes: 20',
     '    timeout-minutes: 20',
     '    timeout-minutes: 15',
     '        timeout-minutes: 3',
@@ -1850,7 +1884,7 @@ test('CI disables dev debuginfo for Rust without overriding runtime profile defa
   assert.ok(jobs.rust.includes(`${rustTimeout}\n    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n    steps:\n`));
   const configured = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs;
   for (const [name, job] of Object.entries(configured)) {
-    assert.deepEqual(job.env, ['rust', 'linux_build', 'windows_build'].includes(name) ? { CARGO_PROFILE_DEV_DEBUG: '0' } : undefined);
+    assert.deepEqual(job.env, ['rust', 'authority_fence', 'authority_fence_windows', 'linux_build', 'windows_build'].includes(name) ? { CARGO_PROFILE_DEV_DEBUG: '0' } : undefined);
   }
   assert.deepEqual([...new Set(workflow.match(/\bCARGO_\w+/g))].sort(),
     ['CARGO_HOME', 'CARGO_PROFILE_DEV_DEBUG', 'CARGO_TARGET_DIR']);
