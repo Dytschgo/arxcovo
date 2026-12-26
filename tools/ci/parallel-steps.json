@@ -1,0 +1,69 @@
+{
+  "tasks": {
+    "session2-runner": {"name": "Check the Session 2 scoped root runner offline", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/session2_runner", "-p", "test_*.py"]},
+    "fence-test": {"name": "Check the QEMU DNS fence harness offline", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/fence-test", "-p", "test_*.py"]},
+    "shipping-trace": {"name": "Check the shipping credential observer offline", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/shipping_trace", "-p", "test_*.py"]},
+    "g3-observer-sockets": {"name": "Test the G3 observer receiver and mailbox relay", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/acceptance/g3_observer", "-v"], "env": {"ARX_OBSERVER_SOCKET_TEST": "1"}},
+    "unix-exec": {"name": "Pure Unix experiment guards (no provisioning)", "run": ["python", "-I", "-m", "unittest", "discover", "-s", "tools/unix-exec-validation", "-p", "test_*.py"]},
+    "cluster-quarantine": {"name": "Pin Windows cluster quarantine scope", "run": ["python", "-I", "-m", "unittest", "discover", "-s", "tools/ci", "-p", "test_windows_cluster_quarantine*.py"]},
+    "trace-guest-image": {"name": "Check the Linux trace guest image builder with offline fixtures", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_build_linux_trace_guest_image.py"], "temp": "runner"},
+    "guest-ps-quarantine": {"name": "Pin hosted guest PowerShell quarantine scope", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/ci", "-p", "test_guest_ps_quarantine.py"]},
+    "static-witness": {"name": "Check static acceptance observers with fake transports", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/acceptance", "-p", "test_static_witness.py"]},
+    "g3-fixture": {"name": "Check the open-minimal fixture responder without a guest", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/acceptance/g3_fixture", "-v"]},
+    "sentinel-paths": {"name": "Check Sentinel installed-path preflight with offline fixtures", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_sentinel_installed_paths.py"]},
+    "linux-release": {"name": "Check the Linux release build script with offline fixtures", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_build_linux_release.py"], "temp": "runner"},
+    "writer-manifest": {"name": "Check the Linux writer manifest renderer with offline fixtures", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_render_linux_writer_manifest.py"], "temp": "runner"},
+    "static-sqlite": {"name": "Check static SQLite staging and reporter offline", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/ci", "-p", "test_linux_static_sqlite.py"], "temp": "runner"},
+    "paused-trial-acl": {"name": "Test paused-trial ACL rollback on a scratch bundle", "pwsh": "./tools/acceptance/test-paused-trial-acl.ps1"},
+    "g3-launch": {"name": "Test click-only G3 launchers without elevation", "pwsh": "./scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:TEMP", "temp": "runner"},
+    "g3-observer": {"name": "Test the G3 observer receiver and mailbox relay", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/acceptance/g3_observer", "-v"]},
+    "m2-relay": {"name": "Test the M2 acceptance relay with synthetic clients", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/acceptance/m2", "-v"]},
+    "g3-stage": {"name": "Test isolated G3 staging guards without provisioning", "pwsh": "./scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:TEMP", "temp": "runner"},
+    "g2-evidence": {"name": "Test G2 evidence collection with fixtures", "pwsh": "./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:TEMP", "temp": "runner"},
+    "g2-owner-batch": {"name": "Test the G2 owner batch with fixtures", "pwsh": "./tools/acceptance/g2/test-owner-batch.ps1"},
+    "g2-mcp-probe": {"name": "Test the G2 MCP probe", "run": ["python", "-I", "-B", "-m", "unittest", "discover", "-s", "tools/acceptance/g2", "-p", "test_mcp_probe.py", "-v"]}
+  },
+  "groups": {
+    "rust-linux": [
+      "session2-runner",
+      "shipping-trace",
+      "fence-test",
+      "g3-observer-sockets",
+      "unix-exec",
+      "cluster-quarantine",
+      "trace-guest-image",
+      "guest-ps-quarantine",
+      "static-witness",
+      "g3-fixture",
+      "sentinel-paths",
+      "linux-release",
+      "writer-manifest",
+      "static-sqlite"
+    ],
+    "rust-windows": [
+      "fence-test",
+      "session2-runner",
+      "shipping-trace",
+      "unix-exec",
+      "cluster-quarantine",
+      "trace-guest-image",
+      "guest-ps-quarantine",
+      "static-witness",
+      "g3-fixture",
+      "sentinel-paths",
+      "linux-release",
+      "writer-manifest",
+      "static-sqlite",
+      "paused-trial-acl"
+    ],
+    "ui-windows": [
+      "g3-launch",
+      "g3-observer",
+      "m2-relay",
+      "g3-stage",
+      "g2-evidence",
+      "g2-owner-batch",
+      "g2-mcp-probe"
+    ]
+  }
+}

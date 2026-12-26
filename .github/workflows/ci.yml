@@ -61,16 +61,6 @@ jobs:
         if: runner.os == 'macOS'
         with:
           tool: cargo-nextest@0.9.151
-      - name: Pure Unix experiment guards (no provisioning)
-        run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'
-      - name: Check the shipping credential observer offline
-        run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'
-      - name: Check the QEMU DNS fence harness offline
-        if: runner.os != 'macOS'
-        run: python -I -B -m unittest discover -s tools/fence-test -p 'test_*.py'
-      - name: Check the Session 2 scoped root runner offline
-        if: runner.os != 'macOS'
-        run: python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py'
       - name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
         run: |
@@ -91,46 +81,15 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/ci -p 'test_observe_dns.py'
           python3 tools/ci/observe_dns.py
-      - name: Check static acceptance observers with fake transports
-        run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'
-      - name: Check the open-minimal fixture responder without a guest
-        run: python -I -B -m unittest discover -s tools/acceptance/g3_fixture -v
-      - name: Test the G3 observer receiver and mailbox relay
+      - name: Test the parallel step runner
+        if: runner.os != 'macOS'
+        run: python -I -B -m unittest discover -s tools/ci -p 'test_run_parallel_steps.py' -v
+      - name: Run the independent offline suites in parallel on Linux
         if: runner.os == 'Linux'
-        shell: pwsh
-        run: |
-          $env:ARX_OBSERVER_SOCKET_TEST = '1'
-          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Test paused-trial ACL rollback on a scratch bundle
+        run: python -I -B tools/ci/run-parallel-steps.py rust-linux
+      - name: Run the independent offline suites in parallel on Windows
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tools/acceptance/test-paused-trial-acl.ps1
-      - name: Pin Windows cluster quarantine scope
-        run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine*.py'
-      - name: Pin hosted guest PowerShell quarantine scope
-        run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'
-      - name: Check Sentinel installed-path preflight with offline fixtures
-        run: python -I -B -m unittest discover -s scripts -p 'test_sentinel_installed_paths.py'
-      - name: Check the Linux release build script with offline fixtures
-        env:
-          TMP: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
-        run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_release.py'
-      - name: Check the Linux writer manifest renderer with offline fixtures
-        env:
-          TMP: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
-        run: python -I -B -m unittest discover -s scripts -p 'test_render_linux_writer_manifest.py'
-      - name: Check the Linux trace guest image builder with offline fixtures
-        env:
-          TMP: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
-        run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_trace_guest_image.py'
-      - name: Check static SQLite staging and reporter offline
-        env:
-          TMP: ${{ runner.temp }}
-        run: python -I -B -m unittest discover -s tools/ci -p 'test_linux_static_sqlite.py'
+        run: python -I -B tools/ci/run-parallel-steps.py rust-windows
       - name: Check the Proof 3 entry verifier offline
         env:
           TMP: ${{ runner.temp }}
@@ -809,30 +768,9 @@ jobs:
           Write-Host "Selected OpenSSL for G3 observer tests: $selected ($version)"
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$selected"
           exit 0
-      - name: Test the G3 observer receiver and mailbox relay
+      - name: Run the Windows acceptance suites in parallel
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Test the M2 acceptance relay with synthetic clients
-        if: runner.os == 'Windows'
-        run: python -I -B -m unittest discover -s tools/acceptance/m2 -v
-      - name: Test G2 evidence collection with fixtures
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:RUNNER_TEMP
-          ./tools/acceptance/g2/test-owner-batch.ps1
-          python -I -B -m unittest discover -s tools/acceptance/g2 -p 'test_mcp_probe.py' -v
-      - name: Test isolated G3 staging guards without provisioning
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:RUNNER_TEMP
-      - name: Test click-only G3 launchers without elevation
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:RUNNER_TEMP
+        run: python -I -B tools/ci/run-parallel-steps.py ui-windows
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
