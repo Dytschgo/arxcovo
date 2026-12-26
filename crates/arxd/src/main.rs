@@ -77,6 +77,10 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "client-config") {
         std::process::exit(arxd::service::owner_cli::main(&args));
     }
+    // The build scheduler (ADR 0106) is a client of already running daemons.
+    if args.first().is_some_and(|arg| arg == "ci") {
+        std::process::exit(arxd::ci::main(&args[1..]));
+    }
     if args.first().is_some_and(|arg| arg == "mcp-stdio")
         && (args.len() != 3 || args[1] != "--client-config")
     {

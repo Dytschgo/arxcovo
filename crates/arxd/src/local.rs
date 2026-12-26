@@ -1098,6 +1098,15 @@ async fn serve_inventory(
 ///
 /// Returns an error when the peer connect, identity check, or frame bridge fails.
 pub async fn bridge(config: LoadedClient) -> Result<()> {
+    bridge_with(config, tokio::io::stdin(), tokio::io::stdout()).await
+}
+/// The same authenticated bridge for a client inside this process (`arxd ci`).
+/// It ends when `input` does.
+pub(crate) async fn bridge_with(
+    config: LoadedClient,
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(profile) = config.delegated {
         let stream = tokio::time::timeout(
@@ -1107,15 +1116,9 @@ pub async fn bridge(config: LoadedClient) -> Result<()> {
         .await
         .context("peer-connect-timeout")?
         .context("peer-connect-or-identity")?;
-        return bridge_connected(
-            stream,
-            config.ordinary,
-            tokio::io::stdin(),
-            tokio::io::stdout(),
-        )
-        .await;
+        return bridge_connected(stream, config.ordinary, input, output).await;
     }
-    bridge_io(config.ordinary, tokio::io::stdin(), tokio::io::stdout()).await
+    bridge_io(config.ordinary, input, output).await
 }
 /// The stdio bridge over any byte streams; tests drive it with in-memory pipes.
 async fn bridge_io<I: AsyncRead + Unpin, O: AsyncWrite + Unpin>(
