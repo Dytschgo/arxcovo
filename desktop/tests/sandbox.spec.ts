@@ -34,6 +34,8 @@ test('desktop serves the UI from app://arxcovo with isolation, CSP and locked na
     await page.getByLabel('Password').fill('anything');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page.getByRole('alert')).toHaveText(offlineMessage);
+    // The remote desktop menu is opt-in (remote-desktop.spec.ts).
+    expect(await app.evaluate(({ Menu }) => Menu.getApplicationMenu()?.items.some(item => item.label === 'Remote desktop'))).toBe(false);
     const initialUrl = page.url();
     expect(initialUrl).toBe('app://arxcovo/index.html');
 

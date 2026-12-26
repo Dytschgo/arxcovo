@@ -1,9 +1,6 @@
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test';
-import { spawn } from 'node:child_process';
-import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
-import { electronEnv } from './launch-env';
-import { platform } from 'node:process';
+import { electronEnv, launchRefused } from './launch-env';
 import { startDashboard, startStranger, startUntrusted } from './dashboard-fixture';
 
 // The desktop shell pointed at one dashboard with --dashboard-origin, in real
@@ -18,20 +15,6 @@ const privateProfile = () => `--user-data-dir=${test.info().outputPath('profile'
 const launch = (origin: string, ...args: string[]) => electron.launch({
   args: [privateProfile(), MAIN, `--dashboard-origin=${origin}`, ...args], env: launchEnv,
 });
-
-/** Starts the app expecting it to refuse; resolves with its exit code and stderr. */
-function launchRefused(args: string[]): Promise<{ code: number | null; stderr: string }> {
-  const executable = createRequire(resolve('package.json'))('electron') as string;
-  // Playwright's launcher adds the same Linux flag; CI has no SUID sandbox helper.
-  const flags = platform === 'linux' ? ['--no-sandbox'] : [];
-  return new Promise((done, fail) => {
-    const child = spawn(executable, [...flags, privateProfile(), MAIN, ...args], { env: launchEnv, stdio: ['ignore', 'ignore', 'pipe'], timeout: 20_000 });
-    let stderr = '';
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.once('error', fail);
-    child.once('close', code => done({ code, stderr }));
-  });
-}
 
 /** Replaces the native error dialog; `answer` presses "Try again" on the oldest one. */
 async function captureDialogs(app: ElectronApplication) {
@@ -295,7 +278,7 @@ test('an unacceptable selection stops the app before any request', async () => {
       [[valid, valid], 'exactly once'],
       [[valid, '--ignore-certificate-errors'], 'cannot be combined with --ignore-certificate-errors'],
     ] as const) {
-      const { code, stderr } = await launchRefused([...args]);
+      const { code, stderr } = await launchRefused([privateProfile(), MAIN, ...args]);
       expect(code, stderr).toBe(1);
       expect(stderr).toContain('Arxcovo cannot start: --dashboard-origin');
       expect(stderr).toContain(reason);
