@@ -33,7 +33,7 @@ pub(crate) use tools::Tools;
 
 use anyhow::{Context, Result};
 use arx_guest::simple::{STDERR_PORT, STDOUT_PORT};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 /// The command-line half of the switch.
 pub const FLAG: &str = "--simple-vm-mode";
@@ -89,12 +89,11 @@ impl Caps {
     fn valid(self) -> bool {
         (Self::MIN.vcpus..=Self::MAX.vcpus).contains(&self.vcpus)
             && (Self::MIN.memory_mib..=Self::MAX.memory_mib).contains(&self.memory_mib)
-            && (Self::MIN.lifetime_seconds..=Self::MAX.lifetime_seconds)
-                .contains(&self.lifetime_seconds)
+            && Self::valid_lifetime(self.lifetime_seconds)
     }
 
-    fn lifetime(self) -> Duration {
-        Duration::from_secs(self.lifetime_seconds.into())
+    fn valid_lifetime(seconds: u32) -> bool {
+        (Self::MIN.lifetime_seconds..=Self::MAX.lifetime_seconds).contains(&seconds)
     }
 }
 

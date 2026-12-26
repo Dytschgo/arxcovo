@@ -383,3 +383,22 @@ changes.
   that ignores the button while a script runs is switched off after 20 seconds.
 - **Beside a throwaway VM.** What each VM has already taken is QEMU's working set
   and the disk file's allocated size.
+
+## Amendment, 2026-12-26: a longer lifetime for a throwaway VM
+
+One more tool, `simple_vm_extend`, takes a throwaway VM's `vm_id` and
+`lifetime_seconds`. The default of 1 hour, the limit of 4 hours and the
+configuration are unchanged.
+
+- **A total, not an addition.** `lifetime_seconds` counts from the VM's creation.
+  So a repeated call changes nothing, and no number of calls gets a VM past 4
+  hours. A smaller total than the present one is refused.
+- **Two clocks.** The wall clock and the monotonic clock both count from the
+  creation, and whichever ends first ends the VM. `simple_vm_status` shows the
+  present total and the smaller of the two remainders.
+- **Never back from the end.** An extension, the expiry and a deletion take the
+  same lock. A VM that has expired, is stopping or is gone is refused, even if
+  its thread has not noticed yet or a clock is set back afterwards.
+- **Nothing in the VM notices.** Its ID, its files, and a running command or
+  transfer stay as they are. A command keeps its own limit.
+- **Not for the static VM,** which has no lifetime. The strict path is unchanged.

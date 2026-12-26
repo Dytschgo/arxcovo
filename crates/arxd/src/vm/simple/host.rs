@@ -86,13 +86,40 @@ pub(super) enum State {
     Stopped(String),
 }
 
+/// How long a throwaway VM may live, counted from its creation. It ends when
+/// either clock says so: a suspended host, or one whose clock was set back,
+/// still expires.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Lease {
+    pub lifetime_seconds: u32,
+    pub wall: SystemTime,
+    pub monotonic: Instant,
+}
+
+impl Lease {
+    fn new(lifetime_seconds: u32) -> Self {
+        let lifetime = Duration::from_secs(lifetime_seconds.into());
+        Self {
+            lifetime_seconds,
+            wall: SystemTime::now() + lifetime,
+            monotonic: Instant::now() + lifetime,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.wall
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .min(self.monotonic.saturating_duration_since(Instant::now()))
+    }
+}
+
 struct Vm {
     id: Id,
+    /// As it was created; its [`Lease`] can be extended since.
     caps: Caps,
     /// What its disk is based on.
     image: Arc<Image>,
-    /// `None` for the static VM, which is kept.
-    expires: Option<SystemTime>,
     /// The size of its disk as the guest sees it.
     disk_bytes: u64,
     /// How much of its memory the machine has really taken so far.
@@ -108,6 +135,9 @@ struct Vm {
 
 struct Progress {
     state: State,
+    /// `None` for the static VM, which is kept. Under the same lock as `stop`,
+    /// so an extension comes either before the VM's end or too late.
+    lease: Option<Lease>,
     /// Set once: why the owning thread must stop the machine.
     stop: Option<String>,
     /// Console tail of a machine that ended on its own.
@@ -116,9 +146,24 @@ struct Progress {
     transferring: bool,
 }
 
+impl Progress {
+    /// The first reason stays, and is returned.
+    fn stop(&mut self, reason: &str) -> &str {
+        self.stop.get_or_insert_with(|| reason.to_owned())
+    }
+
+    /// For good, even if a clock is set back afterwards.
+    fn expire(&mut self) {
+        if self.lease.is_some_and(|lease| lease.remaining().is_zero()) {
+            self.stop("lifetime limit reached");
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Status {
     pub id: Id,
+    /// With the lifetime as it is now.
     pub caps: Caps,
     /// `None` for the default image.
     pub image: Option<String>,
@@ -379,8 +424,8 @@ impl Host {
         admit(caps, without(host, self.claim(slot.fixed.as_deref())))?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| Refused("no randomness for an ID".into()))?;
-        let expires = SystemTime::now() + caps.lifetime();
-        let vm = Vm::new(id, caps, image, Some(expires), DISK_BYTES, State::Starting);
+        let lease = Lease::new(caps.lifetime_seconds);
+        let vm = Vm::new(id, caps, image, Some(lease), DISK_BYTES, State::Starting);
         self.launch(&vm)?;
         let status = vm.status();
         slot.vm = Some(vm);
@@ -662,12 +707,7 @@ impl Host {
             {
                 vm.stop(&format!("cannot carry its forwards: {error}"));
             }
-            // Wall clock and monotonic time: a suspended host still expires.
-            if let Some(expires) = vm.expires
-                && (SystemTime::now() >= expires || started.elapsed() >= vm.caps.lifetime())
-            {
-                vm.stop("lifetime limit reached");
-            }
+            lock(&vm.state).expire();
             std::thread::sleep(TICK);
         }
     }
@@ -687,6 +727,22 @@ impl Host {
         let vm = lock(&self.slot).vm.clone()?;
         vm.wait(wait, |state| *state != State::Starting);
         Some(vm.status())
+    }
+
+    /// Let the throwaway VM live for `lifetime_seconds` in all, counted from its
+    /// creation. The machine and what runs in it do not notice.
+    pub fn extend(&self, id: Id, lifetime_seconds: u32) -> Result<Status, Refused> {
+        if !Caps::valid_lifetime(lifetime_seconds) {
+            return Err("lifetime_seconds is outside the limits".into());
+        }
+        self.current(id)?.extend(lifetime_seconds)
+    }
+
+    /// Change the lease of the current throwaway VM, as if time had passed.
+    #[cfg(test)]
+    pub fn edit_lease(&self, edit: impl FnOnce(&mut Lease)) {
+        let vm = lock(&self.slot).vm.clone().unwrap();
+        edit(lock(&vm.state).lease.as_mut().unwrap());
     }
 
     /// Start `command` and wait up to `wait` for its end. It keeps running
@@ -877,7 +933,7 @@ impl Vm {
         id: Id,
         caps: Caps,
         image: &Arc<Image>,
-        expires: Option<SystemTime>,
+        lease: Option<Lease>,
         disk_bytes: u64,
         state: State,
     ) -> Arc<Self> {
@@ -885,13 +941,13 @@ impl Vm {
             id,
             caps,
             image: image.clone(),
-            expires,
             disk_bytes,
             resident: AtomicU64::new(0),
             guest: Mutex::default(),
             run: Mutex::default(),
             state: Mutex::new(Progress {
                 state,
+                lease,
                 stop: None,
                 log: None,
                 transferring: false,
@@ -920,7 +976,7 @@ impl Vm {
     }
 
     fn is_static(&self) -> bool {
-        self.expires.is_none()
+        self.caps.kept
     }
 
     /// For arxd's terminal.
@@ -954,10 +1010,37 @@ impl Vm {
 
     /// The first reason stays, and is returned.
     fn stop(&self, reason: &str) -> String {
-        lock(&self.state)
-            .stop
-            .get_or_insert_with(|| reason.to_owned())
-            .clone()
+        lock(&self.state).stop(reason).to_owned()
+    }
+
+    /// Never shortens the lease, and never brings back a VM that has expired or
+    /// has been asked to stop, whether or not its thread has noticed yet.
+    fn extend(&self, lifetime_seconds: u32) -> Result<Status, Refused> {
+        let mut progress = lock(&self.state);
+        if progress.lease.is_none() {
+            return Err("the static VM has no lifetime to extend".into());
+        }
+        if !matches!(progress.state, State::Starting | State::Running) {
+            let state = progress.state.name();
+            return Err(Refused(format!("the VM is not running ({state})")));
+        }
+        progress.expire();
+        if let Some(reason) = &progress.stop {
+            return Err(Refused(format!("the VM is being removed: {reason}")));
+        }
+        if let Some(lease) = &mut progress.lease {
+            let present = lease.lifetime_seconds;
+            let Some(more) = lifetime_seconds.checked_sub(present) else {
+                return Err(Refused(format!(
+                    "the VM's lifetime is {present} seconds already and cannot be shortened"
+                )));
+            };
+            let more = Duration::from_secs(more.into());
+            lease.lifetime_seconds = lifetime_seconds;
+            lease.wall += more;
+            lease.monotonic += more;
+        }
+        Ok(self.describe(&progress))
     }
 
     /// The connection, from the one command or transfer that may use it.
@@ -1077,15 +1160,22 @@ impl Vm {
     }
 
     fn status(&self) -> Status {
-        let progress = lock(&self.state);
+        self.describe(&lock(&self.state))
+    }
+
+    fn describe(&self, progress: &Progress) -> Status {
+        let mut caps = self.caps;
+        if let Some(lease) = &progress.lease {
+            caps.lifetime_seconds = lease.lifetime_seconds;
+        }
         Status {
             id: self.id,
-            caps: self.caps,
+            caps,
             image: self.image.name.clone(),
             state: progress.state.clone(),
-            expires_in: self
-                .expires
-                .and_then(|expires| expires.duration_since(SystemTime::now()).ok())
+            expires_in: progress
+                .lease
+                .map(|lease| lease.remaining())
                 .unwrap_or_default(),
             log: progress.log.clone(),
         }

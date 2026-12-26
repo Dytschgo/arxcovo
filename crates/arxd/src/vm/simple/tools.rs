@@ -1,4 +1,4 @@
-//! The ten MCP tools of simple mode. Their names are their own, so the strict
+//! The eleven MCP tools of simple mode. Their names are their own, so the strict
 //! path's tools, delete fence and catalogue are not involved. None of them can
 //! delete the static VM or change its configuration.
 use super::{
@@ -30,6 +30,7 @@ use std::{sync::Arc, time::Duration};
 
 pub(super) const CREATE: &str = "simple_vm_create";
 pub(super) const STATUS: &str = "simple_vm_status";
+pub(super) const EXTEND: &str = "simple_vm_extend";
 pub(super) const RUN: &str = "simple_vm_run";
 pub(super) const RUN_STATUS: &str = "simple_vm_run_status";
 pub(super) const COPY_IN: &str = "simple_vm_copy_in";
@@ -39,9 +40,10 @@ pub(super) const STATIC_STATUS: &str = "simple_vm_static_status";
 pub(super) const STATIC_START: &str = "simple_vm_static_start";
 pub(super) const STATIC_STOP: &str = "simple_vm_static_stop";
 #[cfg(test)]
-pub(super) const NAMES: [&str; 10] = [
+pub(super) const NAMES: [&str; 11] = [
     CREATE,
     STATUS,
+    EXTEND,
     RUN,
     RUN_STATUS,
     COPY_IN,
@@ -100,6 +102,13 @@ impl Wait {
     fn duration(&self) -> Duration {
         Duration::from_secs(self.wait_seconds.min(MAX_WAIT))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Extend {
+    vm_id: String,
+    lifetime_seconds: u32,
 }
 
 #[derive(Deserialize)]
@@ -201,7 +210,7 @@ fn schema() -> Vec<Tool> {
     let mut tools = vec![
         tool(
             CREATE,
-            "Create one throwaway VM on this machine, with Ubuntu 24.04 unless image names another system. It has no network, unless internet is true. Returns at once; use simple_vm_status with wait_seconds until its state is running. It is removed when its lifetime ends.",
+            "Create one throwaway VM on this machine, with Ubuntu 24.04 unless image names another system. It has no network, unless internet is true. Returns at once; use simple_vm_status with wait_seconds until its state is running. It is removed when its lifetime ends, which simple_vm_extend can put off.",
             &json!({
                 "vcpus":{"type":"integer","minimum":Caps::MIN.vcpus,"maximum":Caps::MAX.vcpus,"default":Caps::DEFAULT.vcpus},
                 "memory_mib":{"type":"integer","minimum":Caps::MIN.memory_mib,"maximum":Caps::MAX.memory_mib,"default":Caps::DEFAULT.memory_mib},
@@ -216,6 +225,15 @@ fn schema() -> Vec<Tool> {
             "Show the current throwaway VM, or how the last one ended, and the names of the images that the owner has configured, if any",
             &json!({"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long while the VM is starting"}}),
             &[],
+        ),
+        tool(
+            EXTEND,
+            "Let the throwaway VM live longer, without a restart: its files and whatever runs in it stay. lifetime_seconds is the new total since the VM was created, not an addition, so repeating a call changes nothing. simple_vm_status shows the present total. It cannot be shortened, and a VM that is ending or has ended is refused, as is the static VM, which has no lifetime.",
+            &json!({
+                "vm_id":id,
+                "lifetime_seconds":{"type":"integer","minimum":Caps::MIN.lifetime_seconds,"maximum":Caps::MAX.lifetime_seconds,"description":"Total lifetime since the VM was created, at least the present one"},
+            }),
+            &["vm_id", "lifetime_seconds"],
         ),
         tool(
             RUN,
@@ -324,7 +342,10 @@ fn status_value(status: &Status) -> Value {
                 value["console"] = fit(log, STREAM_BUDGET).0.into();
             }
         }
-        _ => value["expires_in_seconds"] = status.expires_in.as_secs().into(),
+        _ => {
+            value["lifetime_seconds"] = status.caps.lifetime_seconds.into();
+            value["expires_in_seconds"] = status.expires_in.as_secs().into();
+        }
     }
     value
 }
@@ -449,6 +470,11 @@ pub(super) fn call(
                 value["images"] = images.into();
             }
             Ok(value)
+        }
+        EXTEND => {
+            let args: Extend = parse(arguments)?;
+            host.extend(vm_id(&args.vm_id)?, args.lifetime_seconds)
+                .map(|status| status_value(&status))
         }
         RUN => {
             let args: Run = parse(arguments)?;
