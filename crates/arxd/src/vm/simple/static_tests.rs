@@ -190,7 +190,7 @@ fn every_boot_of_the_static_vm_renews_the_agent_and_its_unit() {
         "      SuccessAction=poweroff\n",
         "      FailureAction=poweroff\n",
         // Whatever renews the agent comes first, but need not succeed.
-        "      After=systemd-udevd.service cloud-init.service\n",
+        "      After=systemd-udevd.service cloud-init.service cloud-init-network.service\n",
         // Less than the host waits.
         "      [Manager]\n      DefaultTimeoutStopSec=15\n",
         "      EOF\n",
@@ -351,10 +351,11 @@ fn a_boot_that_cannot_write_leaves_the_files_of_the_last_one() {
 #[cfg(unix)]
 mod linux {
     use super::super::{
-        Caps,
+        Caps, IMAGE_SHA256,
         dir::Dir,
         home::Home,
         host::{Claim, GIB, Host, State, admit, without},
+        image_tests::{pin, qcow2, take},
         launcher,
         scratch::{DISK, RECORD, SOCKETS},
         tests::{Setup, call, names, os, plenty, real, with_fake_qemu, write},
@@ -548,12 +549,95 @@ mod linux {
         unchanged(&setup);
     }
 
+    fn image_in_record(setup: &Setup) -> Value {
+        let record = fs::read(home(setup).join(RECORD)).unwrap();
+        serde_json::from_slice::<Value>(&record).unwrap()["image_sha256"].clone()
+    }
+
+    #[test]
+    fn a_static_vm_stays_with_the_image_its_disk_was_made_from() {
+        let mut setup = setup(&json!({"image": "t3os"}));
+        let first = pin(&mut setup, "t3os", &qcow2(20 * GIB));
+        let (host, vm) = started(&setup);
+        assert_eq!(status(&host, 0)["image"], "t3os");
+        assert_eq!(image_in_record(&setup), json!(first));
+        host.shutdown().unwrap();
+        drop(host);
+        let disk = fs::read(home(&setup).join(DISK)).unwrap();
+
+        // Another release of the image, another image, and the default one.
+        let refused = |setup: &Setup| {
+            let host = open(setup, |_| Ok(plenty()));
+            host.auto_start();
+            let now = status(&host, 0);
+            assert_eq!(
+                (&now["state"], &now["vm_id"]),
+                (&json!("stopped"), &json!(vm))
+            );
+            let reason = "the static VM's disk belongs to another image or another release of it";
+            assert_eq!(now["reason"], format!("not started: {reason}"));
+            let error = call(&host, tools::STATIC_START, &json!({})).unwrap_err();
+            assert_eq!(error, reason);
+            host.shutdown().unwrap();
+            assert_eq!(image_in_record(setup), json!(first));
+            assert!(fs::read(home(setup).join(DISK)).unwrap() == disk);
+        };
+        let second = pin(&mut setup, "t3os", &qcow2(10 * GIB));
+        assert_ne!(first, second);
+        refused(&setup);
+        pin(&mut setup, "t3os", &qcow2(20 * GIB));
+        pin(&mut setup, "other", &qcow2(10 * GIB));
+        setup.value["simple_vm_mode"]["static_vm"]["image"] = "other".into();
+        refused(&setup);
+        setup.value["simple_vm_mode"]["static_vm"]["image"] = Value::Null;
+        refused(&setup);
+
+        // Only the digest counts, and the VM is the same one again.
+        setup.value["simple_vm_mode"]["static_vm"]["image"] = "renamed".into();
+        pin(&mut setup, "renamed", &qcow2(20 * GIB));
+        let (host, id) = started(&setup);
+        assert_eq!(
+            (id, &status(&host, 0)["image"]),
+            (vm.clone(), &json!("renamed"))
+        );
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_static_vm_has_room_for_its_whole_image() {
+        let mut setup = setup(&json!({"image": "t3os", "auto_start": false}));
+        let small = pin(&mut setup, "t3os", &qcow2(20 * GIB));
+        drop(open(&setup, |_| Ok(plenty())));
+        assert_eq!(image_in_record(&setup), json!(small));
+        // Without a disk the owner can still choose another image.
+        let big = pin(&mut setup, "t3os", &qcow2(64 * GIB));
+        let refused = take(&setup).err().unwrap();
+        assert!(
+            refused.contains("image t3os needs a disk of 64 GiB, and this VM's has 20 GiB"),
+            "{refused}"
+        );
+        assert_eq!(names(&home(&setup)), [RECORD]);
+        setup.value["simple_vm_mode"]["static_vm"]["disk_gib"] = 64.into();
+        let host = open(&setup, |_| Ok(plenty()));
+        let start = json!({"wait_seconds": 30});
+        let running = call(&host, tools::STATIC_START, &start).unwrap();
+        assert_eq!(
+            (&running["state"], &running["disk_gib"]),
+            (&json!("running"), &json!(64))
+        );
+        assert_eq!(image_in_record(&setup), json!(big));
+        // Too large for a throwaway VM, which has a smaller disk.
+        let refused = call(&host, tools::CREATE, &json!({"image": "t3os"})).unwrap_err();
+        assert!(refused.contains("needs a disk of 64 GiB"), "{refused}");
+        host.shutdown().unwrap();
+    }
+
     #[test]
     fn a_directory_that_is_not_as_it_was_made_is_left_alone() {
         let state = tempfile::tempdir().unwrap();
         os::private(state.path());
         let state = real(state.path());
-        let open = || Home::open(&Dir::open(&state)?, &state, "apps");
+        let open = || Home::open(&Dir::open(&state)?, &state, "apps", IMAGE_SHA256);
         let prepare = || open()?.prepare(b"seed", b"vars", 20 * GIB);
         let dir = prepare().unwrap();
         let record = fs::read_to_string(dir.join(RECORD)).unwrap();
@@ -849,7 +933,7 @@ mod linux {
                 ingress,
                 ..Caps::MAX
             };
-            launcher::arguments(&settings, caps, Path::new("static/apps"))
+            launcher::arguments(&settings, &settings.image, caps, Path::new("static/apps"))
                 .unwrap()
                 .into_iter()
                 .map(|arg| arg.into_string().unwrap())

@@ -37,7 +37,12 @@ type Ports = [String; 3];
 
 /// Every host path travels inside JSON, so none can add a QEMU option. The
 /// writable files are named relative to the VM's own directory.
-pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<Vec<OsString>> {
+pub(super) fn arguments(
+    settings: &Settings,
+    image: &Path,
+    caps: Caps,
+    dir: &Path,
+) -> Result<Vec<OsString>> {
     let text = |path: &Path| {
         path.to_str()
             .map(str::to_owned)
@@ -81,7 +86,7 @@ pub(super) fn arguments(settings: &Settings, caps: Caps, dir: &Path) -> Result<V
             file(text(&settings.firmware_code)?, true),
         ),
         node("vars", "raw", false, file(VARS.into(), false)),
-        node("base", "qcow2", true, file(text(&settings.image)?, true)),
+        node("base", "qcow2", true, file(text(image)?, true)),
         disk,
         node("seed", "raw", true, file(SEED.into(), true)),
     ] {

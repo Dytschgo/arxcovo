@@ -3,7 +3,6 @@
 //! removes only leftover sockets and its own unfinished copies, and no other
 //! module gets its handle.
 use super::{
-    IMAGE_SHA256,
     dir::{Dir, Fault, Kind},
     scratch::{CREATOR, DISK, RECORD, SEED, VARS, empty_overlay, materialized, parse_id},
 };
@@ -35,7 +34,8 @@ pub(super) struct Home {
     dir: Dir,
     path: PathBuf,
     id: Id,
-    image: String,
+    /// Whether the disk, if there is one, belongs to the configured image.
+    same_image: bool,
 }
 
 fn enter(parent: &Dir, name: &str) -> Result<Dir> {
@@ -75,8 +75,9 @@ fn place(dir: &Dir, name: &str, bytes: &[u8], replace: bool) -> Result<()> {
 }
 
 impl Home {
-    /// The directory of `name`, a checked plain name, made on first use.
-    pub fn open(state: &Dir, state_dir: &Path, name: &str) -> Result<Self> {
+    /// The directory of `name`, a checked plain name, made on first use, for a
+    /// disk on the image of that digest.
+    pub fn open(state: &Dir, state_dir: &Path, name: &str, image_sha256: &str) -> Result<Self> {
         let dir = enter(&enter(state, ROOT)?, name)?;
         if missing(&dir, RECORD)? {
             ensure!(
@@ -85,24 +86,30 @@ impl Home {
             );
             let mut id = [0; 16];
             getrandom::fill(&mut id).map_err(|_| anyhow::anyhow!("no randomness for an ID"))?;
-            let record = serde_json::to_vec(&Record {
+            let record = Record {
                 created_by: CREATOR.into(),
                 kind: KIND.into(),
                 name: name.into(),
                 id: hex::encode(id),
-                image_sha256: IMAGE_SHA256.into(),
-            })?;
-            place(&dir, RECORD, &record, false)?;
+                image_sha256: image_sha256.into(),
+            };
+            place(&dir, RECORD, &serde_json::to_vec(&record)?, false)?;
         }
         let mut text = String::new();
         dir.read(RECORD)?.take(4096).read_to_string(&mut text)?;
-        let record: Record =
+        let mut record: Record =
             serde_json::from_str(&text).context("the static VM's record is invalid")?;
         let id = parse_id(&record.id)
             .filter(|_| record.created_by == CREATOR && record.kind == KIND && record.name == name);
+        let id = id.context("the static VM's record does not match its directory")?;
+        // Until there is a disk, the owner can still choose another image.
+        if record.image_sha256 != image_sha256 && missing(&dir, DISK)? {
+            record.image_sha256 = image_sha256.into();
+            place(&dir, RECORD, &serde_json::to_vec(&record)?, true)?;
+        }
         Ok(Self {
-            id: id.context("the static VM's record does not match its directory")?,
-            image: record.image_sha256,
+            id,
+            same_image: record.image_sha256 == image_sha256,
             path: state_dir.join(ROOT).join(name),
             dir,
         })
@@ -148,14 +155,21 @@ impl Home {
         }
     }
 
+    /// A disk holds only the differences from its image, so it is of no use on
+    /// any other.
+    pub fn require_same_image(&self) -> Result<()> {
+        ensure!(
+            self.same_image,
+            "the static VM's disk belongs to another image or another release of it"
+        );
+        Ok(())
+    }
+
     /// Get ready for the next start and return the directory. The disk and the
     /// firmware's variables are made only if there are none; the seed is not
     /// the VM's data and always new. Call it only while no machine runs.
     pub fn prepare(&self, seed: &[u8], vars: &[u8], disk_bytes: u64) -> Result<PathBuf> {
-        ensure!(
-            self.image == IMAGE_SHA256,
-            "the static VM's disk belongs to another release of the Ubuntu image"
-        );
+        self.require_same_image()?;
         self.clear_sockets()?;
         place(&self.dir, SEED, seed, true)?;
         if missing(&self.dir, VARS)? {

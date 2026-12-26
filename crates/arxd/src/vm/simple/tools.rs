@@ -75,6 +75,8 @@ struct Create {
     lifetime_seconds: u32,
     #[serde(default)]
     internet: bool,
+    #[serde(default)]
+    image: Option<String>,
 }
 
 fn default_vcpus() -> u32 {
@@ -199,18 +201,19 @@ fn schema() -> Vec<Tool> {
     let mut tools = vec![
         tool(
             CREATE,
-            "Create one throwaway Ubuntu 24.04 VM on this machine. It has no network, unless internet is true. Returns at once; use simple_vm_status with wait_seconds until its state is running. It is removed when its lifetime ends.",
+            "Create one throwaway VM on this machine, with Ubuntu 24.04 unless image names another system. It has no network, unless internet is true. Returns at once; use simple_vm_status with wait_seconds until its state is running. It is removed when its lifetime ends.",
             &json!({
                 "vcpus":{"type":"integer","minimum":Caps::MIN.vcpus,"maximum":Caps::MAX.vcpus,"default":Caps::DEFAULT.vcpus},
                 "memory_mib":{"type":"integer","minimum":Caps::MIN.memory_mib,"maximum":Caps::MAX.memory_mib,"default":Caps::DEFAULT.memory_mib},
                 "lifetime_seconds":{"type":"integer","minimum":Caps::MIN.lifetime_seconds,"maximum":Caps::MAX.lifetime_seconds,"default":Caps::DEFAULT.lifetime_seconds},
                 "internet":{"type":"boolean","default":false,"description":"true: programs in the VM can reach public internet hosts on ports 80 and 443, through an HTTP proxy that apt, curl, git, pip, npm and cargo are set up to use. This host and its local network stay out of reach. false: no connection to anything."},
+                "image":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[a-z0-9-]+$","description":"The name of an image that the owner has configured; simple_vm_status lists them under images. Leave it out for Ubuntu 24.04."},
             }),
             &[],
         ),
         tool(
             STATUS,
-            "Show the current throwaway VM, or how the last one ended",
+            "Show the current throwaway VM, or how the last one ended, and the names of the images that the owner has configured, if any",
             &json!({"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long while the VM is starting"}}),
             &[],
         ),
@@ -275,7 +278,7 @@ fn static_tools() -> [Tool; 3] {
     [
         tool(
             STATIC_STATUS,
-            "Show the static VM: an Ubuntu 24.04 VM that the owner has configured and that keeps its disk. It runs beside the throwaway VM. Connections to listen_port on the host's private address go to guest_port on the VM's loopback. simple_vm_run and the copy tools take its vm_id. It cannot be deleted.",
+            "Show the static VM: a VM that the owner has configured and that keeps its disk. It has Ubuntu 24.04 unless the reply names another image. It runs beside the throwaway VM. Connections to listen_port on the host's private address go to guest_port on the VM's loopback. simple_vm_run and the copy tools take its vm_id. It cannot be deleted.",
             &json!({"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT,"default":0,"description":"Wait up to this long while the VM is starting or stopping"}}),
             &[],
         ),
@@ -311,6 +314,9 @@ fn status_value(status: &Status) -> Value {
         "memory_mib":status.caps.memory_mib,
         "internet":status.caps.internet,
     });
+    if let Some(image) = &status.image {
+        value["image"] = image.as_str().into();
+    }
     match &status.state {
         State::Removed(reason) | State::CleanupFailed(reason) | State::Stopped(reason) => {
             value["reason"] = reason.as_str().into();
@@ -344,6 +350,9 @@ fn static_value(fixed: &StaticStatus<'_>) -> Value {
         "internet":status.caps.internet,
         "forwards":forwards,
     });
+    if let Some(image) = &status.image {
+        value["image"] = image.as_str().into();
+    }
     if let State::Stopped(reason) = &status.state {
         value["reason"] = reason.as_str().into();
         if let Some(log) = &status.log {
@@ -426,13 +435,19 @@ pub(super) fn call(
                 internet: args.internet,
                 ingress: false,
             };
-            host.create(caps).map(|status| status_value(&status))
+            host.create(caps, args.image.as_deref())
+                .map(|status| status_value(&status))
         }
         STATUS => {
             let args: Wait = parse(arguments)?;
-            Ok(host
+            let mut value = host
                 .status(args.duration())
-                .map_or_else(|| json!({"state":"none"}), |status| status_value(&status)))
+                .map_or_else(|| json!({"state":"none"}), |status| status_value(&status));
+            let images = host.image_names();
+            if !images.is_empty() {
+                value["images"] = images.into();
+            }
+            Ok(value)
         }
         RUN => {
             let args: Run = parse(arguments)?;

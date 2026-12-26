@@ -114,8 +114,9 @@ bridges:
 /// the host stops the VM: it hangs up, and the agent ends.
 ///
 /// In the pinned image `cloud-init.service` runs `bootcmd`, so the agent starts
-/// only after that has renewed it. It is an order and no requirement: if
-/// cloud-init fails, the agent of the last boot starts.
+/// only after that has renewed it. Later releases of cloud-init, which another
+/// image can have, call it `cloud-init-network.service`. It is an order and no
+/// requirement: if cloud-init fails, the agent of the last boot starts.
 fn static_unit(internet: bool, ingress: bool) -> String {
     let ports = [
         Some(GUEST_PORT),
@@ -131,7 +132,7 @@ fn static_unit(internet: bool, ingress: bool) -> String {
     format!(
         "[Unit]
 Description=Arxcovo simple-mode guest supervisor
-After=systemd-udevd.service cloud-init.service
+After=systemd-udevd.service cloud-init.service cloud-init-network.service
 SuccessAction=poweroff
 FailureAction=poweroff
 
