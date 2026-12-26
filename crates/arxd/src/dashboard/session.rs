@@ -203,6 +203,14 @@ impl Sessions {
         .map_err(|_| ApiError::UNAVAILABLE)?
     }
 
+    /// A background refresh needs a live session but cannot extend its idle time.
+    pub(super) fn check_live(&self, key: Option<Key>, now: ClockReading) -> Result<(), ApiError> {
+        let key = key.ok_or(ApiError::UNAUTHORIZED)?;
+        let mut data = self.active.lock().map_err(|_| ApiError::UNAVAILABLE)?;
+        data.live(key, now.monotonic)?;
+        Ok(())
+    }
+
     pub(super) fn authenticate(
         &self,
         key: Option<Key>,

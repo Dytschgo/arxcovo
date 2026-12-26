@@ -2,7 +2,7 @@
 // The VM decoder accepts null for metadata that older catalogs did not record.
 // The session lives in an httpOnly cookie the page cannot read; the CSRF token
 // lives only in this object's memory and is sent on every unsafe request.
-import { decodeActivityPage, decodeCpuHistory, decodeCpuHistoryBatch, decodeHost, decodeHosts, decodeSession, decodeVm, decodeVms, isIsoInstant, isValidId } from './decode';
+import { decodeActivityPage, decodeCpuHistory, decodeCpuHistoryBatch, decodeHost, decodeHosts, decodeSession, decodeSimpleVms, decodeVm, decodeVms, isIsoInstant, isValidId } from './decode';
 import { Emitter } from './emitter';
 import {
   ACTIVITY_OUTCOMES,
@@ -22,6 +22,7 @@ import {
   type ReadOptions,
   type Host,
   type Session,
+  type SimpleVms,
   STREAM_CLOSE_CODES,
   type StreamCloseReason,
   type TerminalCommand,
@@ -34,6 +35,8 @@ import {
 export const API_PREFIX = '/api/v1';
 export const CSRF_HEADER = 'X-Arx-CSRF';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+/** Two small rows at most, and the view polls them. */
+const MAX_SIMPLE_VMS_BYTES = 4 * 1024;
 const MAX_WS_TEXT = 128 * 1024;
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
@@ -175,7 +178,7 @@ export class HttpApi implements ArxApi {
    * `expectStatus` pins the exact success status; any other 2xx is treated as
    * unconfirmed and rejects, so callers never mistake 200/202 for 204.
    */
-  private async request(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown, expectStatus?: number, signal?: AbortSignal): Promise<unknown> {
+  private async request(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown, expectStatus?: number, signal?: AbortSignal, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
     // The session this request is sent under, read with its CSRF token.
     const dispatched = this.generation;
     const headers: Record<string, string> = { Accept: 'application/json' };
@@ -203,7 +206,7 @@ export class HttpApi implements ArxApi {
     }
     let text: string;
     try {
-      text = await readBounded(response, MAX_BODY_BYTES, signal);
+      text = await readBounded(response, maxBytes, signal);
     } catch (error) {
       // An unreadable error body still yields the status-based error below.
       if (response.ok || signal?.aborted) throw error;
@@ -340,6 +343,18 @@ export class HttpApi implements ArxApi {
 
   async getVm(id: string): Promise<Vm> {
     return decodeVm(await this.request('GET', `${API_PREFIX}/vms/${pathId(id)}`));
+  }
+
+  /** An arxd from before simple VMs answers 404, which means the same as `disabled`. */
+  async getSimpleVms(options: ReadOptions = {}): Promise<SimpleVms> {
+    let body: unknown;
+    try {
+      body = await this.request('GET', `${API_PREFIX}/simple-vms`, undefined, undefined, options.signal, MAX_SIMPLE_VMS_BYTES);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return { status: 'disabled', vms: [] };
+      throw error;
+    }
+    return decodeSimpleVms(body);
   }
 
   private async ticket(path: string): Promise<{ url: string; ticket: string }> {

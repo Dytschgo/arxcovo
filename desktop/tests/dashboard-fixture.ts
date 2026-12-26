@@ -59,6 +59,8 @@ export interface Dashboard {
   requests: string[];
   /** Host headers of requests that named any other authority. */
   strangers: string[];
+  /** Omit to simulate a server from before the read-only status endpoint. */
+  simpleVms?: () => unknown;
   /** Where `/leave` redirects. */
   leaveTo: string;
   close: () => Promise<void>;
@@ -103,6 +105,7 @@ export async function startDashboard(hostname: 'localhost' | '127.0.0.1', port =
     }
     if (request.method === 'GET' && path === '/api/v1/session') return json(response, 200, sessionBody(csrf));
     if (request.method === 'GET' && path === '/api/v1/hosts') return json(response, 200, { hosts: [HOST] });
+    if (request.method === 'GET' && path === '/api/v1/simple-vms' && dashboard.simpleVms) return json(response, 200, dashboard.simpleVms());
     if (request.method === 'GET' && path === '/api/v1/vms') return json(response, 200, { vms: [] });
     return refuse(response, 404, 'not_found', 'Not found.');
   }

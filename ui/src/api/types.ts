@@ -134,6 +134,32 @@ export interface Vm {
   snapshots: Snapshot[];
 }
 
+// --- Simple VMs --------------------------------------------------------------
+
+export type SimpleVmKind = 'temporary' | 'static';
+export type SimpleVmState = 'starting' | 'running' | 'stopping' | 'stopped' | 'cleanup_failed';
+
+/** A VM of simple VM mode (ADR 0105). It has no name and no place in the VM inventory. */
+export interface SimpleVm {
+  /** 32 lowercase hex digits. */
+  id: string;
+  kind: SimpleVmKind;
+  state: SimpleVmState;
+  vcpus: number;
+  memoryMiB: number;
+  diskGiB: number;
+  internet: boolean;
+  /** Seconds left when the server answered, 0 to 14400. Null for the static VM, which never expires. */
+  expiresInSeconds: number | null;
+}
+
+export interface SimpleVms {
+  /** `disabled`: not configured. `unavailable`: configured, but arxd cannot read it now. */
+  status: 'disabled' | 'unavailable' | 'connected';
+  /** At most one VM of each kind; always empty unless `connected`. */
+  vms: SimpleVm[];
+}
+
 // --- Terminal --------------------------------------------------------------
 
 export type TerminalStatus = 'connecting' | 'ready' | 'running' | 'closed' | 'error';
@@ -196,7 +222,7 @@ export interface ConsoleStream {
 
 export type AdapterKind = 'http' | 'standin';
 
-/** Per-call options for reads that a view may abandon (CPU history polls). */
+/** Per-call options for reads that a view may abandon (CPU history and simple VM polls). */
 export interface ReadOptions {
   /** Aborts the request, including a stalled body read; it then rejects with the signal's reason. */
   signal?: AbortSignal;
@@ -215,6 +241,8 @@ export interface ArxApi {
   listActivity(query?: ActivityQuery): Promise<ActivityPage>;
   listVms(): Promise<Vm[]>;
   getVm(id: string): Promise<Vm>;
+  /** Read-only status of simple VM mode; `disabled` when the server has none or does not know it. */
+  getSimpleVms(options?: ReadOptions): Promise<SimpleVms>;
   openTerminal(hostId: string): Promise<TerminalSession>;
   openConsole(vmId: string): Promise<ConsoleStream>;
 }
@@ -245,4 +273,5 @@ export function isApiError(error: unknown, code?: ApiErrorCode): error is ApiErr
 }
 
 export const ACTIVITY_OUTCOMES: readonly ActivityOutcome[] = ['started', 'succeeded', 'failed', 'rejected', 'refused', 'interrupted'];
+export const SIMPLE_VM_STATES: readonly SimpleVmState[] = ['starting', 'running', 'stopping', 'stopped', 'cleanup_failed'];
 export const VM_STATES: readonly VmState[] = ['creating', 'running', 'stopped', 'snapshotting', 'migrating', 'failed', 'destroying'];

@@ -132,6 +132,10 @@ fn dashboard_profile_is_windows_loopback_only_and_names_no_paths() {
         ("dist", serde_json::json!(r"C:\ui")),
         ("tls", serde_json::json!({})),
         ("vm_state", serde_json::json!(r"D:\vm")),
+        (
+            "simple_vm_status",
+            serde_json::json!(r"\\.\pipe\arxcovo-status"),
+        ),
     ] {
         let mut v = windows_fixture();
         v["dashboard"] = serde_json::json!({ "listen": "127.0.0.1:47613" });

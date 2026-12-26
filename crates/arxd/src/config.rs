@@ -195,6 +195,11 @@ impl Config {
         }
         if let Some(dashboard) = &self.dashboard {
             dashboard.validate()?;
+            if let (Some(status), Some(endpoint)) = (&dashboard.simple_vm_status, &self.local)
+                && crate::local::vm_status::same_endpoint(Path::new(&endpoint.address), status)
+            {
+                bail!("simple VM status needs an endpoint of its own");
+            }
         }
         let dashboard_only =
             self.dashboard.is_some() && self.listen.is_none() && self.local.is_none();

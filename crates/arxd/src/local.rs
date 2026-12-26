@@ -24,6 +24,8 @@ pub(crate) use platform::{current_identity, kernel_server_pid, sid_text};
 
 pub(crate) use platform::owned as require_owner;
 
+pub(crate) mod vm_status;
+
 pub(crate) fn vm_supervisor_identity() -> Result<String> {
     #[cfg(windows)]
     return current_identity();

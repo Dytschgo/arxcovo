@@ -6,6 +6,7 @@ use std::{fs, net::IpAddr, sync::Mutex};
 use tower::ServiceExt;
 
 mod disk_display;
+mod simple_vms_api;
 
 const PASSWORD: &str = "fake-password-sentinel-for-test";
 pub(super) const ORIGIN: &str = "http://localhost:4444";
@@ -166,6 +167,7 @@ impl Fixture {
             assets: Arc::new(Assets::load(&assets).unwrap()),
             activity: activity.clone(),
             vm_catalog,
+            simple_vms: simple_vms::SimpleVms::new(None),
             verifier: Arc::new(Verifier::cheap(PASSWORD)),
             sessions: sessions.clone(),
             clock: clock.clone(),
@@ -616,6 +618,7 @@ fn only_a_dashboard_only_config_may_omit_agents() {
             dist: PathBuf::new(),
             tls: None,
             vm_state: None,
+            simple_vm_status: None,
         }),
         ..Default::default()
     };
@@ -633,6 +636,7 @@ async fn refuses_non_loopback_without_tls() {
         dist: PathBuf::new(),
         tls: None,
         vm_state: None,
+        simple_vm_status: None,
     };
     assert!(Listener::bind(&settings).await.is_err());
 }
@@ -778,6 +782,7 @@ async fn configured_host_certificate_serves_https() {
             private_key: key_path,
         }),
         vm_state: None,
+        simple_vm_status: None,
     };
     let listener = Listener::bind(&settings).await.unwrap();
     let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -955,6 +960,7 @@ async fn dashboard_vm_catalog_shows_ready_test_snapshots_and_hides_pending_delet
         assets: Arc::new(Assets::load(&assets).unwrap()),
         activity: activity.clone(),
         vm_catalog,
+        simple_vms: simple_vms::SimpleVms::new(None),
         verifier: Arc::new(Verifier::cheap(PASSWORD)),
         sessions: sessions.clone(),
         clock: clock.clone(),

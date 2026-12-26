@@ -30,6 +30,7 @@ import {
   type Host,
   type ReadOptions,
   type Session,
+  type SimpleVms,
   type TerminalCommand,
   type TerminalEvent,
   type TerminalSession,
@@ -52,6 +53,8 @@ export interface StandinOptions {
   schedule?: Schedule;
   hosts?: Host[];
   vms?: Vm[];
+  /** Simple VM mode; the demo has it disabled. */
+  simpleVms?: SimpleVms;
   activity?: ActivityEntry[];
   /**
    * One minute's mean CPU for a host, `ago` minutes before the last complete
@@ -59,7 +62,7 @@ export interface StandinOptions {
    */
   cpuMinute?: (hostId: string, ago: number) => number | null;
   /** Force a method to reject, for error-state tests. */
-  failures?: Partial<Record<'logout' | 'listHosts' | 'getHost' | 'getCpuHistory' | 'listCpuHistory' | 'listActivity' | 'listVms' | 'getVm' | 'openTerminal' | 'openConsole', ApiError>>;
+  failures?: Partial<Record<'logout' | 'listHosts' | 'getHost' | 'getCpuHistory' | 'listCpuHistory' | 'listActivity' | 'listVms' | 'getVm' | 'getSimpleVms' | 'openTerminal' | 'openConsole', ApiError>>;
 }
 
 const clone = <T,>(v: T): T => structuredClone(v);
@@ -108,6 +111,7 @@ export class StandinApi implements ArxApi {
       schedule: options.schedule ?? defaultSchedule,
       hosts: options.hosts ?? FIXTURE_HOSTS,
       vms: options.vms ?? FIXTURE_VMS,
+      simpleVms: options.simpleVms ?? { status: 'disabled', vms: [] },
       activity: options.activity ?? FIXTURE_ACTIVITY,
       cpuMinute: options.cpuMinute ?? fixtureCpuMinute,
       failures: options.failures,
@@ -248,6 +252,13 @@ export class StandinApi implements ArxApi {
       if (!vm) throw new ApiError('not_found', `No VM named ${id}.`, 404);
       return clone(vm);
     });
+  }
+
+  getSimpleVms(options: ReadOptions = {}): Promise<SimpleVms> {
+    return this.delay(() => {
+      this.guard('getSimpleVms');
+      return clone(this.opts.simpleVms);
+    }, options.signal);
   }
 
   openTerminal(hostId: string): Promise<TerminalSession> {

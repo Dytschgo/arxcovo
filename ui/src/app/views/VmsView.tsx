@@ -5,9 +5,11 @@ import { formatBytes, formatDate, formatTimeLeft } from '../format';
 import { Icon, OsGlyph } from '../icons';
 import { href } from '../router';
 import { ArchBadge, Empty, HostStatus, KindMarker, Loaded, Maybe, Page, SelectField, VmStatus, useNow } from '../ui';
+import { SimpleVmsTile, useSimpleVms } from './SimpleVms';
 
 // VMs as a Night Orbit table (docs/design/night-orbit/vms.html). All filters
-// are client-side over the one listVms() result.
+// are client-side over the one listVms() result. Simple VMs, when configured,
+// follow in a section of their own that no filter or total here covers.
 
 export function expiryLabel(vm: Vm): string {
   return vm.expiresAt === null ? 'Never (static)' : formatDate(vm.expiresAt);
@@ -37,12 +39,16 @@ export function VmsView() {
   const [name, setName] = useState('');
   const nameId = useId();
   const now = useNow(30_000);
+  const simple = useSimpleVms();
 
   return (
     <Page title="Virtual machines" hideTitle>
       <Loaded resource={data} label="virtual machines">
         {({ vms, hosts }) => {
-          if (vms.length === 0) return <Empty title="No virtual machines">Agents create test VMs from templates; they appear here with their architecture.</Empty>;
+          if (vms.length === 0) {
+            if (simple.status !== 'hidden') return null;
+            return <Empty title="No virtual machines">Agents create test VMs from templates; they appear here with their architecture.</Empty>;
+          }
           const q = name.trim().toLowerCase();
           const shown = vms
             .filter(v => (kind === 'all' || v.kind === kind) && (arch === 'all' || v.arch === arch) && (hostId === '' || v.hostId === hostId) && (state === '' || v.state === state) && (q === '' || v.name.toLowerCase().includes(q)))
@@ -157,6 +163,8 @@ export function VmsView() {
           );
         }}
       </Loaded>
+      <SimpleVmsTile view={simple} hasInventory={Boolean(data.data?.vms.length)} />
+      {simple.status !== 'hidden' && data.data?.vms.length === 0 && <p className="foot-note">No template-based VMs.</p>}
     </Page>
   );
 }

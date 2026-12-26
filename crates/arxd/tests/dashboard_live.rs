@@ -1572,6 +1572,7 @@ fn live_dashboard_server() {
                 "listen": format!("127.0.0.1:{port}"),
                 "dist": dist,
                 "vm_state": vm,
+                "simple_vm_status": std::env::var("ARX_LIVE_SIMPLE_VM_STATUS").ok(),
             }
         })
         .to_string(),

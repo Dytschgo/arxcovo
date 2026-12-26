@@ -19,7 +19,12 @@ test('Electron signs in to the foreground daemon and revokes the real session', 
   try {
     const page = await app.firstWindow();
     const sessionStatus = () => page.evaluate(async () => (await fetch('/api/v1/session')).status);
+    const simpleStatus = () => page.evaluate(async () => {
+      const response = await fetch('/api/v1/simple-vms');
+      return response.ok ? (await response.json()).status : response.status;
+    });
     await expect(page.getByLabel('Password')).toBeVisible();
+    expect(await simpleStatus()).toBe(401);
     expect(new URL(page.url()).origin).toBe(origin);
     expect(await sessionStatus()).toBe(401);
     await shot(page, 'desktop-login');
@@ -46,9 +51,19 @@ test('Electron signs in to the foreground daemon and revokes the real session', 
 
     await page.reload();
     await expect(navigation).toBeVisible();
+    if (process.env.ARX_LIVE_SIMPLE_VM_STATUS) {
+      await page.getByRole('link', { name: 'VMs', exact: true }).click();
+      await expect.poll(simpleStatus).toBe('connected');
+      const section = page.getByRole('region', { name: 'Simple VMs', exact: true });
+      await expect(section.getByText('No simple VMs right now.')).toBeVisible();
+      await expect(section.locator('a, button, input, select')).toHaveCount(0);
+    } else {
+      expect(await simpleStatus()).toBe('disabled');
+    }
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page.getByLabel('Password')).toBeVisible();
     expect(await sessionStatus()).toBe(401);
+    expect(await simpleStatus()).toBe(401);
     const cookieCount = await app.evaluate(async ({ BrowserWindow }) => {
       const session = BrowserWindow.getAllWindows()[0].webContents.session;
       return (await session.cookies.get({})).length;

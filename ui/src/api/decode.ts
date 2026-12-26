@@ -5,6 +5,7 @@ import {
   ACTIVITY_OUTCOMES,
   ApiError,
   CPU_HISTORY_RANGES,
+  SIMPLE_VM_STATES,
   VM_STATES,
   type ActivityEntry,
   type ActivityPage,
@@ -13,13 +14,15 @@ import {
   type Host,
   type OsFamily,
   type Session,
+  type SimpleVm,
+  type SimpleVms,
   type Snapshot,
   type Vm,
 } from './types';
 
 type Obj = Record<string, unknown>;
 
-export const LIMITS = { hosts: 256, vms: 1024, tools: 128, snapshots: 256, activity: 50, text: 512, id: 128 } as const;
+export const LIMITS = { hosts: 256, vms: 1024, simpleVms: 2, simpleVmSeconds: 14_400, tools: 128, snapshots: 256, activity: 50, text: 512, id: 128 } as const;
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 // RFC 3339 date-time: seconds are required, fractions optional, offset Z or ±hh:mm.
@@ -240,6 +243,38 @@ export function decodeVm(v: unknown, path = 'vm'): Vm {
 
 export function decodeVms(v: unknown): Vm[] {
   return arr(obj(v, 'response').vms, 'vms', LIMITS.vms, decodeVm);
+}
+
+const SIMPLE_VM_ID = /^[0-9a-f]{32}$/;
+
+function decodeSimpleVm(v: unknown, path: string): SimpleVm {
+  const o = obj(v, path);
+  const vmId = str(o.id, `${path}.id`, 32);
+  if (!SIMPLE_VM_ID.test(vmId)) fail(`${path}.id`);
+  const kind = oneOf(o.kind, ['temporary', 'static'] as const, `${path}.kind`);
+  const state = oneOf(o.state, SIMPLE_VM_STATES, `${path}.state`);
+  if (kind === 'temporary' ? state === 'stopped' : state === 'cleanup_failed') fail(`${path}.state`);
+  // Null means "never expires", so a static VM must say it and a temporary one may not.
+  if (kind === 'static' && o.expiresInSeconds !== null) fail(`${path}.expiresInSeconds`);
+  return {
+    id: vmId,
+    kind,
+    state,
+    vcpus: int(o.vcpus, `${path}.vcpus`, 2, 8),
+    memoryMiB: int(o.memoryMiB, `${path}.memoryMiB`, 1024, 8192),
+    diskGiB: int(o.diskGiB, `${path}.diskGiB`, 1, 16_384),
+    internet: bool(o.internet, `${path}.internet`),
+    expiresInSeconds: kind === 'static' ? null : int(o.expiresInSeconds, `${path}.expiresInSeconds`, 0, LIMITS.simpleVmSeconds),
+  };
+}
+
+/** Simple VM status: at most one VM of each kind, and none unless connected. */
+export function decodeSimpleVms(v: unknown): SimpleVms {
+  const o = obj(v, 'simpleVms');
+  const status = oneOf(o.status, ['disabled', 'unavailable', 'connected'] as const, 'simpleVms.status');
+  const vms = arr(o.vms, 'simpleVms.vms', status === 'connected' ? LIMITS.simpleVms : 0, decodeSimpleVm);
+  if (vms.length === 2 && (vms[0].kind === vms[1].kind || vms[0].id === vms[1].id)) fail('simpleVms.vms');
+  return { status, vms };
 }
 
 /** Strict RFC 3339 instant check, as used for every timestamp the server sends. */
