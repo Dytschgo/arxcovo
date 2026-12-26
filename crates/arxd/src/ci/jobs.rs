@@ -1,10 +1,11 @@
 //! One job on one target, sent once. What is reported is what the target
 //! confirmed: a missing or unclear answer is `unknown`, never a guess.
 use super::{
-    config::{Command, Job, RunsOn, Target, Vm, Work},
+    config::{Command, FileCopy, Job, RunsOn, Target, Vm, Work},
     session::{CallError, Connect, Session},
 };
 use crate::service::Shutdown;
+use arx_guest::simple::MAX_TRANSFER_BYTES;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{num::NonZeroU64, time::Duration};
@@ -29,6 +30,9 @@ const DELETE_ATTEMPTS: usize = 3;
 /// The VM's lifetime beyond its script: the boot, the verdict and the delete.
 /// It ends the VM when this process cannot.
 const LIFETIME_SLACK_SECONDS: u32 = 540;
+/// For one file. The daemon itself gives up after 55 seconds. The VM lives this
+/// much longer for each file of its job.
+const COPY_SECONDS: u32 = 70;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,9 +131,7 @@ pub(super) struct Runner {
 impl Runner {
     pub(super) async fn run(&self, target: &Target, job: &Job) -> Report {
         match (&target.runs_on, &job.work) {
-            (RunsOn::SimpleVm(vm), Work::Script(script)) => {
-                self.vm(target, vm, script, job.timeout_s).await
-            }
+            (RunsOn::SimpleVm(vm), Work::Script(script)) => self.vm(target, vm, script, job).await,
             (RunsOn::LocalHost, Work::Command(command)) => {
                 self.host(target, None, command, job.timeout_s).await
             }
@@ -208,15 +210,17 @@ impl Runner {
             )
     }
 
-    async fn vm(&self, target: &Target, vm: &Vm, script: &str, timeout_s: u32) -> Report {
+    async fn vm(&self, target: &Target, vm: &Vm, script: &str, job: &Job) -> Report {
         let mut session = match self.ready(target, None).await {
             Ok(session) => session,
             Err(report) => return report,
         };
+        let files = job.inputs.iter().chain(&job.artifacts);
+        let copying: u32 = files.map(|_| COPY_SECONDS).sum();
         let mut arguments = json!({
             "vcpus": vm.vcpus,
             "memory_mib": vm.memory_mib,
-            "lifetime_seconds": timeout_s + LIFETIME_SLACK_SECONDS,
+            "lifetime_seconds": job.timeout_s + LIFETIME_SLACK_SECONDS + copying,
             "internet": false,
         });
         if let Some(image) = &vm.image {
@@ -234,12 +238,91 @@ impl Runner {
             Ok(id) => id,
             Err(report) => return report,
         };
-        let mut report = match self.boot(&mut session, &id).await {
-            Ok(()) => self.script(&mut session, &id, script, timeout_s).await,
-            Err(report) => report,
-        };
+        let mut report = self
+            .in_vm(&mut session, &id, script, job)
+            .await
+            .unwrap_or_else(|report| report);
         report.cleanup = Some(self.delete(session, target, &id).await);
         report
+    }
+
+    /// Everything between the creation of our VM and its removal. The first
+    /// step that is not confirmed is the last one.
+    async fn in_vm(
+        &self,
+        session: &mut Session,
+        id: &str,
+        script: &str,
+        job: &Job,
+    ) -> Result<Report, Report> {
+        self.boot(session, id).await?;
+        self.copy_in(session, id, &job.inputs).await?;
+        let report = self.script(session, id, script, job.timeout_s).await;
+        if report.outcome == Outcome::Succeeded {
+            self.copy_out(session, id, &job.artifacts)
+                .await
+                .map_err(|mut lost| {
+                    lost.exit_code = report.exit_code;
+                    lost
+                })?;
+        }
+        Ok(report)
+    }
+
+    /// Whatever goes wrong here, the script was never sent.
+    async fn copy_in(
+        &self,
+        session: &mut Session,
+        id: &str,
+        files: &[FileCopy],
+    ) -> Result<(), Report> {
+        for file in files {
+            let arguments = json!({
+                "vm_id": id,
+                "host_path": file.host,
+                "guest_path": file.guest,
+                "as_root": false,
+            });
+            let budget = Duration::from_secs(COPY_SECONDS.into());
+            let reply = self
+                .unless_stopped(session.call("simple_vm_copy_in", &arguments, budget))
+                .await
+                .ok_or_else(|| Report::skipped("interrupted"))?;
+            if !reply.is_ok_and(|value| arrived(&value, "guest_path", &file.guest)) {
+                return Err(Report::failed("copy_in"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Without a clear answer the file may be on the host, now or a moment
+    /// later. It is not asked for again.
+    async fn copy_out(
+        &self,
+        session: &mut Session,
+        id: &str,
+        files: &[FileCopy],
+    ) -> Result<(), Report> {
+        for file in files {
+            let arguments = json!({
+                "vm_id": id,
+                "guest_path": file.guest,
+                "host_path": file.host,
+                "as_root": false,
+                "overwrite": false,
+            });
+            let budget = Duration::from_secs(COPY_SECONDS.into());
+            let reply = self
+                .unless_stopped(session.call("simple_vm_copy_out", &arguments, budget))
+                .await
+                .ok_or_else(|| Report::unknown("interrupted"))?;
+            match reply {
+                Ok(value) if arrived(&value, "host_path", &file.host) => {}
+                Err(error) if not_placed(&error) => return Err(Report::failed("copy_out")),
+                _ => return Err(Report::unknown("copy_out")),
+            }
+        }
+        Ok(())
     }
 
     async fn boot(&self, session: &mut Session, id: &str) -> Result<(), Report> {
@@ -480,6 +563,32 @@ fn created(reply: Result<Value, CallError>) -> Result<String, Report> {
             Err(Report::refused("vm_create"))
         }
         Err(_) => Err(lost()),
+    }
+}
+
+/// Whether this is a whole receipt for a file at `path`. The daemon and the
+/// guest have compared size and digest; this client sees neither file.
+fn arrived(receipt: &Value, key: &str, path: &str) -> bool {
+    receipt[key] == path
+        && receipt["bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes <= MAX_TRANSFER_BYTES)
+        && lower_hex(&receipt["sha256"], 64).is_some()
+}
+
+/// How the daemon's reasons start when it surely put no file on the host.
+const NOT_PLACED: [&str; 3] = [
+    "file transfer is not enabled",
+    "host_path ",
+    "the guest refused: ",
+];
+
+fn not_placed(error: &CallError) -> bool {
+    match error {
+        CallError::Unsent => true,
+        CallError::Tool(reason) => NOT_PLACED.iter().any(|start| reason.starts_with(start)),
+        CallError::Answered { code, .. } => rejected(*code),
+        CallError::Malformed | CallError::Lost => false,
     }
 }
 
