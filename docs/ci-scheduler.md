@@ -6,9 +6,9 @@ client of `arxd` daemons that already run. It opens no listener and changes no
 daemon. The reasons are in
 [ADR 0106](adr/0106-ci-scheduler.md).
 
-The test suite uses fake daemons and a local daemon without an executor.
-Real builds on hosts, forwarded builds and VM jobs are **unverified on real
-hardware**.
+On Linux KVM, a temporary VM built and ran a Python program offline. A failing
+script skipped its dependent job. Interrupting a run removed the active VM.
+Host commands and forwarded builds are **unverified on real hardware**.
 
 ```text
 arxd ci plan --config FILE    check the file and show the order; contacts nothing
@@ -64,6 +64,7 @@ Linux host is a target like this:
 | `jobs[].timeout_s` | Default 60. At most 3600 on a host and 1800 in a VM. |
 | `run.command` | `tool`, `args`, `cwd` and `output_bytes` (default 4096). Hosts only. |
 | `run.script` | A `/bin/sh` script of at most 4096 bytes. VMs only. |
+| `jobs[].inputs`, `jobs[].artifacts` | [Files](#files-for-a-vm-job) as `{"host", "guest"}`, copied before and after the script. VMs only. |
 
 At most 16 targets and 64 jobs. Names are 1 to 48 of a-z, 0-9, `-` and `_`. An
 unknown or repeated field, a repeated name, an unknown reference or a circle of
@@ -74,6 +75,70 @@ A command names an approved tool (`cargo`, `rustc`, `rustup`, `git`, `python3`,
 no shell on a host. On a remote host there is no `cwd`, `output_bytes` is at most
 4096, and the target's grant must allow exactly this workspace, tool, arguments,
 `timeout_s` and `output_bytes`.
+
+## Files for a VM job
+
+A VM job can name files to copy in before its script and files to copy out
+after it. Without these lists nothing is copied. This needs a simple-mode daemon
+whose private configuration sets `simple_vm_mode.transfer_dir`
+([ADR 0105](adr/0105-simple-vm-mode.md)). Every `host` path is relative to that
+directory, which only you can use. The scheduler does not read or write these
+files itself; it asks the daemon.
+
+This job compiles a small Python program without internet and brings the result
+back. Put this in `src/hello.py` in the transfer directory:
+
+```python
+print("hello from the VM")
+```
+
+```json
+{
+  "version": 1,
+  "targets": [
+    {"name": "vm", "client_config": "D:\\ArxcovoPrivate\\simple-vm-client.json",
+     "runs_on": {"simple_vm": {}}}
+  ],
+  "jobs": [
+    {"name": "compile", "targets": ["vm"], "timeout_s": 120,
+     "inputs": [{"host": "src/hello.py", "guest": "/tmp/hello.py"}],
+     "run": {"script": "set -eu\npython3 -I -B -c 'import py_compile; py_compile.compile(\"/tmp/hello.py\", cfile=\"/tmp/hello.pyc\", doraise=True)'\ntest \"$(python3 -I -B /tmp/hello.pyc)\" = \"hello from the VM\""},
+     "artifacts": [{"host": "out/hello.pyc", "guest": "/tmp/hello.pyc"}]}
+  ]
+}
+```
+
+Save it as a private file and run
+`arxd ci run --config D:\ArxcovoPrivate\compile.json`. Afterwards
+`out/hello.pyc` is in the transfer directory. The image must have `python3`.
+A `.pyc` file runs only with the Python version that made it.
+
+- **Limits.** At most 8 inputs and 8 artifacts per job, each one regular file of
+  at most 64 MiB. Directories and wildcards are not copied; to move a tree,
+  pack it into one file and unpack it in the script.
+- **Paths.** Names have 1 to 64 of A-Z, a-z, 0-9, `.`, `-` and `_`. They do not
+  start with `.` or `-`, end with `.`, or name a Windows device such as `nul`. A
+  relative path has at most 240 bytes. Guest paths are below `/tmp/`, and an input
+  is directly in it. Files arrive with mode 0644, owned by `nobody`; start a
+  copied script with `sh /tmp/NAME`.
+- **No overlaps.** Two files of a job never have the same path, and an artifact's
+  host path never meets another artifact or an input of the whole pipeline. Upper
+  and lower case count as the same. So a job cannot take the artifact of another
+  job of the same file as its input.
+- **Nothing is overwritten.** An artifact whose host file exists is refused, but
+  only after the script has run. Move old results away before you run again.
+- **Artifacts come only from a script that ended with 0.** They are copied one
+  after another. When one fails, the earlier ones stay in the transfer
+  directory.
+- **One attempt.** The answer to each copy must name the same path, a size within
+  the limit and a SHA-256. Anything else ends the job, and its VM is removed. The
+  daemon and the guest compare the size and the digest of the content. The
+  scheduler does not know the file, so it checks only that the answer is complete.
+- An artifact is data from a VM. Look at it before you run it on a host.
+
+A host job with `inputs` or `artifacts`, even empty, refuses the whole file.
+The test suite covers these copies only with fake daemons. Copies inside a
+scheduled job are **unverified on real hardware**.
 
 ## How jobs are placed
 
@@ -97,10 +162,15 @@ Output, arguments, paths, addresses and IDs are never in it.
 | `outcome` | Meaning |
 |---|---|
 | `succeeded` | The target confirmed success. |
-| `failed` | The target confirmed another end, or the VM never got ready. |
+| `failed` | The target confirmed another end, or the VM or its inputs never got ready. |
 | `refused` | The work never started. |
 | `unknown` | It may have run, or may still run. Look before you run it again. |
 | `skipped` | It was not run: `dependency`, `target_unavailable` or `interrupted`. |
+
+With the reason `copy_in` an input was not confirmed and the script never ran.
+With `copy_out` the script passed, so `exit_code` is 0, but an artifact is
+missing (`failed`) or may be there (`unknown`). Look in the transfer directory
+before you run it again.
 
 `vm_cleanup` is `removed` or `unconfirmed`. Unconfirmed cleanup fails the
 pipeline and skips dependent jobs on every target, even if the script passed.
@@ -115,8 +185,8 @@ minutes when the daemon does not answer.
 
 ## Limits of this version
 
-- A VM starts from its image. No source code is copied in, and it is offline, so
-  VM jobs suit self-contained checks and images that already have what they need.
+- A VM starts from its image and is offline. Its image and the listed inputs must
+  have everything that the script needs, such as compilers and dependencies.
 - Command output is not shown. Read the daemon's activity, or run the command
   again yourself.
 - The Windows foreground daemon stops a command whose output passes
@@ -125,9 +195,10 @@ minutes when the daemon does not answer.
 - An interrupted run does not stop a host command that already started. Its own
   `timeout_s` ends it.
 - If `arxd ci` itself is killed, its VM stays until its lifetime ends: the
-  script's limit plus nine minutes.
+  script's limit plus nine minutes, and 70 seconds for each listed file.
 - An `unknown` forwarded build is not looked up again. Use
   `delegated_build_status`.
 - Two target names are recognised as the same computer only as described above. A
   remote node that is really this computer is not.
-- There is no trigger, history, artifact, secret or GitHub Actions connection.
+- There is no trigger, history, artifact store, secret or GitHub Actions
+  connection.

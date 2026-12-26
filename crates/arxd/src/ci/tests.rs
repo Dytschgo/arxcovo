@@ -789,6 +789,408 @@ async fn a_created_vm_is_removed_however_its_job_ends() {
     }
 }
 
+/// A VM job with two inputs and two artifacts.
+fn build(name: &str) -> Value {
+    let mut job = script(name, &[], &["vm"]);
+    job["inputs"] = json!([
+        {"host": "private-src/a.py", "guest": "/tmp/a.py"},
+        {"host": "private-src/b.py", "guest": "/tmp/b.py"},
+    ]);
+    job["artifacts"] = json!([
+        {"host": "private-out/a.bin", "guest": "/tmp/out/a.bin"},
+        {"host": "private-out/b.bin", "guest": "/tmp/out/b.bin"},
+    ]);
+    job
+}
+
+fn receipt(key: &str, path: &str) -> Value {
+    let mut value = json!({"bytes": 5, "sha256": "a".repeat(64)});
+    value[key] = path.into();
+    value
+}
+
+/// [`vm_answer`] of a daemon that also copies files.
+fn file_answer(tool: &str, arguments: &Value) -> Reply {
+    let key = match tool {
+        "simple_vm_copy_in" => "guest_path",
+        "simple_vm_copy_out" => "host_path",
+        _ => return vm_answer(tool, 0),
+    };
+    Reply::Value(receipt(key, arguments[key].as_str().unwrap()))
+}
+
+/// `build`, and a host job that needs it.
+fn build_then_host() -> Value {
+    file(
+        &[vm("vm"), host("pc")],
+        &[build("build"), command("after", &["build"], &["pc"])],
+    )
+}
+
+#[test]
+fn wrong_file_lists_are_refused_before_anything_runs() {
+    type Change = fn(&mut Value);
+    let base = file(
+        &[host("pc"), vm("vm")],
+        &[
+            build("one"),
+            script("two", &[], &["vm"]),
+            command("host", &[], &["pc"]),
+        ],
+    );
+    let cases: [(Change, &str); 17] = [
+        (|f| f["jobs"][2]["inputs"] = json!([]), "only a VM job"),
+        (|f| f["jobs"][2]["artifacts"] = json!([]), "only a VM job"),
+        (|f| f["jobs"][2]["inputs"] = Value::Null, "line 1"),
+        (|f| f["jobs"][0]["artifacts"] = Value::Null, "line 1"),
+        (|f| f["jobs"][0]["inputs"][0]["mode"] = 493.into(), "line 1"),
+        (
+            |f| f["jobs"][0]["inputs"][0] = json!({"host": "a"}),
+            "line 1",
+        ),
+        (|f| f["jobs"][0]["inputs"] = json!("private-src"), "line 1"),
+        (
+            |f| {
+                f["jobs"][0]["inputs"] = (0..9)
+                    .map(|n| json!({"host": format!("{n}"), "guest": format!("/tmp/{n}")}))
+                    .collect();
+            },
+            "at most 8 inputs",
+        ),
+        (
+            |f| f["jobs"][0]["inputs"][1]["guest"] = "/tmp/A.py".into(),
+            "same or overlapping",
+        ),
+        (
+            |f| f["jobs"][0]["inputs"][1]["host"] = "private-src/a.py".into(),
+            "same or overlapping",
+        ),
+        (
+            |f| f["jobs"][0]["artifacts"][0]["guest"] = "/tmp/a.py".into(),
+            "same or overlapping",
+        ),
+        (
+            |f| f["jobs"][0]["artifacts"][1]["guest"] = "/tmp/out/a.bin/x".into(),
+            "same or overlapping",
+        ),
+        (
+            |f| f["jobs"][0]["inputs"][0]["guest"] = "/tmp/new/a.py".into(),
+            "directly in /tmp/",
+        ),
+        (
+            |f| f["jobs"][0]["artifacts"][1]["host"] = "private-out/A.bin".into(),
+            "job one: an artifact overlaps",
+        ),
+        (
+            |f| f["jobs"][1]["artifacts"] = json!([{"host": "private-out", "guest": "/tmp/x"}]),
+            "job two: an artifact overlaps",
+        ),
+        (
+            |f| f["jobs"][0]["inputs"][0]["host"] = "private-out/a.bin".into(),
+            "job one: an input overlaps",
+        ),
+        (
+            |f| f["jobs"][1]["inputs"] = json!([{"host": "private-out/a.bin", "guest": "/tmp/x"}]),
+            "job two: an input overlaps",
+        ),
+    ];
+    for (index, (change, expected)) in cases.into_iter().enumerate() {
+        let mut changed = base.clone();
+        change(&mut changed);
+        let refusal = parse(&changed).err().unwrap_or_default();
+        assert!(refusal.contains(expected), "case {index}: {refusal:?}");
+        assert!(!refusal.contains("private"), "case {index}: {refusal:?}");
+    }
+
+    // Several jobs may read the same input, and an empty list copies nothing.
+    let mut shared = base;
+    shared["jobs"][1]["inputs"] = shared["jobs"][0]["inputs"].clone();
+    shared["jobs"][1]["artifacts"] = json!([{"host": "private-out2", "guest": "/tmp/a"}]);
+    let plan = serde_json::to_string(&plan(&parse(&shared).unwrap())).unwrap();
+    assert!(!plan.contains("private") && !plan.contains("/tmp"));
+    shared["jobs"][1]["inputs"] = json!([]);
+    shared["jobs"][1]["artifacts"] = json!([]);
+    assert!(parse(&shared).is_ok());
+}
+
+#[test]
+fn a_file_path_is_plain_on_every_system() {
+    let refusal = |list: &str, side: &str, path: &str| {
+        let mut job = script("job", &[], &["vm"]);
+        job[list] = json!([{"host": "a", "guest": "/tmp/a"}]);
+        job[list][0][side] = path.into();
+        parse(&file(&[vm("vm")], &[job])).err()
+    };
+    let long_name = "n".repeat(65);
+    let long_path = vec!["n".repeat(48); 5].join("/");
+    let bad_names = [
+        "", ".", "..", "../a", "a/../b", "a//b", "a/", "a/.git/b", ".hidden", "-a", "a.", "a ",
+        "a b", "a:b", "a\\b", "a*", "a~1", "a\0", "a\n", "é", "NUL", "con.txt", "a/Com1.x", "lpt0",
+        "aux/a", &long_name, &long_path,
+    ];
+    for list in ["inputs", "artifacts"] {
+        for name in bad_names {
+            let host = refusal(list, "host", name).unwrap_or_default();
+            assert!(host.contains("a host path must"), "{list} {name:?}: {host}");
+            let guest = refusal(list, "guest", &format!("/tmp/{name}")).unwrap_or_default();
+            assert!(guest.contains("a guest path must"), "{list} {name:?}");
+        }
+        for host in ["/a", "C:/a", "C:a", "//server/a"] {
+            assert!(refusal(list, "host", host).is_some(), "{list} {host}");
+        }
+        for guest in ["/tmp", "tmp/a", "a", "/etc/a", "/var/tmp/a", "/TMP/a"] {
+            assert!(refusal(list, "guest", guest).is_some(), "{list} {guest}");
+        }
+        for name in ["a", "_a-1.2.py", "COM", "COM10", "console.txt", "7"] {
+            assert_eq!(refusal(list, "host", &format!("d/{name}")), None);
+            assert_eq!(refusal(list, "guest", &format!("/tmp/{name}")), None);
+        }
+    }
+    assert_eq!(refusal("artifacts", "guest", "/tmp/out/a"), None);
+}
+
+/// The example of the guide, up to the exact calls.
+#[tokio::test(start_paused = true)]
+async fn the_python_example_copies_in_compiles_and_copies_out() {
+    let guide = include_str!("../../../../docs/ci-scheduler.md");
+    let section = guide.split("## Files for a VM job").nth(1).unwrap();
+    let example = section.split("```json").nth(1).unwrap();
+    let mut example: Value = serde_json::from_str(example.split("```").next().unwrap()).unwrap();
+    // The path of the guide is absolute only on Windows.
+    example["targets"][0]["client_config"] = json!(client("vm"));
+    let script = example["jobs"][0]["run"]["script"].clone();
+    assert!(script.as_str().unwrap().contains("py_compile"));
+
+    let fake = Fake::new(|_, tool, arguments| file_answer(tool, arguments));
+    let summary = fake.run(&example).await;
+    assert_eq!(outcomes(&summary), [("succeeded", "")]);
+    assert_eq!(summary["succeeded"], true);
+    assert_eq!(summary["jobs"][0]["vm_cleanup"], "removed");
+    let text = summary.to_string();
+    assert!(!text.contains("hello") && !text.contains("aaaa"));
+    let calls: Vec<_> = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, tool, arguments)| (tool.clone(), arguments.clone()))
+        .collect();
+    let expected = [
+        (
+            "simple_vm_create",
+            // 70 seconds more for each of the two files.
+            json!({"vcpus": 2, "memory_mib": 2048, "lifetime_seconds": 800, "internet": false}),
+        ),
+        ("simple_vm_status", json!({"wait_seconds": 20})),
+        (
+            "simple_vm_copy_in",
+            json!({"vm_id": VM, "host_path": "src/hello.py", "guest_path": "/tmp/hello.py",
+                "as_root": false}),
+        ),
+        (
+            "simple_vm_run",
+            json!({"vm_id": VM, "script": script, "timeout_seconds": 120,
+                "as_root": false, "wait_seconds": 0}),
+        ),
+        (
+            "simple_vm_run_status",
+            json!({"vm_id": VM, "run_id": RUN, "wait_seconds": 20}),
+        ),
+        (
+            "simple_vm_copy_out",
+            json!({"vm_id": VM, "guest_path": "/tmp/hello.pyc", "host_path": "out/hello.pyc",
+                "as_root": false, "overwrite": false}),
+        ),
+        ("simple_vm_delete", json!({"vm_id": VM})),
+    ];
+    assert_eq!(
+        calls,
+        expected.map(|(tool, arguments)| (tool.to_owned(), arguments))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_input_without_a_clear_receipt_stops_the_job_before_its_script() {
+    let good = || receipt("guest_path", "/tmp/a.py");
+    let with = |key: &str, wrong: Value| {
+        let mut value = good();
+        value[key] = wrong;
+        Reply::Value(value)
+    };
+    let mut cases = vec![
+        Reply::Fault("file transfer is not enabled in server configuration"),
+        Reply::Fault("private reason"),
+        Reply::Error(-32602, "private reason", Value::Null),
+        Reply::Close,
+        Reply::Hang,
+        Reply::Text("not JSON"),
+        Reply::Value(json!({})),
+        Reply::Value(receipt("host_path", "/tmp/a.py")),
+        with("guest_path", "/tmp/b.py".into()),
+        with("sha256", "A".repeat(64).into()),
+        with("sha256", "a".repeat(63).into()),
+    ];
+    for bytes in [json!(null), json!(-1), json!("5"), json!(67_108_865)] {
+        cases.push(with("bytes", bytes));
+    }
+    for (index, reply) in cases.into_iter().enumerate() {
+        let reply = Mutex::new(Some(reply));
+        // A second copy would find no answer.
+        let fake = Fake::new(move |_, tool, arguments| match tool {
+            "simple_vm_copy_in" => reply.lock().unwrap().take().unwrap(),
+            _ => file_answer(tool, arguments),
+        });
+        let summary = fake.run(&build_then_host()).await;
+        assert_eq!(
+            outcomes(&summary),
+            [("failed", "copy_in"), ("skipped", "dependency")],
+            "case {index}"
+        );
+        assert_eq!(summary["jobs"][0]["vm_cleanup"], "removed", "case {index}");
+        assert!(!summary.to_string().contains("private"), "case {index}");
+        assert_eq!(fake.calls("simple_vm_copy_in").len(), 1, "case {index}");
+        for never in ["simple_vm_run", "simple_vm_copy_out", "run_command"] {
+            assert!(fake.calls(never).is_empty(), "case {index}: {never}");
+        }
+        assert_eq!(
+            fake.calls("simple_vm_delete"),
+            [("vm".to_owned(), json!({"vm_id": VM}))],
+            "case {index}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_artifact_without_a_clear_receipt_fails_the_job_and_is_never_copied_again() {
+    let wrong = |key: &str, value: Value| {
+        let mut answer = receipt("host_path", "private-out/a.bin");
+        answer[key] = value;
+        Reply::Value(answer)
+    };
+    let cases = [
+        (
+            Reply::Fault("host_path already exists; set overwrite to replace it"),
+            "failed",
+        ),
+        (
+            Reply::Fault("the guest refused: cannot read guest_path: private"),
+            "failed",
+        ),
+        (Reply::Error(-32602, "private", Value::Null), "failed"),
+        (
+            Reply::Fault("the transfer did not finish and the VM is being removed: private"),
+            "unknown",
+        ),
+        (Reply::Fault("internal error"), "unknown"),
+        (Reply::Error(-32603, "private", Value::Null), "unknown"),
+        (Reply::Close, "unknown"),
+        (Reply::Hang, "unknown"),
+        (Reply::Text("not JSON"), "unknown"),
+        (Reply::Value(json!({})), "unknown"),
+        (wrong("host_path", "private-out/b.bin".into()), "unknown"),
+        (wrong("bytes", json!(67_108_865)), "unknown"),
+        (wrong("sha256", json!(null)), "unknown"),
+    ];
+    for (index, (reply, outcome)) in cases.into_iter().enumerate() {
+        let reply = Mutex::new(Some(reply));
+        let fake = Fake::new(move |_, tool, arguments| match tool {
+            "simple_vm_copy_out" => reply.lock().unwrap().take().unwrap(),
+            _ => file_answer(tool, arguments),
+        });
+        let summary = fake.run(&build_then_host()).await;
+        assert_eq!(
+            outcomes(&summary),
+            [(outcome, "copy_out"), ("skipped", "dependency")],
+            "case {index}"
+        );
+        // The script itself did pass.
+        assert_eq!(summary["jobs"][0]["exit_code"], 0, "case {index}");
+        assert_eq!(summary["jobs"][0]["vm_cleanup"], "removed", "case {index}");
+        assert_eq!(summary["succeeded"], false, "case {index}");
+        assert!(!summary.to_string().contains("private"), "case {index}");
+        assert_eq!(fake.calls("simple_vm_run").len(), 1, "case {index}");
+        assert_eq!(fake.calls("simple_vm_copy_out").len(), 1, "case {index}");
+        assert_eq!(fake.calls("simple_vm_delete").len(), 1, "case {index}");
+        assert!(fake.calls("run_command").is_empty(), "case {index}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_script_that_did_not_succeed_gives_no_artifacts() {
+    for (end, outcome, reason) in [
+        (
+            json!({"run_id": RUN, "status": "exited", "exit_code": 7}),
+            "failed",
+            "exit_code",
+        ),
+        (
+            json!({"run_id": RUN, "status": "timed_out", "exit_code": null}),
+            "failed",
+            "timeout",
+        ),
+        (
+            json!({"run_id": RUN, "status": "exited"}),
+            "unknown",
+            "malformed_reply",
+        ),
+    ] {
+        let fake = Fake::new(move |_, tool, arguments| match tool {
+            "simple_vm_run_status" => Reply::Value(end.clone()),
+            _ => file_answer(tool, arguments),
+        });
+        let summary = fake.run(&file(&[vm("vm")], &[build("build")])).await;
+        assert_eq!(outcomes(&summary), [(outcome, reason)]);
+        assert_eq!(fake.calls("simple_vm_copy_in").len(), 2);
+        assert!(fake.calls("simple_vm_copy_out").is_empty());
+        assert_eq!(summary["jobs"][0]["vm_cleanup"], "removed");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupt_at_any_step_of_a_file_job_sends_only_the_removal() {
+    for (at, outcome) in [
+        ("simple_vm_create", "skipped"),
+        ("simple_vm_status", "skipped"),
+        ("simple_vm_copy_in", "skipped"),
+        ("simple_vm_run", "unknown"),
+        ("simple_vm_run_status", "unknown"),
+        ("simple_vm_copy_out", "unknown"),
+    ] {
+        // Its answer comes at once or, except for the VM's ID, never.
+        for hang in [false, true] {
+            if hang && at == "simple_vm_create" {
+                continue;
+            }
+            let stop = Shutdown::default();
+            let interrupt = stop.clone();
+            let fake = Fake::new(move |_, tool, arguments| {
+                if tool == at {
+                    interrupt.cancel();
+                    if hang {
+                        return Reply::Hang;
+                    }
+                }
+                file_answer(tool, arguments)
+            });
+            let summary = fake.run_until(&build_then_host(), &stop).await;
+            assert_eq!(
+                outcomes(&summary),
+                [(outcome, "interrupted"), ("skipped", "interrupted")],
+                "{at} {hang}"
+            );
+            assert_eq!(summary["jobs"][0]["vm_cleanup"], "removed", "{at} {hang}");
+            let calls = fake.calls.lock().unwrap();
+            let after: Vec<_> = calls
+                .iter()
+                .map(|(_, tool, _)| tool.as_str())
+                .skip_while(|tool| *tool != at)
+                .skip(1)
+                .collect();
+            assert_eq!(after, ["simple_vm_delete"], "{at} {hang}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_vm_that_was_never_confirmed_is_reported_and_never_touched() {
     let lost: [fn() -> Reply; 4] = [

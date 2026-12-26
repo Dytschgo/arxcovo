@@ -2,7 +2,7 @@
 //! contacted. A refusal names a job or target only after that name was checked,
 //! and never repeats another value from the file.
 use crate::development::Request;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::{collections::BTreeSet, fmt, num::NonZeroU64, path::PathBuf};
 
 const VERSION: u32 = 1;
@@ -13,6 +13,12 @@ const MAX_JOBS: usize = 64;
 const MAX_NAME: usize = 48;
 /// What a delegated build accepts for its arguments and for its output.
 const MAX_REMOTE_BYTES: usize = 4096;
+/// Inputs, and also artifacts, of one job.
+const MAX_FILES: usize = 8;
+const MAX_FILE_PATH: usize = 240;
+const MAX_FILE_NAME: usize = 64;
+/// The only guest directory for files. `nobody` can write there.
+const GUEST_DIR: &str = "/tmp/";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Refusal(String);
@@ -57,6 +63,26 @@ struct FileJob {
     run: Work,
     #[serde(default = "default_timeout")]
     timeout_s: u32,
+    #[serde(default, deserialize_with = "present")]
+    inputs: Option<Vec<FileCopy>>,
+    #[serde(default, deserialize_with = "present")]
+    artifacts: Option<Vec<FileCopy>>,
+}
+
+/// `None` is only for a field that is not there; `null` is refused.
+fn present<'de, D: Deserializer<'de>>(
+    list: D,
+) -> std::result::Result<Option<Vec<FileCopy>>, D::Error> {
+    Vec::deserialize(list).map(Some)
+}
+
+/// One file that a VM job gets or gives back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileCopy {
+    /// Relative to the transfer directory of the simple-mode daemon.
+    pub(super) host: String,
+    pub(super) guest: String,
 }
 
 fn default_timeout() -> u32 {
@@ -248,6 +274,126 @@ fn image(value: &str) -> bool {
         && value != "default"
 }
 
+/// A name that is the same plain file on Windows and on Linux: not hidden, no
+/// device, and no other spelling that Windows would take for it.
+fn plain_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.to_ascii_uppercase();
+    let numbered = ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port)
+            .is_some_and(|rest| matches!(rest.as_bytes(), [b'0'..=b'9']))
+    });
+    (1..=MAX_FILE_NAME).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with('.')
+        && !numbered
+        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+}
+
+fn plain_path(path: &str) -> bool {
+    path.len() <= MAX_FILE_PATH && path.split('/').all(plain_name)
+}
+
+/// Whether two checked paths are the same, or one is a directory of the other.
+/// Windows does not tell upper from lower case, so nothing here does.
+fn overlap(one: &str, other: &str) -> bool {
+    let (one, other) = (one.to_ascii_lowercase(), other.to_ascii_lowercase());
+    let (short, long) = if one.len() <= other.len() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    long.strip_prefix(short.as_str())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn separate(paths: &[&str]) -> bool {
+    paths
+        .iter()
+        .enumerate()
+        .all(|(at, path)| paths[..at].iter().all(|earlier| !overlap(earlier, path)))
+}
+
+impl FileJob {
+    /// What this job's own lists must hold, whatever the other jobs have.
+    fn check_files(&self) -> Result<()> {
+        let name = &self.name;
+        require(
+            matches!(self.run, Work::Script(_))
+                || (self.inputs.is_none() && self.artifacts.is_none()),
+            || format!("job {name}: only a VM job can have inputs or artifacts, even empty ones"),
+        )?;
+        let inputs = self.inputs.as_deref().unwrap_or_default();
+        let artifacts = self.artifacts.as_deref().unwrap_or_default();
+        require(
+            inputs.len() <= MAX_FILES && artifacts.len() <= MAX_FILES,
+            || format!("job {name}: at most {MAX_FILES} inputs and {MAX_FILES} artifacts"),
+        )?;
+        let files = || inputs.iter().chain(artifacts);
+        require(files().all(|file| plain_path(&file.host)), || {
+            format!(
+                "job {name}: a host path must be relative, at most {MAX_FILE_PATH} bytes, with / between plain names of A-Z, a-z, 0-9, ., - and _"
+            )
+        })?;
+        let in_tmp = |file: &FileCopy| file.guest.strip_prefix(GUEST_DIR).is_some_and(plain_path);
+        require(files().all(in_tmp), || {
+            format!(
+                "job {name}: a guest path must be below {GUEST_DIR}, with / between plain names of A-Z, a-z, 0-9, ., - and _"
+            )
+        })?;
+        // A new VM has no directories there yet, and a copy makes none.
+        require(
+            inputs
+                .iter()
+                .all(|file| !file.guest[GUEST_DIR.len()..].contains('/')),
+            || format!("job {name}: an input must be directly in {GUEST_DIR}"),
+        )?;
+        let guests: Vec<_> = files().map(|file| file.guest.as_str()).collect();
+        let hosts: Vec<_> = inputs.iter().map(|file| file.host.as_str()).collect();
+        require(separate(&guests) && separate(&hosts), || {
+            format!("job {name}: two of its files have the same or overlapping paths")
+        })
+    }
+}
+
+/// Every job's files, and that no artifact meets another file of the pipeline.
+fn check_files(jobs: &[FileJob]) -> Result<()> {
+    for job in jobs {
+        job.check_files()?;
+    }
+    let mut placed: Vec<&str> = Vec::new();
+    for job in jobs {
+        for file in job.artifacts.iter().flatten() {
+            require(
+                placed.iter().all(|other| !overlap(other, &file.host)),
+                || {
+                    format!(
+                        "job {}: an artifact overlaps another artifact of this pipeline",
+                        job.name
+                    )
+                },
+            )?;
+            placed.push(&file.host);
+        }
+    }
+    for job in jobs {
+        let mut inputs = job.inputs.iter().flatten();
+        require(
+            inputs.all(|file| placed.iter().all(|other| !overlap(other, &file.host))),
+            || {
+                format!(
+                    "job {}: an input overlaps an artifact of this pipeline",
+                    job.name
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// A job whose needs and targets are positions in its [`Pipeline`].
 pub(super) struct Job {
     pub(super) name: String,
@@ -256,6 +402,10 @@ pub(super) struct Job {
     pub(super) targets: Vec<usize>,
     pub(super) work: Work,
     pub(super) timeout_s: u32,
+    /// Copied into the VM before the script. Only a script has any.
+    pub(super) inputs: Vec<FileCopy>,
+    /// Copied out of the VM after the script succeeded.
+    pub(super) artifacts: Vec<FileCopy>,
     /// One more than the highest stage it needs, from 1.
     pub(super) stage: usize,
 }
@@ -315,6 +465,7 @@ impl Pipeline {
             }
             links.push((needs, targets));
         }
+        check_files(&file.jobs)?;
         let stages =
             stages(&links).ok_or_else(|| Refusal("the needs of the jobs form a circle".into()))?;
         let jobs = file
@@ -328,6 +479,8 @@ impl Pipeline {
                 targets,
                 work: job.run,
                 timeout_s: job.timeout_s,
+                inputs: job.inputs.unwrap_or_default(),
+                artifacts: job.artifacts.unwrap_or_default(),
                 stage,
             })
             .collect();

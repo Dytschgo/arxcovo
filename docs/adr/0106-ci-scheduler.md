@@ -1,6 +1,6 @@
 # 0106: Build scheduler as a client
 
-Status: owner-directed, 2026-12-26. Not verified on real hardware.
+Status: owner-directed, 2026-12-26. Extended for VM files on 2026-12-27.
 
 The owner wants builds to run in parallel on their own hosts and VMs. Arxcovo
 schedules them first; GitHub Actions comes later.
@@ -46,7 +46,16 @@ A job is sent at most once. An answer counts only for what it proves:
 - Falling back to another target after a failure hides which computer did what,
   and can run a job twice.
 
+## VM files
+
+A build can use explicit file lists on temporary VMs through the existing
+simple-mode transfer directory. The daemon checks the paths and content. The
+scheduler checks each receipt, never overwrites a host file and removes the VM
+after any copy failure. It has no file access on behalf of the target. Keeping
+each input separate from every output prevents racing a producer or reusing a
+stale artifact from an earlier run.
+
 ## Left out
 
-Source copy into VMs, output and artifacts, triggers, history, and GitHub
-Actions. Each needs its own decision.
+Console output, artifact storage, triggers, history and GitHub Actions are
+outside this command.
