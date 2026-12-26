@@ -144,10 +144,14 @@ impl Runner {
 
     /// `None` when the owner interrupts before `work` ends.
     async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        // A first poll can already send an RPC, even if no reply is ready.
+        if self.stop.is_cancelled() {
+            return None;
+        }
         tokio::select! {
             biased;
-            value = work => Some(value),
             () = self.stop.cancelled() => None,
+            value = work => Some(value),
         }
     }
 
@@ -198,7 +202,10 @@ impl Runner {
         let budget = Duration::from_secs(timeout_s.into()) + HOST_SLACK;
         self.unless_stopped(session.call("run_command", &arguments, budget))
             .await
-            .map_or_else(|| Report::unknown("interrupted"), host_report)
+            .map_or_else(
+                || Report::unknown("interrupted"),
+                |reply| host_report(reply, remote.is_some()),
+            )
     }
 
     async fn vm(&self, target: &Target, vm: &Vm, script: &str, timeout_s: u32) -> Report {
@@ -214,6 +221,9 @@ impl Runner {
         });
         if let Some(image) = &vm.image {
             arguments["image"] = image.as_str().into();
+        }
+        if self.stop.is_cancelled() {
+            return Report::skipped("interrupted");
         }
         // Not cut short by an interrupt: its answer is the only proof of which
         // VM is ours.
@@ -363,9 +373,9 @@ const NOT_STARTED: [(&str, &str); 8] = [
     ("unavailable", "unavailable"),
 ];
 
-fn host_report(reply: Result<Value, CallError>) -> Report {
+fn host_report(reply: Result<Value, CallError>, forwarded: bool) -> Report {
     match reply {
-        Ok(value) => finished(&value),
+        Ok(value) => finished(&value, forwarded),
         Err(CallError::Unsent) => Report::refused("not_sent"),
         Err(CallError::Answered {
             code,
@@ -392,47 +402,61 @@ fn host_report(reply: Result<Value, CallError>) -> Report {
     }
 }
 
-/// The result of `run_command`. A forwarded build has the target's own facts
-/// one level down; the Windows foreground daemon gives no `outcome`.
-fn finished(value: &Value) -> Report {
-    let facts = value
-        .get("target_activity")
-        .filter(|facts| facts.is_object())
-        .unwrap_or(value);
-    let exit_code = facts["exit_code"].as_i64();
-    let stopped = match facts["stop_reason"].as_str() {
-        Some("timeout") => Some("timeout"),
-        Some("output_limit") => Some("output_limit"),
-        Some("cancelled") => Some("cancelled"),
-        Some("shutdown") => Some("shutdown"),
-        Some("failed") => Some("failed"),
-        _ => None,
+/// A forwarded build must carry the target's own matching terminal facts.
+/// Windows foreground commands report the stop reason without an outcome.
+fn finished(value: &Value, forwarded: bool) -> Report {
+    let malformed = || Report::unknown("malformed_reply");
+    let outcome = match value.get("outcome") {
+        Some(value) => match value.as_str() {
+            Some("refused" | "rejected") => return Report::refused("refused_by_target"),
+            Some("unknown") => return Report::unknown("no_result"),
+            Some(end @ ("succeeded" | "failed")) => Some(end),
+            _ => return malformed(),
+        },
+        None if !forwarded => None,
+        None => return malformed(),
     };
-    let outcome = value.get("outcome").map(Value::as_str);
-    if matches!(outcome, Some(Some("refused" | "rejected"))) {
-        return Report::refused("refused_by_target");
+    let facts = match (forwarded, value.get("target_activity")) {
+        (true, Some(activity)) if activity["outcome"].as_str() == outcome => activity,
+        (false, None) => value,
+        _ => return malformed(),
+    };
+    match facts["cleanup_confirmed"].as_bool() {
+        Some(true) => {}
+        Some(false) => return Report::unknown("cleanup_unconfirmed"),
+        None => return malformed(),
     }
-    if facts["cleanup_confirmed"] == false {
-        return Report::unknown("cleanup_unconfirmed");
+    if outcome.is_none() && facts["matches_current_user"] != true {
+        return malformed();
     }
+    let exit_code = facts["exit_code"].as_i64();
+    let top = facts.get("stop_reason");
+    let detail = facts["metadata"].get("stop_reason");
+    if top.is_some() && detail.is_some() && top != detail {
+        return malformed();
+    }
+    let stop = top.or(detail);
+    let stopped = match stop.map(Value::as_str) {
+        None | Some(Some("exited")) => None,
+        Some(Some("timeout")) => Some("timeout"),
+        Some(Some("output_limit")) => Some("output_limit"),
+        Some(Some("cancelled")) => Some("cancelled"),
+        Some(Some("shutdown")) => Some("shutdown"),
+        Some(Some("failed")) => Some("failed"),
+        _ => return malformed(),
+    };
     match outcome {
-        Some(Some("succeeded")) if stopped.is_none() && matches!(exit_code, None | Some(0)) => {
-            let mut report = Report::new(Outcome::Succeeded, None);
-            report.exit_code = exit_code;
-            report
-        }
-        Some(Some("failed")) => {
+        Some("succeeded") if stopped.is_none() && exit_code == Some(0) => Report::exited(exit_code),
+        Some("failed") => {
             let exited = exit_code.is_some_and(|code| code != 0);
             let mut report =
                 Report::failed(stopped.unwrap_or(if exited { "exit_code" } else { "failed" }));
             report.exit_code = exit_code;
             report
         }
-        Some(Some("unknown")) => Report::unknown("no_result"),
-        Some(_) => Report::unknown("malformed_reply"),
-        None if facts["cleanup_confirmed"] != true => Report::unknown("malformed_reply"),
         None if facts["stop_reason"] == "exited" => Report::exited(exit_code),
-        None => stopped.map_or_else(|| Report::unknown("malformed_reply"), Report::failed),
+        None => stopped.map_or_else(malformed, Report::failed),
+        _ => malformed(),
     }
 }
 
@@ -479,4 +503,22 @@ fn lower_hex(value: &Value, digits: usize) -> Option<String> {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
     .then(|| text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_cancelled_dispatch_never_polls_the_send() {
+        let runner = Runner {
+            connect: Arc::new(|_| None),
+            stop: Shutdown::default(),
+        };
+        runner.stop.cancel();
+        let mut sent = false;
+        let reply = runner.unless_stopped(async { sent = true }).await;
+        assert!(reply.is_none() && !sent);
+    }
 }

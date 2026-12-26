@@ -141,10 +141,12 @@ impl Schedule<'_> {
                 .needs
                 .iter()
                 .any(|need| self.satisfied(*need) == Some(false));
-            let reason = if needs_failed {
-                "dependency"
-            } else if stopped {
+            // A stop cancels every remaining job in the same pass. Earlier
+            // cancellations in this pass aren't failed prerequisites.
+            let reason = if stopped {
                 "interrupted"
+            } else if needs_failed {
+                "dependency"
             } else if job.targets.iter().all(|target| {
                 self.held
                     .contains(&self.pipeline.targets[*target].resource())

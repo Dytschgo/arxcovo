@@ -181,7 +181,14 @@ impl Fake {
 /// What the Windows foreground daemon answers.
 fn exited(code: i32) -> Value {
     json!({"stop_reason": "exited", "exit_code": code, "cleanup_confirmed": true,
-        "stdout": "private output", "stderr": ""})
+        "matches_current_user": true, "stdout": "private output", "stderr": ""})
+}
+
+fn forwarded(code: i32) -> Value {
+    let end = if code == 0 { "succeeded" } else { "failed" };
+    json!({"outcome": end, "target_activity": {
+        "outcome": end, "exit_code": code, "cleanup_confirmed": true,
+    }})
 }
 
 /// (outcome, reason) of each job.
@@ -355,8 +362,9 @@ fn a_plan_lists_the_stages_without_private_values() {
 
 #[tokio::test(start_paused = true)]
 async fn independent_jobs_run_together_and_one_target_does_one_job_at_a_time() {
-    let fake = Fake::new(|_, tool, _| match tool {
+    let fake = Fake::new(|client, tool, _| match tool {
         "discover_build_targets" => Reply::Value(json!({"targets": [2]})),
+        _ if client == "linux" => Reply::After(10, forwarded(0)),
         _ => Reply::After(10, exited(0)),
     });
     // `same` is this computer under another name.
@@ -424,14 +432,14 @@ async fn a_host_answer_becomes_only_what_it_proves() {
         (Reply::Value(exited(1)), "failed", "exit_code"),
         (
             Reply::Value(
-                json!({"stop_reason": "timeout", "exit_code": null, "cleanup_confirmed": true}),
+                json!({"stop_reason": "timeout", "exit_code": null, "cleanup_confirmed": true, "matches_current_user": true}),
             ),
             "failed",
             "timeout",
         ),
         (
             Reply::Value(
-                json!({"stop_reason": "output_limit", "exit_code": null, "cleanup_confirmed": true}),
+                json!({"stop_reason": "output_limit", "exit_code": null, "cleanup_confirmed": true, "matches_current_user": true}),
             ),
             "failed",
             "output_limit",
@@ -449,19 +457,21 @@ async fn a_host_answer_becomes_only_what_it_proves() {
             "malformed_reply",
         ),
         (
-            Reply::Value(json!({"outcome": "succeeded", "exit_code": 0})),
+            Reply::Value(
+                json!({"outcome": "succeeded", "cleanup_confirmed": true, "exit_code": 0}),
+            ),
             "succeeded",
             "",
         ),
         (
-            Reply::Value(json!({"outcome": "succeeded", "exit_code": 1})),
+            Reply::Value(
+                json!({"outcome": "succeeded", "cleanup_confirmed": true, "exit_code": 1}),
+            ),
             "unknown",
             "malformed_reply",
         ),
         (
-            Reply::Value(
-                json!({"operation_id": "x", "outcome": "failed", "target_activity": {"exit_code": 101}}),
-            ),
+            Reply::Value(json!({"outcome": "failed", "exit_code": 101, "cleanup_confirmed": true})),
             "failed",
             "exit_code",
         ),
@@ -516,11 +526,82 @@ async fn a_host_answer_becomes_only_what_it_proves() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn missing_or_contradictory_evidence_holds_the_host_and_blocks_dependents() {
+    let local = [
+        json!({"outcome":"succeeded", "exit_code":0}),
+        json!({"outcome":"failed","cleanup_confirmed":null,"exit_code":1}),
+        json!({"outcome":"succeeded","cleanup_confirmed":true}),
+        json!({"outcome":"succeeded","cleanup_confirmed":true,"exit_code":null}),
+        json!({"outcome":"succeeded","cleanup_confirmed":true,"exit_code":0,"stop_reason":"not_known"}),
+        json!({"outcome":"succeeded","cleanup_confirmed":true,"exit_code":0,"metadata":{"stop_reason":"timeout"}}),
+        json!({"stop_reason":"exited","cleanup_confirmed":true,"exit_code":0,"matches_current_user":false}),
+        forwarded(0),
+    ];
+    let remote_bad = [
+        exited(0),
+        json!({"outcome":"succeeded","exit_code":0,"cleanup_confirmed":true}),
+        json!({"outcome":"succeeded","target_activity":null,"exit_code":0,"cleanup_confirmed":true}),
+        json!({"outcome":"succeeded","target_activity":{"exit_code":0,"cleanup_confirmed":true,"outcome":"failed"}}),
+        json!({"outcome":"succeeded","target_activity":{"exit_code":0,"outcome":"succeeded"}}),
+        json!({"outcome":"succeeded","target_activity":{"cleanup_confirmed":true,"outcome":"succeeded"}}),
+        json!({"outcome":"failed","target_activity":{"exit_code":1,"outcome":"failed","cleanup_confirmed":false}}),
+    ];
+    for (target, replies) in [(host("pc"), &local[..]), (remote("pc", 2), &remote_bad[..])] {
+        for (index, bad) in replies.iter().enumerate() {
+            let reply = bad.clone();
+            let fake = Fake::new(move |_, tool, _| match tool {
+                "discover_build_targets" => Reply::Value(json!({"targets":[2]})),
+                "run_command" => Reply::Value(reply.clone()),
+                _ => panic!("unexpected dispatch"),
+            });
+            let summary = fake
+                .run(&file(
+                    &[target.clone(), vm("vm")],
+                    &[
+                        command("first", &[], &["pc"]),
+                        command("second", &[], &["pc"]),
+                        script("later", &["first"], &["vm"]),
+                    ],
+                ))
+                .await;
+            assert_eq!(summary["jobs"][0]["outcome"], "unknown", "case {index}");
+            assert_eq!(summary["jobs"][1]["reason"], "target_unavailable");
+            assert_eq!(summary["jobs"][2]["reason"], "dependency");
+            assert_eq!(fake.calls("run_command").len(), 1);
+            assert!(fake.calls("simple_vm_create").is_empty());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_failure_keeps_the_dedicated_or_forwarded_reason() {
+    let fake = Fake::new(|client, tool, _| match (client, tool) {
+        (_, "discover_build_targets") => Reply::Value(json!({"targets":[2]})),
+        ("linux", _) => Reply::Value(forwarded(101)),
+        _ => Reply::Value(json!({"outcome":"failed","cleanup_confirmed":true,
+            "metadata":{"stop_reason":"output_limit"}})),
+    });
+    let summary = fake
+        .run(&file(
+            &[host("pc"), remote("linux", 2)],
+            &[
+                command("first", &[], &["pc"]),
+                command("second", &[], &["linux"]),
+            ],
+        ))
+        .await;
+    assert_eq!(
+        outcomes(&summary),
+        [("failed", "output_limit"), ("failed", "exit_code")]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn after_an_unknown_end_a_target_gets_no_more_work() {
     let fake = Fake::new(|client, tool, _| match (client, tool) {
         ("pc", _) => Reply::Close,
         (_, "discover_build_targets") => Reply::Value(json!({"targets": [2]})),
-        _ => Reply::Value(json!({"outcome": "succeeded", "target_activity": {"exit_code": 0}})),
+        _ => Reply::Value(forwarded(0)),
     });
     let summary = fake
         .run(&file(
@@ -553,7 +634,7 @@ async fn after_an_unknown_end_a_target_gets_no_more_work() {
 async fn a_remote_job_names_its_target_and_never_falls_back_to_this_host() {
     let fake = Fake::new(|_, tool, _| match tool {
         "discover_build_targets" => Reply::Value(json!({"targets": [2, 5]})),
-        _ => Reply::Value(json!({"outcome": "succeeded", "target_activity": {"exit_code": 0}})),
+        _ => Reply::Value(forwarded(0)),
     });
     let summary = fake
         .run(&file(
@@ -796,6 +877,43 @@ async fn a_successful_script_cannot_unblock_a_host_job_until_the_vm_is_removed()
     assert_eq!(summary["jobs"][0]["vm_cleanup"], "unconfirmed");
     assert!(fake.calls("run_command").is_empty());
     assert_eq!(summary["succeeded"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_an_rpc_sends_only_cleanup_afterwards() {
+    for at in [
+        "simple_vm_create",
+        "simple_vm_status",
+        "discover_build_targets",
+    ] {
+        let stop = Shutdown::default();
+        let interrupt = stop.clone();
+        let fake = Fake::new(move |_, tool, _| {
+            if tool == at {
+                interrupt.cancel();
+            }
+            if tool == "discover_build_targets" {
+                return Reply::Value(json!({"targets":[2]}));
+            }
+            vm_answer(tool, 0)
+        });
+        let pipeline = if at == "discover_build_targets" {
+            file(&[remote("linux", 2)], &[command("build", &[], &["linux"])])
+        } else {
+            file(&[vm("vm")], &[script("smoke", &[], &["vm"])])
+        };
+        let summary = fake.run_until(&pipeline, &stop).await;
+        assert_eq!(summary["succeeded"], false);
+        assert!(fake.calls("run_command").is_empty());
+        assert!(fake.calls("simple_vm_run").is_empty());
+        if at == "simple_vm_create" {
+            assert!(fake.calls("simple_vm_status").is_empty());
+        }
+        if at != "discover_build_targets" {
+            assert_eq!(summary["jobs"][0]["vm_cleanup"], "removed");
+            assert_eq!(fake.calls("simple_vm_delete").len(), 1);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
