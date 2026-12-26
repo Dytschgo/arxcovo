@@ -42,6 +42,7 @@ pub(super) const DELETE: &str = "simple_vm_delete";
 pub(super) const STATIC_STATUS: &str = "simple_vm_static_status";
 pub(super) const STATIC_START: &str = "simple_vm_static_start";
 pub(super) const STATIC_STOP: &str = "simple_vm_static_stop";
+pub(super) const STATIC_HEALTH: &str = "simple_vm_static_health";
 #[cfg(test)]
 pub(super) const NAMES: &[&str] = &[
     IMAGES,
@@ -57,6 +58,7 @@ pub(super) const NAMES: &[&str] = &[
     STATIC_STATUS,
     STATIC_START,
     STATIC_STOP,
+    STATIC_HEALTH,
 ];
 
 /// Longer calls risk the client's own tool-call timeout.
@@ -321,7 +323,7 @@ pub(super) fn schema() -> Vec<Tool> {
     tools
 }
 
-fn static_tools() -> [Tool; 3] {
+fn static_tools() -> [Tool; 4] {
     [
         tool(
             STATIC_STATUS,
@@ -338,6 +340,12 @@ fn static_tools() -> [Tool; 3] {
         tool(
             STATIC_STOP,
             "Shut the static VM down, unless it is stopped already, and show it. Its disk stays. To restart it, start it again afterwards; a reboot inside the VM only stops it.",
+            &json!({}),
+            &[],
+        ),
+        tool(
+            STATIC_HEALTH,
+            "Check the static service selected by the owner. Sends one HTTP GET through the VM's existing ingress with a five-second deadline. A 2xx code is healthy. Other responses and timeouts are unhealthy. http_status is null without a valid status line. Redirects are never followed. An error means the service could not be checked.",
             &json!({}),
             &[],
         ),
@@ -508,6 +516,11 @@ fn console_value(host: &Host, args: Console) -> Result<Value, Refused> {
     Ok(value)
 }
 
+fn health_value(code: Option<u16>) -> Value {
+    let healthy = matches!(code, Some(200..=299));
+    json!({"status": if healthy { "healthy" } else { "unhealthy" }, "http_status": code})
+}
+
 fn static_status(host: &Host, wait: Duration) -> Value {
     host.static_status(wait)
         .map_or_else(|| json!({"configured":false}), |fixed| static_value(&fixed))
@@ -611,6 +624,10 @@ pub(super) fn call(
             let Nothing {} = parse(arguments)?;
             host.static_stop()?;
             Ok(static_status(host, Duration::ZERO))
+        }
+        STATIC_HEALTH => {
+            let Nothing {} = parse(arguments)?;
+            Ok(health_value(host.static_health()?))
         }
         _ => Err("unknown tool".into()),
     }

@@ -77,6 +77,17 @@ pub(super) struct StaticVmConfig {
     /// One of `images`, instead of the default one.
     #[serde(default)]
     pub image: Option<String>,
+    /// What tells whether its service is well. Without it no tool can ask.
+    #[serde(default)]
+    pub health_check: Option<HealthCheck>,
+}
+
+/// An HTTP GET of `path` from `guest_port`, which one of `forwards` offers.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HealthCheck {
+    pub guest_port: u16,
+    pub path: String,
 }
 
 /// Connections to `listen` on this host go to `guest_port` on the VM's own
@@ -103,6 +114,7 @@ fn default_auto_start() -> bool {
 
 const MAX_FORWARDS: usize = 16;
 const MAX_IMAGES: usize = 8;
+const MAX_HEALTH_PATH: usize = 256;
 /// No image can have this name, so that it never means two things.
 const RESERVED_IMAGE: &str = "default";
 /// For each image. All of them together have to fit one tool reply.
@@ -143,6 +155,21 @@ fn check_tools(image: &str, tools: &[String]) -> Result<()> {
         "simple_vm_mode.images: a tool of {image} is listed twice"
     );
     Ok(())
+}
+
+/// Safe in a request line, and the same path to every server: no other host, no
+/// query, no escapes and nothing for a server to resolve or merge.
+fn is_plain_path(path: &str) -> bool {
+    let part = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+    };
+    path.len() <= MAX_HEALTH_PATH
+        && path.strip_prefix('/').is_some_and(|rest| {
+            rest.is_empty() || rest.strip_suffix('/').unwrap_or(rest).split('/').all(part)
+        })
 }
 
 /// Addresses that only this host, its home network or its VPN can reach. What
@@ -209,6 +236,18 @@ impl StaticVmConfig {
             ensure!(
                 seen.insert((listen.ip(), listen.port())),
                 "static_vm.forwards: {listen} is listed twice"
+            );
+        }
+        if let Some(HealthCheck { guest_port, path }) = &self.health_check {
+            ensure!(
+                self.forwards
+                    .iter()
+                    .any(|forward| forward.guest_port == *guest_port),
+                "static_vm.health_check.guest_port is not a guest_port of static_vm.forwards"
+            );
+            ensure!(
+                is_plain_path(path),
+                "static_vm.health_check.path must be an absolute path of at most {MAX_HEALTH_PATH} letters, digits, -, ., _, ~ and single /, without . and .. as names"
             );
         }
         Ok(())

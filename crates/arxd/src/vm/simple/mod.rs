@@ -15,6 +15,7 @@ mod egress;
 #[cfg(test)]
 mod egress_tests;
 mod guest;
+mod health;
 mod home;
 mod host;
 mod image;

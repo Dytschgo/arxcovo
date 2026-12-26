@@ -7,6 +7,7 @@ use super::{
     config::{Settings, StaticVmConfig},
     dir::Dir,
     guest::{Command, Guest, Output, Receipt, TRANSFER_BUDGET, Tail},
+    health::Health,
     home::Home,
     image::{Image, Images, verify_image},
     ingress::Inbound,
@@ -129,6 +130,8 @@ struct Vm {
     guest: Mutex<Option<Guest>>,
     /// The running command, or the last finished one.
     run: Mutex<Option<Arc<Run>>>,
+    /// Once its inbound connections are carried. Only this run's.
+    health: Mutex<Option<Health>>,
     state: Mutex<Progress>,
     changed: Condvar,
 }
@@ -563,6 +566,27 @@ impl Host {
         vm.map_or(Ok(()), |vm| Self::halt(&vm, "stopped on request"))
     }
 
+    /// The HTTP response code of the service selected by the owner. The
+    /// answer is about the run of the VM that was asked, and is given only while
+    /// that run goes on. Whatever it is, the VM and its other work go on too.
+    pub fn static_health(&self) -> Result<Option<u16>, Refused> {
+        let check = self.fixed()?.config.health_check.as_ref();
+        let check = check.ok_or("no health check is configured for the static VM")?;
+        let vm = lock(&self.slot).fixed.clone();
+        let vm = vm
+            .filter(|vm| vm.goes_on())
+            .ok_or("the static VM is not running")?;
+        let health = lock(&vm.health).clone();
+        let health = health.ok_or("the static VM is not reachable yet; try again")?;
+        let code = health.check(check)?;
+        let slot = lock(&self.slot);
+        let same = slot.fixed.as_ref().is_some_and(|now| Arc::ptr_eq(now, &vm));
+        if !same || !vm.goes_on() {
+            return Err("the static VM was stopped during the health check".into());
+        }
+        Ok(code)
+    }
+
     fn halt(vm: &Vm, reason: &str) -> Result<(), Refused> {
         let stopped = |state: &State| matches!(state, State::Stopped(_));
         if !stopped(&vm.status().state) {
@@ -723,9 +747,13 @@ impl Host {
             if let Some(inbound) = &mut inbound
                 && lock(&vm.state).state == State::Running
                 && let Some(port) = machine.0.ingress.take()
-                && let Err(error) = inbound.attach(port)
             {
-                vm.stop(&format!("cannot carry its forwards: {error}"));
+                match inbound.attach(port) {
+                    Ok(link) => *lock(&vm.health) = Some(Health::new(link)),
+                    Err(error) => {
+                        vm.stop(&format!("cannot carry its forwards: {error}"));
+                    }
+                }
             }
             lock(&vm.state).expire();
             std::thread::sleep(TICK);
@@ -972,6 +1000,7 @@ impl Vm {
             resident: AtomicU64::new(0),
             guest: Mutex::default(),
             run: Mutex::default(),
+            health: Mutex::default(),
             state: Mutex::new(Progress {
                 state,
                 lease,
@@ -1039,6 +1068,12 @@ impl Vm {
             progress.state = State::Running;
         }
         self.changed.notify_all();
+    }
+
+    /// It runs, and nothing has asked it to stop.
+    fn goes_on(&self) -> bool {
+        let progress = lock(&self.state);
+        progress.state == State::Running && progress.stop.is_none()
     }
 
     /// The first reason stays, and is returned.
