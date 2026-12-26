@@ -13,7 +13,7 @@ export function isTrusted(stat, uid, kind) {
   if (kind === 'private-file') return stat.isFile() && stat.nlink === 1 && stat.uid === uid && (mode & 0o177) === 0;
   if (kind === 'private-directory') return stat.isDirectory() && stat.uid === uid && (mode & 0o077) === 0;
   const owned = stat.uid === uid || stat.uid === 0;
-  if (kind === 'program') return stat.isFile() && owned && (mode & 0o022) === 0;
+  if (kind === 'program') return stat.isFile() && owned && (mode & 0o6022) === 0;
   // An ancestor may be shared only when it is root's sticky directory, such as /tmp.
   return stat.isDirectory() && owned && ((mode & 0o022) === 0 || (stat.uid === 0 && (mode & 0o1000) !== 0));
 }

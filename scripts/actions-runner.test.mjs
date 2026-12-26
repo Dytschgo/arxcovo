@@ -736,6 +736,9 @@ test('judges file ownership and mode', () => {
   assert.ok(isTrusted(folder(0o041777, 0), 1000, 'ancestor') && isTrusted(folder(0o040755, 0), 1000, 'ancestor'));
   assert.ok(!isTrusted(folder(0o040777, 0), 1000, 'ancestor') && !isTrusted(folder(0o040755, 1001), 1000, 'ancestor'));
   assert.ok(isTrusted(stat(0o100755, { uid: 0 }), 1000, 'program') && !isTrusted(stat(0o100775), 1000, 'program'));
+  for (const mode of [0o104755, 0o102755]) {
+    assert.ok(!isTrusted(stat(mode, { uid: 0 }), 1000, 'program'));
+  }
 });
 
 test('reads real private files only through safe paths', { skip: process.platform !== 'linux' && 'needs Linux file modes' }, async () => {
