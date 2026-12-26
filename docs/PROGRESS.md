@@ -1,3 +1,66 @@
+## Docs Batch 89 — main `bdaabfe95` (2026-12-26)
+
+### CI speed optimization (6 PRs merged), upstream `t3os` base-image support, and Windows WHPX static VM parity
+
+**Six CI optimization PRs ([#1149](https://github.com/Dytschgo/arxcovo/pull/1149)–[#1153](https://github.com/Dytschgo/arxcovo/pull/1153), [#1156](https://github.com/Dytschgo/arxcovo/pull/1156)), owner-pinned named base images ([#1155](https://github.com/Dytschgo/arxcovo/pull/1155)) plus an upstream `t3os` base `qcow2` bake script ([#1154](https://github.com/Dytschgo/arxcovo/pull/1154)), and Windows WHPX persistent static VM + private loopback ingress parity ([#1157](https://github.com/Dytschgo/arxcovo/pull/1157)) are merged on `main`.** The last merged PR is [#1157](https://github.com/Dytschgo/arxcovo/pull/1157) (`bdaabfe955bb2fbf53b891e813cc7cf7d79d9da5`). On `bdaabfe95`, `main` CI [51916279636](https://github.com/Dytschgo/arxcovo/actions/runs/51916279636) and Ratchet [51916279716](https://github.com/Dytschgo/arxcovo/actions/runs/51916279716) are running (PR #1157's CI [51915159210](https://github.com/Dytschgo/arxcovo/actions/runs/51915159210) passed in 615 s with both `ui` jobs skipped on the same tree). The preceding `main` commit `e1209d1e5` passed full 22-job CI [51914051189](https://github.com/Dytschgo/arxcovo/actions/runs/51914051189) in **580 s (9m 40s, charged 567 s; budget satisfied)** and Ratchet [51914051141](https://github.com/Dytschgo/arxcovo/actions/runs/51914051141).
+
+- **CI speed wins on free stock GitHub Actions (zero dropped checks or tests):**
+  - Full `main` CI wall time dropped from **15m 54s (954 s)** pre-sweep (30-day median **13m 29s / 809 s** across 1,400 runs) to **9m 20s–10m 07s (560–607 s)** across recent 17–22 job `main` runs (`51904865828`: 581 s, `51906306579`: 560 s, `51909140440`: 607 s, `51914051189`: 580 s) — consistently ~5 minutes under the 900 s `ci-time-budget` limit.
+  - Linux Rust critical path dropped from **14m 30s** to **6m 12s–7m 20s** via Linux `Swatinem/rust-cache` + parallel `checks` / `build` / 3 nextest shards ([#1150](https://github.com/Dytschgo/arxcovo/pull/1150)).
+  - Slowest Windows nextest shard dropped from **394 s median** (2 shards) → **272 s** (4 shards, [#1149](https://github.com/Dytschgo/arxcovo/pull/1149)) → **144 s median** (8 shards, [#1156](https://github.com/Dytschgo/arxcovo/pull/1156), exact 4,275 Windows tests cryptographically verified).
+  - Authority-fence compiler capture dropped from **618.8 s → 181.8 s** locally with parallel Cargo + `--config profile.dev.debug=0` cache reuse, and `authority fence (windows-latest)` split out of `rust (windows-latest, checks)` into a parallel job ([#1152](https://github.com/Dytschgo/arxcovo/pull/1152)).
+  - Offline Python/PowerShell test suites run in parallel inside existing jobs, saving ~165 runner-seconds per run and fixing a timing race in `tools/fence-test/test_boot_check.py` ([#1153](https://github.com/Dytschgo/arxcovo/pull/1153)).
+  - Changed-path gating (`changes` job, [#1151](https://github.com/Dytschgo/arxcovo/pull/1151)) already proved live on [#1155](https://github.com/Dytschgo/arxcovo/pull/1155) and [#1157](https://github.com/Dytschgo/arxcovo/pull/1157) by skipping both `ui` jobs on Rust+ADR PRs; this docs-only PR is the first live test of the docs-only fast path.
+  - Empirically tested and dropped non-wins: `rust-lld` on Windows (neutral), Linux/Windows Playwright caches (slower on Linux; ~1 s for 127 MB on Windows), Windows Defender exclusions (already excluded on `windows-latest`), and 10 Windows shards (only 12 s gain with queue contention).
+- **Upstream `t3os` guest base-image support (zero forked `t3os` code):**
+  - [#1155](https://github.com/Dytschgo/arxcovo/pull/1155) adds owner-pinned named base images (`simple_vm_mode.images`, up to 8 qcow2 images fully SHA-256 verified at startup with backing-file/external-data rejection and virtual-size checks), agent selection by name only (`simple_vm_create(image)` / `static_vm.image`, zero host paths exposed), static VM `image_sha256` disk binding, Linux QEMU stderr containment, and `cloud-init-network.service` ordering for Ubuntu 26.04 / `t3os`.
+  - [#1154](https://github.com/Dytschgo/arxcovo/pull/1154) adds `scripts/bake-t3os-image.sh`, offline tests (`scripts/test_bake_t3os_image.py`), and `docs/t3os-guest-image.md` to build and seal a clean base `qcow2` from upstream `pingdotgg/t3os` under KVM with throwaway build credentials.
+  - Real `t3os` image bake and VM boot are **unverified on real hardware**.
+- **Windows WHPX persistent static VM + private loopback ingress ([#1157](https://github.com/Dytschgo/arxcovo/pull/1157)):**
+  - Enables `simple_vm_mode.static_vm` and `forwards` (`127.0.0.1` port `>= 1024` only, `SO_EXCLUSIVEADDRUSE = 1`) on Windows WHPX using the named-pipe virtserialport relay (`org.arxcovo.simple.ingress.0`), owner-private Windows DACLs (`NtCreateFile` / `FILE_OPEN_REPARSE_POINT`), `simple_vm_delete` refusal, and orderly ACPI `system_powerdown` via QEMU's private anonymous `stdin` monitor (`-mon chardev=console,mode=readline`) with a 20 s hard-kill fallback. Zero new `unsafe`, `Cargo.lock` and `arx-guest` unchanged.
+
+### Owner decisions (Dylan, 2026-12-26)
+
+Recorded directly by the coordinator (coordinator statement):
+
+- **Upstream `t3os` base-image route (Option B):** approved using upstream `pingdotgg/t3os` unmodified as an owner-pinned Arxcovo guest base image rather than forking/maintaining `t3os` code.
+- **CI speedup sweep & auto-merge of verified wins:** requested a 2×–4× CI speedup sweep, ranked `"CI Win"` PRs with before/after timing, 30-day savings, and risk, plus Blacksmith/Depot evaluation; authorized auto-merging low-risk verified CI wins overnight while continuing Arxcovo project work (all review, CI, and Ratchet gates kept intact).
+
+### Merged
+
+Builders are taken from commit trailers (or coordinator where omitted); reviews are from the `agent-review` status (delta reviews follow rebases onto `main`).
+
+| PR | Merge | Content | Builder | Review |
+| --- | --- | --- | --- | --- |
+| [#1148](https://github.com/Dytschgo/arxcovo/pull/1148) | `9a104d942` | Docs Batch 88: PR #1147 static VM live deploy and follow-up notes | Coordinator | Claude Opus 5.6 high: PASS (3 non-blocking notes) |
+| [#1150](https://github.com/Dytschgo/arxcovo/pull/1150) | `2a0c07f33` | CI Win #2: Linux Rust cache + parallel `checks` / `build` / 3 nextest shards | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS |
+| [#1149](https://github.com/Dytschgo/arxcovo/pull/1149) | `1ccf0a453` | CI Win #3: Expand Windows nextest sharding 2 → 4 shards | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS + delta PASS on rebase |
+| [#1152](https://github.com/Dytschgo/arxcovo/pull/1152) | `e5255200b` | CI Win #1: Parallel authority-fence capture + split `authority fence (windows-latest)` | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS + delta PASS on rebase |
+| [#1153](https://github.com/Dytschgo/arxcovo/pull/1153) | `964f9c973` | CI Win #5: Parallelize offline Python/PowerShell suites + `test_boot_check.py` race fix | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS + delta PASS after rebase & Playwright cache removal |
+| [#1151](https://github.com/Dytschgo/arxcovo/pull/1151) | `0f4337df9` | CI Win #4: Changed-path gating (`changes` job) for docs-only & scoped PRs | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS + delta PASS on 18-job rebase |
+| [#1155](https://github.com/Dytschgo/arxcovo/pull/1155) | `55b3f64e9` | Owner-pinned named base images (`simple_vm_mode.images`, `static_vm.image`) + ADR 0105 | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS + identical-diff delta PASS on rebase |
+| [#1154](https://github.com/Dytschgo/arxcovo/pull/1154) | `3589fdcec` | Upstream `t3os` base `qcow2` bake script, offline tests, and owner guide | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS + identical-diff delta PASS on rebase |
+| [#1156](https://github.com/Dytschgo/arxcovo/pull/1156) | `e1209d1e5` | CI Win #6: Expand Windows nextest sharding 4 → 8 shards | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS |
+| [#1157](https://github.com/Dytschgo/arxcovo/pull/1157) | `bdaabfe95` | Windows WHPX persistent `static_vm` + private `127.0.0.1` ingress parity + ADR 0105 | Claude Opus 5.6 | Gemini `gemini-4-neon` high: PASS |
+
+### Real hardware evidence (coordinator statement)
+
+- **Sentinel host `cloudflared` + `ExecStartPre` staged (since Batch 88):**
+  - Added `ExecStartPre` stale-socket cleanup to `arxcovo-simple.service` and verified `/healthz` HTTP 200 without restarting the live `apps` static VM.
+  - Installed `cloudflared` `2026.12.2` (SHA-256 verified against the official GitHub release) on Sentinel and created remotely managed Cloudflare Tunnel `arxcovo-sentinel-apps` (fallback `http_status:404`, zero public DNS records, zero exposed routes); waiting on owner site repo(s)/domain(s) and connector token delivery before connecting public routes.
+- **Windows (WHPX) live static VM & private ingress check (PR [#1157](https://github.com/Dytschgo/arxcovo/pull/1157), pinned Ubuntu 24.04 image in separate temporary state):**
+  - Verified `curl.exe` HTTP response and a 40 MB checksummed download through `127.0.0.1` loopback ingress; confirmed only `127.0.0.1` listened and non-loopback host addresses refused connection.
+  - Verified `simple_vm_delete` refused the static VM both running and stopped.
+  - Verified sentinel file, VM ID, and web service persisted across both clean `arxd` restart (orderly 4–6 s ACPI guest shutdown) and forced kill.
+  - Verified a concurrent throwaway VM ran and deleted while the static VM continued serving.
+  - Note: a Windows simple-mode install needs a refreshed Linux `arx-guest` binary (built from `main` after [#1147](https://github.com/Dytschgo/arxcovo/pull/1147)) before enabling `static_vm` ingress; `t3os` remains **unverified on real hardware**.
+
+### Next steps
+
+- Deliver morning CI Win ranking + Blacksmith vs Depot evaluation to Dylan and await owner decision on whether to enable selective Blacksmith 8-vCPU runners for the two Rust build jobs (or split the `arxd` crate to cut the 159 s single-unit lib test compile).
+- Wire up Sentinel `cloudflared` connector and first site repo(s)/domain(s) when Dylan is ready, and optionally run a live `scripts/bake-t3os-image.sh` KVM bake + boot test.
+- On hold (unchanged): strict Step 6 Sentinel session, further strict-card audits, DNS trials and [#1136](https://github.com/Dytschgo/arxcovo/pull/1136), [#1117](https://github.com/Dytschgo/arxcovo/pull/1117), [#555](https://github.com/Dytschgo/arxcovo/pull/555), Ratchet standalone work, and Step 7 hardening.
+
 ## Docs Batch 88 — main `6302e6c6c` (2026-12-26)
 
 ### Persistent static VM (`apps`) live on Sentinel (Linux KVM)
