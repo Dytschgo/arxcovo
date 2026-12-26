@@ -250,6 +250,91 @@ test('the fourteen-job layout splits Linux Rust and measures its build plus slow
   }
 });
 
+test('the sixteen-job layout combines split Linux Rust with all four Windows shards', () => {
+  const sixteen = () => {
+    const data = linuxSplitSample();
+    const shard = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, shard 1/2)');
+    data.jobs.jobs = data.jobs.jobs.filter(job => !job.name.startsWith('rust (windows-latest, shard '));
+    data.jobs.jobs.push(...[700, 720, 850, 690].map((end, i) => ({
+      ...shard, id: 20 + i, name: `rust (windows-latest, shard ${i + 1}/4)`, completed_at: iso(end),
+    })));
+    data.jobs.total_count = data.jobs.jobs.length;
+    assert.equal(data.jobs.total_count, 16);
+    return data;
+  };
+  const shard = (data, name) => data.jobs.jobs.find(job => job.name === `rust (windows-latest, shard ${name})`);
+  const main = measure(sixteen());
+  assert.deepEqual([main.credit, main.longestJobSeconds], ['applied', 640]);
+  const slowWin = sixteen();
+  shard(slowWin, '3/4').started_at = iso(450);
+  assert.equal(measure(slowWin).longestJobSeconds, 650);
+  const slowLin = sixteen();
+  slowLin.jobs.jobs.find(job => job.name === 'authority fence (ubuntu-latest)').completed_at = iso(300);
+  slowLin.jobs.jobs.find(job => job.name === 'rust (ubuntu-latest, shard 3/3)').completed_at = iso(840);
+  assert.equal(measure(slowLin).longestJobSeconds, 630);
+  const early = sixteen();
+  shard(early, '4/4').started_at = iso(449);
+  assertSplitInvalid(early, 'Windows shard 4/4 started before Windows build completed');
+  const dup = sixteen();
+  shard(dup, '4/4').name = 'rust (windows-latest, shard 3/4)';
+  assertSplitInvalid(dup, 'duplicate Windows shard in sixteen-job layout');
+});
+
+test('the fenced twelve-job layout requires all four Windows shards and stays distinct from the macOS twelve-job layout', () => {
+  const twelve = () => {
+    const data = fencedSample();
+    const jobs = data.jobs.jobs.filter(job => !job.name.endsWith('(macos-latest)') && !job.name.includes('shard'));
+    const shard = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, shard 1/2)');
+    // Shard 3 is the slowest: 250 s of build plus 350 s of tests.
+    const shards = [700, 720, 850, 690].map((end, i) => ({ ...shard, id: 20 + i, name: `rust (windows-latest, shard ${i + 1}/4)`, completed_at: iso(end) }));
+    data.jobs.jobs = [...jobs, ...shards];
+    data.jobs.total_count = data.jobs.jobs.length;
+    assert.equal(data.jobs.total_count, 12);
+    return data;
+  };
+  const invalid = (change, detail) => {
+    const data = twelve();
+    change(data);
+    assertSplitInvalid(data, detail);
+  };
+  const shard = (data, name) => data.jobs.jobs.find(job => job.name === `rust (windows-latest, shard ${name})`);
+  const main = measure(twelve());
+  assert.deepEqual([main.credit, main.longestJobSeconds], ['applied', 640]);
+  const slow = twelve();
+  // The authority fence sets 640 s above. A slower third shard must set the path instead.
+  shard(slow, '3/4').started_at = iso(450);
+  assert.equal(measure(slow).longestJobSeconds, 650);
+  assert.deepEqual(main.jobs.map(job => job.name).filter(name => name.includes('shard')),
+    [1, 2, 3, 4].map(i => `rust (windows-latest, shard ${i}/4)`));
+  const pull = twelve();
+  Object.assign(pull.run, { event: 'pull_request', head_repository: { id: 7 } });
+  assert.equal(measure(pull, pull.run, 'candidate', 7).credit, 'applied');
+  for (const { name } of main.jobs) {
+    for (const conclusion of ['failure', 'cancelled']) {
+      const broken = twelve();
+      broken.jobs.jobs.find(job => job.name === name).conclusion = conclusion;
+      assert.equal(measure(broken).credit, 'withheld:not-green', `${name} ${conclusion}`);
+    }
+    invalid(data => { data.jobs.jobs.find(job => job.name === name).name = 'ui (macos-latest)'; }, `missing ${name}`);
+  }
+  for (const i of [1, 2, 3, 4]) {
+    invalid(data => { shard(data, `${i}/4`).started_at = iso(449); }, `shard ${i} started before the build completed`);
+    invalid(data => { shard(data, `${i}/4`).name = `rust (windows-latest, shard ${i}/2)`; }, `shard ${i} from the two-shard layout`);
+    invalid(data => { shard(data, `${i}/4`).completed_at = iso(851); }, `gates created before shard ${i} completed`);
+    invalid(data => {
+      data.jobs.jobs.splice(data.jobs.jobs.indexOf(shard(data, `${i}/4`)), 1);
+      data.jobs.total_count = 11;
+    }, `eleven jobs without shard ${i}`);
+  }
+  invalid(data => { shard(data, '4/4').name = 'rust (windows-latest, shard 3/4)'; }, 'duplicate shard');
+  invalid(data => {
+    data.jobs.jobs = data.jobs.jobs.filter(job => !/shard [34]/.test(job.name));
+    data.jobs.total_count = 10;
+  }, 'half of the four-shard layout cannot pass as the ten-job layout');
+  invalid(data => { data.jobs.jobs.find(job => job.name === 'authority fence (ubuntu-latest)').name = 'rust (macos-latest)'; },
+    'four shards without the fence cannot pass as the macOS layout');
+});
+
 test('the fenced layout adds the Linux authority fence as a worker every gate waits for', () => {
   const data = fencedSample();
   const fence = data.jobs.jobs.find(job => job.name === 'authority fence (ubuntu-latest)');

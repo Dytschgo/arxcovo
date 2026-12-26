@@ -154,7 +154,7 @@ function stepBlocks(text, id) {
   });
 }
 
-test('ci.yml runs exactly the fourteen Ubuntu and Windows jobs on every event, with no macOS leg', () => {
+test('ci.yml runs exactly the sixteen Ubuntu and Windows jobs on every event, with no macOS leg', () => {
   assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
   assert.deepEqual(ci.jobs.rust.strategy, { 'fail-fast': false, matrix: { os: ['ubuntu-latest'], include: [{ os: 'windows-latest' }] } });
   for (const id of ['ui', 'verify']) {
@@ -166,8 +166,8 @@ test('ci.yml runs exactly the fourteen Ubuntu and Windows jobs on every event, w
   assert.deepEqual(ci.jobs.linux_test.strategy.matrix.shard, [1, 2, 3]);
   assert.equal(ci.jobs.linux_test.name, 'rust (ubuntu-latest, shard ${{ matrix.shard }}/3)');
   assert.equal(ci.jobs.windows_build.name, 'rust (windows-latest, build)');
-  assert.deepEqual(ci.jobs.windows_test.strategy.matrix.shard, [1, 2]);
-  assert.equal(ci.jobs.windows_test.name, 'rust (windows-latest, shard ${{ matrix.shard }}/2)');
+  assert.deepEqual(ci.jobs.windows_test.strategy.matrix.shard, [1, 2, 3, 4]);
+  assert.equal(ci.jobs.windows_test.name, 'rust (windows-latest, shard ${{ matrix.shard }}/4)');
   // Required check contexts (.github/main-protection.json) keep their names.
   assert.equal(ci.jobs.verify.name, 'verify (${{ matrix.os }})');
   assert.equal(ci.jobs.ui.name, 'ui (${{ matrix.os }})');
@@ -256,7 +256,7 @@ test('CI runs the independent workers in parallel and requires all Linux and Win
           GH_TOKEN: \${{ github.token }}
         run: |
           ids=()
-          for shard in 1 2; do
+          for shard in 1 2 3 4; do
             name="windows-nextest-$shard"
             artifact=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \\
               -f "name=$name" -F per_page=2 --jq '
@@ -269,8 +269,8 @@ test('CI runs the independent workers in parallel and requires all Linux and Win
             fi
             ids+=("$id")
           done
-          [[ "\${ids[0]}" != "\${ids[1]}" ]] || exit 1
-          printf 'ids=%s,%s\\n' "\${ids[@]}" >> "$GITHUB_OUTPUT"
+          [[ $(printf '%s\\n' "\${ids[@]}" | sort -u | wc -l) -eq 4 ]] || exit 1
+          printf 'ids=%s,%s,%s,%s\\n' "\${ids[@]}" >> "$GITHUB_OUTPUT"
       - name: Download Windows nextest evidence
         id: windows_evidence
         shell: bash
@@ -278,12 +278,13 @@ test('CI runs the independent workers in parallel and requires all Linux and Win
           GH_TOKEN: \${{ github.token }}
           WINDOWS_ARTIFACT_IDS: \${{ steps.windows_artifacts.outputs.ids }}
         run: |
-          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*,[1-9][0-9]*$ ]]
-          IFS=, read -r first second <<< "$WINDOWS_ARTIFACT_IDS"
+          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*){3}$ ]]
+          IFS=, read -r -a ids <<< "$WINDOWS_ARTIFACT_IDS"
           directory=$(mktemp -d "$RUNNER_TEMP/windows-nextest-XXXXXX")
           # The ZIP verifier rejects files over 20 MiB. Read one extra byte to detect overflow.
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$first/zip" | head -c 20971521 > "$directory/windows-nextest-1.zip"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$second/zip" | head -c 20971521 > "$directory/windows-nextest-2.zip"
+          for shard in 1 2 3 4; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/\${ids[shard - 1]}/zip" | head -c 20971521 > "$directory/windows-nextest-$shard.zip"
+          done
           printf 'directory=%s\\n' "$directory" >> "$GITHUB_OUTPUT"
       - name: Verify Windows nextest execution coverage
         env:
@@ -327,7 +328,7 @@ test('the CI retry watcher executes only default-branch code with job-scoped per
   });
 });
 
-test('the verify jobs download both shard IDs directly when one of 101 artifacts would fall on page two', () => {
+test('the verify jobs download all four shard IDs directly when one of 101 artifacts would fall on page two', () => {
   const steps = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs.verify.steps;
   const select = steps.find(step => step.id === 'windows_artifacts').run;
   const download = steps.find(step => step.id === 'windows_evidence').run;
@@ -343,7 +344,9 @@ test('the verify jobs download both shard IDs directly when one of 101 artifacts
     export RUNNER_TEMP="$PWD" GITHUB_OUTPUT=selected.out
     for ((id=1; id<=101; id++)); do names[$id]="unrelated-$id"; done
     names[1]=windows-nextest-1
-    names[101]=windows-nextest-2
+    names[40]=windows-nextest-2
+    names[70]=windows-nextest-3
+    names[101]=windows-nextest-4
     gh() {
       [[ "$1" == api ]]
       if [[ "$2" == -X ]]; then
@@ -361,15 +364,17 @@ test('the verify jobs download both shard IDs directly when one of 101 artifacts
       [[ "$#" == 2 ]]
       case "$2" in
         repos/fixture/arxcovo/actions/artifacts/1/zip) printf 'first archive' ;;
-        repos/fixture/arxcovo/actions/artifacts/101/zip) printf 'second archive' ;;
+        repos/fixture/arxcovo/actions/artifacts/40/zip) printf 'second archive' ;;
+        repos/fixture/arxcovo/actions/artifacts/70/zip) printf 'third archive' ;;
+        repos/fixture/arxcovo/actions/artifacts/101/zip) printf 'fourth archive' ;;
         *) return 1 ;;
       esac
     }
   `.replaceAll('\\${', '${');
   const check = String.raw`
     read -r selection < selected.out
-    [[ "$selection" == ids=1,101 ]]
-    export WINDOWS_ARTIFACT_IDS=1,101 GITHUB_OUTPUT=downloaded.out
+    [[ "$selection" == ids=1,40,70,101 ]]
+    export WINDOWS_ARTIFACT_IDS=1,40,70,101 GITHUB_OUTPUT=downloaded.out
   `;
   const result = spawnSync(bash, ['-seuo', 'pipefail'], {
     cwd: scratch.path,
@@ -379,6 +384,8 @@ test('the verify jobs download both shard IDs directly when one of 101 artifacts
       directory=$(cut -d= -f2- <<< "$output")
       [[ $(cat "$directory/windows-nextest-1.zip") == 'first archive' ]]
       [[ $(cat "$directory/windows-nextest-2.zip") == 'second archive' ]]
+      [[ $(cat "$directory/windows-nextest-3.zip") == 'third archive' ]]
+      [[ $(cat "$directory/windows-nextest-4.zip") == 'fourth archive' ]]
     `].join('\n'),
     timeout: 30_000,
   });
@@ -1492,14 +1499,14 @@ test('Rust retains every native, Python and package validation with exact comman
           compression-level: 0
           overwrite: true`
   ]);
-  assert.equal(jobs['windows_test'].split('    steps:\n')[0], `    name: rust (windows-latest, shard \${{ matrix.shard }}/2)
+  assert.equal(jobs['windows_test'].split('    steps:\n')[0], `    name: rust (windows-latest, shard \${{ matrix.shard }}/4)
     needs: windows_build
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
 `);
   assert.deepEqual(steps('windows_test'), [
     `name: Anchor Windows diagnostic sample budget
@@ -1559,7 +1566,7 @@ test('Rust retains every native, Python and package validation with exact comman
   ]);
 });
 
-test('Each Windows shard proves all four slices and runs its two slices from the verified build', () => {
+test('Each Windows shard proves all eight slices and runs its two slices from the verified build', () => {
   const config = readFileSync(new URL('../.config/nextest.toml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   assert.equal(config.split('[profile.windows-ci.junit]\n')[1], `path = "junit.xml"
 store-success-output = false
@@ -1568,7 +1575,7 @@ report-skipped = "none"
 `);
   const runner = readFileSync(new URL('../tools/ci/run-windows-nextest.ps1', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   assert.match(runner, /\$GetNtfsTestTemp = \{ & \(Join-Path \$PSScriptRoot 'windows-ntfs-test-temp\.ps1'\) \}/);
-  assert.match(runner, /\[Parameter\(Mandatory\)\] \[ValidateSet\(1, 2\)\] \[int\]\$Shard/);
+  assert.match(runner, /\[Parameter\(Mandatory\)\] \[ValidateSet\(1, 2, 3, 4\)\] \[int\]\$Shard/);
   assert.ok(runner.trimEnd().endsWith(`$proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
 $workspace = (Get-Location).Path
 $target = Join-Path $workspace 'target'
@@ -1578,16 +1585,17 @@ $reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata,
     '--workspace-remap', $workspace, '--target-dir-remap', $target, '-P', 'windows-ci')
 if ($env:WINDOWS_BUILD_DIGEST -cnotmatch '^[a-f0-9]{64}$') { throw 'Missing Windows nextest build proof digest' }
 
-# List all four slices from the shared SQLite-verified build. Run with the
-# exact selectors that were checked, so the guard also covers the active shard.
+# List every shard's scratch and NTFS slices from the shared SQLite-verified
+# build. Run with the exact selectors that were checked, so the guard also
+# covers the active shard.
 $ignored = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $all = Get-MatchingTests -IgnoredTests $ignored
 $union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $selectors = @{}
 $counts = @{}
 $manifestRows = [Collections.Generic.List[string]]::new()
-foreach ($index in 1, 2) {
-    $partition = @('--partition', "hash:$index/2")
+foreach ($index in 1..$shardCount) {
+    $partition = @('--partition', "hash:$index/$shardCount")
     $selectors[$index] = @{
         scratch = @('-E', "not ($ntfsFilter)") + $partition
         ntfs = @('-E', $ntfsFilter) + $partition
@@ -1596,7 +1604,7 @@ foreach ($index in 1, 2) {
     foreach ($volume in 'scratch', 'ntfs') {
         $tests = Get-MatchingTests -FilterArgs $selectors[$index][$volume]
         if ($tests.Count -eq 0 -or $union.Overlaps($tests)) {
-            throw "Windows nextest shard $index/2 $volume selection is empty or overlaps an earlier slice"
+            throw "Windows nextest shard $index/$shardCount $volume selection is empty or overlaps an earlier slice"
         }
         $union.UnionWith($tests)
         $counts[$index][$volume] = $tests.Count
@@ -1608,12 +1616,13 @@ foreach ($index in 1, 2) {
 if (-not $all.SetEquals($union)) {
     throw "Windows nextest shards do not cover the runnable suite exactly once (unfiltered: $($all.Count), union: $($union.Count))"
 }
-Write-Host "Windows nextest shard coverage: 1/2 ($($counts[1].scratch) scratch, $($counts[1].ntfs) NTFS) + 2/2 ($($counts[2].scratch) scratch, $($counts[2].ntfs) NTFS) = $($all.Count) runnable tests, no overlaps"
+$coverage = foreach ($index in 1..$shardCount) { "$index/$shardCount ($($counts[$index].scratch) scratch, $($counts[$index].ntfs) NTFS)" }
+Write-Host "Windows nextest shard coverage: $($coverage -join ' + ') = $($all.Count) runnable tests, no overlaps"
 $scratchCount = $counts[$Shard].scratch
 $ntfsCount = $counts[$Shard].ntfs
 Write-Host "Windows nextest coverage: $scratchCount scratch + $ntfsCount NTFS = $($scratchCount + $ntfsCount) runnable tests, no overlaps"
 
-# Both workers list the full build. A digest of sorted identities allows their
+# Every worker lists the full build. A digest of sorted identities allows their
 # advisory reports to agree on the inventory as well as its size.
 $ignoredRows = [Collections.Generic.List[string]]::new($ignored)
 $ignoredRows.Sort([StringComparer]::Ordinal)

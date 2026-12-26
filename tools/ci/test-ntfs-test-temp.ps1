@@ -48,16 +48,20 @@ function cargo {
     } else {
         $lists.Add("$slice|$partition")
         $names = switch ("$slice|$partition") {
-            'none|all' { 'portable_a', 'portable_b', 'pin_a', 'pin_b', 'pin_c' }
-            'hash:1/2|scratch' { 'portable_a' }
-            'hash:1/2|ntfs' { 'pin_a' }
-            'hash:2/2|scratch' { 'portable_b' }
-            'hash:2/2|ntfs' {
-                if ($inventory -ne 'empty') { 'pin_b' }
-                if ($inventory -in 'valid', 'no-ignores', 'invalid-ignores', 'matched-ignore') { 'pin_c' }
+            'none|all' { 'portable_a', 'portable_b', 'portable_c', 'portable_d', 'pin_a', 'pin_b', 'pin_c', 'pin_d', 'pin_e' }
+            'hash:1/4|scratch' { 'portable_a' }
+            'hash:1/4|ntfs' { 'pin_a' }
+            'hash:2/4|scratch' { 'portable_b' }
+            'hash:2/4|ntfs' { 'pin_b' }
+            'hash:3/4|scratch' { if ($inventory -ne 'empty-scratch') { 'portable_c' } }
+            'hash:3/4|ntfs' { 'pin_c' }
+            'hash:4/4|scratch' { 'portable_d' }
+            'hash:4/4|ntfs' {
+                if ($inventory -ne 'empty') { 'pin_d' }
+                if ($inventory -in 'valid', 'no-ignores', 'invalid-ignores', 'matched-ignore') { 'pin_e' }
                 if ($inventory -eq 'wrong') { 'foreign' }
-                if ($inventory -eq 'overlap') { 'pin_a', 'pin_c' }
-                if ($inventory -eq 'cross-volume') { 'portable_a', 'pin_c' }
+                if ($inventory -eq 'overlap') { 'pin_a', 'pin_e' }
+                if ($inventory -eq 'cross-volume') { 'portable_a', 'pin_e' }
             }
             default { throw "Unexpected slice $slice|$partition" }
         }
@@ -96,13 +100,23 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     $code = $LASTEXITCODE
     if ($expectedError) { throw "Runner did not report '$expectedError'" }
     $expectedExit = if ($scratchCode) { $scratchCode } else { $ntfsCode }
-    $expectedRuns = "hash:$shard/2|scratch|$scratchTemp|$scratchAlt,hash:$shard/2|ntfs|$ntfsTemp|$ntfsTemp"
-    if ($lists -join ',' -ne 'none|all,hash:1/2|scratch,hash:1/2|ntfs,hash:2/2|scratch,hash:2/2|ntfs') {
+    $expectedRuns = "hash:$shard/4|scratch|$scratchTemp|$scratchAlt,hash:$shard/4|ntfs|$ntfsTemp|$ntfsTemp"
+    $slices = foreach ($index in 1..4) { "hash:$index/4|scratch", "hash:$index/4|ntfs" }
+    if ($lists -join ',' -ne (@('none|all') + $slices -join ',')) {
         throw "Incorrect coverage listing: $lists"
     }
     if ($runs -join ',' -ne $expectedRuns -or $code -ne $expectedExit -or
         $env:TMP -ne $scratchTemp -or $env:TEMP -ne $scratchAlt) {
         throw "Incorrect partition runs, temp paths or exit (runs=$runs, exit=$code)"
+    }
+    $expectedCoverage = 'Windows nextest shard coverage: 1/4 (1 scratch, 1 NTFS) + 2/4 (1 scratch, 1 NTFS) + ' +
+        '3/4 (1 scratch, 1 NTFS) + 4/4 (1 scratch, 2 NTFS) = 9 runnable tests, no overlaps'
+    if (@($output | Where-Object { [string]$_ -ceq $expectedCoverage }).Count -ne 1) {
+        throw "Incorrect shard coverage report: $output"
+    }
+    $inventoryRows = @(Get-Content -LiteralPath (Join-Path $evidence 'inventory.tsv'))
+    if ($inventoryRows.Count -ne 9 -or @($inventoryRows | ForEach-Object { ($_ -split "`t")[2] } | Sort-Object -Unique) -join ',' -ne '1,2,3,4') {
+        throw "Inventory does not list every shard: $inventoryRows"
     }
     $ignoreReport = @($output | Where-Object { $_ -like 'Windows nextest Rust ignores:*' })
     $expectedIgnores = if ($inventory -eq 'no-ignores') {
@@ -115,7 +129,7 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     }
     if ($expectedExit -eq 0) {
         foreach ($volume in 'scratch', 'ntfs') {
-            if ((Get-Content -LiteralPath (Join-Path $evidence "$volume.xml")) -ne "hash:$shard/2|$volume") {
+            if ((Get-Content -LiteralPath (Join-Path $evidence "$volume.xml")) -ne "hash:$shard/4|$volume") {
                 throw "Missing or incorrect execution receipt for $volume"
             }
         }
@@ -145,7 +159,7 @@ try {
     New-Item -ItemType Directory -Path (Split-Path -Parent $report) -Force | Out-Null
     Push-Location $root
     Test-Run $scratchTemp 0 0
-    Test-Run $imageTemp 0 0 -shard 2
+    foreach ($shard in 2..4) { Test-Run $imageTemp 0 0 -shard $shard }
     Test-Run $imageTemp 0 0 no-ignores
     Test-Run $imageTemp 0 0 invalid-ignores -expectedError 'Missing or invalid Windows nextest ignore metadata'
     Test-Run $imageTemp 0 0 matched-ignore -expectedError 'Windows nextest listed an ignored test as runnable by default'
@@ -154,9 +168,10 @@ try {
     Test-Run $imageTemp 100 101
     Test-Run $imageTemp 0 0 missing -expectedError 'Windows nextest shards do not cover*'
     Test-Run $imageTemp 0 0 wrong -expectedError 'Windows nextest shards do not cover*'
-    Test-Run $imageTemp 0 0 empty -expectedError 'Windows nextest shard 2/2 ntfs selection is empty*'
-    Test-Run $imageTemp 0 0 overlap -expectedError 'Windows nextest shard 2/2 ntfs selection is empty or overlaps*'
-    Test-Run $imageTemp 0 0 cross-volume -expectedError 'Windows nextest shard 2/2 ntfs selection is empty or overlaps*'
+    Test-Run $imageTemp 0 0 empty -expectedError 'Windows nextest shard 4/4 ntfs selection is empty*'
+    Test-Run $imageTemp 0 0 empty-scratch -expectedError 'Windows nextest shard 3/4 scratch selection is empty*'
+    Test-Run $imageTemp 0 0 overlap -expectedError 'Windows nextest shard 4/4 ntfs selection is empty or overlaps*'
+    Test-Run $imageTemp 0 0 cross-volume -expectedError 'Windows nextest shard 4/4 ntfs selection is empty or overlaps*'
     Test-Run '' 0 0 -expectedError 'Windows NTFS test VHDX setup failed'
 } finally {
     Pop-Location

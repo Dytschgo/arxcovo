@@ -1,7 +1,7 @@
 export const RUST_UBUNTU_RUNNER = 'ubuntu-24.04';
 const WINDOWS_BUILD = 'rust (windows-latest, build)';
 const WINDOWS_CHECKS = 'rust (windows-latest, checks)';
-const WINDOWS_SHARDS = [1, 2].map(shard => `rust (windows-latest, shard ${shard}/2)`);
+const windowsShards = count => Array.from({ length: count }, (_, i) => `rust (windows-latest, shard ${i + 1}/${count})`);
 const LINUX_BUILD = 'rust (ubuntu-latest, build)';
 const LINUX_CHECKS = 'rust (ubuntu-latest, checks)';
 const LINUX_SHARDS = [1, 2, 3].map(shard => `rust (ubuntu-latest, shard ${shard}/3)`);
@@ -49,16 +49,17 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9, 10, 12, 13, 14].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10, 12, 13, 14, 16].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
   const split = payload.total_count !== 3;
-  // The historical ten-job layout had macOS and no fence. The current layout
-  // keeps the fence and Windows archive jobs but has no macOS entries on PRs or
-  // main (macOS runs advisory in ci-macos.yml), so the fence marks ten jobs as
-  // Ubuntu plus Windows only. Fourteen jobs is that layout with the Linux Rust
-  // job split into checks, one archive build and three test shards.
-  const linuxSplit = payload.total_count === 14;
-  const twoPlatform = linuxSplit || (payload.total_count === 10 && payload.jobs.some(job => job?.name === AUTHORITY_FENCE));
+  // The historical ten- and twelve-job layouts had macOS and no fence. The
+  // current layout keeps the fence and Windows archive jobs with no macOS
+  // entries on PRs or main (macOS runs advisory in ci-macos.yml): ten jobs
+  // with two Windows shards, twelve with four, fourteen with split Linux and
+  // two Windows shards, or sixteen with split Linux and four Windows shards.
+  const linuxSplit = [14, 16].includes(payload.total_count);
+  const twoPlatform = linuxSplit || ([10, 12].includes(payload.total_count) && payload.jobs.some(job => job?.name === AUTHORITY_FENCE));
+  const shardNames = windowsShards(twoPlatform && [12, 16].includes(payload.total_count) ? 4 : 2);
   const platforms = twoPlatform ? ['ubuntu-latest', 'windows-latest'] : ['ubuntu-latest', 'windows-latest', 'macos-latest'];
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';
@@ -73,7 +74,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
   const fenced = twoPlatform || payload.total_count === 13;
   if (sharded) {
     names.delete('rust (windows-latest)');
-    for (const name of archived ? [...WINDOWS_SHARDS, WINDOWS_BUILD, WINDOWS_CHECKS] : WINDOWS_SHARDS) {
+    for (const name of archived ? [...shardNames, WINDOWS_BUILD, WINDOWS_CHECKS] : shardNames) {
       names.set(name, { label: 'windows-latest', gate: false });
     }
   }
@@ -112,12 +113,12 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
   }
   if (intervals.some(({ inherited }) => inherited)) return unavailable('partial-rerun');
   // Shards run the archive their build job made, so build plus slowest shard is one path.
-  const archivePath = (buildName, shardNames) => {
+  const archivePath = (buildName, expectedShards) => {
     const build = intervals.find(({ name }) => name === buildName);
-    const shards = intervals.filter(({ name }) => shardNames.includes(name));
+    const shards = intervals.filter(({ name }) => expectedShards.includes(name));
     return shards.some(({ s }) => s < build.e) ? null : build.e - build.s + Math.max(...shards.map(({ s, e }) => e - s));
   };
-  const windowsPath = archived ? archivePath(WINDOWS_BUILD, WINDOWS_SHARDS) : 0;
+  const windowsPath = archived ? archivePath(WINDOWS_BUILD, shardNames) : 0;
   const linuxPath = linuxSplit ? archivePath(LINUX_BUILD, LINUX_SHARDS) : 0;
   if (windowsPath === null || linuxPath === null) return unavailable('jobs-invalid');
   const points = [...new Set([S, U, ...intervals.flatMap(({ c, s, e }) => [c, s, e])])].sort((a, b) => a - b);

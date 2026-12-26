@@ -178,12 +178,18 @@ test('the sharded workflow can retry capacity failures only when Windows coverag
 });
 
 test('PR, main-push and manual runs without macOS jobs never trigger a capacity retry', () => {
-  for (const event of ['pull_request', 'push', 'workflow_dispatch']) {
+  for (const [event, shards] of ['pull_request', 'push', 'workflow_dispatch'].flatMap(event => [[event, 2], [event, 4]])) {
     const s = shardedSetup(true, 'skipped');
     if (event === 'pull_request') s.openPull();
     else s.run.event = event;
     s.jobs = s.jobs.filter(job => !job.name.endsWith('(macos-latest)'));
     assert.equal(s.jobs.length, 10);
+    if (shards === 4) {
+      const shard = s.jobs.find(job => job.name === 'rust (windows-latest, shard 1/2)');
+      s.jobs = s.jobs.filter(job => !job.name.includes('shard'));
+      for (const i of [1, 2, 3, 4]) s.jobs.push({ ...shard, id: 20 + i, name: `rust (windows-latest, shard ${i}/4)` });
+      assert.equal(s.jobs.length, 12);
+    }
     assert.equal(s.retry(), false);
     assert.deepEqual(s.requests, [`GET ${runPath}`, `GET ${runPath}/attempts/1/jobs?per_page=100`]);
   }
