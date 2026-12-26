@@ -1,8 +1,9 @@
-//! Base images that the owner has pinned by name. The part about the static
-//! VM's own disk is in `static_tests.rs`.
+//! Base images that the owner has pinned by name, and the list of them that a
+//! caller chooses from. The part about the static VM's own disk is in
+//! `static_tests.rs`.
 use super::{
     Caps, IMAGE_SHA256,
-    config::{self, Settings},
+    config::{self, MAX_TOOLS, Settings},
     host::{DISK_BYTES, GIB, Host},
     image::{Images, virtual_bytes},
     launcher,
@@ -141,6 +142,84 @@ fn image_names_and_digests_have_one_form() {
     };
     assert_eq!(checked(&many(8)), Ok(()));
     assert!(checked(&many(9)).unwrap_err().contains("more than 8"));
+}
+
+#[test]
+fn declared_tools_are_a_short_list_of_plain_names() {
+    let with = |tools: &Value| {
+        let digest = "0123456789abcdef".repeat(4);
+        checked(&json!({"t3os": {"path": "/images/a", "sha256": digest, "tools": tools}}))
+    };
+    let many = |count: usize| -> Value { (0..count).map(|at| format!("tool-{at}")).collect() };
+    let longest = "a".repeat(32);
+    for tools in [
+        json!(null),
+        json!(["git"]),
+        json!(["g++", "python3.12", "clang-18", "libssl_dev", "x", longest]),
+        many(MAX_TOOLS),
+    ] {
+        assert_eq!(with(&tools), Ok(()), "{tools}");
+    }
+
+    for tools in [json!([]), many(MAX_TOOLS + 1)] {
+        let refused = with(&tools).unwrap_err();
+        assert!(
+            refused.contains("tools of t3os must be 1 to 32"),
+            "{refused}"
+        );
+    }
+    let long = "a".repeat(33);
+    for name in [
+        "",
+        " ",
+        "Git",
+        "-git",
+        ".git",
+        "7z",
+        "a b",
+        "git\n",
+        "a,b",
+        "a\"b",
+        "\u{e9}",
+        "a\u{e9}",
+        "/usr/bin/git",
+        "bin/git",
+        "c:\\git",
+        "..",
+        "192.168.1.5",
+        "fd00::1",
+        &long,
+    ] {
+        // Also behind a good one.
+        let refused = with(&json!(["git", name])).unwrap_err();
+        assert!(
+            refused.contains("a tool of t3os must be"),
+            "{name:?}: {refused}"
+        );
+        assert!(name.len() < 5 || !refused.contains(name), "{refused}");
+    }
+    let refused = with(&json!(["git", "node", "git"])).unwrap_err();
+    assert!(refused.contains("listed twice"), "{refused}");
+
+    for tools in [
+        json!("git"),
+        json!(1),
+        json!(true),
+        json!({"git": "2.43"}),
+        json!([1]),
+        json!([null]),
+        json!([["git"]]),
+        json!([{"name": "git"}]),
+    ] {
+        assert!(with(&tools).is_err(), "{tools}");
+    }
+    let digest = "0123456789abcdef".repeat(4);
+    for key in ["tool", "Tools", "system", "description"] {
+        let mut image = json!({"path": "/images/a", "sha256": digest});
+        image[key] = json!(["git"]);
+        let refused = checked(&json!({"t3os": image})).unwrap_err();
+        assert!(refused.contains("unknown field"), "{key}: {refused}");
+    }
 }
 
 /// On Windows the whole of `static_vm` is refused before this.
@@ -400,4 +479,188 @@ fn what_qemu_says_about_an_image_stays_out_of_every_reply() {
     assert!(ended["console"].is_string(), "{ended}");
     assert_no_path(&setup, &ended.to_string());
     host.shutdown().unwrap();
+}
+
+#[test]
+fn a_configuration_without_images_lists_only_the_default_one() {
+    let setup = Setup::new();
+    let host = take(&setup).unwrap();
+    assert_eq!(
+        call(&host, tools::IMAGES, &json!({})).unwrap(),
+        json!({
+            "vm_architecture": "x86_64",
+            "throwaway_disk_gib": 20,
+            "images": [{
+                "default": true, "system": "Ubuntu 24.04", "create_arguments": {},
+                "fits_throwaway_vm": true, "tools_source": "not_declared",
+            }],
+        })
+    );
+    host.shutdown().unwrap();
+}
+
+/// Everything below `dir`.
+fn tree(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(tree(&path));
+        }
+        found.push(path);
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn the_list_of_images_tells_what_a_create_would_do() {
+    let mut setup = Setup::new();
+    pin(&mut setup, "big", &qcow2(DISK_BYTES + 1));
+    pin(&mut setup, "exact", &qcow2(DISK_BYTES));
+    pin(&mut setup, "small", &qcow2(1));
+    let images = &mut setup.value["simple_vm_mode"]["images"];
+    images["big"]["tools"] = json!(["cargo"]);
+    images["exact"]["tools"] = json!(["node", "git"]);
+    with_recorded_qemu(&setup);
+    let host = take(&setup).unwrap();
+
+    let before = tree(&setup.state());
+    let listed = call(&host, tools::IMAGES, &json!({})).unwrap();
+    assert_eq!(
+        listed["images"],
+        json!([
+            {
+                "default": true, "system": "Ubuntu 24.04", "create_arguments": {},
+                "fits_throwaway_vm": true, "tools_source": "not_declared",
+            },
+            // One byte too many, so there is nothing to pass on.
+            {
+                "default": false, "name": "big", "disk_gib": 21,
+                "fits_throwaway_vm": false,
+                "tools_source": "owner_declared", "tools": ["cargo"],
+            },
+            {
+                "default": false, "name": "exact", "disk_gib": 20,
+                "create_arguments": {"image": "exact"}, "fits_throwaway_vm": true,
+                "tools_source": "owner_declared", "tools": ["node", "git"],
+            },
+            {
+                "default": false, "name": "small", "disk_gib": 1,
+                "create_arguments": {"image": "small"}, "fits_throwaway_vm": true,
+                "tools_source": "not_declared",
+            },
+        ])
+    );
+    assert_no_path(&setup, &listed.to_string());
+    for image in ["big", "exact", "small"] {
+        let digest = &setup.value["simple_vm_mode"]["images"][image]["sha256"];
+        assert!(!listed.to_string().contains(digest.as_str().unwrap()));
+    }
+    for args in [
+        json!({"image": "exact"}),
+        json!({"wait_seconds": 0}),
+        json!({"": null}),
+    ] {
+        let refused = call(&host, tools::IMAGES, &args).unwrap_err();
+        assert_eq!(refused, "invalid arguments");
+    }
+
+    // No VM came of it, and the status has the shape it had without tools.
+    assert_eq!(
+        call(&host, tools::STATUS, &json!({})).unwrap(),
+        json!({"state": "none", "images": ["big", "exact", "small"]})
+    );
+    assert_eq!(tree(&setup.state()), before);
+    assert!(!setup.root.path().join("argv").exists());
+
+    let mut created = 0;
+    for image in listed["images"].as_array().unwrap() {
+        let Some(args) = image.get("create_arguments") else {
+            let refused = call(&host, tools::CREATE, &json!({"image": image["name"]}));
+            assert!(refused.unwrap_err().contains("needs a disk of 21 GiB"));
+            continue;
+        };
+        let vm = call(&host, tools::CREATE, args).unwrap();
+        assert_eq!(vm.get("image"), image.get("name"));
+        let running = call(&host, tools::STATUS, &json!({"wait_seconds": 30})).unwrap();
+        assert_eq!(running["state"], "running", "{running}");
+        // The list is the same beside a VM.
+        assert_eq!(call(&host, tools::IMAGES, &json!({})).unwrap(), listed);
+        call(&host, tools::DELETE, &json!({"vm_id": vm["vm_id"]})).unwrap();
+        created += 1;
+    }
+    assert_eq!(created, 3);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn the_list_of_images_reads_no_file() {
+    let mut setup = Setup::new();
+    pin(&mut setup, "t3os", &qcow2(GIB));
+    let host = take(&setup).unwrap();
+    let listed = call(&host, tools::IMAGES, &json!({})).unwrap();
+    for asset in ["image", "t3os.qcow2", os::QEMU] {
+        fs::remove_file(setup.root.path().join(asset)).unwrap();
+    }
+    assert_eq!(call(&host, tools::IMAGES, &json!({})).unwrap(), listed);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn the_longest_list_of_images_fits_one_response_frame() {
+    let mut setup = Setup::new();
+    for at in 0..8 {
+        let name = format!("{at}{}", "i".repeat(31));
+        pin(&mut setup, &name, &qcow2(20 * GIB));
+        setup.value["simple_vm_mode"]["images"][&name]["tools"] = (0..MAX_TOOLS)
+            .map(|tool| format!("t{tool:02}{}", "+".repeat(29)))
+            .collect();
+    }
+    config::check_images(&setup.settings()).unwrap();
+    let host = take(&setup).unwrap();
+    let listed = call(&host, tools::IMAGES, &json!({})).unwrap();
+    let images = listed["images"].as_array().unwrap();
+    assert_eq!(images.len(), 9);
+    for image in &images[1..] {
+        assert_eq!(image["name"].as_str().unwrap().len(), 32);
+        assert_eq!(image["create_arguments"]["image"], image["name"]);
+        assert_eq!(image["tools"].as_array().unwrap().len(), MAX_TOOLS);
+        assert_eq!(image["tools"][0].as_str().unwrap().len(), 32);
+    }
+    // As `Tools` sends it: JSON inside a JSON text block.
+    let reply = json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {"content": [{"type": "text", "text": listed.to_string()}], "isError": false},
+    });
+    // Even if the caller's own ID fills a whole request.
+    let length = reply.to_string().len() + crate::local::FRAME_LIMIT;
+    assert!(length < crate::local::RESPONSE_LIMIT, "{length}");
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_caller_finds_the_list_of_images_in_the_tools() {
+    let tools = serde_json::to_value(tools::schema()).unwrap();
+    let find = |name: &str| {
+        let mut found = tools.as_array().unwrap().iter();
+        found.find(|tool| tool["name"] == name).unwrap()
+    };
+    let images = find(tools::IMAGES);
+    assert_eq!(
+        images["inputSchema"],
+        json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+    );
+    assert_eq!(images["annotations"], json!({"readOnlyHint": true}));
+    let description = images["description"].as_str().unwrap();
+    for part in [tools::CREATE, "create_arguments", "not checked by arxd"] {
+        assert!(description.contains(part), "{part}");
+    }
+    let image = &find(tools::CREATE)["inputSchema"]["properties"]["image"];
+    assert!(
+        image["description"]
+            .as_str()
+            .unwrap()
+            .contains(tools::IMAGES)
+    );
 }

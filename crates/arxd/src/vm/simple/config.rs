@@ -50,6 +50,10 @@ pub(super) struct Settings {
 pub(super) struct PinnedImage {
     pub path: PathBuf,
     pub sha256: String,
+    /// What the owner says is installed in it. `None` if nothing was said;
+    /// `arxd` never looks.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
 }
 
 /// The owner's static VM. No tool can change any of this.
@@ -101,6 +105,8 @@ const MAX_FORWARDS: usize = 16;
 const MAX_IMAGES: usize = 8;
 /// No image can have this name, so that it never means two things.
 const RESERVED_IMAGE: &str = "default";
+/// For each image. All of them together have to fit one tool reply.
+pub(super) const MAX_TOOLS: usize = 32;
 
 /// Safe as a directory name and in a tool reply.
 fn is_plain_name(name: &str) -> bool {
@@ -109,6 +115,34 @@ fn is_plain_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
         && name.iter().all(|byte| plain(byte) || *byte == b'-')
         && [name.first(), name.last()].into_iter().flatten().all(plain)
+}
+
+/// The name of a program or package, such as `g++` or `python3.12`. It cannot
+/// be a path, an IP address or a sentence.
+fn is_tool_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|first: char| first.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'+' | b'-' | b'.' | b'_'))
+}
+
+/// An empty list would say nothing, but read as "it has no tools".
+fn check_tools(image: &str, tools: &[String]) -> Result<()> {
+    ensure!(
+        (1..=MAX_TOOLS).contains(&tools.len()),
+        "simple_vm_mode.images: the tools of {image} must be 1 to {MAX_TOOLS} names, or left out"
+    );
+    ensure!(
+        tools.iter().all(|tool| is_tool_name(tool)),
+        "simple_vm_mode.images: a tool of {image} must be 1 to 32 of a-z, 0-9, +, -, . and _, and start with a letter"
+    );
+    let mut seen = HashSet::new();
+    ensure!(
+        tools.iter().all(|tool| seen.insert(tool)),
+        "simple_vm_mode.images: a tool of {image} is listed twice"
+    );
+    Ok(())
 }
 
 /// Addresses that only this host, its home network or its VPN can reach. What
@@ -186,7 +220,8 @@ pub(super) fn check_static_vm(config: Option<&StaticVmConfig>, windows: bool) ->
     config.map_or(Ok(()), |config| config.check(windows))
 }
 
-/// The names and digests; the files are checked when the host takes them.
+/// The names, digests and declared tools. The files are checked when the host
+/// takes them.
 pub(super) fn check_images(settings: &Settings) -> Result<()> {
     let images = &settings.images;
     ensure!(
@@ -210,6 +245,9 @@ pub(super) fn check_images(settings: &Settings) -> Result<()> {
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
             "simple_vm_mode.images: the sha256 of {name} must be 64 lowercase hex digits"
         );
+        if let Some(tools) = &image.tools {
+            check_tools(name, tools)?;
+        }
     }
     let chosen = settings.static_vm.as_ref().and_then(|vm| vm.image.as_ref());
     ensure!(

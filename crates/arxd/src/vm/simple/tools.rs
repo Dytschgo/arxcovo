@@ -1,11 +1,12 @@
-//! The eleven MCP tools of simple mode. Their names are their own, so the strict
+//! The MCP tools of simple mode. Their names are their own, so the strict
 //! path's tools, delete fence and catalogue are not involved. None of them can
 //! delete the static VM or change its configuration.
 use super::{
     Caps,
     command::{Progress, Report},
     guest::{Command, Output, Receipt},
-    host::{GIB, Host, Refused, State, StaticStatus, Status},
+    host::{DISK_BYTES, GIB, Host, Refused, State, StaticStatus, Status},
+    image::Image,
     scratch::parse_id,
     transfer::MAX_HOST_PATH,
 };
@@ -20,7 +21,7 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -28,6 +29,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use std::{sync::Arc, time::Duration};
 
+pub(super) const IMAGES: &str = "simple_vm_images";
 pub(super) const CREATE: &str = "simple_vm_create";
 pub(super) const STATUS: &str = "simple_vm_status";
 pub(super) const EXTEND: &str = "simple_vm_extend";
@@ -40,7 +42,8 @@ pub(super) const STATIC_STATUS: &str = "simple_vm_static_status";
 pub(super) const STATIC_START: &str = "simple_vm_static_start";
 pub(super) const STATIC_STOP: &str = "simple_vm_static_stop";
 #[cfg(test)]
-pub(super) const NAMES: [&str; 11] = [
+pub(super) const NAMES: [&str; 12] = [
+    IMAGES,
     CREATE,
     STATUS,
     EXTEND,
@@ -202,12 +205,19 @@ fn tool(
     )
 }
 
-fn schema() -> Vec<Tool> {
+pub(super) fn schema() -> Vec<Tool> {
     let id = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
     let either = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"The throwaway VM, or the static VM from simple_vm_static_status"});
     let guest_path = json!({"type":"string","minLength":2,"maxLength":MAX_GUEST_PATH,"pattern":"^/","description":"Absolute path of a file in the VM, without .."});
     let host_path = json!({"type":"string","minLength":1,"maxLength":MAX_HOST_PATH,"pattern":"^[^/]","description":"Relative path inside the host's transfer directory, such as out/result.bin"});
     let mut tools = vec![
+        tool(
+            IMAGES,
+            "List images before boot. Pass create_arguments to simple_vm_create. An empty object selects Ubuntu. Images too large for the VM omit create_arguments. disk_gib is the configured image’s virtual size rounded up. The owner declares tools, which are not checked by arxd. A tools_source of not_declared means installed tools are unknown. Listing images starts no VM.",
+            &json!({}),
+            &[],
+        )
+        .with_annotations(ToolAnnotations::new().read_only(true)),
         tool(
             CREATE,
             "Create one throwaway VM on this machine, with Ubuntu 24.04 unless image names another system. It has no network, unless internet is true. Returns at once; use simple_vm_status with wait_seconds until its state is running. It is removed when its lifetime ends, which simple_vm_extend can put off.",
@@ -216,7 +226,7 @@ fn schema() -> Vec<Tool> {
                 "memory_mib":{"type":"integer","minimum":Caps::MIN.memory_mib,"maximum":Caps::MAX.memory_mib,"default":Caps::DEFAULT.memory_mib},
                 "lifetime_seconds":{"type":"integer","minimum":Caps::MIN.lifetime_seconds,"maximum":Caps::MAX.lifetime_seconds,"default":Caps::DEFAULT.lifetime_seconds},
                 "internet":{"type":"boolean","default":false,"description":"true: programs in the VM can reach public internet hosts on ports 80 and 443, through an HTTP proxy that apt, curl, git, pip, npm and cargo are set up to use. This host and its local network stay out of reach. false: no connection to anything."},
-                "image":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[a-z0-9-]+$","description":"The name of an image that the owner has configured; simple_vm_status lists them under images. Leave it out for Ubuntu 24.04."},
+                "image":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[a-z0-9-]+$","description":"The name of an image that the owner has configured; simple_vm_images lists them with their tools. Leave it out for Ubuntu 24.04."},
             }),
             &[],
         ),
@@ -322,6 +332,40 @@ fn parse<T: DeserializeOwned>(arguments: Map<String, Value>) -> Result<T, Refuse
 
 fn vm_id(value: &str) -> Result<crate::vm::Id, Refused> {
     parse_id(value).ok_or_else(|| Refused("invalid vm_id".into()))
+}
+
+/// Without its path and digest. What only the owner has said is marked as such.
+fn image_value(image: &Image, fits: bool) -> Value {
+    let mut value = json!({"default":image.name.is_none(),"fits_throwaway_vm":fits});
+    let mut arguments = json!({});
+    if let Some(name) = &image.name {
+        value["name"] = name.as_str().into();
+        arguments["image"] = name.as_str().into();
+    } else {
+        value["system"] = "Ubuntu 24.04".into();
+    }
+    if fits {
+        value["create_arguments"] = arguments;
+    }
+    if let Some(needed) = image.needs_gib() {
+        value["disk_gib"] = needed.into();
+    }
+    if let Some(tools) = &image.tools {
+        value["tools_source"] = "owner_declared".into();
+        value["tools"] = json!(tools);
+    } else {
+        value["tools_source"] = "not_declared".into();
+    }
+    value
+}
+
+fn images_value(host: &Host) -> Value {
+    let images: Vec<_> = host
+        .images()
+        .map(|(image, fits)| image_value(image, fits))
+        .collect();
+    // Of the VM. An image for another one would not start in it.
+    json!({"vm_architecture":"x86_64","throwaway_disk_gib":DISK_BYTES / GIB,"images":images})
 }
 
 fn status_value(status: &Status) -> Value {
@@ -447,6 +491,10 @@ pub(super) fn call(
     arguments: Map<String, Value>,
 ) -> Result<Value, Refused> {
     match name {
+        IMAGES => {
+            let Nothing {} = parse(arguments)?;
+            Ok(images_value(host))
+        }
         CREATE => {
             let args: Create = parse(arguments)?;
             let caps = Caps {

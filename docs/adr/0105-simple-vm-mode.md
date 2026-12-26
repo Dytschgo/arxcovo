@@ -352,6 +352,37 @@ What this does not cover:
 - The accounts and services that an image brings along stay. With no network card
   they cannot be reached from outside, except through the static VM's `forwards`.
 
+## Choosing an image before a VM starts (2026-12-26)
+
+`simple_vm_images` lists what a throwaway VM can start from, so that no VM is
+booted only to see what is in an image. It takes no arguments, reads no file,
+starts nothing, and also answers while a VM runs. `simple_vm_status` is as before.
+
+- **What to pass on.** `create_arguments` is `{}` for Ubuntu 24.04, which means
+  "leave `image` out", and `{"image": "<name>"}` for a configured image. There is
+  no image called `default`.
+- **Size.** `fits_throwaway_vm` is the answer of the check that `simple_vm_create`
+  itself makes against the 20 GiB disk. An image that does not fit has no
+  `create_arguments`. `disk_gib` is the image's virtual size, rounded up to whole
+  GiB. `arxd` reads this size when it checks the file. It omits the size for
+  the built-in Ubuntu image.
+- **Tools.** The owner may declare up to 32 tools per named image.
+
+  ```json
+  "t3os": {"path": "...", "sha256": "...", "tools": ["git", "node", "python3.12"]}
+  ```
+
+  A name has 1 to 32 of `a-z`, `0-9`, `+`, `-`, `.` and `_` and starts with a
+  letter, so it cannot be a path or an IP address. Duplicates and an empty list
+  are refused. The reply marks these names `owner_declared`. Without `tools`, and
+  for Ubuntu, `not_declared` means the available tools are unknown.
+- `arxd` trusts the owner’s list. Review it whenever the image digest changes.
+- The reply omits file paths and digests. `vm_architecture` describes the VM
+  (x86-64). The image architecture remains unchecked.
+
+Without `tools` a configuration means what it did. An older `arxd` refuses one
+with `tools`, so remove them before going back.
+
 ## Amendment, 2026-12-26: the static VM on Windows
 
 Owner-directed: the static VM and its private inbound connections, also on

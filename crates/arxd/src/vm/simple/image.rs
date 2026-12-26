@@ -4,14 +4,18 @@
 //!
 //! The errors go to `arxd`'s terminal, except for those of [`Image::fits`] and
 //! [`Images::named`], which a tool may return. No error here has a path in it.
-use super::{IMAGE_SHA256, config::Settings, host::GIB};
+use super::{
+    IMAGE_SHA256,
+    config::{PinnedImage, Settings},
+    host::GIB,
+};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -32,11 +36,14 @@ pub(super) struct Image {
     /// The size of the disk in it. `None` for the pinned Ubuntu release, which
     /// is known to be smaller than every disk of this mode.
     virtual_bytes: Option<u64>,
+    /// What the owner has declared for exactly these bytes. `None` if nothing
+    /// was, as for the pinned Ubuntu release.
+    pub tools: Option<Vec<String>>,
 }
 
 impl Image {
-    fn verified(name: &str, path: &Path, sha256: &str) -> Result<Self> {
-        let mut file = File::open(path)?;
+    fn verified(name: &str, pinned: &PinnedImage) -> Result<Self> {
+        let mut file = File::open(&pinned.path)?;
         let length = file.metadata()?.len();
         let mut header = [0; HEADER];
         file.read_exact(&mut header)
@@ -45,15 +52,22 @@ impl Image {
         // The same open file, so what was looked at is what is hashed.
         file.rewind()?;
         ensure!(
-            is_pinned(file, length, sha256)?,
+            is_pinned(file, length, &pinned.sha256)?,
             "it does not have the configured sha256"
         );
         Ok(Self {
             name: Some(name.into()),
-            path: path.into(),
-            sha256: sha256.into(),
+            path: pinned.path.clone(),
+            sha256: pinned.sha256.clone(),
             virtual_bytes: Some(virtual_bytes),
+            tools: pinned.tools.clone(),
         })
+    }
+
+    /// The smallest disk, in whole GiB, that [`Self::fits`] accepts. `None` for
+    /// the pinned Ubuntu release, which fits every disk of this mode.
+    pub fn needs_gib(&self) -> Option<u64> {
+        self.virtual_bytes.map(|needed| needed.div_ceil(GIB))
     }
 
     /// A smaller disk would cut the end of the image off.
@@ -137,7 +151,7 @@ impl Images {
             .images
             .iter()
             .map(|(name, image)| {
-                let image = Image::verified(name, &image.path, &image.sha256)
+                let image = Image::verified(name, image)
                     .with_context(|| format!("simple_vm_mode.images: {name} refused"))?;
                 Ok((name.clone(), Arc::new(image)))
             })
@@ -148,6 +162,7 @@ impl Images {
                 path: settings.image.clone(),
                 sha256: IMAGE_SHA256.into(),
                 virtual_bytes: None,
+                tools: None,
             }),
             named,
         })
@@ -155,6 +170,13 @@ impl Images {
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.named.keys().map(String::as_str)
+    }
+
+    /// The default image, then the named ones.
+    pub fn all(&self) -> impl Iterator<Item = &Image> {
+        std::iter::once(&self.default)
+            .chain(self.named.values())
+            .map(Arc::as_ref)
     }
 
     /// The default image without a name.
