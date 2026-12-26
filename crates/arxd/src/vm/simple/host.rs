@@ -898,6 +898,26 @@ impl Host {
             .ok_or_else(|| "file transfer is not enabled in server configuration".into())
     }
 
+    /// Internal to the one-shot worker. No host file, MCP tool, transfer
+    /// directory or configurable destination is involved.
+    pub(super) fn put_runner_config(
+        &self,
+        id: Id,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<(), Failure> {
+        let put = Put {
+            id: 0,
+            path: "/dev/shm/arxcovo-jit".into(),
+            size: bytes.len() as u64,
+            mode: 0o600,
+            as_root: false,
+        };
+        put.check()?;
+        self.running(id)?
+            .transfer(move |guest| Ok(guest.put(put, bytes.as_slice())?.map_err(Refused)))?;
+        Ok(())
+    }
+
     /// Copy `host_path` to `put.path`, whose size comes from the host file.
     pub fn copy_in(
         self: &Arc<Self>,

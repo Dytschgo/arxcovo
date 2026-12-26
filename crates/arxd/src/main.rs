@@ -91,6 +91,11 @@ fn main() {
         .enable_all()
         .build()
         .expect("foreground runtime");
+    // A separate, one-shot worker. It never serves tools or opens a listener.
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    if args.first().is_some_and(|arg| arg == "actions-vm") {
+        std::process::exit(runtime.block_on(arxd::vm::simple::actions_vm(&args[1..])));
+    }
     // Simple VM mode (ADR 0105) starts only from this exact flag.
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     if args

@@ -6,6 +6,7 @@
 //! `simple_vm_mode.enabled` is true. It is separate from the strict VM path:
 //! its own state directory, tools and lifecycle, and no way into the other.
 //! A hostile program under the same login is out of scope.
+mod actions;
 mod activity;
 #[cfg(test)]
 mod activity_tests;
@@ -37,6 +38,7 @@ mod tests;
 mod tools;
 mod transfer;
 
+pub use actions::actions_vm;
 pub(crate) use tools::Tools;
 
 use crate::local::vm_status;
