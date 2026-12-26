@@ -11,13 +11,13 @@ async function start({ viewOnly = true, broken = false } = {}) {
   const { ANSWER_SECONDS, startSession } = await loading;
   const shown = [];
   const timers = new Map();
-  let rfb = null;
   class RFB extends EventTarget {
+    static latest = null;
     constructor(target, url, options) {
       super();
       if (broken) throw new Error('fake');
       Object.assign(this, { target, url, options, calls: [] });
-      rfb = this;
+      RFB.latest = this;
     }
     disconnect() { this.calls.push(['disconnect']); }
     sendCredentials(credentials) { this.calls.push(['sendCredentials', credentials]); }
@@ -31,9 +31,9 @@ async function start({ viewOnly = true, broken = false } = {}) {
   };
   const session = startSession({ RFB, target: 'target', url: 'wss://vnc.example.test/x', viewOnly, fit: true, show: view => shown.push(view), clock });
   return {
-    ANSWER_SECONDS, rfb, session, shown, timers,
+    ANSWER_SECONDS, rfb: RFB.latest, session, shown, timers,
     last: () => shown.at(-1),
-    fire: (name, detail = {}) => rfb.dispatchEvent(Object.assign(new Event(name), { detail })),
+    fire: (name, detail = {}) => RFB.latest.dispatchEvent(Object.assign(new Event(name), { detail })),
     expire() {
       assert.equal(timers.size, 1);
       const [[id, { run }]] = timers;
