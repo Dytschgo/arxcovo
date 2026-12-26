@@ -7,8 +7,9 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { loadAssetTable } = require('./assets.cjs');
 // The root `npm test` names this file only, so it also brings in the
-// launch-selection tests.
+// launch-selection and remote desktop tests.
 require('./origin.test.cjs');
+require('./remote.test.cjs');
 
 // Directory junctions need no privilege on Windows; elsewhere this is a dir symlink.
 const linkDir = (target, at) => fs.symlinkSync(target, at, 'junction');

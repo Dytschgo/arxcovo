@@ -178,4 +178,4 @@ function loadAssetTable(dir, options = {}) {
   });
 }
 
-module.exports = { createAssetRoot, loadAssetTable, TYPES, DEFAULT_LIMITS };
+module.exports = { createAssetRoot, loadAssetTable, TYPES, DEFAULT_LIMITS, OPEN_FLAGS, readBounded, sameObject, samePath };

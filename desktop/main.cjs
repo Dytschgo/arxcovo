@@ -6,10 +6,15 @@
 // dashboard instead (docs/dashboard-api.md, "Desktop"). Both ways the renderer
 // is sandboxed, has no Node, preload, permissions, popups or downloads, and
 // navigation and requests are locked to the one origin.
-const { app, BrowserWindow, dialog, protocol, session } = require('electron');
+//
+// With --remote-devices=<file> the native menu also starts the official
+// RustDesk client, a separate program (remote.cjs, docs/remote-desktop.md).
+// The renderer has no part in that.
+const { app, BrowserWindow, dialog, Menu, MenuItem, protocol, session } = require('electron');
 const path = require('node:path');
 const { loadAssetTable } = require('./assets.cjs');
 const { ORIGIN_SWITCH, WEAKENING_SWITCHES, createOriginGuard, selectDashboard } = require('./origin.cjs');
+const { createRemoteLauncher, describeProblem, remoteMenuTemplate, selectRemoteDevices } = require('./remote.cjs');
 
 const SCHEME = 'app';
 const HOST = 'arxcovo';
@@ -82,9 +87,11 @@ function selectedGuard() {
 }
 
 let selected = null;
+let remote = null;
 let refusal = null;
 try {
   selected = selectedGuard();
+  remote = selectRemoteDevices(process.argv.slice(1));
 } catch (error) {
   refusal = error;
 }
@@ -164,6 +171,25 @@ function load(window, url) {
   window.loadURL(url).catch(error => console.error(`Arxcovo cannot load its page: ${error.code}`));
 }
 
+async function showRemoteProblem(problem, window) {
+  const options = { type: 'error', ...problem, buttons: ['OK'] };
+  if (window && !window.isDestroyed()) await dialog.showMessageBox(window, options);
+  else await dialog.showMessageBox(options);
+}
+
+/** Adds the owner's devices to Electron's default menu, which otherwise stays as it is. */
+function addRemoteMenu() {
+  const open = createRemoteLauncher(remote);
+  // Only a click gets here. What goes wrong is said in a native dialog.
+  const openFromMenu = async (device, window) => {
+    const problem = describeProblem(await open(device));
+    if (problem) await showRemoteProblem(problem, window);
+  };
+  const menu = Menu.getApplicationMenu() ?? new Menu();
+  menu.append(new MenuItem(remoteMenuTemplate(remote.devices, openFromMenu)));
+  Menu.setApplicationMenu(menu);
+}
+
 app.whenReady().then(async () => {
   let ses;
   try {
@@ -175,6 +201,7 @@ app.whenReady().then(async () => {
     return;
   }
 
+  if (remote) addRemoteMenu();
   const window = new BrowserWindow({
     width: 1280,
     height: 820,

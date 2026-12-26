@@ -158,6 +158,7 @@ test('navigation stays on the selected origin', () => {
     'app://arxcovo/index.html',
     'file:///C:/',
     'javascript:alert(1)',
+    'rustdesk://999999999901',
     'not a url',
     '',
   ]) {
@@ -171,7 +172,7 @@ test('requests and WebSockets stay on the selected origin and its security level
   for (const url of ['http://localhost:47613/api/v1/session', 'ws://localhost:47613/api/v1/streams/a', 'blob:http://localhost:47613/id', 'data:image/png;base64,AA']) {
     assert.equal(plain.allowsRequest(url), true, url);
   }
-  for (const url of ['wss://localhost:47613/', 'ws://localhost:47614/', 'ws://127.0.0.1:47613/', 'https://localhost:47613/', 'http://owner.example/', 'blob:http://localhost:47614/id', 'blob:null/id', 'file:///C:/', 'app://arxcovo/index.html', 'ftp://localhost:47613/', '']) {
+  for (const url of ['wss://localhost:47613/', 'ws://localhost:47614/', 'ws://127.0.0.1:47613/', 'https://localhost:47613/', 'http://owner.example/', 'blob:http://localhost:47614/id', 'blob:null/id', 'file:///C:/', 'app://arxcovo/index.html', 'ftp://localhost:47613/', 'rustdesk://999999999901', '']) {
     assert.equal(plain.allowsRequest(url), false, url);
   }
   assert.equal(secure.allowsRequest('https://owner.example/api/v1/hosts'), true);
