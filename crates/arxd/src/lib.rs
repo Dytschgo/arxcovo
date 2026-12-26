@@ -1,5 +1,7 @@
 //! Authenticated foreground MCP server and a separate Unix execution library.
 #[cfg(feature = "full")]
+pub mod ci;
+#[cfg(feature = "full")]
 mod client_config;
 #[cfg(feature = "full")]
 pub mod config;
