@@ -119,6 +119,13 @@ fn refuses_shared_state_transfers_dashboard_and_static_disks() {
 
 #[test]
 fn one_bounded_line_never_includes_the_delimiter() {
+    struct Tiny(Cursor<Vec<u8>>);
+    impl Read for Tiny {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.0.read(&mut out[..1])
+        }
+    }
+
     for valid in ["QQ==", "QUI=", "QUJD", "a+b/"] {
         let mut input = Cursor::new(format!("{valid}\n"));
         assert_eq!(&**read_config(&mut input).unwrap(), valid.as_bytes());
@@ -146,12 +153,6 @@ fn one_bounded_line_never_includes_the_delimiter() {
     let large = format!("{}\n", "a".repeat(MAX_CONFIG + 4));
     assert!(read_config(&mut large.as_bytes()).is_none());
     // Read the line even when the operating system splits the frame.
-    struct Tiny(Cursor<Vec<u8>>);
-    impl Read for Tiny {
-        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            self.0.read(&mut out[..1])
-        }
-    }
     assert_eq!(
         read_config(&mut Tiny(Cursor::new(b"QQ==\n".to_vec())))
             .unwrap()

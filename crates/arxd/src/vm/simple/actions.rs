@@ -200,7 +200,7 @@ test ! -e /dev/shm/arxcovo-jit
 test ! -L /dev/shm/arxcovo-jit
 "#;
 
-const RUNNER_CHECK: &str = r#"umask 077
+const RUNNER_CHECK: &str = r"umask 077
 test -w .
 test -x ./bin/Runner.Listener
 test ! -e .runner
@@ -209,7 +209,7 @@ test ! -e .credentials_rsaparams
 mkdir -m 700 /tmp/arxcovo-runner-home
 export HOME=/tmp/arxcovo-runner-home
 ./bin/Runner.Listener --version >/dev/null 2>&1
-"#;
+";
 const REQUIRE_PROXY: &str = "test -n \"$https_proxy\"\n";
 
 // The shell and the command the host sees contain only constant text.

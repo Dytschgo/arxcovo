@@ -74,13 +74,13 @@ fn unpack(sha256: &[u8; 32], paths: &[String]) -> String {
     let pin = hex::encode(sha256);
     // All words here are constants, a digest encoded here, or small indexes.
     format!(
-        r#"umask 077
+        r"umask 077
 mkdir -m 700 /tmp/arxcovo-actions
 cat {files} > /tmp/arxcovo-actions.tar.gz
 echo '{pin}  /tmp/arxcovo-actions.tar.gz' | sha256sum -c - >/dev/null
 tar -xzf /tmp/arxcovo-actions.tar.gz --no-same-owner -C /tmp/arxcovo-actions
 rm -- {files} /tmp/arxcovo-actions.tar.gz
-"#
+"
     )
 }
 
