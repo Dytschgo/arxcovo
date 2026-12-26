@@ -402,16 +402,11 @@ fn the_vm_has_no_network_and_nothing_listens() {
             internet,
             ..Caps::MAX
         };
-        launcher::arguments(
-            &settings,
-            Path::new("/a,b=c/image"),
-            caps,
-            Path::new("vms/0a"),
-        )
-        .unwrap()
-        .into_iter()
-        .map(|arg| arg.into_string().unwrap())
-        .collect()
+        launcher::arguments(&settings, Path::new("/a,b=c/image"), caps, "0a")
+            .unwrap()
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect()
     };
     let args = arguments(false);
     assert!(!args.iter().any(|arg| arg.contains("egress")));
@@ -737,6 +732,23 @@ fn a_disk_still_locked_by_a_machine_is_in_use() {
     assert!(!scratch.in_use(ID).unwrap());
 }
 
+#[test]
+fn a_vm_has_taken_what_its_disk_takes_on_the_host() {
+    let (_state, scratch, _) = scratch();
+    let dir = scratch.create(ID).unwrap();
+    assert_eq!(scratch.materialized(ID), 0);
+    let mut disk = fs::File::create(dir.join(DISK)).unwrap();
+    let mib = vec![7; 1024 * 1024];
+    for written in [1, 5] {
+        disk.write_all(&mib.repeat(written)).unwrap();
+        disk.sync_all().unwrap();
+        // Also while a machine still has it open. A file system may set aside
+        // some more for a file that grows.
+        let taken = scratch.materialized(ID) / mib.len() as u64;
+        assert!((written as u64..=16).contains(&taken), "{taken} MiB");
+    }
+}
+
 /// A host whose "QEMU" runs for a moment and exits without attaching.
 fn fake_host() -> (Setup, Arc<Host>) {
     let setup = Setup::new();
@@ -982,6 +994,18 @@ fn fake_proxy(port: impl Port) {
     std::thread::spawn(move || arx_guest::simple::egress::forward(&listener, reader, port));
 }
 
+/// A guest that shuts down as soon as QEMU's monitor is told so.
+#[cfg(windows)]
+fn power_button() {
+    let mut typed = Vec::new();
+    for byte in std::io::stdin().lock().bytes().map_while(Result::ok) {
+        typed.push(byte);
+        if typed.ends_with(b"\x01csystem_powerdown\n") {
+            std::process::exit(0);
+        }
+    }
+}
+
 const FAKE_QEMU: &str = "ARX_TEST_FAKE_QEMU";
 
 /// Not a test of its own: the "QEMU" of [`running_host`] is this test binary,
@@ -1007,10 +1031,16 @@ fn fake_qemu_process() {
     }
     #[cfg(windows)]
     {
-        let dir = std::env::current_dir().unwrap();
-        let ([agent, stdout, stderr], egress) = launcher::serve_ports(&dir);
+        let record: Value = serde_json::from_slice(&fs::read("record.json").unwrap()).unwrap();
+        let ([agent, stdout, stderr], [egress, ingress]) =
+            launcher::serve_ports(record["id"].as_str().unwrap());
+        std::thread::spawn(power_button);
         if let Some(port) = egress {
             fake_proxy(port);
+        }
+        if let Some(port) = ingress {
+            let reader = port.share().unwrap();
+            std::thread::spawn(move || arx_guest::simple::ingress::serve(reader, port));
         }
         fake_agent((agent.share().unwrap(), agent), stdout, stderr);
     }

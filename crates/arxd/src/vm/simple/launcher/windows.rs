@@ -8,6 +8,7 @@
 use super::{Ports, Tail, arguments};
 use crate::{
     vm::{
+        Id,
         simple::{
             Caps,
             config::Settings,
@@ -31,6 +32,7 @@ use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
+use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     runtime::Runtime,
@@ -54,7 +56,21 @@ const LISTENS: Duration = Duration::from_millis(100);
 /// QEMU's multiplexer, so the VM's console never gets them.
 const WAKE: &[u8] = b"\x01.";
 /// Puts that multiplexer between stdin and the console.
-pub(super) const EGRESS_CONSOLE: &str = ",mux=on";
+pub(super) const INPUT_CONSOLE: &str = ",mux=on";
+/// Behind the same multiplexer, a monitor for the static VM. It is silent until
+/// it is switched to, which only stdin can do, so only `arxd`.
+pub(super) const POWER_BUTTON: &[&str] = &["-mon", "chardev=console,mode=readline"];
+/// Switch to that monitor and press the VM's power button. The guest then shuts
+/// down in good order, whatever its agent is doing.
+const PRESS: &[u8] = b"\x01csystem_powerdown\n";
+/// No frame is this long, so an agent that reads it ends, and its unit powers
+/// the VM off. For a guest that ignores its power button, as a desktop may.
+const NO_FRAME: [u8; 4] = [0xff; 4];
+/// For the pipes of the static VM's last machine to go, if it has only just
+/// ended. Theirs were the same names.
+const RELEASED: Duration = Duration::from_secs(5);
+/// How long a measured size is good enough. Measuring lists all processes.
+const MEASURED: Duration = Duration::from_secs(2);
 
 pub(super) const ACCELERATION: [&str; 4] = [
     "-machine",
@@ -68,28 +84,38 @@ pub(in super::super) struct Machine {
     /// is ended by force. No other process has a handle.
     job: OwnedHandle,
     process: OwnedHandle,
+    pid: u32,
+    /// How much memory it had taken, and when.
+    resident: Option<(Instant, u64)>,
     console: Tail,
     diagnostics: Tail,
+    /// Only for the static VM: the agent's port once more, and QEMU's stdin.
+    hang_up: Option<(Blocking<NamedPipeClient>, File)>,
+    /// For whoever carries the inbound connections.
+    pub ingress: Option<Waking<NamedPipeClient>>,
 }
 
-/// A pipe's name without the prefix. The directory is named after the VM's
-/// random ID, and so is the pipe.
-fn name(dir: &Path, port: &str) -> String {
-    let id = dir.file_name().unwrap_or_default().to_string_lossy();
+/// A pipe's name without the prefix, but with the VM's random ID.
+fn name(id: &str, port: &str) -> String {
     format!("arxcovo-simple-{id}-{port}")
 }
 
-fn backend(dir: &Path, port: &str) -> String {
-    format!("pipe,path={}", name(dir, port))
+fn backend(id: &str, port: &str) -> String {
+    format!("pipe,path={}", name(id, port))
 }
 
-pub(super) fn ports(dir: &Path) -> Ports {
-    super::IDS.map(|port| backend(dir, port))
+pub(super) fn ports(id: &str) -> Ports {
+    super::IDS.map(|port| backend(id, port))
 }
 
 /// The backend of the port for a VM with internet access.
-pub(super) fn egress(dir: &Path) -> String {
-    backend(dir, super::EGRESS)
+pub(super) fn egress(id: &str) -> String {
+    backend(id, super::EGRESS)
+}
+
+/// The backend of the port for the static VM's inbound connections.
+pub(super) fn ingress(id: &str) -> String {
+    backend(id, super::INGRESS)
 }
 
 /// The first instance of a pipe name, connected to itself so that nothing
@@ -122,6 +148,24 @@ impl Reserved {
             _server: server,
             _client: client,
         })
+    }
+
+    /// Windows keeps a name until the last handle to it is closed.
+    fn once_released(name: &str) -> Result<Self> {
+        let deadline = Instant::now() + RELEASED;
+        loop {
+            match Self::new(name) {
+                Err(error)
+                    if Instant::now() < deadline
+                        && error.downcast_ref::<io::Error>().is_some_and(|error| {
+                            error.kind() == io::ErrorKind::PermissionDenied
+                        }) =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
     }
 }
 
@@ -250,35 +294,39 @@ impl<P: Pipe> Write for Blocking<P> {
     }
 }
 
-/// The egress pipe, which wakes QEMU for whatever is written to it.
-struct Egress<P> {
-    pipe: Blocking<P>,
-    wake: mpsc::SyncSender<()>,
-}
+/// Wakes QEMU, for as long as there is a copy of it.
+#[derive(Clone)]
+struct Waker(mpsc::SyncSender<()>);
 
-impl<P: Pipe + 'static> Egress<P> {
-    fn new(pipe: Blocking<P>, mut stdin: impl Write + Send + 'static) -> Result<Self> {
+impl Waker {
+    fn new(mut stdin: impl Write + Send + 'static) -> Result<Self> {
         // One request is enough for everything written before it is served. A
         // thread of its own, because QEMU takes one byte at a time.
         let (wake, wanted) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("simple-vm-wake".into())
             .spawn(move || while wanted.recv().is_ok() && stdin.write_all(WAKE).is_ok() {})
-            .context("cannot start the VM's proxy")?;
-        Ok(Self { pipe, wake })
+            .context("cannot start the thread that wakes QEMU")?;
+        Ok(Self(wake))
     }
 }
 
-impl<P: Pipe> Read for Egress<P> {
+/// The egress or ingress pipe, which wakes QEMU for whatever is written to it.
+pub(in super::super) struct Waking<P> {
+    pipe: Blocking<P>,
+    wake: Waker,
+}
+
+impl<P: Pipe> Read for Waking<P> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.pipe.read(buffer)
     }
 }
 
-impl<P: Pipe> Write for Egress<P> {
+impl<P: Pipe> Write for Waking<P> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = self.pipe.write(bytes)?;
-        let _ = self.wake.try_send(());
+        let _ = self.wake.0.try_send(());
         Ok(count)
     }
 
@@ -287,7 +335,7 @@ impl<P: Pipe> Write for Egress<P> {
     }
 }
 
-impl<P: Pipe + 'static> Port for Egress<P> {
+impl<P: Pipe + 'static> Port for Waking<P> {
     fn share(&self) -> io::Result<Self> {
         Ok(Self {
             pipe: self.pipe.share(),
@@ -354,11 +402,12 @@ fn start(
     settings: &Settings,
     image: &Path,
     dir: &Path,
+    id: &str,
     caps: Caps,
 ) -> Result<(Machine, Option<File>)> {
     let mut command = Vec::new();
     push_arg(&mut command, settings.qemu.as_os_str())?;
-    for arg in arguments(settings, image, caps, dir)? {
+    for arg in arguments(settings, image, caps, id)? {
         command.push(u16::from(b' '));
         push_arg(&mut command, &arg)?;
     }
@@ -378,7 +427,7 @@ fn start(
     };
     let (console, output) = anonymous_pipe(&attributes, true)?;
     let (diagnostics, error) = anonymous_pipe(&attributes, true)?;
-    let (input, stdin) = if caps.internet {
+    let (input, stdin) = if caps.internet || caps.kept {
         let (input, stdin) = anonymous_pipe(&attributes, false)?;
         (input, Some(File::from(stdin)))
     } else {
@@ -407,8 +456,12 @@ fn start(
     let machine = Machine {
         job,
         process: child.process,
+        pid: child.pid,
+        resident: None,
         console: Tail::follow(File::from(console)),
         diagnostics: Tail::follow(File::from(diagnostics)),
+        hang_up: None,
+        ingress: None,
     };
     Ok((machine, stdin))
 }
@@ -417,20 +470,23 @@ pub(in super::super) fn launch(
     settings: &Settings,
     image: &Path,
     dir: &Path,
+    id: Id,
     caps: Caps,
 ) -> Result<(Machine, Guest)> {
+    let id = hex::encode(id);
     let runtime = runtime()?;
     let entered = runtime.enter();
     let ports: Vec<_> = super::IDS
         .into_iter()
         .chain(caps.internet.then_some(super::EGRESS))
-        .map(|port| (port, name(dir, port)))
+        .chain(caps.ingress.then_some(super::INGRESS))
+        .map(|port| (port, name(&id, port)))
         .collect();
     let reserved = ports
         .iter()
-        .map(|(_, name)| Reserved::new(name))
+        .map(|(_, name)| Reserved::once_released(name))
         .collect::<Result<Vec<_>>>()?;
-    let (mut machine, stdin) = start(settings, image, dir, caps)?;
+    let (mut machine, stdin) = start(settings, image, dir, &id, caps)?;
     let deadline = Instant::now() + super::ATTACH;
     // In QEMU's own order: it waits at each pipe before it makes the next.
     let attached = ports
@@ -443,12 +499,24 @@ pub(in super::super) fn launch(
         .and_then(|mut pipes| {
             // The proxy has its own port, so neither it nor the agent ever
             // waits for the other.
-            if let (Some(port), Some(stdin)) = (pipes.drain(super::IDS.len()..).next(), stdin) {
-                egress::attach(Egress::new(port, stdin)?)?;
+            let more = pipes.split_off(super::IDS.len());
+            if let Some(stdin) = stdin.as_ref().filter(|_| !more.is_empty()) {
+                let wake = Waker::new(stdin.try_clone()?)?;
+                let mut more = more.into_iter().map(|pipe| Waking {
+                    pipe,
+                    wake: wake.clone(),
+                });
+                if let Some(port) = caps.internet.then(|| more.next()).flatten() {
+                    egress::attach(port)?;
+                }
+                machine.ingress = more.next();
             }
             let [agent, stdout, stderr]: [Blocking<NamedPipeClient>; 3] = pipes
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("QEMU port missing"))?;
+            if caps.kept {
+                machine.hang_up = stdin.map(|stdin| (agent.share(), stdin));
+            }
             Ok(Guest::connect(agent.share(), agent, stdout, stderr))
         });
     drop(reserved);
@@ -462,14 +530,55 @@ pub(in super::super) fn launch(
     }
 }
 
+fn working_set(pid: u32) -> u64 {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    system.process(pid).map_or(0, Process::memory)
+}
+
 impl Machine {
     pub fn exited(&mut self) -> Result<bool> {
         Ok(win32::process_signaled(&self.process, 0)?)
     }
 
-    /// No static VM runs here yet, and no other VM is asked to shut down.
+    /// Tell the static VM to shut down. QEMU does not notice a closed pipe, so
+    /// unlike on Linux that alone would not tell the guest.
     pub fn hang_up(&mut self) -> Result<()> {
-        self.kill()
+        let Some((agent, mut stdin)) = self.hang_up.take() else {
+            return Ok(());
+        };
+        // A single attempt, because a full pipe must not hold this thread.
+        let _ = agent.pipe.try_write(&NO_FRAME);
+        // Whoever waits for the agent need not any longer. But a VM that nobody
+        // reads from would stand still instead of shutting down.
+        agent.close();
+        std::thread::Builder::new()
+            .name("simple-vm-drain".into())
+            .spawn(move || agent.retire())?;
+        // Not on this thread either, in case QEMU takes nothing any more.
+        std::thread::Builder::new()
+            .name("simple-vm-power".into())
+            .spawn(move || stdin.write_all(PRESS))?;
+        Ok(())
+    }
+
+    /// How much memory QEMU has really taken by now, or 0 if unknown. Windows
+    /// counts the guest's memory as QEMU's own.
+    pub fn resident_bytes(&mut self) -> u64 {
+        if let Some((at, bytes)) = self.resident
+            && at.elapsed() < MEASURED
+        {
+            return bytes;
+        }
+        // The process handle is still open, so the PID is still QEMU's.
+        let bytes = working_set(self.pid);
+        self.resident = Some((Instant::now(), bytes));
+        bytes
     }
 
     /// Returns only once the process is gone.
@@ -497,7 +606,8 @@ impl Machine {
 /// Whether the pipe for a VM with internet access exists.
 #[cfg(test)]
 pub(in super::super) fn has_egress(dir: &Path) -> bool {
-    instances(&name(dir, super::EGRESS)).unwrap() > 0
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    instances(&name(id, super::EGRESS)).unwrap() > 0
 }
 
 /// An instance of a pipe as QEMU makes it.
@@ -532,19 +642,22 @@ pub(in super::super) fn pair() -> (Blocking<NamedPipeServer>, Blocking<NamedPipe
 #[cfg(test)]
 type Served = Blocking<NamedPipeServer>;
 
-/// A stand-in's side of the agent, stdout and stderr ports, and of the one for
-/// internet access if there is one, made and awaited as QEMU does it.
+/// A stand-in's side of the agent, stdout and stderr ports, and of those for
+/// internet access and inbound connections if there are any, made and awaited
+/// as QEMU does it.
 #[cfg(test)]
-pub(in super::super) fn serve_ports(dir: &Path) -> ([Served; 3], Option<Served>) {
+pub(in super::super) fn serve_ports(id: &str) -> ([Served; 3], [Option<Served>; 2]) {
     let runtime = runtime().unwrap();
     let serve = |port| {
         let _entered = runtime.enter();
-        let server = qemu_pipe(&name(dir, port));
+        let server = qemu_pipe(&name(id, port));
         runtime.block_on(server.connect()).unwrap();
         Blocking::new(server, &runtime)
     };
     let ports = super::IDS.map(serve);
-    (ports, has_egress(dir).then(|| serve(super::EGRESS)))
+    let more = [super::EGRESS, super::INGRESS]
+        .map(|port| (instances(&name(id, port)).unwrap() > 0).then(|| serve(port)));
+    (ports, more)
 }
 
 #[cfg(test)]
@@ -553,10 +666,11 @@ mod tests {
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
     #[test]
-    fn every_write_to_the_egress_pipe_wakes_qemu() {
+    fn every_write_to_a_waking_pipe_wakes_qemu() {
         let (mut qemu, host) = pair();
         let (mut woken, stdin) = io::pipe().unwrap();
-        let mut host = Egress::new(host, stdin).unwrap();
+        let wake = Waker::new(stdin).unwrap();
+        let mut host = Waking { pipe: host, wake };
         for _ in 0..3 {
             host.share().unwrap().write_all(b"data").unwrap();
             // Only now does QEMU look, and then the data is there.
@@ -576,6 +690,19 @@ mod tests {
         assert!(host.write_all(b"data").is_err());
         drop(host);
         woken.read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn memory_counts_once_it_is_really_taken() {
+        const SIZE: usize = 256 * 1024 * 1024;
+        let before = working_set(std::process::id());
+        assert!(before > 0);
+        let taken = std::hint::black_box(vec![1_u8; SIZE]);
+        // Other tests of this process take and free some as well.
+        let grown = working_set(std::process::id()).saturating_sub(before);
+        assert!(grown > SIZE as u64 / 2, "{grown}");
+        drop(taken);
+        assert_eq!(working_set(u32::MAX), 0);
     }
 
     #[test]

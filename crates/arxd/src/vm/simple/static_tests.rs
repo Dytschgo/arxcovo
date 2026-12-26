@@ -1,5 +1,5 @@
 //! The static VM: what its configuration may say and what its seed does. The
-//! rest, on Linux, is about its files, which nothing deletes, about sharing the
+//! rest is about its files, which nothing deletes, about sharing the
 //! host with a throwaway VM, and about its inbound connections.
 use super::{
     config::{self, StaticVmConfig},
@@ -13,6 +13,11 @@ fn parsed(value: Value) -> Result<StaticVmConfig, String> {
         serde_json::from_value(value).map_err(|error| error.to_string())?;
     config::check_static_vm(Some(&config), false).map_err(|error| error.to_string())?;
     Ok(config)
+}
+
+fn on_windows(value: &Value) -> Result<(), String> {
+    let config: StaticVmConfig = serde_json::from_value(value.clone()).unwrap();
+    config::check_static_vm(Some(&config), true).map_err(|error| error.to_string())
 }
 
 #[test]
@@ -142,17 +147,53 @@ fn forwards_are_few_and_each_address_is_listed_once() {
     }
 }
 
+/// Everything else there is as on Linux, whichever platform this runs on.
 #[test]
-fn windows_refuses_a_static_vm_and_linux_loads_it() {
-    let config = parsed(json!({"name": "apps"})).unwrap();
-    let refused = config::check_static_vm(Some(&config), true).unwrap_err();
-    assert_eq!(
-        refused.to_string(),
-        "static_vm is not available on Windows yet"
-    );
-    // Without one, nothing changes on either.
-    assert!(config::check_static_vm(None, true).is_ok());
+fn windows_listens_only_on_loopback_and_on_no_system_port() {
+    let forward = |listen: &str| {
+        let forwards = json!([{"listen": listen, "guest_port": 80}]);
+        on_windows(&json!({"name": "apps", "forwards": forwards}))
+    };
+    for listen in ["127.0.0.1:1024", "127.0.0.1:8080", "127.0.0.1:65535"] {
+        assert_eq!(forward(listen), Ok(()), "{listen}");
+    }
+    for listen in [
+        "127.0.0.1:1",
+        "127.0.0.1:80",
+        "127.0.0.1:1023",
+        "127.0.0.2:8080",
+        "[::1]:8080",
+        "10.0.0.1:8080",
+        "172.16.0.1:8080",
+        "192.168.1.5:8080",
+        "100.64.0.1:8080",
+        "[fd7a:115c:a1e0::1]:8080",
+    ] {
+        let refused = forward(listen).unwrap_err();
+        assert!(refused.contains("on Windows it must be"), "{refused}");
+    }
+    for listen in ["0.0.0.0:8080", "[::]:8080", "1.1.1.1:8080", "127.0.0.1:0"] {
+        assert!(forward(listen).is_err(), "{listen}");
+    }
+}
 
+#[test]
+fn a_static_vm_on_windows_is_not_named_after_a_device() {
+    for name in ["apps", "console", "com10", "com-1", "nul-1"] {
+        assert_eq!(on_windows(&json!({"name": name})), Ok(()), "{name}");
+    }
+    for name in ["con", "nul", "aux", "prn", "com1", "lpt9"] {
+        assert!(parsed(json!({"name": name})).is_ok(), "{name}");
+        let refused = on_windows(&json!({"name": name})).unwrap_err();
+        assert!(refused.contains("Windows device"), "{refused}");
+    }
+}
+
+#[test]
+fn a_configuration_with_a_static_vm_is_checked_and_loaded() {
+    for windows in [false, true] {
+        assert!(config::check_static_vm(None, windows).is_ok());
+    }
     if config::privileged().unwrap() {
         return;
     }
@@ -160,15 +201,13 @@ fn windows_refuses_a_static_vm_and_linux_loads_it() {
     let loaded = config::load(&setup.file()).unwrap();
     assert!(loaded.settings.static_vm.is_none());
     setup.value["simple_vm_mode"]["static_vm"] = json!({"name": "apps"});
-    if cfg!(windows) {
-        let refused = setup.refused();
-        assert!(refused.contains("not available on Windows"), "{refused}");
-    } else {
-        let loaded = config::load(&setup.file()).unwrap();
-        assert_eq!(loaded.settings.static_vm.unwrap().name, "apps");
-        setup.value["simple_vm_mode"]["static_vm"]["name"] = "../x".into();
-        assert!(setup.refused().contains("static_vm.name"));
-    }
+    let loaded = config::load(&setup.file()).unwrap();
+    assert_eq!(loaded.settings.static_vm.unwrap().name, "apps");
+    setup.value["simple_vm_mode"]["static_vm"]["name"] = "../x".into();
+    assert!(setup.refused().contains("static_vm.name"));
+    let forwards = json!([{"listen": "0.0.0.0:8080", "guest_port": 80}]);
+    setup.value["simple_vm_mode"]["static_vm"] = json!({"name": "apps", "forwards": forwards});
+    assert!(setup.refused().contains("not a loopback"));
 }
 
 fn seed(internet: bool, ingress: bool) -> String {
@@ -348,8 +387,7 @@ fn a_boot_that_cannot_write_leaves_the_files_of_the_last_one() {
     }
 }
 
-#[cfg(unix)]
-mod linux {
+mod host {
     use super::super::{
         Caps, IMAGE_SHA256,
         dir::Dir,
@@ -357,7 +395,7 @@ mod linux {
         host::{Claim, GIB, Host, State, admit, without},
         image_tests::{pin, qcow2, take},
         launcher,
-        scratch::{DISK, RECORD, SOCKETS},
+        scratch::{DISK, RECORD},
         tests::{Setup, call, names, os, plenty, real, with_fake_qemu, write},
         tools,
     };
@@ -365,10 +403,9 @@ mod linux {
     use serde_json::{Value, json};
     use std::{
         fs,
-        io::{Read, Write},
+        io::{Read, Seek, SeekFrom, Write},
         net::{SocketAddr, TcpListener, TcpStream},
-        os::unix::net::UnixListener,
-        path::{Path, PathBuf},
+        path::PathBuf,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -497,11 +534,12 @@ mod linux {
 
         // What the guest writes, as far as this program can tell.
         let write_at = |name: &str, text: &[u8]| {
-            use std::os::unix::fs::FileExt;
             let file = fs::File::options()
                 .write(true)
                 .open(home(&setup).join(name));
-            file.unwrap().write_all_at(text, 1000).unwrap();
+            let mut file = file.unwrap();
+            file.seek(SeekFrom::Start(1000)).unwrap();
+            file.write_all(text).unwrap();
         };
         write_at(DISK, b"precious");
         write_at("vars.fd", b"variables");
@@ -526,9 +564,13 @@ mod linux {
         drop(host);
 
         // A killed arxd leaves sockets, and an interrupted start a copy.
-        for name in SOCKETS.into_iter().chain(["egress.sock", "ingress.sock"]) {
+        #[cfg(unix)]
+        for name in super::super::scratch::SOCKETS
+            .into_iter()
+            .chain(["egress.sock", "ingress.sock"])
+        {
             let _ = fs::remove_file(home(&setup).join(name));
-            drop(UnixListener::bind(home(&setup).join(name)).unwrap());
+            drop(std::os::unix::net::UnixListener::bind(home(&setup).join(name)).unwrap());
         }
         write(&home(&setup).join("seed.iso.new"), "half", 0o600);
         write(&home(&setup).join("notes"), "the owner's", 0o600);
@@ -663,18 +705,25 @@ mod linux {
         // No link is followed, neither for a file nor for the directory.
         let disk = fs::read(dir.join(DISK)).unwrap();
         fs::rename(dir.join(DISK), dir.join("moved")).unwrap();
-        std::os::unix::fs::symlink("moved", dir.join(DISK)).unwrap();
+        os::symlink("moved", dir.join(DISK));
         assert!(prepare().is_err());
-        fs::remove_file(dir.join(DISK)).unwrap();
+        // Without the right to make file links, that was a junction.
+        fs::remove_file(dir.join(DISK))
+            .or_else(|_| fs::remove_dir(dir.join(DISK)))
+            .unwrap();
         fs::rename(dir.join("moved"), dir.join(DISK)).unwrap();
-        write(&dir.join("agent.sock"), "not a socket", 0o600);
-        assert!(prepare().is_err() && dir.join("agent.sock").exists());
-        fs::remove_file(dir.join("agent.sock")).unwrap();
+        #[cfg(unix)]
+        {
+            write(&dir.join("agent.sock"), "not a socket", 0o600);
+            assert!(prepare().is_err() && dir.join("agent.sock").exists());
+            fs::remove_file(dir.join("agent.sock")).unwrap();
+        }
         prepare().unwrap();
         assert!(fs::read(dir.join(DISK)).unwrap() == disk);
         fs::rename(&dir, state.join("elsewhere")).unwrap();
-        std::os::unix::fs::symlink("../elsewhere", &dir).unwrap();
+        os::symlink("../elsewhere", &dir);
         assert!(open().is_err());
+        assert!(fs::read(state.join("elsewhere").join(DISK)).unwrap() == disk);
     }
 
     #[test]
@@ -931,9 +980,10 @@ mod linux {
             let caps = Caps {
                 internet,
                 ingress,
+                kept: true,
                 ..Caps::MAX
             };
-            launcher::arguments(&settings, &settings.image, caps, Path::new("static/apps"))
+            launcher::arguments(&settings, &settings.image, caps, "0a")
                 .unwrap()
                 .into_iter()
                 .map(|arg| arg.into_string().unwrap())
@@ -943,7 +993,11 @@ mod linux {
             let plain = arguments(internet, false);
             assert!(!plain.iter().any(|arg| arg.contains("ingress")));
             let mut inbound = arguments(internet, true);
-            let backend = "socket,path=ingress.sock,server=off,id=ingress";
+            let backend = if cfg!(windows) {
+                "pipe,path=arxcovo-simple-0a-ingress,id=ingress"
+            } else {
+                "socket,path=ingress.sock,server=off,id=ingress"
+            };
             let at = inbound.iter().position(|arg| arg == backend).unwrap();
             let port =
                 "virtserialport,bus=ports.0,chardev=ingress,name=org.arxcovo.simple.ingress.0";
@@ -955,6 +1009,28 @@ mod linux {
             let nic = plain.iter().position(|arg| arg == "-nic").unwrap();
             assert_eq!(plain[nic + 1], "none");
         }
+    }
+
+    /// A monitor can do anything to its VM, so only `arxd` reaches it, and no
+    /// throwaway VM has one.
+    #[test]
+    fn only_the_static_vm_on_windows_has_a_power_button() {
+        let settings = Setup::new().settings();
+        let arguments = |kept| {
+            let caps = Caps { kept, ..Caps::MAX };
+            launcher::arguments(&settings, &settings.image, caps, "0a").unwrap()
+        };
+        let (throwaway, mut kept) = (arguments(false), arguments(true));
+        assert!(!throwaway.iter().any(|arg| arg == "-mon"));
+        if cfg!(windows) {
+            let button = kept.split_off(kept.len() - 2);
+            assert_eq!(button, ["-mon", "chardev=console,mode=readline"]);
+            let console = kept
+                .iter_mut()
+                .find(|arg| *arg == "stdio,id=console,signal=off,mux=on");
+            *console.unwrap() = "stdio,id=console,signal=off".into();
+        }
+        assert_eq!(kept, throwaway);
     }
 
     /// `Host::status` shows only the throwaway VM, so a static one can never

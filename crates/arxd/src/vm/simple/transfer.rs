@@ -17,7 +17,6 @@ pub(super) struct TransferDir(Dir);
 
 /// Names that Windows would read as something else than a plain file name:
 /// a drive, an alternate stream, a wildcard, a device, or a shorter name.
-#[cfg(any(windows, test))]
 pub(super) fn windows_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or_default().trim_end();
     let stem = stem.to_uppercase();

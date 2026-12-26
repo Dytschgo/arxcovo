@@ -346,17 +346,12 @@ fn a_caller_selects_an_image_by_its_name_alone() {
 fn a_named_image_takes_the_place_of_the_default_one_and_nothing_else() {
     let settings = Setup::new().settings();
     let nodes = |image: &str| -> Vec<Value> {
-        launcher::arguments(
-            &settings,
-            Path::new(image),
-            Caps::DEFAULT,
-            Path::new("vms/0a"),
-        )
-        .unwrap()
-        .into_iter()
-        .map(|arg| arg.into_string().unwrap())
-        .map(|arg| serde_json::from_str(&arg).unwrap_or(Value::String(arg)))
-        .collect()
+        launcher::arguments(&settings, Path::new(image), Caps::DEFAULT, "0a")
+            .unwrap()
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .map(|arg| serde_json::from_str(&arg).unwrap_or(Value::String(arg)))
+            .collect()
     };
     let (default, mut named) = (nodes("/images/ubuntu"), nodes("/images/t3os,x=y"));
     let base = named

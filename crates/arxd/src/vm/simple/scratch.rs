@@ -193,8 +193,12 @@ pub(super) fn materialized(dir: &Dir) -> u64 {
     }
     #[cfg(windows)]
     {
-        let _ = dir;
-        0
+        use std::os::windows::io::AsHandle;
+        dir.read(DISK)
+            .ok()
+            .and_then(|disk| crate::win32::file_standard(disk.as_handle()).ok())
+            .and_then(|disk| u64::try_from(disk.AllocationSize).ok())
+            .unwrap_or(0)
     }
 }
 

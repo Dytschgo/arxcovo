@@ -434,6 +434,7 @@ pub(super) fn call(
                 lifetime_seconds: args.lifetime_seconds,
                 internet: args.internet,
                 ingress: false,
+                kept: false,
             };
             host.create(caps, args.image.as_deref())
                 .map(|status| status_value(&status))

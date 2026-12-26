@@ -7,14 +7,22 @@ use arx_guest::simple::{
     egress::Link,
     ingress::{forward, open},
 };
-use rustix::net::sockopt;
 use std::{
     io::ErrorKind,
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, TcpStream},
     sync::{Arc, Mutex, PoisonError, Weak},
     thread::{self, JoinHandle},
     time::Duration,
 };
+
+#[cfg(target_os = "linux")]
+#[path = "ingress/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "ingress/windows.rs"]
+mod platform;
+
+use platform::Listener;
 
 #[derive(Default)]
 struct Open {
@@ -23,7 +31,7 @@ struct Open {
 }
 
 struct Shared {
-    listeners: Vec<(TcpListener, u16)>,
+    listeners: Vec<(Listener, u16)>,
     open: Mutex<Open>,
 }
 
@@ -33,14 +41,6 @@ pub(super) struct Inbound {
     /// Ends the link to the VM.
     hang_up: Option<Box<dyn Fn() + Send>>,
     threads: Vec<JoinHandle<()>>,
-}
-
-/// A client whose machine has vanished would otherwise keep its place forever.
-fn keep_alive(client: &TcpStream) -> rustix::io::Result<()> {
-    sockopt::set_tcp_keepidle(client, Duration::from_mins(1))?;
-    sockopt::set_tcp_keepintvl(client, Duration::from_secs(15))?;
-    sockopt::set_tcp_keepcnt(client, 4)?;
-    sockopt::set_socket_keepalive(client, true)
 }
 
 impl Shared {
@@ -63,9 +63,7 @@ impl Shared {
             std::mem::take(&mut open.clients)
         };
         for (listener, _) in &self.listeners {
-            // On Linux this wakes a thread that waits in `accept`, and the
-            // kernel refuses new clients from now on.
-            let _ = rustix::net::shutdown(listener, rustix::net::Shutdown::Both);
+            listener.close();
         }
         for client in clients.iter().filter_map(Weak::upgrade) {
             let _ = client.shutdown(Shutdown::Both);
@@ -78,7 +76,7 @@ impl Shared {
         let guest_port = *guest_port;
         // Beyond the limit, clients wait in the listener's queue.
         while link.vacancy() && !self.lock().closing {
-            let Ok((client, _)) = listener.accept() else {
+            let Ok(client) = listener.accept() else {
                 // Closed, out of descriptors, or a client that has left.
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -87,7 +85,6 @@ impl Shared {
             if !self.admit(&client) {
                 return;
             }
-            let _ = keep_alive(&client);
             let Ok(stream) = open(link) else { return };
             // Without a thread, both ends of the connection are dropped.
             let _ = thread::Builder::new()
@@ -103,7 +100,7 @@ impl Inbound {
         let listeners = forwards
             .iter()
             .map(|Forward { listen, guest_port }| {
-                let listener = TcpListener::bind(listen)
+                let listener = Listener::bind(*listen)
                     .with_context(|| format!("cannot listen on {listen}"))?;
                 Ok((listener, *guest_port))
             })
@@ -138,6 +135,11 @@ impl Inbound {
                     }
                     ended.close();
                     shared.close();
+                    // On Windows this reads on until QEMU is gone, so nobody
+                    // waits for it.
+                    let _ = thread::Builder::new()
+                        .name("simple-vm-drain".into())
+                        .spawn(move || ended.retire());
                 })?,
         );
         for at in 0..self.shared.listeners.len() {
