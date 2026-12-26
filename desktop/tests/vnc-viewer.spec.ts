@@ -316,7 +316,9 @@ test('the viewer has no privileges, shares nothing and keeps its address to itse
     const prevented = await app.evaluate(({ BrowserWindow }, label) => {
       const { webContents } = BrowserWindow.getAllWindows().find(candidate => candidate.getTitle().startsWith(label))!;
       return new Promise<boolean>((done, fail) => {
-        webContents.once('will-navigate', event => done(event.defaultPrevented));
+        // The viewer cancels the first frame event. Electron then omits
+        // will-navigate, including for the main frame.
+        webContents.once('will-frame-navigate', event => done(event.isMainFrame && event.defaultPrevented));
         void webContents.executeJavaScript("window.location.href = 'https://example.invalid/'").catch(fail);
       });
     }, LABEL);
