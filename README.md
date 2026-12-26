@@ -1,9 +1,9 @@
 # Arxcovo
 
 AGPL-3.0 home-lab manager, under development. The first complete v1 is not ready
-for owner acceptance. The Windows backend preview and the Electron UI have
-separate readiness: the backend implements authenticated local MCP and bounded
-current-user commands; the UI still displays a workspace scaffold.
+for owner acceptance. The Windows backend supports authenticated local MCP and
+bounded commands under the current login. Electron can open a selected
+`arxd` dashboard. It starts offline by default.
 
 ## What can be tested
 
@@ -59,7 +59,14 @@ npm run test:desktop
 npm start -w desktop
 ```
 
-These are development commands, not permission to repeat held native tests or CI
-attempts. The Electron shell loads the built UI in a sandboxed renderer; launching
-it currently shows the scaffold, not the backend management interface.
+To sign in to an existing foreground dashboard, supply its origin at launch.
+For a dashboard on the example port, run this from the repository root.
+
+```sh
+npm start -w desktop -- --dashboard-origin=http://localhost:47613
+```
+
+The [desktop connection guide](docs/dashboard-api.md#desktop) covers service
+addresses, HTTPS and the session lifetime. Simple VM mode runs separately
+and has no dashboard listener. Keep held native tests and CI attempts paused.
 See [progress](docs/PROGRESS.md) and [CI setup](docs/ci-administration.md).

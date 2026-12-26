@@ -21,6 +21,21 @@ cargo test -p arxd --test dashboard_live --no-run   # optional: pre-build the la
 npx playwright test --config ui/tests/live/playwright.live.config.ts
 ```
 
+For a real Electron run against the same temporary server, run this after
+building the production UI. On headless Linux, prefix the command with
+`xvfb-run --auto-servernum`.
+
+```sh
+npx playwright test --config desktop/playwright.live.config.mts
+```
+
+This run uses a fresh Electron profile. It signs in, verifies the host list,
+reloads the page, signs out and checks for an empty cookie store and HTTP 401.
+The login, masked hosts and logout screenshots use the `desktop-` prefix in
+`ARX_LIVE_SHOTS`. The regular `npm run test:desktop` tests also cover the offline
+shell, failed loads, address selection, certificate errors and origin isolation
+against loopback fixtures.
+
 The launcher is compiled only on Windows and Linux (the dashboard's supported
 host platforms); on macOS the test file is empty.
 
@@ -296,10 +311,9 @@ fixture. Full M6 sign-off needs these steps on the owner's Windows host:
   backend, so revocation is proven here through the 401 path only. The 4401
   close of open streams is covered by the Rust session and stream tests and
   by the HTTP adapter's Vitest tests (`ui/src/api/http.test.ts`).
-- **Electron against a live server.** The desktop shell answers every
-  `/api/*` request with 503 until host connection is designed (see
-  "Desktop" in [dashboard-api.md](dashboard-api.md)), so it cannot point at
-  this server. `npm run test:desktop` still covers the shell itself.
+- **Electron deployment.** The local fixture uses a foreground daemon. An
+  installed Windows service and a trusted HTTPS dashboard remain unverified
+  in Electron. See the [desktop connection guide](dashboard-api.md#desktop).
 - **Unverified on real hardware:** deployed HTTPS with owner certificates
   (`dashboard.tls`), the native console capture source, and VM rows written
   by a real VM runtime rather than seeded catalog rows.
