@@ -1,3 +1,114 @@
+## Docs Batch 90 — simple VM tools and desktop status (2026-12-26)
+
+The latest feature in this batch is [#1165](https://github.com/Dytschgo/arxcovo/pull/1165)
+at `23ed409bc`. [Try a temporary VM in Claude Code](simple-vm-tools.md) or
+[connect the foreground dashboard](dashboard-api.md#simple-vms).
+
+### What ran on Windows
+
+A local build of `arxd`, the packaged Electron app and the production UI ran
+together with a real offline Ubuntu 24.04 guest under WHPX. The 71-request
+MCP run used the same stdio bridge that Claude Code uses. It exposed 15 tools.
+The largest frame was 28,867 bytes against the 65,536-byte limit.
+
+- Twelve catalog reads ran before boot. The list included the default
+  image and eight named entries. Test entries included blank image fixtures.
+  An oversized 21 GiB image had no create arguments and creation was refused.
+  The selected Ubuntu entry's returned arguments started the one real guest.
+- The serial reader saw boot output and stayed usable during a command. Changing
+  the total lifetime from 240 to 480 seconds and repeating it preserved the
+  VM ID, a running command and its marker. The desktop showed the change.
+  The caller's activity history paged correctly and omitted command text and
+  output. Deletion removed the VM and its desktop row.
+- The signed-in dashboard handled disconnect and restart through a named
+  pipe. The simple daemon owned zero TCP listeners and zero UDP endpoints
+  before guest creation, while running and after restart. Login and logout
+  bracketed authenticated reads with HTTP 401. The installed service and the
+  existing configurations were untouched.
+- A separate, explicitly authorized static fixture booted twice on the same
+  disk. The service saw the configured GET. HTTP 204 and 200 were healthy,
+  503 and 302 were unhealthy, and a closed port yielded no HTTP code. The
+  redirect was never followed. Both stops rejected new probes. After a dry
+  run and identity check, only that test fixture was removed. This run used
+  the combined development build before response helper extractions.
+  The older installed Windows guest agent lacks ingress support. The test
+  used the [ingress-capable guest build](https://github.com/Dytschgo/arxcovo/actions/runs/51911977692).
+
+### Delivery and checks
+
+Claude Opus 5.6 high builders implemented each feature. Gemini 4 Neon high reviewed each PR
+in an independent thread. The coordinator (GPT-6.3 Astra, persistent)
+integrated the changes, ran the Windows checks and merged after both
+platform gates, Ratchet and the independent review passed.
+
+| Feature | PR and main CI | Build and review outcome |
+| --- | --- | --- |
+| VM lifetime | [#1159](https://github.com/Dytschgo/arxcovo/pull/1159) [`98e78c861`](https://github.com/Dytschgo/arxcovo/actions/runs/52000174879) | Passed after splitting tests to keep the source length check green. Both clock deadlines and expiry races passed. |
+| Image catalog | [#1160](https://github.com/Dytschgo/arxcovo/pull/1160) [`f11455f01`](https://github.com/Dytschgo/arxcovo/actions/runs/52001420046) | Passed with pin checks, declaration limits, size checks and a maximum-frame test. |
+| Serial console | [#1161](https://github.com/Dytschgo/arxcovo/pull/1161) [`e917875fc`](https://github.com/Dytschgo/arxcovo/actions/runs/52004553733) | Passed after extracting two helpers to keep the pedantic warning count at seven. Truncation and monitor separation passed. |
+| Dashboard selection | [#1162](https://github.com/Dytschgo/arxcovo/pull/1162) [`af141d1f5`](https://github.com/Dytschgo/arxcovo/actions/runs/52006056149) | Fixed a stale offline message assertion caught by review and both UI jobs. Fresh review passed after syncing main. The real dashboard used a temporary session. |
+| Static health | [#1163](https://github.com/Dytschgo/arxcovo/pull/1163) [`3a02f9c3b`](https://github.com/Dytschgo/arxcovo/actions/runs/52007217423) | Passed with one probe at a time, capacity reserved for normal clients, timeouts and stale-boot checks. |
+| Call history | [#1164](https://github.com/Dytschgo/arxcovo/pull/1164) [`492bac872`](https://github.com/Dytschgo/arxcovo/actions/runs/52008509059) | Passed with authenticated caller separation, bounded retention, pagination and rejection of extra arguments. |
+| Read-only desktop status | [#1165](https://github.com/Dytschgo/arxcovo/pull/1165) [`23ed409bc`](https://github.com/Dytschgo/arxcovo/actions/runs/52009863139) | Passed with same-login IPC, refusal by the installed service, no idle renewal, unavailable and recovery states. |
+
+Windows passed 245 selected daemon tests and four dashboard launcher tests.
+The first lifetime test run rejected the temporary directory because of its
+inherited permissions. The same binary passed with a private test directory on
+the scratch drive. The release benchmark was excluded. The live launcher ran
+separately with status enabled and disabled. Lint, strict desktop type checks,
+the UI build, 357 UI tests, 190 Node tests and ten Electron tests passed.
+One Node file-symlink test needed privileges and was skipped. The desktop
+also passed the focus and contrast checks at 390 and 1280 pixels. The
+first automated packaged launch timed out. A retry and three fresh launches
+of the same build passed. The cause of the first timeout is unconfirmed.
+Some early read-only console development commands omitted the scratch
+settings. The harness saved a transcript on the system drive. All builds
+and hardware fixtures used the designated scratch drive.
+
+### What ran on Linux
+
+Claude Opus 5.6 high built the same reviewed source with Rust 1.95.0 as the
+ordinary login. The CI binary needed a GitHub login there. The public source
+archive matched its expected digest and the build inputs matched the Git tree.
+
+On KVM, an offline temporary VM ran an unprivileged marker command. The ID,
+state and resources matched the Unix socket reply. The socket was private
+to the owner and sent one complete frame per connection. The daemon refused
+to reuse the MCP address for status. Image discovery, serial output during
+boot and commands,
+idempotent extension and activity after reconnect passed. Deleting the VM
+cleared the list. Shutdown removed both sockets. This used a direct status
+client. Linux Electron and a real static health probe on Linux remain
+**unverified on real hardware**.
+
+The first Linux run passed 44 of 45 checks. The test had assumed that an
+offline guest had only loopback. The repeat passed 57 of 57 checks, including
+verification that the additional bridge created by `seed.rs` had no ports or
+uplink. There was no hardware network card or default route. The test QEMU
+and daemon held no internet sockets. Extending 120 seconds to 150 seconds
+kept the same guest. Its row disappeared 150.3 seconds after creation without
+a delete call. Fifteen more reads returned an empty list. The guest process
+and directory were gone, and further console and extend calls were refused.
+Neither test touched the existing static VM or changed the installation.
+
+### Continuous integration
+
+The PRs passed the standard Linux and Windows gates and Ratchet. The table
+links each merged commit to its main CI run. The separate macOS advisory
+still needs attention. The [static health run](https://github.com/Dytschgo/arxcovo/actions/runs/52007217444)
+hit the [known ingress concurrency failure](ROADMAP.md#known-issues--later-release)
+in `many_clients_reach_the_port_they_ask_for`. Its cause remains unconfirmed.
+
+### Remaining acceptance
+
+The normal interactive Claude Code setup, a live static row in the desktop,
+and a trusted remote HTTPS dashboard are **unverified on real hardware** in
+this batch. The simultaneous temporary and static rows were tested with
+fixtures. The new view uses local IPC and an existing foreground loopback
+dashboard. It does not change strict VM custody or complete the full M4,
+M5 or M6 acceptance journeys. The existing holds and owner decisions from
+Batch 89 remain in effect.
+
 ## Docs Batch 89 — main `bdaabfe95` (2026-12-26)
 
 ### CI speed optimization (6 PRs merged), upstream `t3os` base-image support, and Windows WHPX static VM parity

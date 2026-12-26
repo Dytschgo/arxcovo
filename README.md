@@ -5,6 +5,14 @@ for owner acceptance. The Windows backend supports authenticated local MCP and
 bounded commands under the current login. Electron can open a selected
 `arxd` dashboard. It starts offline by default.
 
+## Simple VMs in Claude Code
+
+With simple mode configured, you can [try a temporary VM](docs/simple-vm-tools.md),
+choose an image before boot, check serial output and extend the VM's lifetime.
+Simple mode is opt-in and runs under the ordinary login. Use it for trusted
+experiments. The [read-only desktop view](docs/dashboard-api.md#simple-vms)
+uses a local pipe or socket.
+
 ## What can be tested
 
 The Windows foreground daemon supports host inventory, tool discovery, bounded
@@ -30,11 +38,11 @@ until its authenticated backend is wired and reviewed. macOS has no reviewed
 owner executor yet. The
 LocalSystem client identity must not be used for the per-user foreground route.
 
-Multi-host enrollment/startup and three-node acceptance remain incomplete. VM
-creation, snapshot/restore, script-vault activation and dashboard management are
+Multi-host enrollment/startup and three-node acceptance remain incomplete. Strict
+VM creation, snapshot/restore, script-vault activation and dashboard management are
 later v1 work.
 See [v1 readiness](docs/v1-readiness.md) for the acceptance path and blockers.
-Hardware paths are **unverified on real hardware**.
+Those strict paths are **unverified on real hardware** in this batch.
 
 ## Development
 
