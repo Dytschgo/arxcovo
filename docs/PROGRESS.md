@@ -1,3 +1,42 @@
+## Docs Batch 88 — main `6302e6c6c` (2026-12-26)
+
+### Persistent static VM (`apps`) live on Sentinel (Linux KVM)
+
+**Simple VM mode ([ADR 0105](adr/0105-simple-vm-mode.md)) now includes a persistent static VM and private-only inbound TCP forwarding on Linux, merged in [#1147](https://github.com/Dytschgo/arxcovo/pull/1147) (`6302e6c6cf13d16a524101430ce2aac8e8bb30d3`) and deployed live on Sentinel.** On `6302e6c6c`, `main` CI [51866888093](https://github.com/Dytschgo/arxcovo/actions/runs/51866888093) is green (after a failed-job rerun of an unrelated 2 s timeout in `service::owner_worker::tests::audit::undispatched_refusals_stay_refused_and_success_commits_before_release` on Windows shard 2/2) and Ratchet [51866888114](https://github.com/Dytschgo/arxcovo/actions/runs/51866888114) is green. The advisory macOS run [51866888141](https://github.com/Dytschgo/arxcovo/actions/runs/51866888141) failed 1 of 423 executed tests (`arx-guest::simple::ingress::tests::many_clients_reach_the_port_they_ask_for`; recorded in [ROADMAP](ROADMAP.md#known-issues--later-release)).
+
+- **What [#1147](https://github.com/Dytschgo/arxcovo/pull/1147) adds:** owner-configured persistent static VM (`simple_vm_mode.static_vm`) kept under `STATE/static/<name>` with `simple_vm_static_status`, `simple_vm_static_start`, and `simple_vm_static_stop`; agent delete fence (`simple_vm_delete` refuses static VMs, and `home.rs` cannot remove the VM directory or disk); private-only inbound TCP forwarding (`org.arxcovo.simple.ingress.0`, loopback/RFC 1918/Tailscale/ULA only, rejecting `0.0.0.0`, `::`, public IPs, port 0, and duplicates); combined static + throwaway capacity accounting inside the 16 GiB RAM / half-CPU / 50 GiB disk reserves; Windows fails closed on `static_vm` config; strict path (`protocol.rs`, strict unit, strict delete fence), `Cargo.lock`, and product `unsafe` count are unchanged.
+
+### Owner decisions (Dylan, 2026-12-25 to 2026-12-26)
+
+Recorded directly by the coordinator (coordinator statement):
+
+- **Persistent static VM on Sentinel:** approved deploying an Ubuntu 24.04 static VM with Docker + Compose + reverse proxy on `127.0.0.1:8080` and GitHub-to-Docker auto-deploy, running persistently under `systemd --user` with public publishing off by default.
+- **Static VM RAM sizing:** confirmed keeping the Sentinel `apps` static VM at **4 GiB** (`4096 MiB`).
+- **Host Cloudflare Tunnel & socket cleanup:** approved installing `cloudflared` on the Sentinel host (outside the VM, via a Codex delegate using Cloudflare MCP, pointing public routes at `http://127.0.0.1:8080`) and adding `ExecStartPre` stale-socket cleanup to the `systemd --user` service unit.
+
+### Merged
+
+Builders are taken from commit trailers, reviews from the `agent-review` status.
+
+| PR | Merge | Content | Builder | Review |
+| --- | --- | --- | --- | --- |
+| [#1146](https://github.com/Dytschgo/arxcovo/pull/1146) | `9331a5bdb` | Docs Batch 87: simple VM mode live record and retired babysitter lines in `AGENTS.md` | Coordinator | Claude Opus 5.6 high: PASS (3 non-blocking factual notes fixed, re-reviewed PASS) |
+| [#1147](https://github.com/Dytschgo/arxcovo/pull/1147) | `6302e6c6c` | Persistent static VM and private-only ingress forwarding in simple VM mode (`--simple-vm-mode`) + ADR 0105 update | Claude Opus 5.6 | Gemini `gemini-4-neon` high: FAIL on `23c887577` (2 blockers: Windows Winsock `shutdown` read stall + `After=cloud-init.service`); fresh re-review on `5563a5c2b`: FAIL (1 blocker: unchecked `cat > "$1.new"` in `put()` on `ENOSPC`); fresh delta review on `fb6400aef`: PASS (1 non-blocking note) |
+
+### Real hardware evidence (coordinator statement)
+
+- **Linux (KVM) live static VM deploy (`6302e6c6c` installed on Sentinel):**
+  - Installed freshly built `arxd` and stripped `arx-guest` (both `<= GLIBC_2.39`) into `~/arxcovo-simple` and removed the build tree before startup; enabled and started `arxcovo-simple.service` under `systemd --user` (`KillMode=mixed`, `Linger=yes`).
+  - `apps` static VM (`4` vCPUs, `4096 MiB` RAM, `40 GiB` disk, `internet: true`, `auto_start: true`, forward `127.0.0.1:8080 -> 8080`) booted in 7.2 s on first boot and 5.5–5.8 s on subsequent starts, keeping the same VM ID across restarts.
+  - All 10 `simple_vm_*` tools exercised through the registered user-level `arxcovo` MCP server in Claude Code: `simple_vm_delete` refused (`static VMs cannot be deleted by agents`); installed Docker 29.1.3 + Compose 2.40.3 and pulled `caddy:2-alpine` through the egress proxy; `curl http://127.0.0.1:8080/healthz` on the host returned HTTP 200; `ss -tlnp` confirmed `arxd` listened only on `127.0.0.1:8080` and QEMU ran `-nic none` with zero listeners.
+  - Service restart (`systemctl --user restart`) powered the VM off cleanly (no `SIGKILL`, no disk recovery on next boot), brought Caddy and the 1-minute auto-deploy timer back automatically, and served HTTP 200 unattended. *(A full host reboot was not exercised, only `systemd --user` service restart.)*
+  - Side-by-side capacity check: at `4096 MiB` on ~20.6 GiB available host RAM, a concurrent throwaway VM was refused by the 16 GiB RAM reserve as designed; temporarily lowering `apps` to `2048 MiB` allowed a throwaway VM to create, run `uname -a`, and delete while 237/237 `/healthz` probes against `apps` returned HTTP 200 (`4096 MiB` was then restored).
+
+### Next steps
+
+- Complete host `cloudflared` setup on Sentinel (`arxcovo-cloudflared.service`, `systemd --user`) and wire up the owner's first website repo(s) and domain(s) once named.
+- On hold (unchanged): strict Step 6 Sentinel session, further strict-card audits, DNS trials and [#1136](https://github.com/Dytschgo/arxcovo/pull/1136), [#1117](https://github.com/Dytschgo/arxcovo/pull/1117), [#555](https://github.com/Dytschgo/arxcovo/pull/555), Ratchet standalone work, and Step 7 hardening.
+
 ## Docs Batch 87 — main `b448ae2c5` (2026-12-25)
 
 ### Simple VM mode live on both Linux (KVM) and Windows (WHPX)
