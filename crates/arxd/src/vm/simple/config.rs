@@ -2,8 +2,10 @@
 //! is unknown to every other loader, so no other start path accepts this file,
 //! and this loader accepts no file without it.
 use super::transfer::windows_name;
+pub(super) use crate::local::vm_status::same_endpoint;
 use crate::{
     config::{Agent, Config, RootPin, config_bytes, vm_path},
+    local::vm_status,
     service::layout::Layout,
 };
 use anyhow::{Context, Result, ensure};
@@ -42,6 +44,10 @@ pub(super) struct Settings {
     /// The one VM that is kept. Without it there is none.
     #[serde(default)]
     pub static_vm: Option<StaticVmConfig>,
+    /// A second socket or pipe, where the owner's dashboard can read which VMs
+    /// there are. Without it there is none.
+    #[serde(default)]
+    pub dashboard_status: Option<String>,
 }
 
 /// An image that the owner has chosen and vouches for.
@@ -336,15 +342,14 @@ fn within(path: &Path, dir: &Path) -> Result<bool> {
     Ok(crate::config::windows_path_contains(dir, &vm_path(path)?))
 }
 
-/// Windows pipe names, too, ignore case.
-pub(super) fn same_endpoint(installed: &Path, address: &str) -> bool {
-    if cfg!(windows) {
-        installed
-            .to_str()
-            .is_none_or(|installed| installed.eq_ignore_ascii_case(address))
-    } else {
-        installed == Path::new(address)
-    }
+/// Never the endpoint of the MCP tools or of the installed service.
+fn check_dashboard_status(address: &str, local: &crate::local::Endpoint) -> Result<()> {
+    vm_status::check_address(address)?;
+    ensure!(
+        !same_endpoint(Path::new(&local.address), address),
+        "it must not be local.address"
+    );
+    vm_status::endpoint(address)?.validate()
 }
 
 /// As private as `state_dir`, and apart from it and the installed service.
@@ -385,6 +390,10 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
         !same_endpoint(layout.endpoint(), &file.local.address),
         "the installed service's endpoint is reserved"
     );
+    if let Some(address) = &settings.dashboard_status {
+        check_dashboard_status(address, &file.local)
+            .context("simple_vm_mode.dashboard_status refused")?;
+    }
     let state_dir = vm_path(&file.state_dir).context("state_dir refused")?;
     ensure!(
         state_dir
@@ -418,6 +427,13 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
             Path::new(&file.local.address),
         ]
         .into_iter()
+        .chain(
+            settings
+                .dashboard_status
+                .as_deref()
+                .filter(|_| cfg!(unix))
+                .map(Path::new),
+        )
         .chain(assets)
         {
             ensure!(

@@ -29,8 +29,13 @@ export function formatDate(iso: string | null): string {
 export function formatTimeLeft(iso: string, now: number): string {
   const at = Date.parse(iso);
   if (Number.isNaN(at)) return '—';
-  const minutes = Math.floor((at - now) / 60_000);
-  if (at <= now) return 'expired';
+  return formatSecondsLeft((at - now) / 1000);
+}
+
+/** The same wording for a number of seconds left, as simple VMs report it. */
+export function formatSecondsLeft(seconds: number): string {
+  if (seconds <= 0) return 'expired';
+  const minutes = Math.floor(seconds / 60);
   if (minutes < 1) return 'in under a minute';
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;

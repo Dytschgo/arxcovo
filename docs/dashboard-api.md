@@ -268,6 +268,57 @@ descending; `nextBeforeId` is the last returned id when more exist, else
 - `snapshots` ≤ 256. The UI computes host compatibility from `arch`,
   `guestOs` and host reachability; the server remains the authority.
 
+### Simple VMs
+
+To show the VMs that Claude Code creates, run both foreground daemons under
+the same ordinary login on the same computer. Keep their private configurations
+and state directories separate. Use the existing dashboard on loopback.
+The installed service and a dashboard bound beyond loopback reject this option.
+
+1. Pick a new local address dedicated to status. Keep it separate from the MCP
+   address, the installed service endpoint and any file transfer directory.
+   On Windows a JSON string such as `"\\\\.\\pipe\\arxcovo-status-local"` names a
+   local named pipe. On Linux use an absolute socket path of at most 100 bytes
+   in a directory private to the owner.
+2. Add that string as `dashboard_status` inside `simple_vm_mode` in the simple
+   daemon's private configuration. Add the same string as `simple_vm_status`
+   inside `dashboard` in the regular daemon's configuration. Keep the MCP
+   token in its own client configuration.
+3. Start both daemons with their respective configurations. Sign in through
+   the existing dashboard in a browser or the desktop app and open **VMs**.
+   The **Simple VMs** section is read-only. Leave both settings out to
+   disable it. Wait for active VM work to finish before restarting simple
+   mode to change its configuration.
+
+`GET /api/v1/simple-vms` requires an active session. It never renews the idle
+deadline. The dashboard queries the local endpoint for at most one second.
+The page refreshes while visible and discards rows on a failed read.
+
+```json
+{
+  "status": "connected",
+  "vms": [{
+    "id": "abababababababababababababababab",
+    "kind": "temporary", "state": "running",
+    "vcpus": 2, "memoryMiB": 2048, "diskGiB": 20,
+    "internet": false, "expiresInSeconds": 231
+  }]
+}
+```
+
+- `disabled` means the dashboard has no address configured. The section stays
+  hidden. `unavailable` means the source gave no valid reply in time or was
+  busy. Both return an empty array. Only `connected` with an empty array
+  confirms there are no simple VMs.
+- At most one `temporary` VM and one `static` VM appear. Each ID is 32 lowercase
+  hexadecimal digits. Both kinds can be `starting`, `running` or `stopping`.
+  A temporary VM can also report `cleanup_failed`. A static VM can be `stopped`.
+  Removed VMs disappear. Remaining time is 0 to 14,400 whole seconds for a
+  temporary VM and `null` for a static VM.
+- These rows stay outside `/api/v1/vms`, its counts and its actions.
+  The connection carries no names, paths, console text, command output or
+  credentials.
+
 ## Streams: terminal and console
 
 Both use a short-lived ticket so no credential appears in a URL:

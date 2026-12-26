@@ -597,6 +597,7 @@ impl<H: Hooks> ServiceApplication<H> {
             dist,
             tls: None,
             vm_state: None,
+            simple_vm_status: None,
         };
         let listener = crate::dashboard::Listener::bind_literal(&settings)
             .await

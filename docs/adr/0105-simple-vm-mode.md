@@ -515,3 +515,17 @@ Restarting `arxd` clears the history and resets numbering. The reply includes
 guest output, errors or unknown tool names are retained. Automatic events
 such as expiry stay outside this call history. The strict activity store
 remains separate.
+
+## Show simple VMs on the same computer (2026-12-26)
+
+The owner chose local IPC for the read-only list. Simple mode and the regular
+dashboard stay in separate foreground processes under the same ordinary
+login. Both must opt in. They use a dedicated named pipe on Windows or a Unix
+socket on Linux. Each end checks the login of its peer. The dashboard never
+receives the agent's token, and the simple daemon accepts no request bytes
+on this endpoint. There is no new TCP listener.
+
+The existing dashboard must listen on loopback and require its usual session.
+The installed service cannot use this connection. The dashboard reads a fresh
+snapshot for each request. It never adds these VMs to its catalog or offers
+actions on them. See [the configuration and API](../dashboard-api.md#simple-vms).

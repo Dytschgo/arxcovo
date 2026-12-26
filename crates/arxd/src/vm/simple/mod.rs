@@ -31,15 +31,18 @@ mod seed;
 #[cfg(test)]
 mod static_tests;
 #[cfg(test)]
+mod status_tests;
+#[cfg(test)]
 mod tests;
 mod tools;
 mod transfer;
 
 pub(crate) use tools::Tools;
 
+use crate::local::vm_status;
 use anyhow::{Context, Result};
 use arx_guest::simple::{STDERR_PORT, STDOUT_PORT};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 /// The command-line half of the switch.
 pub const FLAG: &str = "--simple-vm-mode";
@@ -143,6 +146,19 @@ fn bind(endpoint: &crate::local::Endpoint) -> Result<crate::local::Listener> {
     })
 }
 
+/// Tell the owner's dashboard which VMs there are. If this fails, the tools and
+/// the VMs go on without it.
+async fn publish(
+    listener: crate::local::Listener,
+    host: Arc<host::Host>,
+    stop: crate::service::Shutdown,
+) {
+    let served = vm_status::serve(listener, move || host.overview(), stop).await;
+    if served.is_err() {
+        eprintln!("arxd: the dashboard's VM status has ended");
+    }
+}
+
 /// Serve simple mode until a stop signal, then remove the throwaway VM and shut
 /// the static one down.
 ///
@@ -156,6 +172,11 @@ pub async fn run(path: &Path) -> Result<()> {
     let settings = loaded.settings;
     let state_dir = config.state_dir.clone();
     let endpoint = config.local.clone().context("local endpoint missing")?;
+    let status = settings
+        .dashboard_status
+        .as_deref()
+        .map(vm_status::endpoint)
+        .transpose()?;
     let host =
         tokio::task::spawn_blocking(move || host::Host::open(&state_dir, settings)).await??;
     loaded.state.verify(&config.state_dir)?;
@@ -163,6 +184,11 @@ pub async fn run(path: &Path) -> Result<()> {
     // keep other Windows programs from saving files in the folders above it.
     drop(loaded.state);
     let listener = bind(&endpoint)?;
+    let status = status
+        .as_ref()
+        .map(crate::local::Listener::bind)
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("cannot bind the dashboard status endpoint"))?;
     // Not before: a daemon that cannot serve must not cut a boot short.
     let starting = host.clone();
     tokio::task::spawn_blocking(move || starting.auto_start()).await?;
@@ -170,6 +196,7 @@ pub async fn run(path: &Path) -> Result<()> {
         "arxd: SIMPLE VM MODE. VMs run as this login, without the strict path's protections (ADR 0105)."
     );
     let stop = crate::service::Shutdown::default();
+    let status = status.map(|listener| tokio::spawn(publish(listener, host.clone(), stop.clone())));
     let served = tokio::select! {
         result = crate::local::run_simple_vm_listener(
             listener,
@@ -180,6 +207,10 @@ pub async fn run(path: &Path) -> Result<()> {
         result = stop_signal() => result,
     };
     stop.cancel();
+    if let Some(status) = status {
+        // It ends at once, and drops its listener.
+        let _ = status.await;
+    }
     tokio::task::spawn_blocking(move || host.shutdown()).await??;
     served
 }

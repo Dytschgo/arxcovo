@@ -835,6 +835,8 @@ a.hn:hover { text-decoration: underline; }
 .table-tile > .toolbar { gap: var(--sp-3); padding: var(--sp-4) var(--sp-5) var(--sp-3); }
 .state-chips { padding: 0 var(--sp-5) var(--sp-3); }
 .state-chips .fchip { min-block-size: 26px; padding: 0 9px; }
+.simple-vms > .tile-head { padding: var(--sp-4) var(--sp-5) var(--sp-2); }
+.simple-vms > .tile-head h2 { color: var(--ink); font-size: var(--fs-body); font-weight: 600; }
 .table-tile > .summary { padding: 0 var(--sp-5) var(--sp-3); }
 .table-tile > .state { margin: 0 var(--sp-5) var(--sp-5); }
 .filter-name { position: relative; display: flex; align-items: center; flex: 0 1 240px; margin-inline-start: auto; color: var(--ink3); }

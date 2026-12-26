@@ -67,6 +67,7 @@ npm start -w desktop -- --dashboard-origin=http://localhost:47613
 ```
 
 The [desktop connection guide](docs/dashboard-api.md#desktop) covers service
-addresses, HTTPS and the session lifetime. Simple VM mode runs separately
-and has no dashboard listener. Keep held native tests and CI attempts paused.
+addresses, HTTPS and the session lifetime. To see Claude Code's VMs in the
+**VMs** view, [enable read-only status over local IPC](docs/dashboard-api.md#simple-vms).
+Simple mode opens no dashboard port. Keep held native tests and CI attempts paused.
 See [progress](docs/PROGRESS.md) and [CI setup](docs/ci-administration.md).

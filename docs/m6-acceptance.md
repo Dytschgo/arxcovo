@@ -52,6 +52,7 @@ Optional variables:
 | `ARX_LIVE_PORT` | `47613` | Loopback port of the dashboard |
 | `ARX_LIVE_ROOT` | `$TMP/arx-live-dashboard` | Absolute parent of the run directory; see "Root checks" below. |
 | `ARX_LIVE_SHOTS` | `test-results/m6-live-screenshots` | Screenshot folder |
+| `ARX_LIVE_SIMPLE_VM_STATUS` | Unset | Desktop test only. Use the [status pipe or socket](dashboard-api.md#simple-vms) of an isolated simple daemon with no VMs. The desktop test checks that the signed-in view shows an empty list. It never creates, stops or deletes a VM. |
 
 To refresh the committed evidence, run once with
 `ARX_LIVE_SHOTS=docs/evidence/m6/live` and review every image before you commit it.

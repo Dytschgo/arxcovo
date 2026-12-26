@@ -44,6 +44,10 @@ impl Listener {
     /// a literal address reaches only the socket bound here.
     pub(crate) async fn bind_literal(config: &DashboardConfig) -> Result<Self> {
         ensure!(config.tls.is_none(), "service dashboard is plain loopback");
+        ensure!(
+            config.simple_vm_status.is_none(),
+            "service dashboard has no simple VM status"
+        );
         Self::bind_with(config, true).await
     }
 

@@ -3,6 +3,7 @@ mod cpu_history;
 pub(crate) mod password;
 mod read;
 mod session;
+mod simple_vms;
 mod streams;
 mod transport;
 
@@ -58,6 +59,9 @@ pub struct DashboardConfig {
     pub dist: PathBuf,
     pub tls: Option<DashboardTls>,
     pub vm_state: Option<PathBuf>,
+    /// The `simple_vm_mode.dashboard_status` address of a foreground `arxd` of
+    /// this login. Without it nothing is looked up.
+    pub simple_vm_status: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -81,6 +85,13 @@ impl DashboardConfig {
                 self.listen.ip().is_loopback(),
                 "plain dashboard listener must be loopback"
             );
+        }
+        if let Some(address) = &self.simple_vm_status {
+            ensure!(
+                self.listen.ip().is_loopback(),
+                "simple VM status needs a loopback dashboard"
+            );
+            crate::local::vm_status::check_address(address)?;
         }
         Ok(())
     }
@@ -119,6 +130,7 @@ struct Dashboard {
     assets: Arc<Assets>,
     activity: Arc<Activity>,
     vm_catalog: Option<Arc<crate::vm::DashboardCatalog>>,
+    simple_vms: simple_vms::SimpleVms,
     verifier: Arc<Verifier>,
     sessions: Arc<Sessions>,
     clock: Arc<dyn Clock>,
@@ -185,6 +197,7 @@ impl Listener {
             assets: Arc::new(assets),
             activity,
             vm_catalog: vm_catalog.map(Arc::new),
+            simple_vms: simple_vms::SimpleVms::new(config.simple_vm_status.as_deref()),
             verifier: Arc::new(verifier),
             sessions: self.sessions.clone(),
             clock: clock.clone(),
@@ -419,6 +432,13 @@ async fn route(state: Dashboard, request: Request) -> Result<Response, ApiError>
             }
             let id = id.to_owned();
             return streams::upgrade(state.clone(), request, key, id).await;
+        }
+        if path == "/api/v1/simple-vms" {
+            state.sessions.check_live(key, state.clock.now())?;
+            let response = simple_vms::route(&state).await?;
+            // Logout or expiry can race the IPC lookup.
+            state.sessions.check_live(key, state.clock.now())?;
+            return Ok(response);
         }
         let session =
             state

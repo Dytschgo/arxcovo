@@ -17,7 +17,10 @@ use super::{
     seed,
     transfer::{Destination, TransferDir, parts},
 };
-use crate::vm::{Capacity, HostObservation, Id, Refusal, Resources, VmPolicy};
+use crate::{
+    local::vm_status,
+    vm::{Capacity, HostObservation, Id, Refusal, Resources, VmPolicy},
+};
 use anyhow::{Context, Result, bail, ensure};
 use arx_guest::simple::{Get, MAX_TRANSFER_BYTES, Put};
 use std::{
@@ -25,7 +28,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -255,6 +258,15 @@ pub(super) struct Host {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `None` if it is taken right now.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn new_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
@@ -795,6 +807,47 @@ impl Host {
         let vm = lock(&self.slot).vm.clone()?;
         vm.wait(wait, |state| *state != State::Starting);
         Some(vm.status())
+    }
+
+    /// The VMs that there are, as the owner's dashboard shows them: without
+    /// names, addresses, reasons or logs. It never waits: `None` means that
+    /// another call holds one of the locks, and the caller can ask again.
+    pub fn overview(&self) -> Option<Vec<vm_status::Vm>> {
+        let present = {
+            let slot = try_lock(&self.slot)?;
+            [slot.vm.clone(), slot.fixed.clone()]
+        };
+        let mut vms = Vec::new();
+        for vm in present.into_iter().flatten() {
+            let progress = try_lock(&vm.state)?;
+            let state = match &progress.state {
+                State::Starting => vm_status::State::Starting,
+                State::Running => vm_status::State::Running,
+                State::Stopping => vm_status::State::Stopping,
+                State::Stopped(_) => vm_status::State::Stopped,
+                State::CleanupFailed(_) => vm_status::State::CleanupFailed,
+                State::Removed(_) => continue,
+            };
+            vms.push(vm_status::Vm {
+                id: hex::encode(vm.id),
+                kind: if vm.is_static() {
+                    vm_status::Kind::Static
+                } else {
+                    vm_status::Kind::Temporary
+                },
+                state,
+                vcpus: vm.caps.vcpus,
+                memory_mib: vm.caps.memory_mib,
+                disk_gib: u32::try_from(vm.disk_bytes.div_ceil(GIB)).unwrap_or(u32::MAX),
+                internet: vm.caps.internet,
+                expires_in_seconds: progress.lease.map(|lease| {
+                    u32::try_from(lease.remaining().as_secs())
+                        .unwrap_or(u32::MAX)
+                        .min(lease.lifetime_seconds)
+                }),
+            });
+        }
+        Some(vms)
     }
 
     /// Let the throwaway VM live for `lifetime_seconds` in all, counted from its

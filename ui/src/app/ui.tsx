@@ -1,5 +1,5 @@
 import { Component, useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import type { ActivityOutcome, Arch, ConsoleStatus, OsFamily, Reachability, TerminalStatus, Vm, VmKind, VmState } from '../api/types';
+import type { ActivityOutcome, Arch, ConsoleStatus, OsFamily, Reachability, SimpleVmState, TerminalStatus, Vm, VmKind, VmState } from '../api/types';
 import type { Resource } from './context';
 import { OS_LABEL, formatBytes, formatTimeLeft } from './format';
 import { Icon, OsGlyph, type IconName } from './icons';
@@ -54,6 +54,15 @@ export const VM_STATUS: Record<VmState, StatusLook> = {
   migrating: { icon: 'swap', word: 'migrating', tone: 'busy' },
   failed: { icon: 'fail', word: 'failed', tone: 'bad' },
   destroying: { icon: 'trash', word: 'destroying', tone: 'off' },
+};
+
+/** Every `SimpleVmState`, as icon + word. */
+export const SIMPLE_VM_STATUS: Record<SimpleVmState, StatusLook> = {
+  starting: { icon: 'spin', word: 'starting', tone: 'busy' },
+  running: { icon: 'run', word: 'running', tone: 'plain' },
+  stopping: { icon: 'spin', word: 'stopping', tone: 'busy' },
+  stopped: { icon: 'stop', word: 'stopped', tone: 'off' },
+  cleanup_failed: { icon: 'fail', word: 'cleanup failed', tone: 'bad' },
 };
 
 /** Every `ActivityOutcome`, as icon + word. */
