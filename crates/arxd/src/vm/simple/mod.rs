@@ -8,6 +8,8 @@
 //! A hostile program under the same login is out of scope.
 mod command;
 mod config;
+#[cfg(test)]
+mod console_tests;
 mod dir;
 mod egress;
 #[cfg(test)]

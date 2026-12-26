@@ -182,6 +182,12 @@ impl Machine {
             .map_or(0, |kib| kib.saturating_mul(1024))
     }
 
+    /// What the guest writes to its serial port, for as long as the machine
+    /// runs. Never QEMU's own messages; those are in `diagnostics`.
+    pub fn serial(&self) -> Tail {
+        self.console.clone()
+    }
+
     /// For a tool reply, so only what the guest wrote. QEMU's own messages can contain host paths,
     /// so they stay in this terminal.
     pub fn console(&self) -> String {
