@@ -21,13 +21,14 @@ SAMPLE_SIZE = 20
 WINDOWS_SKIP_METRIC = "windows_ci_tests_skipped"
 WINDOWS_SKIP_SAMPLE_SIZE = 5
 WINDOWS_RUST_JOB = "rust (windows-latest)"
-WINDOWS_RUST_SHARDS, WINDOWS_RUST_FOUR_SHARDS = (
-    tuple(f"rust (windows-latest, shard {index}/{count})" for index in range(1, count + 1)) for count in (2, 4)
+WINDOWS_RUST_SHARDS, WINDOWS_RUST_FOUR_SHARDS, WINDOWS_RUST_EIGHT_SHARDS = (
+    tuple(f"rust (windows-latest, shard {index}/{count})" for index in range(1, count + 1)) for count in (2, 4, 8)
 )
 WINDOWS_RUST_BUILD = "rust (windows-latest, build)"
 WINDOWS_RUST_CHECKS = "rust (windows-latest, checks)"
 WINDOWS_RUST_ARCHIVED = (WINDOWS_RUST_BUILD, *WINDOWS_RUST_SHARDS, WINDOWS_RUST_CHECKS)
 WINDOWS_RUST_FOUR_ARCHIVED = (WINDOWS_RUST_BUILD, *WINDOWS_RUST_FOUR_SHARDS, WINDOWS_RUST_CHECKS)
+WINDOWS_RUST_EIGHT_ARCHIVED = (WINDOWS_RUST_BUILD, *WINDOWS_RUST_EIGHT_SHARDS, WINDOWS_RUST_CHECKS)
 WINDOWS_RUST_SELECT = 'select(.name | startswith("rust (windows-latest"))'
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
 JOB_LOG_READ_SIZE = 64 * 1024
@@ -402,7 +403,8 @@ def parsed_timestamp(value):
 
 def windows_job_names(jobs):
     names = {job["name"] for job in jobs}
-    for layout in ((WINDOWS_RUST_JOB,), WINDOWS_RUST_SHARDS, WINDOWS_RUST_ARCHIVED, WINDOWS_RUST_FOUR_ARCHIVED):
+    for layout in ((WINDOWS_RUST_JOB,), WINDOWS_RUST_SHARDS, WINDOWS_RUST_ARCHIVED, WINDOWS_RUST_FOUR_ARCHIVED,
+                   WINDOWS_RUST_EIGHT_ARCHIVED):
         if names == set(layout):
             return layout
     raise ValueError("Incomplete or mixed Windows Rust job layout")

@@ -1,11 +1,11 @@
 param(
-    [Parameter(Mandatory)] [ValidateSet(1, 2, 3, 4)] [int]$Shard,
+    [Parameter(Mandatory)] [ValidateRange(1, 8)] [int]$Shard,
     [scriptblock]$GetNtfsTestTemp = { & (Join-Path $PSScriptRoot 'windows-ntfs-test-temp.ps1') }
 )
 
 $ErrorActionPreference = 'Stop'
 # The evidence checker and the ci.yml matrix expect the same shard count.
-$shardCount = 4
+$shardCount = 8
 # Capture each nextest exit code so a failing partition still fails the job
 # and the other partition gets its own run with nextest's default fail-fast.
 $PSNativeCommandUseErrorActionPreference = $false

@@ -51,7 +51,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9, 10, 11, 12, 13, 14, 16, 17, 18].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10, 11, 12, 13, 14, 16, 17, 18, 22].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
   const split = payload.total_count !== 3;
   // The historical ten- and twelve-job layouts had macOS and no fence. Later
@@ -60,14 +60,15 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
   // Windows shards, twelve with four, fourteen with split Linux and two Windows
   // shards, or sixteen with split Linux and four Windows shards. Eleven and
   // seventeen are the ten- and sixteen-job layouts with the Windows fence as
-  // its own worker instead of inside the Windows checks job. Eighteen, the
-  // current layout, adds the changed-path job that every worker waits for. A
-  // pull request that skips workers matches no layout and earns no credit.
-  const gated = payload.total_count === 18;
-  const linuxSplit = [14, 16, 17, 18].includes(payload.total_count);
-  const windowsFenced = [11, 17, 18].includes(payload.total_count);
+  // its own worker instead of inside the Windows checks job. Eighteen adds
+  // the changed-path job that every worker waits for, and twenty-two, the
+  // current layout, is the same with eight Windows shards. A pull request that
+  // skips workers matches no layout and earns no credit.
+  const gated = [18, 22].includes(payload.total_count);
+  const linuxSplit = [14, 16, 17, 18, 22].includes(payload.total_count);
+  const windowsFenced = [11, 17, 18, 22].includes(payload.total_count);
   const twoPlatform = linuxSplit || windowsFenced || ([10, 12].includes(payload.total_count) && payload.jobs.some(job => job?.name === AUTHORITY_FENCE));
-  const shardNames = windowsShards(twoPlatform && [12, 16, 17, 18].includes(payload.total_count) ? 4 : 2);
+  const shardNames = windowsShards(payload.total_count === 22 ? 8 : twoPlatform && [12, 16, 17, 18].includes(payload.total_count) ? 4 : 2);
   const platforms = twoPlatform ? ['ubuntu-latest', 'windows-latest'] : ['ubuntu-latest', 'windows-latest', 'macos-latest'];
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';

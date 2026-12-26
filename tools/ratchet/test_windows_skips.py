@@ -16,7 +16,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from collect_ci import (
-    JobLogFetchError, MAX_JOB_LOG_BYTES, WINDOWS_RUST_FOUR_ARCHIVED, WINDOWS_RUST_JOB,
+    JobLogFetchError, MAX_JOB_LOG_BYTES, WINDOWS_RUST_EIGHT_ARCHIVED, WINDOWS_RUST_FOUR_ARCHIVED, WINDOWS_RUST_JOB,
     WINDOWS_RUST_SHARDS, WINDOWS_SKIP_METRIC,
     collect_windows_skips, fetch_job_log, gh_job_log,
     windows_skip_observation, windows_skip_report,
@@ -72,7 +72,7 @@ VHDX_REFS_SKIP_LOG = (
 )
 EMPTY_SHA256 = sha256(b"").hexdigest()
 RUN_WINDOWS_NEXTEST = ROOT / "tools/ci/run-windows-nextest.ps1"
-# Stub cargo for run-windows-nextest.ps1: eight disjoint one-test slices, an unfiltered
+# Stub cargo for run-windows-nextest.ps1: 16 disjoint one-test slices, an unfiltered
 # listing carrying the requested ignored identities, and a failing scratch run that
 # stops the emitter before any evidence binding.
 EMITTER_DRIVER = r"""
@@ -92,18 +92,9 @@ function cargo {
         $volume = if ($args[$filter + 1].StartsWith('not (')) { 'scratch' } else { 'ntfs' }
         "$($args[$partition + 1])|$volume"
     }
-    $names = switch ($slice) {
-        'all' { 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' }
-        'hash:1/4|scratch' { 'a' }
-        'hash:1/4|ntfs' { 'b' }
-        'hash:2/4|scratch' { 'c' }
-        'hash:2/4|ntfs' { 'd' }
-        'hash:3/4|scratch' { 'e' }
-        'hash:3/4|ntfs' { 'f' }
-        'hash:4/4|scratch' { 'g' }
-        'hash:4/4|ntfs' { 'h' }
-        default { throw "Unexpected slice $slice" }
-    }
+    $slices = foreach ($index in 1..8) { "hash:$index/8|scratch", "hash:$index/8|ntfs" }
+    if ($slice -ne 'all' -and $slice -notin $slices) { throw "Unexpected slice $slice" }
+    $names = if ($slice -eq 'all') { $slices } else { $slice }
     $suites = @{}
     foreach ($name in $names) {
         $suites['arxd'] = $suites['arxd'] ?? @{ status = 'listed'; testcases = @{} }
@@ -613,10 +604,9 @@ with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(),
                 gh_job_log(81)
             self.assertTrue(started.exists(), "deadline fired before the worker received several bytes")
 
-    def test_four_shard_layout_reads_every_shard_and_skips_the_build_and_checks_jobs(self):
+    def test_four_and_eight_shard_layouts_read_every_shard_and_skip_the_build_and_checks_jobs(self):
         base = {"status": "completed", "run_attempt": 1, "runner_id": 7,
                 "started_at": "2026-12-02T02:00:00Z", "steps": []}
-        jobs = [base | {"id": index, "name": name} for index, name in enumerate(WINDOWS_RUST_FOUR_ARCHIVED, 1)]
         refs = REFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
         ntfs = VHDX_NTFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
 
@@ -627,15 +617,19 @@ with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(),
                 result = windows_skip_observation(42, 1)
             return [call.args[0] for call in log.call_args_list], result
 
-        read, result = observe(jobs, [ntfs, refs, ntfs, refs])
-        self.assertEqual(read, [2, 3, 4, 5])
-        self.assertEqual((result["skipped"], result["filesystem"], result["rust_ignored"]), (464, "ReFS", 3))
-        for index in range(4):
-            logs = [ntfs] * 4
-            logs[index] = ntfs.replace("a" * 64, "b" * 64)
-            self.assertIsNone(observe(jobs, logs)[1]["rust_ignored"])
-            with self.assertRaisesRegex(ValueError, "Incomplete or mixed"):
-                observe([job for job in jobs if job["id"] != index + 2], [])
+        for layout, count in ((WINDOWS_RUST_FOUR_ARCHIVED, 4), (WINDOWS_RUST_EIGHT_ARCHIVED, 8)):
+            with self.subTest(count=count):
+                jobs = [base | {"id": index, "name": name} for index, name in enumerate(layout, 1)]
+                read, result = observe(jobs, [ntfs, refs] * (count // 2))
+                self.assertEqual(read, list(range(2, count + 2)))
+                self.assertEqual((result["skipped"], result["filesystem"], result["rust_ignored"]),
+                                 (232 * (count // 2), "ReFS", 3))
+                for index in range(count):
+                    logs = [ntfs] * count
+                    logs[index] = ntfs.replace("a" * 64, "b" * 64)
+                    self.assertIsNone(observe(jobs, logs)[1]["rust_ignored"])
+                    with self.assertRaisesRegex(ValueError, "Incomplete or mixed"):
+                        observe([job for job in jobs if job["id"] != index + 2], [])
 
     def test_full_ignore_inventories_agree_once_without_hiding_a_missing_partition(self):
         base = {"status": "completed", "run_attempt": 1, "runner_id": 7,

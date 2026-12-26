@@ -19,7 +19,7 @@ red time.
   (sort the sample and select rank `ceil(n × percentile)`).
 - **Windows Rust job wall time.** Independently sample the latest 20
   completed main push first attempts with usable timestamps for every Windows
-  Rust shard (four now, two or a single job on older runs). Take the longest
+  Rust shard (eight now, four, two or a single job on older runs). Take the longest
   shard duration for each run. Include cancelled and timed-out jobs at their elapsed
   wall time; `ci_windows_rust_job_cancels` reports their count in that sample.
   A job counts as started only with a valid job `started_at` and runner

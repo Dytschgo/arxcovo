@@ -15,6 +15,7 @@ $imageTemp = Join-Path $root 'image-tmp'
 $report = Join-Path $root 'target/nextest/windows-ci/junit.xml'
 $evidence = Join-Path $proofRoot 'windows-nextest-evidence'
 $target = Join-Path $root 'target'
+$shardCount = 8
 $runs = [Collections.Generic.List[string]]::new()
 $lists = [Collections.Generic.List[string]]::new()
 
@@ -47,23 +48,21 @@ function cargo {
         }
     } else {
         $lists.Add("$slice|$partition")
-        $names = switch ("$slice|$partition") {
-            'none|all' { 'portable_a', 'portable_b', 'portable_c', 'portable_d', 'pin_a', 'pin_b', 'pin_c', 'pin_d', 'pin_e' }
-            'hash:1/4|scratch' { 'portable_a' }
-            'hash:1/4|ntfs' { 'pin_a' }
-            'hash:2/4|scratch' { 'portable_b' }
-            'hash:2/4|ntfs' { 'pin_b' }
-            'hash:3/4|scratch' { if ($inventory -ne 'empty-scratch') { 'portable_c' } }
-            'hash:3/4|ntfs' { 'pin_c' }
-            'hash:4/4|scratch' { 'portable_d' }
-            'hash:4/4|ntfs' {
-                if ($inventory -ne 'empty') { 'pin_d' }
-                if ($inventory -in 'valid', 'no-ignores', 'invalid-ignores', 'matched-ignore') { 'pin_e' }
-                if ($inventory -eq 'wrong') { 'foreign' }
-                if ($inventory -eq 'overlap') { 'pin_a', 'pin_e' }
-                if ($inventory -eq 'cross-volume') { 'portable_a', 'pin_e' }
-            }
-            default { throw "Unexpected slice $slice|$partition" }
+        $index = if ($slice -match "^hash:([1-9][0-9]*)/$shardCount$") { [int]$Matches[1] } else { 0 }
+        $names = if ("$slice|$partition" -eq 'none|all') {
+            (1..$shardCount | ForEach-Object { "portable_$_", "pin_$_" }) + 'pin_extra'
+        } elseif ($index -lt 1 -or $index -gt $shardCount) {
+            throw "Unexpected slice $slice|$partition"
+        } elseif ($partition -eq 'scratch') {
+            if ($inventory -ne 'empty-scratch' -or $index -ne $shardCount - 1) { "portable_$index" }
+        } elseif ($index -lt $shardCount) {
+            "pin_$index"
+        } else {
+            if ($inventory -ne 'empty') { "pin_$index" }
+            if ($inventory -in 'valid', 'no-ignores', 'invalid-ignores', 'matched-ignore') { 'pin_extra' }
+            if ($inventory -eq 'wrong') { 'foreign' }
+            if ($inventory -eq 'overlap') { 'pin_1', 'pin_extra' }
+            if ($inventory -eq 'cross-volume') { 'portable_1', 'pin_extra' }
         }
         $cases = @{}
         foreach ($name in $names) {
@@ -76,8 +75,8 @@ function cargo {
             $cases['fixture_child'] = $ignoredCase
             $suites['arxd::integration'] = @{status = 'listed'; testcases = @{fixture_child = $ignoredCase}}
         }
-        if ($inventory -eq 'invalid-ignores') { $cases['pin_a'].Remove('ignored') }
-        if ($inventory -eq 'matched-ignore') { $cases['pin_a'].ignored = $true }
+        if ($inventory -eq 'invalid-ignores') { $cases['pin_1'].Remove('ignored') }
+        if ($inventory -eq 'matched-ignore') { $cases['pin_1'].ignored = $true }
         @{ 'rust-suites' = $suites } | ConvertTo-Json -Depth 8
     }
     Set-Variable -Name LASTEXITCODE -Value $exitCode -Scope 1
@@ -100,8 +99,8 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     $code = $LASTEXITCODE
     if ($expectedError) { throw "Runner did not report '$expectedError'" }
     $expectedExit = if ($scratchCode) { $scratchCode } else { $ntfsCode }
-    $expectedRuns = "hash:$shard/4|scratch|$scratchTemp|$scratchAlt,hash:$shard/4|ntfs|$ntfsTemp|$ntfsTemp"
-    $slices = foreach ($index in 1..4) { "hash:$index/4|scratch", "hash:$index/4|ntfs" }
+    $expectedRuns = "hash:$shard/$shardCount|scratch|$scratchTemp|$scratchAlt,hash:$shard/$shardCount|ntfs|$ntfsTemp|$ntfsTemp"
+    $slices = foreach ($index in 1..$shardCount) { "hash:$index/$shardCount|scratch", "hash:$index/$shardCount|ntfs" }
     if ($lists -join ',' -ne (@('none|all') + $slices -join ',')) {
         throw "Incorrect coverage listing: $lists"
     }
@@ -109,13 +108,15 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
         $env:TMP -ne $scratchTemp -or $env:TEMP -ne $scratchAlt) {
         throw "Incorrect partition runs, temp paths or exit (runs=$runs, exit=$code)"
     }
-    $expectedCoverage = 'Windows nextest shard coverage: 1/4 (1 scratch, 1 NTFS) + 2/4 (1 scratch, 1 NTFS) + ' +
-        '3/4 (1 scratch, 1 NTFS) + 4/4 (1 scratch, 2 NTFS) = 9 runnable tests, no overlaps'
+    $expectedTotal = 2 * $shardCount + 1
+    $expectedSplit = foreach ($index in 1..$shardCount) { "$index/$shardCount (1 scratch, $($index -eq $shardCount ? 2 : 1) NTFS)" }
+    $expectedCoverage = "Windows nextest shard coverage: $($expectedSplit -join ' + ') = $expectedTotal runnable tests, no overlaps"
     if (@($output | Where-Object { [string]$_ -ceq $expectedCoverage }).Count -ne 1) {
         throw "Incorrect shard coverage report: $output"
     }
     $inventoryRows = @(Get-Content -LiteralPath (Join-Path $evidence 'inventory.tsv'))
-    if ($inventoryRows.Count -ne 9 -or @($inventoryRows | ForEach-Object { ($_ -split "`t")[2] } | Sort-Object -Unique) -join ',' -ne '1,2,3,4') {
+    if ($inventoryRows.Count -ne $expectedTotal -or
+        (@($inventoryRows | ForEach-Object { [int]($_ -split "`t")[2] } | Sort-Object -Unique) -join ',') -ne ((1..$shardCount) -join ',')) {
         throw "Inventory does not list every shard: $inventoryRows"
     }
     $ignoreReport = @($output | Where-Object { $_ -like 'Windows nextest Rust ignores:*' })
@@ -129,7 +130,7 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     }
     if ($expectedExit -eq 0) {
         foreach ($volume in 'scratch', 'ntfs') {
-            if ((Get-Content -LiteralPath (Join-Path $evidence "$volume.xml")) -ne "hash:$shard/4|$volume") {
+            if ((Get-Content -LiteralPath (Join-Path $evidence "$volume.xml")) -ne "hash:$shard/$shardCount|$volume") {
                 throw "Missing or incorrect execution receipt for $volume"
             }
         }
@@ -159,7 +160,7 @@ try {
     New-Item -ItemType Directory -Path (Split-Path -Parent $report) -Force | Out-Null
     Push-Location $root
     Test-Run $scratchTemp 0 0
-    foreach ($shard in 2..4) { Test-Run $imageTemp 0 0 -shard $shard }
+    foreach ($shard in 2..$shardCount) { Test-Run $imageTemp 0 0 -shard $shard }
     Test-Run $imageTemp 0 0 no-ignores
     Test-Run $imageTemp 0 0 invalid-ignores -expectedError 'Missing or invalid Windows nextest ignore metadata'
     Test-Run $imageTemp 0 0 matched-ignore -expectedError 'Windows nextest listed an ignored test as runnable by default'
@@ -168,10 +169,10 @@ try {
     Test-Run $imageTemp 100 101
     Test-Run $imageTemp 0 0 missing -expectedError 'Windows nextest shards do not cover*'
     Test-Run $imageTemp 0 0 wrong -expectedError 'Windows nextest shards do not cover*'
-    Test-Run $imageTemp 0 0 empty -expectedError 'Windows nextest shard 4/4 ntfs selection is empty*'
-    Test-Run $imageTemp 0 0 empty-scratch -expectedError 'Windows nextest shard 3/4 scratch selection is empty*'
-    Test-Run $imageTemp 0 0 overlap -expectedError 'Windows nextest shard 4/4 ntfs selection is empty or overlaps*'
-    Test-Run $imageTemp 0 0 cross-volume -expectedError 'Windows nextest shard 4/4 ntfs selection is empty or overlaps*'
+    Test-Run $imageTemp 0 0 empty -expectedError "Windows nextest shard $shardCount/$shardCount ntfs selection is empty*"
+    Test-Run $imageTemp 0 0 empty-scratch -expectedError "Windows nextest shard $($shardCount - 1)/$shardCount scratch selection is empty*"
+    Test-Run $imageTemp 0 0 overlap -expectedError "Windows nextest shard $shardCount/$shardCount ntfs selection is empty or overlaps*"
+    Test-Run $imageTemp 0 0 cross-volume -expectedError "Windows nextest shard $shardCount/$shardCount ntfs selection is empty or overlaps*"
     Test-Run '' 0 0 -expectedError 'Windows NTFS test VHDX setup failed'
 } finally {
     Pop-Location
