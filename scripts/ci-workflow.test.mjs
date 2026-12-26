@@ -142,6 +142,9 @@ const macosEligibleIf = new Set([
   "runner.os == 'macOS' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))",
 ]);
 
+const parallel = JSON.parse(readFileSync(new URL('../tools/ci/parallel-steps.json', import.meta.url), 'utf8'));
+const notOnMacos = new Set(['session2-runner', 'fence-test']);
+
 // Steps of one job as text blocks, with the first-line or indented `if:` separated out.
 function stepBlocks(text, id) {
   const body = text.split('\njobs:\n')[1].split(new RegExp(`^ {2}${id}:\\n`, 'm'))[1].split(/^ {2}\w+:\n/m)[0];
@@ -225,8 +228,19 @@ test('the macOS jobs are exactly the steps of the ci.yml rust and ui jobs that r
           'cargo check --workspace --all-targets --locked --message-format=json-render-diagnostics > $messages',
           'cargo check --workspace --all-targets --locked --message-format=json > $messages',
         ));
-    const actual = stepBlocks(macosWorkflow, id);
+    let actual = stepBlocks(macosWorkflow, id);
     assert.ok(actual.every(({ condition }) => condition === null), `${id} steps carry no runner conditions`);
+    if (id === 'rust_macos') {
+      // Suites that ci.yml runs through the parallel runner stay ordinary steps on macOS, with the same command.
+      const suites = parallel.groups['rust-linux'].filter(key => parallel.groups['rust-windows'].includes(key) && !notOnMacos.has(key))
+        .map(key => parallel.tasks[key]);
+      const names = new Set(suites.map(({ name }) => name));
+      const serial = macos.jobs.rust_macos.steps.filter(step => names.has(step.name));
+      assert.deepEqual(new Map(serial.map(step => [step.name, step.run.replaceAll("'", '')])),
+        new Map(suites.map(({ name, run }) => [name, run.join(' ')])));
+      assert.equal(serial.length, suites.length);
+      actual = actual.filter(({ text }) => !names.has(text.match(/^name: (.*)$/m)?.[1]));
+    }
     assert.deepEqual(actual.map(({ text }) => text), expected, id);
     assert.ok(expected.length > 5, id);
   }
@@ -675,7 +689,7 @@ function assertEntryVerifierSteps(workflowText) {
   const first = rust.steps.indexOf(found[0]);
   assert.equal(rust.steps[first + 1], found[1]);
   assert.equal(rust.steps[first + 2], found[2]);
-  assert.equal(rust.steps[first - 1].name, 'Check static SQLite staging and reporter offline');
+  assert.equal(rust.steps[first - 1].name, 'Run the independent offline suites in parallel on Windows');
 }
 
 test('the Linux Rust job builds the static B1 attestor, audits its entry with the Role 3 gate and smoke-tests it', () => {
@@ -934,6 +948,57 @@ test('the entry lifecycle live workflow admits one owner dispatch of main and on
   }
 });
 
+// The suites behind run-parallel-steps.py, pinned here like the steps they used to be.
+test('the parallel groups keep every offline suite with its exact command, flags, environment and temp directory', () => {
+  const py = (args, extra) => ({ run: ['python', '-I', ...args.split(' ')], ...extra });
+  const suite = (folder, pattern, extra) => py(`-B -m unittest discover -s ${folder} -p ${pattern}`, extra);
+  const verbose = (folder, extra) => py(`-B -m unittest discover -s ${folder} -v`, extra);
+  const runner = { temp: 'runner' };
+  const common = {
+    'Check the Session 2 scoped root runner offline': suite('tools/session2_runner', 'test_*.py'),
+    'Check the shipping credential observer offline': suite('tools/shipping_trace', 'test_*.py'),
+    'Check the QEMU DNS fence harness offline': suite('tools/fence-test', 'test_*.py'),
+    'Pure Unix experiment guards (no provisioning)': py('-m unittest discover -s tools/unix-exec-validation -p test_*.py'),
+    'Pin Windows cluster quarantine scope': py('-m unittest discover -s tools/ci -p test_windows_cluster_quarantine*.py'),
+    'Check the Linux trace guest image builder with offline fixtures': suite('scripts', 'test_build_linux_trace_guest_image.py', runner),
+    'Pin hosted guest PowerShell quarantine scope': suite('tools/ci', 'test_guest_ps_quarantine.py'),
+    'Check static acceptance observers with fake transports': suite('tools/acceptance', 'test_static_witness.py'),
+    'Check the open-minimal fixture responder without a guest': verbose('tools/acceptance/g3_fixture'),
+    'Check Sentinel installed-path preflight with offline fixtures': suite('scripts', 'test_sentinel_installed_paths.py'),
+    'Check the Linux release build script with offline fixtures': suite('scripts', 'test_build_linux_release.py', runner),
+    'Check the Linux writer manifest renderer with offline fixtures': suite('scripts', 'test_render_linux_writer_manifest.py', runner),
+    'Check static SQLite staging and reporter offline': suite('tools/ci', 'test_linux_static_sqlite.py', runner),
+  };
+  const expected = {
+    'rust-linux': {
+      ...common,
+      'Test the G3 observer receiver and mailbox relay': verbose('tools/acceptance/g3_observer', { env: { ARX_OBSERVER_SOCKET_TEST: '1' } }),
+    },
+    'rust-windows': {
+      ...common,
+      'Test paused-trial ACL rollback on a scratch bundle': { pwsh: './tools/acceptance/test-paused-trial-acl.ps1' },
+    },
+    'ui-windows': {
+      'Test click-only G3 launchers without elevation': { pwsh: './scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:TEMP', ...runner },
+      'Test the G3 observer receiver and mailbox relay': verbose('tools/acceptance/g3_observer'),
+      'Test the M2 acceptance relay with synthetic clients': verbose('tools/acceptance/m2'),
+      'Test isolated G3 staging guards without provisioning': { pwsh: './scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:TEMP', ...runner },
+      'Test G2 evidence collection with fixtures': { pwsh: './tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:TEMP', ...runner },
+      'Test the G2 owner batch with fixtures': { pwsh: './tools/acceptance/g2/test-owner-batch.ps1' },
+      'Test the G2 MCP probe': py('-B -m unittest discover -s tools/acceptance/g2 -p test_mcp_probe.py -v'),
+    },
+  };
+  assert.deepEqual(Object.fromEntries(Object.entries(parallel.groups).map(([group, keys]) => [
+    group, Object.fromEntries(keys.map(key => { const { name, ...task } = parallel.tasks[key]; return [name, task]; })),
+  ])), expected);
+  // Each group runs once, in its own job; no step hides a failure.
+  for (const [group, job] of [['rust-linux', 'rust'], ['rust-windows', 'rust'], ['ui-windows', 'ui']]) {
+    const command = `python -I -B tools/ci/run-parallel-steps.py ${group}`;
+    assert.equal(workflow.split(command).length, 2, group);
+    assert.equal(ci.jobs[job].steps.filter(step => step.run === command).length, 1, group);
+  }
+});
+
 test('Rust retains every native, Python and package validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('rust'), [
     `${checkout}
@@ -974,16 +1039,6 @@ test('Rust retains every native, Python and package validation with exact comman
         if: runner.os == 'macOS'
         with:
           tool: cargo-nextest@0.9.151`,
-    `name: Pure Unix experiment guards (no provisioning)
-        run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'`,
-    `name: Check the shipping credential observer offline
-        run: python -I -B -m unittest discover -s tools/shipping_trace -p 'test_*.py'`,
-    `name: Check the QEMU DNS fence harness offline
-        if: runner.os != 'macOS'
-        run: python -I -B -m unittest discover -s tools/fence-test -p 'test_*.py'`,
-    `name: Check the Session 2 scoped root runner offline
-        if: runner.os != 'macOS'
-        run: python -I -B -m unittest discover -s tools/session2_runner -p 'test_*.py'`,
     `name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
         run: |
@@ -1004,46 +1059,15 @@ test('Rust retains every native, Python and package validation with exact comman
         run: |
           python3 -m unittest discover -s tools/ci -p 'test_observe_dns.py'
           python3 tools/ci/observe_dns.py`,
-    `name: Check static acceptance observers with fake transports
-        run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'`,
-    `name: Check the open-minimal fixture responder without a guest
-        run: python -I -B -m unittest discover -s tools/acceptance/g3_fixture -v`,
-    `name: Test the G3 observer receiver and mailbox relay
+    `name: Test the parallel step runner
+        if: runner.os != 'macOS'
+        run: python -I -B -m unittest discover -s tools/ci -p 'test_run_parallel_steps.py' -v`,
+    `name: Run the independent offline suites in parallel on Linux
         if: runner.os == 'Linux'
-        shell: pwsh
-        run: |
-          $env:ARX_OBSERVER_SOCKET_TEST = '1'
-          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
-    `name: Test paused-trial ACL rollback on a scratch bundle
+        run: python -I -B tools/ci/run-parallel-steps.py rust-linux`,
+    `name: Run the independent offline suites in parallel on Windows
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tools/acceptance/test-paused-trial-acl.ps1`,
-    `name: Pin Windows cluster quarantine scope
-        run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine*.py'`,
-    `name: Pin hosted guest PowerShell quarantine scope
-        run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
-    `name: Check Sentinel installed-path preflight with offline fixtures
-        run: python -I -B -m unittest discover -s scripts -p 'test_sentinel_installed_paths.py'`,
-    `name: Check the Linux release build script with offline fixtures
-        env:
-          TMP: \${{ runner.temp }}
-          TEMP: \${{ runner.temp }}
-        run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_release.py'`,
-    `name: Check the Linux writer manifest renderer with offline fixtures
-        env:
-          TMP: \${{ runner.temp }}
-          TEMP: \${{ runner.temp }}
-        run: python -I -B -m unittest discover -s scripts -p 'test_render_linux_writer_manifest.py'`,
-    `name: Check the Linux trace guest image builder with offline fixtures
-        env:
-          TMP: \${{ runner.temp }}
-          TEMP: \${{ runner.temp }}
-        run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_trace_guest_image.py'`,
-    `name: Check static SQLite staging and reporter offline
-        env:
-          TMP: \${{ runner.temp }}
-        run: python -I -B -m unittest discover -s tools/ci -p 'test_linux_static_sqlite.py'`,
+        run: python -I -B tools/ci/run-parallel-steps.py rust-windows`,
     `name: Check the Proof 3 entry verifier offline
         env:
           TMP: \${{ runner.temp }}
@@ -1799,30 +1823,9 @@ test('UI requires Windows acceptance fixtures and every Node, browser and Electr
           Write-Host "Selected OpenSSL for G3 observer tests: $selected ($version)"
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$selected"
           exit 0`,
-    `name: Test the G3 observer receiver and mailbox relay
+    `name: Run the Windows acceptance suites in parallel
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
-    `name: Test the M2 acceptance relay with synthetic clients
-        if: runner.os == 'Windows'
-        run: python -I -B -m unittest discover -s tools/acceptance/m2 -v`,
-    `name: Test G2 evidence collection with fixtures
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:RUNNER_TEMP
-          ./tools/acceptance/g2/test-owner-batch.ps1
-          python -I -B -m unittest discover -s tools/acceptance/g2 -p 'test_mcp_probe.py' -v`,
-    `name: Test isolated G3 staging guards without provisioning
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:RUNNER_TEMP`,
-    `name: Test click-only G3 launchers without elevation
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:RUNNER_TEMP`,
+        run: python -I -B tools/ci/run-parallel-steps.py ui-windows`,
     `uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0

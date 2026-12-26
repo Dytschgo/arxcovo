@@ -72,3 +72,21 @@ Pure tests (all transport/time/host dependencies mocked):
 `python -B -m unittest discover -s tools/ci -p test_observe_launchd_absence.py`.
 Do not run broad discovery for this preparation: the older manager suite has
 ordinary-child tests. No native capture or installed acceptance is claimed.
+
+## Parallel offline suites
+
+`run-parallel-steps.py GROUP` runs one group of `parallel-steps.json` with one task per CPU.
+`ci.yml` uses `rust-linux`, `rust-windows` and `ui-windows`. Every task runs even if another
+fails, and the step fails if any task fails, cannot start, or is a unittest run without tests.
+The hosted log keeps each suite's full output in a folded group.
+
+Each task gets its own empty `TMP`, `TEMP` and `TMPDIR`. Add a suite only if it writes nothing
+outside that directory: not in the checkout, not at a fixed port or path. `scripts/ci-workflow.test.mjs`
+pins every command. On macOS the same suites stay ordinary steps in `ci-macos.yml`.
+
+To run a group by itself, or its suites one after another:
+
+```sh
+python -I -B tools/ci/run-parallel-steps.py rust-windows
+python -I -B tools/ci/run-parallel-steps.py rust-windows --jobs 1
+```
