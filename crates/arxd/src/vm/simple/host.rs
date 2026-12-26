@@ -3,6 +3,7 @@
 //! whole life; callers only ask it to stop and wait for the outcome.
 use super::{
     Caps, IMAGE_LENGTH, IMAGE_SHA256,
+    activity::Outcome,
     command::{Report, Run},
     config::{Settings, StaticVmConfig},
     dir::Dir,
@@ -186,6 +187,23 @@ pub(super) struct Refused(pub String);
 impl<T: std::fmt::Display> From<T> for Refused {
     fn from(reason: T) -> Self {
         Self(reason.to_string())
+    }
+}
+
+/// Why a call has no result, and whether its work had begun by then.
+#[derive(Debug)]
+pub(super) struct Failure(pub String, pub Outcome);
+
+impl Failure {
+    /// The work had begun, so it may have had an effect.
+    fn late(Refused(reason): Refused) -> Self {
+        Self(reason, Outcome::Failed)
+    }
+}
+
+impl<T: Into<Refused>> From<T> for Failure {
+    fn from(reason: T) -> Self {
+        Self(reason.into().0, Outcome::Refused)
     }
 }
 
@@ -560,7 +578,7 @@ impl Host {
     }
 
     /// Shut the static VM down, unless it is stopped already. Its files stay.
-    pub fn static_stop(&self) -> Result<(), Refused> {
+    pub fn static_stop(&self) -> Result<(), Failure> {
         self.fixed()?;
         let vm = lock(&self.slot).fixed.clone();
         vm.map_or(Ok(()), |vm| Self::halt(&vm, "stopped on request"))
@@ -587,7 +605,7 @@ impl Host {
         Ok(code)
     }
 
-    fn halt(vm: &Vm, reason: &str) -> Result<(), Refused> {
+    fn halt(vm: &Vm, reason: &str) -> Result<(), Failure> {
         let stopped = |state: &State| matches!(state, State::Stopped(_));
         if !stopped(&vm.status().state) {
             vm.stop(reason);
@@ -596,7 +614,9 @@ impl Host {
         if stopped(&vm.status().state) {
             Ok(())
         } else {
-            Err("the static VM has not stopped yet; try again".into())
+            Err(Failure::late(
+                "the static VM has not stopped yet; try again".into(),
+            ))
         }
     }
 
@@ -795,11 +815,12 @@ impl Host {
 
     /// Start `command` and wait up to `wait` for its end. It keeps running
     /// after that, until its own limit or the VM's end.
-    pub fn run(&self, id: Id, command: Command, wait: Duration) -> Result<Report, Refused> {
+    pub fn run(&self, id: Id, command: Command, wait: Duration) -> Result<Report, Failure> {
         if arx_guest::simple::valid_script(&command.script, command.timeout_s).is_err() {
             return Err("script or timeout_seconds is outside the limits".into());
         }
-        self.running(id)?.start(command)?.report(wait)
+        let run = self.running(id)?.start(command)?;
+        run.report(wait).map_err(Failure::late)
     }
 
     /// What the guest has written to its serial console so far, with the VM's
@@ -830,7 +851,7 @@ impl Host {
         id: Id,
         host_path: &str,
         mut put: Put,
-    ) -> Result<Receipt, Refused> {
+    ) -> Result<Receipt, Failure> {
         self.transfer_dir()?;
         put.check()?;
         parts(host_path)?;
@@ -852,7 +873,7 @@ impl Host {
         get: Get,
         host_path: &str,
         overwrite: bool,
-    ) -> Result<Receipt, Refused> {
+    ) -> Result<Receipt, Failure> {
         self.transfer_dir()?;
         get.check()?;
         parts(host_path)?;
@@ -900,7 +921,7 @@ impl Host {
 
     /// Succeeds only when the machine is gone and its directory removed. Never
     /// for the static VM, whether it runs or not.
-    pub fn delete(&self, id: Id) -> Result<(), Refused> {
+    pub fn delete(&self, id: Id) -> Result<(), Failure> {
         if self.fixed.as_ref().is_some_and(|vm| vm.home.id() == id) {
             return Err(KEPT.into());
         }
@@ -908,7 +929,7 @@ impl Host {
         self.remove(&vm, "deleted on request")
     }
 
-    fn remove(&self, vm: &Vm, reason: &str) -> Result<(), Refused> {
+    fn remove(&self, vm: &Vm, reason: &str) -> Result<(), Failure> {
         if vm.is_static() {
             return Err(KEPT.into());
         }
@@ -924,14 +945,16 @@ impl Host {
                         "arxd: simple VM {} still not removed: {error:#}",
                         hex::encode(vm.id)
                     );
-                    Refused(
+                    Failure::late(
                         "stopped, but its directory was not removed; see arxd's terminal".into(),
                     )
                 })?;
                 vm.set(State::Removed(reason.into()));
                 Ok(())
             }
-            _ => Err("the VM has not stopped yet; try again".into()),
+            _ => Err(Failure::late(
+                "the VM has not stopped yet; try again".into(),
+            )),
         }
     }
 
@@ -949,7 +972,7 @@ impl Host {
         let removed = vm.map_or(Ok(()), |vm| self.remove(&vm, REASON));
         let stopped = fixed.map_or(Ok(()), |fixed| Self::halt(&fixed, REASON));
         for ended in [removed, stopped] {
-            if let Err(Refused(reason)) = ended {
+            if let Err(Failure(reason, _)) = ended {
                 bail!("{reason}");
             }
         }
@@ -1161,12 +1184,12 @@ impl Vm {
     fn transfer(
         self: &Arc<Self>,
         work: impl FnOnce(&mut Guest) -> Result<Result<Receipt, Refused>> + Send + 'static,
-    ) -> Result<Receipt, Refused> {
+    ) -> Result<Receipt, Failure> {
         let fate = self.fate();
         let lost = move |reason: String| {
-            Refused(format!(
+            Failure::late(Refused(format!(
                 "the transfer did not finish and the VM is being {fate}: {reason}"
-            ))
+            )))
         };
         let mut guest = {
             // Held until the transfer is on record, so no command can start.
@@ -1187,7 +1210,7 @@ impl Vm {
                 let result = match result {
                     Ok(result) => {
                         *lock(&vm.guest) = Some(guest);
-                        result
+                        result.map_err(Failure::from)
                     }
                     Err(error) => Err(lost(vm.stop(&format!("{LOST}: {error}")))),
                 };
@@ -1197,7 +1220,7 @@ impl Vm {
             .map_err(|error| {
                 self.transferred();
                 self.stop("no thread for a transfer");
-                Refused(format!("{error}; the VM is being {fate}"))
+                Failure::late(Refused(format!("{error}; the VM is being {fate}")))
             })?;
         // A guest that has stopped reading would hold the thread forever.
         // Without its machine the connection ends, and with it the thread.
@@ -1207,7 +1230,7 @@ impl Vm {
     }
 
     /// Hand the connection to a new thread for the length of one command.
-    fn start(self: &Arc<Self>, command: Command) -> Result<Arc<Run>, Refused> {
+    fn start(self: &Arc<Self>, command: Command) -> Result<Arc<Run>, Failure> {
         let mut latest = lock(&self.run);
         let id = Run::new_id()?;
         let mut guest = self.take_guest(latest.as_deref())?;
@@ -1228,7 +1251,7 @@ impl Vm {
             })
             .map_err(|error| {
                 self.stop("no thread for a command");
-                Refused(format!("{error}; the VM is being {}", self.fate()))
+                Failure::late(Refused(format!("{error}; the VM is being {}", self.fate())))
             })?;
         *latest = Some(run.clone());
         Ok(run)

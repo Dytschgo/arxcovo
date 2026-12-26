@@ -492,3 +492,26 @@ never followed.
 
 The result describes this endpoint at the time of the call. It cannot prove
 that other clients can reach the service. No result stops or restarts a VM.
+
+## Recent calls in simple mode (2026-12-26)
+
+`simple_vm_activity` shows the authenticated agent its own completed tool
+calls, newest first. The local transport supplies the caller's identity.
+The tool accepts no identity argument and returns no account name. Simple
+mode still permits exactly one configured agent.
+
+Each entry records a sequence number, completion time, kind, recognized tool
+name and outcome. An `ok` call can still report a nonzero script exit code.
+A `failed` call began work and may have had an effect. Rejections use
+`refused`, `invalid_arguments` or `unknown_tool`.
+
+The log keeps up to 1,000 actions, 200 rejections and 200 reads per caller.
+Polling and rejected calls cannot displace actions. Set `include_reads` to
+include successful reads. The default page size is 20. Set `limit` from 1
+to 50 and pass `next_before_id` as `before_id` to continue to older pages.
+
+Restarting `arxd` clears the history and resets numbering. The reply includes
+`since` and `retention` to make that limit visible. No arguments, paths, VM IDs,
+guest output, errors or unknown tool names are retained. Automatic events
+such as expiry stay outside this call history. The strict activity store
+remains separate.

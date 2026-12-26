@@ -1029,7 +1029,7 @@ where
         AsyncRwTransport::new_server(sdk_read, sdk_write).with_max_line_length(sdk_limit);
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     if let Some(tools) = profile.simple_vm {
-        return serve_inventory(tools, transport).await;
+        return serve_inventory(tools.connection(&principal), transport).await;
     }
     if let Some(connection) = &vm {
         return serve_inventory(connection.inventory(), transport).await;
