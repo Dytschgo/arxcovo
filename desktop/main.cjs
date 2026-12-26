@@ -15,6 +15,7 @@ const path = require('node:path');
 const { loadAssetTable } = require('./assets.cjs');
 const { ORIGIN_SWITCH, WEAKENING_SWITCHES, createOriginGuard, selectDashboard } = require('./origin.cjs');
 const { createRemoteLauncher, describeProblem, remoteMenuTemplate, selectRemoteDevices } = require('./remote.cjs');
+const { openViewer } = require('./viewer/main.cjs');
 
 const SCHEME = 'app';
 const HOST = 'arxcovo';
@@ -185,8 +186,18 @@ function addRemoteMenu() {
     const problem = describeProblem(await open(device));
     if (problem) await showRemoteProblem(problem, window);
   };
+  const viewFromMenu = async ({ label, viewer }, parent) => {
+    try {
+      await openViewer({ parent, label, viewer });
+    } catch {
+      await showRemoteProblem({
+        message: 'The remote screen could not be opened',
+        detail: 'Check that the built-in viewer is installed and restart Arxcovo without switches that change address or certificate checks.',
+      }, parent);
+    }
+  };
   const menu = Menu.getApplicationMenu() ?? new Menu();
-  menu.append(new MenuItem(remoteMenuTemplate(remote.devices, openFromMenu)));
+  menu.append(new MenuItem(remoteMenuTemplate(remote.devices, openFromMenu, viewFromMenu)));
   Menu.setApplicationMenu(menu);
 }
 
