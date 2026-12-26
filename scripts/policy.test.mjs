@@ -398,6 +398,81 @@ for (const [total, base, linuxJobs, shards] of [
   assertSplitInvalid(linuxMissing, 'missing Linux authority fence');
 });
 
+function gatedSample() {
+  const data = sixteenSample();
+  const jobs = data.jobs.jobs;
+  jobs.push({ ...jobs.find(job => job.name === 'rust (windows-latest, checks)'), id: 40, name: 'authority fence (windows-latest)' });
+  // Workers are created when the changed-path job ends.
+  for (const job of jobs) if (job.created_at === iso(0)) job.created_at = iso(40);
+  data.jobs.jobs = [{ ...jobs[0], id: 41, name: 'changes', labels: [RUST_UBUNTU_RUNNER], created_at: iso(0), started_at: iso(10), completed_at: iso(40) }, ...jobs];
+  data.jobs.total_count = data.jobs.jobs.length;
+  assert.equal(data.jobs.total_count, 18);
+  return data;
+}
+
+test('the eighteen-job layout adds the changed-path job that every worker waits for', () => {
+  const find = (data, name) => data.jobs.jobs.find(job => job.name === name);
+  const main = measure(gatedSample());
+  // Idle queue: 0-10 before changes, 40-200 before the workers, 850-860 before the gates.
+  assert.deepEqual([main.credit, main.longestJobSeconds, main.queueCreditSeconds], ['applied', 640, 180]);
+  assert.deepEqual(main.jobs.map(job => job.name).sort(), [
+    'authority fence (ubuntu-latest)', 'authority fence (windows-latest)', 'changes',
+    ...['build', 'checks', 'shard 1/3', 'shard 2/3', 'shard 3/3'].map(part => `rust (ubuntu-latest, ${part})`),
+    ...['build', 'checks', 'shard 1/4', 'shard 2/4', 'shard 3/4', 'shard 4/4'].map(part => `rust (windows-latest, ${part})`),
+    'ui (ubuntu-latest)', 'ui (windows-latest)', 'verify (ubuntu-latest)', 'verify (windows-latest)',
+  ]);
+  const pull = gatedSample();
+  Object.assign(pull.run, { event: 'pull_request', head_repository: { id: 7 } });
+  assert.equal(measure(pull, pull.run, 'candidate', 7).credit, 'applied');
+  for (const { name } of main.jobs) {
+    for (const conclusion of ['failure', 'cancelled']) {
+      const broken = gatedSample();
+      find(broken, name).conclusion = conclusion;
+      assert.equal(measure(broken).credit, 'withheld:not-green', `${name} ${conclusion}`);
+    }
+    const mutations = {
+      skipped: job => { job.conclusion = 'skipped'; },
+      replaced: job => { job.name = 'ui (macos-latest)'; },
+      duplicated: job => { job.name = name === 'changes' ? 'ui (ubuntu-latest)' : 'changes'; },
+    };
+    for (const [detail, mutate] of Object.entries(mutations)) {
+      const data = gatedSample();
+      mutate(find(data, name));
+      assertSplitInvalid(data, `${detail} ${name}`);
+    }
+    if (name === 'changes') continue;
+    const early = gatedSample();
+    Object.assign(find(early, name), { created_at: iso(0), started_at: iso(39) });
+    assertSplitInvalid(early, `${name} started before the changed-path job ended`);
+  }
+  const unpinned = gatedSample();
+  find(unpinned, 'changes').labels = ['ubuntu-latest'];
+  assertSplitInvalid(unpinned, 'changed-path job on the unpinned runner label');
+  const unproven = gatedSample();
+  find(unproven, 'verify (ubuntu-latest)').steps[0].conclusion = 'skipped';
+  assertSplitInvalid(unproven, 'skipped Windows evidence');
+  // GitHub reports a skipped matrix as one job. These totals equal historical layouts and must not pass as them.
+  const matrices = [
+    { flag: 'rust', id: 'rust (${{ matrix.os }}, checks)', members: /^rust \(.*, checks\)$/ },
+    { flag: 'rust', id: 'rust (ubuntu-latest, shard ${{ matrix.shard }}/3)', members: /^rust \(ubuntu-latest, shard/ },
+    { flag: 'rust', id: 'rust (windows-latest, shard ${{ matrix.shard }}/4)', members: /^rust \(windows-latest, shard/ },
+    { flag: 'ui', id: 'ui (${{ matrix.os }})', members: /^ui / },
+  ];
+  for (const [flags, total] of [[['ui'], 17], [['rust'], 12], [['rust', 'ui'], 11]]) {
+    const data = gatedSample();
+    for (const { flag, id, members } of matrices) {
+      if (!flags.includes(flag)) continue;
+      const [first, ...rest] = data.jobs.jobs.filter(job => members.test(job.name));
+      Object.assign(first, { name: id, conclusion: 'skipped' });
+      data.jobs.jobs = data.jobs.jobs.filter(job => !rest.includes(job));
+    }
+    if (flags.includes('rust')) for (const job of data.jobs.jobs) if (/build\)$|^authority/.test(job.name)) job.conclusion = 'skipped';
+    data.jobs.total_count = data.jobs.jobs.length;
+    assert.equal(data.jobs.total_count, total);
+    assertSplitInvalid(data, `pull request that skipped ${flags}`);
+  }
+});
+
 test('the fenced layout adds the Linux authority fence as a worker every gate waits for', () => {
   const data = fencedSample();
   const fence = data.jobs.jobs.find(job => job.name === 'authority fence (ubuntu-latest)');
