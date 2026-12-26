@@ -17,7 +17,7 @@ test('the production bundle contains no stand-in fixtures or demo credentials', 
 test('desktop serves the UI from app://arxcovo with isolation, CSP and locked navigation', async () => {
   const launchEnv = { ...env };
   delete launchEnv.ELECTRON_RUN_AS_NODE;
-  const app = await electron.launch({ args: [resolve('desktop/main.cjs')], env: launchEnv });
+  const app = await electron.launch({ args: [`--user-data-dir=${test.info().outputPath('profile')}`, resolve('desktop/main.cjs')], env: launchEnv });
   try {
     const page = await app.firstWindow();
     await expect(page.getByLabel('Password')).toBeVisible();
@@ -31,14 +31,17 @@ test('desktop serves the UI from app://arxcovo with isolation, CSP and locked na
       const del = await fetch('/api/v1/session', { method: 'DELETE' });
       return { post: post.status, postBody: await post.json(), del: del.status };
     });
-    expect(methods).toEqual({ post: 503, postBody: { error: { code: 'unavailable', message: 'This desktop build is not connected to an arxd host yet.' } }, del: 503 });
+    expect(methods).toEqual({ post: 503, postBody: { error: { code: 'unavailable', message: 'No dashboard selected. Restart with --dashboard-origin=<origin> to sign in.' } }, del: 503 });
     await page.getByLabel('Password').fill('anything');
     await page.getByRole('button', { name: 'Sign in' }).click();
-    await expect(page.getByRole('alert')).toHaveText('This desktop build is not connected to an arxd host yet.');
+    await expect(page.getByRole('alert')).toHaveText('No dashboard selected. Restart with --dashboard-origin=<origin> to sign in.');
     const initialUrl = page.url();
     expect(initialUrl).toBe('app://arxcovo/index.html');
 
-    const preferences = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.getLastWebPreferences());
+    const preferences = await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      return (contents as typeof contents & { getLastWebPreferences(): Electron.WebPreferences }).getLastWebPreferences();
+    });
     expect(preferences?.nodeIntegration).toBe(false);
     expect(preferences?.contextIsolation).toBe(true);
     expect(preferences?.sandbox).toBe(true);

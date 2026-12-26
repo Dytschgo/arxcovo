@@ -464,14 +464,60 @@ arxd's `connect-src` may be `'self'` only: modern browsers match same-origin
 
 ## Desktop
 
-The Electron shell serves `ui/dist` from `app://arxcovo` and answers
-`/api/*` with 503 `unavailable`, for every method including the sign-in
-`POST`, until host connection is designed (proposal: a host picker that loads
-the chosen host's served dashboard, with navigation locked to that host's
-origin).
+The desktop shell starts offline. It serves `ui/dist` from `app://arxcovo` and
+answers every `/api/*` request with 503 `unavailable`, including sign-in. It
+contacts no host.
 
-Assets are served from an immutable in-memory table built once at startup,
-never from the filesystem per request. Startup validates `ui/dist` (its real
+To connect to an existing dashboard, pass `--dashboard-origin=<origin>` at
+launch. From the repository root, a foreground server on the example port
+would use the following command.
+
+```sh
+npm start -w desktop -- --dashboard-origin=http://localhost:47613
+```
+
+| Dashboard | Origin |
+| --- | --- |
+| Foreground HTTP on IPv4 | `http://localhost:<port>` |
+| Foreground HTTP on IPv6 | `http://localhost:<port>` with `--dashboard-loopback=ipv6` |
+| Installed Windows service (ADR 0086) | The configured loopback literal, such as `http://127.0.0.1:<port>` or `http://[::1]:<port>` |
+| HTTPS | `https://<dashboard.tls.authority>`, omitting `:443` |
+
+Use the exact origin the browser sends. Omit user information, paths, trailing
+slashes, default ports, queries and fragments. Plain HTTP is limited to
+`localhost`, IPv4 loopback and `[::1]`. Chromium validates HTTPS certificates
+against the local trust configuration.
+
+For foreground HTTP, `arxd` expects the browser name `localhost` even though
+it binds only one address. The shell maps that name to a single address for
+the entire session. The default is `--dashboard-loopback=ipv4`. Choose the
+family that matches the daemon. The shell never tries the other family, even
+after a reload or a connection failure. The option applies only to plain HTTP
+on `localhost`. Loopback HTTP cannot authenticate the listening process. Use
+a trusted HTTPS dashboard if local applications are untrusted.
+
+The shell refuses malformed or repeated selections and the conflicting
+Chromium switches listed in `desktop/origin.cjs`. It exits with code 1 and
+omits the supplied value from the error. If the selected dashboard fails to
+load, the dialog offers **Try again** on the same origin or **Quit**.
+
+The selected `arxd` serves both the UI and the API. The shell uses the
+following restrictions.
+
+- HTTP requests, navigation and redirects stay on the selected origin.
+  WebSockets use the matching `ws` or `wss` origin.
+- Permissions, popups, webviews, downloads and client certificates are denied.
+- The sandboxed renderer has no Node access or preload bridge. The title
+  identifies the selected origin.
+- The session cookie stays in memory. Signing out revokes the server session.
+  Quitting the app discards the local cookie.
+- Plain loopback HTTP bypasses proxies. HTTPS uses system proxy settings.
+
+The request filter does not cover connection hints such as DNS prefetch or
+preconnect. Simple VM mode does not start a dashboard listener.
+
+In the unselected shell, assets are served from an immutable in-memory table
+built once at startup, never from the filesystem per request. Startup validates `ui/dist` (its real
 path equals the requested path, every ancestor is a plain directory, device
 and inode pinned), then walks the tree once with caps on file count, depth,
 per-file bytes, total bytes and every enumerated directory entry. It refuses
