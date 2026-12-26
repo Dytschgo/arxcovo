@@ -14,7 +14,7 @@ from zipfile import BadZipFile, ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, Z
 verifier = runpy.run_path(str(Path(__file__).with_name("check-windows-nextest-evidence.py")))
 verify = verifier["verify"]
 verify_archives = verifier["verify_archives"]
-SHARDS = ("1", "2", "3", "4")
+SHARDS = tuple(str(shard) for shard in range(1, 9))
 RUN_ID = "46863904730"
 SHA = "a" * 40
 BUILD_DIGEST = "b" * 64
@@ -61,12 +61,12 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
     def verify(self, attempt="1"):
         return verify(self.root, RUN_ID, SHA, attempt)
 
-    def test_all_four_workers_prove_exact_execution(self):
-        self.assertEqual(self.verify(), 8)
+    def test_all_eight_workers_prove_exact_execution(self):
+        self.assertEqual(self.verify(), 16)
 
     def test_mixed_attempts_from_the_same_run_and_sha_pass(self):
         seal(self.second, attempt="2")
-        self.assertEqual(self.verify(attempt="2"), 8)
+        self.assertEqual(self.verify(attempt="2"), 16)
         with self.assertRaisesRegex(ValueError, "Invalid Windows nextest evidence attempt"):
             self.verify(attempt="1")
 
@@ -102,19 +102,20 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
                         self.verify()
                     moved.rename(directory)
 
-    def test_two_shard_evidence_cannot_pass_as_complete(self):
-        # Two workers that agree on a complete two-shard inventory still lack two artifacts.
-        inventory = [row for row in INVENTORY if row[2] in ("1", "2")]
-        with tempfile.TemporaryDirectory() as scratch:
-            for shard in ("1", "2"):
-                artifact(Path(scratch), shard, inventory)
-            with self.assertRaisesRegex(ValueError, "exactly one"):
-                verify(Path(scratch), RUN_ID, SHA, "1")
+    def test_evidence_from_a_smaller_layout_cannot_pass_as_complete(self):
+        # Workers that agree on a complete two- or four-shard inventory still lack artifacts.
+        for count in (2, 4):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as scratch:
+                inventory = [row for row in INVENTORY if row[2] in SHARDS[:count]]
+                for shard in SHARDS[:count]:
+                    artifact(Path(scratch), shard, inventory)
+                with self.assertRaisesRegex(ValueError, "exactly one"):
+                    verify(Path(scratch), RUN_ID, SHA, "1")
 
     def test_unknown_shard_in_the_inventory_fails_closed(self):
         for directory in self.shards:
             path = directory / "inventory.tsv"
-            path.write_bytes(path.read_bytes() + b"arxd\tstray\t5\tscratch\n")
+            path.write_bytes(path.read_bytes() + b"arxd\tstray\t9\tscratch\n")
             seal(directory)
         with self.assertRaisesRegex(ValueError, "Invalid or duplicate"):
             self.verify()
@@ -123,17 +124,17 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
         for shard in SHARDS:
             with self.subTest(shard=shard):
                 for directory in self.shards:
-                    artifact(self.root, directory.name[-1], INVENTORY)
+                    artifact(self.root, directory.name.rpartition("-")[2], INVENTORY)
                     path = directory / "inventory.tsv"
                     path.write_bytes(path.read_bytes() + f"arxd\tunrun\t{shard}\tntfs\n".encode())
                     seal(directory)
-                with self.assertRaisesRegex(ValueError, f"execution differs from shard {shard}/4 ntfs"):
+                with self.assertRaisesRegex(ValueError, f"execution differs from shard {shard}/8 ntfs"):
                     self.verify()
 
     def test_a_test_run_by_two_workers_fails_closed(self):
         (self.last / "scratch.xml").write_bytes((self.first / "scratch.xml").read_bytes())
         seal(self.last)
-        with self.assertRaisesRegex(ValueError, "execution differs from shard 4/4 scratch"):
+        with self.assertRaisesRegex(ValueError, "execution differs from shard 8/8 scratch"):
             self.verify()
 
     def test_extra_artifact_fails_closed(self):
@@ -182,7 +183,7 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
         second.write_bytes(left)
         seal(self.first)
         seal(self.second)
-        with self.assertRaisesRegex(ValueError, "execution differs from shard 1/4 ntfs"):
+        with self.assertRaisesRegex(ValueError, "execution differs from shard 1/8 ntfs"):
             self.verify()
 
     def test_a_report_with_a_skipped_case_cannot_supply_execution_evidence(self):
@@ -214,12 +215,12 @@ class WindowsNextestZipTests(unittest.TestCase):
         return verify_archives(self.archives, RUN_ID, SHA, "1")
 
     def test_stored_archives_pass(self):
-        self.assertEqual(self.verify(), 8)
+        self.assertEqual(self.verify(), 16)
 
     def test_deflated_archives_pass(self):
         for shard in SHARDS:
             self.write_archive(self.archives.parent / f"windows-nextest-{shard}", ZIP_DEFLATED)
-        self.assertEqual(self.verify(), 8)
+        self.assertEqual(self.verify(), 16)
 
     def assert_rejected_before_open(self, reason):
         with patch.object(ZipFile, "open", side_effect=AssertionError("opened rejected archive member")):
@@ -257,7 +258,7 @@ class WindowsNextestZipTests(unittest.TestCase):
                 self.assert_rejected_before_open("Unsupported Windows nextest ZIP compression")
 
     def test_missing_download_fails_closed(self):
-        (self.archives / "windows-nextest-4.zip").unlink()
+        (self.archives / "windows-nextest-8.zip").unlink()
         with self.assertRaisesRegex(ValueError, "exactly one"):
             self.verify()
 
@@ -380,11 +381,11 @@ class WindowsNextestZipHardeningTests(unittest.TestCase):
                 self.install_evidence(
                     method=ZIP_DEFLATED, flags=flags, descriptor_signed=signed, external_attr=attr,
                 )
-                self.assertEqual(self.verify(), 8)
+                self.assertEqual(self.verify(), 16)
 
     def test_deflate_level_flag_without_descriptor_passes(self):
         self.install_evidence(method=ZIP_DEFLATED, flags=0x0002)
-        self.assertEqual(self.verify(), 8)
+        self.assertEqual(self.verify(), 16)
 
     def test_unterminated_deflate_stream_fails_closed(self):
         data = b"windows-nextest-evidence"

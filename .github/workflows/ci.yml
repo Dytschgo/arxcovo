@@ -670,7 +670,7 @@ jobs:
           compression-level: 0
           overwrite: true
   windows_test:
-    name: rust (windows-latest, shard ${{ matrix.shard }}/4)
+    name: rust (windows-latest, shard ${{ matrix.shard }}/8)
     needs: [changes, windows_build]
     if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
@@ -678,10 +678,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Anchor Windows diagnostic sample budget
-        if: matrix.shard == 2
+        if: matrix.shard == 8
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value "ARX_DIAG_T0=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -719,11 +719,11 @@ jobs:
         shell: pwsh
         run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup
       - name: Pure Windows probe guards (no provisioning)
-        if: matrix.shard == 2
+        if: matrix.shard == 8
         shell: pwsh
         run: ./tools/windows-identity-probe/Test-CiValidation.ps1
       - name: Windows three-node diagnostic sample
-        if: matrix.shard == 2
+        if: matrix.shard == 8
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py
       - name: Upload Windows nextest evidence
@@ -897,7 +897,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ids=()
-          for shard in 1 2 3 4; do
+          for shard in 1 2 3 4 5 6 7 8; do
             name="windows-nextest-$shard"
             artifact=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
               -f "name=$name" -F per_page=2 --jq '
@@ -910,8 +910,8 @@ jobs:
             fi
             ids+=("$id")
           done
-          [[ $(printf '%s\n' "${ids[@]}" | sort -u | wc -l) -eq 4 ]] || exit 1
-          printf 'ids=%s,%s,%s,%s\n' "${ids[@]}" >> "$GITHUB_OUTPUT"
+          [[ $(printf '%s\n' "${ids[@]}" | sort -u | wc -l) -eq 8 ]] || exit 1
+          printf 'ids=%s\n' "$(IFS=,; printf '%s' "${ids[*]}")" >> "$GITHUB_OUTPUT"
       - name: Download Windows nextest evidence
         if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false' }}
         id: windows_evidence
@@ -920,11 +920,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WINDOWS_ARTIFACT_IDS: ${{ steps.windows_artifacts.outputs.ids }}
         run: |
-          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*){3}$ ]]
+          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*){7}$ ]]
           IFS=, read -r -a ids <<< "$WINDOWS_ARTIFACT_IDS"
           directory=$(mktemp -d "$RUNNER_TEMP/windows-nextest-XXXXXX")
           # The ZIP verifier rejects files over 20 MiB. Read one extra byte to detect overflow.
-          for shard in 1 2 3 4; do
+          for shard in 1 2 3 4 5 6 7 8; do
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/${ids[shard - 1]}/zip" | head -c 20971521 > "$directory/windows-nextest-$shard.zip"
           done
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"

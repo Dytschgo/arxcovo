@@ -188,7 +188,7 @@ function stepBlocks(text, id) {
   });
 }
 
-test('ci.yml defines exactly the changes job and seventeen Ubuntu and Windows jobs, with no macOS leg', () => {
+test('ci.yml defines exactly the changes job and twenty-one Ubuntu and Windows jobs, with no macOS leg', () => {
   assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
   assert.deepEqual(ci.jobs.rust.strategy, { 'fail-fast': false, matrix: { os: ['ubuntu-latest'], include: [{ os: 'windows-latest' }] } });
   for (const id of ['ui', 'verify']) {
@@ -201,8 +201,8 @@ test('ci.yml defines exactly the changes job and seventeen Ubuntu and Windows jo
   assert.deepEqual(ci.jobs.linux_test.strategy.matrix.shard, [1, 2, 3]);
   assert.equal(ci.jobs.linux_test.name, 'rust (ubuntu-latest, shard ${{ matrix.shard }}/3)');
   assert.equal(ci.jobs.windows_build.name, 'rust (windows-latest, build)');
-  assert.deepEqual(ci.jobs.windows_test.strategy.matrix.shard, [1, 2, 3, 4]);
-  assert.equal(ci.jobs.windows_test.name, 'rust (windows-latest, shard ${{ matrix.shard }}/4)');
+  assert.deepEqual(ci.jobs.windows_test.strategy.matrix.shard, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(ci.jobs.windows_test.name, 'rust (windows-latest, shard ${{ matrix.shard }}/8)');
   // Required check contexts (.github/main-protection.json) keep their names.
   assert.equal(ci.jobs.verify.name, 'verify (${{ matrix.os }})');
   assert.equal(ci.jobs.ui.name, 'ui (${{ matrix.os }})');
@@ -333,7 +333,7 @@ test('CI runs the independent workers in parallel and requires all Linux and Win
           GH_TOKEN: \${{ github.token }}
         run: |
           ids=()
-          for shard in 1 2 3 4; do
+          for shard in 1 2 3 4 5 6 7 8; do
             name="windows-nextest-$shard"
             artifact=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \\
               -f "name=$name" -F per_page=2 --jq '
@@ -346,8 +346,8 @@ test('CI runs the independent workers in parallel and requires all Linux and Win
             fi
             ids+=("$id")
           done
-          [[ $(printf '%s\\n' "\${ids[@]}" | sort -u | wc -l) -eq 4 ]] || exit 1
-          printf 'ids=%s,%s,%s,%s\\n' "\${ids[@]}" >> "$GITHUB_OUTPUT"
+          [[ $(printf '%s\\n' "\${ids[@]}" | sort -u | wc -l) -eq 8 ]] || exit 1
+          printf 'ids=%s\\n' "$(IFS=,; printf '%s' "\${ids[*]}")" >> "$GITHUB_OUTPUT"
       - name: Download Windows nextest evidence
         if: ${evidenceIf}
         id: windows_evidence
@@ -356,11 +356,11 @@ test('CI runs the independent workers in parallel and requires all Linux and Win
           GH_TOKEN: \${{ github.token }}
           WINDOWS_ARTIFACT_IDS: \${{ steps.windows_artifacts.outputs.ids }}
         run: |
-          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*){3}$ ]]
+          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*){7}$ ]]
           IFS=, read -r -a ids <<< "$WINDOWS_ARTIFACT_IDS"
           directory=$(mktemp -d "$RUNNER_TEMP/windows-nextest-XXXXXX")
           # The ZIP verifier rejects files over 20 MiB. Read one extra byte to detect overflow.
-          for shard in 1 2 3 4; do
+          for shard in 1 2 3 4 5 6 7 8; do
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/\${ids[shard - 1]}/zip" | head -c 20971521 > "$directory/windows-nextest-$shard.zip"
           done
           printf 'directory=%s\\n' "$directory" >> "$GITHUB_OUTPUT"
@@ -407,7 +407,7 @@ test('the CI retry watcher executes only default-branch code with job-scoped per
   });
 });
 
-test('the verify jobs download all four shard IDs directly when one of 101 artifacts would fall on page two', () => {
+test('the verify jobs download all eight shard IDs directly when one of 101 artifacts would fall on page two', () => {
   const steps = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs.verify.steps;
   const select = steps.find(step => step.id === 'windows_artifacts').run;
   const download = steps.find(step => step.id === 'windows_evidence').run;
@@ -423,9 +423,13 @@ test('the verify jobs download all four shard IDs directly when one of 101 artif
     export RUNNER_TEMP="$PWD" GITHUB_OUTPUT=selected.out
     for ((id=1; id<=101; id++)); do names[$id]="unrelated-$id"; done
     names[1]=windows-nextest-1
-    names[40]=windows-nextest-2
-    names[70]=windows-nextest-3
-    names[101]=windows-nextest-4
+    names[15]=windows-nextest-2
+    names[30]=windows-nextest-3
+    names[44]=windows-nextest-4
+    names[58]=windows-nextest-5
+    names[72]=windows-nextest-6
+    names[87]=windows-nextest-7
+    names[101]=windows-nextest-8
     gh() {
       [[ "$1" == api ]]
       if [[ "$2" == -X ]]; then
@@ -442,18 +446,22 @@ test('the verify jobs download all four shard IDs directly when one of 101 artif
       fi
       [[ "$#" == 2 ]]
       case "$2" in
-        repos/fixture/arxcovo/actions/artifacts/1/zip) printf 'first archive' ;;
-        repos/fixture/arxcovo/actions/artifacts/40/zip) printf 'second archive' ;;
-        repos/fixture/arxcovo/actions/artifacts/70/zip) printf 'third archive' ;;
-        repos/fixture/arxcovo/actions/artifacts/101/zip) printf 'fourth archive' ;;
+        repos/fixture/arxcovo/actions/artifacts/1/zip) printf 'archive 1' ;;
+        repos/fixture/arxcovo/actions/artifacts/15/zip) printf 'archive 2' ;;
+        repos/fixture/arxcovo/actions/artifacts/30/zip) printf 'archive 3' ;;
+        repos/fixture/arxcovo/actions/artifacts/44/zip) printf 'archive 4' ;;
+        repos/fixture/arxcovo/actions/artifacts/58/zip) printf 'archive 5' ;;
+        repos/fixture/arxcovo/actions/artifacts/72/zip) printf 'archive 6' ;;
+        repos/fixture/arxcovo/actions/artifacts/87/zip) printf 'archive 7' ;;
+        repos/fixture/arxcovo/actions/artifacts/101/zip) printf 'archive 8' ;;
         *) return 1 ;;
       esac
     }
   `.replaceAll('\\${', '${');
   const check = String.raw`
     read -r selection < selected.out
-    [[ "$selection" == ids=1,40,70,101 ]]
-    export WINDOWS_ARTIFACT_IDS=1,40,70,101 GITHUB_OUTPUT=downloaded.out
+    [[ "$selection" == ids=1,15,30,44,58,72,87,101 ]]
+    export WINDOWS_ARTIFACT_IDS=1,15,30,44,58,72,87,101 GITHUB_OUTPUT=downloaded.out
   `;
   const result = spawnSync(bash, ['-seuo', 'pipefail'], {
     cwd: scratch.path,
@@ -461,10 +469,9 @@ test('the verify jobs download all four shard IDs directly when one of 101 artif
     input: [fixture, select, check, download, String.raw`
       read -r output < downloaded.out
       directory=$(cut -d= -f2- <<< "$output")
-      [[ $(cat "$directory/windows-nextest-1.zip") == 'first archive' ]]
-      [[ $(cat "$directory/windows-nextest-2.zip") == 'second archive' ]]
-      [[ $(cat "$directory/windows-nextest-3.zip") == 'third archive' ]]
-      [[ $(cat "$directory/windows-nextest-4.zip") == 'fourth archive' ]]
+      for shard in 1 2 3 4 5 6 7 8; do
+        [[ $(cat "$directory/windows-nextest-$shard.zip") == "archive $shard" ]]
+      done
     `].join('\n'),
     timeout: 30_000,
   });
@@ -1652,17 +1659,17 @@ ${workerNeeds('changes', 'rust')}    runs-on: windows-latest
           compression-level: 0
           overwrite: true`
   ]);
-  assert.equal(jobs['windows_test'].split('    steps:\n')[0], `    name: rust (windows-latest, shard \${{ matrix.shard }}/4)
+  assert.equal(jobs['windows_test'].split('    steps:\n')[0], `    name: rust (windows-latest, shard \${{ matrix.shard }}/8)
 ${workerNeeds('changes, windows_build', 'rust')}    runs-on: windows-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
 `);
   assert.deepEqual(steps('windows_test'), [
     `name: Anchor Windows diagnostic sample budget
-        if: matrix.shard == 2
+        if: matrix.shard == 8
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value "ARX_DIAG_T0=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"`,
     checkout,
@@ -1700,11 +1707,11 @@ ${workerNeeds('changes, windows_build', 'rust')}    runs-on: windows-latest
         shell: pwsh
         run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup`,
     `name: Pure Windows probe guards (no provisioning)
-        if: matrix.shard == 2
+        if: matrix.shard == 8
         shell: pwsh
         run: ./tools/windows-identity-probe/Test-CiValidation.ps1`,
     `name: Windows three-node diagnostic sample
-        if: matrix.shard == 2
+        if: matrix.shard == 8
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py`,
     `name: Upload Windows nextest evidence
@@ -1718,7 +1725,7 @@ ${workerNeeds('changes, windows_build', 'rust')}    runs-on: windows-latest
   ]);
 });
 
-test('Each Windows shard proves all eight slices and runs its two slices from the verified build', () => {
+test('Each Windows shard proves all sixteen slices and runs its two slices from the verified build', () => {
   const config = readFileSync(new URL('../.config/nextest.toml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   assert.equal(config.split('[profile.windows-ci.junit]\n')[1], `path = "junit.xml"
 store-success-output = false
@@ -1727,7 +1734,8 @@ report-skipped = "none"
 `);
   const runner = readFileSync(new URL('../tools/ci/run-windows-nextest.ps1', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   assert.match(runner, /\$GetNtfsTestTemp = \{ & \(Join-Path \$PSScriptRoot 'windows-ntfs-test-temp\.ps1'\) \}/);
-  assert.match(runner, /\[Parameter\(Mandatory\)\] \[ValidateSet\(1, 2, 3, 4\)\] \[int\]\$Shard/);
+  assert.match(runner, /\[Parameter\(Mandatory\)\] \[ValidateRange\(1, 8\)\] \[int\]\$Shard/);
+  assert.match(runner, /^\$shardCount = 8$/m);
   assert.ok(runner.trimEnd().endsWith(`$proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
 $workspace = (Get-Location).Path
 $target = Join-Path $workspace 'target'
