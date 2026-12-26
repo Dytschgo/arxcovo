@@ -20,7 +20,7 @@ WORKFLOW = TP.WORKFLOWS / 'guest-boot-check.yml'
 QEMU = r'''
 import json, sys, time
 mode, serial = sys.argv[1:]
-short = .15 if mode == 'normal' else .02
+short = .15 if mode in ('normal', 'has a network') else .02  # .15: several polls apart, so each marker gets its own time
 def send(m): sys.stdout.write(json.dumps(m) + '\n'); sys.stdout.flush()
 def off(why): send({'event': 'SHUTDOWN', 'data': {'guest': True, 'reason': why}})
 sys.stderr.write('private-host-name says hello\n'); sys.stderr.flush()
