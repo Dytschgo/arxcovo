@@ -18,6 +18,7 @@ MAX_ARCHIVE_BYTES = 5 * MAX_BYTES
 MAX_ENTRIES = 8
 MAX_NAME_BYTES = 1024
 MAX_EXTRA_BYTES = 4096
+SHARDS = ("1", "2", "3", "4")
 VOLUMES = ("scratch", "ntfs")
 EVIDENCE_FILES = {"inventory.tsv", "scratch.xml", "ntfs.xml"}
 POSITIVE_INTEGER = re.compile(r"[1-9][0-9]{0,19}")
@@ -88,7 +89,7 @@ def read_assignments(manifest):
         binary, name, shard, volume = line.split("\t")
         identity = binary, name
         if (not binary or not name or any(ord(char) < 32 for char in binary + name)
-                or shard not in ("1", "2") or volume not in VOLUMES or identity in assignments):
+                or shard not in SHARDS or volume not in VOLUMES or identity in assignments):
             raise ValueError("Invalid or duplicate Windows nextest inventory identity")
         assignments[identity] = shard, volume
     return assignments
@@ -122,7 +123,7 @@ def verify(root, run_id, sha, attempt):
     if (not POSITIVE_INTEGER.fullmatch(run_id) or not re.fullmatch(r"[a-f0-9]{40}", sha)
             or not POSITIVE_INTEGER.fullmatch(attempt)):
         raise ValueError("Invalid current run identity")
-    names = {shard: f"windows-nextest-{shard}" for shard in ("1", "2")}
+    names = {shard: f"windows-nextest-{shard}" for shard in SHARDS}
     if {entry.name for entry in root.iterdir()} != set(names.values()):
         raise ValueError("Expected exactly one Windows nextest evidence artifact per shard")
     builds, bundles = set(), {}
@@ -131,17 +132,17 @@ def verify(root, run_id, sha, attempt):
         builds.add(build)
     if len(builds) != 1:
         raise ValueError("Windows nextest evidence belongs to different builds")
-    first, second = (bundle["inventory.tsv"] for bundle in bundles.values())
-    if first != second:
+    inventories = {bundle["inventory.tsv"] for bundle in bundles.values()}
+    if len(inventories) != 1:
         raise ValueError("Windows nextest inventories differ between workers")
-    assignments = read_assignments(first)
+    assignments = read_assignments(*inventories)
     executed = set()
     for shard, bundle in bundles.items():
         for volume in VOLUMES:
             expected = {test for test, assigned in assignments.items() if assigned == (shard, volume)}
             actual = read_executed(bundle[f"{volume}.xml"])
             if expected != actual or executed & actual:
-                raise ValueError(f"Windows nextest execution differs from shard {shard}/2 {volume} inventory")
+                raise ValueError(f"Windows nextest execution differs from shard {shard}/{len(SHARDS)} {volume} inventory")
             executed.update(actual)
     if executed != set(assignments):
         raise ValueError("Windows nextest execution does not cover the full inventory")
@@ -400,7 +401,7 @@ def validate_zip(data):
 
 
 def verify_archives(root, run_id, sha, attempt):
-    names = ("windows-nextest-1", "windows-nextest-2")
+    names = tuple(f"windows-nextest-{shard}" for shard in SHARDS)
     expected = EVIDENCE_FILES | {"evidence.json"}
     if {entry.name for entry in root.iterdir()} != {f"{name}.zip" for name in names}:
         raise ValueError("Expected exactly one Windows nextest ZIP per shard")
@@ -421,6 +422,6 @@ if __name__ == "__main__":
     try:
         root, run_id, sha, attempt = sys.argv[1:]
         count = verify_archives(Path(root), run_id, sha, attempt)
-        print(f"Verified both Windows nextest inventories and execution of {count} tests")
+        print(f"Verified {len(SHARDS)} identical Windows nextest inventories and execution of {count} tests")
     except (OSError, RuntimeError, ValueError, BadZipFile, ET.ParseError) as error:
         sys.exit(f"Windows nextest coverage verification failed: {error}")

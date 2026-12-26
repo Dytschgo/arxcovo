@@ -651,14 +651,14 @@ jobs:
           compression-level: 0
           overwrite: true
   windows_test:
-    name: rust (windows-latest, shard ${{ matrix.shard }}/2)
+    name: rust (windows-latest, shard ${{ matrix.shard }}/4)
     needs: windows_build
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - name: Anchor Windows diagnostic sample budget
         if: matrix.shard == 2
@@ -867,7 +867,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ids=()
-          for shard in 1 2; do
+          for shard in 1 2 3 4; do
             name="windows-nextest-$shard"
             artifact=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
               -f "name=$name" -F per_page=2 --jq '
@@ -880,8 +880,8 @@ jobs:
             fi
             ids+=("$id")
           done
-          [[ "${ids[0]}" != "${ids[1]}" ]] || exit 1
-          printf 'ids=%s,%s\n' "${ids[@]}" >> "$GITHUB_OUTPUT"
+          [[ $(printf '%s\n' "${ids[@]}" | sort -u | wc -l) -eq 4 ]] || exit 1
+          printf 'ids=%s,%s,%s,%s\n' "${ids[@]}" >> "$GITHUB_OUTPUT"
       - name: Download Windows nextest evidence
         id: windows_evidence
         shell: bash
@@ -889,12 +889,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WINDOWS_ARTIFACT_IDS: ${{ steps.windows_artifacts.outputs.ids }}
         run: |
-          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*,[1-9][0-9]*$ ]]
-          IFS=, read -r first second <<< "$WINDOWS_ARTIFACT_IDS"
+          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*){3}$ ]]
+          IFS=, read -r -a ids <<< "$WINDOWS_ARTIFACT_IDS"
           directory=$(mktemp -d "$RUNNER_TEMP/windows-nextest-XXXXXX")
           # The ZIP verifier rejects files over 20 MiB. Read one extra byte to detect overflow.
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$first/zip" | head -c 20971521 > "$directory/windows-nextest-1.zip"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$second/zip" | head -c 20971521 > "$directory/windows-nextest-2.zip"
+          for shard in 1 2 3 4; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/${ids[shard - 1]}/zip" | head -c 20971521 > "$directory/windows-nextest-$shard.zip"
+          done
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
       - name: Verify Windows nextest execution coverage
         env:

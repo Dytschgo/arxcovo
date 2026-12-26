@@ -329,6 +329,20 @@ class CiTests(unittest.TestCase):
                 job("shard 2/2", 350, 620), job("checks", 0, 200)]
         bad = [*base[:2], job("shard 2/2", 309, 620), base[-1]]
         slow_checks = [*base[:3], job("checks", 0, 640)]
+        four = [job("build", 10, 310), *(job(f"shard {i}/4", 330, 500 + i * 10) for i in (1, 2, 4)),
+                job("shard 3/4", 330, 610), job("checks", 0, 200)]
+        early = [job("shard 3/4", 309, 610) if "3/4" in row["name"] else row for row in four]
+        mixed = [job("shard 4/2", 330, 540) if "4/4" in row["name"] else row for row in four]
+        for runs, p50, reason in (([four, four], 600, None), ([early, four, four], 600, "before the archive"),
+                                  ([four[:-2] + four[-1:], four, four], 600, "Incomplete or mixed"),
+                                  ([mixed, four, four], 600, "Incomplete or mixed")):
+            rows = [self.run_row(number, self.cutoff) for number in range(1, len(runs) + 1)]
+            with self.subTest(reason=reason), patch("collect_ci.SAMPLE_SIZE", 2), \
+                    patch("collect_ci.gh_json", side_effect=runs):
+                values, details = collect_windows_rust_jobs(rows, self.cutoff)
+                self.assertEqual(values["ci_windows_rust_job_p50_s"], p50)
+                self.assertEqual([reason in row["reason"] for row in details["missing_job_observations"]],
+                                 [True] if reason else [])
         rows = [self.run_row(number, self.cutoff) for number in range(1, 4)]
         with (
             patch("collect_ci.SAMPLE_SIZE", 2),

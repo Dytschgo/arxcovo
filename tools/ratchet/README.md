@@ -18,9 +18,9 @@ red time.
   CI budget tool uses before queue credit. p50 and p90 use nearest rank
   (sort the sample and select rank `ceil(n × percentile)`).
 - **Windows Rust job wall time.** Independently sample the latest 20
-  completed main push first attempts with usable timestamps for both Windows
-  Rust shards (or the single job on older runs). Take the longer shard duration
-  for each run. Include cancelled and timed-out jobs at their elapsed
+  completed main push first attempts with usable timestamps for every Windows
+  Rust shard (four now, two or a single job on older runs). Take the longest
+  shard duration for each run. Include cancelled and timed-out jobs at their elapsed
   wall time; `ci_windows_rust_job_cancels` reports their count in that sample.
   A job counts as started only with a valid job `started_at` and runner
   assignment, or a step with a valid `started_at`. Exclude runs with an unstarted
@@ -56,9 +56,9 @@ red time.
   Missing ReFS evidence or a failed log read or parse leaves the row unmeasured.
 - **Windows Rust ignores.** Each worker counts distinct binary ID and test
   name pairs marked `ignored` in the full nextest JSON listing of the verified
-  Windows build. The two workers report the same full inventory, so the
+  Windows build. Every worker reports the same full inventory, so the
   collector records one per-run `rust_ignored` count in the skip sample details
-  when both reports agree on the count and identity digest. The skip command
+  when all reports agree on the count and identity digest. The skip command
   prints the same count separately. Missing or inconsistent ignore evidence
   leaves the count unmeasured.
   Source annotations outside the Windows build and tests removed by platform
@@ -70,8 +70,8 @@ red time.
   An ignored child such as `cluster::log_store::tests::crash_child` can be
   launched by a parent, and the separate Windows three-node diagnostic can
   select ignored cases explicitly. Use evidence from those invocations for
-  execution credit. The ordinary Windows execution receipts cover the four
-  runnable slices.
+  execution credit. The ordinary Windows execution receipts cover every
+  runnable slice.
 - **Main red time.** Sum minutes in the seven days ending at the cutoff.
   Use the highest-numbered completed main push workflow run observed at each
   point, including reruns of that run. A product failure starts or continues

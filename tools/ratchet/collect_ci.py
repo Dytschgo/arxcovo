@@ -21,10 +21,13 @@ SAMPLE_SIZE = 20
 WINDOWS_SKIP_METRIC = "windows_ci_tests_skipped"
 WINDOWS_SKIP_SAMPLE_SIZE = 5
 WINDOWS_RUST_JOB = "rust (windows-latest)"
-WINDOWS_RUST_SHARDS = tuple(f"rust (windows-latest, shard {index}/2)" for index in (1, 2))
+WINDOWS_RUST_SHARDS, WINDOWS_RUST_FOUR_SHARDS = (
+    tuple(f"rust (windows-latest, shard {index}/{count})" for index in range(1, count + 1)) for count in (2, 4)
+)
 WINDOWS_RUST_BUILD = "rust (windows-latest, build)"
 WINDOWS_RUST_CHECKS = "rust (windows-latest, checks)"
 WINDOWS_RUST_ARCHIVED = (WINDOWS_RUST_BUILD, *WINDOWS_RUST_SHARDS, WINDOWS_RUST_CHECKS)
+WINDOWS_RUST_FOUR_ARCHIVED = (WINDOWS_RUST_BUILD, *WINDOWS_RUST_FOUR_SHARDS, WINDOWS_RUST_CHECKS)
 WINDOWS_RUST_SELECT = 'select(.name | startswith("rust (windows-latest"))'
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
 JOB_LOG_READ_SIZE = 64 * 1024
@@ -399,12 +402,9 @@ def parsed_timestamp(value):
 
 def windows_job_names(jobs):
     names = {job["name"] for job in jobs}
-    if names == {WINDOWS_RUST_JOB}:
-        return (WINDOWS_RUST_JOB,)
-    if names == set(WINDOWS_RUST_SHARDS):
-        return WINDOWS_RUST_SHARDS
-    if names == set(WINDOWS_RUST_ARCHIVED):
-        return WINDOWS_RUST_ARCHIVED
+    for layout in ((WINDOWS_RUST_JOB,), WINDOWS_RUST_SHARDS, WINDOWS_RUST_ARCHIVED, WINDOWS_RUST_FOUR_ARCHIVED):
+        if names == set(layout):
+            return layout
     raise ValueError("Incomplete or mixed Windows Rust job layout")
 
 
@@ -449,7 +449,7 @@ def windows_skip_observation(run_id, attempt):
         raise ValueError("Incomplete Windows Rust job history")
     if attempt not in jobs["attempts"]:
         raise ValueError("Requested CI attempt does not exist in the job history")
-    # A failed-jobs-only rerun can reuse either Windows shard independently.
+    # A failed-jobs-only rerun can reuse any Windows shard independently.
     eligible = [job for job in jobs["windows"] if 0 < job["run_attempt"] <= attempt]
     reports = []
     ignored_inventories = set()
@@ -545,7 +545,7 @@ def windows_rust_job_metrics(observations):
         critical = max((end - start).total_seconds() for start, end in spans.values())
         if WINDOWS_RUST_BUILD in spans:
             build_start, build_end = spans[WINDOWS_RUST_BUILD]
-            shards = [spans[name] for name in WINDOWS_RUST_SHARDS]
+            shards = [span for name, span in spans.items() if name not in (WINDOWS_RUST_BUILD, WINDOWS_RUST_CHECKS)]
             if any(start < build_end for start, _ in shards):
                 missing.append({"run_id": run_id, "reason": "Windows shard started before the archive build completed"})
                 continue

@@ -1,9 +1,11 @@
 param(
-    [Parameter(Mandatory)] [ValidateSet(1, 2)] [int]$Shard,
+    [Parameter(Mandatory)] [ValidateSet(1, 2, 3, 4)] [int]$Shard,
     [scriptblock]$GetNtfsTestTemp = { & (Join-Path $PSScriptRoot 'windows-ntfs-test-temp.ps1') }
 )
 
 $ErrorActionPreference = 'Stop'
+# The evidence checker and the ci.yml matrix expect the same shard count.
+$shardCount = 4
 # Capture each nextest exit code so a failing partition still fails the job
 # and the other partition gets its own run with nextest's default fail-fast.
 $PSNativeCommandUseErrorActionPreference = $false
@@ -56,16 +58,17 @@ $reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata,
     '--workspace-remap', $workspace, '--target-dir-remap', $target, '-P', 'windows-ci')
 if ($env:WINDOWS_BUILD_DIGEST -cnotmatch '^[a-f0-9]{64}$') { throw 'Missing Windows nextest build proof digest' }
 
-# List all four slices from the shared SQLite-verified build. Run with the
-# exact selectors that were checked, so the guard also covers the active shard.
+# List every shard's scratch and NTFS slices from the shared SQLite-verified
+# build. Run with the exact selectors that were checked, so the guard also
+# covers the active shard.
 $ignored = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $all = Get-MatchingTests -IgnoredTests $ignored
 $union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $selectors = @{}
 $counts = @{}
 $manifestRows = [Collections.Generic.List[string]]::new()
-foreach ($index in 1, 2) {
-    $partition = @('--partition', "hash:$index/2")
+foreach ($index in 1..$shardCount) {
+    $partition = @('--partition', "hash:$index/$shardCount")
     $selectors[$index] = @{
         scratch = @('-E', "not ($ntfsFilter)") + $partition
         ntfs = @('-E', $ntfsFilter) + $partition
@@ -74,7 +77,7 @@ foreach ($index in 1, 2) {
     foreach ($volume in 'scratch', 'ntfs') {
         $tests = Get-MatchingTests -FilterArgs $selectors[$index][$volume]
         if ($tests.Count -eq 0 -or $union.Overlaps($tests)) {
-            throw "Windows nextest shard $index/2 $volume selection is empty or overlaps an earlier slice"
+            throw "Windows nextest shard $index/$shardCount $volume selection is empty or overlaps an earlier slice"
         }
         $union.UnionWith($tests)
         $counts[$index][$volume] = $tests.Count
@@ -86,12 +89,13 @@ foreach ($index in 1, 2) {
 if (-not $all.SetEquals($union)) {
     throw "Windows nextest shards do not cover the runnable suite exactly once (unfiltered: $($all.Count), union: $($union.Count))"
 }
-Write-Host "Windows nextest shard coverage: 1/2 ($($counts[1].scratch) scratch, $($counts[1].ntfs) NTFS) + 2/2 ($($counts[2].scratch) scratch, $($counts[2].ntfs) NTFS) = $($all.Count) runnable tests, no overlaps"
+$coverage = foreach ($index in 1..$shardCount) { "$index/$shardCount ($($counts[$index].scratch) scratch, $($counts[$index].ntfs) NTFS)" }
+Write-Host "Windows nextest shard coverage: $($coverage -join ' + ') = $($all.Count) runnable tests, no overlaps"
 $scratchCount = $counts[$Shard].scratch
 $ntfsCount = $counts[$Shard].ntfs
 Write-Host "Windows nextest coverage: $scratchCount scratch + $ntfsCount NTFS = $($scratchCount + $ntfsCount) runnable tests, no overlaps"
 
-# Both workers list the full build. A digest of sorted identities allows their
+# Every worker lists the full build. A digest of sorted identities allows their
 # advisory reports to agree on the inventory as well as its size.
 $ignoredRows = [Collections.Generic.List[string]]::new($ignored)
 $ignoredRows.Sort([StringComparer]::Ordinal)
