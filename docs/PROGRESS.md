@@ -1,3 +1,80 @@
+## Docs Batch 93 — Mac relay replies (2026-12-27)
+
+The [host guide and three-machine results from #1174](https://github.com/Dytschgo/arxcovo/pull/1174)
+merged as [`c975740d3`](https://github.com/Dytschgo/arxcovo/actions/runs/52139130695).
+All 22 Windows and Linux jobs passed. The [Mac advisory run](https://github.com/Dytschgo/arxcovo/actions/runs/52139130706)
+again stopped at `many_clients_reach_the_port_they_ask_for` after 423 tests.
+
+[The relay fix in #1175](https://github.com/Dytschgo/arxcovo/pull/1175) merged as
+[`1527b8506`](https://github.com/Dytschgo/arxcovo/commit/1527b850624bc3085304527caa38fd9b312526d2).
+The merge kept the reviewed tree. The relay now sets its read timeout
+before either direction starts. Previously, a late reader on macOS
+could get error 22 after both writers finished and reset the stream while
+a complete reply was still waiting.
+
+### Native checks for the Mac relay
+
+- On an Apple Silicon Mac, the regression failed five times in five runs
+  before the change and passed ten times in ten afterwards. With the
+  reader delayed by 10 ms, the 84-client test failed all three times
+  before the fix and passed all three afterwards. The delay was confined
+  to diagnostic builds. The unchanged 84-client test passed ten times
+  on the fixed Mac build.
+- The `arx-guest` library suite passed 333 tests on Windows, 334 on macOS
+  and 336 on Linux. Clippy passed for all guest targets on each machine.
+  Linux and macOS used the #1173 source plus the reviewed patch.
+  The intervening change was docs only.
+- The guest CLI, protocol and outgoing connection tests passed another
+  56 cases on Windows and 55 on macOS. The Windows CLI includes one
+  additional service-dispatch test.
+- On the merged Windows build, five daemon tests covered forwarding
+  and health checks with a simulated VM. The first run stopped at fixture
+  setup when Windows refused a permissions change.
+  A new owner-only temporary folder allowed all five to pass unchanged.
+  The same build passed 86 selected host, scheduler and client
+  configuration entries plus four integration entries.
+- With the same source change, the Mac mini built `arxd` in 18 seconds
+  using a warm cache. It passed the same 86 selected library entries
+  and five integration entries, including `install_pair_manage_build_revoke`.
+  All six workspace crates passed `cargo check --workspace --all-targets`
+  for macOS. The test installations were temporary.
+- On macOS 27 the Mac mini also passed lint, 357 UI tests and the
+  dashboard and viewer builds. One Node test initially could not find
+  PowerShell. With a verified temporary copy, 264 Node tests passed and
+  two platform-specific tests were skipped. The temporary copy was removed.
+  The browser and Electron smoke tests did not run on the Mac mini.
+- All 26 workflow tests passed on Windows, including the test that
+  invokes PowerShell.
+- These checks used loopback connections and test fixtures. Running a VM
+  on a Mac remains **unverified on real hardware**.
+
+### Delivery
+
+GPT-6.3 Astra with persistent reasoning implemented the fix and ran the
+Windows checks. Claude Opus 5.6 high ran the Mac and Linux checks and a
+separate Claude Opus 5.6 high reviewer cleared the change. All three
+required checks passed on the reviewed head. The CI workload and limits stayed the same.
+
+The [Windows and Linux run](https://github.com/Dytschgo/arxcovo/actions/runs/52141246581)
+passed all 22 jobs in 10 minutes 1 second from the first job log to the
+last verification. Both platforms ran the new regression and the original
+84-client test. The [Windows build](https://github.com/Dytschgo/arxcovo/actions/runs/52141246581/job/161230580494)
+took 6 minutes 57 seconds, including 5 minutes 16 seconds to compile
+tests before the eight test groups could run. This was the hosted
+workflow. The warm timings in Batch 92 exclude cold compilation.
+
+GitHub cancelled both jobs in the [first Mac attempt](https://github.com/Dytschgo/arxcovo/actions/runs/52141246539/attempts/1)
+before any steps ran. On the same commit, the [macOS 26 Rust job](https://github.com/Dytschgo/arxcovo/actions/runs/52141246539/job/161236831364)
+passed all 3,396 tests it ran across 42 binaries, with 10 skipped.
+That includes all eight ingress tests and the controller pairing test.
+The job took 16 minutes 18 seconds after a runner became available.
+
+The UI job was cancelled a second time before it started. A [retry of the UI job alone](https://github.com/Dytschgo/arxcovo/actions/runs/52141246539/job/161245512745)
+passed lint, the build, 264 Node tests, 357 UI tests, 44 browser checks
+and 19 Electron checks. Two Node tests were skipped. Both jobs in the
+[Mac advisory workflow](https://github.com/Dytschgo/arxcovo/actions/runs/52141246539)
+passed on the merged commit.
+
 ## Docs Batch 92 — one controller, three machines (2026-12-27)
 
 One Windows controller scheduled builds and managed an app on Windows,
