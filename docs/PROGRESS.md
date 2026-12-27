@@ -36,11 +36,16 @@ date. Times are the mean of two wall-clock measurements per mode.
 | Cargo build and two integration suites on each | 6.11 s | 2.55 s | 58.3% |
 | Same jobs plus host and scheduler library tests on Windows and macOS | 38.51 s | 17.93 s | 53.4% |
 
+The two larger serial runs took 42.12 and 34.89 seconds. The two parallel
+runs took 18.20 and 17.66 seconds.
+
 The second workload added 69 library test entries on each of those two
 machines. Linux stopped an earlier library test compile to preserve
 memory, so that suite remains **unverified on real hardware** there.
-The Linux integration suites and both remote recipes passed. These timings
-exclude a cold compile, source transfer and the full GitHub Actions workflow.
+The Linux integration suites and both remote recipes passed. On hosted
+Ubuntu, 86 selected library entries and five integration entries passed.
+The local timings exclude a cold compile, source transfer and the full
+GitHub Actions workflow.
 No runner was registered. Only trusted workloads belong on a personal host.
 
 ### Other hardware results since Batch 91
@@ -68,6 +73,8 @@ Windows and macOS each passed 86 selected library entries including the
 client configuration tests. All three platforms passed both integration
 binaries and lint on the checked targets. All three standalone binaries
 then installed and ran the guide's first job in new, local-only profiles.
+The full Windows and Linux main workflow passed all 22 jobs in about
+9 minutes 50 seconds from the first job log to the last verification.
 
 Follow up on clearing temporary key buffers, checking the optional static
 VM client file earlier and using typed service actions in the runtime.

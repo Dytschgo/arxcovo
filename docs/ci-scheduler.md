@@ -15,7 +15,7 @@ On Windows, the scheduler ran TypeScript on the host alongside Python in
 an offline WHPX guest, returned the guest's bytecode and ran a dependent
 check. A separate [connected-host run](#use-connected-hosts) sent named
 builds from one Windows controller to Windows, macOS and Linux. Forwarding
-arbitrary commands between enrolled cluster nodes is a separate path and
+granted commands between enrolled cluster nodes is a separate path and
 remains **unverified on real hardware**.
 
 ```text
@@ -226,8 +226,10 @@ A `.pyc` file runs only with the Python version that made it.
 A host job with `inputs` or `artifacts`, even empty, refuses the whole file.
 The example passed on Linux KVM. A separate job returned three artifacts
 including a 64 MiB file with the same digest as its input. Interrupting either
-copy direction removed the VM and left no partial file. Scheduled transfers
-on Windows are **unverified on real hardware**.
+copy direction removed the VM and left no partial file. On Windows WHPX,
+a scheduled job returned one 158-byte Python bytecode file to the host.
+Large files and interrupted copies on Windows remain
+**unverified on real hardware**.
 
 ## How jobs are placed
 

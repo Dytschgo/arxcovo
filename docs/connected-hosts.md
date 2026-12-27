@@ -47,8 +47,8 @@ The initial installation opens only a local pipe or Unix socket. From a
 second terminal, check `arxd host status --dir DIRECTORY local`. The
 empty build and service lists are intentional. In this guide, substitute
 the installed binary's full path for `arxd` if it is outside your search
-path. Keep that terminal open while using the host. Stop the host
-with Ctrl+C before closing it.
+path. Keep the terminal running `serve` open while using the host. Stop
+the host with Ctrl+C before closing it.
 
 ## Run a first job offline
 
