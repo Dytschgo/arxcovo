@@ -151,6 +151,21 @@ interfaces that have DNS servers, showing letters instead of addresses. On 2026-
 one interface and read the same list back. The step fails on any other shape, or if a pinned file is gone. MSYS2 removes old
 packages in time, so run this job again shortly before the experiment.
 
+## Half-close check
+
+`half_close.py` is the last step of the same job. The guest's `nc` closes its sending side right after its query. The one real run
+([51619518899](https://github.com/Dytschgo/arxcovo/actions/runs/51619518899)) had only one answer to six TCP queries in its two control
+boots, and this is the suspected cause. The step asks the runner's own DNS server over TCP with plain sockets, 10 times each: A keeps the sending side
+open, B closes it right after the query, C closes it 10 ms after. Each try asks for another public registry name, because a
+repeated name would be answered from the server's cache. The suspicion is confirmed only if A gets at least 8 answers and B at most
+2. The result is only printed and never fails the job.
+
+**Confirmed on 2026-12-24** ([51621256708](https://github.com/Dytschgo/arxcovo/actions/runs/51621256708)): A got 10 answers, after 47 to 328 ms; B
+none, each connection was closed at once; C 2, both within 16 ms. A second run
+([51621587644](https://github.com/Dytschgo/arxcovo/actions/runs/51621587644)) got 10, 0 and 0. So this server answers a TCP query only if its
+answer is ready before the client's FIN arrives. In the guest that gap was 6 to 8 ms in four local boots. The local boots of #1122 could
+not show this: their listener answered in under 1 ms.
+
 ## Starting the trial
 
 The trial is started by hand only, for the commit in its own repository variable `PKTMON_PROBE_REVIEWED_SHA`, and only as a
