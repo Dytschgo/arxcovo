@@ -46,22 +46,41 @@ from a repository that others can change: it decides which commands run.
 
 `fmt` and `guest-smoke` start together; `check` follows `fmt`.
 
-On an enrolled Linux host whose client file has the `delegated` profile, another
-Linux host is a target like this:
+## Build on two Linux hosts
+
+This example submits from an enrolled Linux computer. Both targets use
+the submitting computer's client file with the `delegated` profile. Node 2
+checks the project while node 3 runs its library tests. Only if both jobs
+succeed does node 2 build it.
 
 ```json
-{"name": "builder", "client_config": "/home/owner/.config/arx/client.json",
- "runs_on": {"remote_host": {"node": 2, "workspace": "arxcovo"}}}
+{
+  "version": 1,
+  "max_parallel": 2,
+  "targets": [
+    {"name": "builder", "client_config": "/home/example/private/delegated.json",
+     "runs_on": {"remote_host": {"node": 2, "workspace": "project"}}},
+    {"name": "tester", "client_config": "/home/example/private/delegated.json",
+     "runs_on": {"remote_host": {"node": 3, "workspace": "project"}}}
+  ],
+  "jobs": [
+    {"name": "check", "targets": ["builder"], "timeout_s": 600,
+     "run": {"command": {"tool": "cargo", "args": ["check", "--quiet", "--locked", "--offline"]}}},
+    {"name": "test", "targets": ["tester"], "timeout_s": 600,
+     "run": {"command": {"tool": "cargo", "args": ["test", "--quiet", "--locked", "--offline", "--lib"]}}},
+    {"name": "build", "needs": ["check", "test"], "targets": ["builder"], "timeout_s": 1200,
+     "run": {"command": {"tool": "cargo", "args": ["build", "--quiet", "--locked", "--offline"]}}}
+  ]
+}
 ```
 
-The client file belongs to the cluster worker on the submitting computer.
-The node number identifies the other computer. The workspace names a directory
-already authorized there under [ADR 0049](adr/0049-target-authorized-build.md).
-The scheduler does not clone or synchronize a checkout on that host. To run
-two independent commands at once, define a target for each enrolled node, name
-one in each job and set `max_parallel` to at least 2. Use `needs` to make a
-later job wait for both. Planning checks the file offline. Only a run checks
-discovery and the grant.
+Save the file privately and check the order with `arxd ci plan --config FILE`.
+The planner works offline. For an actual run, replace the client path and
+node numbers with yours. Give each node an authorized `project` workspace
+with the same checkout and the dependencies already cached. The scheduler
+does not synchronize checkouts. Each [target grant](adr/0049-target-authorized-build.md)
+must allow that exact workspace, command, arguments, time limit and the
+default output limit of 4096 bytes. Only `run` checks discovery and grants.
 
 ## Fields
 
