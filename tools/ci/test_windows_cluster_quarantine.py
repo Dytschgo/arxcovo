@@ -930,7 +930,7 @@ C11_PROMO_DECL = "    mod promotion_campaign;"
 C11_ENROLL_DECL = '#[cfg(target_os = "linux")]\nmod enrollment_ingress;'
 C11_INNER_ALLOW = ("#![allow(dead_code)]",)
 C11_FILES = (
-    (C11_LIB, 21, 0, ()),  # includes the full-feature guard on the CI client
+    (C11_LIB, 22, 0, ()),  # includes the full-feature guards on ci and hosts
     (C11_CLUSTER, 2, 0, ()),
     (C11_CONSENSUS, 63, 0, C11_INNER_ALLOW),
     (C11_BOUND, 130, 0, C11_INNER_ALLOW),

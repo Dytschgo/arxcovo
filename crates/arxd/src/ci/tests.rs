@@ -630,6 +630,132 @@ async fn after_an_unknown_end_a_target_gets_no_more_work() {
     assert_eq!(clients.len(), 2);
 }
 
+fn connected(target: &str, alias: &str) -> Value {
+    json!({"name":target,"client_config":client("desk"),"runs_on":{"connected_host":alias}})
+}
+
+fn named_job(name: &str, target: &str) -> Value {
+    json!({"name":name,"targets":[target],"run":{"build":"check"}})
+}
+
+#[test]
+fn connected_jobs_send_only_a_catalog_name() {
+    for invalid in [
+        file(&[connected("a", "../a")], &[named_job("job", "a")]),
+        file(&[host("a")], &[named_job("job", "a")]),
+        file(&[connected("a", "desk")], &[command("job", &[], &["a"])]),
+        file(&[connected("a", "desk")], &[script("job", &[], &["a"])]),
+    ] {
+        assert!(parse(&invalid).is_err());
+    }
+    let mut good = file(&[connected("a", "mini")], &[named_job("check", "a")]);
+    assert_eq!(
+        json!(plan(&parse(&good).unwrap()))["jobs"][0]["targets"][0]["runs_on"],
+        "connected_host"
+    );
+    for bad in [
+        json!("cargo test"),
+        json!("../x"),
+        json!({"name":"x","args":[]}),
+        json!(""),
+    ] {
+        good["jobs"][0]["run"]["build"] = bad;
+        assert!(parse(&good).is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connected_jobs_overlap_across_machines_but_share_each_alias_slot() {
+    let fake = Fake::new(|client, tool, args| {
+        assert_eq!(client, "desk");
+        assert_eq!(tool, "host_build");
+        assert_eq!(
+            args,
+            &json!({"name":"check","timeout_s":60,"target":args["target"]})
+        );
+        Reply::After(4, json!({"kind":"finished","exit_code":0}))
+    });
+    let pipeline = file(
+        &[
+            connected("a", "mini"),
+            connected("b", "other"),
+            connected("c", "mini"),
+        ],
+        &[
+            named_job("one", "a"),
+            named_job("two", "b"),
+            named_job("three", "c"),
+        ],
+    );
+    let summary = fake.run(&pipeline).await;
+    assert_eq!(summary["succeeded"], true);
+    let jobs = &summary["jobs"];
+    assert!(jobs[0]["started_ms"].as_u64().unwrap() < 1000);
+    assert!(jobs[1]["started_ms"].as_u64().unwrap() < 1000);
+    assert!(jobs[2]["started_ms"].as_u64().unwrap() >= 4000);
+    let targets: Vec<_> = fake
+        .calls("host_build")
+        .into_iter()
+        .map(|(_, v)| v["target"].clone())
+        .collect();
+    assert_eq!(targets.iter().filter(|v| **v == "mini").count(), 2);
+    assert_eq!(targets.iter().filter(|v| **v == "other").count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn connected_unknown_results_never_replay_or_use_another_route() {
+    for invalid in [
+        json!({"kind":"unknown"}),
+        json!({"kind":"finished"}),
+        json!({"kind":"finished","exit_code":0,"fault":"unconfirmed"}),
+        json!({"kind":"service","state":"running"}),
+    ] {
+        let fake = Fake::new(move |_, _, _| Reply::Value(invalid.clone()));
+        let mut first = named_job("first", "a");
+        first["targets"] = json!(["a", "b"]);
+        let mut after = named_job("after", "b");
+        after["needs"] = json!(["first"]);
+        let result = fake
+            .run(&file(
+                &[
+                    connected("a", "mini"),
+                    connected("b", "local"),
+                    connected("c", "mini"),
+                ],
+                &[first, after, named_job("other", "c")],
+            ))
+            .await;
+        let rows = outcomes(&result);
+        assert_eq!(rows[0].0, "unknown");
+        assert_eq!(rows[1], ("skipped", "dependency"));
+        assert_eq!(rows[2], ("skipped", "target_unavailable"));
+        assert_eq!(fake.calls("host_build").len(), 1);
+        assert!(fake.calls("run_command").is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connected_host_reports_only_confirmed_results() {
+    for (reply, expected) in [
+        (json!({"kind":"busy"}), ("refused", "busy")),
+        (json!({"kind":"refused"}), ("refused", "refused_by_target")),
+        (
+            json!({"kind":"finished","exit_code":7}),
+            ("failed", "exit_code"),
+        ),
+        (json!({"kind":"timed_out"}), ("failed", "timeout")),
+    ] {
+        let fake = Fake::new(move |_, _, _| Reply::Value(reply.clone()));
+        let result = fake
+            .run(&file(
+                &[connected("a", "worker")],
+                &[named_job("first", "a")],
+            ))
+            .await;
+        assert_eq!(outcomes(&result), [expected]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_remote_job_names_its_target_and_never_falls_back_to_this_host() {
     let fake = Fake::new(|_, tool, _| match tool {

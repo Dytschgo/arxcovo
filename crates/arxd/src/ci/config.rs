@@ -102,6 +102,8 @@ pub(super) struct Target {
 pub(super) enum RunsOn {
     /// The computer of the daemon that the client file names.
     LocalHost,
+    /// An alias in a per-login host catalog, or the controller's own "local".
+    ConnectedHost(String),
     /// An enrolled Linux host that this daemon forwards builds to.
     RemoteHost(Remote),
     /// A fresh throwaway VM of a daemon in simple VM mode.
@@ -137,6 +139,8 @@ fn default_memory() -> u32 {
 pub(super) enum Work {
     /// An approved tool and its arguments. No shell is involved.
     Command(Command),
+    /// Only the name crosses the link. The worker chooses the whole recipe.
+    Build(String),
     /// A `/bin/sh` script, only for a VM.
     Script(String),
 }
@@ -158,9 +162,10 @@ fn default_output() -> usize {
 }
 
 /// What can do only one job at a time, whatever the file calls it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Resource {
     ThisHost,
+    Connected(String),
     Node(NonZeroU64),
     /// Simple VM mode allows one throwaway VM per computer.
     LocalVm,
@@ -170,6 +175,8 @@ impl Target {
     pub(super) fn resource(&self) -> Resource {
         match &self.runs_on {
             RunsOn::LocalHost => Resource::ThisHost,
+            RunsOn::ConnectedHost(alias) if alias == "local" => Resource::ThisHost,
+            RunsOn::ConnectedHost(alias) => Resource::Connected(alias.clone()),
             RunsOn::RemoteHost(remote) => Resource::Node(remote.node),
             RunsOn::SimpleVm(_) => Resource::LocalVm,
         }
@@ -178,6 +185,7 @@ impl Target {
     pub(super) fn kind(&self) -> &'static str {
         match self.runs_on {
             RunsOn::LocalHost => "local_host",
+            RunsOn::ConnectedHost(_) => "connected_host",
             RunsOn::RemoteHost(_) => "remote_host",
             RunsOn::SimpleVm(_) => "simple_vm",
         }
@@ -190,6 +198,9 @@ impl Target {
         })?;
         match &self.runs_on {
             RunsOn::LocalHost => Ok(()),
+            RunsOn::ConnectedHost(alias) => require(crate::hosts::valid_name(alias), || {
+                format!("target {name}: expected a lowercase host alias")
+            }),
             RunsOn::RemoteHost(remote) => require(workspace(&remote.workspace), || {
                 format!("target {name}: workspace must be 1 to 48 of A-Z, a-z, 0-9, - and _")
             }),
@@ -213,6 +224,16 @@ impl Target {
     fn accepts(&self, job: &str, work: &Work, timeout_s: u32) -> Result<()> {
         let name = &self.name;
         match (&self.runs_on, work) {
+            (RunsOn::ConnectedHost(_), Work::Build(build)) => require(
+                crate::hosts::valid_name(build) && (1..=3600).contains(&timeout_s),
+                || format!("job {job}: expected a build name and timeout_s 1 to 3600"),
+            ),
+            (RunsOn::ConnectedHost(_), _) => Err(Refusal(format!(
+                "job {job}: connected host {name} needs an owner-defined build"
+            ))),
+            (_, Work::Build(_)) => Err(Refusal(format!(
+                "job {job}: named builds need a connected_host target"
+            ))),
             (RunsOn::SimpleVm(_), Work::Script(script)) => require(
                 arx_guest::simple::valid_script(script, timeout_s).is_ok(),
                 || {

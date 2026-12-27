@@ -1,18 +1,16 @@
 use super::{ClientError, ClientHandle, PostCreateOps};
-use crate::win32::{drive_type, file_information};
+use crate::win32::{LocalSecurity, SidRef, drive_type, file_information, sid_wide};
 use std::{
-    ffi::c_void,
     fs::File,
     io,
-    mem::MaybeUninit,
     os::windows::io::{AsHandle, AsRawHandle, OwnedHandle},
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE, LocalFree},
+    Foundation::{GENERIC_READ, GENERIC_WRITE},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER,
-        Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl, GetTokenInformation,
         IsValidSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     },
@@ -36,42 +34,16 @@ fn bool_result(value: i32) -> io::Result<()> {
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
-struct Local(*mut c_void);
-impl Drop for Local {
-    fn drop(&mut self) {
-        // SAFETY: `Local` owns a buffer allocated by a Windows API that uses LocalFree.
-        unsafe {
-            LocalFree(self.0);
-        }
-    }
-}
-unsafe fn sid_text(sid: PSID) -> io::Result<String> {
-    // SAFETY: the caller keeps the SID's descriptor live, and the guard keeps
-    // the returned NUL-terminated UTF-16 buffer live until conversion finishes.
-    unsafe {
-        if sid.is_null() || IsValidSid(sid) == 0 {
-            return Err(fail());
-        }
-        let mut text = ptr::null_mut();
-        bool_result(ConvertSidToStringSidW(sid, &raw mut text))?;
-        let _guard = Local(text.cast());
-        let mut n = 0;
-        while n < 184 && *text.add(n) != 0 {
-            n += 1;
-        }
-        if n == 184 {
-            return Err(fail());
-        }
-        String::from_utf16(std::slice::from_raw_parts(text, n)).map_err(|_| fail())
-    }
+fn sid_text(sid: SidRef<'_>) -> io::Result<String> {
+    let wide = sid_wide(sid, 184).map_err(|_| fail())?;
+    String::from_utf16(&wide).map_err(|_| fail())
 }
 fn token() -> io::Result<OwnedHandle> {
     crate::win32::current_process_token(TOKEN_QUERY)
 }
 fn user(token: &OwnedHandle) -> io::Result<String> {
     let data = crate::win32::TokenUserBuffer::query(token).map_err(|_| fail())?;
-    let wide = crate::win32::sid_wide(data.sid(), 184).map_err(|_| fail())?;
-    String::from_utf16(&wide).map_err(|_| fail())
+    sid_text(data.sid())
 }
 pub(super) fn elevated() -> Result<bool, ClientError> {
     (|| {
@@ -80,7 +52,7 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
         if ["S-1-5-18", "S-1-5-19", "S-1-5-20"].contains(&u.as_str()) {
             return Ok(true);
         }
-        let mut elevation = MaybeUninit::<TOKEN_ELEVATION>::uninit();
+        let mut elevation = TOKEN_ELEVATION::default();
         let mut len = 0;
         let size = u32::try_from(size_of::<TOKEN_ELEVATION>()).expect("size fits in u32");
         // SAFETY: `elevation` is a live out-buffer of `size` bytes and `len` is
@@ -89,7 +61,7 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
             GetTokenInformation(
                 t.as_raw_handle(),
                 TokenElevation,
-                elevation.as_mut_ptr().cast(),
+                (&raw mut elevation).cast(),
                 size,
                 &raw mut len,
             )
@@ -97,9 +69,7 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
         if len as usize != size_of::<TOKEN_ELEVATION>() {
             return Err(fail());
         }
-        // SAFETY: `GetTokenInformation` succeeded and wrote exactly one
-        // `TOKEN_ELEVATION`, so the stored value is initialized.
-        Ok(unsafe { elevation.assume_init() }.TokenIsElevated != 0)
+        Ok(elevation.TokenIsElevated != 0)
     })()
     .map_err(|_: io::Error| ClientError::Io)
 }
@@ -133,12 +103,10 @@ impl Descriptor {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn create_private_directory(path: &str) -> io::Result<()> {
     Descriptor::new(&user(&token()?)?, true)?.create_directory(path)
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn create_private_file(path: &str) -> io::Result<File> {
     Descriptor::new(&user(&token()?)?, false)?.create_file(path)
 }
@@ -175,8 +143,8 @@ fn information(handle: ClientHandle<'_>) -> io::Result<BY_HANDLE_FILE_INFORMATIO
 }
 fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
     // SAFETY: the handle stays live and all out pointers refer to local storage.
-    // Windows supplies the owner and ACL in the descriptor kept live by `Local`,
-    // and each successful GetAce supplies an entry within that ACL.
+    // GetSecurityInfo transfers the descriptor to LocalSecurity. Each SID is
+    // checked and copied while the descriptor and its ACL are still alive.
     unsafe {
         let info = information(handle)?;
         let mut owner = ptr::null_mut();
@@ -195,8 +163,14 @@ fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status.cast_signed()));
         }
-        let _guard = Local(sd);
-        let owner = sid_text(owner)?;
+        let _guard = LocalSecurity::from_raw(sd);
+        let copy_sid = |sid: PSID| {
+            if sid.is_null() || IsValidSid(sid) == 0 {
+                return Err(fail());
+            }
+            sid_text(SidRef::from_raw(sid))
+        };
+        let owner = copy_sid(owner)?;
         let mut present = 0;
         let mut defaulted = 0;
         bool_result(GetSecurityDescriptorDacl(
@@ -219,7 +193,7 @@ fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
                     && header.AceSize as usize >= size_of::<ACCESS_ALLOWED_ACE>()
                 {
                     let allow = &*entry.cast::<ACCESS_ALLOWED_ACE>();
-                    sid_text(ptr::addr_of!(allow.SidStart) as PSID)?
+                    copy_sid(ptr::addr_of!(allow.SidStart) as PSID)?
                 } else {
                     String::new()
                 };

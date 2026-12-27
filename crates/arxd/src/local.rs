@@ -603,6 +603,28 @@ pub(crate) async fn run_simple_vm_listener(
     .await
 }
 
+/// A per-login host has a separate tool catalog. It receives no generic
+/// execution, VM or installed-service authority.
+pub(crate) async fn run_host_listener(
+    listener: Listener,
+    config: Arc<crate::config::Config>,
+    tools: crate::hosts::Tools,
+    stop: crate::service::Shutdown,
+) -> Result<()> {
+    run_listener_with(
+        listener,
+        config,
+        None,
+        stop,
+        ConnectionProfile {
+            hosts: Some(tools),
+            request_frames: FramePolicy::StrictTools,
+            ..ConnectionProfile::default()
+        },
+    )
+    .await
+}
+
 async fn run_listener(
     listener: impl Acceptor,
     config: Arc<crate::config::Config>,
@@ -618,6 +640,7 @@ async fn run_listener(
 }
 #[derive(Clone, Default)]
 struct ConnectionProfile {
+    hosts: Option<crate::hosts::Tools>,
     #[cfg(any(target_os = "linux", test))]
     linux_test_vm: Option<Arc<InstalledLinuxSelection>>,
     #[cfg(any(target_os = "linux", test))]
@@ -1029,6 +1052,9 @@ where
         .map(|_| CloseDelegated(crate::service::Shutdown::default()));
     let transport =
         AsyncRwTransport::new_server(sdk_read, sdk_write).with_max_line_length(sdk_limit);
+    if let Some(tools) = profile.hosts {
+        return serve_inventory(tools, transport).await;
+    }
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     if let Some(tools) = profile.simple_vm {
         return serve_inventory(tools.connection(&principal), transport).await;

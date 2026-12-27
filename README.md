@@ -15,10 +15,15 @@ uses a local pipe or socket.
 
 ## Builds and remote screens
 
+- [Install a connected host](docs/connected-hosts.md) on macOS, Linux or
+  Windows under your login. Pair machines privately, share named builds
+  and let agents manage the apps you choose. The network listener starts
+  disabled.
 - [Schedule a build](docs/ci-scheduler.md) with `arxd ci plan --config FILE`
   and `arxd ci run --config FILE`. A private pipeline selects host commands
   or temporary, offline VMs. VM jobs can take source files and return build
-  artifacts. Forwarding requires an enrolled Linux target and a matching grant.
+  artifacts. Connected hosts run named recipes. Cluster forwarding of
+  commands requires an enrolled Linux target and a matching grant.
 - [Test a GitHub Actions runner offline](docs/actions-runners.md) with
   `arxd actions-vm probe --config FILE`. Live jobs require a separately
   configured private organization repository. This public repository is
@@ -54,7 +59,8 @@ until its authenticated backend is wired and reviewed. macOS has no reviewed
 owner executor yet. The
 LocalSystem client identity must not be used for the per-user foreground route.
 
-Multi-host enrollment/startup and three-node acceptance remain incomplete. Strict
+The per-login host uses direct pairing. Replicated cluster enrollment/startup
+and three-node acceptance remain incomplete. Strict
 VM creation, snapshot/restore, script-vault activation and dashboard management are
 later v1 work.
 See [v1 readiness](docs/v1-readiness.md) for the acceptance path and blockers.

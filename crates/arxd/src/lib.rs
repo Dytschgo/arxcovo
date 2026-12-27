@@ -10,6 +10,8 @@ pub mod dashboard;
 #[cfg(feature = "full")]
 pub mod exec;
 #[cfg(feature = "full")]
+pub mod hosts;
+#[cfg(feature = "full")]
 pub mod http;
 #[cfg(feature = "full")]
 pub mod local;

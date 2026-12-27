@@ -7,6 +7,13 @@ pub(crate) use admission::{Checkpoint, Hold};
 pub use types::{Cancellation, CapturedOutput, RunSpec};
 #[cfg(windows)]
 mod windows;
+
+/// All foreground execution profiles use the same medium-integrity,
+/// non-service and non-administrator login checks.
+#[cfg(windows)]
+pub(crate) fn foreground_login_allowed() -> bool {
+    windows::preflight().is_ok()
+}
 use crate::store::{IdentityMode, Metadata, Outcome, Reason, StopReason};
 use serde::{Deserialize, Serialize};
 use std::{

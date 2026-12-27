@@ -49,6 +49,49 @@ from a repository that others can change: it decides which commands run.
 
 `fmt` and `guest-smoke` start together; `check` follows `fmt`.
 
+## Use connected hosts
+
+After [pairing workers](connected-hosts.md), a single pipeline can send
+builds from any controller to Windows, macOS and Linux. Every target
+uses the **controller's** private client file. The target alias is the one
+you chose with `host connect`, or `local` for the controller itself.
+
+```json
+{
+  "version": 1,
+  "max_parallel": 3,
+  "targets": [
+    {"name": "desktop", "client_config": "/private/host/client.json",
+     "runs_on": {"connected_host": "local"}},
+    {"name": "apple", "client_config": "/private/host/client.json",
+     "runs_on": {"connected_host": "mini"}},
+    {"name": "server", "client_config": "/private/host/client.json",
+     "runs_on": {"connected_host": "linux"}}
+  ],
+  "jobs": [
+    {"name": "windows", "targets": ["desktop"], "timeout_s": 600,
+     "run": {"build": "unit"}},
+    {"name": "mac", "targets": ["apple"], "timeout_s": 600,
+     "run": {"build": "unit"}},
+    {"name": "linux", "targets": ["server"], "timeout_s": 600,
+     "run": {"build": "unit"}},
+    {"name": "package", "targets": ["desktop"], "timeout_s": 600,
+     "needs": ["windows", "mac", "linux"], "run": {"build": "package"}}
+  ]
+}
+```
+
+Use your own absolute client path on the controller, including escaped
+backslashes on Windows. Configure `unit` on each worker and `package` on
+the local host first. The scheduler sends a name and timeout only. Each
+worker controls its own executable, arguments, checkout and cache.
+Stage the same trusted revision on all machines yourself. This does not
+copy a repository, register a GitHub runner or replace required CI checks.
+
+The three tests can overlap. Two labels for the same host alias share one
+slot. A worker also refuses a second simultaneous build. A lost reply
+holds that target for the rest of the run. Nothing is resubmitted.
+
 ## Build on two Linux hosts
 
 This example submits from an enrolled Linux computer. Both targets use
@@ -91,7 +134,8 @@ default output limit of 4096 bytes. Only `run` checks discovery and grants.
 |---|---|
 | `max_parallel` | Jobs at the same time, 1 to 7. Default 2. |
 | `targets[].client_config` | The client file that `arxd mcp-stdio` would use. |
-| `targets[].runs_on` | `"local_host"`, `{"remote_host": {"node", "workspace"}}` or `{"simple_vm": {"vcpus", "memory_mib", "image"}}`. |
+| `targets[].runs_on` | `"local_host"`, `{"connected_host":"alias"}`, `{"remote_host": {"node", "workspace"}}` or `{"simple_vm": {"vcpus", "memory_mib", "image"}}`. |
+| `run.build` | An owner-defined name on a connected host. No additional arguments. |
 | `jobs[].needs` | Jobs that must succeed first. |
 | `jobs[].targets` | Where it may run, in order of preference. |
 | `jobs[].timeout_s` | Default 60. At most 3600 on a host and 1800 in a VM. |
