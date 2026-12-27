@@ -12,16 +12,17 @@ program safe.
 
 ## Install on each computer
 
-Use a native `arxd` binary for the machine. From a source checkout you can
-build one with `cargo build --locked -p arxd --bin arxd` and find it in
-`target/debug` or your configured Cargo output directory. The examples
-assume this binary is on your path. Run as your normal login.
+Use a native `arxd` binary for the machine. If you have one already,
+open a terminal in its folder. Otherwise, from a source checkout, run
+`cargo build --locked -p arxd --bin arxd` and open a terminal in
+`target/debug` or your configured Cargo output directory. Use your normal
+login. Leave the destination folder for `install` to create.
 
 **macOS or Linux**
 
 ```sh
 dir="$HOME/ArxcovoHost"
-arxd host install --dir "$dir"
+./arxd host install --dir "$dir"
 "$dir/arxd" host check --dir "$dir"
 "$dir/arxd" host serve --dir "$dir"
 ```
@@ -30,7 +31,7 @@ arxd host install --dir "$dir"
 
 ```powershell
 $dir = 'D:\ArxcovoHost'
-arxd.exe host install --dir $dir
+.\arxd.exe host install --dir $dir
 & "$dir\arxd.exe" host check --dir $dir
 & "$dir\arxd.exe" host serve --dir $dir
 ```
@@ -44,7 +45,56 @@ it under a login supervisor. Use Ctrl+C for orderly shutdown. With
 
 The initial installation opens only a local pipe or Unix socket. From a
 second terminal, check `arxd host status --dir DIRECTORY local`. The
-empty build and service lists are intentional.
+empty build and service lists are intentional. In this guide, substitute
+the installed binary's full path for `arxd` if it is outside your search
+path. Keep the terminal running `serve` open while using the host. Stop
+the host with Ctrl+C before closing it.
+
+## Run a first job offline
+
+The same binary can check its own settings as a named job. This takes no
+compiler, pairing or network access. Stop `serve` with Ctrl+C. In the
+new `host.json`, set `builds` to the following object. Leave `listen`
+set to `null`.
+
+```json
+{
+  "verify": {
+    "program": "DIR/arxd",
+    "args": ["host", "check", "--dir", "DIR"],
+    "cwd": "DIR"
+  }
+}
+```
+
+On macOS and Linux, replace every `DIR` with the absolute path of the
+new installation. Use the real directory name, including the full home
+path. The host does not expand `~` or `$HOME`.
+
+On Windows, use `arxd.exe` and escaped backslashes. This PowerShell
+command prints the replacement object for the example installation.
+
+```powershell
+$dir = 'D:\ArxcovoHost'
+@{ verify = @{
+  program = (Join-Path $dir 'arxd.exe')
+  args = @('host', 'check', '--dir', $dir)
+  cwd = $dir
+  env = @{ SystemRoot = $env:SystemRoot }
+} } | ConvertTo-Json -Depth 4
+```
+
+Run `host check` and `host serve` again as above. From another terminal,
+use the installed binary and replace `DIRECTORY` with the same location.
+
+```text
+arxd host status --dir DIRECTORY local
+arxd host build --dir DIRECTORY local verify 30
+```
+
+Status should list `verify`. Look for `"kind": "finished"` and
+`"exit_code": 0` in the build result. A worker can share this check
+with a controller by adding `verify` to its build grant.
 
 ## Pick what the machine offers
 
@@ -167,6 +217,12 @@ Ask Claude Code to list hosts, inspect a target and run a named build.
 The tools are `host_list`, `host_status`, `host_build`, `host_service`
 and `host_activity`. They cannot edit recipes, pair machines, publish a
 service, execute supplied shell text or delete a VM.
+
+Run `claude mcp get arxcovo-hosts` in the same project to check the
+connection. If you kept the first job, try asking Claude Code to list
+the local host's builds, run `verify` with a 30-second limit and report
+the exit code. Use `claude mcp remove --scope local arxcovo-hosts` to
+remove just the local registration created above.
 
 The last 100 completed build and service calls in this session are
 available through activity. Replies omit application output. Check the

@@ -1,3 +1,85 @@
+## Docs Batch 92 — one controller, three machines (2026-12-27)
+
+One Windows controller scheduled builds and managed an app on Windows,
+Linux and an Apple Silicon Mac. Each computer ran under its own ordinary
+login. Start with the [offline check](connected-hosts.md#run-a-first-job-offline),
+then [pair a worker](connected-hosts.md#pair-once) and
+[schedule named builds](ci-scheduler.md#use-connected-hosts).
+
+### What ran on the three machines
+
+- Each native binary installed into a new private directory. With its
+  network listener disabled, the installed copy ran `verify` locally and
+  returned exit 0. Closing its input stopped the supervised host.
+- A temporary Claude Code profile on Windows registered the MCP bridge
+  and reported it connected. An MCP client listed all five tools, read
+  each shared catalog, started, restarted and stopped a loopback HTTP
+  service on each machine, requested a build and read recent activity.
+  All six launches passed an HTTP self-check. Unshared builds and extra
+  arguments were refused. An interactive Claude conversation using the
+  owner's normal profile remains **unverified on real hardware**.
+- The first two private listeners ended when their setup sessions ended.
+  The controller received connection refusals and neither worker had issued
+  a grant. Keeping the supervisors alive during the test let both invitations
+  pair successfully. Both workers revoked access and closed their listeners
+  after the test. Test credentials and the Claude registration were removed.
+
+### Warm scheduler measurements
+
+The controller timed the same jobs in serial, parallel, parallel and
+serial order. Each machine had one slot. All 56 jobs across eight runs
+passed. The source was already staged and Cargo found the builds up to
+date. Times are the mean of two wall-clock measurements per mode.
+
+| Work on the three machines | Serial | Parallel | Time saved |
+| --- | ---: | ---: | ---: |
+| Cargo build and two integration suites on each | 6.11 s | 2.55 s | 58.3% |
+| Same jobs plus host and scheduler library tests on Windows and macOS | 38.51 s | 17.93 s | 53.4% |
+
+The two larger serial runs took 42.12 and 34.89 seconds. The two parallel
+runs took 18.20 and 17.66 seconds.
+
+The second workload added 69 library test entries on each of those two
+machines. Linux stopped an earlier library test compile to preserve
+memory, so that suite remains **unverified on real hardware** there.
+The Linux integration suites and both remote recipes passed. On hosted
+Ubuntu, 86 selected library entries and five integration entries passed.
+The local timings exclude a cold compile, source transfer and the full
+GitHub Actions workflow.
+No runner was registered. Only trusted workloads belong on a personal host.
+
+### Other hardware results since Batch 91
+
+- On the #1171 tree, a Windows host ran TypeScript while an offline WHPX
+  guest ran Python. The guest returned bytecode and the dependent check
+  passed. Separate Windows and Linux schedulers passed 59 and 163 selected
+  test executions respectively. All four temporary VMs were removed.
+- On [#1172](https://github.com/Dytschgo/arxcovo/pull/1172), the native
+  Mac daemon, dashboard and viewer built. The selected suites passed 502
+  entries. A hidden window displayed the sign-in screen. The preview
+  remains private because Electron publisher verification failed. Mac VM
+  execution and a live desktop session remain **unverified on real hardware**.
+
+### Delivery
+
+[Connected hosts #1173](https://github.com/Dytschgo/arxcovo/pull/1173)
+merged as [`4804190d8`](https://github.com/Dytschgo/arxcovo/actions/runs/52136338761)
+with the same Git tree as the hardware run. GPT-6.3 Astra with persistent
+reasoning integrated the CLI, MCP tools and scheduler, ran the Windows
+checks and coordinated the live run. Claude Opus 5.6 high built the
+pairing and process layers and verified Linux and macOS. Gemini 4 Neon
+high reviewed the final change independently. All 26 PR checks passed.
+Windows and macOS each passed 86 selected library entries including the
+client configuration tests. All three platforms passed both integration
+binaries and lint on the checked targets. All three standalone binaries
+then installed and ran the guide's first job in new, local-only profiles.
+The full Windows and Linux main workflow passed all 22 jobs in about
+9 minutes 50 seconds from the first job log to the last verification.
+
+Follow up on clearing temporary key buffers, checking the optional static
+VM client file earlier and using typed service actions in the runtime.
+The privileged cluster, hosted runners and VM backends are unchanged.
+
 ## Docs Batch 91 — builds and remote desktops (2026-12-27)
 
 The latest feature is [#1171](https://github.com/Dytschgo/arxcovo/pull/1171)

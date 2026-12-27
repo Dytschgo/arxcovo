@@ -11,9 +11,12 @@ test over a named pipe. On Linux KVM, a temporary VM built and ran a Python
 program offline. On both platforms, the scheduler skipped jobs that depended
 on a failed job. Interrupting a Linux VM run removed the VM.
 
-Scheduled VM runs and file transfers on Windows, and forwarding between
-enrolled machines, are **unverified on real hardware**. The Windows host
-and VM example passed offline planning only.
+On Windows, the scheduler ran TypeScript on the host alongside Python in
+an offline WHPX guest, returned the guest's bytecode and ran a dependent
+check. A separate [connected-host run](#use-connected-hosts) sent named
+builds from one Windows controller to Windows, macOS and Linux. Forwarding
+granted commands between enrolled cluster nodes is a separate path and
+remains **unverified on real hardware**.
 
 ```text
 arxd ci plan --config FILE    check the file and show the order; contacts nothing
@@ -91,6 +94,13 @@ copy a repository, register a GitHub runner or replace required CI checks.
 The three tests can overlap. Two labels for the same host alias share one
 slot. A worker also refuses a second simultaneous build. A lost reply
 holds that target for the rest of the run. Nothing is resubmitted.
+
+To measure a pipeline, keep the revision, tasks, dependencies and caches
+the same. Run once with `max_parallel` set to `1`, twice with it set to
+`3`, then once more at `1`. Compare the two averages of `duration_ms`.
+Use each job's `started_ms` and `duration_ms` to check for overlap.
+Adding job times double-counts work that ran at the same time. Record
+which machines already had build outputs and which actually recompiled.
 
 ## Build on two Linux hosts
 
@@ -216,8 +226,10 @@ A `.pyc` file runs only with the Python version that made it.
 A host job with `inputs` or `artifacts`, even empty, refuses the whole file.
 The example passed on Linux KVM. A separate job returned three artifacts
 including a 64 MiB file with the same digest as its input. Interrupting either
-copy direction removed the VM and left no partial file. Scheduled transfers
-on Windows are **unverified on real hardware**.
+copy direction removed the VM and left no partial file. On Windows WHPX,
+a scheduled job returned one 158-byte Python bytecode file to the host.
+Large files and interrupted copies on Windows remain
+**unverified on real hardware**.
 
 ## How jobs are placed
 
