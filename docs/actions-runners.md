@@ -11,8 +11,14 @@ It passes it through a private guest port to a memory-backed file with mode
 `0600`. The guest unlinks that file before starting the upstream runner.
 See [ADR 0109](adr/0109-actions-runner.md).
 
-The tests use a synthetic GitHub and worker. A live run against GitHub, with a
-real App and a real VM, is **unverified on real hardware**.
+The controller tests use a synthetic GitHub API and worker. On Linux KVM,
+`probe-archive` verified the official runner 2.339.1, ran its version command
+inside stock Ubuntu 24.04 and confirmed VM removal in 59.1 seconds. A wrong
+digest stopped before VM creation. Interrupting a separate probe removed
+the VM. None of these tests used a GitHub App or guest network access.
+
+The prepared-image path and a live GitHub registration and job remain
+**unverified on real hardware**.
 
 ## What it serves
 

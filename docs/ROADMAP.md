@@ -9,7 +9,10 @@ Post-v1 improvement work runs as the ratchet: small measured PRs, each kept only
 3. Backups and maintenance updates. Static VMs moved into v1 (ADR 0058). Docker Compose hosting on the static VM is also in v1 (ADR 0064), including only a minimal protected same-host SQLite backup of the project data. Broader backups (scheduled, off-host, restore tooling) and maintenance updates stay here. The agent no-delete fence for static VMs, their volumes and backups applies now.
 4. Warm migration and host drain. The host board itself is in v1 as the Night Orbit Hosts view ([ADR 0073](adr/0073-dashboard-design-language-night-orbit.md)); only moving VMs between hosts and draining a host remain here.
 5. Mac hosts and macOS guests.
-6. Ephemeral GitHub runners.
+6. Broader GitHub runner pools. On 2026-12-26 the owner brought forward the
+   [foreground scheduler](ci-scheduler.md) and [one-job disposable runners](actions-runners.md).
+   Shared claims across controllers, continuous queue processing and a live
+   private workflow acceptance run are still outstanding.
 7. Agent spawning and encrypted secrets vault.
 8. Cloudflare exposure beyond the v1 tunnel publishing of ADR 0058.
 9. Signing and public release.
@@ -53,6 +56,14 @@ Notes from the final card reviews. None was a blocker. The cards are private, so
 - **P3. Health reporting during an abrupt disconnect.** [#1163](https://github.com/Dytschgo/arxcovo/pull/1163) review identified a short interval after a transport write fails and before the link records closure. A probe can report busy or unhealthy without an HTTP code during that interval. An orderly stop and a previous boot's reply are both rejected. A future diagnostic can distinguish transport loss from a service that closes without a response.
 
 - **P3: Advisory macOS failure in simple ingress concurrency test.** On `6302e6c6c` ([#1147](https://github.com/Dytschgo/arxcovo/pull/1147)), the advisory macOS run [51866888141](https://github.com/Dytschgo/arxcovo/actions/runs/51866888141) failed `arx-guest::simple::ingress::tests::many_clients_reach_the_port_they_ask_for` (`crates/arx-guest/src/simple/ingress.rs:256`, 1 failed / 422 passed before fail-fast). Linux and Windows CI passed on the same tree. Cause is unconfirmed (suspected default macOS runner open-file-descriptor limit under concurrent loopback sockets).
+  The same test failed at the same line on the advisory runs for
+  [#1167](https://github.com/Dytschgo/arxcovo/actions/runs/52019348552),
+  [#1168](https://github.com/Dytschgo/arxcovo/actions/runs/52021289364),
+  [#1169](https://github.com/Dytschgo/arxcovo/actions/runs/52023242197)
+  and [#1170](https://github.com/Dytschgo/arxcovo/actions/runs/52025405096).
+  The assertion reports the client number when the response differs from
+  the expected bytes. It does not report an operating system error. Windows
+  and Linux passed on all four commits.
 - **P3: Static VM `bootcmd` leaves `/run/arx-environment` in tmpfs until reboot.** Non-blocking note from the independent Gemini Neon delta review of [#1147](https://github.com/Dytschgo/arxcovo/pull/1147) (`fb6400aef`, `crates/arxd/src/vm/simple/seed.rs:177–210`): neither the `internet: false` nor `internet: true` branch removes `/run/arx-environment` after `put /etc/environment < /run/arx-environment`. `/run` is root-owned tmpfs cleared on reboot and `/etc/environment` is world-readable (`0644`); add a trailing `rm -f /run/arx-environment` in a later cleanup.
 - **P3: A guest storage request can wait up to 5 s and then refuse.** At `crates/arxd/src/vm/linux_storage/native/installed/custody.rs:438–459` (frozen source `aa3f69eba`), a request waits for the storage worker at most 5 s, or until the caller's earlier cutoff, and then refuses. Once the worker has accepted it, the caller waits for the result without a limit of its own; the worker owns that deadline. **Unverified on real hardware.**
 - **P3: Two known test weaknesses from [#1135](https://github.com/Dytschgo/arxcovo/pull/1135).** (1) Under heavy load, the Linux TEST fixture tests can still fail without hanging: 9 failures in 3,257 local Windows runs. (2) The test-only barriers in the MCP handlers block a tokio worker, which can stop all timers, including the test's own timeout. Seen only in a modified variant of the test.

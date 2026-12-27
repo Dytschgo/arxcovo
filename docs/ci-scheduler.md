@@ -6,9 +6,14 @@ client of `arxd` daemons that already run. It opens no listener and changes no
 daemon. The reasons are in
 [ADR 0106](adr/0106-ci-scheduler.md).
 
-On Linux KVM, a temporary VM built and ran a Python program offline. A failing
-script skipped its dependent job. Interrupting a run removed the active VM.
-Host commands and forwarded builds are **unverified on real hardware**.
+On Windows, the foreground daemon compiled TypeScript and ran a dependent
+test over a named pipe. On Linux KVM, a temporary VM built and ran a Python
+program offline. On both platforms, the scheduler skipped jobs that depended
+on a failed job. Interrupting a Linux VM run removed the VM.
+
+Scheduled VM runs and file transfers on Windows, and forwarding between
+enrolled machines, are **unverified on real hardware**. The Windows host
+and VM example passed offline planning only.
 
 ```text
 arxd ci plan --config FILE    check the file and show the order; contacts nothing
@@ -44,13 +49,41 @@ from a repository that others can change: it decides which commands run.
 
 `fmt` and `guest-smoke` start together; `check` follows `fmt`.
 
-On an enrolled Linux host whose client file has the `delegated` profile, another
-Linux host is a target like this:
+## Build on two Linux hosts
+
+This example submits from an enrolled Linux computer. Both targets use
+the submitting computer's client file with the `delegated` profile. Node 2
+checks the project while node 3 runs its library tests. Only if both jobs
+succeed does node 2 build it.
 
 ```json
-{"name": "builder", "client_config": "/home/owner/.config/arx/client.json",
- "runs_on": {"remote_host": {"node": 2, "workspace": "arxcovo"}}}
+{
+  "version": 1,
+  "max_parallel": 2,
+  "targets": [
+    {"name": "builder", "client_config": "/home/example/private/delegated.json",
+     "runs_on": {"remote_host": {"node": 2, "workspace": "project"}}},
+    {"name": "tester", "client_config": "/home/example/private/delegated.json",
+     "runs_on": {"remote_host": {"node": 3, "workspace": "project"}}}
+  ],
+  "jobs": [
+    {"name": "check", "targets": ["builder"], "timeout_s": 600,
+     "run": {"command": {"tool": "cargo", "args": ["check", "--quiet", "--locked", "--offline"]}}},
+    {"name": "test", "targets": ["tester"], "timeout_s": 600,
+     "run": {"command": {"tool": "cargo", "args": ["test", "--quiet", "--locked", "--offline", "--lib"]}}},
+    {"name": "build", "needs": ["check", "test"], "targets": ["builder"], "timeout_s": 1200,
+     "run": {"command": {"tool": "cargo", "args": ["build", "--quiet", "--locked", "--offline"]}}}
+  ]
+}
 ```
+
+Save the file privately and check the order with `arxd ci plan --config FILE`.
+The planner works offline. For an actual run, replace the client path and
+node numbers with yours. Give each node an authorized `project` workspace
+with the same checkout and the dependencies already cached. The scheduler
+does not synchronize checkouts. Each [target grant](adr/0049-target-authorized-build.md)
+must allow that exact workspace, command, arguments, time limit and the
+default output limit of 4096 bytes. Only `run` checks discovery and grants.
 
 ## Fields
 
@@ -137,8 +170,10 @@ A `.pyc` file runs only with the Python version that made it.
 - An artifact is data from a VM. Look at it before you run it on a host.
 
 A host job with `inputs` or `artifacts`, even empty, refuses the whole file.
-The test suite covers these copies only with fake daemons. Copies inside a
-scheduled job are **unverified on real hardware**.
+The example passed on Linux KVM. A separate job returned three artifacts
+including a 64 MiB file with the same digest as its input. Interrupting either
+copy direction removed the VM and left no partial file. Scheduled transfers
+on Windows are **unverified on real hardware**.
 
 ## How jobs are placed
 
@@ -200,5 +235,5 @@ minutes when the daemon does not answer.
   `delegated_build_status`.
 - Two target names are recognised as the same computer only as described above. A
   remote node that is really this computer is not.
-- There is no trigger, history, artifact store, secret or GitHub Actions
-  connection.
+- This command has no trigger, history, artifact store or credentials for a
+  forge. [GitHub Actions runners](actions-runners.md) use a separate command.

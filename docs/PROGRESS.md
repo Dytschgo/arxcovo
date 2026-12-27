@@ -1,3 +1,119 @@
+## Docs Batch 91 — builds and remote desktops (2026-12-27)
+
+The latest feature is [#1171](https://github.com/Dytschgo/arxcovo/pull/1171)
+at `3b72cfeb5`. Start with [a local build](ci-scheduler.md) or
+[the desktop device menu](remote-desktop.md). Neither needs a GitHub App.
+
+### What ran on Windows
+
+- In the private Windows preview, the foreground daemon compiled a small
+  TypeScript program and tested the result over a named pipe in 1.31 seconds.
+  When a command exited 7, its dependent job was skipped. The test then
+  stopped its daemon.
+  The preview used the CI daemon from #1171, identified by its build proof
+  and archive digest. The packaged host and VM example planned offline.
+  A second check matched all 119 packaged files to the manifest and
+  resolved all 37 local guide links.
+- Managed RustDesk fetched and verified the signed portable Windows x64
+  client, version 1.5.5. The cached path passed a second check. The test
+  intercepted launch before any remote connection. No service or scheduled
+  updater was installed. Updates are checked on use, at most once a day
+  after a successful check.
+- On Windows and Linux CI, clicking the native **View screen** menu opened a
+  [built-in viewer](built-in-viewer.md) and painted the expected pixels from
+  a loopback VNC WebSocket fixture. Nothing connected before the click.
+  In the private Windows package, the first pixel check timed out. A
+  diagnostic run read the expected RGBA values, then the original check
+  passed twice on the same package. The timeout's cause is unconfirmed.
+  The package used a fresh viewer build and six verified files from an
+  earlier build of the unchanged dashboard UI.
+
+### What ran on Linux KVM
+
+- A temporary VM ran a script offline. Exit 7 skipped the dependent job.
+  An interrupt stopped scheduling and removed the VM. A short private
+  state path matters because the VM's Unix socket has a length limit.
+- All seven file-transfer runs removed their VMs. On #1170 before rebase,
+  the [Python example](ci-scheduler.md#files-for-a-vm-job)
+  built, ran and returned bytecode in 41 seconds. A 64 MiB file took about
+  3.4 seconds in and 3.6 seconds out, and its SHA-256 matched. An existing
+  output was preserved. A missing input prevented the script. If the second
+  artifact was missing, the first remained. Interrupts in either direction
+  left no partial file.
+- The final #1171 binary ran both the scheduler and the
+  [Actions worker](actions-runners.md).
+  A wrong digest stopped before boot. Stock Ubuntu 24.04 verified and unpacked
+  the official [2.339.1 archive](https://github.com/actions/runner/releases/tag/v2.339.1)
+  as an unprivileged guest user. The version probe and VM removal finished in
+  59.1 seconds. Interrupting a separate probe confirmed cleanup. The Python
+  example passed again in 40.8 seconds. The output collision and missing
+  input behaved as before. All five VMs were removed.
+- The combined build passed 28 scheduler tests, 11 worker tests and three
+  scheduler integration tests. All 26 controller tests passed three times
+  with Node 26.14.0 and again with the pinned Node 24.18.0. A private copy
+  of the pinned runtime also planned the disabled archive demo offline.
+  The system runtime was unchanged. Windows and Linux CI each passed
+  357 UI, 44 smoke and 19 desktop tests.
+
+The [two-host example](ci-scheduler.md#build-on-two-linux-hosts) planned
+offline with the preview binary. It placed the check and library tests in
+stage one on separate targets, then the build in stage two after both.
+Introducing a cycle was refused with exit 3. No hosts were contacted.
+
+### Scope and remaining checks
+
+Forwarding between two enrolled physical hosts, a real RustDesk session,
+a VNC display on a remote device, the prepared runner image and a live private
+GitHub job are **unverified on real hardware**.
+
+Scheduled VM runs and file transfers on Windows remain
+**unverified on real hardware**. The combined Windows host and VM pipeline
+passed planning. Free memory fell below the test's threshold for keeping
+the owner's 16 GiB reserve. No test VM was created.
+
+The Actions controller serves one job per invocation. It refuses this
+public repository.
+Live operation requires a separately configured private organization and
+explicit VM web access. The proxy can reach public sites beyond GitHub.
+No live job, guest web access or runner registration was used for this batch.
+The stock simple VM has no graphical desktop or network card.
+
+### Delivery and checks
+
+GPT-6.3 Astra with persistent reasoning coordinated integration, Windows
+tests and merges. Claude Opus 5.6 high ran the Linux hardware checks.
+Gemini 4 Neon high reviewed each change independently. Each linked main
+run covers the merge commit. All five passed main CI and Ratchet. In the
+last [CI run](https://github.com/Dytschgo/arxcovo/actions/runs/52027331740)
+all 22 jobs passed in about 8 minutes 27 seconds from the first job log to
+the last verification. The separate
+[macOS advisory](https://github.com/Dytschgo/arxcovo/actions/runs/52027331602)
+could not acquire hosted runners. Both jobs were cancelled before tests ran.
+
+| Feature | Builder | Merge and main CI | Independent review |
+| --- | --- | --- | --- |
+| [RustDesk](remote-desktop.md) | Claude Opus 5.6 high | [#1167](https://github.com/Dytschgo/arxcovo/pull/1167) [`9d1b30629`](https://github.com/Dytschgo/arxcovo/actions/runs/52019348550) | Passed |
+| [Scheduler](ci-scheduler.md) | Claude Opus 5.6 high | [#1168](https://github.com/Dytschgo/arxcovo/pull/1168) [`765c5e045`](https://github.com/Dytschgo/arxcovo/actions/runs/52021289299) | Passed after fixes to cleanup, dispatch and cancellation |
+| [Built-in viewer](built-in-viewer.md) | Claude Opus 5.6 high | [#1169](https://github.com/Dytschgo/arxcovo/pull/1169) [`db7a929bb`](https://github.com/Dytschgo/arxcovo/actions/runs/52023242300) | Passed |
+| [VM inputs and artifacts](ci-scheduler.md#files-for-a-vm-job) | Claude Opus 5.6 high | [#1170](https://github.com/Dytschgo/arxcovo/pull/1170) [`afe6818fa`](https://github.com/Dytschgo/arxcovo/actions/runs/52025405131) | Passed |
+| [Disposable Actions runner](actions-runners.md) | Claude Opus 5.6 high started the controller. GPT-6.3 Astra persistent completed it and built the Rust worker. | [#1171](https://github.com/Dytschgo/arxcovo/pull/1171) [`3b72cfeb5`](https://github.com/Dytschgo/arxcovo/actions/runs/52027331740) | Passed again after the rebase, lint fixes and stricter worker file checks |
+
+### Follow-ups
+
+- An interrupt just before dispatch can produce `unknown` with no command
+  sent. Consider distinguishing this case, checking output collisions before
+  spending VM time and testing an over-limit artifact list explicitly.
+- Consider checking for an explicit owner entry in the Windows client folder
+  permissions and narrowing the version parser to ASCII digits. Restricted
+  PowerShell policies stop client preparation. In the viewer, release the
+  asset handler on close and ignore any late connection after disconnect.
+- Windows Electron exited with `0xc0000005` in the dashboard's unsafe-switch
+  refusal test on #1170. It passed unchanged on rerun. An early #1171 run
+  failed the Linux qualifier's waiting-writer test. Its 250 ms limit may be
+  a factor. The cause is unconfirmed. It passed three isolated runs on Linux
+  and passed CI on the final patch. The [known macOS advisory](ROADMAP.md)
+  is tracked separately.
+
 ## Docs Batch 90 — simple VM tools and desktop status (2026-12-26)
 
 The latest feature in this batch is [#1165](https://github.com/Dytschgo/arxcovo/pull/1165)
