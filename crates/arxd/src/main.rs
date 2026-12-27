@@ -81,6 +81,9 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "ci") {
         std::process::exit(arxd::ci::main(&args[1..]));
     }
+    if args.first().is_some_and(|arg| arg == "host") {
+        std::process::exit(arxd::hosts::main(&args[1..]));
+    }
     if args.first().is_some_and(|arg| arg == "mcp-stdio")
         && (args.len() != 3 || args[1] != "--client-config")
     {

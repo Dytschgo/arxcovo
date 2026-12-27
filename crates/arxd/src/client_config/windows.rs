@@ -133,12 +133,10 @@ impl Descriptor {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn create_private_directory(path: &str) -> io::Result<()> {
     Descriptor::new(&user(&token()?)?, true)?.create_directory(path)
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn create_private_file(path: &str) -> io::Result<File> {
     Descriptor::new(&user(&token()?)?, false)?.create_file(path)
 }

@@ -16,6 +16,21 @@ use serde::Serialize;
 use session::Connect;
 use std::{ffi::OsString, fmt, io::Write, path::Path, sync::Arc, time::Duration};
 
+/// One call on the same authenticated local bridge as the scheduler. The
+/// caller supplies a fixed tool name and treats a missing answer as uncertain.
+pub(crate) async fn local_tool(
+    client: &Path,
+    tool: &'static str,
+    args: &serde_json::Value,
+    budget: Duration,
+) -> Option<serde_json::Value> {
+    session::Session::open(&session::installed_clients(), client)
+        .await?
+        .call(tool, args, budget)
+        .await
+        .ok()
+}
+
 /// The entry of `arxd ci`. Returns the exit status: 0 when every job succeeded
 /// and every VM was removed, 1 otherwise, 2 for wrong arguments and 3 for a
 /// refused pipeline file.

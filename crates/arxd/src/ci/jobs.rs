@@ -131,6 +131,9 @@ pub(super) struct Runner {
 impl Runner {
     pub(super) async fn run(&self, target: &Target, job: &Job) -> Report {
         match (&target.runs_on, &job.work) {
+            (RunsOn::ConnectedHost(alias), Work::Build(name)) => {
+                self.named_build(target, alias, name, job.timeout_s).await
+            }
             (RunsOn::SimpleVm(vm), Work::Script(script)) => self.vm(target, vm, script, job).await,
             (RunsOn::LocalHost, Work::Command(command)) => {
                 self.host(target, None, command, job.timeout_s).await
@@ -175,6 +178,38 @@ impl Runner {
             return Err(Report::skipped("interrupted"));
         }
         session.unwrap_or_else(|| Err(Report::skipped("interrupted")))
+    }
+
+    async fn named_build(
+        &self,
+        target: &Target,
+        alias: &str,
+        name: &str,
+        timeout_s: u32,
+    ) -> Report {
+        use crate::hosts::Reply;
+        let mut session = match self.ready(target, None).await {
+            Ok(session) => session,
+            Err(report) => return report,
+        };
+        let args = json!({"target":alias,"name":name,"timeout_s":timeout_s});
+        let budget = Duration::from_secs(timeout_s.into()) + HOST_SLACK;
+        match self
+            .unless_stopped(session.call("host_build", &args, budget))
+            .await
+        {
+            None => Report::unknown("interrupted"),
+            Some(Err(CallError::Unsent)) => Report::refused("not_sent"),
+            Some(Err(_)) => Report::unknown("no_result"),
+            Some(Ok(value)) => match serde_json::from_value::<Reply>(value) {
+                Ok(Reply::Finished { exit_code }) => Report::exited(Some(exit_code.into())),
+                Ok(Reply::Refused) => Report::refused("refused_by_target"),
+                Ok(Reply::Busy) => Report::refused("busy"),
+                Ok(Reply::TimedOut) => Report::failed("timeout"),
+                Ok(Reply::Unknown) => Report::unknown("no_result"),
+                _ => Report::unknown("malformed_reply"),
+            },
+        }
     }
 
     async fn host(
