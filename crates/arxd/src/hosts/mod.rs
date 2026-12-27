@@ -112,14 +112,14 @@ impl Reply {
     fn verified(self, request: &Request) -> Self {
         match (&self, request) {
             (Self::Inventory(catalog), Request::Inventory) if catalog.valid() => self,
-            (Self::Finished { .. } | Self::TimedOut | Self::Busy, Request::Build { .. }) => self,
+            (Self::Finished { .. } | Self::TimedOut | Self::Busy, Request::Build { .. })
+            | (Self::Refused, _) => self,
             (Self::Service { state }, Request::Service { action, .. })
                 if (*action == Action::Health)
                     == matches!(state, State::Healthy | State::Unhealthy) =>
             {
                 self
             }
-            (Self::Refused, _) => self,
             _ => Self::Unknown,
         }
     }

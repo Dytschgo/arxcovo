@@ -124,10 +124,35 @@ fn hosted_task() {
     if action == "test" {
         fs::File::create_new("built").unwrap();
     } else if action == "serve" {
-        thread::sleep(Duration::from_secs(60));
+        thread::sleep(Duration::from_mins(1));
     } else {
         panic!("a job outside the allowlist ran");
     }
+}
+
+fn configure_worker(worker: &Path, cwd: &Path) {
+    let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let program = std::env::current_exe().unwrap();
+    #[cfg(unix)]
+    let program = program.canonicalize().unwrap();
+    let recipe = |role: &str| {
+        json!({"program":program,"cwd":cwd,"args":["--exact","hosted_task"],
+        "env":{"ARX_HOST_INTEGRATION_ROLE":role}})
+    };
+    let settings = worker.join("host.json");
+    fs::write(
+        &settings,
+        json!({"version":1,"listen":address,
+        "builds":{"ci":recipe("test"),"hidden":recipe("hidden")},
+        "services":{"app":recipe("serve")},
+        "share":{"desk":{"builds":["ci"],"services":["app"]}}})
+        .to_string(),
+    )
+    .unwrap();
+    ok(host(worker, "check").output().unwrap());
 }
 
 #[test]
@@ -148,28 +173,7 @@ fn install_pair_manage_build_revoke() {
     ok(first);
     ok(install(&desk));
     assert!(!install(&desk).status.success());
-    let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let program = std::env::current_exe().unwrap();
-    #[cfg(unix)]
-    let program = program.canonicalize().unwrap();
-    let recipe = |role: &str| {
-        json!({"program":program,"cwd":temp.path(),"args":["--exact","hosted_task"],
-        "env":{"ARX_HOST_INTEGRATION_ROLE":role}})
-    };
-    let settings = worker.join("host.json");
-    fs::write(
-        &settings,
-        json!({"version":1,"listen":address,
-        "builds":{"ci":recipe("test"),"hidden":recipe("hidden")},
-        "services":{"app":recipe("serve")},
-        "share":{"desk":{"builds":["ci"],"services":["app"]}}})
-        .to_string(),
-    )
-    .unwrap();
-    ok(host(&worker, "check").output().unwrap());
+    configure_worker(&worker, temp.path());
     let mut worker_process = Server::start(&worker);
     let mut controller = Server::start(&desk);
     let invitation = worker.join("invite.json");

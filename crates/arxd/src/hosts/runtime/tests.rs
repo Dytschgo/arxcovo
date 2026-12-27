@@ -5,7 +5,7 @@ use std::{
     fs::{File, TryLockError},
     io::{Read, Write},
     path::Path,
-    process::{Child, Command},
+    process::Command,
 };
 use tempfile::TempDir;
 
@@ -82,11 +82,11 @@ fn fixture_child() {
         "hold" => hold("main"),
         "member" => hold("member"),
         "tree" => {
-            let _member = member();
+            start_member();
             hold("main")
         }
         "leave" => {
-            let _member = member();
+            start_member();
             0
         }
         code => code.parse().unwrap(),
@@ -113,17 +113,19 @@ fn hold(name: &str) -> i32 {
     1
 }
 
-/// Another process of the same program, alive when this returns.
-fn member() -> Child {
-    let child = Command::new(std::env::current_exe().unwrap())
+/// Wait for the member to be ready, but let the fixture exit before it.
+fn start_member() {
+    let mut child = Command::new(std::env::current_exe().unwrap())
         .args(std::env::args_os().skip(1))
         .env(ACTION, "member")
         .spawn()
         .unwrap();
     while !held(Path::new("member")) {
+        assert!(child.try_wait().unwrap().is_none(), "member exited early");
         thread::sleep(Duration::from_millis(10));
     }
-    child
+    // Reap an early exit without making the leader wait on a live member.
+    thread::spawn(move || child.wait());
 }
 
 fn runs_as_configured() -> bool {

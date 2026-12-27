@@ -170,11 +170,11 @@ async fn exchange<T: DeserializeOwned>(peer: &Peer, message: &impl Serialize) ->
     wire::receive(&mut stream, wire::REPLY_MAX).await
 }
 
-async fn bind(listen: SocketAddr) -> Result<TcpListener> {
+fn bind(listen: SocketAddr) -> impl Future<Output = std::io::Result<TcpListener>> {
     #[cfg(windows)]
-    return Ok(crate::dashboard::exclusive_socket(listen)?);
+    return std::future::ready(crate::dashboard::exclusive_socket(listen));
     #[cfg(not(windows))]
-    Ok(TcpListener::bind(listen).await?)
+    TcpListener::bind(listen)
 }
 
 /// Bind before advertising the local endpoint or starting an app. A bad

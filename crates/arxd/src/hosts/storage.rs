@@ -79,10 +79,9 @@ fn create(path: &Path, executable: bool) -> Result<File> {
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(parent(path)?)?.sync_all()?;
-    #[cfg(windows)]
-    let _ = path;
+    if cfg!(unix) {
+        File::open(parent(path)?)?.sync_all()?;
+    }
     Ok(())
 }
 

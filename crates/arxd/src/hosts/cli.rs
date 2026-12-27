@@ -78,8 +78,8 @@ async fn command(verb: &str, root: &Path, args: &[OsString]) -> Result<i32> {
         "a private host directory owned by this login is required",
     ))?;
     match (verb, args) {
-        ("serve", []) | ("serve", [_]) if args.is_empty() || args[0] == "--until-eof" => {
-            serve(root,!args.is_empty()).await.context(Hint(
+        ("serve", [] | [_]) if args.is_empty() || args[0] == "--until-eof" => {
+            serve(root, !args.is_empty()).await.context(Hint(
                 "unable to start or stop cleanly. Check host.json, private endpoints and running processes"
             ))?;
         }
@@ -110,7 +110,7 @@ async fn command(verb: &str, root: &Path, args: &[OsString]) -> Result<i32> {
                 ))?;
                 println!("Invitation created. Transfer privately and use once within 15 minutes.");
             } else {
-                link::connect(root,alias,path).await.context(Hint(
+                link::connect(root, alias, path).await.context(Hint(
                     "check the invitation, name and connection. If pairing is uncertain, revoke it on the host first"
                 ))?;
                 println!("Connected. Use host status to check the target.");
