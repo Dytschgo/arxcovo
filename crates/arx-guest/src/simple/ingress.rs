@@ -102,6 +102,13 @@ fn connect(stream: &Stream, limit: Duration) -> io::Result<TcpStream> {
 fn relay(stream: &Stream, socket: &TcpStream, half_open: Duration) {
     let _ = socket.set_nodelay(true);
     let _ = socket.set_write_timeout(Some(STALLED));
+    // Configure the reader before either direction can finish writing.
+    // After both writers finish, macOS rejects this option even when the
+    // socket still holds a complete reply.
+    if socket.set_read_timeout(LOOK).is_err() {
+        stream.reset();
+        return;
+    }
     let finished = OnceLock::new();
     let over = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -129,11 +136,10 @@ fn relay(stream: &Stream, socket: &TcpStream, half_open: Duration) {
 /// read ends. With `look` that is soon, whatever the socket does.
 fn send(
     stream: &Stream,
-    mut socket: &TcpStream,
+    mut socket: impl Read,
     over: &AtomicBool,
     look: Option<Duration>,
 ) -> io::Result<()> {
-    socket.set_read_timeout(look)?;
     let mut buffer = [0; MAX_DATA];
     while !over.load(Ordering::Acquire) {
         match socket.read(&mut buffer) {
@@ -232,6 +238,43 @@ mod tests {
     fn text(mut stream: &TcpStream) -> io::Result<String> {
         let mut text = String::new();
         stream.read_to_string(&mut text).map(|_| text)
+    }
+
+    #[test]
+    fn a_late_reader_forwards_buffered_bytes_and_clean_eof() {
+        for reply in [b"".as_slice(), b"x"] {
+            let (mut service, socket) = pair();
+            let (mut wire, writer) = pair();
+            for end in [&service, &socket, &wire] {
+                end.set_read_timeout(Some(SOON)).unwrap();
+            }
+            let stream = Link::new(writer).open().unwrap();
+
+            // Finish both writes before the reader gets a turn. With an
+            // empty reply, peek waits for the second FIN. With a byte, it
+            // leaves the reply queued for the reader.
+            socket.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(text(&service).unwrap(), "");
+            service.write_all(reply).unwrap();
+            service.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(socket.peek(&mut [0]).unwrap(), reply.len());
+
+            send(&stream, &socket, &AtomicBool::new(false), LOOK).unwrap();
+            stream.finish();
+            let Some(Frame::Open { id }) = Frame::read(&mut wire).unwrap() else {
+                panic!("missing open");
+            };
+            if !reply.is_empty() {
+                assert_eq!(
+                    Frame::read(&mut wire).unwrap(),
+                    Some(Frame::Data {
+                        id,
+                        bytes: reply.to_vec()
+                    })
+                );
+            }
+            assert_eq!(Frame::read(&mut wire).unwrap(), Some(Frame::Finish { id }));
+        }
     }
 
     #[test]
@@ -343,6 +386,7 @@ mod tests {
         let over = AtomicBool::new(false);
         thread::scope(|scope| {
             let look = Some(Duration::from_millis(50));
+            accepted.set_read_timeout(look).unwrap();
             let (stream, accepted, over) = (&stream, &accepted, &over);
             let sending = scope.spawn(move || send(stream, accepted, over, look));
             // Silence alone does not end it.
