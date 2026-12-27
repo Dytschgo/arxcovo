@@ -8,9 +8,12 @@ daemon. The reasons are in
 
 On Windows, the foreground daemon compiled TypeScript and ran a dependent
 test over a named pipe. On Linux KVM, a temporary VM built and ran a Python
-program offline. A failing command skipped its dependent job on each platform.
-Interrupting a Linux VM run removed the VM. Forwarding between enrolled
-machines remains **unverified on real hardware**.
+program offline. On both platforms, the scheduler skipped jobs that depended
+on a failed job. Interrupting a Linux VM run removed the VM.
+
+Scheduled VM runs and file transfers on Windows, and forwarding between
+enrolled machines, are **unverified on real hardware**. The Windows host
+and VM example passed offline planning only.
 
 ```text
 arxd ci plan --config FILE    check the file and show the order; contacts nothing

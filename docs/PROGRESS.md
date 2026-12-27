@@ -64,9 +64,15 @@ Introducing a cycle was refused with exit 3. No hosts were contacted.
 
 Forwarding between two enrolled physical hosts, a real RustDesk session,
 a VNC display on a remote device, the prepared runner image and a live private
-GitHub job are **unverified on real hardware**. Scheduled VM file
-transfers on Windows also remain **unverified on real hardware**. The Actions
-controller serves one job per invocation. It refuses this public repository.
+GitHub job are **unverified on real hardware**.
+
+Scheduled VM runs and file transfers on Windows remain
+**unverified on real hardware**. The combined Windows host and VM pipeline
+passed planning. Free memory fell below the test's threshold for keeping
+the owner's 16 GiB reserve. No test VM was created.
+
+The Actions controller serves one job per invocation. It refuses this
+public repository.
 Live operation requires a separately configured private organization and
 explicit VM web access. The proxy can reach public sites beyond GitHub.
 No live job, guest web access or runner registration was used for this batch.
